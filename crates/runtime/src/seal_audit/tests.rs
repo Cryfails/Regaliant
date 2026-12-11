@@ -464,6 +464,7 @@ fn all_five_catalogues_use_one_audit() {
     let (copy_batch, copy_inputs) = fixcompa2_witnesses::fixtures();
     compute_batches.push(copy_batch);
     expected.extend(copy_inputs);
+    expected.extend(wifdraw::take_unit_expected());
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);
@@ -554,6 +555,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(fixcompa2_witnesses::domain_proofs());
     domains.push(fixcompc_fixtures::fill_word_proof());
     domains.extend(wifdraw::fixdrawsc_domains());
+    domains.extend(wifdraw::fixdrawsa_domains());
     domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF]);
     domains.extend(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);

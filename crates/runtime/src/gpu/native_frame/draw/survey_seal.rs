@@ -244,6 +244,34 @@ pub(super) const RESOURCE_DESCENDANTS: RowKey<'static> = row(
     "strict stage plans; input_version, items, buffer_descriptor, range placement and writer, buffer_image_sync, empty_buffer, image_descriptor, image_storage_stage, non_attachment_views, table_descriptor, image_table_extent, image_table_selection, sampler_descriptor, device_selection",
 );
 
+pub(super) const EMPTY_BUFFER: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::DrawLane::empty_buffer",
+    "draw.stage.empty_buffer",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
+pub(super) const STORAGE_STAGE: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::storage_stage_supported_check",
+    "draw.stage.image_storage_stage",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
+pub(super) const TABLE_EXTENT: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::StageIo::table_extent_admission",
+    "draw.stage.image_table_extent",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
+pub(super) const DRAW_STATE_DESCENDANTS: RowKey<'static> = row(
+    "draw/survey.rs::observe_stages => draw.rs::draw_target_state",
+    "draw.stage.draw_state_descendants",
+    "route/occurrence",
+    "proven draw registers and decoded targets; draw.state.* descendants below",
+);
+
 pub(super) const SAMPLER_USE: RowKey<'static> = row(
     "draw/survey.rs::observe_samplers => draw.rs::StageIo::sampler_use",
     "draw.program.sampler_view_use",
@@ -256,4 +284,25 @@ pub(super) const SAMPLER_SPEC: RowKey<'static> = row(
     "draw.program.sampler_compatible",
     "predicate part",
     "known sampler words and use",
+);
+
+pub(super) const STATE_DECODED: RowKey<'static> = row(
+    "draw/survey.rs::observe_stages => draw.rs::state_of_faces_with",
+    "draw.state.decoded",
+    "occurrence",
+    "decoded draw targets",
+);
+
+pub(super) const IMAGE_TABLE_INDEX: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => rdna/translate/mod.rs::ImageTableIndex::below",
+    "draw.stage.image_table_selection",
+    "vertex or pixel/resource occurrence",
+    "applicable texture-table resource; u32 byte offset >> 5 against the bound row length",
+);
+
+pub(super) const INDIRECT_SAVED_VERSION: RowKey<'static> = row(
+    "draw/survey.rs::what_if_indirect => draw.rs::place_save_hole_check",
+    "draw.indirect.record_saved_version",
+    "u32 ordinal",
+    "proved saved version for an addressable indirect record",
 );

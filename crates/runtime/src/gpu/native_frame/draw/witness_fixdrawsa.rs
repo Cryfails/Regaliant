@@ -773,12 +773,174 @@ fn items(visit: &mut DrawVisit<'_>) {
                 ),
             ),
         ] {
-            let mut evaluation = fixture(visit, STAGE_ITEMS, scenario, "stage_layout", input);
-            let actual = io.admit_stage_items(&mut evaluation);
-            assert_eq!(actual, io.items());
-            assert_eq!(actual.is_ok(), accepted);
+            // The same production decision routes the resource descendants below it.
+            for row in [STAGE_ITEMS, RESOURCE_DESCENDANTS] {
+                let mut evaluation = fixture(visit, row, scenario, "stage_layout", input.clone());
+                let actual = io.admit_stage_items(&mut evaluation);
+                assert_eq!(actual, io.items());
+                assert_eq!(actual.is_ok(), accepted);
+            }
         }
     }
+}
+
+/// The empty buffer decision, exact and under the ordered writer log.
+fn empty_buffers(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    // The made-up device reports are the rig's null-descriptor offer, read through the lane's own device.
+    let mut r = rig();
+    let buffer = Item::Buffer { binding: 0, res: 0 };
+    let cases = [
+        (Item::Address { res: 0 }, false, "address_item", true),
+        (buffer, true, "descriptor_null_offered", true),
+        (buffer, false, "descriptor_null_unoffered", false),
+    ];
+    for (item, offered, class, accepted) in cases {
+        r.null_descriptor.set(offered);
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.empty_buffer", u64::from(offered), Some(class)).unwrap();
+        assert_eq!(r.lane.admit_empty_item(&mut evaluation, item).is_ok(), accepted, "{class}");
+    }
+    let reads = [(crate::mem::GUEST_BASE, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, EMPTY_BUFFER, stage_name, &reads));
+            for (item, offered, _, accepted) in cases {
+                r.null_descriptor.set(offered);
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, EMPTY_BUFFER, survey::STAGE_EMPTY_BUFFER, stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                assert_eq!(r.lane.admit_empty_item(&mut evaluation, item).is_ok(), accepted);
+            }
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+    r.close();
+}
+
+const STORAGE_STAGE_PREMISES: &str = "a vertex-stage storage image binding reaches the native vertex storage gate";
+const STORAGE_STAGE_CLASSES: &[(&str, &str)] = &[("native_guard", "vertex_resource"), ("ordered_stage_descriptor", "vertex_resource")];
+
+/// The native consumer asks the gate for the vertex stage alone, so its one
+/// reachable decision is the refusal. The pixel stage has no gate decision.
+pub(crate) fn domains() -> [crate::seal_audit::DomainProof<'static>; 1] {
+    [crate::seal_audit::DomainProof {
+        row: STORAGE_STAGE,
+        direction: crate::seal_audit::Direction::FailsForAll,
+        predicate: "draw.stage.image_storage_stage", branch: "draw.stage.image_storage_stage.vertex_refused",
+        source: "saved game shader and native stage binding contract",
+        premises: STORAGE_STAGE_PREMISES, classes: STORAGE_STAGE_CLASSES,
+        exclusion: "storage_stage_guard decides only on the vertex stage; the vertex stage of a draw is the one stage the consumer passes, and the pixel stage passes with no decision",
+        test: "fixm2a1_storage_stage_domain",
+        executable: |classes, premises| classes == STORAGE_STAGE_CLASSES && premises == STORAGE_STAGE_PREMISES
+            && !storage_stage_supported(GfxStage::Vertex) && storage_stage_supported(GfxStage::Pixel),
+        earlier_stop: None, stop_inputs: &[],
+    }]
+}
+
+fn storage_stages(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.image_storage_stage", 0, Some("vertex_resource")).unwrap();
+        assert!(!admit_storage_stage(&mut evaluation, GfxStage::Vertex));
+    }
+    let reads = [(crate::mem::GUEST_BASE, 32)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        expected.push(stage_t::expected_input(view, visit.at, STORAGE_STAGE, "vertex", &reads));
+        let mut ordered = stage_t::ordered_resource_from(visit, view, STORAGE_STAGE, survey::STAGE_STORAGE_STAGE, "vertex", &reads)
+            .expect("an executed writer of the stage's descriptor bytes");
+        assert!(!admit_storage_stage(&mut ordered, GfxStage::Vertex));
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+}
+
+fn draw_states(visit: &mut DrawVisit<'_>) {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with(0x10d0980000);
+    // A uniform AA mask decodes; the refusal below is a decode refusal of the same registers.
+    set(&mut regs, 0x28C38, u32::MAX);
+    let sel = ColorSelect::of(&regs, 1);
+    let modes = crate::gpu::offer_modes::current();
+    let cases = [
+        (targets::decode_with(&regs, sel, modes), true),
+        (Err(targets::refusal::TARGET_SIZE), false),
+    ];
+    for (scenario, input) in [
+        ("assumed_input", premise("draw registers and decoded targets supplied", "native draw state decode")),
+        ("varied_operand", varied("decoded draw register domain", "decoded_registers", "register decode")),
+    ] {
+        for (decoded, accepted) in cases.iter().cloned() {
+            let mut evaluation = fixture(visit, DRAW_STATE_DESCENDANTS, scenario, "decoded_registers", input.clone());
+            assert_eq!(admit_draw_state(&mut evaluation, decoded).is_ok(), accepted);
+        }
+    }
+}
+
+fn table_extents(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    let cases: [(&str, Result<usize, &'static str>, Result<(), &'static str>); 3] = [
+        ("length_refused", Err(refusal::BINDING_MISMATCH), Ok(())),
+        ("gate_refused", Ok(4), Err(crate::gpu::native_frame::bindless::TABLE_OVER_LIMIT)),
+        ("admitted", Ok(4), Ok(())),
+    ];
+    for (class, extent, gate) in cases {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.image_table_extent", 0, Some(class)).unwrap();
+        let admitted = admit_table_extent(&mut evaluation, extent, |_| gate);
+        assert_eq!(admitted.is_ok(), class == "admitted", "{class}");
+    }
+    let reads = [(crate::mem::GUEST_BASE, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, TABLE_EXTENT, stage_name, &reads));
+            for (class, extent, gate) in cases {
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, TABLE_EXTENT, survey::STAGE_TABLE_SHAPE, stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                assert_eq!(admit_table_extent(&mut evaluation, extent, |_| gate).is_ok(), class == "admitted");
+            }
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+}
+
+/// The stage's descriptor bytes were written by an executed command of the
+/// frame: the decision is made under the ordered writer log's answer.
+fn ordered_items(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    let mut io = stage();
+    let reads = [(crate::mem::GUEST_BASE, 32), (crate::mem::GUEST_BASE + 32, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, RESOURCE_DESCENDANTS, stage_name, &reads));
+            for (address_mode, batched, compare) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+                io.address_mode = address_mode;
+                io.batched = batched;
+                io.bindings = if compare {
+                    vec![tr::Binding { binding: 1, kind: BindingKind::CompareSampler(0) }]
+                } else {
+                    vec![tr::Binding { binding: 0, kind: BindingKind::SgprData }]
+                };
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, RESOURCE_DESCENDANTS, DrawRule::new("draw.stage.resource_descendants", "-", "fixture"),
+                    stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                let actual = io.admit_stage_items(&mut evaluation);
+                assert_eq!(actual.is_ok(), !(address_mode || batched || compare));
+            }
+            io.address_mode = false;
+            io.batched = false;
+            io.bindings = vec![tr::Binding { binding: 1, kind: BindingKind::Debug }];
+            let mut evaluation = stage_t::ordered_resource_from(
+                visit, view, RESOURCE_DESCENDANTS, DrawRule::new("draw.stage.resource_descendants", "-", "fixture"),
+                stage_name, &reads,
+            ).expect("an executed writer of the stage's descriptor bytes");
+            assert!(io.admit_stage_items(&mut evaluation).is_err());
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
 }
 
 fn samplers(visit: &mut DrawVisit<'_>) {
@@ -932,6 +1094,11 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     programs(&mut visit);
     descriptors(&mut visit);
     items(&mut visit);
+    ordered_items(&mut visit);
+    empty_buffers(&mut visit);
+    storage_stages(&mut visit);
+    table_extents(&mut visit);
+    draw_states(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

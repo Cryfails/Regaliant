@@ -200,30 +200,6 @@ fn depth_coverage() -> rdna::seal::WitnessBatch {
     scope.take_sealed()
 }
 
-#[test]
-fn indirect_gpu_writer_refusal_never_emits_a_witness() {
-    let mut scope = Scope::seal_fixture();
-    let at = At { seq: AT.seq + 1, ..AT };
-    let range = GuestRange { base: crate::mem::GUEST_BASE, len: 20 };
-    for (indexed, slotted) in [(false, false), (false, true), (true, false), (true, true)] {
-        let at = At { seq: at.seq + u64::from(indexed) * 2 + u64::from(slotted), ..at };
-        report_indirect_writer_gap(&mut DrawVisit { at, scope: &mut scope }, range, slotted, indexed);
-        for (id, needed) in [
-            ("draw.indirect.record_vertex_word", true),
-            ("draw.indirect.record_instance_word", !slotted),
-            ("draw.indirect.record_index_end", indexed),
-        ] {
-            let reported = test_checks(&scope, at, id);
-            if needed {
-                assert_eq!(reported, [(0, Outcome::Unresolved("indirect_argument_gpu_writer_unrecorded"), Some(range.base))]);
-            } else {
-                assert!(reported.is_empty());
-            }
-        }
-    }
-    assert_eq!(scope.take_sealed().events().count(), 0);
-}
-
 pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
     vgt::ANY_COUNTED.iter().map(|&(addr, _, name)| RetiredProof {
         row: vgt::census_row(name),

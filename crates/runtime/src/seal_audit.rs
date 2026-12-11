@@ -207,6 +207,12 @@ fn provenance_valid(input: &Input) -> bool {
                 && *run == input.run
                 && writer.command < input.occurrence.command
         }
+        Provenance::OrderedWriters { frame, read_position, operands } => {
+            *frame != 0 && !operands.is_empty() && operands.iter().all(|operand| {
+                operand.bytes.start < operand.bytes.end && operand.run == input.run
+                    && operand.writer.generation == *frame && operand.writer.version < *read_position
+            })
+        }
         Provenance::Varied {
             domain,
             representative,

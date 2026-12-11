@@ -1882,6 +1882,44 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
+type FaceInput<'a> = (&'a Regs, &'a Targets, &'a DsFacts, ColorSelect, bool, &'a StagePair);
+type FaceState = Result<(EmitState, Option<EmitState>), &'static str>;
+
+#[inline]
+fn draw_face_state_predicate<P: rdna::seal::EvaluationPolicy, const OBSERVE: bool>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, input: FaceInput<'_>, shadow: Option<&mut DrawVisit<'_>>,
+) -> FaceState {
+    let state = decode_draw_faces::<OBSERVE>(input, shadow);
+    match state {
+        state @ Ok(_) => rdna::decide!(P, evaluation, "draw.state.decoded.admitted", state),
+        state @ Err(_) => rdna::decide!(P, evaluation, "draw.state.decoded.refused", state),
+    }
+}
+
+#[inline]
+fn take_draw_face_state<P: rdna::seal::EvaluationPolicy, const OBSERVE: bool>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, input: FaceInput<'_>, shadow: Option<&mut DrawVisit<'_>>,
+) -> FaceState {
+    let state = draw_face_state_predicate::<P, OBSERVE>(evaluation, input, shadow);
+    rdna::consume_decision!(P, evaluation, "draw.state.decoded.consume", state)
+}
+
+#[inline]
+fn decode_draw_faces<const OBSERVE: bool>(input: FaceInput<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> FaceState {
+    use super::drawstate as ds;
+    let (regs, tgt, facts, sel, indexed, pair) = input;
+    let mode = targets::ctx(regs, 0x28814);
+    if ds::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
+        let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::FRONT_FACES_ONLY), shadow.as_deref_mut())?;
+        let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::BACK_FACES_ONLY), shadow.as_deref_mut())?;
+        if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && ds::faces_commute(&front) {
+            return Ok((front, Some(back)));
+        }
+    }
+    let state = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, None, shadow)?;
+    Ok((state, None))
+}
+
 const LOGIC_BLEND_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
 
 const VIEWPORT_CLASSES: [&str; 16] = [
@@ -2446,12 +2484,18 @@ impl StageIo {
         }
     }
 
+    /// Which decision the table's extent takes, as the class of its executed-run evaluation.
+    fn table_extent_class(&self, res: usize) -> &'static str {
+        match self.table_extent_len(res) {
+            Err(_) => "length_refused",
+            Ok(len) if super::bindless::table_gate(len as u64).is_err() => "gate_refused",
+            Ok(_) => "admitted",
+        }
+    }
+
     #[inline]
     fn table_extent_admission<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<usize, &'static str>> {
-        let result = self.table_extent_len(res).and_then(|len| {
-            super::bindless::table_gate(len as u64)?;
-            Ok(len)
-        });
+        let result = admit_table_extent(&mut rdna::seal::Evaluation::off(), self.table_extent_len(res), super::bindless::table_gate);
         ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::table_extent_admission", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
@@ -4012,6 +4056,51 @@ enum EmptyBuffer {
     Descriptor,
 }
 
+/// The entry count of an image table, admitted by the device's table gate.
+#[inline]
+fn table_extent_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: Result<usize, &'static str>,
+    gate: impl FnOnce(u64) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
+    match extent {
+        Err(name) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.length_refused", Err(name)),
+        Ok(len) => match gate(len as u64) {
+            Err(name) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.gate_refused", Err(name)),
+            Ok(()) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.admitted", Ok(len)),
+        },
+    }
+}
+
+#[inline]
+fn admit_table_extent<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: Result<usize, &'static str>,
+    gate: impl FnOnce(u64) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
+    let result = table_extent_predicate(evaluation, extent, gate);
+    rdna::consume_decision!(P, evaluation, "draw.stage.image_table_extent.consume", result)
+}
+
+#[inline]
+fn empty_buffer_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, address: bool, null_descriptors: bool,
+) -> Result<EmptyBuffer, &'static str> {
+    if address {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.address", Ok(EmptyBuffer::Address))
+    } else if null_descriptors {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.descriptor", Ok(EmptyBuffer::Descriptor))
+    } else {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.refused", Err(refusal::BUFFER_EMPTY))
+    }
+}
+
+#[inline]
+fn admit_empty_buffer<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, address: bool, null_descriptors: bool,
+) -> Result<EmptyBuffer, &'static str> {
+    let result = empty_buffer_predicate(evaluation, address, null_descriptors);
+    rdna::consume_decision!(P, evaluation, "draw.stage.empty_buffer.consume", result)
+}
+
 pub(super) struct ProductionCheck<T> {
     pub(super) value: T,
     pub(super) branch: Option<DrawBranch>,
@@ -4678,10 +4767,28 @@ pub(super) fn resolve_extent_admission<P: rdna::seal::EvaluationPolicy>(
 }
 
 #[inline]
+fn draw_state_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    match decoded {
+        Ok(state) => rdna::decide!(P, evaluation, "draw.stage.draw_state_descendants.decoded", Ok(state)),
+        Err(name) => rdna::decide!(P, evaluation, "draw.stage.draw_state_descendants.refused", Err(name)),
+    }
+}
+
+#[inline]
+fn admit_draw_state<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    let result = draw_state_predicate(evaluation, decoded);
+    rdna::consume_decision!(P, evaluation, "draw.stage.draw_state_descendants.consume", result)
+}
+
+#[inline]
 fn draw_target_state<const OBSERVE: bool>(
     regs: &Regs, selection: ColorSelect, modes: &crate::gpu::offer_modes::Modes,
 ) -> ProductionCheck<Result<(Targets, DsFacts), &'static str>> {
-    let result = targets::decode_with(regs, selection, modes);
+    let result = admit_draw_state(&mut rdna::seal::Evaluation::off(), targets::decode_with(regs, selection, modes));
     ProductionCheck::new::<OBSERVE>("draw.rs::draw_target_state", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
@@ -5015,9 +5122,29 @@ fn storage_stage_supported(stage: GfxStage) -> bool {
     storage_stage_supported_check::<false>(stage).value
 }
 
+/// A storage image is written by the stage's code: the vertex stage cannot (the pixel stage can).
+#[inline]
+fn storage_stage_guard<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stage: GfxStage,
+) -> bool {
+    if stage == GfxStage::Vertex {
+        rdna::decide!(P, evaluation, "draw.stage.image_storage_stage.vertex_refused", false)
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn admit_storage_stage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stage: GfxStage,
+) -> bool {
+    let supported = storage_stage_guard(evaluation, stage);
+    rdna::consume_decision!(P, evaluation, "draw.stage.image_storage_stage.consume", supported)
+}
+
 #[inline]
 fn storage_stage_supported_check<const OBSERVE: bool>(stage: GfxStage) -> ProductionCheck<bool> {
-    let value = stage != GfxStage::Vertex;
+    let value = admit_storage_stage(&mut rdna::seal::Evaluation::off(), stage);
     ProductionCheck::new::<OBSERVE>("draw.rs::storage_stage_supported_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::STORAGE_IMAGE_VERTEX) }
     })
@@ -6190,17 +6317,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         false
     }
 
+    #[inline]
+    fn admit_empty_item<Q: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, Q>, item: Item,
+    ) -> Result<EmptyBuffer, &'static str> {
+        admit_empty_buffer(evaluation, matches!(item, Item::Address { .. }), self.dev.null_descriptors())
+    }
+
     /// Empty buffer address items use the zero-page path. Descriptor items
     /// need the device's null-descriptor offer.
     #[inline]
     fn empty_buffer<const OBSERVE: bool>(&self, item: Item) -> DrawDecision<EmptyBuffer> {
-        let result = if matches!(item, Item::Address { .. }) {
-            Ok(EmptyBuffer::Address)
-        } else if self.dev.null_descriptors() {
-            Ok(EmptyBuffer::Descriptor)
-        } else {
-            Err(refusal::BUFFER_EMPTY)
-        };
+        let result = self.admit_empty_item(&mut rdna::seal::Evaluation::off(), item);
         DrawDecision::new::<OBSERVE>(DrawGate::EmptyBuffer, result)
     }
 
@@ -6649,9 +6777,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(Vec::new());
         }
         let run_all = cx.unrun.run_all();
-        if OBSERVE && let Some(visit) = &mut shadow && cx.io.arena.gpu_written(args.range) {
-            report_indirect_writer_gap(visit, args.range, slotted, index.is_some());
-        }
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
         // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
         // the device as the arena holds them, and the draw is tainted.
@@ -7275,18 +7400,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw whose two faces have different state (`drawstate::faces_differ`) is two draws of the same command, one for each
         // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
-        let mode = targets::ctx(regs, 0x28814);
-        let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-            let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY), shadow.as_deref_mut())?;
-            let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY), shadow.as_deref_mut())?;
-            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front) {
-                (front, Some(back))
-            } else {
-                (state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), None, shadow.as_deref_mut())?, None)
-            }
+        let face_input = (regs, tgt, facts, sel, issue.indexed(), pair);
+        let (state, back) = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+            visit.with_target_evaluation(
+                survey_seal::STATE_DECODED, "observed", "decoded_targets",
+                rdna::seal::Provenance::Exact { facts: "native target state and the draw's proved fixed-function registers" },
+                0, 0, face_input,
+                |evaluation, visit, input| take_draw_face_state::<_, OBSERVE>(evaluation, input, Some(visit)),
+                |visit, input| take_draw_face_state::<_, OBSERVE>(&mut rdna::seal::Evaluation::off(), input, Some(visit)),
+            )
         } else {
-            (state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), None, shadow.as_deref_mut())?, None)
-        };
+            take_draw_face_state::<_, false>(&mut rdna::seal::Evaluation::off(), face_input, None)
+        }?;
         let scissors_empty = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.scissors", 0, None))
         {
@@ -7510,10 +7635,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 pixel_storage_admission::<false>(regs, tgt, program.ps_early_tests, Some(order)).value?;
             }
         }
-        if !storage_stage_supported(GfxStage::Vertex)
-            && (v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex))
-        {
-            return Err(refusal::STORAGE_IMAGE_VERTEX);
+        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
+            let supported = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.stage.image_storage_stage", 0, Some("vertex_resource"))
+            }) {
+                admit_storage_stage(&mut evaluation, GfxStage::Vertex)
+            } else {
+                storage_stage_supported(GfxStage::Vertex)
+            };
+            // The vertex stage's descriptor words, asked of the ordered writer log when an executed command wrote them.
+            if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::STORAGE_STAGE, survey::STAGE_STORAGE_STAGE, "vertex", &pair.vertex.reads)
+            {
+                let _ = admit_storage_stage(&mut ordered, GfxStage::Vertex);
+            }
+            if !supported {
+                return Err(refusal::STORAGE_IMAGE_VERTEX);
+            }
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
         let mut needs: Vec<UseKey> = Vec::new();
@@ -7878,7 +8016,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let fixed_dwords = data.len();
             if program.bindless {
                 for (res, layout) in io.table_layouts.iter().enumerate().filter_map(|(res, layout)| layout.map(|layout| (res, layout))) {
-                    let len = io.table_extent_admission::<false>(res).value?;
+                    let len = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation("draw.stage.image_table_extent", res as u64, Some(io.table_extent_class(res)))
+                    }) {
+                        admit_table_extent(&mut evaluation, io.table_extent_len(res), super::bindless::table_gate)
+                    } else {
+                        io.table_extent_admission::<false>(res).value
+                    };
+                    // The table's descriptor words, asked of the ordered writer log when an executed command wrote them.
+                    if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                        && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::TABLE_EXTENT, survey::STAGE_TABLE_SHAPE, if si == 0 { "vertex" } else { "pixel" }, &io.reads)
+                    {
+                        let _ = admit_table_extent(&mut ordered, io.table_extent_len(res), super::bindless::table_gate);
+                    }
+                    let len = len?;
                     layout.reserve(&mut data, len);
                 }
             }
@@ -8347,6 +8498,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // The records of an indirect draw: copied into the engine's ring, where the draw reads them (below).
         let mut indirect_at: Option<(vk::Buffer, u64, u64)> = None;
+        let mut diagnostic_args = None;
         if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word } = issue {
             let slotted = indirect_slot(pair, *start_loc)?;
             let record = record_bytes(*indexed);
@@ -8380,6 +8532,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 limits: [0; 3],
                 local: [1; 3],
             };
+            if W::ENABLED && OBSERVE && shadow.is_some() {
+                let arena = cx.io.arena;
+                let current = |p: &Place| arena.save_hole(p.range).is_none() && !arena.gpu_image_dirty(p.range);
+                let device_bytes = arena.gpu_written(args.range)
+                    || count_word.as_ref().is_some_and(|p| arena.gpu_written(p.range));
+                if device_bytes && current(args) && count_word.as_ref().is_none_or(current) {
+                    diagnostic_args = Some((args.range.base, count_word.as_ref().map(|p| p.range.base), a.clone(),
+                        wifdraw::indirect::Sources { records: args.buf, count: count_word.as_ref().map(|p| (p.range.base, p.buf)) }));
+                }
+            }
             jobs.push(Job::args(a, (buffer, offset + 16)));
             indirect_at = Some((buffer, offset, 16));
         }
@@ -8470,6 +8632,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:device_resolve_record");
             }
             cx.io.rec.read_unbounded();
+            // The same source just entered the native resolver. Capture only
+            // on its existing command buffer, outside dynamic rendering.
+            if W::ENABLED && OBSERVE && let Some((base, count_base, job, sources)) = diagnostic_args
+                && let Some(visit) = shadow.as_deref_mut()
+            {
+                if !self.group.as_ref().is_some_and(|group| group.rendering)
+                    && let Some(writers) = cx.io.rec.writer_log()
+                        .and_then(|log| log.read_view(cx.unrun.what_if_replay_book()))
+                {
+                    wifdraw::indirect::record(visit, cx.io.rec, job, sources, writers);
+                } else {
+                    wifdraw::indirect::unavailable(visit, count_base.unwrap_or(base));
+                }
+            }
             if uses {
                 if W::ENABLED {
                     resolve::note_writer_prefix(cx, at, c.opcode, evidence.as_deref());
@@ -8868,7 +9044,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2). Read by address its entry is the zero page's and
                         // there is nothing to place; any other form binds the null descriptor (`null_buffer`) where the device has one.
                         let placed = if r.len == 0 {
-                            match self.empty_buffer::<false>(*item).result? {
+                            let address = matches!(*item, Item::Address { .. });
+                            let null = self.dev.null_descriptors();
+                            let empty = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                                visit.exact_guard_evaluation("draw.stage.empty_buffer", u64::from(null), Some(
+                                    if address { "address_item" } else if null { "descriptor_null_offered" } else { "descriptor_null_unoffered" }))
+                            }) {
+                                admit_empty_buffer(&mut evaluation, address, null)
+                            } else {
+                                self.empty_buffer::<false>(*item).result
+                            };
+                            // The descriptor words this stage read, asked of the ordered writer log when an executed command wrote them.
+                            if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                                && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::EMPTY_BUFFER, survey::STAGE_EMPTY_BUFFER, stage, &io.reads)
+                            {
+                                let _ = admit_empty_buffer(&mut ordered, address, null);
+                            }
+                            match empty? {
                                 EmptyBuffer::Address => continue,
                                 EmptyBuffer::Descriptor => null_buffer(),
                             }
@@ -9366,7 +9558,7 @@ pub(super) fn place_buffer_evaluated<P: rdna::seal::EvaluationPolicy>(
 
 use super::issue::allwhy;
 use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
-use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, TEXTURE_WRITER_TAINT, TEXTURE_WRITER_VIEW, UNKNOWN_WRITER_READ, WriterRead, Visit as DrawVisit, decide};
+use allwhy::what_if::wifdraw::{self, DecisionForm, DrawRule, Edge, TEXTURE_WRITER_TAINT, TEXTURE_WRITER_VIEW, UNKNOWN_WRITER_READ, WriterRead, Visit as DrawVisit, decide};
 
 const UNBOUNDED_DRAW_WRITER_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     family: "wifdraw", owner: "draw.rs::draw_with", check: "draw.refused_writer_unbounded_destination",
@@ -9417,23 +9609,6 @@ fn note_writer_coverage<const REPORT: bool>(
         return;
     }
     apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown);
-}
-
-fn report_indirect_writer_gap(visit: &mut DrawVisit<'_>, range: GuestRange, slotted: bool, indexed: bool) {
-    use allwhy::what_if::{Outcome, wifdraw::DrawRule};
-    // WriterIndex's input is the refused-writer log. An overlap in it
-    // cannot attribute the GPU-resident version to a recorded writer.
-    let unavailable = Outcome::Unresolved("indirect_argument_gpu_writer_unrecorded");
-    const SOURCE: &str = "AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body";
-    for (needed, id, refusal) in [
-        (true, "draw.indirect.record_vertex_word", refusal::INDIRECT_BASE_VERTEX),
-        (!slotted, "draw.indirect.record_instance_word", refusal::INDIRECT_START_INSTANCE),
-        (indexed, "draw.indirect.record_index_end", refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER),
-    ] {
-        if needed {
-            visit.check(DrawRule::new(id, refusal, SOURCE), 0, unavailable, Some(range.base));
-        }
-    }
 }
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {

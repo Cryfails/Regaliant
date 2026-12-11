@@ -540,6 +540,7 @@ pub(crate) struct Scope {
     transfer_unavailable: Option<&'static str>,
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
+    draw_snapshots: Vec<wifdraw::indirect::Snapshot>,
     pub(in crate::gpu::native_frame) shader_probe: table_readback::Probe,
     cp_completion: Vec<(At, usize)>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
@@ -1023,6 +1024,9 @@ impl Scope {
                 self.events.insert(format!("table_selection_packet_unattributed q{queue} #{seq}"));
             }
         }
+        for snapshot in std::mem::take(&mut self.draw_snapshots) {
+            snapshot.finish(self);
+        }
         for snap in std::mem::take(&mut self.snapshots) {
             let Some(words) = self.transfer.as_ref().and_then(|b| b.words_after_fence(snap.slot)) else {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
@@ -1091,7 +1095,12 @@ impl Scope {
         &mut self, at: At, range: GuestRange, facts: Indirect, source: Result<BufRef, &'static str>, recorder: &dyn Recorder,
         writers: Option<super::WriterView>,
     ) -> Result<(), &'static str> {
-        let src = source?;
+        let slot = self.record_argument_transfer(source?, recorder)?;
+        self.snapshots.push(Snapshot { at, range, facts, slot, writers });
+        Ok(())
+    }
+
+    fn record_argument_transfer(&mut self, src: BufRef, recorder: &dyn Recorder) -> Result<usize, &'static str> {
         let cmd = recorder.what_if_transfer_cmd().ok_or("snapshot_recorder_unavailable")?;
         let recording = recorder.recording();
         let slot = self.transfer_budget.reserve(recording)?;
@@ -1109,8 +1118,7 @@ impl Scope {
         }
         self.transfer.as_ref().expect("allocated snapshot buffer").record(cmd, src, slot);
         self.transfer_budget.recorded();
-        self.snapshots.push(Snapshot { at, range, facts, slot, writers });
-        Ok(())
+        Ok(slot)
     }
 
     pub(crate) fn check(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>) {

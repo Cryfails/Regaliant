@@ -40,8 +40,8 @@ pub(super) fn packet_extent(dwords: Option<u64>, bytes: u64) -> PacketExtent {
     adopt_extent(&mut evaluation, dwords, bytes)
 }
 
-pub(super) fn observe(batch: &mut WitnessBatch, run: Run, at: At, dwords: Option<u64>, bytes: u64) -> PacketExtent {
-    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
+pub(super) fn observe(batch: &mut WitnessBatch, run: Run, at: At, dwords: Option<u64>, bytes: u64, include_counted: bool) -> PacketExtent {
+    let input = Input {
         row: ROW,
         scenario: "recorded_packet",
         class: "command_extent",
@@ -50,6 +50,18 @@ pub(super) fn observe(batch: &mut WitnessBatch, run: Run, at: At, dwords: Option
         provenance: Provenance::Exact { facts: "fetched PM4 header and current command-buffer end" },
         device_offer: 0,
         specialization: "native PM4 walk",
-    });
+    };
+    let related = if include_counted && dwords.is_some() {
+        [
+            ("site.7a3a3b84a51a.1", "native reader knows the counted packet's extent"),
+            ("site.8281ea86ed55.6", "reached reader or stage decision under the named prerequisites"),
+        ].into_iter().map(|(check, prerequisite)| Input {
+            row: RowKey { check, prerequisite, ..ROW },
+            ..input.clone()
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let mut evaluation = Evaluation::<On>::begin(batch, || input).with_related_inputs(related);
     adopt_extent(&mut evaluation, dwords, bytes)
 }

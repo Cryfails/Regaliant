@@ -284,13 +284,15 @@ pub(crate) fn record_reader(
 ) {
     let (check, outcome, operand, reason) = visit.evidence();
     record(scope, at, check, 0, outcome, Some(operand), reason);
-    scope
-        .checks
-        .get_mut(&at)
-        .unwrap()
-        .last_mut()
-        .unwrap()
-        .translation_native = Some(super::TranslationPredicate::Reader(visit));
+    if !crate::gpu::native_frame::reader::fixtrreadb::is_reader_shadow(check) {
+        scope
+            .checks
+            .get_mut(&at)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .translation_native = Some(super::TranslationPredicate::Reader(visit));
+    }
     if let Check::Site(site) = check
         && let Some(proof) = super::wiftrans_stage::missing_reader_proof(site, outcome)
     {
@@ -353,9 +355,9 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
 pub(super) fn report_sealed(batch: &rdna::seal::WitnessBatch, text: &mut String) {
     for (event, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wiftrans") {
         let _ = writeln!(text,
-            "shader_seal check={} branch={} outcome={:?} class={} kind={} command={} version={} generation={:#x} offer={:#x} sequence={}",
+            "shader_seal check={} branch={} outcome={:?} class={} kind={} command={} version={} generation={:#x} offer={:#x} sequence={} scenario={}",
             input.row.check, event.branch(), event.outcome(), input.class, input.provenance.kind().code(),
-            input.occurrence.command, input.occurrence.version, input.occurrence.generation, input.device_offer, sequence);
+            input.occurrence.command, input.occurrence.version, input.occurrence.generation, input.device_offer, sequence, input.scenario);
     }
 }
 
@@ -628,6 +630,10 @@ pub(super) mod tests {
 
         fn with_what_if_reader_batch(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
             evaluate(&mut self.0.lock().unwrap().sealed, rdna::seal::Run::Fixture);
+        }
+
+        fn with_what_if_reader_seal(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+            self.with_what_if_reader_batch(evaluate);
         }
     }
 
@@ -1211,8 +1217,8 @@ pub(super) mod tests {
         assert!(outcome(&report, sites::WALK_VIEW_ROUTE).contains("taken=true"));
         assert!(outcome(&report, sites::WALK_VIEW_INDEX).contains("outcome=DEPENDS"));
         assert!(report.lines().any(|line| {
-            line.starts_with(&format!("check={} ", sites::WALK_VIEW_INDEX.id))
-                && line.contains("native_predicate=true")
+            line.starts_with(&format!("shader_seal check={} ", sites::WALK_VIEW_INDEX.id))
+                && line.contains("branch=translation.reader.payload_index.in_range outcome=Pass")
         }));
         assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=false"));
         assert!(outcome(&report, sites::WALK_FLOW).contains("outcome=DISPOSITION route=next_packet"));

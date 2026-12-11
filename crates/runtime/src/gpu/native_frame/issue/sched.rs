@@ -1173,11 +1173,29 @@ fn is_dispatch(opcode: u32) -> bool {
 
 /// The reader's command hook sends draws to the draw consumer. The compute book sends
 /// dispatches and their refusals to DispatchAdapter.
-struct Hook<D: ReplayDiagnostics, P: PicturePolicy> {
-    sh: Arc<Shared<D, P>>,
+struct ReaderSeal {
+    run: rdna::seal::Run,
+    batch: rdna::seal::WitnessBatch,
 }
 
-impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
+trait ReaderSealStorage: Send + 'static {
+    fn seal(&mut self) -> Option<&mut ReaderSeal>;
+}
+
+impl ReaderSealStorage for () {
+    fn seal(&mut self) -> Option<&mut ReaderSeal> { None }
+}
+
+impl ReaderSealStorage for Option<ReaderSeal> {
+    fn seal(&mut self) -> Option<&mut ReaderSeal> { self.as_mut() }
+}
+
+struct Hook<D: ReplayDiagnostics, P: PicturePolicy, S: ReaderSealStorage> {
+    sh: Arc<Shared<D, P>>,
+    reader_seal: S,
+}
+
+impl<D: ReplayDiagnostics, P: PicturePolicy, S: ReaderSealStorage> CommandHook for Hook<D, P, S> {
     fn what_if_packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
@@ -1256,6 +1274,20 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             if let Some(run) = scope.shader_checks.seal_run() {
                 evaluate(<rdna::seal::On as WhatIfPolicy>::seal_batch(scope), run);
             }
+        }
+    }
+
+    fn with_what_if_reader_seal(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+        if let Some(seal) = self.reader_seal.seal() {
+            evaluate(&mut seal.batch, seal.run);
+        }
+    }
+
+    fn flush_what_if_reader_seal(&mut self) {
+        if let Some(seal) = self.reader_seal.seal() && seal.batch.events().next().is_some() {
+            let mut world = self.sh.world();
+            let scope = D::what_if(&mut world.allwhy);
+            <rdna::seal::On as WhatIfPolicy>::seal_batch(scope).append(std::mem::take(&mut seal.batch));
         }
     }
 
@@ -2152,7 +2184,16 @@ fn queue_thread<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, 
     }
     rd.cpu_pages = sh.cpu_pages.clone();
     let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
-    rd.hook = Some(Box::new(Hook::<D, P> { sh: sh.clone() }));
+    rd.hook = Some(if <D::WhatIf as WhatIfPolicy>::ENABLED {
+        let reader_seal = {
+            let mut world = sh.world();
+            let scope = D::what_if(&mut world.allwhy);
+            scope.shader_checks.seal_run().map(|run| ReaderSeal { run, batch: Default::default() })
+        };
+        Box::new(Hook { sh: sh.clone(), reader_seal })
+    } else {
+        Box::new(Hook { sh: sh.clone(), reader_seal: () })
+    });
     rd.enable_compute(registry);
     if let Some(cs) = rd.cs.as_mut() {
         cs.sink = Some(Box::new(DispatchAdapter::<D, P> { sh: sh.clone() }));
@@ -2162,9 +2203,17 @@ fn queue_thread<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, 
             break;
         }
         match *item {
-            Item::Start => rd.counts.submits += 1,
+            Item::Start => {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut rd.hook {
+                    hook.flush_what_if_reader_seal();
+                }
+                rd.counts.submits += 1;
+            }
             Item::Run(a, n) => rd.run(a, n),
         }
+    }
+    if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut rd.hook {
+        hook.flush_what_if_reader_seal();
     }
     let dead = sh.baton.is_dead(qi);
     let dead_at = dead.then(|| host.last_read.load(Ordering::Relaxed));

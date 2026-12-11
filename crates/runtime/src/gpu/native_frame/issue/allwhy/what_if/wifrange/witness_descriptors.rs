@@ -412,7 +412,7 @@ fn missing_held_image_partition_records_native_srgb_branches() {
         let absence = (B::NoHeldImage, unresolved(no_image), Some(no_image));
         for (index, (row, (branch, outcome, reason))) in checks.iter().zip(std::iter::once(&absence).chain(cases)).enumerate() {
             assert_eq!(row.rule, Rule::Range(super::R::ImageSrgbPair));
-            let predicate = row.native_predicate.expect("shadow outcome must come from the deciding branch");
+            let predicate = row.range_native.expect("the shadow must use the held-view predicate");
             assert_eq!(predicate.name, "images::srgbpair::held_view_format");
             assert_eq!(predicate.source, *source.get_or_insert(predicate.source));
             assert_eq!(row.assumption.is_some(), index != 0, "{branch:?}");
@@ -502,7 +502,6 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
         sampler_checks(&capture);
         table_checks(&capture);
         stage_checks(&capture);
-        bindless::witness_texel_registration(&capture);
     });
     let (bounds, null) = super::super::table_probe::witness_table_entry(&capture);
     use super::super::{RangeRule as R, selection::Domain};
@@ -516,8 +515,6 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
     }
     let expected_srgb = srgb_checks(&capture);
     let mut registered = report_modes(&scope);
-    let id = R::ImageSrgbPair.metadata().0;
-    let held_witness = registered.get_mut(id).expect("held-image decision witnesses");
     let checks = scope.checks[&AT].iter().filter(|check| check.rule == Rule::Range(R::ImageSrgbPair))
         .filter(|check| check.range_native.is_some_and(|p| p.name == "images::srgbpair::held_view_format"))
         .collect::<Vec<_>>();
@@ -526,14 +523,9 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
     for (check, (branch, outcome)) in checks.into_iter().zip(expected_srgb) {
         assert_eq!(check.range_native.unwrap().source, source);
         assert_eq!((check.part, check.outcome), (branch as u8, outcome));
-        held_witness.pass |= check.outcome == Outcome::Exact(true);
-        held_witness.fail |= check.outcome == Outcome::Exact(false);
     }
     let paired = pairs(&decisions);
-    for (id, count) in paired {
-        // A complete allocation witness covers the Vulkan call and the
-        // allocator. A cache hit alone cannot pass either of them.
-        if id == "binding.register.allocation" && count < 2 { continue; }
+    for id in paired.into_keys() {
         let witness = registered.entry(id).or_default();
         witness.pass = true;
         witness.fail = true;

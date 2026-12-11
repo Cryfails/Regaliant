@@ -5,6 +5,7 @@ use super::*;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
 use crate::gpu::native_frame::images::Must;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Capture as RangeCapture;
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
@@ -2415,13 +2416,57 @@ fn draw_storage_range_reports_the_branch_that_controls_its_descriptor() {
 pub(in crate::gpu::native_frame) fn witness_storage_binding(
     offset: u64, len: u64, align: u64, cap: u64, watch: impl RangeWatch,
 ) -> Result<(u64, u64, u32), &'static str> {
+    witness_storage_binding_evaluated(offset, len, align, cap, watch, &mut rdna::seal::Evaluation::off())
+}
+
+pub(in crate::gpu::native_frame) fn witness_storage_binding_evaluated<P: rdna::seal::EvaluationPolicy>(
+    offset: u64, len: u64, align: u64, cap: u64, watch: impl RangeWatch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(u64, u64, u32), &'static str> {
     assert_ne!(len, 0, "zero lengths must enter through the draw's group preparation");
     let io = io(0, vec![], vec![]);
     let placed = BufRef { buffer: vk::Buffer::from_raw(4), offset, len };
     let mut data = vec![0; io.res_info + 4];
-    let (buffer, offset, range) = place_buffer(&io, 0, len, placed, align, cap, 0, u32::MAX, &mut data, watch)?;
+    let (buffer, offset, range) = place_buffer_evaluated(&io, 0, len, placed, align, cap, 0, u32::MAX, &mut data, watch, evaluation)?;
     assert_eq!(buffer, placed.buffer);
     Ok((offset, range, data[io.res_info]))
+}
+
+#[test]
+fn wifrange_abandoned_storage_window_does_not_commit() {
+    use super::allwhy::what_if::wifrange::seal_fixtures::varied;
+    use rdna::seal::{Evaluation, On, WitnessBatch};
+
+    let io = io(0, vec![], vec![]);
+    let buffer = vk::Buffer::from_raw(1);
+    let placed = BufRef { buffer, offset: 4, len: 8 };
+    let mut batch = WitnessBatch::default();
+    {
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied(
+            "range.storage.limit", "biased-range-fits", "positive placed size", "same buffer and device offer", 1,
+        ));
+        // The native window passes. A malformed SGPR block refuses before
+        // its offset and range become a storage descriptor.
+        assert_eq!(
+            place_buffer_evaluated(&io, 0, 8, placed, 256, 1 << 27, 0, u32::MAX, &mut [], (), &mut evaluation),
+            Err(refusal::BINDING_MISMATCH),
+        );
+    }
+    assert_eq!(batch.events().count(), 0);
+
+    let mut data = vec![0; io.res_info + 4];
+    {
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied(
+            "range.storage.limit", "biased-range-fits", "positive placed size", "same buffer and device offer", 2,
+        ));
+        assert_eq!(
+            place_buffer_evaluated(&io, 0, 8, placed, 256, 1 << 27, 0, u32::MAX, &mut data, (), &mut evaluation),
+            Ok((buffer, 0, 12)),
+        );
+    }
+    assert_eq!(data[io.res_info], 4);
+    assert!(batch.events().any(|(event, _, input)| {
+        event.branch() == "range.storage.limit.fits_offer" && input.occurrence.command == 2
+    }));
 }
 
 #[test]

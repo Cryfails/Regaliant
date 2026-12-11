@@ -12,6 +12,8 @@ pub(in crate::gpu::native_frame) mod witnesses;
 #[cfg(test)]
 #[path = "wifrange/witness_ranges.rs"]
 mod witness_ranges;
+#[cfg(test)]
+pub(crate) mod seal_fixtures;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
@@ -770,9 +772,6 @@ impl<'a> Capture<'a> {
         Site { predicate: self.predicate.get(), ..self.site.get() }
     }
 
-    fn record_check(&self, rule: RangeRule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>, predicate: Option<PredicateVisit>) {
-        self.push_check(rule, part, outcome, value, reason, None, predicate);
-    }
 }
 
 impl Watch for &Capture<'_> {
@@ -815,7 +814,7 @@ impl Watch for &Capture<'_> {
 
     fn range_predicate(self, visit: NativeRangeVisit) {
         let (rule, part, result, value, reason, predicate) = visit.into_parts();
-        self.record_check(rule, part, result, value, reason, Some(predicate));
+        self.push_check(rule, part, result, value, reason, None, Some(predicate));
     }
 
     fn record_predicate(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>,
@@ -827,7 +826,7 @@ impl Watch for &Capture<'_> {
             PredicateVisit::Branch { id, edge } | PredicateVisit::StorageBinding { id, edge } => PredicateVisit::Probe { id, edge },
             other => other,
         };
-        self.record_check(rule, part, result, value, reason, Some(predicate));
+        self.push_check(rule, part, result, value, reason, None, Some(predicate));
     }
 
     fn record_location(self, predicate: NativePredicate, rule: RangeRule, part: u8, result: Outcome,

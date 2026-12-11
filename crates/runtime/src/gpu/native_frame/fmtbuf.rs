@@ -367,13 +367,21 @@ pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
 /// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
 /// (`buffer_add_tid_raw_units`).
 pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
+    swizzled_bytes_evaluated(v, reach, wave, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn swizzled_bytes_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
     v_sharp_fields(v)?;
     let sw = v.swizzle_en();
     if sw && v.stride % 4 != 0 {
-        return Err(refusal::SWIZZLED_STRIDE);
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.unaligned_stride", Err(refusal::SWIZZLED_STRIDE));
     }
     if !sw && v.add_tid && v.oob_select == 3 {
-        return Err(refusal::ADD_TID_RAW_UNITS);
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.add_tid_raw", Err(refusal::ADD_TID_RAW_UNITS));
     }
     let is = 8u64 << ((v.raw[3] >> 21) & 3);
     let (stride, nr) = (u64::from(v.stride), u64::from(v.num_records));
@@ -387,33 +395,40 @@ pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wav
         }
     };
     if nr == 0 {
-        return Ok(Some(0));
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_records", Ok(Some(0)));
     }
     match v.oob_select {
         0 => {
             if stride == 0 {
-                return Ok(Some(0));
+                return rdna::decide!(P, evaluation, "descriptor.byte_extent.zero_structured_stride", Ok(Some(0)));
             }
             let imax = reach.map_or(nr - 1, |r| (u64::from(r.index) + tid).min(nr - 1));
             let vmax = reach.map_or(stride + 15, |r| u64::from(r.voffset).min(stride + 15));
-            Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset)))))
+            rdna::decide!(P, evaluation, "descriptor.byte_extent.structured_bounds",
+                Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset))))))
         }
-        1 | 2 => Ok(reach.map(|r| {
-            let imax = u64::from(r.index) + tid;
-            let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
-            end(imax, u64::from(r.voffset), u64::from(r.soffset))
-        })),
+        1 | 2 => match reach {
+            Some(r) => {
+                let imax = u64::from(r.index) + tid;
+                let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.index_bounds_with_reach",
+                    Ok(Some(end(imax, u64::from(r.voffset), u64::from(r.soffset)))))
+            }
+            None => rdna::decide!(P, evaluation, "descriptor.byte_extent.index_bounds_without_reach", Ok(None)),
+        },
         _ => {
-            let Some(r) = reach else { return Err(refusal::SWIZZLED_BOUNDS_UNDECIDED) };
+            let Some(r) = reach else {
+                return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_raw_reach", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+            };
             let (imax, vmax, soff) = (u64::from(r.index) + tid, u64::from(r.voffset), u64::from(r.soffset));
             let phys = end(imax, vmax, soff);
             // The ISA's rule, and Mesa's: both must call every access in range.
             let isa = if sw && stride != 0 { imax < nr && vmax <= stride } else { vmax + soff <= nr };
             let mesa = if sw { phys <= nr } else { vmax <= nr };
             if isa && mesa {
-                Ok(Some(phys))
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_agree", Ok(Some(phys)))
             } else {
-                Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_refuse", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED))
             }
         }
     }

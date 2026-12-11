@@ -7336,6 +7336,16 @@ fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
     watch: impl RangeWatch,
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
+    place_buffer_evaluated(io, res, size, placed, align, max, stride, limit, data, watch,
+        &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn place_buffer_evaluated<P: rdna::seal::EvaluationPolicy>(
+    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
+    watch: impl RangeWatch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(vk::Buffer, u64, u64), &'static str> {
     // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
     if is_null_buffer(&placed) {
         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
@@ -7343,11 +7353,11 @@ fn place_buffer(
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
     }
     let window = super::ranges::StorageWindowVisits::new(watch);
-    let (off, range, bias) = match super::ranges::storage_window_with(placed.offset, size, align, max, &window) {
+    let (off, range, bias) = match super::ranges::storage_window_decision(placed.offset, size, align, max, &window, evaluation) {
         Ok(window) => window,
         Err(name) => {
             window.binding_decision();
-            return Err(name);
+            return super::ranges::adopt_storage_window(evaluation, Err(name));
         }
     };
     let bytes = u32::try_from(size).map_err(|_| "buffer_over_shader_range")?;
@@ -7355,7 +7365,7 @@ fn place_buffer(
     let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
     block.copy_from_slice(&[bias, stride, bytes, limit]);
     window.binding_decision();
-    Ok((placed.buffer, off, range))
+    super::ranges::adopt_storage_window(evaluation, Ok((placed.buffer, off, range)))
 }
 
 use super::issue::allwhy;

@@ -37,6 +37,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use crate::gpu::vk::ctx;
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
 use std::collections::{BTreeSet, HashMap};
@@ -911,16 +912,72 @@ fn table_gate_of_with(
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) -> Result<(), &'static str> {
     use super::issue::allwhy::what_if::wifrange::RangeRule as R;
-    let [nonuniform, update, fits_images, fits_samplers] = table_requirements(f, images, samplers);
-    let result = if !nonuniform || !update {
-        Err(NONUNIFORM_MISSING)
-    } else if !fits_images || !fits_samplers {
-        Err(TABLE_OVER_LIMIT)
-    } else {
-        Ok(())
-    };
+    let result = table_gate_evaluated(f, images, samplers, &mut Evaluation::off());
     super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
     result
+}
+
+#[inline(always)]
+pub(super) fn table_gate_evaluated<P: EvaluationPolicy>(
+    offer: &TableFacts, images: u64, samplers: u64, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let result = decide_table_gate(offer, images, samplers, evaluation);
+    rdna::consume_decision!(P, evaluation, "table.offer.use", result)
+}
+
+#[inline(always)]
+fn decide_table_gate<P: EvaluationPolicy>(
+    offer: &TableFacts, images: u64, samplers: u64, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    if !table_nonuniform(offer, evaluation) {
+        return rdna::decide!(P, evaluation, "table.read.offer.no_nonuniform", Err(NONUNIFORM_MISSING));
+    }
+    if !table_update(offer, evaluation) {
+        return rdna::decide!(P, evaluation, "table.read.offer.no_update", Err(NONUNIFORM_MISSING));
+    }
+    if !table_images_fit(offer, images, evaluation) {
+        return rdna::decide!(P, evaluation, "table.read.offer.too_many_images", Err(TABLE_OVER_LIMIT));
+    }
+    if !table_samplers_fit(offer, samplers, evaluation) {
+        return Err(TABLE_OVER_LIMIT);
+    }
+    rdna::decide!(P, evaluation, "table.read.offer.admitted", Ok(()))
+}
+
+#[inline(always)]
+fn table_nonuniform<P: EvaluationPolicy>(offer: &TableFacts, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if offer.nonuniform_sampled {
+        rdna::decide!(P, evaluation, "table.offer.nonuniform.offered", true)
+    } else {
+        rdna::decide!(P, evaluation, "table.offer.nonuniform.withheld", false)
+    }
+}
+
+#[inline(always)]
+fn table_update<P: EvaluationPolicy>(offer: &TableFacts, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if offer.update_after_bind_sampled {
+        rdna::decide!(P, evaluation, "table.offer.update.offered", true)
+    } else {
+        rdna::decide!(P, evaluation, "table.offer.update.withheld", false)
+    }
+}
+
+#[inline(always)]
+fn table_images_fit<P: EvaluationPolicy>(offer: &TableFacts, images: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if images <= u64::from(offer.max_sampled) {
+        rdna::decide!(P, evaluation, "table.offer.sampled_limit.fits", true)
+    } else {
+        rdna::decide!(P, evaluation, "table.offer.sampled_limit.exceeds", false)
+    }
+}
+
+#[inline(always)]
+fn table_samplers_fit<P: EvaluationPolicy>(offer: &TableFacts, samplers: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if samplers <= u64::from(offer.max_samplers) {
+        rdna::decide!(P, evaluation, "table.offer.sampler_limit.fits", true)
+    } else {
+        rdna::decide!(P, evaluation, "table.offer.sampler_limit.exceeds", false)
+    }
 }
 
 #[cfg(test)]
@@ -939,10 +996,10 @@ pub(super) fn with_test_table_facts<R>(facts: TableFacts, run: impl FnOnce() -> 
 }
 
 fn table_requirements(offer: &TableFacts, images: u64, samplers: u64) -> [bool; 4] {
-    [descriptor_branch!(TableNonuniform, offer.nonuniform_sampled),
-        descriptor_branch!(TableUpdate, offer.update_after_bind_sampled),
-        descriptor_branch!(TableImageLimit, images <= u64::from(offer.max_sampled)),
-        descriptor_branch!(TableSamplerLimit, samplers <= u64::from(offer.max_samplers))]
+    // Report the independent comparisons even when an earlier feature
+    // stops the table. Only decide_table_gate can witness that stop.
+    [offer.nonuniform_sampled, offer.update_after_bind_sampled,
+        images <= u64::from(offer.max_sampled), samplers <= u64::from(offer.max_samplers)]
 }
 
 /// The device's facts for `table_gate_of`, read once.
@@ -1140,7 +1197,8 @@ fn record_slot_domain(limit: u32, remaining: Option<u32>, watch: impl super::iss
     // released or virgin index above zero, so remaining = 0 and remaining > 0
     // exhaust its domain. Fenced releases are already included by remaining().
     let passes = |count| {
-        let decide = || finish_texel_registration(Ok(()), || (count > 0).then_some(()), |()| {}).is_ok();
+        let decide = || finish_texel_registration(Ok(vk::BufferView::null()), || (count > 0).then_some(1), |_| {},
+            &mut Evaluation::off()).is_ok();
         #[cfg(test)]
         let decide = || super::issue::allwhy::what_if::wifrange::descriptor_decisions::outside(decide);
         decide()
@@ -1160,22 +1218,27 @@ fn record_slot_domain(limit: u32, remaining: Option<u32>, watch: impl super::iss
 }
 
 #[inline(always)]
-fn finish_texel_registration<V, S>(
-    view: Result<V, vk::Result>,
-    allocate: impl FnOnce() -> Option<S>,
-    discard: impl FnOnce(V),
-) -> Result<(V, S), &'static str> {
-    if !descriptor_branch!(RegisterAllocation, view.is_ok()) {
-        return Err(WRITE_FAILED);
+fn finish_texel_registration<P: EvaluationPolicy>(
+    view: Result<vk::BufferView, vk::Result>,
+    allocate: impl FnOnce() -> Option<u32>,
+    discard: impl FnOnce(vk::BufferView),
+    evaluation: &mut Evaluation<'_, P>,
+) -> Result<(vk::BufferView, u32), &'static str> {
+    let Ok(view) = view else {
+        return rdna::decide!(P, evaluation, "binding.texel_register.view_failed", Err(WRITE_FAILED));
+    };
+    match allocate() {
+        Some(slot) => rdna::decide!(P, evaluation, "binding.texel_register.allocated", Ok((view, slot))),
+        None => {
+            discard(view);
+            rdna::decide!(P, evaluation, "binding.texel_register.full", Err(ARRAY_FULL))
+        }
     }
-    let view = view.expect("successful buffer view");
-    let slot = allocate();
-    if descriptor_branch!(RegisterAllocation, slot.is_some()) {
-        Ok((view, slot.expect("allocated slot")))
-    } else {
-        discard(view);
-        Err(ARRAY_FULL)
-    }
+}
+
+#[inline(always)]
+fn adopt_texel_slot<P: EvaluationPolicy>(result: Result<Slot, &'static str>, evaluation: &mut Evaluation<'_, P>) -> Result<Slot, &'static str> {
+    rdna::consume_decision!(P, evaluation, "binding.texel_register.use", result)
 }
 
 #[inline]
@@ -1224,8 +1287,9 @@ fn texel_replay_reports_view_before_conditional_slot_verdict() {
 }
 
 #[cfg(test)]
-pub(super) fn witness_texel_registration(watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
+pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
     use crate::gpu::vk::test_failure::{Call, with_failures};
+    use super::issue::allwhy::what_if::wifrange::seal_fixtures::varied;
 
     struct PrivateTable(Table);
     impl Drop for PrivateTable {
@@ -1263,21 +1327,26 @@ pub(super) fn witness_texel_registration(watch: impl super::issue::allwhy::what_
     let table = &mut private.0;
     let binding = tr::bindless_sampled_binding(tr::BINDLESS_DIM_TEXEL, tr::NumClass::Float);
     let format = vk::Format::R32G32B32A32_SFLOAT;
-    let placed = |offset| Some(super::issue::seam::BufRef { buffer: backing.0, offset, len: bytes - offset });
-    let observe = |table: &Table, offset| observe_texel_registration_in(
-        Some(binding), false, 16, 0, placed(offset), format, Some(table), watch,
-    );
+    let mut seq = 0;
+    let mut texel = |table: &mut Table, offset, class| {
+        let mut evaluation = Evaluation::<rdna::seal::On>::begin(batch, || varied(
+            "binding.register.allocation", class,
+            "cache hit; uncached Vulkan refusal; uncached Vulkan success with and without a free slot",
+            "same private table, buffer view format, usage and offered alignment", seq,
+        ));
+        seq += 1;
+        table.texel_evaluated(backing.0, offset, 16, format, binding, &mut evaluation)
+    };
 
     assert_eq!(table.texel(backing.0, 0, 16, format, 0), Err(KIND_UNSUPPORTED));
-    observe(table, 0);
     let size = table.sizes[binding as usize];
     assert!(size > 1);
-    let allocated = table.texel(backing.0, 0, 16, format, binding).expect("native buffer view and slot");
+    let allocated = texel(table, 0, "slot-allocated").expect("native buffer view and slot");
     assert_eq!(allocated.index, 1);
 
     let before = table.slots[binding as usize].remaining();
     with_failures(&[Call::BufferView(format)], || {
-        assert_eq!(table.texel(backing.0, alignment, 16, format, binding), Err(WRITE_FAILED));
+        assert_eq!(texel(table, alignment, "view-failed"), Err(WRITE_FAILED));
     });
     assert_eq!(table.slots[binding as usize].remaining(), before);
     assert!(!table.texels.contains_key(&(backing.0, alignment, 16, format, binding)));
@@ -1287,19 +1356,17 @@ pub(super) fn witness_texel_registration(watch: impl super::issue::allwhy::what_
     for expected in 2..size {
         assert_eq!(table.slots[binding as usize].alloc(1), Some(expected));
     }
-    observe(table, alignment);
     // At zero slots the Vulkan refusal wins and the allocator is never run.
     with_failures(&[Call::BufferView(format)], || {
-        assert_eq!(table.texel(backing.0, alignment, 16, format, binding), Err(WRITE_FAILED));
+        assert_eq!(texel(table, alignment, "view-failed"), Err(WRITE_FAILED));
     });
     assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 0));
     // Once Vulkan succeeds, the same empty array is the deciding refusal.
-    assert_eq!(table.texel(backing.0, alignment, 16, format, binding), Err(ARRAY_FULL));
+    assert_eq!(texel(table, alignment, "no-slot"), Err(ARRAY_FULL));
     assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 1));
     assert_eq!(table.texels.len(), 1);
     // A hit in the view cache needs neither the Vulkan call nor a new slot.
-    observe(table, 0);
-    assert_eq!(table.texel(backing.0, 0, 16, format, binding), Ok(allocated));
+    assert_eq!(texel(table, 0, "cache-hit"), Ok(allocated));
 }
 
 /// The process's table, made at the first call (Vulkan is up). Err: why it cannot be (`bindless_unavailable`).
@@ -1770,6 +1837,28 @@ impl Table {
     /// texel array of the view's class (`BINDLESS_DIM_TEXEL`), sampled or storage. The buffer needs the matching texel buffer usage
     /// (the arena's buffers have both). The views live as long as the arena's buffers (`drop_texel_views`).
     pub fn texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<Slot, &'static str> {
+        self.texel_evaluated(buffer, offset, range, format, binding, &mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn cached_texel_slot<P: EvaluationPolicy>(
+        &mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32,
+        evaluation: &mut Evaluation<'_, P>,
+    ) -> Option<Slot> {
+        match self.texels.get(&(buffer, offset, range, format, binding)).copied() {
+            Some((_, slot)) => {
+                self.slots[slot.binding as usize].used(slot.index, self.frame);
+                rdna::decide!(P, evaluation, "binding.texel_register.cached", Some(slot))
+            }
+            None => None,
+        }
+    }
+
+    #[inline]
+    fn texel_evaluated<P: EvaluationPolicy>(
+        &mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32,
+        evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Slot, &'static str> {
         if !texel_kind_matches(binding, None) {
             return Err(KIND_UNSUPPORTED);
         }
@@ -1779,9 +1868,8 @@ impl Table {
             return Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT);
         }
         let frame = self.frame;
-        if let Some((_, s)) = self.texels.get(&(buffer, offset, range, format, binding)).copied() {
-            self.slots[s.binding as usize].used(s.index, frame);
-            return Ok(s);
+        if let Some(slot) = self.cached_texel_slot(buffer, offset, range, format, binding, evaluation) {
+            return adopt_texel_slot(Ok(slot), evaluation);
         }
         let c = ctx();
         // The view serves one binding kind: a sampled texel array reads it as a uniform texel buffer, a storage one as a storage
@@ -1814,17 +1902,21 @@ impl Table {
         let create = || unsafe { c.device.create_buffer_view(&info, None).map_err(vk_lost("vkCreateBufferView")) };
         #[cfg(test)]
         let create = || crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::BufferView(format)).map_or_else(create, Err);
-        let (view, index) = finish_texel_registration(
+        let (view, index) = match finish_texel_registration(
             create(), || self.slots[binding as usize].alloc(frame),
             |view| unsafe { c.device.destroy_buffer_view(view, None) },
-        )?;
+            evaluation,
+        ) {
+            Ok(registered) => registered,
+            Err(name) => return adopt_texel_slot(Err(name), evaluation),
+        };
         let s = Slot { binding, index };
         let ty = if array_kind(binding) == Some(ArrayKind::Sampled) { vk::DescriptorType::UNIFORM_TEXEL_BUFFER } else { vk::DescriptorType::STORAGE_TEXEL_BUFFER };
         let views = [view];
         let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).texel_buffer_view(&views)];
         unsafe { c.device.update_descriptor_sets(&w, &[]) };
         self.texels.insert((buffer, offset, range, format, binding), (view, s));
-        Ok(s)
+        adopt_texel_slot(Ok(s), evaluation)
     }
 
     /// Every texel buffer view is gone: the arena's buffers were freed (the caller has waited for the device). Slots return to

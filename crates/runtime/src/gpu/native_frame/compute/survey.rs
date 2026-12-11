@@ -1037,10 +1037,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
-                    let (base, size) = if res.kind == ResKind::Buffer {
+                    let (base, size, binding_proved) = if res.kind == ResKind::Buffer {
                         let v = Vsharp::decode(&w);
+                        let mut binding_proved = false;
                         if let Some(slot) = slot {
                             let spec_matches = buffer_spec(res.formatted, &v) == slot.spec;
+                            binding_proved = watch.enabled() && spec_matches && slot.unsupported.is_none();
                             if watch.enabled() {
                                 watch.under_predicate("compute/survey.rs::survey_resources", || {
                                     watch.exact(R::ResourceSpec, spec_matches, Some(i as u64));
@@ -1062,7 +1064,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             continue;
                         }
                         match super::buffer_range_watched(&v, res, addressed.unwrap_or(false), wave64, watch) {
-                            Ok(size) => (if res.scalar { v.base & !3 } else { v.base }, size),
+                            Ok(size) => (if res.scalar { v.base & !3 } else { v.base }, size, binding_proved),
                             Err(name) => {
                                 out.push(Reason::own(name));
                                 continue;
@@ -1070,7 +1072,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     } else {
                         match recorded.global_range(&guest, res, &user, code_base, table_bytes) {
-                            Ok(range) => range,
+                            Ok((base, size)) => (base, size, watch.enabled()
+                                && slot.is_some_and(|slot| slot.spec == ResSpec::Global && slot.unsupported.is_none())),
                             Err(e) => {
                                 out.push(word_reason::<OBSERVE>(&e, cx, evidence.as_deref()));
                                 any_unread = true;
@@ -1081,7 +1084,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let len = match super::super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) => {
-                            if watch.enabled() && addressed == Some(false) {
+                            if binding_proved && addressed == Some(false) {
                                 super::super::ranges::observe_missing_compute_storage(
                                     cx.io.arena, base, self.gpu.storage_align().max(4), self.gpu.max_range(), watch,
                                 );

@@ -2116,6 +2116,14 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
 }
 
 pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
+    buffer_range_evaluated(v, res, addressed, wave64, watch, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
     super::fmtbuf::v_sharp_fields(v)?;
     let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
@@ -2145,7 +2153,8 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
     if res.scalar {
         return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
     }
-    let result = super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 });
+    let result = super::fmtbuf::swizzled_bytes_evaluated(v, super::fmtbuf::SwzUse::of(res).reach,
+        if wave64 { 64 } else { 32 }, evaluation);
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
             watch.result(R::BufferRange, &result);
@@ -2159,7 +2168,7 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
             }, None, None);
         });
     }
-    result
+    rdna::consume_decision!(P, evaluation, "descriptor.byte_extent.use", result)
 }
 
 fn buffer_range_with<const WHAT_IF: bool>(

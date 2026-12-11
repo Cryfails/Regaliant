@@ -1704,9 +1704,6 @@ pub(super) mod seam_consumer {
     struct FakeGpu(Arc<Mutex<GpuLog>>);
 
     impl CsGpu for FakeGpu {
-        fn null_storage(&self) -> bool {
-            !self.0.lock().deny_null_storage
-        }
         fn storage_align(&self) -> u64 {
             256
         }
@@ -1714,7 +1711,8 @@ pub(super) mod seam_consumer {
             self.0.lock().storage_range.unwrap_or(1 << 28)
         }
         fn null_storage(&self) -> bool {
-            self.0.lock().null_storage.unwrap_or(true)
+            let gpu = self.0.lock();
+            !gpu.deny_null_storage && gpu.null_storage.unwrap_or(true)
         }
         fn lod_point(&self) -> Option<(usize, u64)> {
             self.0.lock().lod_point
@@ -2013,7 +2011,8 @@ pub(super) mod seam_consumer {
             let mut frame = CollectWithWhatIf::start(&totals, 0);
             let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 0);
             t.c.what_if_binding_ranges(&at, &packet, p, &regs, &mut cx, &capture);
-            let verdict = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(), &capture);
+            let verdict = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(),
+                CollectWithWhatIf::what_if(&mut frame));
             let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
             assert_eq!(verdict, expected);
             assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
@@ -2160,11 +2159,13 @@ pub(super) mod seam_consumer {
             (vector, raw_buffer(), Some(2)),
         ] {
             let p = hash_of(&words);
-            for (base, addressed, shadow) in [
-                (BUFFER + 4, Some(false), true),
-                (MEM + 0x5004, Some(false), false),
-                (BUFFER + 4, Some(true), false),
-                (BUFFER + 4, None, false),
+            for (base, addressed, stored, shadow) in [
+                (BUFFER + 4, Some(false), Some(spec), true),
+                (MEM + 0x5004, Some(false), Some(spec), false),
+                (BUFFER + 4, Some(true), Some(spec), false),
+                (BUFFER + 4, None, Some(spec), false),
+                (BUFFER + 4, Some(false), None, false),
+                (BUFFER + 4, Some(false), Some(ResSpec::Sampler), false),
             ] {
                 let mut regs = regs_for(code, base);
                 regs.set(Space::Sh, REG_RSRC2, rsrc2);
@@ -2175,7 +2176,8 @@ pub(super) mod seam_consumer {
                         regs.set(Space::Sh, REG_USER_DATA + 4 + i as u32, word);
                     }
                 }
-                let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, spec)], 1);
+                let resource_slots = stored.into_iter().map(|spec| slot(0, 3, spec)).collect();
+                let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], resource_slots, 1);
                 if let Some(addressed) = addressed {
                     t.store.0.get_mut(&p).unwrap().object.addresses = addressed;
                 } else {

@@ -9,6 +9,7 @@ use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
 use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
 use crate::gpu::desc::Vsharp;
 use rdna::analysis::{Prov, Ptr};
+use rdna::seal::{Evaluation, EvaluationPolicy};
 
 /// RDNA2 ISA §7.2.1 uses the V# base, stride, and record count for scalar buffer loads. Table 37
 /// defines Num_records in units of stride, or bytes at stride zero. Scalar loads ignore the low two
@@ -22,11 +23,32 @@ pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result
 }
 
 pub(super) fn scalar_vsharp_range_deciding<W: Watch>(v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool)) -> Result<GuestRange, Why> {
+    scalar_vsharp_range_evaluated(v, watch, on_linearity, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn decide_scalar_linearity<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if super::ranges::descriptor_linear(v) {
+        rdna::decide!(P, evaluation, "descriptor.vsharp.scalar_linear.linear", true)
+    } else {
+        rdna::decide!(P, evaluation, "descriptor.vsharp.scalar_linear.swizzled", false)
+    }
+}
+
+#[inline(always)]
+fn use_scalar_linearity<P: EvaluationPolicy>(linear: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    rdna::consume_decision!(P, evaluation, "descriptor.vsharp.scalar_linear.use", linear)
+}
+
+#[inline(always)]
+pub(super) fn scalar_vsharp_range_evaluated<W: Watch, P: EvaluationPolicy>(
+    v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool), evaluation: &mut Evaluation<'_, P>,
+) -> Result<GuestRange, Why> {
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    let linear = super::ranges::descriptor_linear(v);
+    let linear = decide_scalar_linearity(v, evaluation);
     if W::ENABLED {
         watch.under_predicate("guest.rs::scalar_vsharp_range", || {
             watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
@@ -39,7 +61,7 @@ pub(super) fn scalar_vsharp_range_deciding<W: Watch>(v: &Vsharp, watch: W, on_li
             }, None, None);
         });
     }
-    if !linear {
+    if !use_scalar_linearity(linear, evaluation) {
         on_linearity(false);
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
@@ -121,7 +143,22 @@ pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
 
 /// [`pointer_address`] without the census: the address, and whether the value was the canonical high form (bits 63:48 set, taken at its low 48).
 pub(super) fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
-    rdna::kernels::pointer_decode(value).ok_or_else(|| Why::at(refusal::POINTER_HIGH_BITS, value))
+    pointer_form_evaluated(value, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn decide_pointer_form<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(u64, bool), Why> {
+    match rdna::kernels::pointer_decode(value) {
+        Some((address, true)) => rdna::decide!(P, evaluation, "guest.pointer.address_form.sign_extended", Ok((address, true))),
+        Some((address, false)) => rdna::decide!(P, evaluation, "guest.pointer.address_form.unsigned", Ok((address, false))),
+        None => rdna::decide!(P, evaluation, "guest.pointer.address_form.reserved", Err(Why::at(refusal::POINTER_HIGH_BITS, value))),
+    }
+}
+
+#[inline(always)]
+pub(super) fn pointer_form_evaluated<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(u64, bool), Why> {
+    let form = decide_pointer_form(value, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.address_form.use", form)
 }
 
 pub(super) fn pointer_upper_outcome(high: Option<u32>) -> Outcome {
@@ -294,6 +331,27 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
         at = at.max(hi);
     }
     at >= r.base + r.len
+}
+
+#[inline(always)]
+fn check_pointer_alignment<P: EvaluationPolicy>(off: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if off & 3 == 0 {
+        rdna::decide!(P, evaluation, "guest.pointer.slot_aligned.aligned", true)
+    } else {
+        rdna::decide!(P, evaluation, "guest.pointer.slot_aligned.misaligned", false)
+    }
+}
+
+#[inline(always)]
+fn check_pointer_slot<P: EvaluationPolicy>(at: u64, off: u32, len: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, Why> {
+    if !check_pointer_alignment(off, evaluation) {
+        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
+    }
+    if u64::from(off) + 8 <= len {
+        rdna::decide!(P, evaluation, "guest.pointer.slot_fits.within_span", Ok(at))
+    } else {
+        rdna::decide!(P, evaluation, "guest.pointer.slot_fits.exceeds_span", Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at)))
+    }
 }
 
 impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
@@ -726,6 +784,11 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     }
 
     fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
+        self.pointer_slot_evaluated(range, off, &mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn pointer_slot_evaluated<P: EvaluationPolicy>(&self, range: GuestRange, off: u32, evaluation: &mut Evaluation<'_, P>) -> Result<u64, Why> {
         let at = range.base + u64::from(off);
         let aligned = off & 3 == 0;
         let fits = u64::from(off) + 8 <= range.len;
@@ -748,14 +811,19 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 }, Some(range.len), Some("declared_scalar_span_bytes"));
             });
         }
-        if !aligned || !fits {
-            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
-        }
-        Ok(at)
+        let result = check_pointer_slot(at, off, range.len, evaluation);
+        rdna::consume_decision!(P, evaluation, "guest.pointer.slot.use", result)
     }
 
     pub(super) fn pointer_in_binding(&self, range: GuestRange, off: u32) -> Result<Addr, Why> {
-        let at = self.pointer_slot(range, off)?;
+        self.pointer_in_binding_evaluated(range, off, &mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    pub(super) fn pointer_in_binding_evaluated<P: EvaluationPolicy>(
+        &self, range: GuestRange, off: u32, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Addr, Why> {
+        let at = self.pointer_slot_evaluated(range, off, evaluation)?;
         let device = self.gpu_written(at, 8);
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::pointer_in_binding", || {

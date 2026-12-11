@@ -23,6 +23,7 @@
 
 use crate::gpu::native_frame::{hostlife::vk_lost, images::*};
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule, Watch}};
+use rdna::seal::{Evaluation, EvaluationPolicy};
 
 type PairLimits = (u32, u32, u32);
 type PairShape = (u32, u32, u32, u32);
@@ -159,6 +160,19 @@ pub(in crate::gpu::native_frame) fn held_view_format(
     plan_remake: impl FnOnce(vk::Format) -> Result<vk::ImageUsageFlags, PairRefusal>,
     watch: impl Watch,
 ) -> Result<HeldView, &'static str> {
+    held_view_decision(requested, held, |view, _| plan_remake(view), watch, &mut Evaluation::off())
+}
+
+type HeldViewResult = Result<HeldView, &'static str>;
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn held_view_decision<P: EvaluationPolicy>(
+    requested: vk::Format,
+    held: Option<(vk::Format, Option<vk::Format>)>,
+    plan_remake: impl FnOnce(vk::Format, &mut Evaluation<'_, P>) -> Result<vk::ImageUsageFlags, PairRefusal>,
+    watch: impl Watch,
+    evaluation: &mut Evaluation<'_, P>,
+) -> HeldViewResult {
     use PairBranch as B;
 
     let watch = watch.predicate("images::srgbpair::held_view_format");
@@ -183,11 +197,13 @@ pub(in crate::gpu::native_frame) fn held_view_format(
     } else if let Some(twin) = srgb_twin(requested) {
         twin
     } else {
-        return decide(B::NoSrgbFormat, Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+        let result = decide(B::NoSrgbFormat, Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.no_twin", result);
     };
 
     if image == view {
-        return decide(B::OwnFormat, Ok(HeldView::Existing(view)));
+        let result = decide(B::OwnFormat, Ok(HeldView::Existing(view)));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.own_format", result);
     }
     // VkImageViewCreateInfo-image-01761: "format must be compatible with
     // the format used to create image". VUID-pNext-01585 requires the view
@@ -196,21 +212,31 @@ pub(in crate::gpu::native_frame) fn held_view_format(
     // same compatibility class. Other incarnations need the format check.
     if pair == Some(view) {
         return if image == requested || sampled_view_declared(image, pair, view) {
-            decide(B::DeclaredView, Ok(HeldView::Existing(view)))
+            let result = decide(B::DeclaredView, Ok(HeldView::Existing(view)));
+            rdna::decide!(P, evaluation, "descriptor.srgb_pair.declared_view", result)
         } else {
             decide(B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE))
         };
     }
     if view == requested {
-        return decide(B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE));
+        let result = decide(B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.undeclared_view", result);
     }
     if image != requested {
-        return decide(B::MismatchedView, Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        let result = decide(B::MismatchedView, Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.unrelated_image", result);
     }
-    match plan_remake(view) {
+    match plan_remake(view, evaluation) {
         Ok(usage) => decide(B::Remake, Ok(HeldView::Remake { format: view, usage })),
         Err((branch, why)) => decide(branch, Err(why)),
     }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn adopt_held_view<P: EvaluationPolicy>(
+    result: HeldViewResult, evaluation: &mut Evaluation<'_, P>,
+) -> HeldViewResult {
+    rdna::consume_decision!(P, evaluation, "descriptor.srgb_pair.use", result)
 }
 
 #[inline]
@@ -224,30 +250,40 @@ pub(in crate::gpu::native_frame) fn plan_held_remake(
     held: HeldSrgbImage, lists: impl FnOnce() -> Option<bool>,
     query: impl FnOnce(vk::Format, bool) -> (PairOffer, vk::ImageUsageFlags),
 ) -> Result<vk::ImageUsageFlags, PairRefusal> {
+    plan_held_remake_evaluated(held, lists, query, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn plan_held_remake_evaluated<P: EvaluationPolicy>(
+    held: HeldSrgbImage, lists: impl FnOnce() -> Option<bool>,
+    query: impl FnOnce(vk::Format, bool) -> (PairOffer, vk::ImageUsageFlags),
+    evaluation: &mut Evaluation<'_, P>,
+) -> Result<vk::ImageUsageFlags, PairRefusal> {
     use PairBranch as B;
     if held.sparse {
-        return Err((B::Sparse, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.sparse", Err((B::Sparse, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)));
     }
     if held.volume || held.samples != 1 || !held.color {
-        return Err((B::ImageShape, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.shape", Err((B::ImageShape, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)));
     }
     match lists() {
         None => return Err((B::NoDeviceOffer, "physical_device_image_format_list_offer_unavailable")),
-        Some(false) => return Err((B::NoFormatList, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)),
+        Some(false) => return rdna::decide!(P, evaluation, "descriptor.srgb_pair.no_format_list", Err((B::NoFormatList, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT))),
         Some(true) => {}
     }
     let (offer, usage) = query(held.format, held.cube_ok);
-    let Some(limits) = offer.map_err(|_| (B::QueryFailed, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT))?
-    else {
-        return Err((B::UnsupportedFormat, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+    let limits = match offer {
+        Ok(Some(limits)) => limits,
+        Ok(None) => return rdna::decide!(P, evaluation, "descriptor.srgb_pair.unsupported_format", Err((B::UnsupportedFormat, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT))),
+        Err(_) => return rdna::decide!(P, evaluation, "descriptor.srgb_pair.query_failed", Err((B::QueryFailed, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT))),
     };
     if !pair_fits(held.shape, limits) {
-        return Err((B::ShapeOverLimit, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.over_limits", Err((B::ShapeOverLimit, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)));
     }
     if held.bound_writer {
-        return Err((B::BoundWriter, name::SURFACE_ALIAS));
+        return rdna::decide!(P, evaluation, "descriptor.srgb_pair.bound_writer", Err((B::BoundWriter, name::SURFACE_ALIAS)));
     }
-    Ok(usage)
+    rdna::decide!(P, evaluation, "descriptor.srgb_pair.remake", Ok(usage))
 }
 
 pub(super) fn observe_pair(spec: &TextureSpec, store: Option<&dyn ImageStore>, watch: impl Watch) {
@@ -393,16 +429,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     #[inline]
     pub(super) fn degamma_held_view(&mut self, io: &mut Io<'_>, base: u64, requested: vk::Format) -> Result<vk::Format, &'static str> {
         let held = self.active.surfaces.get(&base).map(|e| (e.format, e.srgb_pair));
-        let view = held_view_format(requested, held, |twin| {
+        let mut evaluation = Evaluation::off();
+        let view = held_view_decision(requested, held, |twin, evaluation| {
             let entry = &self.active.surfaces[&base];
             let writer = Some((self.contents.frame_no, self.contents.ledger.cmd));
             let held = HeldSrgbImage::of(entry, entry.bound_writer == writer);
-            plan_held_remake(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {
+            plan_held_remake_evaluated(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {
                 let usage = Self::usage_of(format, false);
                 (self.cached_pair_offer(format, twin, usage, cube), usage)
-            })
-        }, ())?;
-        match view {
+            }, evaluation)
+        }, (), &mut evaluation);
+        match adopt_held_view(view, &mut evaluation)? {
             HeldView::Existing(format) => Ok(format),
             HeldView::Remake { format, usage } => {
                 self.srgb_remake(io, base, format, usage)?;

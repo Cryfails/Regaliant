@@ -5,7 +5,7 @@ use super::{
     catalogues, display_key, nonempty, provenance_valid, valid_absence, valid_domain,
 };
 use rdna::seal::registry::{self, Entry, ExpectedOutcome};
-use rdna::seal::{Input, InputKind, Occurrence, RowKey, Run, WitnessBatch};
+use rdna::seal::{Input, InputKind, Occurrence, Provenance, RowKey, Run, WitnessBatch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -164,6 +164,8 @@ pub(crate) struct Frame<'a> {
     expected: BTreeMap<Instance, Vec<Expected<'a>>>,
     observed: BTreeMap<RowKey<'static>, Observed>,
     covered: BTreeMap<RowKey<'static>, BTreeSet<usize>>,
+    /// Registered stop arms taken over an absent operand, awaiting its proof.
+    absent_stops: BTreeMap<RowKey<'static>, BTreeSet<usize>>,
     faulted_rows: BTreeSet<RowKey<'static>>,
     counts: BTreeMap<&'static str, usize>,
     attempts: usize,
@@ -187,6 +189,7 @@ impl<'a> Frame<'a> {
             expected: requests,
             observed: BTreeMap::new(),
             covered: BTreeMap::new(),
+            absent_stops: BTreeMap::new(),
             faulted_rows: BTreeSet::new(),
             counts: BTreeMap::new(),
             attempts: 0,
@@ -230,9 +233,15 @@ impl<'a> Frame<'a> {
                 };
                 for (index, entry) in binding {
                     observed = true;
-                    if admit(&event, entry, mode, None).is_ok() {
-                        self.covered.entry(key).or_default().insert(index);
-                        prescribed = true;
+                    match admit(&event, entry, mode, None, &[]) {
+                        Ok(()) => {
+                            self.covered.entry(key).or_default().insert(index);
+                            prescribed = true;
+                        }
+                        Err(super::Missing::UnprovedAbsence) => {
+                            self.absent_stops.entry(key).or_default().insert(index);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -534,9 +543,11 @@ impl<'a> Frame<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
+                    let Provenance::Absent { operand, .. } = input.provenance else { return None };
                     ((entry.scenario, entry.class, entry.kind)
                         == (input.scenario, input.class, input.provenance.kind())
-                        && valid_absence(proof, mode, entry, Some(input)))
+                        && self.absent_stops.get(&input.row).is_some_and(|stops| stops.contains(&index))
+                        && valid_absence(proof, mode, entry, input, operand))
                     .then_some(index)
                 })
                 .collect();

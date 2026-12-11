@@ -475,6 +475,13 @@ fn all_five_catalogues_use_one_audit() {
     let (load_batches, load_inputs) = draw::fixm3b1_attachment_load_writers();
     draw_batches.extend(load_batches);
     expected.extend(load_inputs);
+    // fixm3b2: the native resolve view stops in the draw batches carry this
+    // missing-input obligation.
+    let resolve_absent = wifdraw::FIXM3B2_ABSENT_RESOLVE_AT;
+    let resolve_absent = crate::gpu::native_frame::draw::RESOLVE_UNREACHED_AFTER_VIEWS
+        .input(resolve_absent, Run::Fixture, "fixed_color_resolve");
+    let absent = vec![resolve_absent_proof(&resolve_absent)];
+    expected.push(resolve_absent);
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);
@@ -590,7 +597,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(translator_input_domains);
     let mut retired = draw_retired;
     retired.push(translation_retired);
-    let proofs = Proofs { domains: &domains, live_only: &live_only, retired: &retired, ..Proofs::default() };
+    let proofs = Proofs { domains: &domains, absent: &absent, live_only: &live_only, retired: &retired };
     let batches = compute_batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures())
         .chain(&draw_batches)
         .chain(&image_batches_inner).chain(image_batches)
@@ -778,135 +785,107 @@ fn one_sided_proof_requires_the_full_registered_domain_and_a_native_event() {
     assert_eq!(audit.gap_rows(), 1);
 }
 
-#[test]
-fn absence_requires_all_sources_and_gpu_resident_input_is_present() {
-    let rows = [Row {
-        key: CHECKED,
-        kinds: "T",
-        source: SOURCE,
-            retired: false,
-    }];
-    let entries: Vec<_> = registered()
-        .into_iter()
-        .filter_map(|mut entry| {
-            if entry.row != CHECKED {
-                return None;
-            }
-            entry.kind = InputKind::Tainted;
-            Some(entry)
-        })
-        .collect();
-    let mut searches = [
-        (
-            SearchSource::CommandCapture,
-            SearchResult::Absent("capture has no supplying bytes"),
-        ),
-        (
-            SearchSource::HostMappings,
-            SearchResult::Absent("host mapping has no interval"),
-        ),
-        (
-            SearchSource::RunAllWriterVersions,
-            SearchResult::Absent("no eligible writer version"),
-        ),
-        (
-            SearchSource::StagingAliasPlaneLifetimes,
-            SearchResult::Absent("no staged copy or alias"),
-        ),
-        (
-            SearchSource::GpuResources,
-            SearchResult::Absent("no resident resource"),
-        ),
-    ];
-    fn absent<'a>(searched: &'a [(SearchSource, SearchResult<'static>)]) -> AbsentInputProof<'a> {
-        AbsentInputProof {
-            row: CHECKED,
-            run: Run::Fixture,
-            operand: "fixture input",
-            bytes: Some(1..2),
-            consumer: Occurrence {
-                command: 4,
-                version: 8,
-                generation: 2,
-            },
-            writer: Some(Occurrence {
-                command: 3,
-                version: 7,
-                generation: 2,
-            }),
-            expected_writer: "example writer",
-            searched,
-            reference: "seal_example_domains",
-        }
+const RESOLVE_ABSENT_SEARCHED: &[(SearchSource, SearchResult<'static>)] = &[
+    (SearchSource::CommandCapture,
+        SearchResult::Absent("the capture holds the resolve's registers, never a Vulkan image-use, command-buffer or begin-pass result")),
+    (SearchSource::HostMappings,
+        SearchResult::Absent("a native recording result has no guest address and no host mapping")),
+    (SearchSource::RunAllWriterVersions,
+        SearchResult::Absent("the executed-write log records guest and image writes, and the resolve's own operations never ran")),
+    (SearchSource::StagingAliasPlaneLifetimes,
+        SearchResult::Absent("no staged copy, alias or plane holds a recording result")),
+    (SearchSource::GpuResources,
+        SearchResult::Absent("the refused view leaves no bound attachment, recorded command or begun pass on the device")),
+];
+
+/// The proof for the resolve's missing-input obligation at one occurrence.
+fn resolve_absent_proof(input: &Input) -> AbsentInputProof<'static> {
+    AbsentInputProof {
+        row: input.row,
+        run: input.run,
+        operand: crate::gpu::native_frame::draw::RESOLVE_UNREACHED_AFTER_VIEWS.operand,
+        bytes: None,
+        consumer: input.occurrence,
+        writer: None,
+        expected_writer: "resolve_cb's own image uses, command buffer and begin pass after the view bind",
+        searched: RESOLVE_ABSENT_SEARCHED,
+        reference: "fixm3b2_resolve_absent_after_view_stop",
     }
-    let writer = WriterInput {
-        writer: Occurrence {
-            command: 3,
-            version: 7,
-            generation: 2,
-        },
-        bytes: 1..2,
-        fence_epoch: 14,
-        run: Run::Fixture,
+}
+
+fn audit_absent<'a>(
+    rows: &[Row<'a>], entries: &'a [Entry<'a>], batches: &[&'a WitnessBatch], expected: &'a [Input],
+    absent: &[AbsentInputProof<'a>],
+) -> Audit {
+    verify(rows.iter().copied(), entries, batches.iter().copied(), AuditMode::Unit { expected },
+        &Proofs { absent, ..Proofs::default() }).unwrap()
+}
+
+#[test]
+fn fixm3b2_resolve_absent_after_view_stop() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw;
+    const VIEW_ROW: RowKey<'static> = RowKey {
+        family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.target_view",
+        part: "predicate part", prerequisite: "CB resolve and actual view-bind attempt",
     };
-    let inputs = [
-        input(CHECKED, "small", Provenance::Tainted(writer.clone())),
-        input(CHECKED, "large", Provenance::Tainted(writer)),
+    let (present, stops, expected) = wifdraw::fixm3b2_absent_resolve_stops();
+    assert_eq!(expected.occurrence.command, wifdraw::FIXM3B2_ABSENT_RESOLVE_AT.cmd());
+    let runtime = catalogues::runtime_path();
+    let draw = catalogues::Catalogue::in_tree(runtime, "wifdraw").unwrap();
+    // The native draws also commit the family's other rows. They are audited
+    // here too. Only these two rows are judged: wifdraw has no other residual.
+    let rows = draw.catalogue_rows().unwrap();
+    let entries = draw.entries().unwrap();
+    assert_eq!(entries.iter().filter(|entry| entry.row == expected.row).count(), 2);
+    assert!(rows.iter().any(|row| row.key == VIEW_ROW));
+    let expected = [expected];
+    let all = [&present, &stops[0], &stops[1]];
+    let proof = resolve_absent_proof(&expected[0]);
+    let unreached = |audit: &Audit| audit.missing().iter().filter(|gap| gap.contains(" | draw.resolve.unreached_environment | ")
+        && gap.contains("part=missing input")).count();
+    let view_gaps = |audit: &Audit| audit.missing().iter().filter(|gap| gap.contains(" | draw.resolve.target_view | ")).count();
+
+    // Absent: both native stops committed, the proof names the operand, and
+    // the stop's present arm is the view row's own witness.
+    let audit = audit_absent(&rows, &entries, &all, &expected, std::slice::from_ref(&proof));
+    assert_eq!(audit.families["wifdraw"].residual, 1, "{}", audit.report());
+    assert_eq!((unreached(&audit), view_gaps(&audit)), (0, 0), "{}", audit.report());
+
+    // A sealed stop without a proof, or with a proof that cannot name the
+    // absent input or skips a source, stays a gap.
+    let audit = audit_absent(&rows, &entries, &all, &expected, &[]);
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert!(unreached(&audit) >= 1);
+    assert_reason(&audit, "draw.resolve.unreached_environment", "draw.resolve.target_view.source_refused", Missing::UnprovedAbsence);
+    let present_gpu = [RESOLVE_ABSENT_SEARCHED[0], RESOLVE_ABSENT_SEARCHED[1], RESOLVE_ABSENT_SEARCHED[2],
+        RESOLVE_ABSENT_SEARCHED[3], (SearchSource::GpuResources, SearchResult::Present("resident attachment"))];
+    let broken = [
+        AbsentInputProof { operand: "some resolve result", ..resolve_absent_proof(&expected[0]) },
+        AbsentInputProof { bytes: Some(0..4), ..resolve_absent_proof(&expected[0]) },
+        AbsentInputProof { searched: &RESOLVE_ABSENT_SEARCHED[..4], ..resolve_absent_proof(&expected[0]) },
+        AbsentInputProof { searched: &present_gpu, ..resolve_absent_proof(&expected[0]) },
+        AbsentInputProof { consumer: Occurrence { version: expected[0].occurrence.version + 1, ..expected[0].occurrence },
+            ..resolve_absent_proof(&expected[0]) },
+        AbsentInputProof { reference: "another proof", ..resolve_absent_proof(&expected[0]) },
     ];
-    let mode = AuditMode::Unit { expected: &inputs };
-    let audit = verify(
-        rows,
-        &entries,
-        [],
-        mode,
-        &Proofs {
-            absent: &[absent(&searches)],
-            ..Proofs::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(audit.families["example"].residual, 1);
-    let audit = verify(
-        rows,
-        &entries,
-        [],
-        mode,
-        &Proofs {
-            absent: &[absent(&searches[..4])],
-            ..Proofs::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(audit.gap_rows(), 1);
-    let mut mismatched = inputs.clone();
-    mismatched[1].occurrence.version += 1;
-    let audit = verify(
-        rows,
-        &entries,
-        [],
-        AuditMode::Unit {
-            expected: &mismatched,
-        },
-        &Proofs {
-            absent: &[absent(&searches)],
-            ..Proofs::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(audit.gap_rows(), 1);
-    searches[4].1 = SearchResult::Present("resident despite no host mapping");
-    let audit = verify(
-        rows,
-        &entries,
-        [],
-        mode,
-        &Proofs {
-            absent: &[absent(&searches)],
-            ..Proofs::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(audit.gap_rows(), 1);
+    for proof in &broken {
+        let audit = audit_absent(&rows, &entries, &all, &expected, std::slice::from_ref(proof));
+        assert_eq!(audit.families["wifdraw"].residual, 0, "{}", audit.report());
+        assert!(unreached(&audit) >= 1);
+    }
+    // One stop alone leaves the other registered stop arm unwitnessed.
+    let audit = audit_absent(&rows, &entries, &[&present, &stops[0]], &expected, std::slice::from_ref(&proof));
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert!(unreached(&audit) >= 1);
+
+    // Present: the resolve binds both views. Its pass arm is the view row's
+    // normal witness and never closes the missing-input row.
+    let audit = audit_absent(&rows, &entries, &[&present], &expected, std::slice::from_ref(&proof));
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert_reason(&audit, "draw.resolve.unreached_environment", "draw.resolve.target_view.source_refused", Missing::WrongOutcome);
+    assert!(audit.missing().iter().all(|gap| !(gap.contains(" | draw.resolve.target_view | ")
+        && gap.contains("branch=draw.resolve.target_view.bound "))), "{}", audit.report());
+    assert!(view_gaps(&audit) >= 1, "the refused arms of the view row itself stay open");
 }
 
 #[test]

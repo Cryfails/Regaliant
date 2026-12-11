@@ -7,6 +7,7 @@
 //! decision still runs on its own books.
 use super::super::super::WriterView;
 use super::super::super::writer_log::{Attribution, ReadVersion, Unrecorded, WriteVersion, WriterOwner};
+use super::super::game_memory::Tally;
 use super::Scope;
 use crate::gpu::native_frame::issue::seam::Unrun;
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run};
@@ -25,8 +26,9 @@ pub(in crate::gpu::native_frame) const CARRIED_CLASS: &str = "retained_color_cel
 /// One version over the whole read, from the held view's prefix. The view of
 /// the frame that ended holds every write before the next frame's start, so
 /// the latest covering write of each byte is its producer there.
+/// `game` takes the bytes of the read no executed command wrote (the game's own memory).
 pub(in crate::gpu::native_frame) fn image_writer(
-    view: &WriterView, bytes: Range<u64>, read: ReadVersion,
+    view: &WriterView, bytes: Range<u64>, read: ReadVersion, game: &mut Tally,
 ) -> Result<(WriterOwner, WriteVersion, u64), &'static str> {
     let prefix = view.prefix().ok_or("writer_unrecorded")?;
     if bytes.is_empty() {
@@ -34,14 +36,18 @@ pub(in crate::gpu::native_frame) fn image_writer(
     }
     let mut result = None;
     let (mut unrecorded, mut ambiguous, mut fragmented) = (false, false, false);
-    view.visit_attribution(bytes, read, |piece| match piece.result {
-        Attribution::Known(owner, version) => {
-            if let Some(previous) = result.replace((owner, version)) {
-                fragmented |= previous != (owner, version);
+    let span = bytes.clone();
+    view.visit_attribution(bytes, read, |piece| {
+        game.piece(&span, &piece.bytes, &piece.result);
+        match piece.result {
+            Attribution::Known(owner, version) => {
+                if let Some(previous) = result.replace((owner, version)) {
+                    fragmented |= previous != (owner, version);
+                }
             }
+            Attribution::Candidates { .. } => ambiguous = true,
+            Attribution::Unrecorded(_) => unrecorded = true,
         }
-        Attribution::Candidates { .. } => ambiguous = true,
-        Attribution::Unrecorded(_) => unrecorded = true,
     }).map_err(Unrecorded::reason)?;
     if ambiguous {
         return Err("writer_ambiguous");
@@ -61,7 +67,8 @@ pub(in crate::gpu::native_frame) fn image_writer(
 pub(in crate::gpu::native_frame) fn carried_cover_input(
     view: &WriterView, bytes: Range<u64>, read: ReadVersion, run: Run,
 ) -> Result<Input, &'static str> {
-    let (owner, version, read_position) = image_writer(view, bytes.clone(), read)?;
+    // The carried cells belong to the frame that ended, no command: its reads are not a command's game memory.
+    let (owner, version, read_position) = image_writer(view, bytes.clone(), read, &mut Tally::default())?;
     Ok(Input {
         row: CARRIED_COVER,
         scenario: CARRIED_SCENARIO,
@@ -188,11 +195,11 @@ pub(in crate::gpu::native_frame) struct AttachmentWriter {
 
 /// Every cell must have the same producer and contiguous bytes; otherwise the read is no single operand.
 pub(in crate::gpu::native_frame) fn attachment_writer(
-    view: &WriterView, cells: &[(Range<u64>, ReadVersion)],
+    view: &WriterView, cells: &[(Range<u64>, ReadVersion)], game: &mut Tally,
 ) -> Result<AttachmentWriter, &'static str> {
     let mut held: Option<(WriterOwner, WriteVersion, u64, Range<u64>)> = None;
     for (bytes, read) in cells {
-        let (owner, version, read_position) = image_writer(view, bytes.clone(), *read)?;
+        let (owner, version, read_position) = image_writer(view, bytes.clone(), *read, game)?;
         match &mut held {
             None => held = Some((owner, version, read_position, bytes.clone())),
             Some((known, at, _, span)) => {

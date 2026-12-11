@@ -2,6 +2,7 @@
 //! private transfer supplies bytes to the report only, after its fence.
 use super::super::super::writer_log::{Attribution, ReadVersion, Resource};
 use super::super::super::WriterView;
+use super::super::game_memory::Tally;
 use super::{At, Blocker, DrawRule, Outcome, Provenance, RowKey, Scope, Visit};
 use crate::gpu::native_frame::issue::seam::{BufRef, Recorder};
 use crate::gpu::native_frame::resolve::ArgsJob;
@@ -41,14 +42,17 @@ fn field_row(field: DrawArgField) -> (RowKey<'static>, &'static str) {
 pub(super) struct WriterStop {
     pub(in crate::gpu::native_frame) name: &'static str,
     candidates: Vec<Blocker>,
+    /// The bytes of the reads no executed command wrote (the game's own memory), whatever the refusal named.
+    pub(in crate::gpu::native_frame) game: Tally,
 }
 
 impl WriterStop {
     fn unrecorded() -> Self {
-        Self { name: "writer_unrecorded", candidates: Vec::new() }
+        Self { name: "writer_unrecorded", candidates: Vec::new(), game: Tally::default() }
     }
 
     pub(super) fn report(self, visit: &mut Visit<'_>, rule: DrawRule, base: u64) {
+        visit.scope.game_memory.add(Some(visit.at), &self.game);
         visit.named(rule, 0, Outcome::Unresolved(self.name), Some(base), self.name);
         if let Some(check) = visit.scope.checks.get_mut(&visit.at).and_then(|checks| checks.last_mut()) {
             check.blockers = self.candidates;
@@ -64,8 +68,11 @@ pub(super) fn read_operands(
     let prefix = view.prefix().ok_or_else(WriterStop::unrecorded)?;
     let mut operands = Vec::new();
     let mut refused = None;
+    let mut game = Tally::default();
     for bytes in bytes {
+        let read = bytes.clone();
         let query = view.visit_attribution(bytes, ReadVersion::Ordered(Resource::Buffer), |piece| {
+            game.piece(&read, &piece.bytes, &piece.result);
             match piece.result {
                 Attribution::Known(owner, version) if piece.base.is_some_and(|base| base.origin.is_none()) => {
                     let fence_epoch = piece.base.and_then(|base| base.fence_epoch).expect("known writer has a completed fence");
@@ -99,14 +106,16 @@ pub(super) fn read_operands(
                     "writer_unrecorded"
                 },
                 candidates: Vec::new(),
+                game,
             });
         }
     }
-    if let Some(stop) = refused {
+    if let Some(mut stop) = refused {
+        stop.game = game;
         return Err(stop);
     }
     if operands.is_empty() {
-        return Err(WriterStop::unrecorded());
+        return Err(WriterStop { game, ..WriterStop::unrecorded() });
     }
     Ok(Provenance::OrderedWriters { frame: prefix.frame(), read_position: prefix.read_position(), operands: operands.into() })
 }

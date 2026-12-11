@@ -808,6 +808,8 @@ pub(crate) struct ReadWriters {
     pub known: Vec<rdna::seal::WriterInput>,
     pub refusal: Option<&'static str>,
     pub tainted: Option<rdna::seal::WriterInput>,
+    /// The bytes of the ranges no executed command wrote: the game's own memory (see `what_if::game_memory`).
+    pub game: super::what_if::game_memory::Tally,
 }
 
 impl ReadWriters {
@@ -818,7 +820,9 @@ impl ReadWriters {
                 result.refusal.get_or_insert("writer_unrecorded");
                 continue;
             };
+            let read = range.base..end;
             let queried = view.visit_attribution(range.base..end, ReadVersion::Ordered(Resource::Buffer), |piece| {
+                result.game.piece(&read, &piece.bytes, &piece.result);
                 let input = |owner: WriterOwner, version: WriteVersion| rdna::seal::WriterInput {
                     writer: rdna::seal::Occurrence {
                         command: owner.at.cmd(), version: version.position, generation: version.frame,
@@ -876,6 +880,13 @@ impl WriterFences {
     pub(crate) fn image_source(
         &self, range: GuestRange, read: ReadVersion,
     ) -> Result<(WriterOwner, WriteVersion, u64), &'static str> {
+        self.image_source_counted(range, read, &mut super::what_if::game_memory::Tally::default())
+    }
+
+    /// `image_source` that also adds the bytes of the read no executed command wrote (the game's own memory) to `game`.
+    pub(crate) fn image_source_counted(
+        &self, range: GuestRange, read: ReadVersion, game: &mut super::what_if::game_memory::Tally,
+    ) -> Result<(WriterOwner, WriteVersion, u64), &'static str> {
         let end = range.base.checked_add(range.len).ok_or("writer_unrecorded")?;
         if range.base == end {
             return Err("writer_unrecorded");
@@ -886,14 +897,18 @@ impl WriterFences {
         let mut unrecorded = false;
         let mut ambiguous = false;
         let mut fragmented = false;
-        index.visit_attribution(prefix, range.base..end, read, |piece| match piece.result {
-            Attribution::Known(owner, version) => {
-                if let Some(previous) = result.replace((owner, version)) {
-                    fragmented |= previous != (owner, version);
+        let span = range.base..end;
+        index.visit_attribution(prefix, range.base..end, read, |piece| {
+            game.piece(&span, &piece.bytes, &piece.result);
+            match piece.result {
+                Attribution::Known(owner, version) => {
+                    if let Some(previous) = result.replace((owner, version)) {
+                        fragmented |= previous != (owner, version);
+                    }
                 }
+                Attribution::Candidates { .. } => ambiguous = true,
+                Attribution::Unrecorded(_) => unrecorded = true,
             }
-            Attribution::Candidates { .. } => ambiguous = true,
-            Attribution::Unrecorded(_) => unrecorded = true,
         }).map_err(Unrecorded::reason)?;
         if ambiguous {
             return Err("writer_ambiguous");

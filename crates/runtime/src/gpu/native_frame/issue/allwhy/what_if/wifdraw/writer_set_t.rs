@@ -18,6 +18,7 @@
 //! short without that name.
 use super::super::super::WriterView;
 use super::super::super::writer_log::{Attribution, ReadVersion, Resource, Unrecorded, WriteVersion, WriterOwner};
+use super::super::game_memory::Tally;
 use super::{At, DrawRule, GuestRange, Outcome, Visit};
 use rdna::seal::{Input, Occurrence, Provenance, RowKey, Run, WriterInput};
 use std::collections::HashMap;
@@ -89,13 +90,22 @@ pub(in crate::gpu::native_frame) fn refused_set_input(
 pub(in crate::gpu::native_frame) fn refused_set_input_capped(
     view: &WriterView, range: GuestRange, at: At, run: Run, cap: usize,
 ) -> Result<Input, &'static str> {
+    refused_set_input_counted(view, range, at, run, cap, &mut Tally::default())
+}
+
+/// `refused_set_input_capped` that also adds the read's bytes no executed command wrote (the game's own memory) to `game`.
+pub(in crate::gpu::native_frame) fn refused_set_input_counted(
+    view: &WriterView, range: GuestRange, at: At, run: Run, cap: usize, game: &mut Tally,
+) -> Result<Input, &'static str> {
     let end = range.base.checked_add(range.len).filter(|end| *end > range.base).ok_or("writer_unrecorded")?;
     let prefix = view.prefix().ok_or("writer_unrecorded")?;
     let mut refused = Operands::new(cap);
     let mut known = Operands::new(cap);
     let mut unowned = false;
     let mut refusal = None;
+    let read = range.base..end;
     view.visit_attribution(range.base..end, ReadVersion::Ordered(Resource::Buffer), |piece| {
+        game.piece(&read, &piece.bytes, &piece.result);
         let add = |into: &mut Operands, owner: WriterOwner, version: WriteVersion| into.add(
             Occurrence { command: owner.at.cmd(), version: version.position, generation: version.frame },
             piece.bytes.clone(), version.frame, run,
@@ -153,7 +163,11 @@ impl Visit<'_> {
     pub(in crate::gpu::native_frame) fn refused_set_related(&mut self, range: GuestRange) -> Option<Input> {
         let run = self.scope.sealed_run?;
         let view = self.scope.attachment_writers.as_ref()?;
-        match refused_set_input(view, range, self.at, run) {
+        let mut game = Tally::default();
+        let answer = refused_set_input_counted(view, range, self.at, run, REFUSED_WRITER_CAP, &mut game);
+        // Bytes no executed command wrote are the game's own memory: one counted line of the command, whatever else the read answered.
+        self.scope.game_memory.add(Some(self.at), &game);
+        match answer {
             Ok(input) => Some(input),
             Err("writer_unrecorded") => None,
             Err(name) => {

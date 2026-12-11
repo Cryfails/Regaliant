@@ -159,6 +159,7 @@ fn record_args(
         let groups = record[11 + axis];
         let range = GuestRange { base: request.range.base + 4 * axis as u64, len: 4 };
         let attribution = ReadWriters::query(&request.writers, &[range], run);
+        scope.game_memory.add(Some(at), &attribution.game);
         let writer = if attribution.refusal.is_none() && attribution.known.len() == 1 {
             attribution.known.into_iter().next()
         } else {
@@ -1055,7 +1056,10 @@ impl FencedSelection {
             } else {
                 &[(TABLE_PROBE_OUTSIDE_BIT, "outside", "table.select.index_domain")]
             };
-            let ordered = stage_reads.map(|(view, reads)| stage_t::ordered_operands(view, run, reads));
+            let mut game = super::game_memory::Tally::default();
+            let ordered = stage_reads.map(|(view, reads)| stage_t::ordered_operands(view, run, reads, &mut game));
+            // The stage's descriptor bytes no executed command wrote are the game's own memory: one counted line of the command.
+            scope.game_memory.add(Some(at), &game);
             if let Some(Err(reason)) = &ordered && *reason != "writer_unrecorded" {
                 scope.replay_finding(at, Some(UNOBSERVED_SELECTION), "native_stage_descriptor_lookup", reason, format_args!("launch={launch} stage={stage:?}"));
             }

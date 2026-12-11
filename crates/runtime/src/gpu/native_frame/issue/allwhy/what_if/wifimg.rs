@@ -111,8 +111,11 @@ pub(crate) fn with_image_writer<D: crate::gpu::native_frame::images::ImageDiagno
     let mut result = None;
     diagnostics.what_if(|visits| {
         let Some(mut input) = visits.image_input(row, row.prerequisite) else { return };
+        let mut game = super::game_memory::Tally::default();
         let writer = recorder.and_then(|rec| rec.writer_log())
-            .ok_or("writer_unrecorded").and_then(|log| log.image_source(range, read));
+            .ok_or("writer_unrecorded").and_then(|log| log.image_source_counted(range, read, &mut game));
+        // The read's bytes no executed command wrote are the game's own memory: one counted line of the command.
+        visits.game_memory.add(visits.owner, &game);
         let (owner, version, read_position) = match writer {
             Ok(source) => source,
             Err(reason) => {
@@ -300,6 +303,8 @@ pub(crate) struct Visit {
 pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
+    /// The reads of the game's own memory the image decisions made, moved to the scope's counters with `drain_to`.
+    game_memory: super::game_memory::GameMemory,
     sealed: rdna::seal::WitnessBatch,
     shadows: rdna::seal::Shadows,
     additional_seals: Vec<rdna::seal::WitnessBatch>,
@@ -526,6 +531,7 @@ impl Visits {
 
     pub(crate) fn drain_to(&mut self, scope: &mut Scope) {
         scope.image_visits.append(&mut self.items);
+        scope.game_memory.absorb(&mut self.game_memory);
         scope.image_sealed.append(&mut self.additional_seals);
         if self.sealed.events().next().is_some() {
             scope.image_sealed.push(std::mem::take(&mut self.sealed));

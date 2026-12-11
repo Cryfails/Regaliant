@@ -522,10 +522,14 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     let len = match super::super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) => {
-                            if watch.enabled() && addressed != Some(true) {
-                                watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
-                                    super::super::ranges::observe_unplaced_storage(None, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
-                                });
+                            if watch.enabled() && addressed != Some(true)
+                                && super::super::ranges::guest_range(base, 1).is_ok() {
+                                let max = self.gpu.max_range();
+                                if max != 0 {
+                                    watch.under_proof("storage_descriptor_with_positive_length_passing_placement_guards", || {
+                                        super::super::ranges::observe_unplaced_storage(None, self.gpu.storage_align().max(4), max, watch);
+                                    });
+                                }
                             }
                             out.push(Reason::own(name));
                             continue;

@@ -1534,6 +1534,7 @@ mod seam_consumer {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
         storage_range: Option<u64>,
+        null_storage: Option<bool>,
         /// The bindless table as the fake has it: the slot of each (view, layout) or sampler, and how many slots it made
         /// (each is one descriptor write).
         slots: HashMap<(u64, i32, u32), u32>,
@@ -1574,6 +1575,9 @@ mod seam_consumer {
         }
         fn max_range(&self) -> u64 {
             self.0.lock().storage_range.unwrap_or(1 << 28)
+        }
+        fn null_storage(&self) -> bool {
+            self.0.lock().null_storage.unwrap_or(true)
         }
         fn lod_point(&self) -> Option<(usize, u64)> {
             self.0.lock().lod_point
@@ -1814,6 +1818,61 @@ mod seam_consumer {
                 } else {
                     assert!(gpu.runs.is_empty(), "global={global}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wifrange_compute_empty_binding_bypasses_storage_window() {
+        use allwhy::what_if::wifrange::Capture;
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        let at = at();
+        let packet = direct_packet([1, 1, 1], INITIATOR_FORCE_START_AT_000);
+        let p = hash_of(&READER);
+        let regs = regs_for(READER_AT, TABLE);
+        for (len, addressed, null_storage) in [(0, false, true), (0, false, false), (0, true, false), (1, false, false)] {
+            let setup = || {
+                let mut t = rig(vec![]);
+                let base = if len == 0 { MEM + 0x5004 } else { BUFFER + 4 };
+                put(&mut t.arena.bytes, TABLE, &vsharp(base, len));
+                t.gpu.lock().null_storage = Some(null_storage);
+                if addressed {
+                    let mut slots = Slots::default();
+                    let res = ResSlot { address: true, ..slot(0, 1, raw_buffer()) };
+                    slots.0.insert(p, ComputeSlots { sgpr: 0, res: vec![res], watchdog: None, bindings: 1 });
+                    t.c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+                    t.store.0.get_mut(&p).unwrap().object.addresses = true;
+                }
+                t
+            };
+            let expected = if len == 0 && !addressed && !null_storage {
+                Verdict::Skip("buffer_null_descriptor_unavailable")
+            } else {
+                Verdict::Done
+            };
+            let mut strict = setup();
+            assert_eq!(strict.dispatch(&packet, p, &regs), expected);
+            let mut t = setup();
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+            let mut frame = CollectWithWhatIf::start(&totals, 0);
+            let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 0);
+            t.c.what_if_binding_ranges(&at, &packet, p, &regs, &mut cx, &capture);
+            let verdict = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(), &capture);
+            let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+            assert_eq!(verdict, expected);
+            assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
+            assert_eq!(t.rec.log, strict.rec.log);
+            assert_eq!(report.contains("check=range.storage."), len > 0, "{report}");
+            assert_eq!(report.contains("check=binding.resource.null "), len == 0, "{report}");
+            let gpu = t.gpu.lock();
+            if verdict != Verdict::Done {
+                assert!(gpu.runs.is_empty());
+            } else if addressed {
+                assert_eq!(gpu.runs[0].0.len(), 1);
+            } else if len == 0 {
+                assert_eq!(gpu.runs[0].0[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE });
             }
         }
     }

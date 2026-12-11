@@ -310,6 +310,7 @@ struct Edges {
 #[derive(Default)]
 struct Witness {
     predicates: BTreeMap<&'static str, Edges>,
+    storage_positive_domain: bool,
     probe: bool,
     residual: bool,
     invalid: bool,
@@ -379,7 +380,9 @@ fn storage_predicate(rule: Rule) -> Option<&'static str> {
 }
 
 fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
-    use crate::gpu::native_frame::ranges::{BACKING_REACH, GLOBAL_POINTER, TARGET_LINEAR};
+    use crate::gpu::native_frame::ranges::{
+        BACKING_REACH, GLOBAL_POINTER, STORAGE_POSITIVE, STORAGE_POSITIVE_DOMAIN, TARGET_LINEAR,
+    };
 
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
@@ -408,6 +411,11 @@ fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
                 && matches!(predicate, PredicateVisit::Branch { .. }) && matches!(check.outcome, Outcome::Tainted { .. })) {
                 // A stand-in can drive later checks but cannot prove pointer resolution.
                 witness.mark(predicate, check.outcome, check.assumption.is_some());
+                if check.rule == Rule::Range(R::StoragePositive)
+                    && let PredicateVisit::Partition { id: STORAGE_POSITIVE, proof: STORAGE_POSITIVE_DOMAIN } = predicate
+                {
+                    witness.storage_positive_domain |= check.outcome == (Outcome::Finite { encodings: 1, pass_bits: 1 });
+                }
             }
         }
         // Keep the two named driver allocation results in their own sites.
@@ -455,16 +463,25 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
         // varies missing operands and T reads ordered writer output, which
         // can itself be absent. P assumes a proof with known operands.
         let needs_partition = matches!(*mode, "T" | "V");
-        let complete = witness.predicates.values().any(|edges| {
-            edges.pass && edges.fail
+        let has_required_edges = |(predicate, edges): (&&str, &Edges)| {
+            if let ("range.storage.positive", crate::gpu::native_frame::ranges::STORAGE_POSITIVE) = (*id, *predicate) {
+                // See draw and compute's wifrange_*_empty_binding_bypasses_storage_window tests.
+                edges.pass && !edges.fail && witness.storage_positive_domain
+            } else {
+                edges.pass && edges.fail
+            }
+        };
+        let complete = witness.predicates.iter().any(|entry @ (_, edges)| {
+            has_required_edges(entry)
                 && (*mode != "P" || edges.conditional)
                 && (!needs_partition || edges.partition)
         });
         if witness.invalid || !complete {
             let reason = if witness.invalid {
                 "invalid predicate evidence"
-            } else if !witness.predicates.values().any(|edges| edges.pass && edges.fail) {
-                if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
+            } else if !witness.predicates.iter().any(has_required_edges) {
+                if *id == "range.storage.positive" { "missing consumed pass or proof that empty bindings bypass the predicate" }
+                else if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
                 else { "missing pass and fail branches from the same predicate" }
             } else if needs_partition {
                 "missing proved shadow partition from the deciding predicate"

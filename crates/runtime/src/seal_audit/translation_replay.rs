@@ -182,14 +182,38 @@ impl Capture {
     }
 
     pub(crate) fn report(&self, batch: &WitnessBatch, text: &mut String) {
-        let Some(capture) = self.id else {
+        let mut found = Matches::default();
+        for batch in std::iter::once(batch).chain(&self.adopted) {
+            self.fold_matches(&mut found, batch);
+        }
+        self.report_matches(&found, text);
+    }
+
+    /// The adopted batches, moved out for a per-command fold (fixm4mem3).
+    pub(crate) fn take_adopted(&mut self) -> Vec<WitnessBatch> {
+        std::mem::take(&mut self.adopted)
+    }
+
+    /// Held size of the adopted batches: (events, bytes).
+    pub(crate) fn held(&self) -> (usize, usize) {
+        self.adopted.iter().map(WitnessBatch::held).fold((0, 0), |(e, b), (e2, b2)| (e + e2, b + b2))
+    }
+
+    /// One batch into the running exact-match counts. Events before the capture has an identity have no
+    /// operand scope and cannot be observed translation evidence (`specialization` needs the identity too).
+    pub(crate) fn fold_matches(&self, found: &mut Matches, batch: &WitnessBatch) {
+        if let Some(capture) = self.id {
+            matches_into(found, capture, &self.scopes, batch);
+        }
+    }
+
+    pub(crate) fn report_matches(&self, found: &Matches, text: &mut String) {
+        if self.id.is_none() {
             return;
-        };
-        let batches = std::iter::once(batch).chain(&self.adopted);
-        let found = matches(capture, &self.scopes, batches);
+        }
         let _ = writeln!(text, "seal_translation exact_rows={} accepted={} rejected={}",
             found.rows.len(), found.accepted, found.rejected);
-        for ((row, branch, outcome), count) in found.branches {
+        for ((row, branch, outcome), count) in &found.branches {
             let _ = writeln!(text, "seal_translation_check={} branch={branch} outcome={outcome:?} occurrences={count}", row.check);
         }
     }
@@ -226,7 +250,9 @@ impl Operands {
     }
 }
 
-struct Matches {
+/// Running exact-match counts, bounded by rows and branches.
+#[derive(Default)]
+pub(crate) struct Matches {
     accepted: usize,
     rejected: usize,
     rows: BTreeSet<RowKey<'static>>,
@@ -235,10 +261,9 @@ struct Matches {
 
 /// Exact captured events retain their native binding and declared outcome.
 /// These observations do not discharge counterfactual P/V obligations.
-fn matches<'a>(capture: u64, scopes: &[Operands], batches: impl IntoIterator<Item = &'a WitnessBatch>) -> Matches {
-    let mut result = Matches { accepted: 0, rejected: 0, rows: BTreeSet::new(), branches: BTreeMap::new() };
+fn matches_into(result: &mut Matches, capture: u64, scopes: &[Operands], batch: &WitnessBatch) {
     let rows = rows();
-    for (witness, sequence, input) in batches.into_iter().flat_map(WitnessBatch::events) {
+    for (witness, sequence, input) in batch.events() {
         if input.scenario != OBSERVED {
             continue;
         }
@@ -268,7 +293,6 @@ fn matches<'a>(capture: u64, scopes: &[Operands], batches: impl IntoIterator<Ite
             result.rejected += 1;
         }
     }
-    result
 }
 
 pub(crate) fn is_sealed_check(check: &str) -> bool {

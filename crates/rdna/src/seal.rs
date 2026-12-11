@@ -348,6 +348,40 @@ impl WitnessBatch {
         })
     }
 
+    /// Move every committed evaluation, event and replay attempt out, in order, for a consumer that
+    /// folds them; the sequence counter stays, so later evaluations keep unique sequences and cache
+    /// links. Call only between evaluations (a `while_proved` window or a pending evaluation keeps
+    /// its own indices into this batch).
+    pub fn take_committed(&mut self) -> Self {
+        Self {
+            next: 0,
+            replay_attempts: std::mem::take(&mut self.replay_attempts),
+            evaluations: std::mem::take(&mut self.evaluations),
+            events: std::mem::take(&mut self.events),
+            scratch_evaluations: Vec::new(),
+            scratch_events: Vec::new(),
+        }
+    }
+
+    /// Committed decisive witnesses (a cheap length, without related inputs).
+    pub fn committed_len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Held size: (events as `events()` yields them, bytes of the committed storage by capacity and
+    /// the inputs' inline size; shared heap parts of a provenance are not counted).
+    pub fn held(&self) -> (usize, usize) {
+        use std::mem::size_of;
+        let related: usize = self.evaluations.iter().map(|evaluation| evaluation.related.capacity()).sum();
+        let events = self.events.iter()
+            .map(|event| 1 + self.evaluations[event.evaluation].related.len()).sum();
+        let bytes = self.replay_attempts.capacity() * size_of::<(u64, Input)>()
+            + self.evaluations.capacity() * size_of::<CommittedEvaluation>()
+            + related * size_of::<Input>()
+            + self.events.capacity() * size_of::<DecisiveWitness>();
+        (events, bytes)
+    }
+
     /// Join completed evaluations with their original inputs and cache links.
     pub fn append(&mut self, mut other: Self) {
         self.append_scratch(&mut other);

@@ -135,6 +135,11 @@ pub(in crate::gpu::native_frame) struct Queue {
 }
 
 impl Queue {
+    /// The commands whose job has not run (their checks stay unfolded until `finish`).
+    pub(in crate::gpu::native_frame) fn pending(&self) -> impl Iterator<Item = At> + '_ {
+        self.jobs.iter().map(|&(at, _)| at)
+    }
+
     pub(in crate::gpu::native_frame) fn can_enqueue(&self) -> bool {
         self.attempts < MAX_JOBS
     }

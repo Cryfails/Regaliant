@@ -358,7 +358,8 @@ fn fixm4mem_attribution_refusal_is_named() {
 }
 
 /// The seal events written through the report spool are the events written into one String, in the same order, and the text
-/// held in memory stays under a chunk plus one event line.
+/// held in memory stays under a chunk plus one event line. Since fixm4mem2 a key keeps at most SEAL_EVENT_SAMPLES lines, so
+/// 6,000 rounds of the fixture stay under one chunk (fixm4mem3: the bound the per-command fold relies on).
 #[test]
 fn fixm4mem_spilled_events_equal_in_memory_events() {
     use crate::seal_audit::{replay, spill::{Spill, SPILL_CHUNK}};
@@ -371,7 +372,8 @@ fn fixm4mem_spilled_events_equal_in_memory_events() {
     for _ in 0..rounds {
         audit.batch("native_command", &batch, |_| None, &mut whole);
     }
-    assert!(whole.len() > 2 * SPILL_CHUNK, "the fixture must exceed a chunk: {}", whole.len());
+    assert!(whole.len() < SPILL_CHUNK, "capped event lines stay under a chunk: {}", whole.len());
+    assert!(whole.contains("seal_event=") && !whole.contains("seal_event_summary"), "{whole}");
     let path = std::env::temp_dir().join(format!("fixm4mem-events-{}.txt", std::process::id()));
     let mut spill = Spill::create(&path).unwrap();
     let mut text = String::from("# WHATIF v1 head\n");

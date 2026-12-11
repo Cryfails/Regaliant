@@ -526,9 +526,31 @@ pub(crate) fn test_plane_lines(scope: &Scope, at: At) -> Vec<(&'static str, &'st
     }).collect()
 }
 
+/// sealed_draw lines keep a count, the first occurrence and at most SEAL_EVENT_SAMPLES full lines per
+/// (check, part, class, branch, outcome); every drop is a named line (fixm4mem3).
+pub(super) type SealedDrawCap = crate::seal_audit::replay::LineCap<(&'static str, &'static str, &'static str, &'static str, rdna::seal::Outcome)>;
+
+pub(super) fn sealed_draw_cap() -> SealedDrawCap {
+    crate::seal_audit::replay::LineCap::new("sealed_draw")
+}
+
+pub(super) fn report_sealed_draw_cap(cap: &SealedDrawCap, text: &mut String) {
+    cap.report(text, |(check, part, class, branch, outcome)| format!("{check}/{part}/{class}/{branch}/{outcome:?}"));
+}
+
+#[cfg(test)]
 pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut String) {
+    let mut cap = sealed_draw_cap();
+    report_sealed_draw_capped(&mut cap, batch, text);
+    report_sealed_draw_cap(&cap, text);
+}
+
+pub(super) fn report_sealed_draw_capped(cap: &mut SealedDrawCap, batch: &rdna::seal::WitnessBatch, text: &mut String) {
     use std::fmt::Write;
     for (event, evaluation, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifdraw") {
+        if !cap.admit((input.row.check, input.row.part, input.class, event.branch(), event.outcome()), input.occurrence.command, input.run) {
+            continue;
+        }
         let (file, line, column) = event.site();
         let crate_path = file.find("crates/").or_else(|| file.find("crates\\"))
             .map(|index| &file[index..]).unwrap_or("<crate path unavailable>");

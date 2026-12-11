@@ -1295,11 +1295,13 @@ fn resolver_reason(code: u32) -> &'static str {
     crate::gpu::native_frame::ring::code_name(code).unwrap_or("table_probe_resolver_status_unrecognized")
 }
 
-fn forget(scope: &mut Scope, at: At, rule: Check, value: u64) {
+pub(super) fn forget(scope: &mut Scope, at: At, rule: Check, value: u64) {
     if let Some(checks) = scope.checks.get_mut(&at) {
-        checks.retain(|check| check.rule != rule.rule() || check.value != Some(value) || !matches!(check.outcome,
-            Outcome::Unresolved("device_table_address" | "device_table_words" | "null_slot_selection_on_device" | "unproved_slot_selection_on_device")
-            | Outcome::NotApplicable("entry_not_null_or_unproved")));
+        checks.retain(|check| check.rule != rule.rule() || check.value != Some(value) || !super::check_fold::forgettable(check.outcome));
+    }
+    // fixm4mem4: the command's lines folded at an earlier fence are withdrawn by a tombstone.
+    if let Some(fold) = scope.check_fold.as_mut() {
+        fold.forget(at, rule.rule(), value);
     }
 }
 

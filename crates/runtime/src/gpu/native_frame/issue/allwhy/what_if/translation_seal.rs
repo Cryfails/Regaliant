@@ -3,6 +3,7 @@
 use crate::gpu::native_frame::compute::{At, ComputeId, ComputeLookup};
 use crate::gpu::native_frame::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_frame::receipt_selection::{self, GraphicsCache, Lookup, ReceiptOrigin};
+use crate::seal_audit::replay::LineCap;
 use ash::vk;
 use rdna::seal::{
     Estimate, Evaluation, Input, Occurrence, On, Outcome, PartitionVisit, Provenance, Run, Shadows,
@@ -449,6 +450,8 @@ pub(super) struct Selections {
     adopted_at: HashMap<usize, At>,
     reused: Vec<(At, At, translate::Stage, u64)>,
     carried: Vec<(At, std::sync::Arc<Adopted>)>,
+    /// First carries already folded: held only so their addresses stay unique in `adopted_at`.
+    kept: Vec<std::sync::Arc<Adopted>>,
     stops: Vec<Stop>,
     substitutes: Vec<(At, translate::Stage, &'static str)>,
 }
@@ -466,59 +469,159 @@ impl Stop {
     }
 }
 
-impl Selections {
+/// The selections' report, folded per command (fixm4mem3): each section keeps its own lines, in order,
+/// with a count, the first occurrence and at most SEAL_EVENT_SAMPLES full lines per key; every drop is a
+/// named line. A first carry's adopted lines keep their own cap, as before; a stop's adopted lines share
+/// one cap, since a stop repeats per command.
+pub(super) struct SelectionReport {
+    decisions: String,
+    decision_cap: LineCap<(&'static str, &'static str, &'static str, rdna::seal::Outcome, &'static str)>,
+    carried: String,
+    stops: String,
+    stop_cap: LineCap<(String, &'static str, &'static str)>,
+    stop_batches: SealedCheckCap,
+    substitutes: String,
+    substitute_cap: LineCap<(String, &'static str)>,
+    reused: String,
+    reuse_cap: LineCap<(String, u64, u64)>,
+}
+
+impl Default for SelectionReport {
+    fn default() -> Self {
+        Self {
+            decisions: String::new(), decision_cap: LineCap::new("shader_seal_selection"),
+            carried: String::new(), stops: String::new(), stop_cap: LineCap::new("shader_seal_stop"),
+            stop_batches: sealed_check_cap(), substitutes: String::new(), substitute_cap: LineCap::new("shader_seal_substitute"),
+            reused: String::new(), reuse_cap: LineCap::new("shader_seal_reuse"),
+        }
+    }
+}
+
+impl SelectionReport {
     pub(super) fn report(&self, text: &mut String) {
+        text.push_str(&self.decisions);
+        self.decision_cap.report(text, |(check, class, branch, outcome, selection)| format!("{check}/{class}/{branch}/{outcome:?}/{selection}"));
+        text.push_str(&self.carried);
+        text.push_str(&self.stops);
+        self.stop_cap.report(text, |(stage, refusal, cause)| format!("{stage}/{refusal}/{cause}"));
+        report_sealed_check_cap(&self.stop_batches, text);
+        text.push_str(&self.substitutes);
+        self.substitute_cap.report(text, |(stage, reason)| format!("{stage}/{reason}"));
+        text.push_str(&self.reused);
+        self.reuse_cap.report(text, |(stage, origin, module)| format!("{stage}/{origin}/{module:016x}"));
+    }
+
+    pub(super) fn held_text(&self) -> usize {
+        self.decisions.capacity() + self.carried.capacity() + self.stops.capacity() + self.substitutes.capacity() + self.reused.capacity()
+    }
+}
+
+impl Selections {
+    #[cfg(test)]
+    pub(super) fn report(&self, text: &mut String) {
+        let mut out = SelectionReport::default();
+        self.fold_into(None, &mut out, &mut String::new());
+        out.report(text);
+    }
+
+    #[cfg(test)]
+    pub(super) fn feed_replay(&self, audit: &mut crate::seal_audit::replay::Frame<'_>, text: &mut String) {
+        self.fold_into(Some(audit), &mut SelectionReport::default(), text);
+    }
+
+    /// Everything selected since the last fold: the audit takes its adopted batches and stops, and the
+    /// report sections take their lines. `drain` then drops it.
+    pub(super) fn fold_into(
+        &self, mut audit: Option<&mut crate::seal_audit::replay::Frame<'_>>, out: &mut SelectionReport, audit_text: &mut String,
+    ) {
         for (event, sequence, input) in self.decisions.events() {
             if !crate::seal_audit::admits_captured(event, input, &entries()[receipt_selection::CHECK]) {
-                let _ = writeln!(text, "shader_seal_gap command={} reason=unregistered_receipt_lookup", input.occurrence.command);
+                if out.decision_cap.admit((input.row.check, input.class, "unregistered_receipt_lookup", event.outcome(), input.specialization),
+                    input.occurrence.command, input.run)
+                {
+                    let _ = writeln!(out.decisions, "shader_seal_gap command={} reason=unregistered_receipt_lookup", input.occurrence.command);
+                }
                 continue;
             }
-            let _ = writeln!(text,
+            if !out.decision_cap.admit((input.row.check, input.class, event.branch(), event.outcome(), input.specialization),
+                input.occurrence.command, input.run)
+            {
+                continue;
+            }
+            let _ = writeln!(out.decisions,
                 "sealed_check={} part=0 class={} command={} operand_version={} evaluation={sequence} kind=E branch={} outcome={:?} selection={:?}",
                 input.row.check, input.class, input.occurrence.command, input.occurrence.version,
                 event.branch(), event.outcome(), input.specialization);
         }
         for (at, adopted) in &self.carried {
-            report_at(adopted, Some(*at), text);
+            if let Some(audit) = audit.as_deref_mut() {
+                adopted.feed_replay(audit, Some(*at), audit_text);
+            }
+            report_at(adopted, Some(*at), &mut out.carried, None);
         }
         for Stop { at, stage, name, origin } in &self.stops {
-            if let Some(name) = name {
-                let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={name}", at.cmd());
+            if let Some(audit) = audit.as_deref_mut() {
+                match origin {
+                    Ok(adopted) => adopted.feed_replay(audit, Some(*at), audit_text),
+                    Err(missing) => audit.finding("selected_shader_origin", None, at.cmd(), missing.name,
+                        format_args!("stage={stage:?} refusal={:?} origin={:?}", name.unwrap_or(missing.name), missing.cause), audit_text),
+                }
+            }
+            if let Some(name) = name
+                && out.stop_cap.admit_line((format!("{stage:?}"), name, "-"), at.cmd(), None)
+            {
+                let _ = writeln!(out.stops, "shader_seal_stop command={} stage={stage:?} refusal={name}", at.cmd());
             }
             match origin {
-                Ok(adopted) => report_at(adopted, Some(*at), text),
+                Ok(adopted) => report_at(adopted, Some(*at), &mut out.stops, Some(&mut out.stop_batches)),
                 Err(missing) => {
-                    let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={} cause={}",
-                        at.cmd(), missing.name, missing.cause);
+                    if out.stop_cap.admit_line((format!("{stage:?}"), missing.name, missing.cause), at.cmd(), None) {
+                        let _ = writeln!(out.stops, "shader_seal_stop command={} stage={stage:?} refusal={} cause={}",
+                            at.cmd(), missing.name, missing.cause);
+                    }
                 }
             }
         }
         for (at, stage, reason) in &self.substitutes {
-            let _ = writeln!(text, "shader_seal_substitute command={} stage={stage:?} provenance=substitute reason={reason}", at.cmd());
+            if out.substitute_cap.admit_line((format!("{stage:?}"), reason), at.cmd(), None) {
+                let _ = writeln!(out.substitutes, "shader_seal_substitute command={} stage={stage:?} provenance=substitute reason={reason}", at.cmd());
+            }
         }
         for &(at, origin, stage, module) in &self.reused {
-            let _ = writeln!(text, "shader_seal_reuse command={} origin={} stage={stage:?} result={module:016x}",
-                at.cmd(), origin.cmd());
+            if out.reuse_cap.admit_line((format!("{stage:?}"), origin.cmd(), module), at.cmd(), None) {
+                let _ = writeln!(out.reused, "shader_seal_reuse command={} origin={} stage={stage:?} result={module:016x}",
+                    at.cmd(), origin.cmd());
+            }
         }
     }
 
-    pub(super) fn feed_replay(&self, audit: &mut crate::seal_audit::replay::Frame<'_>, text: &mut String) {
-        for (at, adopted) in &self.carried {
-            adopted.feed_replay(audit, Some(*at), text);
-        }
-        for stop in &self.stops {
-            if let Ok(adopted) = &stop.origin {
-                adopted.feed_replay(audit, Some(stop.at), text);
-            }
-            if let Err(missing) = &stop.origin {
-                audit.finding("selected_shader_origin", None, stop.at.cmd(), missing.name,
-                    format_args!("stage={:?} refusal={:?} origin={:?}", stop.stage, stop.name.unwrap_or(missing.name), missing.cause), text);
-            }
-        }
+    /// Drop what `fold_into` took. A first carry's receipt stays alive (only its handle), so its address
+    /// keeps naming it in `adopted_at` for the rest of the frame.
+    pub(super) fn drain(&mut self) {
+        drop(self.decisions.take_committed());
+        self.kept.extend(self.carried.drain(..).map(|(_, adopted)| adopted));
+        self.stops.clear();
+        self.substitutes.clear();
+        self.reused.clear();
+    }
+
+    /// Held size: (decision events, bytes of the decisions and the per-command lists).
+    pub(super) fn held(&self) -> (usize, usize) {
+        use std::mem::size_of;
+        let (events, bytes) = self.decisions.held();
+        (events, bytes + self.carried.capacity() * size_of::<(At, std::sync::Arc<Adopted>)>()
+            + self.stops.capacity() * size_of::<Stop>() + self.substitutes.capacity() * size_of::<(At, translate::Stage, &str)>()
+            + self.reused.capacity() * size_of::<(At, At, translate::Stage, u64)>()
+            + self.kept.capacity() * size_of::<std::sync::Arc<Adopted>>())
     }
 }
 
 impl Adopted {
+    /// Held size of its sealed batch: (events, bytes).
+    pub(super) fn held(&self) -> (usize, usize) {
+        self.batch.held()
+    }
+
     pub(super) fn feed_replay(
         &self, audit: &mut crate::seal_audit::replay::Frame<'_>, at: Option<At>, text: &mut String,
     ) {
@@ -693,23 +796,48 @@ fn selected(scope: &mut super::Scope, at: At, request: Lookup<'_>) {
     }
 }
 
-pub(super) fn report_adopted(adopted: &Adopted, text: &mut String) {
-    report_batch(&adopted.batch, text, Some(adopted), None);
+pub(super) type SealedCheckCap = LineCap<(&'static str, &'static str, &'static str, &'static str, rdna::seal::Outcome)>;
+
+pub(super) fn sealed_check_cap() -> SealedCheckCap {
+    LineCap::new("sealed_check")
 }
 
-fn report_at(adopted: &Adopted, at: Option<At>, text: &mut String) {
+pub(super) fn report_sealed_check_cap(cap: &SealedCheckCap, text: &mut String) {
+    cap.report(text, |(check, part, class, branch, outcome)| format!("{check}/{part}/{class}/{branch}/{outcome:?}"));
+}
+
+pub(super) fn report_adopted(adopted: &Adopted, text: &mut String) {
+    let mut cap = sealed_check_cap();
+    report_batch(&adopted.batch, text, Some(adopted), None, &mut cap);
+    report_sealed_check_cap(&cap, text);
+}
+
+/// An adopted receipt's lines: under its own cap (a first carry), or under a shared one (a stop repeats per command).
+fn report_at(adopted: &Adopted, at: Option<At>, text: &mut String, shared: Option<&mut SealedCheckCap>) {
     if let Some(receipt) = &adopted.stored {
         receipt.report(at.expect("a stored receipt is reported only when adopted"), text);
+    } else if let Some(cap) = shared {
+        report_batch(&adopted.batch, text, Some(adopted), at, cap);
     } else {
-        report_batch(&adopted.batch, text, Some(adopted), at);
+        let mut cap = sealed_check_cap();
+        report_batch(&adopted.batch, text, Some(adopted), at, &mut cap);
+        report_sealed_check_cap(&cap, text);
     }
 }
 
+#[cfg(test)]
 pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
-    report_batch(batch, text, None, None);
+    let mut cap = sealed_check_cap();
+    report_capped(&mut cap, batch, text);
+    report_sealed_check_cap(&cap, text);
 }
 
-fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopted>, at: Option<At>) {
+/// The frame batch's sealed_check lines under the frame's running cap (fixm4mem3: folded per command).
+pub(super) fn report_capped(cap: &mut SealedCheckCap, batch: &WitnessBatch, text: &mut String) {
+    report_batch(batch, text, None, None, cap);
+}
+
+fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopted>, at: Option<At>, cap: &mut SealedCheckCap) {
     for (witness, sequence, input) in batch.events() {
         if input.row.family != "wiftrans" {
             continue;
@@ -721,6 +849,10 @@ fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopt
                 && bindings.iter().any(|entry| entry.row == input.row && entry.binding.branch == witness.branch()),
         };
         if admitted {
+            let command = at.as_ref().map_or(input.occurrence.command, At::cmd);
+            if !cap.admit((input.row.check, input.row.part, input.class, witness.branch(), witness.outcome()), command, input.run) {
+                continue;
+            }
             let _ = write!(
                 text,
                 "sealed_check={} part={} class={} command={} operand_version={} evaluation={} kind={} branch={} outcome={:?}",

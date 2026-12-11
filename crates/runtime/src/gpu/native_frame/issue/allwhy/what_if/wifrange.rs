@@ -1149,6 +1149,7 @@ impl Watch for &Capture<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn audit_replay<'a>(
     capture: u64, expected: &'a [rdna::seal::Input], batches: impl IntoIterator<Item = &'a rdna::seal::WitnessBatch>,
     recording_gaps: std::collections::BTreeMap<rdna::seal::RowKey<'a>, Vec<String>>,
@@ -1162,6 +1163,19 @@ pub(super) fn audit_replay<'a>(
         .as_ref().map_err(Clone::clone)?;
     seal_audit::verify_with_recording_gaps(rows, entries, batches, AuditMode::Replay { capture, expected },
         &Proofs::default(), recording_gaps)
+}
+
+/// The range seal audit as a running fold (fixm4mem3): the same catalogue audit as `audit_replay`, fed
+/// each command's batches at its end.
+pub(super) fn replay_fold(capture: u64) -> Result<crate::seal_audit::verify_fold::VerifyFold<'static>, String> {
+    use crate::seal_audit::{self, AuditMode, Proofs};
+    use rdna::seal::registry::{self, Entry};
+    use std::sync::OnceLock;
+    static ENTRIES: OnceLock<Result<Vec<Entry<'static>>, String>> = OnceLock::new();
+    let rows = seal_audit::catalogues::parse("wifrange", include_str!("../catalogue/wifrange.tsv"))?;
+    let entries = ENTRIES.get_or_init(|| registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv")))
+        .as_ref().map_err(Clone::clone)?;
+    seal_audit::verify_fold::VerifyFold::new(rows, entries, AuditMode::Replay { capture, expected: &[] }, &Proofs::default())
 }
 
 pub(in crate::gpu::native_frame) fn replay_row(owner: &'static str, check: &'static str) -> rdna::seal::RowKey<'static> {

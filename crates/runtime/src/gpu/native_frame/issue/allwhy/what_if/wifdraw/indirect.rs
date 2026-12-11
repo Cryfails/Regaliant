@@ -181,6 +181,9 @@ pub(in crate::gpu::native_frame) fn record(
 }
 
 impl Snapshot {
+    /// The command the snapshot's finish still changes (its checks stay unfolded until then).
+    pub(in crate::gpu::native_frame) fn at(&self) -> At { self.at }
+
     pub(in crate::gpu::native_frame) fn finish(self, scope: &mut Scope) {
         let Some(run) = scope.sealed_run else { return };
         let indexed = self.job.form == kernels::ARGS_FORM_INDEXED;

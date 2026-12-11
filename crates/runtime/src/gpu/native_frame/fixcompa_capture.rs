@@ -35,7 +35,25 @@ impl Capture {
     pub(in crate::gpu::native_frame) fn finish(self) -> Vec<WitnessBatch> {
         std::mem::take(&mut *self.frame.batches.lock())
     }
+
+    /// The frame's handle for its per-command fold (fixm4mem3).
+    pub(in crate::gpu::native_frame) fn source(&self) -> Source {
+        Source(self.frame.clone())
+    }
 }
+
+/// The batches the queue readers handed over so far, taken by the frame's per-command fold.
+pub(crate) struct Source(Arc<FrameCapture>);
+
+impl Source {
+    pub(in crate::gpu::native_frame) fn take(&self) -> Vec<WitnessBatch> {
+        std::mem::take(&mut *self.0.batches.lock())
+    }
+}
+
+/// A reader hands its committed evidence to the frame once it holds this many witnesses (fixm4mem3):
+/// one lock per chunk, not per evaluation, and a reader's held batch stays bounded.
+const HAND_OVER_EVENTS: usize = 4_096;
 
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -57,7 +75,13 @@ impl Queue {
     pub(in crate::gpu::native_frame) fn begin(
         &mut self, input: impl FnOnce(u64) -> Input,
     ) -> Option<Evaluation<'_, On>> {
-        let id = self.frame.as_ref()?.id;
+        let frame = self.frame.as_ref()?;
+        let id = frame.id;
+        // No evaluation is pending here (it would borrow the batch): the committed chunk moves whole,
+        // each replay attempt with its own events.
+        if self.batch.committed_len() >= HAND_OVER_EVENTS {
+            frame.batches.lock().push(self.batch.take_committed());
+        }
         Some(Evaluation::begin(&mut self.batch, || input(id)))
     }
 }

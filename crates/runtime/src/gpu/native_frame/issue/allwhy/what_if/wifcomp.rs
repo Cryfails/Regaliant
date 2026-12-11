@@ -1245,6 +1245,7 @@ mod witnesses;
 #[path = "wifcomp_cp_witnesses.rs"]
 mod cp_witnesses;
 
+#[cfg(test)]
 pub(super) fn report_replay<'a>(
     batches: impl IntoIterator<Item = &'a rdna::seal::WitnessBatch>, run: rdna::seal::Run, text: &mut String,
 ) {

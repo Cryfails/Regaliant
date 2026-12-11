@@ -1366,7 +1366,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy, S: ReaderSealStorage> CommandHook f
     fn what_if_packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
-            D::what_if(&mut w.allwhy).packet(at, opcode, header, words, predicated);
+            let scope = D::what_if(&mut w.allwhy);
+            // fixm4mem3: the previous command has ended; its seal evidence is folded and dropped.
+            scope.command_end();
+            scope.packet(at, opcode, header, words, predicated);
         }
     }
 

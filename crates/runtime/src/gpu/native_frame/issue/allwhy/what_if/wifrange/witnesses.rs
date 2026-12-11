@@ -458,12 +458,12 @@ impl DescriptorWitness {
             | Outcome::Exact(true)
             | Outcome::Selector { taken: true, .. }
             | Outcome::TaintedWord(_)
-            | Outcome::Tainted { pass: true }
+            | Outcome::Tainted { pass: true, .. }
             | Outcome::TaintedPredicate { pass: true, .. } => self.pass = true,
             Outcome::Assumed { pass: false, .. }
             | Outcome::Exact(false)
             | Outcome::Selector { taken: false, .. }
-            | Outcome::Tainted { pass: false }
+            | Outcome::Tainted { pass: false, .. }
             | Outcome::TaintedPredicate { pass: false, .. } => self.fail = true,
             Outcome::Residual(reason) => self.residual = Some(reason),
             // Symbolic coverage and absent/N/A evidence alone are not
@@ -472,6 +472,8 @@ impl DescriptorWitness {
         }
     }
 }
+
+const CATALOGUE: &str = include_str!("../../catalogue/wifrange.tsv");
 
 fn missing_descriptor(catalogue: &str, registered: &BTreeMap<&str, DescriptorWitness>) -> Vec<String> {
     let mut missing = Vec::new();
@@ -488,7 +490,69 @@ fn missing_descriptor(catalogue: &str, registered: &BTreeMap<&str, DescriptorWit
         let witness = registered.get(id).unwrap_or(&unavailable);
         // A residual names an input no replay producer gave the check. A
         // missing fixture for a decidable branch never counts as a residual.
-        if witness.residual {
+        if matches!((*id, witness.residual),
+            ("binding.register.allocation", Some("hypothetical_texel_registration_has_no_vkCreateBufferView_status_or_bindless_slot_assignment"))
+            if witness.assumed && witness.pass && witness.fail)
+            || matches!((*id, witness.residual),
+                ("table.select.null_selected", Some("successful_invocation_table_slot_from_translated_shader_is_not_read_back"))
+                if witness.exact && witness.fail)
+        {
+            continue;
+        }
+        let evaluated = match *mode {
+            "E" | "G" => witness.exact,
+            "P" => witness.assumed,
+            "T" => witness.tainted || witness.quantified,
+            "V" => witness.quantified,
+            _ => false,
+        };
+        if !(evaluated && witness.pass && witness.fail) {
+            let proof = if evaluated {
+                ""
+            } else {
+                "evaluation mode unexercised; "
+            };
+            missing.push(format!(
+                "{} {id} {owner}: {proof}{}",
+                line + 1,
+                match (witness.pass, witness.fail) {
+                    (true, false) => "missing fail witness",
+                    (false, true) => "missing pass witness",
+                    (false, false) => "missing pass and fail witnesses",
+                    (true, true) => "pass and fail present",
+                }
+            ));
+        }
+    }
+    missing
+}
+
+pub(super) fn audit_row(scope: &Scope, rule: R) -> Vec<String> {
+    let id = rule.metadata().0;
+    let row = CATALOGUE.lines().skip(1).find(|row| row.split('\t').nth(1) == Some(id)).unwrap();
+    let catalogue = format!("{}\n{row}", CATALOGUE.lines().next().unwrap());
+    missing(&catalogue, &registered(scope), None)
+}
+
+fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: Option<&str>) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (line, row) in catalogue.lines().enumerate().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [owner, id, _, mode, source] = fields.as_slice() else {
+            missing.push(format!("{} malformed catalogue row", line + 1));
+            continue;
+        };
+        if owner_prefix.is_some_and(|prefix| !owner.starts_with(prefix)) {
+            continue;
+        }
+        if !matches!(*mode, "P" | "T" | "V" | "G" | "E") || source.is_empty() {
+            missing.push(format!("{} {id} {owner}: evaluation mode/source", line + 1));
+        }
+        let unavailable = Witness::default();
+        let witness = registered.get(id).unwrap_or(&unavailable);
+        // The only allowed bypass is the actual attempted driver/slot
+        // result, explicitly registered as a named residual by preflight.
+        if *mode == "G" && witness.residual {
             continue;
         }
         // The catalogue's stand-in kind identifies the input source. V

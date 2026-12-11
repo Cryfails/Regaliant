@@ -11,7 +11,7 @@ use crate::gpu::native_frame::{
     issue::{
         allwhy::what_if::{
             Outcome, Scope, wiftrans_rdna,
-            wiftrans::{Check, Translation, finite, record, record_stage},
+            wiftrans::{Check, Translation, TranslationRoute, finite, record, record_stage},
             wiftrans_stage as sites,
         },
         seam::BookRef,
@@ -634,7 +634,7 @@ pub(super) mod tests {
         regs.set(Space::Sh, PS_PGM_LO, (ADDR >> 8) as u32);
 
         let mut exact = Scope::default();
-        stages.what_if_stages(AT, &regs, &mem, None, &mut exact);
+        stages.what_if_stages(AT, &regs, &mem, false, None, &mut exact);
         assert!(exact.shader_test_rows(AT, Check::Translation).any(|(part, result, _)| {
             part == 1 && result == Outcome::Exact(true)
         }));
@@ -644,7 +644,7 @@ pub(super) mod tests {
         // exact refusal in a different, higher-numbered interpolant slot.
         regs.unprove_addr(SPI_SHADER_COL_FORMAT);
         let mut conditional = Scope::default();
-        stages.what_if_stages(AT, &regs, &mem, None, &mut conditional);
+        stages.what_if_stages(AT, &regs, &mem, false, None, &mut conditional);
         assert!(conditional.shader_test_rows(AT, Check::StageSpec).any(|(part, result, _)| {
             part == 1 && result == (Outcome::InterfaceDomain { success_possible: true, failure_possible: true })
         }));
@@ -683,7 +683,7 @@ pub(super) mod tests {
         let read = |arena: &Versions, ordinal| {
             let mut scope = Scope::default();
             let mem = StageMem { arena, images: &NoImages, sub: Some(ordinal), shaders: None };
-            stages.what_if_stages(AT, &regs, &mem, Some(BookRef::Plain(&book)), &mut scope);
+            stages.what_if_stages(AT, &regs, &mem, false, Some(BookRef::Plain(&book)), &mut scope);
             scope.shader_test_rows(AT, Check::ProgramBytes).map(|(_, outcome, _)| outcome).collect::<Vec<_>>()
         };
         assert!(read(&arena, 2).contains(&Outcome::Exact(true)));
@@ -734,7 +734,7 @@ pub(super) mod tests {
         let read = |arena: &dyn Arena| {
             let mut scope = Scope::default();
             let mem = StageMem { arena, images: &NoImages, sub: None, shaders: None };
-            stages.what_if_stages(AT, &regs, &mem, Some(BookRef::Plain(&book)), &mut scope);
+            stages.what_if_stages(AT, &regs, &mem, false, Some(BookRef::Plain(&book)), &mut scope);
             scope
         };
         let has = |scope: &Scope, check, outcome| scope.shader_test_rows(AT, check)
@@ -1064,7 +1064,7 @@ pub(super) mod tests {
                 stages.book.frame += 1;
             }
             let mut scope = Scope::default();
-            stages.what_if_stages(AT, regs, &mem, None, &mut scope);
+            stages.what_if_stages(AT, regs, &mem, false, None, &mut scope);
             let _ = stages.prepare(regs, &mem);
             collect(&scope);
         };
@@ -1253,7 +1253,7 @@ pub(super) mod tests {
             });
             let mem = StageMem { arena: &arena, images: &NoImages, sub: Some(sub), shaders: None };
             let mut scope = Scope::default();
-            stages.what_if_stages(AT, &regs, &mem, None, &mut scope);
+            stages.what_if_stages(AT, &regs, &mem, false, None, &mut scope);
             for (check, outcome) in [Check::Resources, Check::StagePayload].into_iter().zip(expected) {
                 let rows: Vec<_> = scope.shader_test_rows(AT, check).collect();
                 assert!(rows.iter().any(|row| row.1 == outcome), "{check:?} sub={sub} words={words}: {rows:?}");
@@ -1486,7 +1486,7 @@ pub(super) fn stages<C: Census>(
             visit.program_address(PIXEL, pixel);
         } else {
             pixel_registers(regs, stages.device.barycentric, at, visit.scope);
-        if let Some(addr) = ps_addr { visit.semantics(stages, addr); }
+            visit.semantics(stages, addr);
             visit.stage(stages, PIXEL);
         }
     } else {
@@ -2275,6 +2275,9 @@ impl Visit<'_, '_> {
                 prefix_only: false,
                 spec_assumption: partial_spec.as_ref().map(|_| "captured graphics stage layout before resource specialization"),
             });
+            translate::what_if::lowering_unavailable(&code.insts, "graphics_lowering_inputs_unproved", |row| {
+                wiftrans_rdna::record(self.scope, self.at, stage.part, row)
+            });
             self.residual(stage, Check::Translation, "SPIRV_lowering_inputs_unproved");
         }
         if plan.is_none_or(|plan| !plan.resources.is_empty()) {
@@ -2594,7 +2597,7 @@ impl Visit<'_, '_> {
                 stage,
                 sites::PS_CENSUS,
                 Outcome::StaticPolicy {
-                    taken: NativeStages::<C>::pixel_census_enabled::<false>(),
+                    taken: false,
                     proof: "pixel_shadow_uses_COUNT_false_for_both_census_classes",
                 },
                 None,
@@ -2610,7 +2613,7 @@ impl Visit<'_, '_> {
                         continue;
                     }
                     let encodings = info.is_none().then(|| (0..8).filter(|&n| pixel_mrt_class(n << 8) == class)
-                        .fold(0u8, |mask, n| mask | 1 << n));
+                        .fold(0u64, |mask, n| mask | 1 << n));
                     let outcome = Outcome::Disposition { route, encodings };
                     record(
                         self.scope,
@@ -3087,21 +3090,13 @@ impl Visit<'_, '_> {
         let result = self
             .scope
             .shader_checks
-            .translation(code.hash, &code.words, spec, |spec| {
+            .translation(TranslationRoute::Graphics, code.hash, &code.words, spec, |spec| {
                 let modes = crate::gpu::offer_modes::current();
-                let flags = if spec.stage == StageKind::Vertex {
-                    ash::vk::ShaderStageFlags::VERTEX
-                } else {
-                    ash::vk::ShaderStageFlags::FRAGMENT
-                };
                 let lower = |spec: &Spec, visits: &mut Vec<_>| {
-                    translate::what_if::pops_checks::translate(
-                        &code.insts, plan, spec, modes.frame(flags), modes.stage_lanes(flags),
-                        modes.pops_memory_model, |row| visits.push(row),
-                    )
+                    modes.translate_replay_observed(&code.insts, plan, spec, |row| visits.push(row))
                 };
                 let mut emission = Vec::new();
-                let translated = lower(&plain_spec(spec), &mut emission);
+                let (translated, output) = predicate::output(lower(&plain_spec(spec), &mut emission));
                 // The plain draw translation strips LOD feedback. Observe
                 // its stored form separately, using the same fixed-layout
                 // selector and the already resolved table and sampler spec.
@@ -3114,8 +3109,8 @@ impl Visit<'_, '_> {
                     let stored = lower(&lod_spec, &mut stored_visits);
                     let offset = translate::what_if::pops_checks::LOD_OFFSET;
                     emission.extend(stored_visits.into_iter().filter(|row| row.site == offset));
-                    if stored.is_err() && visits.iter().all(|row| row.site != offset) {
-                        visits.push(translate::what_if::Visit {
+                    if stored.is_err() && emission.iter().all(|row| row.site != offset) {
+                        emission.push(translate::what_if::Visit {
                             site: offset,
                             operand: None,
                             verdict: translate::what_if::Verdict::Residual("stored_lod_lowering_predecessor_refused"),
@@ -3123,12 +3118,19 @@ impl Visit<'_, '_> {
                     }
                 }
                 match translated {
-                    Err(error) => Translation {
-                        translated: false,
-                        offer: None,
-                        detail: vec![error.into()],
-                        emission,
-                    },
+                    Err(error) => {
+                        translate::what_if::lowering_unavailable(
+                            &code.insts, "native_translation_incomplete", |row| emission.push(row),
+                        );
+                        let (_, post) = predicate::result(Err::<(), _>(&error), sites::POST_TRANSLATION);
+                        Translation {
+                            translated: false,
+                            offer: None,
+                            detail: vec![error.into()],
+                            visits: [Some(output), None, Some(post)],
+                            emission,
+                        }
+                    }
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
                             .zip(crate::gpu::offer::current())
@@ -3136,10 +3138,13 @@ impl Visit<'_, '_> {
                                 stage_translation_offer(&out.spirv, spec.stage, plan, Some(shader), Some(physical))
                                     .map_err(|refusal| refusal.detail)
                             });
+                        let offer_visit = offer.map(|result| predicate::offer(result).1);
+                        let post_visit = offer.map(|result| predicate::result(result, sites::POST_TRANSLATION).1);
                         Translation {
                             translated: true,
                             offer,
                             detail: out.warnings.into_iter().map(Into::into).collect(),
+                            visits: [Some(output), offer_visit, post_visit],
                             emission,
                         }
                     }
@@ -3149,9 +3154,6 @@ impl Visit<'_, '_> {
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);
-        for &row in &result.emission {
-            wiftrans_rdna::record(self.scope, self.at, stage.part, row);
-        }
         let stage_post = if !result.translated {
             observed(false)
         } else {
@@ -3161,26 +3163,27 @@ impl Visit<'_, '_> {
                     observed(offer.is_ok())
                 })
         };
-        self.source(
-            stage,
-            sites::POST_TRANSLATION,
-            stage_post,
-            None,
-            "translate_or_offer_failed",
-        );
-        self.check(
-            stage,
-            Check::Translation,
-            observed(result.translated),
-            None,
-            "translate_failed",
-        );
+        if let Some(post) = result.visits[2].filter(|visit| visit.outcome() == stage_post) {
+            record_stage(self.scope, self.at, stage.part, post, None, "translate_or_offer_failed");
+        } else {
+            self.source(stage, sites::POST_TRANSLATION, stage_post, None, "translate_or_offer_failed");
+        }
+        let translation = observed(result.translated);
+        if let Some(output) = result.visits[0].filter(|visit| visit.outcome() == translation) {
+            record_stage(self.scope, self.at, stage.part, output, None, "translate_failed");
+        } else {
+            self.check(stage, Check::Translation, translation, None, "translate_failed");
+        }
         if result.translated {
             let (outcome, reason) = result.offer.map_or(
                 (Outcome::Unresolved("device_offer_unavailable"), "-"),
                 |offer| (observed(offer.is_ok()), offer.err().unwrap_or("-")),
             );
-            self.check(stage, Check::Offer, outcome, None, reason);
+            if let Some(offer) = result.visits[1].filter(|visit| visit.outcome() == outcome) {
+                record_stage(self.scope, self.at, stage.part, offer, None, reason);
+            } else {
+                self.check(stage, Check::Offer, outcome, None, reason);
+            }
         } else {
             self.residual(stage, Check::Offer, "translated_module_unavailable");
         }

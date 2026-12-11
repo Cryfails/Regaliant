@@ -508,7 +508,7 @@ fn instruction_guards(tr: &mut T<'_, FixtureHook<'_>>) -> R<()> {
     translate::branch_cond(tr, &scc[1], &scc[..1])?;
     translate::branch_cond(tr, &scc[1], &[])?;
     let structured = decode(&[sopp("s_branch", 0), END]);
-    translate::emit_body(tr, &structured)?;
+    translate::emit_body::<false, false, false, _>(tr, &structured, &mut translate::Observer(|_| {}))?;
     Ok(())
 }
 
@@ -581,7 +581,7 @@ fn pops_dispatcher_guard(tr: &mut T<'_, FixtureHook<'_>>) -> R<()> {
     assert!(tr.pops_region.is_some());
     let control = decode(&[sopp("s_branch", 0), END]);
     assert_eq!(
-        translate::emit_body(tr, &control).err().as_deref(),
+        translate::emit_body::<false, false, false, _>(tr, &control, &mut translate::Observer(|_| {})).err().as_deref(),
         Some(translate::pops::WAIT_SEQUENCE)
     );
     Ok(())

@@ -104,6 +104,7 @@ fn shadow_visit(mut row: Visit) -> Visit {
 /// Statically select emission instrumentation at the translation entry point.
 pub(crate) trait EmissionHook {
     const ACTIVE: bool;
+    const LOWERING: bool = false;
     const SHADOW: bool = false;
     fn visit(&mut self, row: Visit);
 
@@ -137,6 +138,17 @@ pub(in crate::translate) struct ReportEmission<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
     const ACTIVE: bool = true;
+    fn visit(&mut self, row: Visit) {
+        (self.0)(row);
+    }
+}
+
+pub(in crate::translate) struct ReportLowering<F>(pub F);
+
+impl<F: FnMut(Visit)> EmissionHook for ReportLowering<F> {
+    const ACTIVE: bool = false;
+    const LOWERING: bool = true;
+
     fn visit(&mut self, row: Visit) {
         (self.0)(row);
     }

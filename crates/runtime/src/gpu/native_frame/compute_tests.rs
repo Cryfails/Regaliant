@@ -1944,9 +1944,8 @@ pub(super) mod seam_consumer {
                 }
 
                 let mut frame = CollectWithWhatIf::start(&totals, 1);
-                let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 1);
-                drop(capture);
-                let result = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
+                let scope = CollectWithWhatIf::what_if(&mut frame);
+                let result = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(), scope);
                 let actual = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
                 assert_eq!(result, expected);
                 assert_eq!(*t.gpu.lock(), *strict.gpu.lock());

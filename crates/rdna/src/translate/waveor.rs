@@ -518,14 +518,24 @@ fn is_vgpr(code: u16) -> Option<u16> {
 
 /// The lane reads of `code` (a wave64 pixel shader) that are the high or low half of a proven wave OR reduction, by pc.
 pub fn or_reads(code: &[Inst]) -> HashMap<u32, OrRead> {
+    or_reads_checked::<false>(code, |_| {})
+}
+
+fn or_reads_checked<const REPLAY: bool>(
+    code: &[Inst],
+    mut visit: impl FnMut(Visit),
+) -> HashMap<u32, OrRead> {
     let mut out = HashMap::default();
     let sites: Vec<usize> = code.iter().enumerate().filter(|(_, i)| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))).map(|(k, _)| k).collect();
     if sites.is_empty() {
         return out;
     }
     let Some(facts) = analyze(code) else {
-        if std::env::var("DS_WAVEOR_WHY").is_ok() {
+        if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
             eprintln!("waveor: the mask analysis could not follow the program");
+        }
+        if REPLAY {
+            visit(Visit { site: CHAIN, operand: None, verdict: Verdict::Residual("wave_or_mask_analysis_unavailable") });
         }
         return out;
     };
@@ -534,26 +544,33 @@ pub fn or_reads(code: &[Inst]) -> HashMap<u32, OrRead> {
         let ins = &code[k];
         let Some((_, v, lane)) = ins.const_lane_op() else { continue };
         let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
-        match chain_why(code, &facts, lo, k, v) {
+        let chain = chain_checked::<REPLAY>(code, &facts, lo, k, v, |site, pc, verdict| {
+            let operand = u64::from(ins.pc) << 32 | u64::from(pc);
+            visit(Visit { site, operand: Some(operand), verdict });
+        });
+        let mut record_chain = |passed| {
+            if REPLAY {
+                visit(Visit {
+                    site: CHAIN,
+                    operand: Some(u64::from(ins.pc)),
+                    verdict: Verdict::Native(NativePredicate::from_branch_id(CHAIN.id, passed)),
+                });
+            }
+        };
+        match chain {
             Ok(r) => {
+                record_chain(true);
                 out.insert(ins.pc, if lane == 31 { r } else { OrRead::High });
             }
             Err(why) => {
-                if std::env::var("DS_WAVEOR_WHY").is_ok() {
+                record_chain(false);
+                if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
                     eprintln!("waveor: {:#x} lane {lane}: {why}", ins.pc);
                 }
             }
         }
     }
     out
-}
-
-fn chain(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Option<OrRead> {
-    chain_why(code, facts, lo, site, v).ok()
-}
-
-fn chain_why(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Result<OrRead, &'static str> {
-    chain_checked::<false>(code, facts, lo, site, v, |_, _, _| {})
 }
 
 use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit, wave_checks};
@@ -588,23 +605,58 @@ const CND_FACT: &Site = &check("site.74b991acfeb4.1", "no fact", PROOF, "P");
 const CND_SAVED: &Site = &check("site.0d47f9a6739e.1", "no saved exec", PROOF, "P");
 const CND_CONTAINED: &Site = &check("site.5fd18ca8ab23.1", "wave_or_exec_containment_unproved", PROOF, "P");
 
+#[inline]
+fn join_opcode(inst: &Inst, v: u16) -> bool {
+    inst.base_name() == Some("v_or_b32") && inst.enc == Enc::Vop2
+        && inst.ext == Ext::None && inst.vdst() == v
+}
+
+// RDNA2 ISA §§6.2, 12.7, 12.19 and 13.3.1, 13.3.4, 13.3.7, 13.3.9–10.
+// A VOP2 OR writer's SRC0 is an ordinary operand, inline constant, literal,
+// SDWA, DPP16, DPP8, or DPP8FI. VOP3 OR has its own encoding. Other
+// formats cannot name V_OR_B32. Within each class only enc and ext can
+// affect join_opcode; extension words, register numbers, modifiers and
+// literal values cannot. An OR writer of v necessarily names v as VDST.
+const JOIN_FORMS: [[u32; 2]; 8] = [
+    [0x3800_0300, 0],           // VOP2 v0, v0, v1
+    [0xd51c_0000, 0x0002_0300], // VOP3 v0, v0, v1
+    [0x3800_02fa, 0xff00_e400], // DPP16 identity
+    [0x3800_02e9, 0xfac6_8800], // DPP8 identity
+    [0x3800_02ea, 0xfac6_8800], // DPP8FI identity
+    [0x3800_02f9, 0x0606_0600], // SDWA full dword on each operand
+    [0x3800_0280, 0],           // Inline 0
+    [0x3800_02ff, 0],           // Literal 0
+];
+
+fn missing_join_writer() -> Verdict {
+    use std::sync::OnceLock;
+    static DOMAIN: OnceLock<Projection> = OnceLock::new();
+    Verdict::Projected(*DOMAIN.get_or_init(|| {
+        let mut domain = Projection {
+            fields: "hypothetical writer of lane VGPR: OR classes 0:VOP2 plain,1:VOP3,2:DPP16,3:DPP8,4:DPP8FI,5:SDWA,6:inline,7:literal; 8:other opcode",
+            encodings: 9, applicable_bits: 0, pass_bits: 0,
+        };
+        for (class, words) in JOIN_FORMS.iter().chain(&[[0x3a00_0300, 0]]).enumerate() {
+            let i = crate::decode(words, 0).expect("join writer representative");
+            domain.observe(class as u8, Some(join_opcode(&i, 0)));
+        }
+        domain
+    }))
+}
+
 fn chain_checked<const REPLAY: bool>(
     code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16,
     mut visit: impl FnMut(&'static Site, u32, Verdict),
 ) -> Result<OrRead, &'static str> {
-    macro_rules! observed {
-        ($check:expr, $pc:expr, $passed:expr) => {
+    macro_rules! branch {
+        ($check:ident, $pc:expr, $passed:literal) => {
             if REPLAY {
-                let site = $check;
-                let pass = $passed;
-                let verdict = if let Some(proof) = wave_checks::wave_proof(site) {
-                    Verdict::Native(NativePredicate::structure(pass, "wave_reduce_candidate_and_reached_definitions", proof))
-                } else if [JOIN_SOURCES, JOIN_IN_PLACE, DPP_EXTENSION, CND_MODIFIERS, CND_MASK_OPERAND].contains(&site) {
-                    Verdict::Native(NativePredicate::evaluated(pass))
-                } else {
-                    Verdict::Exact(pass)
+                let marker = NativePredicate::from_branch_id($check.id, $passed);
+                let result = match wave_checks::wave_proof($check) {
+                    Some(proof) => marker.with_structure(proof),
+                    None => marker,
                 };
-                visit(site, $pc, verdict);
+                visit($check, $pc, Verdict::Native(result));
             }
         };
     }
@@ -615,24 +667,41 @@ fn chain_checked<const REPLAY: bool>(
     }
     macro_rules! proof {
         ($check:ident, $pc:expr, $pass:expr) => {{
-            let pass = $pass;
-            observed!($check, $pc, pass);
-            if !pass { return Err($check.refusal); }
+            if !($pass) {
+                branch!($check, $pc, false);
+                return Err($check.refusal);
+            }
+            branch!($check, $pc, true);
         }};
     }
     macro_rules! present {
         ($check:ident, $pc:expr, $operand:expr) => {{
-            let operand = $operand;
-            observed!($check, $pc, operand.is_some());
-            operand.ok_or($check.refusal)?
+            match $operand {
+                Some(operand) => {
+                    branch!($check, $pc, true);
+                    operand
+                }
+                None => {
+                    branch!($check, $pc, false);
+                    return Err($check.refusal);
+                }
+            }
         }};
     }
 
     let mut used: Vec<usize> = Vec::new();
     // The join: v_or_b32 v, v, w.
-    let ja = present!(JOIN_WRITER, code[site].pc, last_write(code, lo, site, v));
+    let ja = last_write(code, lo, site, v);
+    if REPLAY && ja.is_none() {
+        projected!(JOIN_OP, code[site].pc, missing_join_writer());
+    }
+    let ja = present!(JOIN_WRITER, code[site].pc, ja);
     let a = &code[ja];
-    proof!(JOIN_OP, a.pc, a.base_name() == Some("v_or_b32") && a.enc == Enc::Vop2 && a.ext == Ext::None && a.vdst() == v);
+    if !join_opcode(a, v) {
+        branch!(JOIN_OP, a.pc, false);
+        return Err(JOIN_OP.refusal);
+    }
+    branch!(JOIN_OP, a.pc, true);
     let s0 = is_vgpr(a.src(0));
     if REPLAY {
         let mut domain = Projection {
@@ -644,8 +713,15 @@ fn chain_checked<const REPLAY: bool>(
         }
         projected!(JOIN_SOURCES, a.pc, Verdict::Projected(domain));
     }
-    observed!(JOIN_SOURCES, a.pc, s0.is_some() && is_vgpr(a.src(1)).is_some());
-    let (s0, s1) = (s0.ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
+    let Some(s0) = s0 else {
+        branch!(JOIN_SOURCES, a.pc, false);
+        return Err("join src0");
+    };
+    let Some(s1) = is_vgpr(a.src(1)) else {
+        branch!(JOIN_SOURCES, a.pc, false);
+        return Err("join src1");
+    };
+    branch!(JOIN_SOURCES, a.pc, true);
     if REPLAY {
         let mut domain = Projection { fields: "VOP2 join operand classes index=(SRC0==VDST)+2*(VSRC1==VDST)", encodings: 4, applicable_bits: 0, pass_bits: 0 };
         for index in 0..4 {
@@ -654,10 +730,10 @@ fn chain_checked<const REPLAY: bool>(
         projected!(JOIN_IN_PLACE, a.pc, Verdict::Projected(domain));
     }
     let Some(w) = join_source(v, s0, s1) else {
-        observed!(JOIN_IN_PLACE, a.pc, false);
+        branch!(JOIN_IN_PLACE, a.pc, false);
         return Err(JOIN_IN_PLACE.refusal);
     };
-    observed!(JOIN_IN_PLACE, a.pc, true);
+    branch!(JOIN_IN_PLACE, a.pc, true);
     used.push(ja);
     // The other row: v_permlanex16_b32 w, v, -1, -1 (every lane reads lane 15 of the other row of its half).
     let jb = present!(PERM_WRITER, a.pc, last_write(code, lo, ja, w));
@@ -679,8 +755,11 @@ fn chain_checked<const REPLAY: bool>(
             variable: if matches!(d.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) { 0x1ff } else { 0 },
             mask: 0x1ff, expected: u32::from(crate::OP_DPP16),
         }));
-        observed!(DPP_EXTENSION, d.pc, matches!(d.ext, Ext::Dpp16(_)));
-        let Ext::Dpp16(dw) = d.ext else { return Err(DPP_EXTENSION.refusal) };
+        let Ext::Dpp16(dw) = d.ext else {
+            branch!(DPP_EXTENSION, d.pc, false);
+            return Err(DPP_EXTENSION.refusal);
+        };
+        branch!(DPP_EXTENSION, d.pc, true);
         proof!(DPP_SHAPE, d.pc, d.base_name() == Some("v_or_b32") && d.enc == Enc::Vop2
             && d.vdst() == v && crate::bits(dw, 0, 8) as u16 == v && is_vgpr(d.src(1)) == Some(v));
         // DPP16 control: row_shr 1, 2, 4, 8 are 0x111, 0x112, 0x114, 0x118; every row and bank enabled.
@@ -690,11 +769,11 @@ fn chain_checked<const REPLAY: bool>(
             0x114 => 2,
             0x118 => 3,
             _ => {
-                observed!(DPP_CONTROL, d.pc, false);
+                branch!(DPP_CONTROL, d.pc, false);
                 return Err(DPP_CONTROL.refusal);
             }
         };
-        observed!(DPP_CONTROL, d.pc, true);
+        branch!(DPP_CONTROL, d.pc, true);
         proof!(DPP_MASKS, d.pc, !shifts[k] && crate::bits(dw, 28, 4) == 0xF
             && crate::bits(dw, 24, 4) == 0xF && crate::bits(dw, 20, 4) == 0);
         shifts[k] = true;
@@ -714,6 +793,12 @@ fn chain_checked<const REPLAY: bool>(
     }
     if c.enc == Enc::Vop2 {
         proof!(CND_EXTENSION, c.pc, c.ext == Ext::None);
+        // SRC0 is already proved to be inline zero (128). RDNA2 ISA
+        // Tables 75 and 90 select VOP2 extensions with different SRC0
+        // encodings. No other bits can select an extension.
+        projected!(CND_EXTENSION, c.pc, wave_checks::passes_for_all(
+            "decoded VOP2 V_CNDMASK_B32 with SRC0=128; extensions require SRC0=233,234,249,250",
+        ));
     }
     if c.enc == Enc::Vop3 {
         projected!(CND_MASK_OPERAND, c.pc, Verdict::Masked(Masked {
@@ -730,15 +815,22 @@ fn chain_checked<const REPLAY: bool>(
     // Every lane enabled at each step, the mask inside the EXEC saved, which lies inside the launched lanes.
     proof!(CND_EXEC, c.pc, used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)));
     let (mv, prev) = present!(CND_FACT, c.pc, facts.cnd.get(&c.pc));
+    // The same reached block walk inserts exec_all from EXEC and inserts
+    // cnd from the opcode at the same PC. CND_BASE and CND_EXEC established
+    // both facts; a missing block contributes neither record.
+    projected!(CND_FACT, c.pc, wave_checks::passes_for_all(
+        "analyzed CNDMASK PC in exec_all: reached block walk inserts cnd at that PC",
+    ));
     let (lab, prev_le) = present!(CND_SAVED, c.pc, prev.as_ref());
     let contained = mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH));
-    observed!(CND_CONTAINED, c.pc, contained);
     if !contained {
+        branch!(CND_CONTAINED, c.pc, false);
         if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
             eprintln!("waveor:   cndmask {:#x} mask {m} {mv:?} saved {lab} {prev_le:?}", c.pc);
         }
         return Err(if mv.inside(*lab) { "saved exec not in launch" } else { "mask not inside saved exec" });
     }
+    branch!(CND_CONTAINED, c.pc, true);
     Ok(OrRead::Low)
 }
 
@@ -756,25 +848,8 @@ fn join_source(v: u16, a: u16, b: u16) -> Option<u16> {
 /// Proof-only look at the existing wave-OR recognized pattern. A refusal
 /// means the specialization cannot prove its required chain. It is distinct
 /// from a shader rejection, and no unknown writer is introduced.
-pub(super) fn observe_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
-    let sites = |i: &Inst| matches!(i.const_lane_op(), Some((false, _, 31 | 63)));
-    if !code.iter().any(sites) {
-        return;
-    }
-    let Some(facts) = analyze(code) else {
-        visit(Visit { site: CHAIN, operand: None, verdict: Verdict::Residual("wave_or_mask_analysis_unavailable") });
-        return;
-    };
-    let starts = block_starts(code);
-    for (k, ins) in code.iter().enumerate() {
-        let Some((false, v, 31 | 63)) = ins.const_lane_op() else { continue };
-        let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
-        let result = chain_checked::<true>(code, &facts, lo, k, v, |site, pc, verdict| {
-            let operand = u64::from(ins.pc) << 32 | u64::from(pc);
-            visit(Visit { site, operand: Some(operand), verdict });
-        });
-        visit(Visit::exact(CHAIN, ins.pc, Some(result.is_ok()), "-"));
-    }
+pub(super) fn observe_or_reads(code: &[Inst], visit: impl FnMut(Visit)) {
+    or_reads_checked::<true>(code, visit);
 }
 
 pub(super) fn unprepared_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
@@ -892,7 +967,8 @@ mod tests {
             rows
         };
         let baseline = decoded_words(&insts);
-        let accepted = |rows: &[Visit]| rows.iter().filter(|row| row.site == CHAIN && row.verdict == Verdict::Exact(true)).count();
+        let mut audit = wave_checks::witnesses::BranchAudit::default();
+        let accepted = |rows: &[Visit]| rows.iter().filter(|row| row.site == CHAIN && row.verdict.exact_result() == Some(true)).count();
         assert_eq!(accepted(&baseline), or_reads(&insts).len());
         assert!(accepted(&baseline) > 0);
         let pc = insts.iter().find(|i| matches!(i.ext, Ext::Dpp16(w) if w == 0xff01_1111)).unwrap().pc;
@@ -900,7 +976,7 @@ mod tests {
         let Ext::Dpp16(word) = insts[inst].ext else { unreachable!() };
         let mut fixture = insts.clone();
         let failed_here = |rows: &[Visit], site| rows.iter().any(|row| {
-            row.site == site && row.operand.is_some_and(|operand| operand as u32 == pc) && row.verdict == Verdict::Exact(false)
+            row.site == site && row.operand.is_some_and(|operand| operand as u32 == pc) && row.verdict.exact_result() == Some(false)
         });
         // 0x113 is between the admitted row_shr 2 and 4 forms and rejects the proof.
         for ctrl in 0..512 {
@@ -912,11 +988,12 @@ mod tests {
             } else {
                 assert!(accepted(&rows) < accepted(&baseline), "{ctrl:#x}");
                 if matches!(ctrl, 0x112 | 0x114 | 0x118) {
-                    assert!(rows.iter().any(|row| row.site == DPP_MASKS && row.verdict == Verdict::Exact(false)));
+                    assert!(rows.iter().any(|row| row.site == DPP_MASKS && row.verdict.exact_result() == Some(false)));
                 } else {
                     assert!(failed_here(&rows, DPP_CONTROL), "{ctrl:#x}");
                 }
             }
+            for row in rows { audit.visit(row); }
         }
         for row_mask in 0..16 {
             for bank_mask in 0..16 {
@@ -924,23 +1001,269 @@ mod tests {
                 let rows = decoded_words(&fixture);
                 assert_eq!(failed_here(&rows, DPP_MASKS), row_mask != 15 || bank_mask != 15);
                 assert_eq!(accepted(&rows), or_reads(&fixture).len());
+                for row in rows { audit.visit(row); }
             }
         }
+        for bits in 0..16 {
+            fixture[inst].ext = Ext::Dpp16((word & !(15 << 20)) | (bits << 20));
+            let rows = decoded_words(&fixture);
+            assert_eq!(failed_here(&rows, DPP_MASKS), bits != 0);
+            for row in rows { audit.visit(row); }
+        }
+        audit.require_both(&[CHAIN, DPP_CONTROL, DPP_MASKS]);
+    }
+
+    // RDNA2 ISA §§6.9, 6.10, 12.12: the four DPP row shifts, a
+    // cross-row permute, VOP2 OR, then lane 31. The saved launch EXEC
+    // in s[106:107] supplies the VOP3 CNDMASK input mask.
+    const REDUCTION: [u32; 17] = [
+        0xbeea_287e, 0xd501_0011, 0x01aa_1880,
+        0x3822_22fa, 0xff01_1111, 0x3822_22fa, 0xff01_1211,
+        0x3822_22fa, 0xff01_1411, 0x3822_22fa, 0xff01_1811,
+        0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
+        0xbf81_0000,
+    ];
+
+    #[test]
+    fn reduction_join_operand_forms_reach_decisive_native_branches() {
+        let baseline = crate::decode_native_program(&REDUCTION).unwrap();
+        let before = or_reads(&baseline);
+        assert_eq!(before.len(), 1);
+        let mut audit = wave_checks::witnesses::BranchAudit::default();
+        // Put the same operand forms into the real writer's v17/v16
+        // positions. Use OR and XOR so the opcode predicate also has
+        // opposing outcomes where the operand encoding can pass it.
+        let classes = [
+            [REDUCTION[13], 0],
+            [0xd51c_0011, 0x0002_2111],
+            [0x3822_20fa, JOIN_FORMS[2][1] | 17],
+            [0x3822_20e9, JOIN_FORMS[3][1] | 17],
+            [0x3822_20ea, JOIN_FORMS[4][1] | 17],
+            [0x3822_20f9, JOIN_FORMS[5][1] | 17],
+            [0x3822_2080, 0],
+            [0x3822_20ff, 0],
+        ];
+        let branch = |rows: &[Visit], site: &Site| {
+            let mut matching = rows.iter().filter_map(|row| match row.verdict {
+                Verdict::Native(result) if row.site == site => {
+                    assert_eq!(result.branch(), Some(site.id));
+                    assert_eq!(row.operand.unwrap() as u32, baseline[7].pc);
+                    Some(result.passed())
+                }
+                _ => None,
+            });
+            let decision = matching.next();
+            assert_eq!(matching.next(), None);
+            decision
+        };
+        for (class, words) in classes.into_iter().enumerate() {
+            for is_or in [true, false] {
+                let mut words = words;
+                if !is_or {
+                    words[0] += if class == 1 { 1 << 16 } else { 1 << 25 };
+                }
+                let i = crate::decode(&words, 0).unwrap();
+                assert_eq!(i.base_name(), Some(if is_or { "v_or_b32" } else { "v_xor_b32" }));
+                assert_eq!(i.enc, if class == 1 { Enc::Vop3 } else { Enc::Vop2 });
+                assert_eq!(i.ext, match class {
+                    2 => Ext::Dpp16(words[1]),
+                    3 | 4 => Ext::Dpp8(words[1], class == 4),
+                    5 => Ext::Sdwa(words[1]),
+                    _ => Ext::None,
+                });
+                assert_eq!(i.lit, (class == 7).then_some(0));
+                let mut code = REDUCTION.to_vec();
+                code.splice(13..14, words[..usize::from(i.len)].iter().copied());
+                let code = crate::decode_native_program(&code).unwrap();
+                let mut rows = Vec::new();
+                observe_or_reads(&code, |row| rows.push(row));
+                let op_pass = is_or && matches!(class, 0 | 6 | 7);
+                assert_eq!(branch(&rows, JOIN_OP), Some(op_pass), "form {class}");
+                assert_eq!(branch(&rows, JOIN_SOURCES), op_pass.then_some(class == 0));
+                assert_eq!(branch(&rows, JOIN_IN_PLACE), (is_or && class == 0).then_some(true));
+                assert_eq!(!or_reads(&code).is_empty(), is_or && class == 0);
+                for row in rows { audit.visit(row); }
+            }
+        }
+        // Cross the source-class and in-place predicates as well. Only
+        // the predicates actually reached on these inputs can witness.
+        for src0 in 0..512 {
+            let mut words = REDUCTION.to_vec();
+            let join = (REDUCTION[13] & !511) | src0;
+            let i = crate::decode(&[join, 0], 0).unwrap();
+            words.splice(13..14, [join, 0][..usize::from(i.len)].iter().copied());
+            let code = crate::decode_native_program(&words).unwrap();
+            let mut rows = Vec::new();
+            observe_or_reads(&code, |row| rows.push(row));
+            let opcode_pass = !matches!(src0, 233 | 234 | 249 | 250);
+            assert_eq!(branch(&rows, JOIN_OP), Some(opcode_pass));
+            assert_eq!(branch(&rows, JOIN_SOURCES), opcode_pass.then_some(src0 >= 256));
+            assert_eq!(branch(&rows, JOIN_IN_PLACE), (src0 >= 256).then_some(src0 == 273));
+            assert_eq!(!or_reads(&code).is_empty(), src0 == 273);
+            for row in rows { audit.visit(row); }
+        }
+        // VSRC1 selects every VGPR. SRC0 already names v17. The
+        // same-register class fails; each other register passes the
+        // join before the next guard looks for its writer.
+        for src1 in 0..256 {
+            let mut words = REDUCTION;
+            words[13] = words[13] & !(255 << 9) | src1 << 9;
+            let code = crate::decode_native_program(&words).unwrap();
+            let mut rows = Vec::new();
+            observe_or_reads(&code, |row| rows.push(row));
+            assert_eq!(branch(&rows, JOIN_SOURCES), Some(true));
+            assert_eq!(branch(&rows, JOIN_IN_PLACE), Some(src1 != 17));
+            for row in rows { audit.visit(row); }
+        }
+        audit.require_both(&[JOIN_OP, JOIN_SOURCES, JOIN_IN_PLACE]);
+        assert_eq!(or_reads(&baseline), before);
+
+        // Without a reached writer the same predicate can describe the
+        // covered shadow domain. It cannot witness either actual branch.
+        let mut no_writer = REDUCTION;
+        no_writer[15] = 0x0001_3f12;
+        let code = crate::decode_native_program(&no_writer).unwrap();
+        let mut rows = Vec::new();
+        observe_or_reads(&code, |row| rows.push(row));
+        assert_eq!(branch(&rows, JOIN_OP), None);
+        assert!(rows.iter().any(|row| row.site == JOIN_WRITER
+            && row.verdict.exact_result() == Some(false)));
+        assert!(rows.iter().any(|row| row.site == JOIN_OP && matches!(row.verdict,
+            Verdict::Projected(p) if p.applicable_bits == 0x1ff && p.pass_bits == 0xc1)));
+    }
+
+    #[test]
+    fn reduction_opcode_and_operand_witnesses() {
+        let mut audit = wave_checks::witnesses::BranchAudit::default();
+        // Every changed instruction is decoded with its own extension
+        // length. All other instructions are the known chain and the
+        // observed terms are conjunctions. Varying one member over its
+        // encoding covers every class of that member; a failing member
+        // cannot be repaired by varying a sibling of the same guard.
+        let replace = |index: usize, len: usize, replacement: [u32; 3]| {
+            let ins = crate::decode(&replacement, 0).unwrap();
+            let mut words = REDUCTION.to_vec();
+            words.splice(index..index + len, replacement[..usize::from(ins.len)].iter().copied());
+            let code = crate::decode_native_program(&words).unwrap();
+            let before = or_reads(&code);
+            let mut rows = Vec::new();
+            observe_or_reads(&code, |row| rows.push(row));
+            assert_eq!(
+                rows.iter().filter(|row| row.site == CHAIN && row.verdict.exact_result() == Some(true)).count(),
+                before.len(),
+            );
+            assert_eq!(or_reads(&code), before);
+            rows
+        };
+        let outcome = |rows: &[Visit], site| {
+            rows.iter().filter(|row| row.site == site).find_map(|row| row.verdict.exact_result())
+        };
+
+        // VOP2 writer OP (0..61), and the equivalent e64 OR is a
+        // different, failing writer form. Unknown OP stops at JOIN_WRITER.
+        for op in 0..62 {
+            let word = REDUCTION[13] & !(0x3f << 25) | op << 25;
+            let rows = replace(13, 1, [word, 0, 0]);
+            let i = crate::decode(&[word, 0], 0).unwrap();
+            let expected = i.name().map(|_| op == 28);
+            assert_eq!(outcome(&rows, JOIN_OP), expected, "{word:#x}");
+            for row in rows { audit.visit(row); }
+        }
+        let rows = replace(13, 1, [0xd51c_0011, 0x0002_2111, 0]);
+        assert_eq!(outcome(&rows, JOIN_OP), Some(false));
+
+        // V_PERMLANEX16 reads one VGPR and two exact inline -1
+        // selectors. SRC0/1/2 are each nine bits with independent tests.
+        for (shift, correct) in [(0, 273), (9, 193), (18, 193)] {
+            for src in 0..512 {
+                let word = REDUCTION[12] & !(511 << shift) | src << shift;
+                let rows = replace(11, 2, [REDUCTION[11], word, 0]);
+                assert_eq!(outcome(&rows, PERM_SHAPE), Some(src == correct), "{word:#x}");
+                for row in rows { audit.visit(row); }
+            }
+        }
+        // VOP3 PERMLANE16 writes the same destination as PERMLANEX16
+        // but stays within the row. Its source fields are the same.
+        let rows = replace(11, 2, [REDUCTION[11] - (1 << 16), REDUCTION[12], 0]);
+        assert_eq!(outcome(&rows, PERM_SHAPE), Some(false));
+
+        // DPP16 SRC0 and the VOP2 VSRC1 must name the reduction
+        // register. Another OPCODE can have the same DPP16 fields.
+        let shifted = |rows: &[Visit]| {
+            rows.iter().find(|row| {
+                row.site == DPP_SHAPE && row.operand.is_some_and(|locations| locations as u32 == 12)
+            }).and_then(|row| row.verdict.exact_result())
+        };
+        for index in 0..256 {
+            let rows = replace(3, 2, [REDUCTION[3], REDUCTION[4] & !255 | index, 0]);
+            assert_eq!(shifted(&rows), Some(index == 17));
+            for row in rows { audit.visit(row); }
+            let rows = replace(3, 2, [REDUCTION[3] & !(255 << 9) | index << 9, REDUCTION[4], 0]);
+            assert_eq!(shifted(&rows), Some(index == 17));
+            for row in rows { audit.visit(row); }
+        }
+        let rows = replace(3, 2, [REDUCTION[3] + (1 << 25), REDUCTION[4], 0]);
+        assert_eq!(shifted(&rows), Some(false));
+
+        // SRC0 is inline zero in both forms. VOP3 SRC1 is a nine-bit
+        // selector; VOP2 VSRC1 is always a VGPR. SRC0=128 cannot select
+        // a VOP2 extension even when it selects a different VGPR in VSRC1.
+        for src in 0..512 {
+            let w1 = REDUCTION[2];
+            let rows = replace(1, 2, [REDUCTION[1], w1 & !511 | src, 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src == 128));
+            for row in rows { audit.visit(row); }
+            let rows = replace(1, 2, [REDUCTION[1], w1 & !(511 << 9) | src << 9, 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src >= 256));
+            for row in rows { audit.visit(row); }
+            let rows = replace(1, 2, [0x0222_1880 & !511 | src, REDUCTION[4], 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src == 128));
+            assert_eq!(outcome(&rows, CND_EXTENSION), (src == 128).then_some(true));
+            for row in rows { audit.visit(row); }
+        }
+        let mut vop2 = wave_checks::witnesses::BranchAudit::default();
+        for src1 in 0..256 {
+            let rows = replace(1, 2, [0x0222_0080 | src1 << 9, 0, 0]);
+            assert_eq!(outcome(&rows, CND_EXTENSION), Some(true));
+            assert_eq!(outcome(&rows, CND_FACT), Some(true));
+            assert_eq!(outcome(&rows, CND_MASK_OPERAND), Some(true));
+            for row in rows {
+                audit.visit(row);
+                vop2.visit(row);
+            }
+        }
+        vop2.require_one_sided(&[CND_MASK_OPERAND], true);
+        // RDNA2 ISA VOP3: ABS and NEG each contribute three bits,
+        // OMOD two and CLAMP one. Any nonzero modifier fails.
+        for modifiers in 0..512 {
+            let header = REDUCTION[1] | (modifiers & 7) << 8 | (modifiers >> 8) << 15;
+            let operands = REDUCTION[2] | ((modifiers >> 3) & 7) << 29
+                | ((modifiers >> 6) & 3) << 27;
+            let rows = replace(1, 2, [header, operands, 0]);
+            assert_eq!(outcome(&rows, CND_MODIFIERS), Some(modifiers == 0));
+            for row in rows { audit.visit(row); }
+        }
+        for src2 in 0..512 {
+            let words = REDUCTION[2] & !(511 << 18) | src2 << 18;
+            let rows = replace(1, 2, [REDUCTION[1], words, 0]);
+            assert_eq!(outcome(&rows, CND_MASK_OPERAND), Some(src2 < 128 && src2 % 2 == 0));
+            for row in rows { audit.visit(row); }
+        }
+        let mut words = vec![0xbf82_0010]; // Branch directly to END; no reached CNDMASK facts.
+        words.extend(REDUCTION);
+        let code = crate::decode_native_program(&words).unwrap();
+        let facts = analyze(&code).unwrap();
+        assert!(facts.cnd.is_empty());
+        assert!(or_reads(&code).is_empty());
+        observe_or_reads(&code, |row| assert_ne!(row.site, CND_FACT));
+        audit.require_one_sided(&[CND_EXTENSION, CND_FACT], true);
+        audit.require_both(&[JOIN_OP, PERM_SHAPE, DPP_SHAPE, CND_BASE]);
     }
 
     #[test]
     fn reduction_witnesses_follow_native_writers_and_exec() {
-        // RDNA2 ISA §§6.9, 6.10, 12.12: the four DPP row shifts, a
-        // cross-row permute, VOP2 OR, then lane 31. The saved launch EXEC
-        // in s[106:107] supplies the VOP3 CNDMASK input mask.
-        let baseline = [
-            0xbeea_287e, 0xd501_0011, 0x01aa_1880,
-            0x3822_22fa, 0xff01_1111, 0x3822_22fa, 0xff01_1211,
-            0x3822_22fa, 0xff01_1411, 0x3822_22fa, 0xff01_1811,
-            0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
-            0xbf81_0000,
-        ];
-        let mut audit = wave_checks::witnesses::Audit::default();
+        let baseline = REDUCTION;
+        let mut audit = wave_checks::witnesses::BranchAudit::default();
         let mut evaluate = |words: &[u32], pass| {
             let code = crate::decode_native_program(words).unwrap();
             let before = or_reads(&code);

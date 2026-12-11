@@ -51,7 +51,7 @@ fn copy_lane_owner(owner: &str) -> bool {
 
 /// Residuals identify a specific missing input and the save field, native
 /// producer, or readback that would supply it.
-fn names_absent_input(detail: &str) -> bool {
+fn names_absent_copy_input(detail: &str) -> bool {
     let Some((kind, pair)) = detail.strip_prefix("absent-input:").and_then(|s| s.split_once(':')) else {
         return false;
     };
@@ -76,12 +76,12 @@ fn copy_audit_requires_origin_and_residual_input_provenance() {
     assert!(book.0.is_empty(), "scripted outcomes cannot satisfy the native audit");
     for invalid in ["fixture missing", "result pair missing", "absent-input:producer:witness@fixture",
         "absent-input:save:copy-source", "absent-input:readback:@readback", "absent-input:other:foo@bar"] {
-        assert!(!names_absent_input(invalid), "{invalid}");
+        assert!(!names_absent_copy_input(invalid), "{invalid}");
     }
     for valid in ["absent-input:save:entry-sgpr9@NFSAVE3.queue_seed",
         "absent-input:producer:copy-timestamp@Reader::dispatch",
         "absent-input:readback:gpu-written-address@command-entry-snapshot"] {
-        assert!(names_absent_input(valid), "{valid}");
+        assert!(names_absent_copy_input(valid), "{valid}");
     }
 }
 
@@ -300,7 +300,7 @@ fn catalogue_requires_witnesses_or_named_residuals() {
             missing.push(format!("{}: invalid evaluation mode {}", row.id, row.mode));
         }
         match row.status {
-            "residual" if names_absent_input(row.detail) => residual += 1,
+            "residual" if names_absent_copy_input(row.detail) => residual += 1,
             "residual" if !copy_lane_owner(row.owner) => {
                 // Independent pieces still carry the base catalogue in this
                 // worktree. These rows are unresolved work and count as no

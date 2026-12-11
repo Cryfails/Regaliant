@@ -3080,6 +3080,13 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let z = self.u(0);
         e(self.b.select(self.t.u32, None, c, one, z))
     }
+    #[inline]
+    fn lowering_branch(&mut self, site: &'static what_if::Site, pc: Option<u32>, passed: bool) {
+        if H::LOWERING {
+            what_if::wave_checks::lowering_branch(|row| self.emission.visit(row), site, pc, passed);
+        }
+    }
+
     pub fn warn(&mut self, s: String) {
         if emit::WARN_UNIQUE.accepts(0, !self.warnings.contains(&s), &mut self.emission) {
             self.warnings.push(s);
@@ -4745,7 +4752,7 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
     } else if !wave_masks {
         Some("not in wave-mask mode")
     } else {
-        sg_waves_refusal(spec, code, structured)
+        sg_waves_refusal(spec.stage, spec.wave64, code, structured)
     };
     let sg_waves = sg_waves_asked && sg_waves_why.is_none();
     EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why }
@@ -4755,12 +4762,13 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission, &mut Observer(|_| {}))
 }
 
-pub(crate) fn translate_with_checks<const REPLAY: bool>(
+pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+    strict_pops: bool, pops_memory_model: bool, emission: H,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
     translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops,
-        pops_memory_model, None, false, None, NoEmissionVisits, observer)
+        pops_memory_model, None, false, None, emission, observer)
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(

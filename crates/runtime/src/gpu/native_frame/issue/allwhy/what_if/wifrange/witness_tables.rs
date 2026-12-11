@@ -1701,7 +1701,7 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
                 assert_eq!(observed, original);
                 if !swizzled && !add_tid {
                     assert_eq!(edges, 0);
-                    assert_eq!(observed, Ok(compute::buffer_bytes(&v, &res)));
+                    assert_eq!(observed, Ok(ranges::linear_bytes(&v, ranges::vector_access(&res))));
                 }
             }
         }

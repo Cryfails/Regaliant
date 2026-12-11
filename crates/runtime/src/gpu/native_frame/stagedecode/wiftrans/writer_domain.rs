@@ -209,7 +209,7 @@ pub(super) fn buffer_resources<C: Census>(
         };
         translation_decision!(
             Resources,
-            stages.resolve(&inputs, planned, user, addr, &mut (), &mut Vec::new(), None),
+            stages.resolve(&inputs, planned, user, addr, &mut (), &mut Vec::new(), None, None),
             Result::is_ok
         )
         .is_ok()

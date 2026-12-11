@@ -244,12 +244,12 @@ fn record_slots<D: ReplayDiagnostics, P: PicturePolicy>(
         assert!(limit >= jobs.len());
         // One real resolver batch and fence can complete reads from two console
         // queues with the same sequence number on the replay's VkQueue.
-        record_picture_batches::<super::what_if::Off>(
+        record_picture_batches::<allwhy::what_if::Off>(
             &mut w.rec,
             limit,
             &jobs,
             epoch,
-            &mut w.images,
+            &mut *w.images,
             |cb, chunk, stamp, picture_ring| {
                 assert_eq!(chunk.len(), jobs.len());
                 for (job, &(at, ..)) in chunk.iter().zip(specs) {

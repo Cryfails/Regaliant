@@ -47,7 +47,7 @@ pub(crate) fn native(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, pa
     }
     v.items.push(super::Visit {
         origin: v.owner.map_or(super::Origin::Frame, super::Origin::Command),
-        rule, part, outcome, value, reason, predicate: Some(predicate),
+        rule, part, outcome, value, reason, predicate: Some(predicate), native: None,
     });
 }
 

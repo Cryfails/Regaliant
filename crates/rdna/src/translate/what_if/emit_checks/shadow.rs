@@ -326,7 +326,7 @@ fn inspect(code: &[Inst], inputs: &EmissionInputs<'_>, visit: impl FnMut(Visit))
 
     let modes = match spec {
         Some(spec) => {
-            let modes = translate::emission_modes(body, spec, &mut hook);
+            let modes = translate::emission_modes::<false, _>(body, spec, &mut hook);
             APPEND_FALLBACK.accepts(0, modes.sg_why.is_none(), &mut hook);
             SG_WAVE_FALLBACK.accepts(0, modes.sg_waves_why.is_none(), &mut hook);
             let elected = modes.wave_masks

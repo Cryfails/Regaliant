@@ -98,17 +98,32 @@ trait Observe {
 struct Silent;
 impl Observe for Silent {}
 
-struct Replay<V>(V);
+struct Replay<V> {
+    visit: V,
+    span_refused: bool,
+}
+
+impl<V> Replay<V> {
+    fn new(visit: V) -> Self {
+        Self { visit, span_refused: false }
+    }
+}
 
 impl<V: FnMut(&'static Site, Verdict)> Observe for Replay<V> {
     const CONTINUE_SPANS: bool = true;
 
     fn check(&mut self, site: &'static Site, pass: bool) {
-        (self.0)(site, Verdict::Exact(pass));
+        self.span_refused |= site == VGPR_SPAN && !pass;
+        (self.visit)(site, Verdict::Exact(pass));
     }
 
     fn opcode(&mut self, site: &'static Site, check: NativePredicate) {
-        (self.0)(site, Verdict::Native(check));
+        let check = if self.span_refused {
+            NativePredicate::with_proof(check.passed(), "preceding_VGPR_spans_fit_the_register_file")
+        } else {
+            check
+        };
+        (self.visit)(site, Verdict::Native(check));
     }
 }
 
@@ -882,7 +897,7 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
 pub fn what_if_bounded(code: &[Inst], mut visit: impl FnMut(Visit)) {
     for i in code {
         let mut acc = Acc {
-            visit: Replay(|site, verdict| visit(Visit {
+            visit: Replay::new(|site, verdict| visit(Visit {
                 site,
                 operand: Some(u64::from(i.pc)),
                 verdict,
@@ -902,7 +917,7 @@ pub(crate) fn observe_opcode(i: &Inst, mut visit: impl FnMut(&'static Site, &'st
     for allow_relative in [true, false] {
         let path = if allow_relative { "bounded_extent" } else { "fixed_extent" };
         let mut acc = Acc {
-            visit: Replay(|site, verdict| {
+            visit: Replay::new(|site, verdict| {
                 if let Verdict::Native(check) = verdict {
                     if allow_relative || site == RELATIVE_EXTENT {
                         visit(site, path, check);
@@ -918,7 +933,7 @@ pub(crate) fn observe_opcode(i: &Inst, mut visit: impl FnMut(&'static Site, &'st
     }
     if matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p) {
         if let Some(name) = i.base_name() {
-            let _ = valu_sig(i, name, &mut Replay(|site, verdict| {
+            let _ = valu_sig(i, name, &mut Replay::new(|site, verdict| {
                 if let Verdict::Native(check) = verdict {
                     if site == RELATIVE_SIG {
                         visit(site, "source_signature", check);

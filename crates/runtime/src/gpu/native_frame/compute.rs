@@ -710,7 +710,7 @@ pub(super) fn what_if_arguments(
     shadow.native(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len), None);
     if !extent_valid {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
-        return;
+        return None;
     }
     let arena = io.arena;
     let placed = arena.locate(range);
@@ -2460,7 +2460,7 @@ pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
 }
 
 #[inline]
-fn buffer_spec_of_form(formatted: bool) -> ResSpec {
+pub(super) fn buffer_spec_of_form(formatted: bool) -> ResSpec {
     if formatted {
         ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
@@ -2600,7 +2600,7 @@ fn replay_resource_specs(
     plan.resources.iter().enumerate().map(|(i, res)| match res.kind {
         // No descriptor bits enter these shader specializations. Binding
         // validity and the concrete V# format remain dispatch checks.
-        ResKind::Buffer => Known(buffer_shader_spec(res.formatted)),
+        ResKind::Buffer => Known(buffer_spec_of_form(res.formatted)),
         ResKind::Global => Known(ResSpec::Global),
         ResKind::Sampler => Known(ResSpec::Sampler),
         _ if missing[i] => Missing("compute_descriptor_user_sgpr_unproved"),
@@ -2717,6 +2717,19 @@ fn replay_table_usable(t: &Tsharp) -> Result<bool, &'static str> {
         Ok(None) => return Err("unknown:image_table_format:device_offer"),
         Err(_) => false,
     } && ImageDim::from_type(t.ty, t.depth).is_some())
+}
+
+/// A table specialization proved by every resolved T# (RDNA2 ISA Table
+/// 45). The store capture and the replay observation use the same rule.
+pub(crate) fn common_table_spec(entries: &[Option<Tsharp>]) -> Result<ResSpec, &'static str> {
+    let mut entries = entries.iter().flatten();
+    let spec = image_spec(entries.next().ok_or("image_table_no_entry")?)?;
+    for entry in entries {
+        if image_spec(entry)? != spec {
+            return Err("image_table_specs_differ");
+        }
+    }
+    Ok(spec)
 }
 
 /// A buffer resource placed on the device.
@@ -4220,7 +4233,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
             let Some(w) = dispatch_descriptor(&guest, res, &user, code_base)? else {
                 // A descriptor a shader of the frame wrote: its spec is the stored variant's, never decoded here.
-                addresses |= res.kind == ResKind::Buffer;
+                addresses = true;
                 return Ok(None);
             };
             if res.kind == ResKind::Buffer {
@@ -4248,7 +4261,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let guest = super::guest::GuestReader::<true> {
             arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
-            blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None,
+            blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: (),
         };
         replay_resource_specs(&guest, plan, &user[..count as usize], mask, program_address(regs))
     }
@@ -6092,6 +6105,44 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
             }
         }
         Ok(WhatIfComputeResources { specs, needs_addresses, arrayed_2d })
+    }
+
+    fn what_if_image_specs(&self, at: &At, regs: &Regs, cx: &Ctx<'_>, plan: &Plan, user_sgprs: u32) -> Result<Vec<Option<ResSpec>>, super::issue::seam::WhatIfImageSpecError> {
+        use super::issue::seam::WhatIfImageSpecError::{Refused, Unavailable};
+
+        let user: Vec<_> = (0..user_sgprs).map(|index| {
+            let reg = REG_USER_DATA + index;
+            regs.proven(Space::Sh, reg).then(|| regs.get(Space::Sh, reg))
+                .ok_or(Unavailable("compute_specialization_user_sgpr_unproved"))
+        }).collect::<Result<_, _>>()?;
+        let code_base = program_address(regs);
+        let arena = cx.io.arena;
+        let guest = super::guest::GuestReader::<true> {
+            arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None,
+            sub: arena.submission(at.queue, at.submit), lax: None, watch: (),
+        };
+        let bindings = super::ranges::RecordedBindings::new(plan);
+        let unread = |why: Why| Unavailable(intern_name(&why.hole));
+        plan.resources.iter().enumerate().map(|(i, res)| {
+            match res.kind {
+                ResKind::ImageTable => {
+                    let source = prove_table_source::<true, ()>(&guest, plan, i, &bindings, &user, code_base)
+                        .map_err(unread)?;
+                    match read_table(&guest, source, true).map_err(unread)? {
+                        TableRead::Cpu(entries, _) => common_table_spec(&entries)
+                            .map(Some).map_err(|name| if name == "image_table_no_entry" { Unavailable(name) } else { Refused(name) }),
+                        TableRead::Device(_) => Err(Unavailable("compute_specialization_device_image_table_unobserved")),
+                    }
+                }
+                ResKind::Image if res.dwords.len() != 8 => Err(Unavailable("compute_specialization_image_descriptor_dwords_unproved")),
+                ResKind::Image => {
+                    let words = dispatch_descriptor(&guest, res, &user, code_base).map_err(unread)?
+                        .ok_or(Unavailable("compute_specialization_device_image_descriptor_unobserved"))?;
+                    image_spec(&Tsharp::decode(&words)).map(Some).map_err(Refused)
+                }
+                _ => Ok(None),
+            }
+        }).collect()
     }
 
     fn begin_frame(&mut self) {

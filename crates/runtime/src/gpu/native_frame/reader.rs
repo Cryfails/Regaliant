@@ -665,7 +665,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 match held {
                     Ok((word, tainted)) => {
                         let pass = packet_extent(header_extent(word), len) == PacketExtent::Fits;
-                        let outcome = if tainted { WhatIfOutcome::Tainted { pass } } else { WhatIfOutcome::Exact(pass) };
+                        let outcome = if tainted { WhatIfOutcome::Tainted { pass, source: "shadow_held_suffix_header" } } else { WhatIfOutcome::Exact(pass) };
                         self.what_if_reader(start, TranslationCheck::StreamTail, outcome,
                             Some(u64::from(word)), "shadow_held_suffix_header");
                     }

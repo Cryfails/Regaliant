@@ -894,8 +894,6 @@ impl Domain {
                 .zip(partition).all(|(mask, eq)| mask == 0 || eq == FillEquality::Never) =>
                 Some(if conditional { 2 } else { 1 }),
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
-            Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) =>
-                Some(if conditional { 2 } else { 1 }),
             Self::DirectBaseLocals { .. } => match self.direct_base_partition() {
                 (true, true) => Some(4),
                 (false, true) => Some(if conditional { 2 } else { 1 }),
@@ -1016,7 +1014,6 @@ impl Domain {
         };
         let kind = match self {
             Self::DirectEmpty { can_be_empty: false, .. } | Self::FillGroupSize(16..) => "FAILS-FOR-ALL",
-            Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) => "FAILS-FOR-ALL",
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => "FAILS-FOR-ALL",
             _ if self.varies() => "DEPENDS",
             _ => "PASSES-FOR-ALL",
@@ -1059,7 +1056,8 @@ pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
     use std::{collections::BTreeMap, fmt::Write};
     let mut observed = BTreeMap::new();
     for visit in scope.checks.values().flatten() {
-        let (applicable, unresolved) = observed.entry(visit.rule.metadata().0).or_insert((false, None));
+        let id = visit.rule.metadata_with_draw(&scope.draw_rules).0;
+        let (applicable, unresolved) = observed.entry(id).or_insert((false, None));
         *applicable |= !matches!(visit.outcome, Outcome::NotApplicable(_));
         if let Outcome::Unresolved(reason) = visit.outcome {
             *unresolved = Some(reason);
@@ -1124,8 +1122,8 @@ impl StorageReport {
         }, Some("buffer_over_device_range"));
         let window = match offset {
             _ if len == 0 => Outcome::NotApplicable(empty),
-            Some(offset) => Outcome::Exact(crate::gpu::native_frame::ranges::storage_window(
-                offset, len, self.alignment.max(4), self.max_range,
+            Some(offset) => Outcome::Exact(crate::gpu::native_frame::ranges::storage_window_with(
+                offset, len, self.alignment.max(4), self.max_range, (),
             ).is_ok()),
             None => Outcome::Unresolved("storage_buffer_offset_unproved"),
         };
@@ -1469,6 +1467,6 @@ mod tests {
                 scope.check(AT, Rule::DirectBase, 0, Outcome::Exact(false), None);
             });
         });
-        assert_eq!(scope.checks[&AT][0].guard, ["start_aligned", "packet_predicate"]);
+        assert_eq!(scope.guards.terms(scope.checks[&AT][0].guard).collect::<Vec<_>>(), ["packet_predicate", "start_aligned"]);
     }
 }

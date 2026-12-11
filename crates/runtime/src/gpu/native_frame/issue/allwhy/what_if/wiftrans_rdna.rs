@@ -645,6 +645,18 @@ pub(crate) fn replay_translation(
     what_if::translate_for_replay(code, plan, spec, modes.frame(stage), modes.stage_lanes(stage), modes.pops_memory_model)
 }
 
+pub(crate) fn sampler_checks(
+    scope: &mut Scope,
+    at: At,
+    part: u8,
+    code: &[rdna::Inst],
+    stage: Stage,
+    plan: Option<&rdna::analysis::Plan>,
+    spec: Option<&Spec>,
+) {
+    what_if::sampler_checks(code, stage, plan, spec, |row| record(scope, at, part, row));
+}
+
 pub(crate) fn resource_layout(
     scope: &mut Scope,
     at: At,
@@ -723,11 +735,11 @@ pub(super) fn describe_native(check: NativePredicate, reason: &str) -> String {
             None => format!("mode=EXACT outcome={label} native_predicate=true reason={reason}"),
         }
     };
-    if let Some(id) = check.branch_id() {
-        let _ = write!(text, " branch_id={id} branch_outcome={label}");
-    }
     if !check.uniform_domain() && let Some(structure) = check.program_structure() {
         let _ = write!(text, " structure={structure}");
+    }
+    if let Some(branch) = check.branch_id() {
+        let _ = write!(text, " branch={branch} branch_id={branch} branch_outcome={label}");
     }
     text
 }
@@ -1146,4 +1158,34 @@ mod tests {
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }
 
+    #[test]
+    fn rdna_report_names_one_sided_and_incomplete_lowering_rows() {
+        use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x1000 };
+        let words = [0xc800_0000 | 2 << 18 | 1, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let mut scope = Scope::default();
+        vgprs(&mut scope, at, 1, &words, &code);
+
+        let words = [0xbf8d_0001, 0xbf81_0000]; // S_SETHALT is unlowered.
+        let code = rdna::decode_native_program(&words).unwrap();
+        let spec = common_spec_of(&DeviceFacts::default(), Stage::Vertex);
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        let mut visits = Vec::new();
+        what_if::translate_observed(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut visits).unwrap();
+        for visit in visits {
+            record(&mut scope, at, 1, visit);
+        }
+        what_if::lowering_unavailable(&code, "test_stage_unproved", |v| {
+            record(&mut scope, At { seq: 3, ..at }, 1, v)
+        });
+        scope.canonical(&Frame::new(0));
+        let mut text = String::new();
+        scope.report(0, &mut text, &mut Summary::default());
+        assert!(text.contains("outcome=PASSES-FOR-ALL domain=VINTRP.OP:0..=0x3"), "{text}");
+        assert!(text.contains("outcome=FAILS-FOR-ALL domain=\"all callers of alu::unsupported"), "{text}");
+        assert!(text.contains("test_stage_unproved"), "{text}");
+        assert!(text.contains("visited_unregistered=0"), "{text}");
+    }
 }

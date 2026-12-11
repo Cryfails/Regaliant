@@ -214,13 +214,26 @@ impl Modes {
         rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model)
     }
 
-    pub(crate) fn translate_observed(
+    pub(crate) fn translate_replay_observed(
         &self, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec,
         visit: impl FnMut(rdna::translate::what_if::Visit),
     ) -> Result<rdna::translate::Output, String> {
         let flags = stage_flags(spec.stage);
         rdna::translate::what_if::pops_checks::translate(
             code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model, visit,
+        )
+    }
+
+    pub(super) fn translate_observed(
+        &self,
+        code: &[rdna::Inst],
+        plan: &rdna::analysis::Plan,
+        spec: &rdna::translate::Spec,
+        visits: &mut Vec<rdna::translate::what_if::Visit>,
+    ) -> Result<rdna::translate::Output, String> {
+        let flags = stage_flags(spec.stage);
+        rdna::translate::what_if::translate_observed(
+            code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model, visits,
         )
     }
 

@@ -842,12 +842,27 @@ mod tests {
                         let (code, plan, mut spec) = vertex_inputs(Some(word), false, &exports);
                         spec.wave64 = vectors & 1 != 0;
                         let mut rows = Vec::new();
-                        let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        let result = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
                             if row.site == POSITION_MISSING {
                                 rows.push(row);
                                 audit.visit(row);
                             }
-                        }).unwrap();
+                        });
+                        // Table 106 reserves COMPR=1 encodings outside the
+                        // packed channel pairs. A data target also needs EN.
+                        let refusal = if compr && !matches!(en, 0 | 3 | 12 | 15) {
+                            Some("export_compressed_enable_reserved")
+                        } else if en == 0 {
+                            Some("export_enable_empty_non_null")
+                        } else {
+                            None
+                        };
+                        if let Some(refusal) = refusal {
+                            assert!(result.err().is_some_and(|error| error.starts_with(refusal)));
+                            assert!(rows.is_empty(), "the export stopped before position finish");
+                            continue;
+                        }
+                        let out = result.unwrap();
                         let applies = enable != 0 && target.is_some();
                         let pass = !compr && en & (1 << channel) != 0;
                         if applies {

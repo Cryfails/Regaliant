@@ -37,8 +37,24 @@ pub use emit_checks::{EmissionInputs, NativeDecision, NativeEmission, NativeEmis
 pub mod pops_checks;
 pub(crate) mod wave_checks;
 pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs};
+pub use wave_checks::{lowering_skipped, lowering_unavailable};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
+
+/// Run the native stage translator and collect only branches reached during
+/// that translation. The caller owns these visits separately from the module.
+pub fn translate_observed(
+    code: &[crate::Inst],
+    plan: &crate::analysis::Plan,
+    spec: &super::Spec,
+    frame: super::SgFrame,
+    subgroup_lanes: u32,
+    pops_memory_model: bool,
+    visits: &mut Vec<Visit>,
+) -> Result<super::Output, String> {
+    super::translate_emission(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
+        emit_checks::ReportLowering(|row| visits.push(row)))
+}
 
 /// Stable identity of one independently visited catalogue row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

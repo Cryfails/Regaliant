@@ -219,7 +219,18 @@ pub fn scalar<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
 }
 
 fn unsupported<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) {
+    tr.lowering_branch(super::what_if::wave_checks::UNSUPPORTED_ALU, Some(ins.pc), false);
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
+}
+
+#[inline]
+pub(super) fn ordered_message_allowed(strict: bool, is_release: impl FnOnce() -> bool) -> bool {
+    !strict || is_release()
+}
+
+#[inline]
+pub(super) fn hwreg_allowed(strict: bool, ins: &Inst) -> bool {
+    !strict || !super::pops::is_packer(ins)
 }
 
 /// Bit 6, TRAP_PRESENT, of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (Mesa gfx103 register
@@ -291,7 +302,7 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
                 MessageRoute::Allocate => {}
                 // The native emitter has already emitted End at this PC. Keep the reference route.
                 MessageRoute::Ordered => {
-                    if tr.strict_pops && !super::pops::is_release(tr, ins.pc) {
+                    if !ordered_message_allowed(tr.strict_pops, || super::pops::is_release(tr, ins.pc)) {
                         return Err(super::pops::COLLISION_STATE.into());
                     }
                 }
@@ -318,7 +329,7 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
 }
 
 fn sopk<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
-    if tr.strict_pops && super::pops::is_packer(ins) {
+    if !hwreg_allowed(tr.strict_pops, ins) {
         return Err(super::pops::COLLISION_STATE.into());
     }
     let u = tr.t.u32;

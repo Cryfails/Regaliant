@@ -454,7 +454,7 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
         .filter(|check| check.range_native.is_some_and(|p| p.name == "images::srgbpair::held_view_format"))
         .collect::<Vec<_>>();
     assert_eq!(checks.len(), expected_srgb.len());
-    let source = checks[0].native_predicate.unwrap().source;
+    let source = checks[0].range_native.unwrap().source;
     for (check, (branch, outcome)) in checks.into_iter().zip(expected_srgb) {
         assert_eq!(check.range_native.unwrap().source, source);
         assert_eq!((check.part, check.outcome), (branch as u8, outcome));

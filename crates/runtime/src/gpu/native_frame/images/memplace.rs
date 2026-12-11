@@ -853,7 +853,7 @@ fn wifimg_allocation_witnesses(witness: &mut wi::Witnesses, c: &crate::gpu::vk::
             }
             Err(other) => panic!("unexpected placement refusal: {other}"),
         }
-        unsafe { c.device.destroy_image(image, None) };
+        unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
         assert_eq!(placer.release(&mut device, image), placed.is_ok());
         placer.free_idle(&mut device);
         assert!(placer.is_empty());

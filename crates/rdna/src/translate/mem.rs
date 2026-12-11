@@ -5483,7 +5483,7 @@ fn table_pair_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: u
 /// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
 fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
     let u = tr.t.u32;
-    let entry = table_entry::<false>(tr, ins, pc, r)?;
+    let entry = table_entry::<false, _>(tr, ins, pc, r)?;
     let shift = tr.u(super::TABLE_CLASS_SHIFT);
     let class = e(tr.b.shift_right_logical(u, None, entry, shift))?;
     let mask = tr.u((1 << super::TABLE_CLASS_SHIFT) - 1);

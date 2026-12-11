@@ -178,13 +178,13 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
         (SRC_SEL_DATA, None) => Outcome::Exact(space.is_none()),
         _ => Outcome::NotApplicable("source_space_has_no_refusal"),
     };
-    scope.native(at, Check::DmaSpace.rule(), 0, space_outcome, Some(u64::from(form.sas)), space, space_predicate);
+    scope.native_receipt(at, Check::DmaSpace.rule(), 0, space_outcome, Some(u64::from(form.sas)), space, space_predicate);
     if matches!(space_outcome, Outcome::Exact(_)) {
         let (pass, predicate) = NativePredicate::evaluate(|| {
             u64::from(SourceForm { sas: false, ..form }.source_space_refusal().is_none())
                 | (u64::from(SourceForm { sas: true, ..form }.source_space_refusal().is_none()) << 1)
         });
-        scope.native(at, Check::DmaSpace.rule(), 1, Outcome::Finite { encodings: 2, pass_bits: pass },
+        scope.native_receipt(at, Check::DmaSpace.rule(), 1, Outcome::Finite { encodings: 2, pass_bits: pass },
             None, Some("PAL_DMA_DATA_SAS"), predicate);
     }
     let (encoding, pe) = NativePredicate::evaluate(|| form.known_selector());
@@ -208,9 +208,9 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
         } else {
             Outcome::Exact(pass)
         };
-        scope.native(at, rule.rule(), 0, outcome, Some(value), Some(reason), predicate);
+        scope.native_receipt(at, rule.rule(), 0, outcome, Some(value), Some(reason), predicate);
         if matches!(outcome, Outcome::Exact(_)) {
-            scope.native(at, rule.rule(), 1, domain, None, Some(reason), predicate);
+            scope.native_receipt(at, rule.rule(), 1, domain, None, Some(reason), predicate);
         }
     }
 }

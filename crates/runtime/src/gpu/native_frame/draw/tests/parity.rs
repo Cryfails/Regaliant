@@ -161,13 +161,10 @@ impl allwhy::ParityFixture for Matrix {
                     !depth.is_empty(),
                     "both execution modes must record depth writes"
                 );
-                // DrawLane limits depth overwrite proofs to strict replay. The parity
-                // comparison follows that baseline separately for each execution mode.
-                assert_eq!(
-                    depth.iter().any(|&&(_, _, must)| must != Must::Nothing),
-                    !run_all,
-                    "depth overwrite coverage"
-                );
+                // The clean ALWAYS writer proves an overwrite in both
+                // modes. LESS keeps its conditional coverage.
+                assert!(depth.iter().any(|&&(_, _, must)| must != Must::Nothing));
+                assert!(depth.iter().any(|&&(_, _, must)| must == Must::Nothing));
             }
         }
         if <D::Census as allwhy::Census>::ENABLED {

@@ -126,13 +126,12 @@ fn owned(owner: &str) -> bool {
 fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals() {
     // The decisions use branch markers keyed by source and mode. A reader
     // partition or an independent proof visit cannot satisfy those rows.
-    crate::gpu::native_frame::stagedecode::translation_checks::translation_refusal_audit_visits_deciding_branches();
+    let mut missing = crate::gpu::native_frame::stagedecode::translation_checks::translation_refusal_audit_visits_deciding_branches();
     AUDIT.with_borrow_mut(|audit| *audit = Some(BTreeMap::new()));
     super::wiftrans::tests::audit_reader_fixtures();
     crate::gpu::native_frame::reader::wiftrans4b1::audit_reader_fixtures();
     crate::gpu::native_frame::stagedecode::audit_stage_fixtures();
     let witnesses = AUDIT.with_borrow_mut(|audit| audit.take().unwrap());
-    let mut missing = Vec::new();
     let mut count = 0;
     let mut residuals = 0;
     let mut ids = std::collections::BTreeSet::new();
@@ -165,8 +164,9 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
             continue;
         }
         if let Some(decision) = status.strip_prefix("decision:") {
-            assert!(crate::gpu::native_frame::stagedecode::translation_checks::owns_catalogue_rule(id, mode, decision),
-                "unknown translation decision {id} {decision}");
+            if !crate::gpu::native_frame::stagedecode::translation_checks::owns_catalogue_rule(id, mode, decision) {
+                missing.push(format!("{id}: unknown translation decision {decision} in mode {mode}"));
+            }
             continue;
         }
         let witness = witnesses.get(id);
@@ -214,7 +214,8 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
     assert_eq!(count, 278, "reader and stage catalogue membership changed");
     assert!(
         missing.is_empty(),
-        "{residuals} named residuals. Missing native witnesses or evaluation modes:\n{}",
+        "{} translation witness gaps, {residuals} named residuals:\n{}",
+        missing.len(),
         missing.join("\n")
     );
 }

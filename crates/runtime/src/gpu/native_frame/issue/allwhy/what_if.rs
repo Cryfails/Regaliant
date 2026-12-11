@@ -143,9 +143,6 @@ impl Rule {
             Self::DrawInitiator => ("draw.initiator.field", "-", "Mesa gfx103 VGT_DRAW_INITIATOR and AMD PAL draw packet forms"),
             Self::DrawVgtState => ("draw.vgt.field", "-", "Mesa gfx103 VGT registers and AMD gc_10_3_0_sh_mask"),
             Self::DrawCoverage(_) => unreachable!("draw metadata requires its rule table"),
-                let rule = draw_rules.get(id);
-                (rule.id, rule.reason, rule.source)
-            }
             Self::TextureSelect => ("texture.component_select", "texture_dst_sel_unmapped", "AMD RDNA2 ISA table 45; images::tsharp::component"),
             Self::CopySource => ("cp.copy.source", "-", "issue.Arena::locate"),
             Self::CopyTarget => ("cp.copy.destination", "-", "issue.FrameSpace::place_write"),
@@ -354,7 +351,6 @@ impl NativePredicate {
 #[derive(Clone, Debug)]
 struct Check {
     compute_native: Option<wifcomp::NativePredicate>,
-    predicate: Option<wifrange::PredicateVisit>,
     rule: Rule,
     predicate: Option<wifrange::PredicateVisit>,
     part: u8,
@@ -829,10 +825,13 @@ impl Scope {
             ));
         }
         checks.push(Check {
-            rule: Rule::DispatchStart, part: 3,
-            outcome: wiftrans::indirect_start_domain(facts.start),
-            value: None, reason: Some("native_indirect_start_domain"), guards: Vec::new(), blockers: Vec::new(),
-            native_predicate: None,
+            rule: Rule::DispatchStart, part: 3, outcome: wiftrans::indirect_start_domain(facts.start),
+            value: None, reason: Some("native_indirect_start_domain"), guard: Default::default(),
+            predicate: None, translation_native: None, compute_native: None, image_native: None,
+            native: None, records: None, native_copy_predicate: false, range_guard: None,
+            assumption: None, site: None, range_native: None, blockers: Vec::new(),
+            #[cfg(test)]
+            native_predicate: false,
         });
         // The argument job checks every dimension even when a different dimension is zero.
         // The zero work predicate is separate from the argument job's validity predicates.
@@ -1299,7 +1298,6 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::DescriptorClasses { passed, failed } => {
             let label = if failed == 0 { "PASSES-FOR-ALL" } else if passed == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={label} domain=compute_descriptor_specializations pass={passed} fail={failed} coverage=covering_partition proof={reason}")
-        }
         }
         Outcome::RdnaNative(check) => wiftrans_rdna::describe_native(check, reason),
         Outcome::RdnaOpcodes(domain) => wiftrans_rdna::describe_opcodes(domain, reason),

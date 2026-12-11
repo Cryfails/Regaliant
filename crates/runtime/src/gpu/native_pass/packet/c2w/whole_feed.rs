@@ -900,12 +900,15 @@ mod tests {
         capture
     }
 
+    // Tests that call these lifetimes hold the whole-pass test group because
+    // SevenLives updates the process-wide before-bind counters.
     fn lives_over<'a>(read: &'a dyn Fn(u64) -> Option<u32>) -> SevenLives<'a> {
         SevenLives { route: |_, cb| Some(cb + 1000), ..SevenLives::new(fx::ACCEPTED, read) }
     }
 
     #[test]
     fn the_lifetimes_ask_the_title_for_the_root_then_each_child_depth_first() {
+        let _whole = crate::mem::test_state::whole();
         let memory = guest();
         let read = |at: u64| memory.get(&at).copied();
         let fake = Fake::ok();
@@ -980,6 +983,7 @@ mod tests {
 
     #[test]
     fn the_roots_draw_ordinal_is_counted_from_the_accepted_words_or_refused() {
+        let _whole = crate::mem::test_state::whole();
         let at = |memory: &HashMap<u64, u32>, from: u64, to: u64| draws_before(&|a| memory.get(&a).copied(), from, to);
         let mut words = HashMap::new();
         let draw = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
@@ -1031,6 +1035,7 @@ mod tests {
 
     #[test]
     fn the_bind_credit_is_asked_over_the_root_the_lifetimes_made_and_never_before() {
+        let _whole = crate::mem::test_state::whole();
         let memory = guest();
         let read = |at: u64| memory.get(&at).copied();
         let fake = Fake::ok();

@@ -4,7 +4,7 @@
 use super::{
     Indirect, Outcome, Scope,
     transfer::Buffer,
-    wiftrans::{Check, Translation, record},
+    wiftrans::{Check, Translation, TranslationRoute, record},
 };
 use crate::gpu::{
     native_frame::{
@@ -13,11 +13,15 @@ use crate::gpu::{
             WhatIfComputeInputError as StoredSpecError, WhatIfComputeResources,
         },
         hostlife::{self, vk_lost},
-        issue::seam::{Ctx, DispatchConsumer, ShaderStore},
+        issue::seam::{Ctx, DispatchConsumer, ShaderStore, WhatIfImageSpecError},
         regs::{Regs, Space},
     },
+    offer_modes,
     native_pass::direct::{
-        store::compute::{ComputeRegs, lookup::STORE_RESOURCE_INPUTS_UNPROVED, native_spec},
+        store::{
+            compute::{self as native_store, ComputeRegs, lookup::STORE_RESOURCE_INPUTS_UNPROVED, native_spec},
+            tool,
+        },
         work,
     },
     vk as device,
@@ -26,7 +30,7 @@ use ash::vk;
 use crate::gpu::desc::Tsharp;
 use rdna::{
     Enc, Inst,
-    analysis::{self, Plan, ResKind},
+    analysis::{self, Plan, ResKind, Seeds},
     translate::{self, BindingKind, ImageDim, NumClass, PrivateProbe, ResSpec, Spec, Stage, what_if::{ComputeMemoryInputs, EmissionInputs}},
 };
 use std::{
@@ -115,6 +119,38 @@ impl Draw {
 
 fn result_bytes(slots: u32) -> u64 {
     (1 + u64::from(slots) * RESULT_STRIDE as u64) * 4
+}
+
+struct CapturedRegisters {
+    rsrc1: Option<u32>,
+    rsrc2: Option<u32>,
+    num_thread: Option<[u32; 3]>,
+}
+
+impl CapturedRegisters {
+    fn read(regs: &Regs) -> Self {
+        let sh = |reg| regs.proven(Space::Sh, reg).then(|| regs.get(Space::Sh, reg));
+        let threads = compute::REG_NUM_THREAD_X;
+        Self {
+            rsrc1: sh(compute::REG_RSRC1),
+            rsrc2: sh(compute::REG_RSRC2),
+            num_thread: sh(threads).zip(sh(threads + 1)).zip(sh(threads + 2)).map(|((x, y), z)| [x, y, z]),
+        }
+    }
+
+    fn plan<P>(&self, analyze: impl FnOnce(u16, Seeds) -> P) -> Option<P> {
+        let rsrc2 = self.rsrc2?;
+        let num_thread = self.num_thread?;
+        let users = ComputeRegs::user_sgpr_count(rsrc2) as u16;
+        Some(analyze(users, Seeds::of_launch(num_thread, rsrc2)))
+    }
+
+    fn for_lowering(&self) -> Result<ComputeRegs, &'static str> {
+        let rsrc2 = self.rsrc2.ok_or("compute_specialization_rsrc2_unproved")?;
+        let num_thread = self.num_thread.ok_or("compute_specialization_thread_counts_unproved")?;
+        let rsrc1 = self.rsrc1.ok_or("compute_specialization_rsrc1_unproved")?;
+        Ok(ComputeRegs { rsrc1, rsrc2, num_thread })
+    }
 }
 
 fn scenarios(args: &Indirect) -> Result<Vec<[u32; 3]>, &'static str> {
@@ -368,11 +404,13 @@ pub(in crate::gpu::native_frame) fn dispatch(
             None,
             "-",
         );
+        record(scope, at, Check::Translation, COMPUTE, Outcome::NotApplicable("shader_enable_clear"), None, "-");
         return;
     }
     let memory_inputs = compute_memory_inputs(regs, packet, args.as_ref());
     super::wiftrans_rdna::lds_size(scope, at, COMPUTE, memory_inputs.rsrc2);
     let wave64 = packet.initiator & compute::INITIATOR_W32 == 0;
+    let captured = CapturedRegisters::read(regs);
     let raw = current_words(program, regs, cx, registry);
     let code = raw.and_then(|mut words| {
         let extent = compute::program_extent(&words);
@@ -429,6 +467,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
                 None,
                 "-",
             );
+            record(scope, at, Check::Translation, COMPUTE, Outcome::Unresolved(reason), None, reason);
             if args.is_some_and(|args| args.values.contains(&None)) {
                 residual(scope, at, COMPUTE, reason);
             }
@@ -438,28 +477,12 @@ pub(in crate::gpu::native_frame) fn dispatch(
     super::wiftrans_rdna::vgprs(scope, at, COMPUTE, &words, &code);
     super::wiftrans_rdna::dpp(scope, at, COMPUTE, &code);
     super::wiftrans_rdna::pops_instructions(scope, at, COMPUTE, &words, &code, translate::Stage::Compute);
-    let sh = |reg| regs.get(Space::Sh, reg);
-    let rsrc1 = regs.proven(Space::Sh, compute::REG_RSRC1).then(|| sh(compute::REG_RSRC1));
-    super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, translate::Stage::Compute, rsrc1);
-    let counts = [
-        compute::REG_RSRC2,
-        compute::REG_NUM_THREAD_X,
-        compute::REG_NUM_THREAD_X + 1,
-        compute::REG_NUM_THREAD_X + 2,
-    ];
-    let compute_regs = counts
-        .into_iter()
-        .all(|reg| regs.proven(Space::Sh, reg))
-        .then(|| ComputeRegs {
-            rsrc1: sh(compute::REG_RSRC1),
-            rsrc2: sh(compute::REG_RSRC2),
-            num_thread: std::array::from_fn(|axis| sh(compute::REG_NUM_THREAD_X + axis as u32)),
-        });
-    let plan = compute_regs
-        .as_ref()
-        .map(|regs| super::wiftrans_rdna::analysis(
-            scope, at, COMPUTE, &words, &code, regs.user_sgprs() as u16, 0, regs.seeds(),
-        ));
+    let rsrc1 = captured.rsrc1;
+    super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, Stage::Compute, rsrc1);
+    let plan = captured.plan(|users, seeds| {
+        super::wiftrans_rdna::analysis(scope, at, COMPUTE, &words, &code, users, 0, seeds)
+    });
+    let compute_regs = captured.for_lowering();
     record(
         scope,
         at,
@@ -482,7 +505,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
     }
     let mut resources = plan.as_ref().map(|plan| dispatch.what_if_resource_specs(&at, regs, cx, plan)).unwrap_or_default();
     let mut deferred = false;
-    if let (Some(plan), Some(regs)) = (usable, compute_regs.as_ref())
+    if let (Some(plan), Some(regs)) = (usable, compute_regs.as_ref().ok())
         && rsrc1.is_some()
         && regs.user_sgprs() <= compute::MAX_USER_SGPRS
         && emission_geometry(regs).is_some()
@@ -506,7 +529,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
         }
     }
     if !deferred {
-        observe_emission(scope, at, &words, &code, plan.as_deref(), compute_regs.as_ref(), rsrc1.is_some(), wave64, &resources);
+        observe_emission(scope, at, &words, &code, plan.as_deref(), compute_regs.as_ref().ok(), rsrc1.is_some(), wave64, &resources);
     }
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     for inst in &code {
@@ -521,15 +544,15 @@ pub(in crate::gpu::native_frame) fn dispatch(
             dispatch.what_if_compute_specs(&at, program, regs, cx)
         });
         observe_stored_lod(scope, at, program, &words, specialized);
-    } else {
-        record(scope, at, Check::Translation, COMPUTE,
-            Outcome::Unresolved("compute_store_specialization_unobserved"), None, "-");
     }
+    compute_lowering(scope, at, program, &words, &code, compute_regs, plan.as_deref(),
+        wave64, tool::bindless_records(),
+        |plan, users| dispatch.what_if_image_specs(&at, regs, cx, plan, users));
     let Some(args) = args.filter(|args| args.values.contains(&None)) else {
         return;
     };
     let job = match (compute_regs, plan) {
-        (Some(compute_regs), Some(plan)) => {
+        (Ok(compute_regs), Some(plan)) => {
             capture(&args, packet, regs, compute_regs, words, code, std::sync::Arc::unwrap_or_clone(plan))
         }
         _ => Err("probe_compute_plan_unproved"),
@@ -608,7 +631,7 @@ fn observe_stored_lod(
     }
     // One native lowering per distinct captured program and stored spec. No
     // shader object creation, submission or access to GPU-produced payloads.
-    let result = scope.shader_checks.translation(program, words, spec, |spec| {
+    let result = scope.shader_checks.translation(TranslationRoute::StoredComputeLod, program, words, spec, |spec| {
         let mut visits = Vec::new();
         let lowered = crate::gpu::shaders::observe_native_code_unkept(words, program, spec.clone(), |row| {
             if [LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site) {
@@ -626,15 +649,97 @@ fn observe_stored_lod(
             });
         }
         Translation {
-            translated: lowered.is_ok(), offer: None, visits,
+            translated: lowered.is_ok(), offer: None, visits: [None; 3], emission: visits,
             detail: lowered.err().into_iter().map(Into::into).collect(),
         }
     });
     scope.shader_checks.detail(at, COMPUTE, &result.detail);
     record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, "-");
-    for &row in &result.visits {
+    for &row in &result.emission {
         super::wiftrans_rdna::record(scope, at, COMPUTE, row);
     }
+}
+
+fn compute_lowering(
+    scope: &mut Scope,
+    at: At,
+    hash: u64,
+    words: &[u32],
+    code: &[Inst],
+    regs: Result<ComputeRegs, &'static str>,
+    plan: Option<&Plan>,
+    wave64: bool,
+    bindless: bool,
+    images: impl FnOnce(&Plan, u32) -> Result<Vec<Option<ResSpec>>, WhatIfImageSpecError>,
+) {
+    let missing = |scope: &mut Scope, reason| {
+        record(scope, at, Check::Translation, COMPUTE, Outcome::Unresolved(reason), None, reason);
+        translate::what_if::lowering_unavailable(code, reason, |row| super::wiftrans_rdna::record(scope, at, COMPUTE, row));
+    };
+    let refused = |scope: &mut Scope, reason, detail| {
+        scope.shader_checks.detail(at, COMPUTE, &[detail]);
+        record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(false), None, reason);
+        translate::what_if::lowering_skipped(code, reason, |row| super::wiftrans_rdna::record(scope, at, COMPUTE, row));
+    };
+    let regs = match regs {
+        Ok(regs) => regs,
+        Err(reason) => return missing(scope, reason),
+    };
+    let Some(plan) = plan else { return missing(scope, "compute_specialization_plan_unavailable") };
+    let threads = match native_store::lowering_threads(&regs) {
+        Ok(threads) => threads,
+        Err(error) => return refused(scope, "compute_specialization_register_refused", error.to_string().into()),
+    };
+    if !plan.errors.is_empty() {
+        return refused(scope, "compute_specialization_plan_refused", plan.errors.join("; ").into());
+    }
+    let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
+    if !bindless && has_table {
+        let reason = native_store::refusal::IMAGE_TABLE;
+        return refused(scope, reason, reason.into());
+    }
+    let image_specs = if has_table || plan.resources.iter().any(|r| r.kind == ResKind::Image) {
+        match images(plan, regs.user_sgprs()) {
+            Ok(specs) => specs,
+            Err(WhatIfImageSpecError::Unavailable(reason)) => return missing(scope, reason),
+            Err(WhatIfImageSpecError::Refused(reason)) => return refused(scope, reason, reason.into()),
+        }
+    } else {
+        Vec::new()
+    };
+    let resources = plan.resources.iter().enumerate().map(|(i, resource)| match resource.kind {
+        ResKind::Buffer => Some(compute::buffer_spec_of_form(resource.formatted)),
+        ResKind::Global => Some(ResSpec::Global),
+        ResKind::Sampler => Some(ResSpec::Sampler),
+        ResKind::Image | ResKind::ImageTable => image_specs.get(i).copied().flatten(),
+    }).collect::<Option<Vec<_>>>();
+    let Some(resources) = resources else { return missing(scope, "compute_specialization_resource_spec_unproved") };
+
+    // Compute lowering uses the native store form and the Vulkan device
+    // modes. It only makes SPIR-V in memory, with no shader-object lookup,
+    // dispatch, descriptor substitution or store writes.
+    let modes = offer_modes::current();
+    let spec = native_store::specialization_spec(&regs, wave64, resources, bindless, false, code, plan, &modes.lod_offer());
+    let result = scope.shader_checks.translation(TranslationRoute::ComputeLowering, hash, words, spec, |spec| {
+        let mut lowering = Vec::new();
+        let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
+            .and_then(|_| native_store::translate_specialization_observed(words, hash, spec.clone(), &mut lowering));
+        match result {
+            Ok((_, compiled)) => {
+                Translation { translated: true, offer: None, detail: compiled.out.warnings.into_iter().map(Into::into).collect(), visits: [None; 3], emission: lowering }
+            }
+            Err(error) => {
+                translate::what_if::lowering_skipped(code, "compute_native_lowering_refused", |row| lowering.push(row));
+                Translation { translated: false, offer: None, detail: vec![error.to_string().into()], visits: [None; 3], emission: lowering }
+            }
+        }
+    });
+    scope.shader_checks.detail(at, COMPUTE, &result.detail);
+    for &row in &result.emission {
+        super::wiftrans_rdna::record(scope, at, COMPUTE, row);
+    }
+    let reason = if result.translated { "-" } else { "compute_native_lowering_refused" };
+    record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, reason);
 }
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
@@ -719,7 +824,7 @@ const DESCRIPTOR_PARTITION: &str = "admitted T# TYPE and cube layer classes x Fl
 fn emission_geometry(regs: &ComputeRegs) -> Option<[u32; 3]> {
     let local = regs.num_thread;
     (local.iter().all(|&n| n != 0 && n >> 16 == 0)
-        && local.iter().map(|&n| u64::from(n)).product::<u64>() <= MAX_WORKGROUP)
+        && local.iter().map(|&n| u64::from(n)).product::<u64>() <= native_store::MAX_WORKGROUP)
         .then_some(local)
 }
 
@@ -845,6 +950,7 @@ fn current_words(
     let arena = cx.io.arena;
     if addr.checked_add(size as u64).is_none()
         || arena.save_hole(range).is_some()
+        || arena.gpu_written(range)
         || arena.gpu_image_dirty(range)
         || cx.images.guest_sync_owed(arena, range)
         || cx.unrun.book().is_some_and(|book| book.covers(range))
@@ -1826,6 +1932,120 @@ impl Drop for Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{Frame, Summary};
+
+    #[test]
+    fn captured_register_proof_keeps_compute_plan_and_specialization_inputs_distinct() {
+        let thread = compute::REG_NUM_THREAD_X;
+        let fields = [(compute::REG_RSRC2, 2), (thread, 1), (thread + 1, 2),
+            (thread + 2, 3), (compute::REG_RSRC1, 0)];
+        let code = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
+        for (omit, reason) in [
+            (0, "compute_specialization_rsrc2_unproved"),
+            (1, "compute_specialization_thread_counts_unproved"),
+            (2, "compute_specialization_thread_counts_unproved"),
+            (3, "compute_specialization_thread_counts_unproved"),
+            (4, "compute_specialization_rsrc1_unproved"),
+        ] {
+            let mut regs = Regs::unwritten();
+            for (i, (reg, value)) in fields.into_iter().enumerate() {
+                if i != omit {
+                    regs.set(Space::Sh, reg, value);
+                }
+            }
+            let captured = CapturedRegisters::read(&regs);
+            assert_eq!(captured.plan(|users, seeds| analysis::analyze_native(&code, users, 0, &seeds)).is_some(), omit == 4);
+            assert_eq!(captured.for_lowering(), Err(reason));
+            let (reg, value) = fields[omit];
+            regs.set(Space::Sh, reg, value);
+            let captured = CapturedRegisters::read(&regs);
+            assert!(captured.plan(|users, seeds| analysis::analyze_native(&code, users, 0, &seeds)).unwrap().errors.is_empty());
+            assert_eq!(captured.for_lowering(), Ok(ComputeRegs { rsrc1: 0, rsrc2: 2, num_thread: [1, 2, 3] }));
+        }
+    }
+
+    #[test]
+    fn compute_replay_lowering_records_completed_output_and_names_missing_inputs() {
+        let _offer = offer_modes::test_scope::without_device();
+        let mut scope = Scope::default();
+        let at = At { queue: 0, submit: 1, seq: 1, packet: 4 };
+        let regs = ComputeRegs { rsrc1: 0, rsrc2: 2, num_thread: [32, 1, 1] };
+        // RDNA2 ISA §12.5: toggle between SOPP S_NOP and S_SETHALT.
+        let clean = [0xbf80_0000, 0xbf81_0000];
+        let warns = [0xbf8d_0001, 0xbf81_0000];
+        let code = rdna::decode_native_program(&clean).unwrap();
+        let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
+        let spec = native_store::specialization_spec(&regs, false, Vec::new(), false, false, &code, &plan, &offer_modes::current().lod_offer());
+        let native = || native_store::translate_specialization(&clean, compute::content_hash(&clean), spec.clone()).unwrap().1.out;
+        let before = native();
+        assert!(before.warnings.is_empty());
+        for (seq, words, wave64, bindless) in [(1, clean, false, false), (2, warns, true, true), (3, clean, false, false)] {
+            let code = rdna::decode_native_program(&words).unwrap();
+            let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
+            assert!(plan.errors.is_empty());
+            let at = At { seq, ..at };
+            compute_lowering(&mut scope, at, compute::content_hash(&words), &words, &code, Ok(regs), Some(&plan), wave64, bindless, |_, _| panic!("no image resources"));
+            assert_eq!(scope.shader_test_rows(at, Check::Translation).next().unwrap().1, Outcome::Exact(true));
+        }
+
+        let missing = At { seq: 4, ..at };
+        let reason = "compute_specialization_rsrc1_unproved";
+        compute_lowering(&mut scope, missing, compute::content_hash(&clean), &clean, &code, Err(reason), Some(&plan), false, false, |_, _| unreachable!());
+        assert_eq!(scope.shader_test_rows(missing, Check::Translation).next().unwrap().1, Outcome::Unresolved(reason));
+
+        let invalid = At { seq: 5, ..at };
+        let partial = ComputeRegs { num_thread: [0x1_0020, 1, 1], ..regs };
+        compute_lowering(&mut scope, invalid, compute::content_hash(&clean), &clean, &code, Ok(partial), Some(&plan), false, false, |_, _| unreachable!());
+        assert_eq!(scope.shader_test_rows(invalid, Check::Translation).next().unwrap().1, Outcome::Exact(false));
+        let after = native();
+        assert_eq!(before.spirv, after.spirv);
+        assert_eq!(before.warnings, after.warnings);
+        assert!(scope.shader_probes.jobs.is_empty());
+
+        scope.canonical(&Frame::new(0));
+        let mut text = String::new();
+        scope.report(0, &mut text, &mut Summary::default());
+        assert_eq!(text.matches("native_predicate=true reason=rdna_alu_unsupported branch=site.bed5f3f65497.1").count(), 1, "{text}");
+        assert!(text.contains("mode=EXACT outcome=PASS native_predicate=true reason=lane_mode_needs_32 branch=site.13ea251592b8.1"), "{text}");
+        assert!(text.contains(reason), "{text}");
+        assert!(text.contains(native_store::refusal::PARTIAL_GROUP), "{text}");
+    }
+
+    #[test]
+    fn compute_replay_requires_the_image_form_from_the_dispatch() {
+        use rdna::translate::{ImageDim, NumClass};
+
+        let _offer = offer_modes::test_scope::without_device();
+        // RDNA2 ISA §12.16: IMAGE_LOAD v[4:7], v[0:1], s[0:7], 2D, dmask 0xf.
+        let words = [0xf000_0f08, 4 << 8, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        assert_eq!(code[0].base_name(), Some("image_load"));
+        let regs = ComputeRegs { rsrc1: 1, rsrc2: 8 << 1, num_thread: [32, 1, 1] };
+        let plan = analysis::analyze_native(&code, 8, 0, &regs.seeds());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 1);
+        assert_eq!(plan.resources[0].kind, ResKind::Image);
+        let at = At { queue: 0, submit: 1, seq: 1, packet: 4 };
+        let mut scope = Scope::default();
+        let image = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let absent = "compute_specialization_device_image_descriptor_unobserved";
+        let invalid = "image_type_unknown";
+        let cases = [
+            (Ok(vec![Some(image)]), Outcome::Exact(true)),
+            (Err(WhatIfImageSpecError::Unavailable(absent)), Outcome::Unresolved(absent)),
+            (Err(WhatIfImageSpecError::Refused(invalid)), Outcome::Exact(false)),
+            (Ok(vec![None]), Outcome::Unresolved("compute_specialization_resource_spec_unproved")),
+        ];
+        for (seq, (images, expected)) in cases.into_iter().enumerate() {
+            let at = At { seq: seq as u64, ..at };
+            compute_lowering(&mut scope, at, compute::content_hash(&words), &words, &code, Ok(regs), Some(&plan), false, true, |p, users| {
+                assert!(std::ptr::eq(p, &plan));
+                assert_eq!(users, 8);
+                images
+            });
+            assert_eq!(scope.shader_test_rows(at, Check::Translation).next().unwrap().1, expected);
+        }
+    }
 
     #[test]
     fn compute_emission_checks_the_builder_when_specialization_is_known() {
@@ -1936,6 +2156,8 @@ mod tests {
                     assert_eq!(classes.iter().filter(|&&class| class == actual).count(), 1,
                         "TYPE={ty}, FORMAT={format}, layers={layers}");
                 }
+            }
+        }
     }
 
     #[test]
@@ -2589,7 +2811,7 @@ mod tests {
                 let mut scope = Scope::default();
                 let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
                 graphics(&mut scope, at, words, &job.code, &job.plan, job.spec.clone(), job.user, 0);
-                let [(mut admitted, _)] = scope.shader_probes.0.try_into().ok().expect("one admitted resource-backed probe");
+                let [(mut admitted, _)] = scope.shader_probes.jobs.try_into().ok().expect("one admitted resource-backed probe");
                 admitted.draw = job.draw;
                 job = admitted;
             }

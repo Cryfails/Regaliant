@@ -263,7 +263,7 @@ struct Branch {
 
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
-    use super::{Branch, Edge, DrawArgField, DrawArgWitness, DrawBranch, DrawRule, ProductionClasses, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
+    use super::{Branch, Edge, DrawArgField, DrawArgWitness, DrawBranch, DrawRule, ProductionClasses, Rule, SurveyPredicate, VgtFieldCheck};
     use crate::gpu::native_frame::images::predicate::{ImageBranch, ImagePredicate};
     use crate::gpu::offer::ImageExtentCheck;
 
@@ -283,10 +283,6 @@ mod native {
     }
 
     impl NativePredicate {
-        pub(super) fn register(check: RegisterDelivery) -> Self {
-            Self { rule: check.id(), proof: Proof::Legacy(check.passed()) }
-        }
-
         pub(super) fn deciding(rule: &'static str, branch: Branch) -> Self {
             Self { rule, proof: Proof::Decision(branch) }
         }
@@ -421,14 +417,16 @@ pub(crate) fn test_record_execution(scope: &Scope, at: At, id: &str) -> Vec<(u32
 #[cfg(test)]
 pub(crate) fn test_checks(scope: &Scope, at: At, id: &str) -> Vec<(u8, Outcome, Option<u64>)> {
     scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
-        (check.rule.metadata(&scope.draw_rules).0 == id).then_some((check.part, check.outcome, check.value))
+        (check.rule.metadata_with_draw(&scope.draw_rules).0 == id).then_some((check.part, check.outcome, check.value))
     }).collect()
 }
 
 #[cfg(test)]
 pub(crate) fn test_native_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, bool)> {
     scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
-        let native = check.native.filter(|native| native.id() == id && native.branch().is_some())?;
+        let native = check.native.filter(|native| {
+            native.id() == id && (native.branch().is_some() || native.decision_branch().is_some())
+        })?;
         let pass = match check.outcome {
             Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => pass,
             _ => return None,
@@ -473,7 +471,7 @@ impl Visit<'_> {
 
     #[track_caller]
     pub(crate) fn branch_for(&mut self, rule: Rule, part: u8, edge: Edge, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm) {
-        let id = rule.metadata(&self.scope.draw_rules).0;
+        let id = rule.metadata_with_draw(&self.scope.draw_rules).0;
         let branch = Branch { site: std::panic::Location::caller(), edge };
         self.record_decision(rule, part, value, reason, form, NativePredicate::deciding(id, branch));
     }
@@ -1149,6 +1147,9 @@ mod tests {
         }
 
         use crate::gpu::native_frame::{draw, regs::regvalid};
+        // Target fixtures initialize Vulkan before the native recorder is
+        // constructed. Request the shader-object device first in this child.
+        crate::gpu::native_pass::direct::device::enable_tool();
         let mut witnesses = target_witnesses().clone();
         let mut collect = |scope: &Scope| witnesses.observe(scope, false);
         draw::vgt::what_if_vgt_witnesses(&mut collect);

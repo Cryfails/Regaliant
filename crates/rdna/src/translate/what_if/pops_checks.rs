@@ -189,6 +189,7 @@ pub fn translate(
     pops_memory_model: bool,
     visit: impl FnMut(Visit),
 ) -> R<Output> {
+    let visit = std::cell::RefCell::new(visit);
     super::super::translate_with_checks(
         code,
         plan,
@@ -197,7 +198,8 @@ pub fn translate(
         subgroup_lanes,
         true,
         pops_memory_model,
-        &mut Observer::<true, _>(visit),
+        super::emit_checks::ReportLowering(|row| visit.borrow_mut()(row)),
+        &mut Observer::<true, _>(|row| visit.borrow_mut()(row)),
     )
 }
 

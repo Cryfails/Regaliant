@@ -8,6 +8,7 @@
 //! https://docs.mesa3d.org/drivers/amd/hw/pops.html
 
 use super::EmissionHook;
+use super::what_if::wave_checks;
 use super::{ok, ps_collision_sgprs, Spec, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_NULL, OP_POPS_EXITING_WAVE_ID, OP_SCC, OP_VCC_LO};
 use std::collections::VecDeque;
@@ -116,6 +117,14 @@ impl Region {
     pub(super) fn body(self, code: &[Inst]) -> Vec<Inst> {
         code[..self.start].iter().chain(&code[self.body..]).copied().collect()
     }
+
+    pub(super) fn is_release(self, pc: u32) -> bool {
+        self.end_pc == pc
+    }
+
+    pub(super) fn removes(self, index: usize) -> bool {
+        (self.start..self.body).contains(&index)
+    }
 }
 
 pub(super) fn is_boundary<H: EmissionHook>(tr: &T<'_, H>, pc: u32) -> bool {
@@ -123,7 +132,7 @@ pub(super) fn is_boundary<H: EmissionHook>(tr: &T<'_, H>, pc: u32) -> bool {
 }
 
 pub(super) fn is_release<H: EmissionHook>(tr: &T<'_, H>, pc: u32) -> bool {
-    tr.pops_region.is_some_and(|r| pc == r.end_pc)
+    tr.pops_region.is_some_and(|r| r.is_release(pc))
 }
 
 pub(super) fn boundary<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32) -> R<()> {
@@ -467,7 +476,9 @@ pub(super) fn observe_prepare(code: &[Inst], spec: &Spec, mut visit: impl FnMut(
             visit(row);
         }
     });
-    prepare_with(code, spec, &mut proofs).ok().map(|region| if region.is_some() { WAVE_DELIVERY } else { 0 })
+    let prepared = prepare_with(code, spec, &mut proofs);
+    wave_checks::pops_alu(code, spec.stage, prepared.as_ref().ok().copied(), &mut visit);
+    prepared.ok().map(|region| if region.is_some() { WAVE_DELIVERY } else { 0 })
 }
 
 fn prepare_with<const REPLAY: bool>(

@@ -3,9 +3,11 @@
 //! disposition, but its spec never becomes a command or a translation input.
 
 use super::*;
+use std::collections::BTreeMap;
 
 const AA_CONFIG: u32 = 0x28be0;
 const EQAA: u32 = 0x28804;
+
 
 struct Projection<'a> {
     known: &'a Regs,
@@ -256,14 +258,8 @@ fn every_mrt_export_encoding_reaches_the_native_slot_gate() {
     }
 }
 
-//! Boolean domain of the register-only vertex and pixel spec gates.
-//!
-//! FIELDS supplies the pinned and selectable masks. The other projections
-//! are the ones consumed by pixel_spec_from_regs: sample mode, input layout,
-//! interpolant count/words, MRT exports and POPS. Register words outside
-//! these projections can still change the returned typed Spec.
-
-use std::collections::BTreeMap;
+// The Boolean domain uses FIELDS for pinned and selectable masks and
+// pixel_spec_from_regs for the remaining projections.
 
 struct Clause {
     addr: u32,
@@ -372,7 +368,7 @@ fn folded_clauses(pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Vec<
 }
 
 const AA: u32 = 0x28be0;
-const EQAA: u32 = 0x28804;
+
 
 fn pixel_modes(regs: &Regs) -> [Option<(u32, u32)>; 2] {
     let mut cases = [None; 2];

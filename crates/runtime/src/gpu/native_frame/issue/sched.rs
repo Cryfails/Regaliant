@@ -783,7 +783,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             what_if_cp_proof(shadow, at, ShadowRule::FillTarget, placed.is_ok(), "cp_fill_destination_range_provided",
                 None, placed.err(), placement);
             let (empty, extent) = NativePredicate::evaluate(|| super::barrier::cp_fill_empty(r.len));
-            shadow.native(at, ShadowRule::FillZero, 0,
+            shadow.native_receipt(at, ShadowRule::FillZero, 0,
                 ShadowOutcome::Selector { taken: empty, route: "empty_fill" }, Some(r.len), None, extent);
             if !empty {
                 // Vulkan vkCmdFillBuffer declares "uint32_t data" and places
@@ -795,7 +795,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                     placed.ok().map(|(offset, _)| super::barrier::cp_fill_aligned(offset, r.len))
                 });
                 let outcome = aligned.map_or(ShadowOutcome::WifComp(Domain::DwordOffsetAndLength(r.len)), ShadowOutcome::Exact);
-                shadow.native(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset),
+                shadow.native_receipt(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset),
                     Some(super::barrier::CP_UNALIGNED), alignment);
             } else {
                 shadow.check(at, CpCheck::FillWord.rule(), 0, ShadowOutcome::NotApplicable("empty_fill"), None);

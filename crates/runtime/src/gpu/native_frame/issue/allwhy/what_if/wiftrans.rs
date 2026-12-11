@@ -400,10 +400,17 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
 
 #[derive(Default)]
 pub(crate) struct ShaderChecks {
-    by_hash: HashMap<u64, Vec<Cached>>,
+    by_hash: HashMap<(u64, TranslationRoute), Vec<Cached>>,
     plan_domains: HashMap<(u64, u16), Vec<PlanDomain>>,
     headers: HashMap<(u64, Option<u32>), HeaderInspection>,
     detail: BTreeMap<(At, u8), Vec<Arc<str>>>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum TranslationRoute {
+    Graphics,
+    StoredComputeLod,
+    ComputeLowering,
 }
 
 struct HeaderInspection {
@@ -475,12 +482,15 @@ impl ShaderChecks {
 
     pub(crate) fn translation(
         &mut self,
+        route: TranslationRoute,
         hash: u64,
         words: &[u32],
         spec: Spec,
         build: impl FnOnce(&Spec) -> Translation,
     ) -> Arc<Translation> {
-        let entries = self.by_hash.entry(hash).or_default();
+        // Stored LOD and full compute lowering retain different events even
+        // when their program and specialization are identical.
+        let entries = self.by_hash.entry((hash, route)).or_default();
         if let Some(entry) = entries
             .iter()
             .find(|entry| *entry.words == *words && entry.spec == spec)
@@ -1442,7 +1452,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn translation_cache_does_not_reuse_a_matching_hash_for_different_words_or_spec() {
+    fn translation_cache_distinguishes_route_words_and_spec() {
         use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
         let mut cache = ShaderChecks::default();
         let spec = common_spec_of(&DeviceFacts::default(), rdna::translate::Stage::Vertex);
@@ -1455,25 +1465,28 @@ pub(super) mod tests {
         };
         assert!(
             cache
-                .translation(7, &[1], spec.clone(), |_| result(true))
+                .translation(TranslationRoute::Graphics, 7, &[1], spec.clone(), |_| result(true))
                 .translated
         );
         assert!(
             !cache
-                .translation(7, &[2], spec.clone(), |_| result(false))
+                .translation(TranslationRoute::Graphics, 7, &[2], spec.clone(), |_| result(false))
                 .translated
         );
         let mut new_spec = spec.clone();
         new_spec.user_sgprs += 1;
         assert!(
             !cache
-                .translation(7, &[1], new_spec, |_| result(false))
+                .translation(TranslationRoute::Graphics, 7, &[1], new_spec, |_| result(false))
                 .translated
         );
         assert!(
             cache
-                .translation(7, &[1], spec, |_| panic!("full identity matched"))
+                .translation(TranslationRoute::Graphics, 7, &[1], spec, |_| panic!("full identity matched"))
                 .translated
         );
+        let compute = common_spec_of(&DeviceFacts::default(), rdna::translate::Stage::Compute);
+        assert!(cache.translation(TranslationRoute::StoredComputeLod, 8, &[1], compute.clone(), |_| result(true)).translated);
+        assert!(!cache.translation(TranslationRoute::ComputeLowering, 8, &[1], compute, |_| result(false)).translated);
     }
 }

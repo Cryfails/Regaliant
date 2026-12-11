@@ -985,7 +985,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                         if let Some(bits) = cached_sample(io.arena, range, at, width) {
                                             let bytes = bits.to_le_bytes();
                                             let result = cache.output(e, which, Some(&bytes[..usize::from(width)]));
-                                            v.check(w::DEPTH_RESTORE_VALUE, which as u8, Outcome::Tainted { pass: result.is_ok() },
+                                            v.check(w::DEPTH_RESTORE_VALUE, which as u8, Outcome::Tainted { pass: result.is_ok(), source: "cached_depth_sample" },
                                                 Some(u64::from(bits)), result.err());
                                         }
                                     }

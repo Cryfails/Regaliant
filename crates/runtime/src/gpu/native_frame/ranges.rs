@@ -613,7 +613,7 @@ impl<'a> RecordedBindings<'a> {
                         RangeOutcome::Exact(resolved)
                     } else {
                         observe_missing_global(bias, res, table_bytes.is_some(), watch);
-                        RangeOutcome::Tainted { pass: resolved }
+                        RangeOutcome::Tainted { pass: resolved, source: "held_global_pointer" }
                     };
                     branch(watch, R::GlobalPointer, GLOBAL_POINTER, resolved, outcome, Some(addr));
                 }

@@ -435,7 +435,8 @@ fn buffer_attribute_block_layout_0x50() {
     // What the registration reads back.
     let a = unsafe { read_attr(raw.as_ptr() as *const u8) };
     assert_eq!((a.tiling, a.aspect, a.width, a.height, a.pitch, a.option, a.pixel_format, a.dcc_control), (3, 0, 1920, 1080, 1920, 0x55, 0x8100_0000_2200_0000, 7));
-    // A null block is ignored.
+    // The null call increments the same process-wide counter the error test measures.
+    let _counter = PORT_LOCK.lock();
     unsafe { answers::set_buffer_attribute(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0) };
 }
 

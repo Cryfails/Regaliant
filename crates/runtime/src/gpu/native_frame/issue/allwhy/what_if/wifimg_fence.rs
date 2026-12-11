@@ -260,7 +260,7 @@ impl Domain {
 pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, Option<(MapBranch, bool)>);
 
 impl NativePredicate {
-    pub(super) fn branch_suffix(self) -> &'static str {
+    pub(in crate::gpu::native_frame::issue::allwhy::what_if) fn branch_suffix(self) -> &'static str {
         match self.1 {
             Some((MapBranch::Direct, true)) => " native_branch=direct_backing native_outcome=pass",
             Some((MapBranch::BackingRefused, false)) => " native_branch=backing_refused native_outcome=fail",
@@ -443,7 +443,7 @@ impl Predicate {
             Self::ReplayDecision(decision) => Outcome::Exact(decision.pass),
             Self::ReplayDomain(_, domain) => Outcome::ImageFenceDomain(Domain::MapResults(domain)),
         };
-        super::Visit { origin, rule, part, outcome, value, reason, native }
+        super::Visit { origin, rule, part, outcome, value, reason, predicate: None, native }
     }
 }
 

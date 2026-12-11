@@ -3844,9 +3844,9 @@ mod tests {
             };
             let mut evidence = Evidence::default();
             let (specs, resources, gpu) = stages.resolve(&observed, &planned, &[], 0, &mut (),
-                &mut Vec::new(), Some(("vertex", &mut evidence))).unwrap();
+                &mut Vec::new(), Some(("vertex", &mut evidence)), None).unwrap();
             let (strict_specs, strict_resources, strict_gpu) =
-                stages.resolve(&strict, &planned, &[], 0, &mut (), &mut Vec::new(), None).unwrap();
+                stages.resolve(&strict, &planned, &[], 0, &mut (), &mut Vec::new(), None, None).unwrap();
             assert_eq!(resources.len(), 1);
             assert_eq!((specs, resources), (strict_specs, strict_resources));
             assert!(gpu.is_empty() && strict_gpu.is_empty());

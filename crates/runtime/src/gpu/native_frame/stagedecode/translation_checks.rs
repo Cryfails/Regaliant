@@ -790,6 +790,7 @@ fn branch_fixtures() {
             log: None,
             sub: None,
             lax: None,
+            watch: (),
         };
         let block = stage_payload(NativeStages::<NoDiag>::sgpr_block(
             &guest,
@@ -869,6 +870,7 @@ fn tainted_scalar_pointer_fixture() {
             log: None,
             sub: None,
             lax: None,
+            watch: (),
         };
         let user = [DATA as u32, 0];
         assert_eq!(
@@ -904,7 +906,7 @@ fn tainted_scalar_pointer_fixture() {
     }
 }
 
-pub(crate) fn translation_refusal_audit_visits_deciding_branches() {
+pub(crate) fn translation_refusal_audit_visits_deciding_branches() -> Vec<String> {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let seen = capture(|| {
         branch_fixtures();
@@ -919,29 +921,24 @@ pub(crate) fn translation_refusal_audit_visits_deciding_branches() {
         }
     });
     let catalogue = include_str!("../issue/allwhy/catalogue/wiftrans.tsv");
+    let mut missing = Vec::new();
     for &(row, predicate, input) in ROWS {
         let check = format!("decision:{predicate:?}");
-        assert!(
-            catalogue.lines().any(|line| {
-                let fields: Vec<_> = line.split('\t').collect();
-                fields[1] == row && fields[3] == input.mode() && fields[5] == check
-            }),
-            "missing catalogue entry for {row}"
-        );
-        if row == "stage.spec" {
-            assert!(
-                witness_pair(&seen, PixelSpec, input),
-                "{row}: missing pixel field-domain pair"
-            );
+        if !catalogue.lines().any(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            fields[1] == row && fields[3] == input.mode() && fields[5] == check
+        }) {
+            missing.push(format!("{row}: expected catalogue mode {} and {check}", input.mode()));
         }
-        assert!(
-            witness_pair(&seen, predicate, input),
-            "{row}: missing {predicate:?} branches with {input:?}; observed {:?}",
-            seen.iter()
-                .filter(|w| w.hit.predicate == predicate)
-                .collect::<Vec<_>>(),
-        );
+        if row == "stage.spec" && !witness_pair(&seen, PixelSpec, input) {
+            missing.push(format!("{row}: missing pixel field-domain pair"));
+        }
+        if !witness_pair(&seen, predicate, input) {
+            let observed = seen.iter().filter(|w| w.hit.predicate == predicate).collect::<Vec<_>>();
+            missing.push(format!("{row}: missing {predicate:?} branches with {input:?}; observed {observed:?}"));
+        }
     }
+    missing
 }
 
 #[test]

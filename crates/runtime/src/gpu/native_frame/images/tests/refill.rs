@@ -48,6 +48,9 @@ fn allwhy_completes_only_real_binds_and_recorded_refill_cells() {
 fn allwhy_carries_only_history_of_the_retained_image_and_keeps_parked_shapes_separate() {
     use crate::gpu::native_frame::compute::At;
     use crate::gpu::native_frame::issue::allwhy::{Evidence, WriterRef};
+    // The full begin_frame path enters release_staging even for an empty upload list.
+    let _device = crate::mem::test_state::DEVICE.lock();
+    crate::gpu::vk::init().expect("initialize Vulkan for begin_frame");
     let mut store = std::mem::ManuallyDrop::new(NativeImages::<ImageDiagnosticsOn>::with_diagnostics());
     let shape = |handle| {
         let mut e = entry(BASE, layout_of(27, 56, 256, 256, 3, 2), vk::Format::R8G8B8A8_UNORM, Made::Texture, 3, 2);

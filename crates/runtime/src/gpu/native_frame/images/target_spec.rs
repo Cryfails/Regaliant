@@ -1217,26 +1217,26 @@ pub(in crate::gpu::native_frame::images) fn admit_target_layout<P: EvaluationPol
 }
 
 #[inline(always)]
-fn target_rebind_layout<const MARK: bool>(e: &Entry, layout: DepthLayout, base: u64, shadow: Option<&mut Visit<'_>>) -> Result<(), &'static str> {
+fn target_rebind_layout<const MARK: bool>(e: &Entry, layout: DepthLayout, base: u64, shadow: Option<&mut Visit<'_>>, diag: &impl ImageDiagnostics) -> Result<(), &'static str> {
     if MARK && let Some(visit) = shadow {
         let result = if let Some(mut evaluation) = depth_target_candidate(visit, REBIND, "color slot or depth plane",
             "applicable target bind descendant", "assume_depth_rebind", "held_depth") {
-            admit_target_rebind(&mut evaluation, e, layout)
+            admit_target_rebind(&mut evaluation, e, layout, diag)
         } else {
-            admit_target_rebind(&mut Evaluation::off(), e, layout)
+            admit_target_rebind(&mut Evaluation::off(), e, layout, diag)
         };
         visit.named(REBIND, 8, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
         return result;
     }
-    admit_target_rebind(&mut Evaluation::off(), e, layout)
+    admit_target_rebind(&mut Evaluation::off(), e, layout, diag)
 }
 
 #[inline(always)]
-fn target_rebind_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry, next: DepthLayout) -> Result<(), &'static str> {
+fn target_rebind_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry, next: DepthLayout, diag: &impl ImageDiagnostics) -> Result<(), &'static str> {
     let Some(held) = e.depth_layout else {
         return rdna::decide!(P, evaluation, "draw.depth.rebind.layout_missing", Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
     };
-    if let Err(why) = held.check_rebind(next) {
+    if let Err(why) = held.check_rebind_with(next, diag) {
         return rdna::decide!(P, evaluation, "draw.depth.rebind.layout_changed", Err(why));
     }
     rdna::decide!(P, evaluation, "draw.depth.rebind.layout_compatible", Ok(()))
@@ -1244,9 +1244,9 @@ fn target_rebind_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, 
 
 #[inline(always)]
 pub(in crate::gpu::native_frame::images) fn admit_target_rebind<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
-    e: &Entry, next: DepthLayout,
+    e: &Entry, next: DepthLayout, diag: &impl ImageDiagnostics,
 ) -> Result<(), &'static str> {
-    let result = target_rebind_predicate(evaluation, e, next);
+    let result = target_rebind_predicate(evaluation, e, next, diag);
     rdna::consume_decision!(P, evaluation, "draw.depth.rebind.admission", result)
 }
 
@@ -1414,7 +1414,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
                     if let Some(e) = held.filter(|e| e.made == Made::Depth) {
                         if let Some(visit) = &mut shadow {
-                            path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit)).is_ok();
+                            path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit), &NoDiag::default()).is_ok();
                         }
                         match e.depth_layout {
                             Some(held) => held.observe_rebind(layout, evidence, &self.contents.ledger.diagnostics),
@@ -2302,7 +2302,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)).transpose()?;
         if let Some(asked) = depth_layout {
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
-                target_rebind_layout::<false>(e, asked, t.base, None)?;
+                target_rebind_layout::<false>(e, asked, t.base, None, &self.contents.ledger.diagnostics)?;
                 target_bound_plane::<false>(e, DsPlane::Depth, t.base, None)?;
                 if t.stencil {
                     target_bound_plane::<false>(e, DsPlane::Stencil, t.base, None)?;

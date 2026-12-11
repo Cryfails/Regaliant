@@ -1,5 +1,19 @@
 use crate::gpu::native_frame::images::sparse::units::LevelMask;
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
+
+pub(in crate::gpu::native_frame::images) const INITIAL_LAYER: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "images/create.rs::fill", check: "image.fill.bytes",
+    part: "0", prerequisite: "resident requested layer and source route",
+};
+pub(in crate::gpu::native_frame::images) const INITIAL_MSAA_LAYER: RowKey<'static> = RowKey {
+    owner: "images/create.rs::fill_msaa", part: "1",
+    prerequisite: "resident requested MSAA colour layer", ..INITIAL_LAYER
+};
+pub(in crate::gpu::native_frame::images) const INITIAL_VALUE: RowKey<'static> = RowKey {
+    check: "image.fill.value", prerequisite: "known copy interpretation with missing values", ..INITIAL_LAYER
+};
 
 /// One buffer to image copy of an upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +263,13 @@ pub(in crate::gpu::native_frame::images) fn first_upload_range(p: &Plan, layout:
 /// read of it gives the device's value for a non-resident region, `residencyNonResidentStrict`); such a layer counts as done (no hole pattern is
 /// written under it). With no mask exactly [`first_upload_range`]. Cost: one mask lookup per (layer, level) of the upload.
 pub(in crate::gpu::native_frame::images) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+    first_upload_for_fill(&NoDiag::default(), p, layout, arena, mask, names, staging, regions)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn first_upload_for_fill<D: ImageDiagnostics>(diag: &D, p: &Plan, layout: &NativeLayout,
+    arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
     let color = vkformat::image_aspects(p.format) == vk::ImageAspectFlags::COLOR;
@@ -274,13 +295,14 @@ pub(in crate::gpu::native_frame::images) fn first_upload_range_masked(p: &Plan, 
     // lie, in the Vulkan format of another reading of the same memory), and "nothing is converted" would put them in the image unrotated.
     // (No saved texels for a multisampled plan: the save names a multisampled image, it does not hold its texels, `gpu_image_msaa_not_saved`.)
     let saved = if color && kind_ok && !rewritten && !layout.repack && p.samples == 1 { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
-    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, mask, staging, regions)) {
+    if let Some(r) = saved.and_then(|t| upload_record_for_fill(diag, p, t, first, last, uint_route, mask, staging, regions)) {
         return r;
     }
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
     let (staged, planned) = (staging.len(), regions.len());
     let mut read_names = BTreeSet::new();
-    let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut read_names, staging, regions);
+    let done = upload_layers_for_fill(diag, INITIAL_LAYER, p.skip_layers, p.base, p.layers, layout, p.view.as_ref(),
+        arena, mask, &mut read_names, staging, regions);
     // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
     // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
     // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
@@ -292,7 +314,7 @@ pub(in crate::gpu::native_frame::images) fn first_upload_range_masked(p: &Plan, 
         if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
             staging.truncate(staged);
             regions.truncate(planned);
-            upload_record(p, t, first, last, uint_route, mask, staging, regions)
+            upload_record_for_fill(diag, p, t, first, last, uint_route, mask, staging, regions)
         }) {
             return r;
         }
@@ -310,34 +332,69 @@ pub(in crate::gpu::native_frame::images) fn first_depth_upload<'a>(
     p: &Plan, layout: &NativeLayout, arena: &'a dyn Arena, mask: Option<&LevelMask>, picked: &mut Option<depth_layout::SavedPlane<'a>>,
     priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
 ) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
+    first_depth_for_fill(&NoDiag::default(), p, layout, arena, mask, picked, priority_checked, caps, names, staging, regions)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn first_depth_for_fill<'a, D: ImageDiagnostics>(diag: &D, p: &Plan, layout: &NativeLayout,
+    arena: &'a dyn Arena, mask: Option<&LevelMask>, picked: &mut Option<depth_layout::SavedPlane<'a>>,
+    priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
     let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
     if let Some(record) = *picked {
-        return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
     }
     if p.made == Made::Depth && depth_layout::raw_db_swizzle(layout.sw).is_err() {
         if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
             *picked = Some(record);
-            return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+            return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
         names.insert(name::TARGET_DEPTH_LAYOUT_CHANGED.to_string());
         return Ok((BTreeSet::new(), None));
     }
     let mut arena_names = BTreeSet::new();
-    let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut arena_names, staging, regions);
+    let done = upload_layers_for_fill(diag, INITIAL_LAYER, p.skip_layers, p.base, p.layers, layout, p.view.as_ref(),
+        arena, mask, &mut arena_names, staging, regions);
     if !priority_checked && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {
         if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
             *picked = Some(record);
-            return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+            return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
     }
-    if depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted && regions.iter().any(|r| {
+    wifimg::with_image_evaluation(diag, INITIAL_VALUE, INITIAL_VALUE.prerequisite,
+        |evaluation| take_initial_depth_values(evaluation, p.format, caps, staging, regions),
+        || take_initial_depth_values(&mut Evaluation::<SealOff>::off(), p.format, caps, staging, regions))?;
+    names.extend(arena_names);
+    Ok((done, None))
+}
+
+#[inline(always)]
+fn decide_initial_depth_values<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    format: vk::Format, caps: TransferCaps, staging: &[u8], regions: &[Region],
+) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyBufferToImage-pRegions-07931 requires each copied depth
+    // value to be in [0,1] when unrestricted depth is unavailable.
+    if depth_aspect_texel(format) != Some(4) {
+        return rdna::decide!(P, evaluation, "image.fill.depth_value.non_float", Ok(()));
+    }
+    if caps.depth_range_unrestricted {
+        return rdna::decide!(P, evaluation, "image.fill.depth_value.unrestricted", Ok(()));
+    }
+    if regions.iter().any(|r| {
         let end = r.buffer_offset + u64::from(r.width) * u64::from(r.height) * u64::from(r.depth) * 4;
         !depth_layout::depth_floats_in_range(&staging[r.buffer_offset as usize..end as usize])
     }) {
-        return Err(IMAGE_REFILL_DEPTH_RANGE);
+        return rdna::decide!(P, evaluation, "image.fill.depth_value.out_of_range", Err(IMAGE_REFILL_DEPTH_RANGE));
     }
-    names.extend(arena_names);
-    Ok((done, None))
+    rdna::decide!(P, evaluation, "image.fill.depth_value.in_range", Ok(()))
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_initial_depth_values<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    format: vk::Format, caps: TransferCaps, staging: &[u8], regions: &[Region],
+) -> Result<(), &'static str> {
+    let result = decide_initial_depth_values(evaluation, format, caps, staging, regions);
+    rdna::consume_decision!(P, evaluation, "image.fill.depth_value.consume", result)
 }
 
 /// Whether the plan is a texture made as the depth twin of its colour format (`depth_twin`): a texture whose format is a depth format.
@@ -358,14 +415,34 @@ fn depth_twin_fits(p: &Plan, t: &SavedTexels, last: u32) -> bool {
 /// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
 /// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::gpu::native_frame::images) fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn upload_record_for_fill<D: ImageDiagnostics>(diag: &D, p: &Plan, t: &SavedTexels, first: u32, last: u32,
+    uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+    depth_layout::depth_restore::with_depth_evaluation(diag, INITIAL_LAYER, (staging, regions),
+        |evaluation, (staging, regions)| take_saved_initial(evaluation, p, t, first, last, uint_route, mask, staging, regions),
+        |evaluation, (staging, regions)| take_saved_initial(evaluation, p, t, first, last, uint_route, mask, staging, regions))
+}
+
+#[inline(always)]
+fn take_saved_initial<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, p: &Plan, t: &SavedTexels, first: u32, last: u32,
+    uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+    let used = decide_saved_initial(evaluation, p, t, first, last, uint_route, mask, staging, regions);
+    rdna::consume_decision!(P, evaluation, "image.fill.saved_source.consume", used)
+}
+
+#[inline(always)]
+fn decide_saved_initial<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, p: &Plan, t: &SavedTexels, first: u32, last: u32,
+    uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
     // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
     if p.made == Made::Depth {
         if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
-            return None;
+            return rdna::decide!(P, evaluation, "image.fill.saved_source.depth_mismatch", None);
         }
         upload_saved_layers_in(t, 0..=0, p.skip_layers..p.layers, mask, staging, regions);
-        return Some(((0..p.layers).collect(), Some((0, 0))));
+        return rdna::decide!(P, evaluation, "image.fill.saved_source.depth", Some(((0..p.layers).collect(), Some((0, 0)))));
     }
     // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
     // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
@@ -374,22 +451,22 @@ pub(in crate::gpu::native_frame::images) fn upload_record(p: &Plan, t: &SavedTex
         let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
         // (Only the layers the plan has, past the layers an older image supplies: a record of more layers is a prefix.)
         upload_saved_layers_in(t, range.0..=range.1, p.skip_layers..p.layers, mask, staging, regions);
-        return Some(((0..p.layers).collect(), Some(range)));
+        return rdna::decide!(P, evaluation, "image.fill.saved_source.depth_twin", Some(((0..p.layers).collect(), Some(range))));
     }
     // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
     if uint_route && p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
         let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
         let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
         upload_saved_blocks_in(t, p.width, p.height, range.0..=range.1, mask, staging, regions);
-        return Some(((0..p.layers).collect(), Some(range)));
+        return rdna::decide!(P, evaluation, "image.fill.saved_source.blocks", Some(((0..p.layers).collect(), Some(range))));
     }
     if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) {
         let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
         let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
         upload_saved_layers_in(t, range.0..=range.1, p.skip_layers..p.layers, mask, staging, regions);
-        return Some(((0..p.layers).collect(), Some(range)));
+        return rdna::decide!(P, evaluation, "image.fill.saved_source.color", Some(((0..p.layers).collect(), Some(range))));
     }
-    None
+    rdna::decide!(P, evaluation, "image.fill.saved_source.unsuitable", None)
 }
 
 /// The first contents of a texture's layers: what the save proves, read from the arena and detiled; the holes named.
@@ -516,6 +593,16 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
 /// dropped by the device, `residencyNonResidentStrict`: "writes ... are discarded"). With no mask exactly [`upload_layers_from`].
 #[allow(clippy::too_many_arguments)]
 pub fn upload_layers_masked(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    upload_layers_for_fill(&NoDiag::default(), INITIAL_LAYER, first, base, layers, layout, view,
+        arena, mask, names, staging, regions)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_frame::images) fn upload_layers_for_fill<D: ImageDiagnostics>(diag: &D, row: RowKey<'static>, first: u32, base: u64, layers: u32,
+    layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, mask: Option<&LevelMask>,
+    names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> BTreeSet<u32> {
     let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
@@ -527,49 +614,72 @@ pub fn upload_layers_masked(first: u32, base: u64, layers: u32, layout: &NativeL
             done.insert(layer);
             continue;
         }
-        // A hole the save names at the T#'s base (`gpu_image_contents`) lies below a view that starts above it.
-        if layer == 0 && lo > 0 {
-            if let Some(kind) = arena.save_hole_at(base) {
-                names.insert(hole_name_of_save_kind(kind));
-                continue;
-            }
-        }
-        let range = GuestRange { base: start + lo, len: hi - lo };
-        if let Some(kind) = arena.save_hole(range) {
-            names.insert(hole_name_of_save_kind(kind));
-            continue;
-        }
-        // A span the save names non-resident (a PRT aperture's unmapped memory) is read as the arena's zero bytes (`Arena::read_texture`), never named
-        // and never refused: those bytes are the value the device gives for a non-resident region (Vulkan, `residencyNonResidentStrict`: "as if the
-        // resource was populated with 0"; owner G391: no stop for want of a console). The image marks the layer (`device_value_layers`), and a read of it
-        // is counted `prt_nonresident_device_value`. Cost here: nothing (the mark is one binary search a layer, once per image made).
-        let mut bytes = vec![0u8; layout.slice_size as usize];
-        match arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
-            Ok(()) => {
-                if let Some(ms) = &layout.msaa {
-                    // A multisampled surface: every fragment plane of the layer, one region (`detile_slice_msaa`).
-                    detile_slice_msaa(ms, &bytes, layer, staging, regions);
-                } else if let Some(thick) = &layout.thick {
-                    // A volume: one region a level, every slice of the level (`for_game_3d`, `ShiftCeil(depth, level)` of them).
-                    for mip in mips.clone() {
-                        let m = &layout.mips[mip];
-                        let depth = thick.mip_depth[mip];
-                        let at = staging.len().next_multiple_of(STAGE_ALIGN);
-                        staging.resize(at + m.texel_w as usize * m.texel_h as usize * depth as usize * (1usize << layout.elem_log2), 0);
-                        layout.detile_volume_mip_into(&bytes, mip, &mut staging[at..]);
-                        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth });
-                    }
-                } else {
-                    detile_slice_levels(layout, &bytes, layer, mips.clone().filter(|m| keeps(mask, layer, *m as u32)), staging, regions);
-                }
-                done.insert(layer);
-            }
-            Err(e) => {
-                names.insert(e.to_string());
-            }
+        let limits = (lo, hi, mips.clone());
+        let result = depth_layout::depth_restore::with_depth_evaluation(diag, row, (&mut *staging, &mut *regions),
+            |evaluation, (staging, regions)| take_initial_layer(evaluation, row, base, start, layer, limits.clone(),
+                layout, arena, mask, staging, regions),
+            |evaluation, (staging, regions)| take_initial_layer(evaluation, row, base, start, layer, limits.clone(),
+                layout, arena, mask, staging, regions));
+        match result {
+            Ok(()) => { done.insert(layer); }
+            Err(why) => { names.insert(why); }
         }
     }
     done
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn take_initial_layer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, row: RowKey<'static>, base: u64, start: u64, layer: u32,
+    limits: (u64, u64, std::ops::Range<usize>), layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>,
+    staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Result<(), String> {
+    let result = decide_initial_layer(evaluation, base, start, layer, limits, layout, arena, mask, staging, regions);
+    // A saved image may replace an all-gap initial upload. Do not publish its
+    // arena-gap candidates as adopted source decisions.
+    if P::SEALED_EVALUATION && row == INITIAL_LAYER && result.as_ref().err().is_some_and(|why| why == hole::ARENA_GAP) {
+        return result;
+    }
+    rdna::consume_decision!(P, evaluation, "image.fill.layer_source.consume", result)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn decide_initial_layer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, base: u64, start: u64, layer: u32,
+    (lo, hi, mips): (u64, u64, std::ops::Range<usize>), layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>,
+    staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Result<(), String> {
+    // A hole at the T# base can lie below a partial mip read.
+    if layer == 0 && lo > 0 && let Some(kind) = arena.save_hole_at(base) {
+        return rdna::decide!(P, evaluation, "image.fill.layer_source.base_hole", Err(hole_name_of_save_kind(kind)));
+    }
+    let range = GuestRange { base: start + lo, len: hi - lo };
+    if let Some(kind) = arena.save_hole(range) {
+        return rdna::decide!(P, evaluation, "image.fill.layer_source.span_hole", Err(hole_name_of_save_kind(kind)));
+    }
+    // Vulkan residencyNonResidentStrict: non-resident reads behave "as if
+    // the resource was populated with 0". Arena::read_texture supplies this.
+    let mut bytes = vec![0u8; layout.slice_size as usize];
+    if let Err(why) = arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
+        return rdna::decide!(P, evaluation, "image.fill.layer_source.read_refused", Err(why.to_string()));
+    }
+    if let Some(ms) = &layout.msaa {
+        // A multisampled surface: every fragment plane of the layer, one region (`detile_slice_msaa`).
+        detile_slice_msaa(ms, &bytes, layer, staging, regions);
+    } else if let Some(thick) = &layout.thick {
+        // A volume: one region a level, every slice of the level (`for_game_3d`, `ShiftCeil(depth, level)` of them).
+        for mip in mips.clone() {
+            let m = &layout.mips[mip];
+            let depth = thick.mip_depth[mip];
+            let at = staging.len().next_multiple_of(STAGE_ALIGN);
+            staging.resize(at + m.texel_w as usize * m.texel_h as usize * depth as usize * (1usize << layout.elem_log2), 0);
+            layout.detile_volume_mip_into(&bytes, mip, &mut staging[at..]);
+            regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth });
+        }
+    } else {
+        detile_slice_levels(layout, &bytes, layer, mips.clone().filter(|m| keeps(mask, layer, *m as u32)), staging, regions);
+    }
+    rdna::decide!(P, evaluation, "image.fill.layer_source.staged", Ok(()))
 }
 
 // ---------------------------------------------------------------------------------------------

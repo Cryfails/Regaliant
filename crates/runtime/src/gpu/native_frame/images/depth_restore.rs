@@ -16,8 +16,170 @@ use crate::gpu::native_pass::direct::{device::set_sample_locations, work::{Devic
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Subresources};
 use crate::gpu::native_frame::msaa;
 use rdna::kernels::depth_restore::{self as shaders, Output};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use std::sync::OnceLock;
-use sparse::depth_remap::{MetadataCache, Rectangle, TileSource, stage_rectangle};
+use sparse::depth_remap::{MetadataCache, Rectangle, TileSource, take_stage_rectangle};
+
+const SEAL_ROUTE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.route",
+    part: "0",
+    prerequisite: "sample count",
+};
+const SEAL_PLANE_RANGE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.plane_range",
+    part: "0",
+    prerequisite: "plane and layer known",
+};
+const SEAL_METADATA_ROUTE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.metadata_route",
+    part: "0",
+    prerequisite: "non-plain HTILE plane",
+};
+const SEAL_GEOMETRY: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.staged_word_geometry",
+    part: "0|1|2|3",
+    prerequisite: "known fragment planes and layout",
+};
+const SEAL_ADDRESS: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_device_sources",
+    check: "image.depth.restore.source_address",
+    part: "0",
+    prerequisite: "device buffer address and offset",
+};
+const SEAL_OFFSET: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.sample_offsets",
+    part: "0",
+    prerequisite: "each job, sample count and staged span",
+};
+const SEAL_RAW_SIZE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.raw_size_or_alloc",
+    part: "0|1",
+    prerequisite: "known range byte length",
+};
+const SEAL_MUTATION: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.depth_contents_mutation",
+    part: "0",
+    prerequisite: "actual completed source batches and entry shape",
+};
+const SEAL_GRAPHICS: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.graphics_queue",
+    part: "0",
+    prerequisite: "nonempty sample jobs",
+};
+const SEAL_PIPELINES: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.held_sample_pipeline",
+    part: "0|1",
+    prerequisite: "registered pipeline for selected pattern",
+};
+const SEAL_HELD: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.held_image",
+    part: "0",
+    prerequisite: "image incarnation and base",
+};
+const SEAL_COMMAND: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_device_sources",
+    check: "image.depth.restore.cmd_state",
+    part: "0",
+    prerequisite: "native recorder healthy",
+};
+const SEAL_SETUP: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.setup",
+    prerequisite: "multisample route",
+    ..SEAL_PATTERN
+};
+const SEAL_FORWARD: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/depth_restore.rs::finish_msaa_restore",
+    check: "forward:restore_batch",
+    part: "0|2",
+    prerequisite: "CPU and clear results evaluated independently before native and",
+    ..SEAL_BATCH
+};
+
+const SEAL_SCRATCH: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.uint_scratch",
+    prerequisite: "integer copy route",
+    ..SEAL_PATTERN
+};
+
+const SEAL_RAW_SOURCE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.depth.restore.raw_source_check",
+    prerequisite: "plane byte range",
+    ..SEAL_PATTERN
+};
+
+const SEAL_PATTERN: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.depth_pattern",
+    part: "0",
+    prerequisite: "held image and selected pattern",
+};
+const SEAL_VALUES: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.depth_readable_bytes",
+    part: "0",
+    prerequisite: "known sample interpretation and staged range",
+};
+const SEAL_SAMPLE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.sample",
+    part: "0|1",
+    prerequisite: "aspect, native output, capabilities and active layers",
+};
+const SEAL_BATCH: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_saved_depth",
+    check: "image.depth.restore.batch",
+    part: "0|1|2",
+    prerequisite: "actual CPU/device/clear source batches",
+};
+const SEAL_STAGE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.msaa_stage",
+    part: "0",
+    prerequisite: "known byte stream",
+};
+const SEAL_DEVICE_RECORD: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_device_sources",
+    check: "image.depth.restore.record_device_draws",
+    part: "0",
+    prerequisite: "detiled source and held image",
+};
+const SEAL_HELD_RECORD: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/depth_restore.rs::restore_samples_to_held",
+    check: "image.depth.restore.record_held_samples",
+    part: "0",
+    prerequisite: "completed draw plan",
+};
 
 const GRAPHICS_QUEUE: &str = "image_depth_restore_graphics_queue";
 const PIPELINE: &str = "image_depth_restore_pipeline_unavailable";
@@ -190,6 +352,29 @@ fn prepare_pipelines() -> Result<Pipelines, &'static str> {
     Ok(Pipelines { offer, layout, pipes, uint_limits })
 }
 
+/// Mutable operands move into just the selected specialization.
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn with_depth_evaluation<D: ImageDiagnostics, A, T>(
+    diag: &D, row: rdna::seal::RowKey<'static>, args: A,
+    on: impl FnOnce(&mut Evaluation<'_, rdna::seal::On>, A) -> T,
+    off: impl FnOnce(&mut Evaluation<'_, SealOff>, A) -> T,
+) -> T {
+    if D::WHAT_IF {
+        let mut args = Some(args);
+        let mut result = None;
+        diag.what_if(|visits| {
+            if let Some(mut evaluation) = visits.image_evaluation(row, row.prerequisite) {
+                result = Some(on(&mut evaluation, args.take().expect("one image evaluation")));
+            }
+        });
+        if let Some(result) = result {
+            return result;
+        }
+        return off(&mut Evaluation::off(), args.expect("no image evaluation"));
+    }
+    off(&mut Evaluation::off(), args)
+}
+
 fn samples_for(sample_rate: bool, samples: u32) -> std::ops::Range<u32> {
     0..if sample_rate { 1 } else { samples }
 }
@@ -341,19 +526,37 @@ impl Pipelines {
     }
 
     fn output_for(&self, format: vk::Format, samples: u32, plane: DsPlane, bytes: Option<&[u8]>) -> Result<Output, &'static str> {
-        let output = self.offer.output(format, plane)?;
+        self.take_output(&mut Evaluation::<SealOff>::off(), format, samples, plane, bytes)
+    }
+
+    #[inline(always)]
+    fn take_output<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        format: vk::Format, samples: u32, plane: DsPlane, bytes: Option<&[u8]>,
+    ) -> Result<Output, &'static str> {
+        let output = self.decide_output(evaluation, format, samples, plane, bytes);
+        rdna::consume_decision!(P, evaluation, "image.depth.restore.values.consume", output)
+    }
+
+    #[inline(always)]
+    fn decide_output<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        format: vk::Format, samples: u32, plane: DsPlane, bytes: Option<&[u8]>,
+    ) -> Result<Output, &'static str> {
+        let output = match self.offer.output(format, plane) {
+            Ok(output) => output,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.restore.values.format", Err(why)),
+        };
         let proof = bytes.map_or_else(|| match output {
             Output::Depth16 => Err(PRECISION),
             Output::Depth32 => Err(IMAGE_REFILL_DEPTH_RANGE),
             _ => Ok(()),
         }, |data| validate_values(output, self.offer, data));
         match proof {
-            Ok(()) => Ok(output),
-            Err(PRECISION) => {
-                self.offer.exact_d16(self.uint_limits.sample_counts, samples)?;
-                Ok(Output::Uint16)
-            }
-            Err(why) => Err(why),
+            Ok(()) => rdna::decide!(P, evaluation, "image.depth.restore.values.representable", Ok(output)),
+            Err(PRECISION) => match self.offer.exact_d16(self.uint_limits.sample_counts, samples) {
+                Ok(()) => rdna::decide!(P, evaluation, "image.depth.restore.values.integer", Ok(Output::Uint16)),
+                Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.values.precision", Err(why)),
+            },
+            Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.values.float", Err(why)),
         }
     }
 }
@@ -411,10 +614,20 @@ fn rect(width: u32, height: u32) -> vk::Rect2D {
     vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }
 }
 
+#[cfg(test)]
 fn draws_with(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values: Option<&[u8]>,
     visit: impl FnOnce(&Entry, &Result<Output, &'static str>),
 ) -> Result<Draws, &'static str> {
-    let output = cache.output(e, job.plane, values);
+    draws_with_depth_seal(&NoDiag::default(), SEAL_SAMPLE, e, base, job, cache, values, visit)
+}
+
+fn draws_with_depth_seal<D: ImageDiagnostics>(diag: &D, row: rdna::seal::RowKey<'static>,
+    e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values: Option<&[u8]>,
+    visit: impl FnOnce(&Entry, &Result<Output, &'static str>),
+) -> Result<Draws, &'static str> {
+    let output = w::with_image_evaluation(diag, row, row.prerequisite,
+        |eval| cache.take_output(eval, e.format, e.samples, job.plane, values),
+        || cache.output(e, job.plane, values));
     visit(e, &output);
     let output = output?;
     let all = (1 << e.samples) - 1;
@@ -434,8 +647,27 @@ fn draws_with(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values:
 }
 
 fn selected_pattern(e: &Entry, rec: &dyn Recorder, requested: Option<Held>) -> Result<Held, &'static str> {
-    let standard = msaa::depth_pattern(e.samples, &msaa::Locations::Standard).ok_or(name::IMAGE_MSAA_SAMPLES)?;
-    let pattern = requested.or_else(|| rec.depth_image_initial(e.image)).ok_or(name::IMAGE_DEPTH_LOCATIONS)?;
+    take_selected_pattern(&mut Evaluation::<SealOff>::off(), e, rec, requested)
+}
+
+#[inline(always)]
+fn take_selected_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, rec: &dyn Recorder, requested: Option<Held>,
+) -> Result<Held, &'static str> {
+    let pattern = decide_selected_pattern(evaluation, e, rec, requested);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.pattern.consume", pattern)
+}
+
+#[inline(always)]
+fn decide_selected_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, rec: &dyn Recorder, requested: Option<Held>,
+) -> Result<Held, &'static str> {
+    let Some(standard) = msaa::depth_pattern(e.samples, &msaa::Locations::Standard) else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.pattern.samples", Err(name::IMAGE_MSAA_SAMPLES));
+    };
+    let Some(pattern) = requested.or_else(|| rec.depth_image_initial(e.image)) else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.pattern.missing", Err(name::IMAGE_DEPTH_LOCATIONS));
+    };
     let c = ctx();
     let allowed = if e.locations {
         c.direct.as_ref().is_some_and(|d| msaa::locations_offered(d.capabilities, pattern.0, pattern.1, &pattern.2))
@@ -444,13 +676,59 @@ fn selected_pattern(e: &Entry, rec: &dyn Recorder, requested: Option<Held>) -> R
         pattern == standard && c.limits.standard_sample_locations != vk::FALSE
     };
     if !allowed || pattern.0 != e.samples {
-        return Err(name::IMAGE_DEPTH_LOCATIONS);
+        return rdna::decide!(P, evaluation, "image.depth.restore.pattern.refused", Err(name::IMAGE_DEPTH_LOCATIONS));
     }
-    Ok(pattern)
+    rdna::decide!(P, evaluation, "image.depth.restore.pattern.accepted", Ok(pattern))
 }
 
 fn subresource(layer: u32) -> Subresources {
     Subresources { mip: 0, levels: 1, layer, layers: 1 }
+}
+
+#[inline(always)]
+fn decide_restore_setup<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cache: &'a Pipelines, pattern: Result<Held, &'static str>,
+) -> Result<(&'a Pipelines, Held), &'static str> {
+    match pattern {
+        Ok(pattern) => rdna::decide!(P, evaluation, "image.depth.restore.setup.ready", Ok((cache, pattern))),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.setup.pattern_refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_restore_setup<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cache: &'a Pipelines, pattern: Result<Held, &'static str>,
+) -> Result<(&'a Pipelines, Held), &'static str> {
+    let setup = decide_restore_setup(evaluation, cache, pattern);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.setup.consume", setup)
+}
+
+#[inline(always)]
+fn decide_restore_route<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> bool {
+    if samples == 1 {
+        return rdna::decide!(P, evaluation, "image.depth.restore.route.single", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.restore.route.multiple", false)
+}
+
+#[inline(always)]
+fn take_restore_route<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> bool {
+    let decision = decide_restore_route(evaluation, samples);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.route.consume", decision)
+}
+
+#[inline(always)]
+fn decide_metadata_route<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, plane: depth_layout::PlaneLayout) -> bool {
+    if !plane.is_plain() {
+        return rdna::decide!(P, evaluation, "image.depth.restore.metadata_route.htile", true);
+    }
+    false
+}
+
+#[inline(always)]
+fn take_metadata_route<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, plane: depth_layout::PlaneLayout) -> bool {
+    let decision = decide_metadata_route(evaluation, plane);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.metadata_route.consume", decision)
 }
 
 fn plane_range(v: &mut w::Visits, plane: depth_layout::PlaneLayout, layer: u32) {
@@ -482,37 +760,89 @@ fn metadata_source(v: &mut w::Visits, source: TileSource) {
 
 fn stage_geometry<D: ImageDiagnostics>(diag: &D, ms: &detile::MsaaLayout, samples: u32, plane: DsPlane, layer: u32)
     -> Result<(u32, u32), &'static str> {
-    let staged = (|| {
-        let stride = u32::try_from(msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2)).map_err(|_| plane.layout_error())?;
-        let size = stride.checked_mul(samples).ok_or(plane.layout_error())?;
-        Ok((stride, size))
-    })();
+    let staged = with_depth_evaluation(diag, SEAL_GEOMETRY, (ms, samples, plane),
+        |eval, (ms, samples, plane)| take_stage_geometry(eval, ms, samples, plane),
+        |eval, (ms, samples, plane)| take_stage_geometry(eval, ms, samples, plane));
     diag.what_if(|v| geometry_domain(v, 0, staged.is_ok(), u64::from(layer)));
     staged
 }
 
+#[inline(always)]
+fn decide_stage_geometry<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ms: &detile::MsaaLayout, samples: u32, plane: DsPlane) -> Result<(u32, u32), &'static str> {
+    // DB_DEPTH_SIZE bounds both axes to 16,384. The largest supported
+    // depth element is four bytes, so the aligned single-plane stride
+    // fits in u32. Keep the defensive refusal for an invalid layout.
+    let stride = u32::try_from(msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2))
+        .map_err(|_| plane.layout_error())?;
+    match stride.checked_mul(samples) {
+        Some(size) => rdna::decide!(P, evaluation, "image.depth.restore.stride.pass", Ok((stride, size))),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.stride.overflow", Err(plane.layout_error())),
+    }
+}
+
+#[inline(always)]
+fn take_stage_geometry<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ms: &detile::MsaaLayout, samples: u32, plane: DsPlane) -> Result<(u32, u32), &'static str> {
+    let decision = decide_stage_geometry(evaluation, ms, samples, plane);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.stride.consume", decision)
+}
+
 fn stage_words<D: ImageDiagnostics>(diag: &D, ms: &detile::MsaaLayout, samples: u32, layer: u32, len: u64, which: DsPlane)
     -> Result<Vec<[u32; 28]>, &'static str> {
-    let words = (0..samples).map(|sample| ms.plane_words(sample, layer, 0, len))
-        .collect::<Option<Vec<_>>>().ok_or(which.layout_error());
+    let words = with_depth_evaluation(diag, SEAL_GEOMETRY, (ms, samples, layer, len, which),
+        |eval, (ms, samples, layer, len, which)| take_stage_words(eval, ms, samples, layer, len, which),
+        |eval, (ms, samples, layer, len, which)| take_stage_words(eval, ms, samples, layer, len, which));
     diag.what_if(|v| geometry_domain(v, 1, words.is_ok(), u64::from(layer)));
     words
+}
+
+#[inline(always)]
+fn decide_stage_words<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ms: &detile::MsaaLayout, samples: u32, layer: u32, len: u64, which: DsPlane) -> Result<Vec<[u32; 28]>, &'static str> {
+    match (0..samples).map(|sample| ms.plane_words(sample, layer, 0, len)).collect::<Option<Vec<_>>>() {
+        Some(words) => rdna::decide!(P, evaluation, "image.depth.restore.words.pass", Ok(words)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.words.fail", Err(which.layout_error())),
+    }
+}
+
+#[inline(always)]
+fn take_stage_words<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ms: &detile::MsaaLayout, samples: u32, layer: u32, len: u64, which: DsPlane) -> Result<Vec<[u32; 28]>, &'static str> {
+    let decision = decide_stage_words(evaluation, ms, samples, layer, len, which);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.words.consume", decision)
 }
 
 fn stage_rect<D: ImageDiagnostics>(diag: &D, layout: &NativeLayout, plane: GuestRange, raw_base: u64, raw: &[u8],
     region: Rectangle, samples: u32, buffers: &mut Vec<u8>,
 ) -> Result<Samples, &'static str> {
-    let staged = stage_rectangle(layout, plane.base, raw_base, raw, region, samples, buffers);
+    let staged = with_depth_evaluation(diag, SEAL_GEOMETRY, (layout, plane.base, raw_base, raw, region, samples, buffers),
+        |eval, (layout, base, raw_base, raw, region, samples, buffers)|
+            take_stage_rectangle(eval, layout, base, raw_base, raw, region, samples, buffers),
+        |eval, (layout, base, raw_base, raw, region, samples, buffers)|
+            take_stage_rectangle(eval, layout, base, raw_base, raw, region, samples, buffers));
     diag.what_if(|v| geometry_domain(v, 2, staged.is_ok(), u64::from(region.layer)));
     staged
 }
 
 fn staging_end<D: ImageDiagnostics>(diag: &D, offset: u64, size: u32) -> Result<u64, &'static str> {
-    let end = offset.checked_add(u64::from(size)).ok_or(name::IMAGE_UPLOAD);
+    let end = with_depth_evaluation(diag, SEAL_GEOMETRY, (offset, size),
+        |eval, (offset, size)| take_staging_end(eval, offset, size),
+        |eval, (offset, size)| take_staging_end(eval, offset, size));
     diag.what_if(|v| wi::values(v, RestoreProof(()), wi::STAGED_WORD_GEOMETRY, 3,
         wi::Set::AtMost { field: "device_staging_offset", max: u64::MAX, limit: Some(u64::MAX - u64::from(size)) },
         Some(end.is_ok()), Some(offset)));
     end
+}
+
+#[inline(always)]
+fn decide_staging_end<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, offset: u64, size: u32) -> Result<u64, &'static str> {
+    match offset.checked_add(u64::from(size)) {
+        Some(end) => rdna::decide!(P, evaluation, "image.depth.restore.staging_end.pass", Ok(end)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.staging_end.overflow", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn take_staging_end<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, offset: u64, size: u32) -> Result<u64, &'static str> {
+    let decision = decide_staging_end(evaluation, offset, size);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.staging_end.consume", decision)
 }
 
 fn geometry_domain(v: &mut w::Visits, part: u8, actual: bool, value: u64) {
@@ -570,7 +900,9 @@ fn observe_raw_source(v: &mut w::Visits, range: GuestRange, result: &Result<(), 
 }
 
 fn source_address<D: ImageDiagnostics>(diag: &D, base: u64, offset: u64) -> Result<u64, &'static str> {
-    let address = base.checked_add(offset).ok_or(name::IMAGE_GPU_WRITTEN_RANGE);
+    let address = with_depth_evaluation(diag, SEAL_ADDRESS, (base, offset),
+        |eval, (base, offset)| take_source_address(eval, base, offset),
+        |eval, (base, offset)| take_source_address(eval, base, offset));
     // VkDeviceAddress is a 64-bit address. Never materialize a generated address as a real buffer reference.
     diag.what_if(|v| wi::values(v, RestoreProof(()), wi::SOURCE_ADDRESS, 0,
         wi::Set::AtMost { field: "buffer_device_address_offset", max: u64::MAX, limit: Some(u64::MAX - base) },
@@ -578,32 +910,102 @@ fn source_address<D: ImageDiagnostics>(diag: &D, base: u64, offset: u64) -> Resu
     address
 }
 
+#[inline(always)]
+fn decide_source_address<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, base: u64, offset: u64) -> Result<u64, &'static str> {
+    match base.checked_add(offset) {
+        Some(address) => rdna::decide!(P, evaluation, "image.depth.restore.source_address.pass", Ok(address)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.source_address.overflow", Err(name::IMAGE_GPU_WRITTEN_RANGE)),
+    }
+}
+
+#[inline(always)]
+fn take_source_address<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, base: u64, offset: u64) -> Result<u64, &'static str> {
+    let decision = decide_source_address(evaluation, base, offset);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.source_address.consume", decision)
+}
+
 fn compute_queue<D: ImageDiagnostics>(diag: &D, flags: vk::QueueFlags, family: u32) -> bool {
-    // VkQueueFamilyProperties: "queueFlags is a bitmask of VkQueueFlagBits indicating capabilities of the queues".
-    let compute = flags.contains(vk::QueueFlags::COMPUTE);
-    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::COMPUTE_QUEUE, 0, "device_depth_source_list", compute,
+    let compute = w::with_image_evaluation(diag, w::DEPTH_COMPUTE_ROW, "device_depth_source_list",
+        |evaluation| take_depth_compute_queue(evaluation, flags),
+        || take_depth_compute_queue(&mut Evaluation::<SealOff>::off(), flags));
+    diag.what_if(|v| v.check(wi::COMPUTE_QUEUE, 0, Outcome::Assumed { proof: "device_depth_source_list", pass: compute },
         Some(u64::from(family)), (!compute).then_some(name::IMAGE_GPU_WRITTEN_RANGE)));
     compute
 }
 
-fn command_state<D: ImageDiagnostics>(diag: &D, rec: &mut dyn Recorder) -> Result<vk::CommandBuffer, &'static str> {
-    let cmd = rec.cmd();
-    let state = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_GPU_WRITTEN_RANGE));
-    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::CMD_STATE, 0, "device_depth_staging_planned", state.is_none(), None, state));
-    state.map_or(Ok(cmd), Err)
+#[inline(always)]
+fn depth_compute_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, flags: vk::QueueFlags) -> bool {
+    // VkQueueFamilyProperties: "queueFlags is a bitmask of VkQueueFlagBits indicating capabilities of the queues".
+    if flags.contains(vk::QueueFlags::COMPUTE) {
+        return rdna::decide!(P, evaluation, "image.depth.compute.offered", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.compute.unavailable", false)
 }
+
+#[inline(always)]
+fn take_depth_compute_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, flags: vk::QueueFlags) -> bool {
+    let compute = depth_compute_queue(evaluation, flags);
+    rdna::consume_decision!(P, evaluation, "image.depth.compute.consume", compute)
+}
+
+fn command_state<D: ImageDiagnostics>(diag: &D, rec: &mut dyn Recorder) -> Result<vk::CommandBuffer, &'static str> {
+    let state = with_depth_evaluation(diag, SEAL_COMMAND, rec, take_command_state, take_command_state);
+    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::CMD_STATE, 0, "device_depth_staging_planned",
+        state.is_ok(), None, state.err()));
+    state
+}
+
+#[inline(always)]
+fn decide_command_state<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &mut dyn Recorder) -> Result<vk::CommandBuffer, &'static str> {
+    let cmd = rec.cmd();
+    // Strict/live keep the recorder's named refusal. VkRecorder has a
+    // non-null command buffer and inherits Recorder::failed's replay default.
+    if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_GPU_WRITTEN_RANGE)) {
+        return Err(why);
+    }
+    rdna::decide!(P, evaluation, "image.depth.restore.command.ready", Ok(cmd))
+}
+
+#[inline(always)]
+fn take_command_state<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &mut dyn Recorder) -> Result<vk::CommandBuffer, &'static str> {
+    let decision = decide_command_state(evaluation, rec);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.command.consume", decision)
+}
+
 
 fn held_pipelines<'a, D: ImageDiagnostics>(diag: &D, pipelines: &'a OnceLock<Result<Pipelines, &'static str>>, base: u64)
     -> Result<&'a Pipelines, &'static str> {
-    let pipeline = pipelines.get().ok_or(PIPELINE).and_then(|p| p.as_ref().map_err(|&n| n));
+    let pipeline = with_depth_evaluation(diag, SEAL_PIPELINES, pipelines, take_held_pipelines, take_held_pipelines);
     diag.what_if(|v| proof_check(v, wi::HELD_SAMPLE_PIPELINE, 0, "graphics_queue", &pipeline, Some(base)));
     pipeline
+}
+
+#[inline(always)]
+fn decide_held_pipelines<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, pipelines: &'a OnceLock<Result<Pipelines, &'static str>>,
+) -> Result<&'a Pipelines, &'static str> {
+    match pipelines.get() {
+        Some(Ok(pipeline)) => rdna::decide!(P, evaluation, "image.depth.restore.pipeline.ready", Ok(pipeline)),
+        Some(Err(why)) => rdna::decide!(P, evaluation, "image.depth.restore.pipeline.failed", Err(*why)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.pipeline.unprepared", Err(PIPELINE)),
+    }
+}
+
+#[inline(always)]
+fn take_held_pipelines<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, pipelines: &'a OnceLock<Result<Pipelines, &'static str>>,
+) -> Result<&'a Pipelines, &'static str> {
+    let candidate = decide_held_pipelines(evaluation, pipelines);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.pipeline.consume", candidate)
 }
 
 fn depth_pattern<D: ImageDiagnostics>(diag: &D, rule: w::Rule, part: u8, e: &Entry, rec: &dyn Recorder,
     requested: Option<Held>, base: u64,
 ) -> Result<Held, &'static str> {
-    let picked = selected_pattern(e, rec, requested);
+    let row = if rule == wi::HELD_SAMPLE_PIPELINE { SEAL_PIPELINES } else { SEAL_PATTERN };
+    let picked = w::with_image_evaluation(diag, row, row.prerequisite,
+        |eval| take_selected_pattern(eval, e, rec, requested),
+        || selected_pattern(e, rec, requested));
     diag.what_if(|v| proof_check(v, rule, part, "held_image_and_mutable_sample_location_state", &picked, Some(base)));
     picked
 }
@@ -638,21 +1040,59 @@ fn raw_alloc(v: &mut w::Visits, len: u64, result: Option<bool>) {
     }
 }
 
+#[inline(always)]
+fn decide_contents_update<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    contents: &mut depth_layout::DepthContents, regions: &[(u32, vk::ImageAspectFlags)],
+) -> bool {
+    let mut completed = regions.iter().copied();
+    let Some((layer, aspect)) = completed.next() else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.contents.empty", false);
+    };
+    contents.clear((layer, 1), aspect);
+    for (layer, aspect) in completed {
+        contents.clear((layer, 1), aspect);
+    }
+    rdna::decide!(P, evaluation, "image.depth.restore.contents.completed", true)
+}
+
+#[inline(always)]
+fn take_contents_update<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    contents: &mut depth_layout::DepthContents, regions: &[(u32, vk::ImageAspectFlags)],
+) -> bool {
+    let decision = decide_contents_update(evaluation, contents, regions);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.contents.consume", decision)
+}
+
 fn publish_restored<D: ImageDiagnostics>(diag: &D, contents: &mut depth_layout::DepthContents,
     regions: &[(u32, vk::ImageAspectFlags)],
 ) {
     diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::DEPTH_CONTENTS_MUTATION, 0, "matching_depth_contents_ledger",
         !regions.is_empty(), Some(regions.len() as u64), None));
-    for &(layer, aspect) in regions {
-        contents.clear((layer, 1), aspect);
-    }
+    with_depth_evaluation(diag, SEAL_MUTATION, (contents, regions),
+        |eval, (contents, regions)| take_contents_update(eval, contents, regions),
+        |eval, (contents, regions)| take_contents_update(eval, contents, regions));
 }
 
 fn no_jobs<D: ImageDiagnostics>(diag: &D, jobs: &[Samples]) -> bool {
-    let empty = jobs.is_empty();
-    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::NO_JOBS, 0,
-        "held_restore_job_list_complete", empty, Some(jobs.len() as u64), None));
+    let empty = w::with_image_evaluation(diag, w::DEPTH_EMPTY_ROW, "held_restore_job_list_complete",
+        |evaluation| take_empty_sample_batch(evaluation, jobs),
+        || take_empty_sample_batch(&mut Evaluation::<SealOff>::off(), jobs));
+    diag.what_if(|v| v.check(wi::NO_JOBS, 0, Outcome::Assumed { proof: "held_restore_job_list_complete", pass: empty }, Some(jobs.len() as u64), None));
     empty
+}
+
+#[inline(always)]
+fn empty_sample_batch<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, jobs: &[Samples]) -> bool {
+    if jobs.is_empty() {
+        return rdna::decide!(P, evaluation, "image.depth.jobs.empty", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.jobs.present", false)
+}
+
+#[inline(always)]
+fn take_empty_sample_batch<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, jobs: &[Samples]) -> bool {
+    let empty = empty_sample_batch(evaluation, jobs);
+    rdna::consume_decision!(P, evaluation, "image.depth.jobs.consume", empty)
 }
 
 fn proof_check<T>(v: &mut w::Visits, rule: w::Rule, part: u8, proof: &'static str,
@@ -669,13 +1109,90 @@ fn device_attempt(v: &mut w::Visits, rule: w::Rule, result: Option<bool>, operan
         else if rule == wi::UINT_SCRATCH { "verified_uint_copy_route_and_geometry" }
         else { "held_depth_draw_plan_and_staging" };
     if let Some(pass) = result {
-        wi::assumed(v, RestoreProof(()), rule, 0, proof, pass, operand, reason);
+        if matches!(rule, wi::DEVICE_BUFFER_ALLOCATION | wi::DETILE_RECORD) {
+            v.check(rule, 0, Outcome::Assumed { proof, pass }, operand, reason);
+        } else {
+            wi::assumed(v, RestoreProof(()), rule, 0, proof, pass, operand, reason);
+        }
     } else {
         let missing = if rule == wi::DEVICE_BUFFER_ALLOCATION || rule == wi::MSAA_STAGE { "unattempted_depth_buffer_allocation" }
             else if rule == wi::UINT_SCRATCH { "unattempted_integer_depth_scratch" }
             else { "unattempted_native_depth_record" };
         v.check(rule, 0, Outcome::Unresolved(missing), operand, reason);
     }
+}
+
+#[inline(always)]
+fn decide_joined_restore<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cpu: Result<(), &'static str>, clear: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if let Err(why) = cpu {
+        return rdna::decide!(P, evaluation, "image.depth.restore.joined.cpu_refused", Err(why));
+    }
+    if let Err(why) = clear {
+        return rdna::decide!(P, evaluation, "image.depth.restore.joined.clear_refused", Err(why));
+    }
+    rdna::decide!(P, evaluation, "image.depth.restore.joined.complete", Ok(()))
+}
+
+#[inline(always)]
+fn take_joined_restore<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cpu: Result<(), &'static str>, clear: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let result = decide_joined_restore(evaluation, cpu, clear);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.joined.consume", result)
+}
+
+type DeviceStage = (vk::Buffer, vk::DeviceMemory, u64);
+
+#[inline(always)]
+fn allocate_depth_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64,
+) -> Result<DeviceStage, &'static str> {
+    match device.device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        Ok(stage) => rdna::decide!(P, evaluation, "image.depth.stage.allocated", Ok(stage)),
+        Err(_) => rdna::decide!(P, evaluation, "image.depth.stage.failed", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn consume_depth_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64,
+) -> Result<DeviceStage, &'static str> {
+    let stage = allocate_depth_stage(evaluation, device, bytes);
+    rdna::consume_decision!(P, evaluation, "image.depth.stage.consume", stage)
+}
+
+#[inline(always)]
+fn depth_stage<D: ImageDiagnostics>(diag: &D, device: &crate::gpu::vk::Ctx, bytes: u64) -> Result<DeviceStage, &'static str> {
+    w::with_image_evaluation(diag, w::DEVICE_STAGE_ROW, w::DEVICE_STAGE_ROW.prerequisite,
+        |evaluation| consume_depth_stage(evaluation, device, bytes),
+        || consume_depth_stage(&mut Evaluation::<SealOff>::off(), device, bytes))
+}
+
+#[inline(always)]
+fn record_depth_detile<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cmd: vk::CommandBuffer, jobs: &[gpudetile::Job],
+) -> Result<(), &'static str> {
+    match gpudetile::record(cmd, jobs) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.depth.detile.recorded", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.detile.failed", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn consume_depth_detile<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cmd: vk::CommandBuffer, jobs: &[gpudetile::Job],
+) -> Result<(), &'static str> {
+    let result = record_depth_detile(evaluation, cmd, jobs);
+    rdna::consume_decision!(P, evaluation, "image.depth.detile.consume", result)
+}
+
+#[inline(always)]
+fn depth_detile<D: ImageDiagnostics>(diag: &D, cmd: vk::CommandBuffer, jobs: &[gpudetile::Job]) -> Result<(), &'static str> {
+    w::with_image_evaluation(diag, w::DEPTH_DETILE_ROW, w::DEPTH_DETILE_ROW.prerequisite,
+        |evaluation| consume_depth_detile(evaluation, cmd, jobs),
+        || consume_depth_detile(&mut Evaluation::<SealOff>::off(), cmd, jobs))
 }
 
 fn uint_scratch_extent<D: ImageDiagnostics>(diag: &D, moves: &sparse::depth_remap::DepthMoves,
@@ -689,15 +1206,83 @@ fn uint_scratch_extent<D: ImageDiagnostics>(diag: &D, moves: &sparse::depth_rema
     }
     if extent.width == 0 { return Ok(None) }
     let fb = framebuffer();
-    let result = if extent.width > limits.width.min(fb.max_framebuffer_width).min(fb.max_viewport_dimensions[0])
-        || extent.height > limits.height.min(fb.max_framebuffer_height).min(fb.max_viewport_dimensions[1]) {
-        Err(PRECISION)
-    } else {
-        let estimate = u64::from(extent.width) * u64::from(extent.height) * u64::from(pattern.0) * 2;
-        moves.check_scratch_budget(estimate)
-    };
+    let result = with_depth_evaluation(diag, SEAL_SCRATCH, (moves, extent, limits, &fb, pattern.0),
+        |eval, (moves, extent, limits, fb, samples)| take_uint_extent(eval, moves, extent, limits, fb, samples),
+        |eval, (moves, extent, limits, fb, samples)| take_uint_extent(eval, moves, extent, limits, fb, samples));
     diag.what_if(|v| proof_check(v, wi::UINT_SCRATCH, 0, "uint_attachment_geometry_and_budget", &result, None));
-    result.map(|()| Some(extent))
+    result.map(Some)
+}
+
+#[inline(always)]
+fn take_uint_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, extent: vk::Extent3D, limits: vk::Extent3D,
+    fb: &vk::PhysicalDeviceLimits, samples: u32,
+) -> Result<vk::Extent3D, &'static str> {
+    let extent = decide_uint_extent(evaluation, moves, extent, limits, fb, samples);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.uint_extent.consume", extent)
+}
+
+#[inline(always)]
+fn decide_uint_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, extent: vk::Extent3D, limits: vk::Extent3D,
+    fb: &vk::PhysicalDeviceLimits, samples: u32,
+) -> Result<vk::Extent3D, &'static str> {
+    if extent.width > limits.width.min(fb.max_framebuffer_width).min(fb.max_viewport_dimensions[0])
+        || extent.height > limits.height.min(fb.max_framebuffer_height).min(fb.max_viewport_dimensions[1])
+    {
+        return rdna::decide!(P, evaluation, "image.depth.restore.uint_extent.limits", Err(PRECISION));
+    }
+    let estimate = u64::from(extent.width) * u64::from(extent.height) * u64::from(samples) * 2;
+    match moves.check_scratch_budget(estimate) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.depth.restore.uint_extent.fits", Ok(extent)),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.uint_extent.budget", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn decide_uint_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    image: Result<(vk::Image, vk::DeviceMemory), &'static str>,
+) -> Result<vk::Image, &'static str> {
+    match image {
+        Ok((image, _)) => rdna::decide!(P, evaluation, "image.depth.restore.uint_image.created", Ok(image)),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.uint_image.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_uint_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    image: Result<(vk::Image, vk::DeviceMemory), &'static str>,
+) -> Result<vk::Image, &'static str> {
+    let image = decide_uint_image(evaluation, image);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.uint_image.consume", image)
+}
+
+// VkImageViewCreateInfo selects the scratch image's single color subresource.
+// The second budget check uses the actual placed allocation size.
+#[inline(always)]
+fn decide_uint_view<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, image: vk::Image, bytes: u64, extent: vk::Extent3D,
+    create_view: impl FnOnce(vk::ImageViewCreateInfo<'_>) -> Result<vk::ImageView, &'static str>,
+) -> Result<UintScratch, &'static str> {
+    if let Err(why) = moves.check_scratch_budget(bytes) {
+        return rdna::decide!(P, evaluation, "image.depth.restore.uint_view.budget", Err(why));
+    }
+    let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+    let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
+        .format(UINT_FORMAT).subresource_range(sr);
+    match create_view(vi) {
+        Ok(view) => rdna::decide!(P, evaluation, "image.depth.restore.uint_view.created", Ok(UintScratch { image, bytes, view, extent })),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.uint_view.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_uint_view<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, image: vk::Image, bytes: u64, extent: vk::Extent3D,
+    create_view: impl FnOnce(vk::ImageViewCreateInfo<'_>) -> Result<vk::ImageView, &'static str>,
+) -> Result<UintScratch, &'static str> {
+    let scratch = decide_uint_view(evaluation, moves, image, bytes, extent, create_view);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.uint_view.consume", scratch)
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -711,17 +1296,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             extent, mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::from_raw(pattern.0),
             tiling: vk::ImageTiling::OPTIMAL, usage: UINT_USAGE, initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
         };
-        let (image, _) = self.make_image(&spec, None, &None)?;
+        let image = self.make_image(&spec, None, &None);
+        let diagnostics = &self.contents.ledger.diagnostics;
+        let image = w::with_image_evaluation(diagnostics, SEAL_SCRATCH, SEAL_SCRATCH.prerequisite,
+            |evaluation| take_uint_image(evaluation, image),
+            || take_uint_image(&mut Evaluation::<SealOff>::off(), image))?;
         let c = ctx();
         let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
-        let view = self.depth_bindings.depth_moves.check_scratch_budget(bytes).and_then(|()| {
-            let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
-            let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
-                .format(UINT_FORMAT).subresource_range(sr);
+        let moves = &self.depth_bindings.depth_moves;
+        let create_view = |vi: vk::ImageViewCreateInfo<'_>| {
+            #[cfg(test)]
+            if let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::DepthScratchView) {
+                vk_lost("vkCreateImageView")(error);
+                return Err(PIPELINE);
+            }
             unsafe { c.device.create_image_view(&vi, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|_| PIPELINE)
-        });
-        match view {
-            Ok(view) => Ok(Some(UintScratch { image, bytes, view, extent })),
+        };
+        let scratch = w::with_image_evaluation(diagnostics, SEAL_SCRATCH, SEAL_SCRATCH.prerequisite,
+            |evaluation| take_uint_view(evaluation, moves, image, bytes, extent, create_view),
+            || take_uint_view(&mut Evaluation::<SealOff>::off(), moves, image, bytes, extent, create_view));
+        match scratch {
+            Ok(scratch) => Ok(Some(scratch)),
             Err(why) => {
                 unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
                 self.active.placer.release_on(c, image);
@@ -730,9 +1325,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    fn record_depth_draws(&mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws]) -> Result<(), &'static str> {
+    fn record_depth_draws(&mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
+        row: rdna::seal::RowKey<'static>,
+    ) -> Result<(), &'static str> {
         let scratch = self.uint_scratch(cache, pattern, jobs)?;
-        let result = record(rec, e, cache, pattern, addr, jobs, scratch.as_ref());
+        let result = record_with_depth_seal(&self.contents.ledger.diagnostics, row, rec, e, cache, pattern, addr, jobs, scratch.as_ref());
         if let Some(scratch) = scratch { self.depth_bindings.depth_moves.retire_uint(scratch); }
         result
     }
@@ -740,16 +1337,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn record_device_draws(&mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held,
         addr: u64, jobs: &[Draws],
     ) -> Result<(), &'static str> {
-        let result = self.record_depth_draws(rec, e, cache, pattern, addr, jobs);
+        let result = self.record_depth_draws(rec, e, cache, pattern, addr, jobs, SEAL_DEVICE_RECORD);
         self.contents.ledger.diagnostics.what_if(|v| device_attempt(v, wi::RECORD_DEVICE_DRAWS, Some(result.is_ok()), None, result.err()));
         result
     }
 
     fn finish_msaa_restore(&mut self, cpu: Result<(), &'static str>, clear: Result<(), &'static str>, region: impl FnOnce() -> ImageRegion) -> Result<(), &'static str> {
-        self.contents.ledger.diagnostics.what_if(|v| {
-            v.result(w::DEPTH_RESTORE_BATCH, 0, &cpu, None);
-            v.result(w::DEPTH_RESTORE_BATCH, 2, &clear, None);
-        });
         self.contents.ledger.diagnostics.record(|out| {
             if cpu.is_err() || clear.is_err() {
                 let region = region();
@@ -760,15 +1353,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         });
-        cpu.and(clear)
+        with_depth_evaluation(&self.contents.ledger.diagnostics, SEAL_FORWARD, (cpu, clear),
+            |eval, (cpu, clear)| take_joined_restore(eval, cpu, clear),
+            |eval, (cpu, clear)| take_joined_restore(eval, cpu, clear))
     }
 
     /// Make each aspect independently. Missing bytes in one aspect never
     /// overwrite the independently restored aspect or the grown image's prefix.
     pub(in crate::gpu::native_frame::images) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
-        self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_ROUTE, 0,
-            Outcome::Selector { taken: e.samples == 1, route: "single_sample_htile" }, Some(u64::from(e.samples)), None));
-        if e.samples == 1 {
+        let single = with_depth_evaluation(&self.contents.ledger.diagnostics, SEAL_ROUTE, e.samples,
+            take_restore_route, take_restore_route);
+        if single {
             self.restore_single_sample_htile(io, p, e);
             return;
         }
@@ -783,11 +1378,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut mixed_complete = Vec::new();
         let mut htile_cache = MetadataCache::default();
         let guard = || {
-            if !io.rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
-            let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
+            let diag = &self.contents.ledger.diagnostics;
+            with_depth_evaluation(diag, SEAL_SETUP, &*io.rec, take_graphics_queue, take_graphics_queue)?;
+            let cache = with_depth_evaluation(diag, SEAL_SETUP, &PIPELINES, take_held_pipelines, take_held_pipelines)?;
             let pattern = depth_pattern(&self.contents.ledger.diagnostics, wi::DEPTH_PATTERN, 0, e, io.rec,
                 self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern), p.base);
-            Ok((cache, pattern?))
+            with_depth_evaluation(diag, SEAL_SETUP, (cache, pattern),
+                |eval, (cache, pattern)| take_restore_setup(eval, cache, pattern),
+                |eval, (cache, pattern)| take_restore_setup(eval, cache, pattern))
         };
         let setup = guard();
         self.contents.ledger.diagnostics.what_if(|v| {
@@ -798,7 +1396,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if e.aspect.contains(aspect(which)) {
                     match p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which)) {
                         Ok(plane) => {
-                            plane.observe_raw_msaa(which, v);
                             if setup.is_err() {
                                 let layout = plane.raw_msaa_layout(which).ok();
                                 for layer in p.skip_layers..p.layers {
@@ -866,7 +1463,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         continue
                     }
                     let plane = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which));
-                    let layout = plane.and_then(|plane| plane.raw_msaa_layout(which));
+                    let layout = plane.and_then(|plane| plane.raw_db_layout_with(&self.contents.ledger.diagnostics, which, true));
                     for layer in p.skip_layers..p.layers {
                         let record_values = |diagnostics: &D, entry: &Entry, result: &Result<Output, &'static str>, known| diagnostics.what_if(|v| {
                             if known {
@@ -887,15 +1484,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 why
                             })?;
                             let ms = layout.msaa.as_deref().ok_or(which.layout_error())?;
-                            let range = plane.layer_range(layer).ok_or(which.layout_error());
+                            let range = with_depth_evaluation(&self.contents.ledger.diagnostics, SEAL_PLANE_RANGE, (plane, layer),
+                                |eval, (plane, layer)| plane.take_layer_range(eval, layer),
+                                |eval, (plane, layer)| plane.take_layer_range(eval, layer))
+                                .ok_or(which.layout_error());
                             self.contents.ledger.diagnostics.what_if(|v| plane_range(v, plane, layer));
                             let range = range?;
                             let checked = io.rec.depth_pattern_check(e.image, subresource(layer), pattern, ClearEvidence::PendingUnproven);
                             self.contents.ledger.diagnostics.what_if(|v| proof_check(v, wi::DEPTH_PATTERN, 0, "held_pattern_selected", &checked, Some(u64::from(layer))));
-                            let uses_htile = !plane.is_plain();
                             self.contents.ledger.diagnostics.what_if(|v| { metadata_route(v, plane, layer); });
                             checked?;
-                            if uses_htile {
+                            if with_depth_evaluation(&self.contents.ledger.diagnostics, SEAL_METADATA_ROUTE, plane,
+                                take_metadata_route, take_metadata_route) {
                                 let full = rect(p.width, p.height);
                                 let regions = self.htile_regions(io.arena, &mut htile_cache, plane, e.format, which,
                                     (p.width, p.height), p.samples, layer, full);
@@ -915,7 +1515,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                         let next = match source {
                                             TileSource::Expanded => {
                                                 let raw = raw.get_or_insert_with(|| {
-                                                    self.raw_source_check(io.arena, range)?;
+                                                    self.raw_restore_source_check(io.arena, range)?;
                                                     let mut bytes = raw_bytes(&self.contents.ledger.diagnostics, range.len, which)?;
                                                     let read = io.arena.read(range, &mut bytes);
                                                     if let Err(why) = read {
@@ -929,7 +1529,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                                     let staged = stage_rect(&self.contents.ledger.diagnostics, layout, plane.range(),
                                                         range.base, data, region, p.samples, &mut buffers);
                                                     let drawn = staged.and_then(|job| {
-                                                            draws_with(e, p.base, job, cache, Some(&buffers[job.offset as usize..]),
+                                                            draws_with_depth_seal(&self.contents.ledger.diagnostics, SEAL_SAMPLE,
+                                                                e, p.base, job, cache, Some(&buffers[job.offset as usize..]),
                                                                 |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, true))
                                                         });
                                                     if drawn.is_err() { buffers.truncate(start) }
@@ -962,7 +1563,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 let job = Samples {
                                     plane: which, layer, rect: rect(p.width, p.height), offset: device_bytes, stride, mask: None,
                                 };
-                                let draw = draws_with(e, p.base, job, cache, None,
+                                let draw = draws_with_depth_seal(&self.contents.ledger.diagnostics, SEAL_SAMPLE, e, p.base, job, cache, None,
                                     |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, false))?;
                                 let src = self.device_source(io.arena, p.base, range)?;
                                 let diag = &self.contents.ledger.diagnostics;
@@ -972,7 +1573,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 device_bytes = end;
                                 return Ok(None);
                             }
-                            let source = self.raw_source_check(io.arena, range);
+                            let source = self.raw_restore_source_check(io.arena, range);
                             if let Err(why) = source {
                                 record_values(&self.contents.ledger.diagnostics, e, &Err(why), false);
                                 self.contents.ledger.diagnostics.what_if(|v| {
@@ -1003,7 +1604,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             upload::detile_slice_msaa(ms, &bytes, layer, &mut buffers, &mut regions);
                             let data = &buffers[regions[0].buffer_offset as usize..];
                             let job = Samples { plane: which, layer, rect: rect(p.width, p.height), offset: regions[0].buffer_offset, stride, mask: None };
-                            let result = draws_with(e, p.base, job, cache, Some(data),
+                            let result = draws_with_depth_seal(&self.contents.ledger.diagnostics, SEAL_SAMPLE, e, p.base, job, cache, Some(data),
                                 |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, true));
                             if result.is_err() { buffers.truncate(start) }
                             result.map(Some)
@@ -1024,8 +1625,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let full = jobs.len();
                 jobs.extend(mixed_jobs);
                 let cpu_result = if !jobs.is_empty() {
-                    match self.msaa_stage(&buffers).and_then(|addr| {
-                        self.record_depth_draws(io.rec, e, cache, pattern, addr, &jobs)
+                    match self.msaa_stage_with(&buffers, Some(SEAL_BATCH)).and_then(|addr| {
+                        self.record_depth_draws(io.rec, e, cache, pattern, addr, &jobs, SEAL_BATCH)
                     }) {
                         Ok(()) => {
                             written.extend(jobs[..full].iter().map(|d| (d.job.layer, aspect(d.job.plane))));
@@ -1036,7 +1637,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else { Ok(()) };
                 if !device_sources.is_empty() {
                     let result = self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes);
-                    self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 1, &result, Some(device_bytes)));
                     self.observe_image_result(ImageStage::DepthRestoreDevice, &result, || Some(depth_batch_region(p, e)));
                     match result {
                         Ok(layers) => written.extend(layers),
@@ -1046,7 +1646,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_BATCH, 1,
                         Outcome::NotApplicable("no_device_depth_source"), None, None));
                 }
-                let clear_result = record_clear_regions(io.rec, e, p.base, &clears, Some(pattern));
+                let clear_result = record_clear_regions_with(&self.contents.ledger.diagnostics, SEAL_BATCH,
+                    io.rec, e, p.base, &clears, Some(pattern));
                 if D::ENABLED && clear_result.is_err() {
                     self.observe_clear_inputs(p, e, &clears);
                 }
@@ -1093,20 +1694,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         result
     }
 
+    fn raw_restore_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
+        let result = w::with_image_evaluation(&self.contents.ledger.diagnostics, SEAL_RAW_SOURCE, SEAL_RAW_SOURCE.prerequisite,
+            |eval| self.take_raw_source(eval, arena, range),
+            || self.raw_source(arena, range));
+        self.contents.ledger.diagnostics.what_if(|v| observe_raw_source(v, range, &result));
+        result
+    }
+
     fn raw_source(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
+        self.take_raw_source(&mut Evaluation::<SealOff>::off(), arena, range)
+    }
+
+    #[inline(always)]
+    fn take_raw_source<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, range: GuestRange,
+    ) -> Result<(), &'static str> {
+        let source = self.decide_raw_source(evaluation, arena, range);
+        rdna::consume_decision!(P, evaluation, "image.depth.restore.raw_source.consume", source)
+    }
+
+    #[inline(always)]
+    fn decide_raw_source<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, range: GuestRange,
+    ) -> Result<(), &'static str> {
         let end = range.base + range.len;
         if self.contents.ledger.homes.has_skipped_writer(range.base, end) || self.refills.voided.overlaps(range.base, end) {
-            return Err(hole::READ_BEFORE_WRITE);
+            return rdna::decide!(P, evaluation, "image.depth.restore.raw_source.skipped_writer", Err(hole::READ_BEFORE_WRITE));
         }
         if arena.gpu_written(range) || arena.gpu_image_dirty(range)
             || self.contents.session_written_ranges.overlaps(range.base, end)
         {
-            return Err(name::IMAGE_MSAA_DEPTH);
+            return rdna::decide!(P, evaluation, "image.depth.restore.raw_source.newer_contents", Err(name::IMAGE_MSAA_DEPTH));
         }
         if arena.non_resident(range) || arena.save_hole(range).is_some() {
-            return Err(name::IMAGE_MSAA_DEPTH);
+            return rdna::decide!(P, evaluation, "image.depth.restore.raw_source.unavailable", Err(name::IMAGE_MSAA_DEPTH));
         }
-        Ok(())
+        rdna::decide!(P, evaluation, "image.depth.restore.raw_source.current", Ok(()))
     }
 
     fn device_source(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Result<BufRef, &'static str> {
@@ -1143,7 +1767,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             return Err(name::IMAGE_GPU_WRITTEN_RANGE);
         }
-        let allocated = c.device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| name::IMAGE_UPLOAD);
+        let allocated = depth_stage(diag, c, bytes);
         diag.what_if(|v| {
             device_attempt(v, wi::DEVICE_BUFFER_ALLOCATION, Some(allocated.is_ok()), Some(bytes), allocated.as_ref().err().copied());
             if allocated.is_err() { device_source_residuals(v, &sources, rec.failed()); }
@@ -1171,7 +1795,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, Some(why));
             });
         })?;
-        let detiled = gpudetile::record(cmd, &detile);
+        let detiled = depth_detile(diag, cmd, &detile);
         diag.what_if(|v| {
             device_attempt(v, wi::DETILE_RECORD, Some(detiled.is_ok()), Some(detile.len() as u64), detiled.err());
             if detiled.is_err() { device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, detiled.err()); }
@@ -1185,7 +1809,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn restore_samples_to_held(&mut self, io: &mut Io<'_>, base: u64, bytes: &[u8], jobs: &[Samples]) -> Result<(), &'static str> {
         let diag = &self.contents.ledger.diagnostics;
         if no_jobs(diag, jobs) { return Ok(()) }
-        let graphics = io.rec.graphics_queue().then_some(()).ok_or(GRAPHICS_QUEUE);
+        let graphics = with_depth_evaluation(diag, SEAL_GRAPHICS, &*io.rec, take_graphics_queue, take_graphics_queue);
         let pipeline = || PIPELINES.get().ok_or(PIPELINE).and_then(|p| p.as_ref().map_err(|&n| n));
         diag.what_if(|v| {
             proof_check(v, wi::GRAPHICS_QUEUE, 0, "nonempty_held_sample_jobs", &graphics, Some(base));
@@ -1203,7 +1827,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             observe_held_image(v, base, held.is_some());
             shadow_held_inputs(v, io.rec, held, None, bytes, jobs);
         }))?;
-        let held = self.active.surfaces.get_mut(&base);
+        let held = with_depth_evaluation(diag, SEAL_HELD, (&mut self.active.surfaces, base),
+            |eval, (surfaces, base)| take_held_sample_image(eval, surfaces, base),
+            |eval, (surfaces, base)| take_held_sample_image(eval, surfaces, base));
         diag.what_if(|v| {
             observe_held_image(v, base, held.is_some());
             if held.is_none() { shadow_held_inputs(v, io.rec, None, Some(cache), bytes, jobs); }
@@ -1219,13 +1845,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut planned = Vec::with_capacity(jobs.len());
         for (index, &job) in jobs.iter().enumerate() {
             let pattern_check = io.rec.depth_pattern_check(e.image, subresource(job.layer), pattern, ClearEvidence::PendingUnproven);
-            let values = pattern_check.and_then(|_| sample_values(bytes, job, e.samples));
+            let values = pattern_check.and_then(|_| with_depth_evaluation(diag, SEAL_OFFSET, (bytes, job, e.samples),
+                |eval, (bytes, job, samples)| take_sample_values(eval, bytes, job, samples),
+                |eval, (bytes, job, samples)| take_sample_values(eval, bytes, job, samples)));
             if values.is_err() {
                 diag.what_if(|v| shadow_held_values(v, Some(cache), e, bytes, &jobs[index..]));
             } else {
                 diag.what_if(|v| { let _ = sample_offset(v, bytes, job, e.samples); });
             }
-            let drawn = draws_with(e, base, job, cache, Some(values?), |entry, result| {
+            let drawn = draws_with_depth_seal(diag, SEAL_VALUES, e, base, job, cache, Some(values?), |entry, result| {
                 diag.what_if(|v| observe_output(v, cache, entry, job, result));
             });
             if drawn.is_err() {
@@ -1233,7 +1861,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             planned.push(drawn?);
         }
-        let addr = self.msaa_stage(bytes);
+        let addr = self.msaa_stage_with(bytes, Some(SEAL_STAGE));
         self.contents.ledger.diagnostics.what_if(|v| {
             device_attempt(v, wi::MSAA_STAGE, Some(addr.is_ok()), Some(bytes.len() as u64), addr.err());
             if addr.is_err() {
@@ -1245,13 +1873,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let scratch = self.uint_scratch(cache, pattern, &planned);
         self.contents.ledger.diagnostics.what_if(|v| {
             if let Err(why) = &scratch {
-                v.check(wi::UINT_SCRATCH, 0, Outcome::Exact(false), Some(base), Some(*why));
                 device_attempt(v, wi::RECORD_HELD_SAMPLES, None, Some(base), Some(*why));
             }
         });
         let scratch = scratch?;
         let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
-        let result = record(io.rec, e, cache, pattern, addr, &planned, scratch.as_ref());
+        let result = record_with_depth_seal(&self.contents.ledger.diagnostics, SEAL_HELD_RECORD,
+            io.rec, e, cache, pattern, addr, &planned, scratch.as_ref());
         if let Some(scratch) = scratch { self.depth_bindings.depth_moves.retire_uint(scratch); }
         self.contents.ledger.diagnostics.what_if(|v| device_attempt(v, wi::RECORD_HELD_SAMPLES, Some(result.is_ok()), Some(base), result.err()));
         result
@@ -1261,22 +1889,53 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if jobs.is_empty() { return Ok(()) }
         let e = self.active.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         let pattern = (e.samples > 1).then(|| selected_pattern(e, io.rec, None)).transpose()?;
-        record_clear_regions(io.rec, e, base, jobs, pattern)
+        record_clear_regions_with(&self.contents.ledger.diagnostics, sparse::depth_remap::MAP_CLEAR,
+            io.rec, e, base, jobs, pattern)
     }
 }
 
 fn raw_bytes<D: ImageDiagnostics>(diag: &D, len: u64, which: DsPlane) -> Result<Vec<u8>, &'static str> {
-    let size = usize::try_from(len).map_err(|_| which.layout_error());
+    let size = with_depth_evaluation(diag, SEAL_RAW_SIZE, (len, which),
+        |eval, (len, which)| take_raw_size(eval, len, which),
+        |eval, (len, which)| take_raw_size(eval, len, which));
     diag.what_if(|v| wi::values(v, RestoreProof(()), wi::RAW_SIZE_OR_ALLOC, 0,
         wi::Set::AtMost { field: "plane_byte_length", max: u64::MAX, limit: Some(usize::MAX as u64) },
         Some(size.is_ok()), Some(len)));
     let size = size?;
     let mut bytes = Vec::new();
-    let allocation = bytes.try_reserve_exact(size).map_err(|_| name::IMAGE_UPLOAD);
+    let allocation = with_depth_evaluation(diag, SEAL_RAW_SIZE, (&mut bytes, size),
+        |eval, (bytes, size)| take_raw_alloc(eval, bytes, size),
+        |eval, (bytes, size)| take_raw_alloc(eval, bytes, size));
     diag.what_if(|v| raw_alloc(v, len, Some(allocation.is_ok())));
     allocation?;
     bytes.resize(size, 0);
     Ok(bytes)
+}
+
+#[inline(always)]
+fn decide_raw_size<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, len: u64, which: DsPlane) -> Result<usize, &'static str> {
+    let size = usize::try_from(len).map_err(|_| which.layout_error())?;
+    rdna::decide!(P, evaluation, "image.depth.restore.raw_size.fits", Ok(size))
+}
+
+#[inline(always)]
+fn take_raw_size<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, len: u64, which: DsPlane) -> Result<usize, &'static str> {
+    let size = decide_raw_size(evaluation, len, which);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.raw_size.consume", size)
+}
+
+#[inline(always)]
+fn decide_raw_alloc<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, bytes: &mut Vec<u8>, size: usize) -> Result<(), &'static str> {
+    match bytes.try_reserve_exact(size) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.depth.restore.raw_alloc.reserved", Ok(())),
+        Err(_) => rdna::decide!(P, evaluation, "image.depth.restore.raw_alloc.failed", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn take_raw_alloc<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, bytes: &mut Vec<u8>, size: usize) -> Result<(), &'static str> {
+    let decision = decide_raw_alloc(evaluation, bytes, size);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.raw_alloc.consume", decision)
 }
 
 fn sample_offset(v: &mut w::Visits, bytes: &[u8], job: Samples, samples: u32) -> Result<(), &'static str> {
@@ -1285,6 +1944,38 @@ fn sample_offset(v: &mut w::Visits, bytes: &[u8], job: Samples, samples: u32) ->
     wi::values(v, RestoreProof(()), wi::SAMPLE_OFFSETS, 0, wi::Set::AtMost { field: "byte_offset", max: u64::MAX, limit },
         Some(result.is_ok()), Some(job.offset));
     result.map(|_| ())
+}
+
+#[inline(always)]
+fn decide_graphics_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &dyn Recorder) -> Result<(), &'static str> {
+    if rec.graphics_queue() {
+        return rdna::decide!(P, evaluation, "image.depth.restore.graphics.offered", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "image.depth.restore.graphics.unavailable", Err(GRAPHICS_QUEUE))
+}
+
+#[inline(always)]
+fn take_graphics_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &dyn Recorder) -> Result<(), &'static str> {
+    let decision = decide_graphics_queue(evaluation, rec);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.graphics.consume", decision)
+}
+
+#[inline(always)]
+fn decide_held_sample_image<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    surfaces: &'a mut HashMap<u64, Entry>, base: u64,
+) -> Option<&'a mut Entry> {
+    match surfaces.get_mut(&base) {
+        Some(entry) => rdna::decide!(P, evaluation, "image.depth.restore.held.present", Some(entry)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.held.missing", None),
+    }
+}
+
+#[inline(always)]
+fn take_held_sample_image<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    surfaces: &'a mut HashMap<u64, Entry>, base: u64,
+) -> Option<&'a mut Entry> {
+    let entry = decide_held_sample_image(evaluation, surfaces, base);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.held.consume", entry)
 }
 
 fn observe_held_image(v: &mut w::Visits, base: u64, exists: bool) {
@@ -1342,9 +2033,32 @@ fn cached_sample(arena: &dyn Arena, plane: GuestRange, base: u64, width: u8) -> 
 }
 
 fn sample_values(bytes: &[u8], job: Samples, samples: u32) -> Result<&[u8], &'static str> {
+    take_sample_values(&mut Evaluation::<SealOff>::off(), bytes, job, samples)
+}
+
+#[inline(always)]
+fn decide_sample_values<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    bytes: &'a [u8], job: Samples, samples: u32,
+) -> Result<&'a [u8], &'static str> {
     let lo = usize::try_from(job.offset).map_err(|_| name::IMAGE_UPLOAD)?;
-    let len = job.stride.checked_mul(samples).ok_or(name::IMAGE_UPLOAD)? as usize;
-    bytes.get(lo..lo.checked_add(len).ok_or(name::IMAGE_UPLOAD)?).ok_or(name::IMAGE_UPLOAD)
+    let Some(len) = job.stride.checked_mul(samples) else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.sample_offsets.length", Err(name::IMAGE_UPLOAD));
+    };
+    let Some(hi) = lo.checked_add(len as usize) else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.sample_offsets.end", Err(name::IMAGE_UPLOAD));
+    };
+    match bytes.get(lo..hi) {
+        Some(values) => rdna::decide!(P, evaluation, "image.depth.restore.sample_offsets.in_span", Ok(values)),
+        None => rdna::decide!(P, evaluation, "image.depth.restore.sample_offsets.outside", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn take_sample_values<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    bytes: &'a [u8], job: Samples, samples: u32,
+) -> Result<&'a [u8], &'static str> {
+    let slice = decide_sample_values(evaluation, bytes, job, samples);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.sample_offsets.consume", slice)
 }
 
 pub(in crate::gpu::native_frame::images) fn depth_batch_region(p: &Plan, e: &Entry) -> ImageRegion {
@@ -1378,27 +2092,60 @@ fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::Cle
 pub(in crate::gpu::native_frame::images) fn record_clear_regions(
     rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
+    take_clear_regions(&mut Evaluation::<SealOff>::off(), rec, e, base, jobs, pattern)
+}
+
+pub(in crate::gpu::native_frame::images) fn record_clear_regions_with<D: ImageDiagnostics>(diag: &D,
+    row: rdna::seal::RowKey<'static>, rec: &mut dyn Recorder, e: &mut Entry, base: u64,
+    jobs: &[ClearRegion], pattern: Option<Held>,
+) -> Result<(), &'static str> {
+    with_depth_evaluation(diag, row, (rec, e, base, jobs, pattern),
+        |eval, (rec, e, base, jobs, pattern)| take_clear_regions(eval, rec, e, base, jobs, pattern),
+        |eval, (rec, e, base, jobs, pattern)| take_clear_regions(eval, rec, e, base, jobs, pattern))
+}
+
+#[inline(always)]
+fn take_clear_regions<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
+) -> Result<(), &'static str> {
+    let result = decide_clear_regions(evaluation, rec, e, base, jobs, pattern);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.clear.consume", result)
+}
+
+fn decide_clear_regions<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
+) -> Result<(), &'static str> {
     if jobs.is_empty() { return Ok(()) }
-    if !rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
+    if !rec.graphics_queue() {
+        return rdna::decide!(P, evaluation, "image.depth.restore.clear.queue", Err(GRAPHICS_QUEUE));
+    }
     let mut planned = Vec::with_capacity(jobs.len());
     for &ClearRegion { region, value } in jobs {
         let plane = region.plane;
-        let clear = clear_value(e.format, plane, value)?;
-        if let Some(pattern) = pattern {
-            rec.depth_pattern_check(e.image, subresource(region.layer), pattern, ClearEvidence::PendingUnproven)?;
+        let clear = match clear_value(e.format, plane, value) {
+            Ok(clear) => clear,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.restore.clear.value", Err(why)),
+        };
+        if let Some(pattern) = pattern
+            && let Err(why) = rec.depth_pattern_check(e.image, subresource(region.layer), pattern, ClearEvidence::PendingUnproven)
+        {
+            return rdna::decide!(P, evaluation, "image.depth.restore.clear.pattern", Err(why));
         }
         let view = NativeImages::<NoDiag>::view_in(e, base, ViewKey {
             ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: aspect(plane).as_raw(),
             comps: [0; 4], levels: (region.level, 1), layers: (region.layer, 1), purpose: Purpose::Depth, min_lod: 0,
-        })?;
-        planned.push((region, clear, view));
+        });
+        match view {
+            Ok(view) => planned.push((region, clear, view)),
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.restore.clear.view", Err(why)),
+        }
     }
     let d = &ctx().device;
     for (region, value, view) in planned {
         rec.image_use(e.image, e.aspect, Use::Depth { write: true });
         let cmd = rec.graphics_utility_cmd();
         if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
-            return Err(why);
+            return rdna::decide!(P, evaluation, "image.depth.restore.clear.command", Err(why));
         }
         order_depth_attachments(cmd);
         let attachment = vk::RenderingAttachmentInfo::default().image_view(view)
@@ -1421,7 +2168,7 @@ pub(in crate::gpu::native_frame::images) fn record_clear_regions(
             rec.depth_image_rendered(e.image, subresource(region.layer), pattern, written);
         }
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "image.depth.restore.clear.recorded", Ok(()))
 }
 fn uint_rect(mut rect: vk::Rect2D, quad: bool) -> vk::Rect2D {
     rect.offset.x = if quad { rect.offset.x & 1 } else { 0 };
@@ -1454,7 +2201,35 @@ fn copy_uint_depth(rec: &mut dyn Recorder, e: &Entry, scratch: &UintScratch, job
     Ok(())
 }
 
-fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws], scratch: Option<&UintScratch>) -> Result<(), &'static str> {
+#[cfg(test)]
+fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
+    scratch: Option<&UintScratch>,
+) -> Result<(), &'static str> {
+    take_record(&mut Evaluation::<SealOff>::off(), rec, e, cache, pattern, addr, jobs, scratch)
+}
+
+fn record_with_depth_seal<D: ImageDiagnostics>(diag: &D, row: rdna::seal::RowKey<'static>,
+    rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
+    scratch: Option<&UintScratch>,
+) -> Result<(), &'static str> {
+    with_depth_evaluation(diag, row, (rec, e, cache, pattern, addr, jobs, scratch),
+        |eval, (rec, e, cache, pattern, addr, jobs, scratch)| take_record(eval, rec, e, cache, pattern, addr, jobs, scratch),
+        |eval, (rec, e, cache, pattern, addr, jobs, scratch)| take_record(eval, rec, e, cache, pattern, addr, jobs, scratch))
+}
+
+#[inline(always)]
+fn take_record<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
+    scratch: Option<&UintScratch>,
+) -> Result<(), &'static str> {
+    let result = decide_record(evaluation, rec, e, cache, pattern, addr, jobs, scratch);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.record.consume", result)
+}
+
+fn decide_record<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
+    scratch: Option<&UintScratch>,
+) -> Result<(), &'static str> {
     let device = &ctx().device;
     let locations = LocChain::new(pattern);
     for draw in jobs {
@@ -1465,7 +2240,9 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
             let rect = uint_rect(job.rect, pattern.1);
             // A Vulkan image copy affects all samples. Keep samples the map did
             // not replace by copying their bits into the integer attachment first.
-            if partial { copy_uint_depth(rec, e, scratch, job, rect, false)?; }
+            if partial && let Err(why) = copy_uint_depth(rec, e, scratch, job, rect, false) {
+                return rdna::decide!(P, evaluation, "image.depth.restore.record.copy_in", Err(why));
+            }
             rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Color);
             job.rect = rect;
             (scratch.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -1476,7 +2253,7 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
         };
         let cmd = rec.graphics_utility_cmd();
         if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
-            return Err(why);
+            return rdna::decide!(P, evaluation, "image.depth.restore.record.command", Err(why));
         }
         // Ordered attachment use can elide a same-layout transition. A
         // new instance's LOAD still needs visibility of the prior STORE.
@@ -1524,10 +2301,12 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
             }
             device.cmd_end_rendering(cmd);
         }
-        if let Some(scratch) = color { copy_uint_depth(rec, e, scratch, draw.job, job.rect, true)?; }
+        if let Some(scratch) = color && let Err(why) = copy_uint_depth(rec, e, scratch, draw.job, job.rect, true) {
+            return rdna::decide!(P, evaluation, "image.depth.restore.record.copy_out", Err(why));
+        }
         rec.depth_image_rendered(e.image, subresource(job.layer), pattern, aspect(job.plane));
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "image.depth.restore.record.completed", Ok(()))
 }
 
 unsafe fn push_draw(device: &ash::Device, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, job: Samples, addr: u64, sample: u32, bit: u8) {
@@ -1733,6 +2512,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "wifimg_fiximgb.rs"]
+pub(crate) mod fiximgb;
 
 #[cfg(test)]
 #[path = "wifimg_depth_witnesses.rs"]

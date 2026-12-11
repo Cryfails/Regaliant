@@ -22,6 +22,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use crate::gpu::native_frame::issue::allwhy::Evidence;
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
 
@@ -135,15 +136,24 @@ pub(in crate::gpu::native_frame::images) fn usage_by_features(features: vk::Form
 /// cube is made without the flag (a cube view of it is refused by the same name, `view_in`). One sample, OPTIMAL tiling and UNDEFINED
 /// initial layout for every format and shape.
 pub(in crate::gpu::native_frame::images) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
+    decide_with_cube(req, features, |usage| {
+        cube_limits(usage).is_some_and(|limits| limits.fits(req.width, req.height, req.layers, req.levels))
+    }, |required, cube_ok| cube_flags(&mut Evaluation::<SealOff>::off(), required, cube_ok))
+}
+
+#[inline(always)]
+fn decide_with_cube(
+    req: &Request, features: vk::FormatFeatureFlags,
+    cube_offered: impl FnOnce(vk::ImageUsageFlags) -> bool,
+    flags_for: impl FnOnce(bool, bool) -> Result<vk::ImageCreateFlags, &'static str>,
+) -> Result<CreateSpec, &'static str> {
     format_table::aspects(req.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
     let usage = usage_by_features(features, req.format, req.volume);
     let cube_ok = cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height)
-        && cube_limits(usage).is_some_and(|l| l.fits(req.width, req.height, req.layers, req.levels));
-    if req.cube && !cube_ok {
-        return Err(name::IMAGE_CUBE_UNSUPPORTED);
-    }
+        && cube_offered(usage);
+    let flags = flags_for(req.cube, cube_ok)?;
     Ok(CreateSpec {
-        flags: if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },
+        flags,
         image_type: req.kind(),
         format: req.format,
         extent: vk::Extent3D { width: req.width, height: req.height, depth: req.depth },
@@ -155,6 +165,35 @@ pub(in crate::gpu::native_frame::images) fn decide(req: &Request, features: vk::
         initial_layout: vk::ImageLayout::UNDEFINED,
         cube_ok,
     })
+}
+
+pub(super) const CREATE_CUBE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::observe_request_with",
+    check: "image.create.cube",
+    part: "0",
+    prerequisite: "plain request and known cube offer",
+    ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_cube_flags<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, required: bool, cube_ok: bool,
+) -> Result<vk::ImageCreateFlags, &'static str> {
+    if cube_ok {
+        rdna::decide!(P, evaluation, "image.create.cube.compatible", Ok(vk::ImageCreateFlags::CUBE_COMPATIBLE))
+    } else if required {
+        rdna::decide!(P, evaluation, "image.create.cube.required_unavailable", Err(name::IMAGE_CUBE_UNSUPPORTED))
+    } else {
+        rdna::decide!(P, evaluation, "image.create.cube.plain", Ok(vk::ImageCreateFlags::empty()))
+    }
+}
+
+#[inline(always)]
+fn cube_flags<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, required: bool, cube_ok: bool,
+) -> Result<vk::ImageCreateFlags, &'static str> {
+    let flags = decide_cube_flags(evaluation, required, cube_ok);
+    rdna::consume_decision!(P, evaluation, "image.create.cube.consume", flags)
 }
 
 #[cfg(test)]
@@ -258,7 +297,37 @@ pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: impl Int
 /// (`msaaimg::shape`), never cube compatible (Vulkan VUID-VkImageCreateInfo-samples-02257: samples above one need `TYPE_2D`, one level and no
 /// `CUBE_COMPATIBLE`). Pure; the device's list was asked by the caller.
 pub(in crate::gpu::native_frame::images) fn decide_msaa(req: &Request, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags) -> CreateSpec {
-    CreateSpec {
+    take_msaa_spec(&mut Evaluation::<SealOff>::off(), req, usage, flags, samples)
+}
+
+pub(super) const FORWARD_MSAA_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::decide_msaa", check: "forward:decide_msaa",
+    part: "-", prerequisite: "shape from msaaimg::shape; pure CreateSpec constructor",
+    ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+pub(super) fn create_msaa_spec(diag: &impl ImageDiagnostics, req: &Request, shape: &msaaimg::Shape) -> CreateSpec {
+    w::with_image_evaluation(diag, FORWARD_MSAA_ROW, FORWARD_MSAA_ROW.prerequisite,
+        |evaluation| take_msaa_spec(evaluation, req, shape.usage, shape.flags, shape.offer.flag),
+        || decide_msaa(req, shape.usage, shape.flags, shape.offer.flag))
+}
+
+#[inline(always)]
+fn take_msaa_spec<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, req: &Request, usage: vk::ImageUsageFlags,
+    flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags,
+) -> CreateSpec {
+    let spec = build_msaa_spec(evaluation, req, usage, flags, samples);
+    rdna::consume_decision!(P, evaluation, "image.create.msaa_spec.consume", spec)
+}
+
+#[inline(always)]
+fn build_msaa_spec<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, req: &Request, usage: vk::ImageUsageFlags,
+    flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags,
+) -> CreateSpec {
+    rdna::decide!(P, evaluation, "image.create.msaa_spec.constructed", CreateSpec {
         flags,
         image_type: vk::ImageType::TYPE_2D,
         format: req.format,
@@ -270,7 +339,7 @@ pub(in crate::gpu::native_frame::images) fn decide_msaa(req: &Request, usage: vk
         usage,
         initial_layout: vk::ImageLayout::UNDEFINED,
         cube_ok: false,
-    }
+    })
 }
 
 /// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the
@@ -403,14 +472,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn create_spec(&mut self, req: &Request) -> Result<CreateSpec, &'static str> {
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, req.format) }.optimal_tiling_features;
-        let (format, cache) = (req.format, &mut self.active.cube_limits);
-        let spec = decide(req, features, |usage| {
-            let l = *cache.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
-                unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }
-                    .ok()
-                    .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+        self.create_spec_with_offer(req, features, |usage| {
+            unsafe {
+                c.instance.get_physical_device_image_format_properties(
+                    c.pdev, req.format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage,
+                    vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                ).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties"))
+            }.ok().map(|f| CubeLimits {
+                extent: f.max_extent.width.min(f.max_extent.height),
+                layers: f.max_array_layers,
+                mips: f.max_mip_levels,
+            })
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn create_spec_with_offer(
+        &mut self, req: &Request, features: vk::FormatFeatureFlags,
+        query_cube: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
+    ) -> Result<CreateSpec, &'static str> {
+        let cache = &mut self.active.cube_limits;
+        let diag = &self.contents.ledger.diagnostics;
+        let spec = decide_with_cube(req, features, |usage| {
+            let limits = *cache.entry((req.format.as_raw(), usage.as_raw())).or_insert_with(|| {
+                query_cube(usage).map(|l| (l.extent, l.layers, l.mips))
             });
-            l.map(|(extent, layers, mips)| CubeLimits { extent, layers, mips })
+            let limits = limits.map(|(extent, layers, mips)| CubeLimits { extent, layers, mips });
+            let row = super::CUBE_CACHE_ROW;
+            w::with_image_evaluation(diag, row, row.prerequisite,
+                |evaluation| super::take_cube_offer(evaluation, req, limits),
+                || super::take_cube_offer(&mut Evaluation::<SealOff>::off(), req, limits)).is_some()
+        }, |required, cube_ok| {
+            w::with_image_evaluation(diag, CREATE_CUBE_ROW, CREATE_CUBE_ROW.prerequisite,
+                |evaluation| cube_flags(evaluation, required, cube_ok),
+                || cube_flags(&mut Evaluation::<SealOff>::off(), required, cube_ok))
         });
         self.contents.ledger.diagnostics.what_if(|v| match &spec {
             Ok(spec) => {

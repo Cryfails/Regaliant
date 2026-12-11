@@ -38,6 +38,8 @@ mod wifimg_fixture;
 pub(crate) use create::{CreateProof, memplace::PlacementProof};
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use create::wifimg_create_witnesses;
+#[cfg(test)]
+pub(crate) use create::{fiximga_domains, fiximga_witnesses};
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;
@@ -62,6 +64,8 @@ pub(super) use createinfo::{CUBE_EXTENT_NOT_SQUARE, image_create_shape_violation
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;
+#[cfg(test)]
+pub(crate) use depth_layout::depth_restore::fiximgb;
 use diagnostics::{sheet, standin};
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]

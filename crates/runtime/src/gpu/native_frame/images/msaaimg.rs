@@ -27,6 +27,7 @@ use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branc
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use std::sync::{Mutex, OnceLock};
 
 /// What the device reports for one image shape: the sample counts of `vkGetPhysicalDeviceImageFormatProperties` (empty when the call fails: the shape
@@ -90,7 +91,24 @@ pub(in crate::gpu::native_frame::images) struct Offer {
 /// (an unmodeled count, 1 or 16, is the same refusal: no `MsaaLayout` and no image of it). The contents are served only for a colour image on a device
 /// that enables `shaderStorageImageMultisample`.
 pub(in crate::gpu::native_frame::images) fn offer(samples: u32, depth: bool, r: &MsaaReport) -> Result<Offer, &'static str> {
-    let flag = count_flag(samples).filter(|f| r.counts.contains(*f)).ok_or(name::IMAGE_MSAA_SAMPLES)?;
+    take_sample_offer(&mut Evaluation::<SealOff>::off(), samples, depth, r)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_sample_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    samples: u32, depth: bool, report: &MsaaReport,
+) -> Result<Offer, &'static str> {
+    let result = decide_sample_offer(evaluation, samples, depth, report);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.sample.offer.consume", result)
+}
+
+#[inline(always)]
+fn decide_sample_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    samples: u32, depth: bool, r: &MsaaReport,
+) -> Result<Offer, &'static str> {
+    let Some(flag) = count_flag(samples).filter(|f| r.counts.contains(*f)) else {
+        return rdna::decide!(P, evaluation, "image.seal.create.sample.offer.refused", Err(name::IMAGE_MSAA_SAMPLES));
+    };
     let contents = if depth {
         Err(name::IMAGE_MSAA_DEPTH)
     } else if !r.storage {
@@ -98,7 +116,7 @@ pub(in crate::gpu::native_frame::images) fn offer(samples: u32, depth: bool, r: 
     } else {
         Ok(())
     };
-    Ok(Offer { flag, contents })
+    rdna::decide!(P, evaluation, "image.seal.create.sample.offer.offered", Ok(Offer { flag, contents }))
 }
 
 /// The unsigned integer format of the same texel size, through which a fragment's bytes are moved as they are.
@@ -179,11 +197,20 @@ pub(in crate::gpu::native_frame::images) struct Shape {
 /// device enables `shaderStorageImageMultisample` and the format has an integer view of its size; a device that lists the count only without it makes
 /// the image without it, and its contents are `image_msaa_storage_unsupported`. `counts(usage, flags)` is the device's list for a shape.
 pub(in crate::gpu::native_frame::images) fn shape(samples: u32, depth: bool, locations: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
+    shape_with_offer(samples, depth, locations, color_attachment, storage_feature, uint_view, counts, offer)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn shape_with_offer(samples: u32, depth: bool, locations: bool,
+    color_attachment: bool, storage_feature: bool, uint_view: bool,
+    counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
+    offered: impl Fn(u32, bool, &MsaaReport) -> Result<Offer, &'static str>,
+) -> Result<Shape, &'static str> {
     let tries: &[bool] = if !depth && storage_feature && uint_view { &[true, false] } else { &[false] };
     let mut why = name::IMAGE_MSAA_SAMPLES;
     for &storage in tries {
         let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage, locations));
-        match offer(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
+        match offered(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
             Ok(offer) => return Ok(Shape { usage, flags, offer }),
             // The device lists the count for the shape without the locations flag only: the named fallback, a refusal of the draw.
             Err(_) if depth && locations => why = name::IMAGE_DEPTH_LOCATIONS,
@@ -375,14 +402,47 @@ pub(in crate::gpu::native_frame::images) fn store_refusal_of(samples: u32, forma
     sync_refusal(samples, vkformat::is_depth_stencil(format), storage)
 }
 
+type HostStage = (vk::Buffer, vk::DeviceMemory, *mut u8);
+
+#[inline(always)]
+fn decide_msaa_host_stage<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, size: u64,
+) -> Result<HostStage, &'static str> {
+    match device.host_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        Ok(buffer) => rdna::decide!(P, evaluation, "image.depth.restore.host_stage.allocated", Ok(buffer)),
+        Err(error) => {
+            crate::warn!("native images: multisampled staging {} bytes: {error}", size);
+            rdna::decide!(P, evaluation, "image.depth.restore.host_stage.failed", Err(name::IMAGE_UPLOAD))
+        }
+    }
+}
+
+#[inline(always)]
+fn take_msaa_host_stage<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, size: u64,
+) -> Result<HostStage, &'static str> {
+    let allocation = decide_msaa_host_stage(evaluation, device, size);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.host_stage.consume", allocation)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A host buffer the kernel reads (`STORAGE_BUFFER`, device address) holding `bytes`, held to the frame's fence: its address.
     pub(in crate::gpu::native_frame::images) fn msaa_stage(&mut self, bytes: &[u8]) -> Result<u64, &'static str> {
+        self.msaa_stage_with(bytes, None)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn msaa_stage_with(&mut self, bytes: &[u8],
+        row: Option<rdna::seal::RowKey<'static>>,
+    ) -> Result<u64, &'static str> {
         let c = ctx();
-        let (buffer, memory, ptr) = c.host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
-            crate::warn!("native images: multisampled staging {} bytes: {e}", bytes.len());
-            name::IMAGE_UPLOAD
-        })?;
+        let size = bytes.len() as u64;
+        let (buffer, memory, ptr) = if D::WHAT_IF && let Some(row) = row {
+            crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation(&self.contents.ledger.diagnostics, row, row.prerequisite,
+                |eval| take_msaa_host_stage(eval, c, size),
+                || take_msaa_host_stage(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), c, size))
+        } else {
+            take_msaa_host_stage(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), c, size)
+        }?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
         self.hold(crate::gpu::native_frame::images::memstat::Kind::Upload, buffer, memory, bytes.len() as u64);
         Ok(c.buffer_address(buffer))

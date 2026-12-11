@@ -7,9 +7,84 @@ use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, Subresources
 use crate::gpu::native_frame::issue::seam::RetireGate;
 use crate::mem::{BackingRun, DirectBacking, direct_backing_current, direct_backing_survived};
 use std::sync::Arc;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use super::{Part, Residency, Tail, units};
 use super::make::SparseRecord;
 use super::feed::{ImageChange, UnitBacking};
+
+pub(in crate::gpu::native_frame::images) const SINGLE_STATE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/sparse/depth_remap.rs::restore_single_sample_htile",
+    check: "image.depth.restore.source",
+    part: "2",
+    prerequisite: "matching depth contents and saved plane layout",
+};
+
+pub(in crate::gpu::native_frame::images) const MAP_COPY_RECORD: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg",
+    owner: "images/sparse/depth_remap.rs::apply_incoming",
+    check: "image.sparse.map_apply",
+    part: "8",
+    prerequisite: "queue permits transfer",
+};
+
+pub(in crate::gpu::native_frame::images) const MAP_QUEUE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    part: "7", prerequisite: "nonempty transfer list", ..MAP_COPY_RECORD
+};
+
+pub(in crate::gpu::native_frame::images) const MAP_RESTORE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    part: "9", prerequisite: "sample jobs and held state", ..MAP_COPY_RECORD
+};
+
+#[inline(always)]
+fn decide_map_queue<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics: bool,
+) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyBufferToImage-commandBuffer-07739 applies to depth and stencil on this recorder.
+    match super::dense::check_map_copy_queue(aspects, graphics) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.sparse.depth_map_queue.offered", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.sparse.depth_map_queue.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_map_queue<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics: bool,
+) -> Result<(), &'static str> {
+    let queue = decide_map_queue(evaluation, aspects, graphics);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_queue.consume", queue)
+}
+
+#[inline(always)]
+fn decide_map_restore<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, restore: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    match restore {
+        Ok(()) => rdna::decide!(P, evaluation, "image.sparse.depth_map_restore.applied", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.sparse.depth_map_restore.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_map_restore<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, restore: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let restore = decide_map_restore(evaluation, restore);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_restore.consume", restore)
+}
+
+pub(in crate::gpu::native_frame::images) const MAP_CLEAR: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    part: "10",
+    prerequisite: "clear jobs and held state",
+    ..MAP_COPY_RECORD
+};
+
+pub(in crate::gpu::native_frame::images) const SINGLE_BATCH: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.depth.restore.batch",
+    part: "3",
+    prerequisite: "CPU/clear commands and actual result",
+    ..SINGLE_STATE
+};
 
 pub(super) const SOURCE_UNPROVEN: &str = "image_map_depth_stencil_source_unproven";
 pub(in crate::gpu::native_frame::images) const CLEAR_VALUE_UNPROVEN: &str = "image_map_htile_clear_value_unproven";
@@ -573,6 +648,67 @@ fn pattern(e: &Entry, rec: &dyn Recorder, r: Rectangle) -> Result<Option<Held>, 
     Ok(Some(p))
 }
 
+type MapStage = (vk::Buffer, vk::DeviceMemory, *mut u8);
+
+#[inline(always)]
+fn decide_map_upload<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, c: &crate::gpu::vk::Ctx,
+    size: u64,
+) -> Result<MapStage, &'static str> {
+    match c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC) {
+        Ok(stage) => rdna::decide!(P, evaluation, "image.sparse.depth_map_upload.allocated", Ok(stage)),
+        Err(_) => rdna::decide!(P, evaluation, "image.sparse.depth_map_upload.failed", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn take_map_upload<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, c: &crate::gpu::vk::Ctx,
+    size: u64,
+) -> Result<MapStage, &'static str> {
+    let staging = decide_map_upload(evaluation, c, size);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_upload.consume", staging)
+}
+
+fn decide_map_copy<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &mut dyn Recorder,
+    c: &crate::gpu::vk::Ctx, image: vk::Image, aspects: vk::ImageAspectFlags,
+    buffer: vk::Buffer, transfers: &[vk::BufferImageCopy],
+) -> Result<(), &'static str> {
+    rec.image_use(image, aspects, Use::TransferDst);
+    let cmd = rec.cmd();
+    if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(SOURCE_UNPROVEN)) {
+        return rdna::decide!(P, evaluation, "image.sparse.depth_map_copy.command", Err(why));
+    }
+    unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, transfers) };
+    rdna::decide!(P, evaluation, "image.sparse.depth_map_copy.recorded", Ok(()))
+}
+
+#[inline(always)]
+fn take_map_copy<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &mut dyn Recorder,
+    c: &crate::gpu::vk::Ctx, image: vk::Image, aspects: vk::ImageAspectFlags,
+    buffer: vk::Buffer, transfers: &[vk::BufferImageCopy],
+) -> Result<(), &'static str> {
+    let result = decide_map_copy(evaluation, rec, c, image, aspects, buffer, transfers);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_copy.consume", result)
+}
+
+#[inline(always)]
+fn decide_single_state<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    entry: &'a Entry,
+) -> Option<(&'a depth_layout::DepthContents, DepthLayout)> {
+    match (&entry.depth_contents, entry.depth_layout) {
+        (Some(contents), Some(proof)) => rdna::decide!(P, evaluation, "image.depth.restore.single_state.ready", Some((&**contents, proof))),
+        (None, _) => rdna::decide!(P, evaluation, "image.depth.restore.single_state.no_contents", None),
+        (_, None) => rdna::decide!(P, evaluation, "image.depth.restore.single_state.no_layout", None),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_single_state<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    entry: &'a Entry,
+) -> Option<(&'a depth_layout::DepthContents, DepthLayout)> {
+    let state = decide_single_state(evaluation, entry);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.single_state.consume", state)
+}
+
 impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn remember_htile_clear(
         &mut self, base: u64, layers: (u32, u32), clear: metaclear::DepthClear, fill: metaclear::MetaFill,
@@ -645,10 +781,11 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
 
     pub(in crate::gpu::native_frame::images) fn restore_single_sample_htile(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
-        let (Some(contents), Some(proof)) = (&e.depth_contents, e.depth_layout) else {
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_SOURCE, 2, Outcome::Unresolved("single_sample_depth_contents_or_proof"), Some(p.base), None));
-            return;
-        };
+        let state = w::with_image_evaluation(&self.contents.ledger.diagnostics, SINGLE_STATE, SINGLE_STATE.prerequisite,
+            |eval| take_single_state(eval, e),
+            || take_single_state(&mut Evaluation::<SealOff>::off(), e));
+        let Some((contents, proof)) = state else { return };
+
         let mut upload = Incoming::default();
         let mut cache = MetadataCache::default();
         let mut completed = Vec::new();
@@ -660,7 +797,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 if !contents.missing(which, (layer, 1)) { continue }
                 let r = Rectangle { plane: which, layer, level: 0, rect };
                 let result = (|| {
-                    let layout = plane.raw_db_layout(which, false)?;
+                    let layout = plane.raw_db_layout_with(&self.contents.ledger.diagnostics, which, false)?;
                     if !plane.is_plain() && e.levels != 1 { return Err(metaclear::name::EXTENT_UNPROVEN) }
                     // The DB bind consumes pending fills using the register payload
                     // and slice coverage. Frame-start ingestion only handles already
@@ -703,7 +840,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let record = (|| {
             if !upload.transfers.is_empty() {
                 let result = super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue()).and_then(|()| {
-                    self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers)
+                    self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers, SINGLE_BATCH)
                 });
                 if let Err(why) = result {
                     if D::ENABLED { self.observe_clear_inputs(p, e, &upload.clears); }
@@ -717,12 +854,12 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     return Err(why);
                 }
             }
-            let result = depth_restore::record_clear_regions(io.rec, e, p.base, &upload.clears, None);
+            let result = depth_restore::record_clear_regions_with(&self.contents.ledger.diagnostics, SINGLE_BATCH,
+                io.rec, e, p.base, &upload.clears, None);
             if D::ENABLED && result.is_err() { self.observe_clear_inputs(p, e, &upload.clears); }
             self.observe_image_result(ImageStage::DepthRestoreClear, &result, || Some(depth_restore::depth_batch_region(p, e)));
             result
         })();
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 3, &record, Some(p.base)));
         if let Err(why) = record {
             e.pending.push(why.into());
             return;
@@ -1183,18 +1320,23 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         if !upload.transfers.is_empty() {
-            let queue = super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue());
+            let graphics = io.rec.graphics_queue();
+            let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_QUEUE, MAP_QUEUE.prerequisite,
+                |evaluation| take_map_queue(evaluation, aspects, graphics),
+                || take_map_queue(&mut Evaluation::<SealOff>::off(), aspects, graphics));
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 7, &queue, Some(base)));
             queue?;
-            let recorded = self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers);
+            let recorded = self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers, MAP_COPY_RECORD);
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 8, &recorded, Some(base)));
             recorded?;
         }
         let restore = self.restore_samples_to_held(io, base, &upload.staged, &upload.multisample);
+        let restore = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_RESTORE, MAP_RESTORE.prerequisite,
+            |evaluation| take_map_restore(evaluation, restore),
+            || take_map_restore(&mut Evaluation::<SealOff>::off(), restore));
         self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 9, &restore, Some(base)));
         restore?;
         let clear = self.clear_regions_to_held(io, base, &upload.clears);
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 10, &clear, Some(base)));
         clear?;
         if upload.refused.is_empty() {
             self.contents.ledger.diagnostics.what_if(|v| {
@@ -1220,21 +1362,22 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    fn upload_single_sample_remap(
+    pub(in crate::gpu::native_frame::images) fn upload_single_sample_remap(
         &mut self, io: &mut Io<'_>, image: vk::Image, aspects: vk::ImageAspectFlags, bytes: &[u8], transfers: &[vk::BufferImageCopy],
+        row: rdna::seal::RowKey<'static>,
     ) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         let c = ctx();
         let size = bytes.len() as u64;
-        let (buffer, memory, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|_| name::IMAGE_UPLOAD)?;
+        let (buffer, memory, ptr) = w::with_image_evaluation(&self.contents.ledger.diagnostics, row, row.prerequisite,
+            |eval| take_map_upload(eval, c, size),
+            || take_map_upload(&mut Evaluation::<SealOff>::off(), c, size))?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
         self.hold(memstat::Kind::Upload, buffer, memory, size);
-        io.rec.image_use(image, aspects, Use::TransferDst);
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(SOURCE_UNPROVEN)) {
-            return Err(why);
-        }
-        unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, transfers) };
-        Ok(())
+        depth_restore::with_depth_evaluation(&self.contents.ledger.diagnostics, row,
+            (&mut *io.rec, c, image, aspects, buffer, transfers),
+            |eval, (rec, c, image, aspects, buffer, transfers)| take_map_copy(eval, rec, c, image, aspects, buffer, transfers),
+            |eval, (rec, c, image, aspects, buffer, transfers)| take_map_copy(eval, rec, c, image, aspects, buffer, transfers))
     }
 
     fn copy_preserved_rectangles(
@@ -1333,16 +1476,38 @@ pub(in crate::gpu::native_frame::images) fn stage_rectangle(
     layout: &NativeLayout, plane_base: u64, src_base: u64, src: &[u8],
     r: Rectangle, samples: u32, dst: &mut Vec<u8>,
 ) -> Result<depth_restore::Samples, &'static str> {
+    take_stage_rectangle(&mut Evaluation::<SealOff>::off(), layout, plane_base, src_base, src, r, samples, dst)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_stage_rectangle<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, layout: &NativeLayout, plane_base: u64,
+    src_base: u64, src: &[u8], r: Rectangle, samples: u32, dst: &mut Vec<u8>,
+) -> Result<depth_restore::Samples, &'static str> {
+    let staged = decide_stage_rectangle(evaluation, layout, plane_base, src_base, src, r, samples, dst);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.rect.consume", staged)
+}
+
+fn decide_stage_rectangle<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, layout: &NativeLayout, plane_base: u64,
+    src_base: u64, src: &[u8], r: Rectangle, samples: u32, dst: &mut Vec<u8>,
+) -> Result<depth_restore::Samples, &'static str> {
     let why = r.plane.layout_error();
     let width = r.rect.extent.width;
     let height = r.rect.extent.height;
-    let elem = 1usize.checked_shl(layout.elem_log2).ok_or(why)?;
-    let stride = if samples == 1 { u64::from(width) * u64::from(height) * elem as u64 }
-        else { msaaimg::plane_stride(width, height, layout.elem_log2) };
-    let stride = u32::try_from(stride).map_err(|_| why)?;
-    let size = stride.checked_mul(samples).ok_or(why)? as usize;
-    let at = dst.len().checked_next_multiple_of(upload::STAGE_ALIGN).ok_or(why)?;
-    let end = at.checked_add(size).ok_or(why)?;
+    let geometry = || {
+        let elem = 1usize.checked_shl(layout.elem_log2)?;
+        let stride = if samples == 1 { u64::from(width) * u64::from(height) * elem as u64 }
+            else { msaaimg::plane_stride(width, height, layout.elem_log2) };
+        let stride = u32::try_from(stride).ok()?;
+        let size = stride.checked_mul(samples)? as usize;
+        let at = dst.len().checked_next_multiple_of(upload::STAGE_ALIGN)?;
+        let end = at.checked_add(size)?;
+        Some((elem, stride, at, end))
+    };
+    let Some((elem, stride, at, end)) = geometry() else {
+        return rdna::decide!(P, evaluation, "image.depth.restore.rect.geometry", Err(why));
+    };
     dst.try_reserve(end - dst.len()).map_err(|_| name::IMAGE_UPLOAD)?;
     dst.resize(end, 0);
     let x0 = r.rect.offset.x as u32;
@@ -1352,15 +1517,19 @@ pub(in crate::gpu::native_frame::images) fn stage_rectangle(
             for x in 0..width {
                 let off = if let Some(ms) = &layout.msaa { ms.offset(r.layer, x0 + x, y0 + y, sample) }
                     else { layout.offset(r.level as usize, r.layer, x0 + x, y0 + y) };
-                let offset = plane_base.checked_add(off).and_then(|a| a.checked_sub(src_base)).ok_or(why)?;
-                let offset = usize::try_from(offset).map_err(|_| why)?;
-                let texel = src.get(offset..offset.checked_add(elem).ok_or(why)?).ok_or(why)?;
+                let texel = plane_base.checked_add(off).and_then(|a| a.checked_sub(src_base))
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .and_then(|offset| src.get(offset..offset.checked_add(elem)?));
+                let Some(texel) = texel else {
+                    return rdna::decide!(P, evaluation, "image.depth.restore.rect.source", Err(why));
+                };
                 let out = at + sample as usize * stride as usize + (y as usize * width as usize + x as usize) * elem;
                 dst[out..out + elem].copy_from_slice(texel);
             }
         }
     }
-    Ok(depth_restore::Samples { plane: r.plane, layer: r.layer, rect: r.rect, offset: at as u64, stride, mask: None })
+    rdna::decide!(P, evaluation, "image.depth.restore.rect.staged",
+        Ok(depth_restore::Samples { plane: r.plane, layer: r.layer, rect: r.rect, offset: at as u64, stride, mask: None }))
 }
 
 #[cfg(test)]

@@ -184,30 +184,43 @@ pub const DCC_PIPE_ALIGNED: u32 = 1 << 19;
 /// does not start at level 0 or a chain whose size the T# does not prove is `target_meta_extent_unproven`. The T# has no
 /// META_LINEAR bit (a colour target's register has), so the caller asks that a recorded fill has exactly this size.
 pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
-    let w = &s.t.raw;
     let t = &s.t;
     if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
+    texture_dcc_extent(t, s.layers, s.levels, || format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR), || s.layout.as_ref().ok().map(dcc_tail))
+}
+
+fn dcc_tail(layout: &NativeLayout) -> (u32, u32) {
+    let levels = layout.mips.len() as u32;
+    (levels, layout.mips.iter().position(|m| m.tail.is_some()).map_or(levels, |i| i as u32))
+}
+
+#[inline]
+fn texture_dcc_extent(
+    t: &Tsharp, layers: u32, resource_levels: u32, element_bytes: impl FnOnce() -> Option<u32>,
+    tail: impl FnOnce() -> Option<(u32, u32)>,
+) -> Result<(u64, u64), &'static str> {
+    let w = &t.raw;
     let base = ((u64::from(w[6] >> 24)) | (u64::from(w[7]) << 8)) << 8;
     if base == 0 {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
     // The resource's mip count: MAX_MIP + 1 when set; without it only a view of level 0 alone proves a one level resource.
     let levels = if t.max_mip > 0 { t.max_mip + 1 } else if t.last_level == 0 { 1 } else { return Err(metaclear::name::EXTENT_UNPROVEN) };
-    if levels != s.levels {
+    if levels != resource_levels {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
     let first_tail = if levels > 1 {
-        match &s.layout {
-            Ok(l) if l.mips.len() as u32 == levels => l.mips.iter().position(|m| m.tail.is_some()).unwrap_or(l.mips.len()) as u32,
+        match tail() {
+            Some((n, first)) if n == levels => first,
             _ => return Err(metaclear::name::EXTENT_UNPROVEN),
         }
     } else {
         1
     };
-    let bytes = format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
-    let size = dccextent::dcc_extent(t.width, t.height, s.layers, bytes, t.sw_mode, w[6] & DCC_PIPE_ALIGNED != 0, levels, first_tail)?;
+    let bytes = element_bytes().ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+    let size = dccextent::dcc_extent(t.width, t.height, layers, bytes, t.sw_mode, w[6] & DCC_PIPE_ALIGNED != 0, levels, first_tail)?;
     Ok((base, size))
 }
 
@@ -577,6 +590,46 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     #[cfg(test)]
     if !lax && !all_levels { descriptor_branch!(ImageSpec, result.is_ok()); }
     result
+}
+
+/// Guest allocation fields from RDNA2 ISA Table 45. DST_SEL, sampler state,
+/// and the shader's Vulkan view type do not enter the byte layout.
+pub(super) fn saved_texture_layout(t: &Tsharp) -> Result<(SurfaceDesc, u32), &'static str> {
+    let (slices, volume, msaa) = match t.ty {
+        9 => (1, false, false),
+        10 if t.raw[5] & 1 == 0 => (t.depth, true, false),
+        10 => return Err("saved_tsharp_volume_mip0_depth"),
+        11 | 13 | 15 if t.raw[5] & 0xf != 0 => return Err("saved_tsharp_array_pitch_layout"),
+        11 | 13 => (t.depth, false, false),
+        14 => (1, false, true),
+        15 => (t.depth, false, true),
+        8 | 12 => return Err("saved_tsharp_1d_layout"),
+        _ => return Err(name::TEXTURE_TYPE),
+    };
+    if t.base == 0 {
+        return Err(name::TEXTURE_BASE);
+    }
+    // The resource count is MAX_MIP + 1. A larger LAST_LEVEL can describe
+    // a storage view. When MAX_MIP is zero it does not prove any extra mips.
+    let levels = if msaa { 1 } else { t.max_mip + 1 };
+    let longest = t.width.max(t.height).max(if volume { slices } else { 1 });
+    if levels > 32 - longest.leading_zeros() {
+        return Err(name::TEXTURE_MIPS);
+    }
+    let samples = if msaa { super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip)? } else { 1 };
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height,
+        levels, slices, linear_pitch: linearpitch::linear_pitch(t)? };
+    Ok((desc, samples))
+}
+
+pub(super) fn saved_texture_dcc(t: &Tsharp, desc: SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
+    if samples != 1 || t.base_level != 0 || !matches!(t.ty, 9 | 11 | 13) {
+        return Err(metaclear::name::EXTENT_UNPROVEN);
+    }
+    let bytes = || super::detile::format_elem(t.format).ok()
+        .and_then(|(log, block)| (!block).then_some(1 << log));
+    texture_dcc_extent(t, desc.slices, desc.levels, bytes, || NativeLayout::for_game(&desc).ok().as_ref().map(dcc_tail))
+        .map(|(_, bytes)| bytes)
 }
 
 fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
@@ -1372,7 +1425,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // level index of the image (the T# MIN_LOD's space too, `view_min_lod`), so the T# value goes in with no BASE_LEVEL shift.
         let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
-        let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {
+        let create_view = || {
+            #[cfg(test)]
+            if key.purpose == Purpose::Depth
+                && let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::DepthAttachmentView)
+            {
+                return Err(error);
+            }
+            unsafe { ctx().device.create_image_view(&ci, None) }
+        };
+        let v = create_view().map_err(vk_lost("vkCreateImageView")).map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
             if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
             name::IMAGE_CREATE
@@ -1693,7 +1755,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         let e = &self.active.surfaces[&dbase];
-        e.check_texture_plane(DsPlane::Stencil, s, write)?;
+        // Direct stencil binding may be reached without the preflight's
+        // plain-plane compression guard.
+        let row = depth_layout::TEXTURE_STENCIL;
+        crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation(
+            &self.contents.ledger.diagnostics, row, row.prerequisite,
+            |evaluation| e.take_texture_range(evaluation, DsPlane::Stencil, s, write, false).map(|_| ()),
+            || e.check_texture_plane(DsPlane::Stencil, s, write),
+        )?;
         e.check_stencil_read(io.arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let key = ViewKey {

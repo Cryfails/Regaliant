@@ -5,11 +5,15 @@ use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
+    CreateImage,
+    BindImageMemory,
     ImageMemory { bytes: u64, dedicated: bool },
     HostBuffer(vk::BufferUsageFlags),
     AddressedBuffer(vk::BufferUsageFlags),
     DetilePipeline,
     BufferView(vk::Format),
+    DepthScratchView,
+    DepthAttachmentView,
 }
 
 thread_local! {
@@ -40,8 +44,7 @@ pub(crate) fn take(call: Call) -> Option<vk::Result> {
         let mut armed = armed.borrow_mut();
         let index = armed.iter().position(|&next| next == call)?;
         armed.remove(index);
-        // The Return Codes for vkAllocateMemory, vkCreateBuffer and
-        // vkCreateComputePipelines and vkCreateBufferView each include "VK_ERROR_OUT_OF_HOST_MEMORY".
+        // The Vulkan Return Codes for these operations include "VK_ERROR_OUT_OF_HOST_MEMORY".
         Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
     })
 }

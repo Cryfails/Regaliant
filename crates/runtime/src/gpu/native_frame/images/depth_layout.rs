@@ -1,5 +1,6 @@
 //! Guest allocation identity for Vulkan's depth and stencil aspects.
 use super::*;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 
 #[path = "depth_restore.rs"]
@@ -47,6 +48,14 @@ impl DsPlane {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn seal_slot(self) -> &'static str {
+        match self {
+            Self::Depth => "DB depth plane",
+            Self::Stencil => "DB stencil plane",
+        }
+    }
+
     fn producer_error(self) -> &'static str {
         match self {
             Self::Depth => name::SAVED_DEPTH_PRODUCER_UNIDENTIFIED,
@@ -55,31 +64,126 @@ impl DsPlane {
     }
 }
 
+pub(super) const TEXTURE_PLANE: RowKey<'static> = RowKey {
+    family: "wifimg",
+    owner: "images/depth_layout.rs::observe_texture_planes",
+    check: "image.depth.texture_plane",
+    part: "0",
+    prerequisite: "base may name current depth or stencil plane",
+};
+pub(super) const TEXTURE_HELD: RowKey<'static> = RowKey {
+    part: "1",
+    prerequisite: "tracked plane owner must have held image",
+    ..TEXTURE_PLANE
+};
+pub(super) const TEXTURE_COMPRESSION: RowKey<'static> = RowKey {
+    part: "2",
+    prerequisite: "plane is held",
+    ..TEXTURE_PLANE
+};
+pub(super) const TEXTURE_DEPTH: RowKey<'static> = RowKey {
+    part: "3",
+    prerequisite: "decoded texture reads depth plane rather than color alias",
+    ..TEXTURE_PLANE
+};
+pub(super) const TEXTURE_STENCIL: RowKey<'static> = RowKey {
+    part: "4",
+    prerequisite: "stencil texture plane known",
+    ..TEXTURE_PLANE
+};
+pub(super) const TEXTURE_STENCIL_READ: RowKey<'static> = RowKey {
+    part: "5",
+    prerequisite: "valid descriptor and proved stencil view",
+    ..TEXTURE_PLANE
+};
+
+pub(super) const DEPTH_REBIND_ROW: RowKey<'static> = RowKey {
+    owner: "images/depth_layout.rs::observe_rebind",
+    check: "image.depth.rebind",
+    prerequisite: "held and requested depth or stencil planes",
+    ..RAW_SWIZZLE
+};
+
+pub(super) const RAW_SWIZZLE: RowKey<'static> = RowKey {
+    family: "wifimg",
+    owner: "images/depth_layout.rs::raw_db_swizzle",
+    check: "image.depth.raw_swizzle",
+    part: "0|1",
+    prerequisite: "known aspect and raw DB plane candidate",
+};
+
+pub(super) const RAW_MIPS: RowKey<'static> = RowKey {
+    owner: "images/depth_layout.rs::raw_msaa_shape",
+    check: "image.depth.raw_mips",
+    prerequisite: "known raw MSAA plane candidate",
+    ..RAW_SWIZZLE
+};
+
+pub(super) const RAW_SAMPLES: RowKey<'static> = RowKey {
+    check: "image.depth.raw_samples",
+    ..RAW_MIPS
+};
+
+#[inline(always)]
 pub(super) fn raw_db_swizzle(mode: u32) -> Result<(), &'static str> {
+    take_raw_swizzle(&mut Evaluation::<SealOff>::off(), mode)
+}
+
+#[inline(always)]
+fn decide_raw_swizzle<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, mode: u32) -> Result<(), &'static str> {
     // AMD AddrLib Gfx10Lib::ValidateSwModeParams rejects zbuffer on linear,
     // standard, display and render-optimized swizzles. gfx10addrlib.h's
     // Gfx10ZSwModeMask contains only 64KB_Z_X and VAR_Z_X. ValidateSwModeParams
     // rejects VAR when m_blockVarSizeLog2 is zero, as on the proved non-RB+ guest.
     match mode {
-        24 => Ok(()), // ADDR_SW_64KB_Z_X
-        28 => Err("image_depth_restore_var_z_requires_rbplus"),
-        0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("image_depth_restore_db_requires_z_swizzle"),
-        _ => Err("image_depth_restore_swizzle_outside_guest_2d_mask"),
+        24 => rdna::decide!(P, evaluation, "image.depth.raw_swizzle.z64", Ok(())),
+        28 => rdna::decide!(P, evaluation, "image.depth.raw_swizzle.var", Err("image_depth_restore_var_z_requires_rbplus")),
+        0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 =>
+            rdna::decide!(P, evaluation, "image.depth.raw_swizzle.non_z", Err("image_depth_restore_db_requires_z_swizzle")),
+        _ => rdna::decide!(P, evaluation, "image.depth.raw_swizzle.outside", Err("image_depth_restore_swizzle_outside_guest_2d_mask")),
     }
 }
 
+#[inline(always)]
+pub(super) fn take_raw_swizzle<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, mode: u32) -> Result<(), &'static str> {
+    let layout = decide_raw_swizzle(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "image.depth.raw_swizzle.consume", layout)
+}
+
+#[inline(always)]
 pub(super) fn raw_msaa_shape(samples: u32, levels: u32) -> Result<(), &'static str> {
+    take_raw_mips(&mut Evaluation::<SealOff>::off(), levels)?;
+    take_raw_samples(&mut Evaluation::<SealOff>::off(), samples)
+}
+
+#[inline(always)]
+fn decide_raw_mips<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, levels: u32) -> Result<(), &'static str> {
     // AddrLib Gfx10Lib::ValidateNonSwModeParams rejects 2D msaa && mipmap.
     // Vulkan VkImageCreateInfo-samples-02257: "mipLevels must be equal to 1".
-    raw_mips(levels).and_then(|()| raw_samples(samples))
+    if levels == 1 {
+        return rdna::decide!(P, evaluation, "image.depth.raw_mips.single", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "image.depth.raw_mips.unsupported", Err("image_depth_restore_msaa_mip_count"))
 }
 
-fn raw_mips(levels: u32) -> Result<(), &'static str> {
-    if levels == 1 { Ok(()) } else { Err("image_depth_restore_msaa_mip_count") }
+#[inline(always)]
+pub(super) fn take_raw_mips<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, levels: u32) -> Result<(), &'static str> {
+    let layout = decide_raw_mips(evaluation, levels);
+    rdna::consume_decision!(P, evaluation, "image.depth.raw_mips.consume", layout)
 }
 
-fn raw_samples(samples: u32) -> Result<(), &'static str> {
-    if matches!(samples, 2 | 4 | 8) { Ok(()) } else { Err(name::IMAGE_MSAA_SAMPLES) }
+#[inline(always)]
+fn decide_raw_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> Result<(), &'static str> {
+    if matches!(samples, 2 | 4 | 8) {
+        return rdna::decide!(P, evaluation, "image.depth.raw_samples.supported", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "image.depth.raw_samples.unsupported", Err(name::IMAGE_MSAA_SAMPLES))
+}
+
+#[inline(always)]
+pub(super) fn take_raw_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> Result<(), &'static str> {
+    let layout = decide_raw_samples(evaluation, samples);
+    rdna::consume_decision!(P, evaluation, "image.depth.raw_samples.consume", layout)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,27 +347,61 @@ impl PlaneLayout {
         self.htile.is_none()
     }
 
+    #[inline(always)]
     pub(super) fn layer_range(self, layer: u32) -> Option<GuestRange> {
-        (layer < self.layers).then_some(())?;
-        checked_range(self.base, self.stride, layer, 1)
+        self.take_layer_range(&mut Evaluation::<SealOff>::off(), layer)
+    }
+
+    #[inline(always)]
+    fn decide_layer_range<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, layer: u32)
+        -> Option<GuestRange>
+    {
+        if layer >= self.layers {
+            return rdna::decide!(P, evaluation, "image.depth.restore.plane_range.outside", None);
+        }
+        // A normalized layout has already passed the full range check.
+        // Preserve the defensive overflow refusal for malformed layouts.
+        let range = checked_range(self.base, self.stride, layer, 1)?;
+        rdna::decide!(P, evaluation, "image.depth.restore.plane_range.present", Some(range))
+    }
+
+    #[inline(always)]
+    pub(super) fn take_layer_range<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, layer: u32)
+        -> Option<GuestRange>
+    {
+        let range = self.decide_layer_range(evaluation, layer);
+        rdna::consume_decision!(P, evaluation, "image.depth.restore.plane_range.consume", range)
     }
 
     pub(super) fn raw_msaa_layout(self, which: DsPlane) -> Result<NativeLayout, &'static str> {
         self.raw_db_layout(which, true)
     }
 
-    pub(super) fn observe_raw_msaa(self, which: DsPlane, v: &mut w::Visits) {
-        let part = which as u8;
-        v.result(w::DEPTH_MIPS, part, &raw_mips(self.desc.levels), Some(u64::from(self.desc.levels)));
-        v.result(w::DEPTH_SAMPLES, part, &raw_samples(self.samples), Some(u64::from(self.samples)));
-        v.result(w::DEPTH_SWIZZLE, part, &raw_db_swizzle(self.desc.sw_mode), Some(u64::from(self.desc.sw_mode)));
+    #[inline(always)]
+    pub(super) fn raw_db_layout(self, which: DsPlane, msaa: bool) -> Result<NativeLayout, &'static str> {
+        self.raw_db_layout_with(&NoDiag::default(), which, msaa)
     }
 
-    pub(super) fn raw_db_layout(self, which: DsPlane, msaa: bool) -> Result<NativeLayout, &'static str> {
+    #[inline(always)]
+    pub(super) fn raw_db_layout_with<D: ImageDiagnostics>(self, diag: &D, which: DsPlane, msaa: bool)
+        -> Result<NativeLayout, &'static str>
+    {
         if msaa {
-            raw_msaa_shape(self.samples, self.desc.levels)?;
-            raw_db_swizzle(self.desc.sw_mode)?;
-        } else if self.samples != 1 || raw_db_swizzle(self.desc.sw_mode).is_err() {
+            w::with_image_evaluation_in(diag, RAW_MIPS, RAW_MIPS.prerequisite, which.seal_slot(),
+                |eval| self.take_plane_mips(eval),
+                || self.take_plane_mips(&mut Evaluation::<SealOff>::off()))?;
+            w::with_image_evaluation_in(diag, RAW_SAMPLES, RAW_SAMPLES.prerequisite, which.seal_slot(),
+                |eval| self.take_plane_samples(eval),
+                || self.take_plane_samples(&mut Evaluation::<SealOff>::off()))?;
+        } else if self.samples != 1 {
+            return Err(which.layout_error());
+        }
+        let swizzle = w::with_image_evaluation_in(diag, RAW_SWIZZLE, RAW_SWIZZLE.prerequisite, which.seal_slot(),
+            |eval| self.take_plane_swizzle(eval),
+            || self.take_plane_swizzle(&mut Evaluation::<SealOff>::off()));
+        if msaa {
+            swizzle?;
+        } else if swizzle.is_err() {
             return Err(which.layout_error());
         }
         if !super::depthproof::base_ok(self.base, self.desc.sw_mode) {
@@ -274,6 +412,29 @@ impl PlaneLayout {
             .map_err(|r| r.name())?;
         self.check_map_layout(which, self.base, &layout, desc.levels, self.layers)?;
         Ok(layout)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_plane_mips<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        take_raw_mips(evaluation, self.desc.levels)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_plane_samples<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        take_raw_samples(evaluation, self.samples)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_plane_swizzle<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        take_raw_swizzle(evaluation, self.desc.sw_mode)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_raw_db_fixture(mut self, levels: u32, samples: u32, swizzle: u32) -> Self {
+        self.desc.levels = levels;
+        self.samples = samples;
+        self.desc.sw_mode = swizzle;
+        self
     }
 
     pub(super) fn raw_metadata(self, layer: u32) -> Result<Option<(GuestRange, bool)>, &'static str> {
@@ -417,28 +578,64 @@ impl DepthLayout {
     }
 
     pub(super) fn check_rebind(self, next: Self) -> Result<(), &'static str> {
-        self.check_stencil_rebind(next)?;
-        self.check_depth_rebind(next)
+        self.check_rebind_with(next, &NoDiag::default())
     }
 
-    fn check_stencil_rebind(self, next: Self) -> Result<(), &'static str> {
+    pub(super) fn check_rebind_with<D: ImageDiagnostics>(self, next: Self, diag: &D) -> Result<(), &'static str> {
+        w::with_image_evaluation(diag, DEPTH_REBIND_ROW, DEPTH_REBIND_ROW.prerequisite,
+            |eval| self.take_stencil_rebind(eval, next),
+            || self.take_stencil_rebind(&mut Evaluation::<SealOff>::off(), next))?;
+        w::with_image_evaluation(diag, DEPTH_REBIND_ROW, DEPTH_REBIND_ROW.prerequisite,
+            |eval| self.take_depth_rebind(eval, next),
+            || self.take_depth_rebind(&mut Evaluation::<SealOff>::off(), next))
+    }
+
+    #[inline(always)]
+    fn check_stencil_rebind<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, next: Self)
+        -> Result<(), &'static str>
+    {
         match (self.stencil, next.stencil) {
             (Some(old), Some(new)) => {
-                old.check(DsPlane::Stencil, new, (0, 1), (0, old.layers.min(new.layers)))?;
+                if let Err(why) = old.check(DsPlane::Stencil, new, (0, 1), (0, old.layers.min(new.layers))) {
+                    return rdna::decide!(P, evaluation, "image.depth.rebind.stencil.changed", Err(why));
+                }
             }
-            (None, None) => {}
-            _ => return Err(name::TARGET_STENCIL_LAYOUT_CHANGED),
+            (None, None) => return rdna::decide!(P, evaluation, "image.depth.rebind.stencil.absent", Ok(())),
+            _ => return rdna::decide!(P, evaluation, "image.depth.rebind.stencil.unpaired", Err(name::TARGET_STENCIL_LAYOUT_CHANGED)),
         }
-        Ok(())
+        rdna::decide!(P, evaluation, "image.depth.rebind.stencil.match", Ok(()))
     }
 
-    fn check_depth_rebind(self, next: Self) -> Result<(), &'static str> {
-        self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers))).map(|_| ())
+    #[inline(always)]
+    fn check_depth_rebind<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, next: Self)
+        -> Result<(), &'static str>
+    {
+        match self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers))) {
+            Ok(_) => rdna::decide!(P, evaluation, "image.depth.rebind.depth.match", Ok(())),
+            Err(why) => rdna::decide!(P, evaluation, "image.depth.rebind.depth.changed", Err(why)),
+        }
     }
 
-    pub(super) fn observe_rebind<D: ImageDiagnostics>(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence, diagnostics: &D) {
-        for (plane, check) in [(DsPlane::Stencil, self.check_stencil_rebind(next)), (DsPlane::Depth, self.check_depth_rebind(next))] {
-            diagnostics.what_if(|v| v.result(w::DEPTH_REBIND, plane as u8, &check, None));
+    #[inline(always)]
+    pub(super) fn take_stencil_rebind<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, next: Self)
+        -> Result<(), &'static str>
+    {
+        let result = self.check_stencil_rebind(evaluation, next);
+        rdna::consume_decision!(P, evaluation, "image.depth.rebind.stencil.consume", result)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_depth_rebind<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, next: Self)
+        -> Result<(), &'static str>
+    {
+        let result = self.check_depth_rebind(evaluation, next);
+        rdna::consume_decision!(P, evaluation, "image.depth.rebind.depth.consume", result)
+    }
+
+    pub(super) fn observe_rebind<D: ImageDiagnostics>(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence, _diagnostics: &D) {
+        let stencil = self.check_stencil_rebind(&mut Evaluation::<SealOff>::off(), next);
+        let depth = self.check_depth_rebind(&mut Evaluation::<SealOff>::off(), next);
+        for check in [stencil, depth] {
             if let Err(name) = check {
                 evidence.failure(name);
             }
@@ -527,21 +724,57 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.resized(layers).map(Some)
     }
 
-    fn texture_plane_owner(&self, base: u64) -> Option<(DsPlane, u64)> {
+    #[inline(always)]
+    fn texture_plane_owner<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Option<(DsPlane, u64)> {
         if let Some(&owner) = self.depth_bindings.stencil_of.get(&base) {
-            Some((DsPlane::Stencil, owner))
+            rdna::decide!(P, evaluation, "image.depth.texture_plane.stencil", Some((DsPlane::Stencil, owner)))
         } else if self.active.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
-            Some((DsPlane::Depth, base))
+            rdna::decide!(P, evaluation, "image.depth.texture_plane.depth", Some((DsPlane::Depth, base)))
         } else {
-            None
+            rdna::decide!(P, evaluation, "image.depth.texture_plane.outside", None)
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn take_texture_owner<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Option<(DsPlane, u64)> {
+        let owner = self.texture_plane_owner(evaluation, base);
+        rdna::consume_decision!(P, evaluation, "image.depth.texture_plane.consume", owner)
+    }
+
+    #[inline(always)]
+    fn lookup_texture_plane<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        which: DsPlane, owner: u64,
+    ) -> Result<&Entry, &'static str> {
+        match self.active.surfaces.get(&owner) {
+            Some(entry) => rdna::decide!(P, evaluation, "image.depth.texture_held.present", Ok(entry)),
+            // The owner lookup and this access share the same immutable store.
+            // Preserve the refusal if an invalid incarnation reaches this read.
+            None => Err(which.layout_error()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn take_held_texture<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        which: DsPlane, owner: u64,
+    ) -> Result<&Entry, &'static str> {
+        let entry = self.lookup_texture_plane(evaluation, which, owner);
+        rdna::consume_decision!(P, evaluation, "image.depth.texture_held.consume", entry)
     }
 
     pub(super) fn preflight_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, uses: ImageUses) -> Result<Option<TextureSpec>, &'static str> {
         let base = Tsharp::decode(words).base;
-        let Some((which, owner)) = self.texture_plane_owner(base) else { return Ok(None); };
-        let e = self.active.surfaces.get(&owner).ok_or(which.layout_error())?;
-        if plain_stencil_conflict(which, e, words) {
+        let diag = &self.contents.ledger.diagnostics;
+        let owner = w::with_image_evaluation(diag, TEXTURE_PLANE, TEXTURE_PLANE.prerequisite,
+            |eval| self.take_texture_owner(eval, base),
+            || self.take_texture_owner(&mut Evaluation::<SealOff>::off(), base));
+        let Some((which, owner)) = owner else { return Ok(None); };
+        let e = w::with_image_evaluation(diag, TEXTURE_HELD, TEXTURE_HELD.prerequisite,
+            |eval| self.take_held_texture(eval, which, owner),
+            || self.take_held_texture(&mut Evaluation::<SealOff>::off(), which, owner))?;
+        let conflict = w::with_image_evaluation(diag, TEXTURE_COMPRESSION, TEXTURE_COMPRESSION.prerequisite,
+            |eval| take_stencil_conflict(eval, which, e, words),
+            || take_stencil_conflict(&mut Evaluation::<SealOff>::off(), which, e, words));
+        if conflict {
             return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
         }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
@@ -551,10 +784,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !self.facts(base).is_some_and(|f| reads_depth_plane(&f, &s)) {
                 return Ok(None);
             }
-            e.texture_plane_range(DsPlane::Depth, &s, write, e.native_only_depth_read(&s, write))?;
+            let native_only = e.native_only_depth_read(&s, write);
+            w::with_image_evaluation(diag, TEXTURE_DEPTH, TEXTURE_DEPTH.prerequisite,
+                |eval| e.take_texture_range(eval, which, &s, write, native_only),
+                || e.texture_plane_range(which, &s, write, native_only))?;
         } else {
-            e.check_texture_plane(which, &s, write)?;
-            e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
+            w::with_image_evaluation(diag, TEXTURE_STENCIL, TEXTURE_STENCIL.prerequisite,
+                |eval| e.take_texture_range(eval, which, &s, write, false),
+                || e.texture_plane_range(which, &s, write, false))?;
+            let levels = (s.base_level, s.view_levels);
+            let layers = (s.base_layer, s.view_layers);
+            w::with_image_evaluation(diag, TEXTURE_STENCIL_READ, TEXTURE_STENCIL_READ.prerequisite,
+                |eval| e.take_stencil_read(eval, arena, e.image, levels, layers),
+                || e.check_stencil_read(arena, e.image, levels, layers))?;
         }
         Ok(Some(s))
     }
@@ -562,7 +804,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>, evidence: &mut super::super::issue::allwhy::Evidence) {
         let base = Tsharp::decode(words).base;
         let visit = |part, outcome, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_PLANE, part, outcome, Some(base), reason));
-        let Some((which, owner)) = self.texture_plane_owner(base) else {
+        let Some((which, owner)) = self.texture_plane_owner(&mut Evaluation::<SealOff>::off(), base) else {
             visit(0, Outcome::NotApplicable("texture_is_not_a_tracked_db_plane"), None);
             return;
         };
@@ -587,20 +829,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         match which {
             DsPlane::Depth if self.facts(base).is_some_and(|f| reads_depth_plane(&f, s)) => {
                 let check = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write));
-                visit(3, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
                 if let Err(why) = check {
                     evidence.failure(why);
                 }
             }
             DsPlane::Stencil => match e.check_texture_plane(which, s, write) {
                 Err(why) => {
-                    visit(4, Outcome::Exact(false), Some(why));
                     visit(5, Outcome::Unresolved("proved_stencil_plane_view"), None);
                     evidence.failure(why);
                     evidence.unevaluated("texture_stencil_read:proved_plane_view");
                 }
                 Ok(()) => {
-                    visit(4, Outcome::Exact(true), None);
                     let check = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers));
                     visit(5, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
                     if let Err(why) = check {
@@ -651,8 +890,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD6.COMPRESSION_EN. A plain stencil plane
 // has no compressed metadata representation for that descriptor to name.
+#[inline(always)]
+fn decide_stencil_conflict<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    which: DsPlane, e: &Entry, words: &[u32; 8],
+) -> bool {
+    if which == DsPlane::Stencil && !e.stencil_tiled && words[6] & DCC_ENABLE != 0 {
+        return rdna::decide!(P, evaluation, "image.depth.texture_compression.conflict", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.texture_compression.compatible", false)
+}
+
+#[inline(always)]
+pub(super) fn take_stencil_conflict<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    which: DsPlane, e: &Entry, words: &[u32; 8],
+) -> bool {
+    let conflict = decide_stencil_conflict(evaluation, which, e, words);
+    rdna::consume_decision!(P, evaluation, "image.depth.texture_compression.consume", conflict)
+}
+
 fn plain_stencil_conflict(which: DsPlane, e: &Entry, words: &[u32; 8]) -> bool {
-    which == DsPlane::Stencil && !e.stencil_tiled && words[6] & DCC_ENABLE != 0
+    take_stencil_conflict(&mut Evaluation::<SealOff>::off(), which, e, words)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -835,18 +1092,60 @@ impl SavedDbTarget {
         }
         Ok(p)
     }
+    /// Diagnostic read of the same producer proof from a GimgRec header.
+    /// The byte count checks the packed record's identity only.
+    fn gimg_proof(self, which: DsPlane, record: &savefmt::GimgRec) -> Result<PlaneLayout, &'static str> {
+        let plane = self.layout.plane(which)?;
+        let target = self.spec;
+        let format = vk::Format::from_raw(record.vkformat);
+        let element = match (which, format) {
+            (DsPlane::Stencil, vk::Format::R8_UINT) => 1,
+            (DsPlane::Depth, vk::Format::R16_UNORM) if vkformat::depth_family(format).contains(&target.format) => 2,
+            (DsPlane::Depth, vk::Format::R32_SFLOAT) if vkformat::depth_family(format).contains(&target.format) => 4,
+            _ => return Err(which.layout_error()),
+        };
+        let packed = u64::from(record.width).checked_mul(u64::from(record.height))
+            .and_then(|size| size.checked_mul(u64::from(record.layers)))
+            .and_then(|size| size.checked_mul(element));
+        if (record.base, record.width, record.height, record.layers, record.levels, record.depth)
+            != (plane.base, target.width, target.height, target.layers, 1, 1)
+            || packed != Some(record.bytes)
+        {
+            return Err(which.layout_error());
+        }
+        Ok(plane)
+    }
+
 }
 
 pub(in crate::gpu::native_frame) fn saved_db_evidence(
     db: Option<Result<SavedDbTarget, &'static str>>, record: &SavedTexels,
+    producer: savefmt::SavedDbProducer, evidence: SavedPlaneLayouts,
+) -> SavedPlaneLayouts {
+    apply_saved_db_evidence(producer, evidence, |which| {
+        db.ok_or(which.producer_error())??.proof(which, record)
+    })
+}
+
+pub(in crate::gpu::native_frame) fn saved_gimg_db_evidence(
+    db: Option<Result<SavedDbTarget, &'static str>>, record: &savefmt::GimgRec,
+    producer: savefmt::SavedDbProducer, evidence: SavedPlaneLayouts,
+) -> SavedPlaneLayouts {
+    apply_saved_db_evidence(producer, evidence, |which| {
+        db.ok_or(which.producer_error())??.gimg_proof(which, record)
+    })
+}
+
+fn apply_saved_db_evidence(
     producer: savefmt::SavedDbProducer, mut evidence: SavedPlaneLayouts,
+    proof: impl FnOnce(DsPlane) -> Result<PlaneLayout, &'static str>,
 ) -> SavedPlaneLayouts {
     let which = match producer {
         savefmt::SavedDbProducer::Depth => DsPlane::Depth,
         savefmt::SavedDbProducer::Stencil => DsPlane::Stencil,
     };
-    let mut apply = || -> Result<(), &'static str> {
-        let p = db.ok_or(which.producer_error())??.proof(which, record)?;
+    let apply = || -> Result<(), &'static str> {
+        let p = proof(which)?;
         let meta = p.htile.zip(p.meta_range()).map(|(h, r)| (
             SavedStencilHtile { base: r.base, bytes: r.len, depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned },
             h.stencil,
@@ -984,12 +1283,27 @@ impl Entry {
     }
 
     pub(super) fn check_stencil_read(&self, arena: &dyn Arena, image: vk::Image, levels: (u32, u32), layers: (u32, u32)) -> Result<u64, &'static str> {
+        self.take_stencil_read(&mut Evaluation::<SealOff>::off(), arena, image, levels, layers)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_stencil_read<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, image: vk::Image, levels: (u32, u32), layers: (u32, u32),
+    ) -> Result<u64, &'static str> {
+        let base = self.decide_stencil_read(evaluation, arena, image, levels, layers);
+        rdna::consume_decision!(P, evaluation, "image.depth.texture_stencil_read.consume", base)
+    }
+
+    #[inline(always)]
+    fn decide_stencil_read<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, image: vk::Image, levels: (u32, u32), layers: (u32, u32),
+    ) -> Result<u64, &'static str> {
         let plane = self.checked_plane(DsPlane::Stencil, image, levels, layers)?;
         let r = plane.range();
         if let Some(why) = stencil_plane_refusal(arena.gpu_written(r), plane.is_plain() && self.stencil_absorbed) {
-            return Err(why);
+            return rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.dirty", Err(why));
         }
-        Ok(r.base)
+        rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.proved", Ok(r.base))
     }
 
     pub(super) fn check_texture_plane(&self, plane: DsPlane, s: &TextureSpec, write: bool) -> Result<(), &'static str> {
@@ -1003,7 +1317,25 @@ impl Entry {
     }
 
     fn texture_plane_range(&self, plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool) -> Result<GuestRange, &'static str> {
-        let p = self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers))?;
+        self.take_texture_range(&mut Evaluation::<SealOff>::off(), plane, s, write, native_only)
+    }
+
+    #[inline(always)]
+    pub(super) fn take_texture_range<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool,
+    ) -> Result<GuestRange, &'static str> {
+        let range = self.decide_texture_range(evaluation, plane, s, write, native_only);
+        rdna::consume_decision!(P, evaluation, "image.depth.texture_range.consume", range)
+    }
+
+    #[inline(always)]
+    fn decide_texture_range<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool,
+    ) -> Result<GuestRange, &'static str> {
+        let p = match self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers)) {
+            Ok(plane) => plane,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.held", Err(why)),
+        };
         let allowed = match plane {
             DsPlane::Depth => matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::D2Msaa | Dim::D2MsaaArray)
                 || (self.made == Made::Texture && matches!(s.dim, Dim::Cube | Dim::CubeArray)),
@@ -1012,14 +1344,17 @@ impl Entry {
         };
         let compressed_view = tsharp::guest_compression_enabled(&s.t.raw);
         if plane == DsPlane::Stencil && p.is_plain() && compressed_view {
-            return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
+            return rdna::decide!(P, evaluation, "image.depth.texture_range.plain_stencil", Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
         }
         if !allowed || (plane == DsPlane::Depth && !vkformat::depth_family(s.format).contains(&self.format)) {
-            return Err(name::SURFACE_ALIAS);
+            return rdna::decide!(P, evaluation, "image.depth.texture_range.alias", Err(name::SURFACE_ALIAS));
         }
         // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD3/4: SW_MODE addresses memory,
         // and DST_SEL independently maps the components of an accessible texel.
-        let layout = s.layout.as_ref().map_err(|r| r.name())?;
+        let layout = match &s.layout {
+            Ok(layout) => layout,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.layout", Err(why.name())),
+        };
         let mut ask = PlaneLayout::from_native(s.t.base, s.desc, layout, s.samples);
         match (p.htile, compressed_view) {
             (None, false) => {}
@@ -1034,17 +1369,23 @@ impl Entry {
                 let base = (u64::from(words[6] >> 24) << 8) | (u64::from(words[7]) << 16);
                 let pipe_aligned = words[6] & (1 << 19) != 0;
                 if (base, pipe_aligned) != (meta.base, meta.pipe_aligned) || p.samples != 1 || words[6] & (1 << 20) != 0 {
-                    return Err(plane.storage_error());
+                    return rdna::decide!(P, evaluation, "image.depth.texture_range.metadata", Err(plane.storage_error()));
                 }
                 ask.htile = Some(meta);
             }
-            _ => return Err(plane.storage_error()),
+            _ => return rdna::decide!(P, evaluation, "image.depth.texture_range.storage", Err(plane.storage_error())),
         }
         let candidate = if !native_only && plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
-            self.depth_layout.ok_or(plane.layout_error())?.resized(ask.layers)?.depth
+            match self.depth_layout.ok_or(plane.layout_error()).and_then(|layout| layout.resized(ask.layers)) {
+                Ok(layout) => layout.depth,
+                Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.growth", Err(why)),
+            }
         } else {
             p
         };
-        candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))
+        match candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers)) {
+            Ok(range) => rdna::decide!(P, evaluation, "image.depth.texture_range.matched", Ok(range)),
+            Err(why) => rdna::decide!(P, evaluation, "image.depth.texture_range.mismatch", Err(why)),
+        }
     }
 }

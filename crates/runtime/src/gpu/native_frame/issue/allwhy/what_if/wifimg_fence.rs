@@ -21,7 +21,7 @@ rules! {
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
     CARRY_UNITS: "image.sparse.carry_units", "sparse::make::carry_units and State::carry";
     DEPTH_FEED: "image.sparse.register_depth_feed", "sparse::feed::register_depth and DepthLayout";
-    REPLAY_BACKING: "image.sparse.replay_backing", "mem::check_direct_backing, MemState::direct_lifetime and savefmt::MapsMeta.gen0";
+    REPLAY_BACKING: "image.sparse.replay_backing", "mem::resolve_direct_backing, MemState::direct_lifetime and savefmt::MapsMeta.gen0";
     REPLAY_ALIAS: "image.sparse.replay_alias", "mem::direct_physical_alias as used by MemState::map";
     REPLAY_RESIDENCY: "image.sparse.replay_residency", "mem::unmapped_runs and sparse::units::state_of";
     REPLAY_DENSE: "image.sparse.replay_dense_layer", "dense::layer_action and saved frame-start residency";
@@ -88,15 +88,9 @@ impl MapCase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MapBranch {
-    Direct, BackingRefused, AliasClear, AliasOverlap, UnitCoherent, UnitCut, DenseStable, DenseChanged,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct MapDecision {
     rule: Rule,
-    branch: MapBranch,
     pass: bool,
     case: MapCase,
 }
@@ -111,7 +105,7 @@ pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck) -> MapDeci
     use crate::mem::{DirectBackingRefusal as Refusal, VmaKind};
     let case = match check.result() {
         Ok(_) => {
-            return MapDecision { rule: REPLAY_BACKING, branch: MapBranch::Direct, pass: true, case: MapCase::Direct };
+            return MapDecision { rule: REPLAY_BACKING, pass: true, case: MapCase::Direct };
         }
         Err(Refusal::Unmapped) => MapCase::Unmapped,
         Err(Refusal::Inaccessible) => MapCase::Inaccessible,
@@ -125,22 +119,22 @@ pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck) -> MapDeci
         Err(Refusal::Discontinuous) => MapCase::Discontinuous,
         Err(Refusal::AllocationLifetime) => MapCase::AllocationLifetime,
     };
-    MapDecision { rule: REPLAY_BACKING, branch: MapBranch::BackingRefused, pass: false, case }
+    MapDecision { rule: REPLAY_BACKING, pass: false, case }
 }
 
 pub(crate) fn alias_decision(check: crate::mem::DirectPhysicalAlias<()>) -> MapDecision {
     if check.existing().is_some() {
-        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasOverlap, pass: false, case: MapCase::Aliased }
+        MapDecision { rule: REPLAY_ALIAS, pass: false, case: MapCase::Aliased }
     } else {
-        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasClear, pass: true, case: MapCase::Disjoint }
+        MapDecision { rule: REPLAY_ALIAS, pass: true, case: MapCase::Disjoint }
     }
 }
 
 pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> MapDecision {
     use crate::gpu::native_frame::images::sparse::{Residency, units::state_of};
     match state_of(nonres, 0, ranges) {
-        None => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCut, pass: false, case: MapCase::Mixed },
-        Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCoherent, pass: true,
+        None => MapDecision { rule: REPLAY_RESIDENCY, pass: false, case: MapCase::Mixed },
+        Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, pass: true,
             case: if residency == Residency::Resident { MapCase::Resident } else { MapCase::NonResident } },
     }
 }
@@ -148,11 +142,11 @@ pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> 
 pub(crate) fn replay_dense(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> MapDecision {
     use crate::gpu::native_frame::images::sparse::dense::{Action, layer_action};
     let case = match layer_action(was, now, range) {
-        None => return MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseStable, pass: true, case: MapCase::DenseKept },
+        None => return MapDecision { rule: REPLAY_DENSE, pass: true, case: MapCase::DenseKept },
         Some(Action::Zero) => MapCase::DenseZeroed,
         Some(Action::Refill) => MapCase::DenseRefilled,
     };
-    MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseChanged, pass: false, case }
+    MapDecision { rule: REPLAY_DENSE, pass: false, case }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -255,23 +249,28 @@ impl Domain {
     }
 }
 
-/// Only the shared predicate can construct the certificate stored on a visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, Option<(MapBranch, bool)>);
+enum NativeKind {
+    Predicate,
+    ShadowEstimate,
+    ShadowDomain,
+}
+
+/// Captures provenance independently of the outcome printed for this visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, NativeKind);
 
 impl NativePredicate {
     pub(in crate::gpu::native_frame::issue::allwhy::what_if) fn branch_suffix(self) -> &'static str {
         match self.1 {
-            Some((MapBranch::Direct, true)) => " native_branch=direct_backing native_outcome=pass",
-            Some((MapBranch::BackingRefused, false)) => " native_branch=backing_refused native_outcome=fail",
-            Some((MapBranch::AliasClear, true)) => " native_branch=disjoint_backings native_outcome=pass",
-            Some((MapBranch::AliasOverlap, false)) => " native_branch=overlapping_backings native_outcome=fail",
-            Some((MapBranch::UnitCoherent, true)) => " native_branch=coherent_unit native_outcome=pass",
-            Some((MapBranch::UnitCut, false)) => " native_branch=cut_unit native_outcome=fail",
-            Some((MapBranch::DenseStable, true)) => " native_branch=dense_layer_unchanged native_outcome=pass",
-            Some((MapBranch::DenseChanged, false)) => " native_branch=dense_layer_changed native_outcome=fail",
+            NativeKind::ShadowDomain => " native_kind=shadow_domain",
+            NativeKind::ShadowEstimate => " native_kind=shadow_estimate",
             _ => "",
         }
+    }
+
+    pub(super) fn is_decision(self) -> bool {
+        self.1 == NativeKind::Predicate
     }
 }
 
@@ -383,15 +382,16 @@ impl Predicate {
         use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
         // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
         // All other predicate results must belong to their declared rule.
-        let branch = match self {
-            Self::ReplayDecision(decision) => Some((decision.branch, decision.pass)),
-            _ => None,
-        };
-        let native = match self {
+        let native_kind = match self {
             Self::Missing(_) | Self::Outside(_) => None,
-            Self::ReplayDomain(declared, _) if declared != rule || self.rule() != Some(rule) => None,
-            _ => self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule, branch)),
+            Self::ReplayDecision(_) => Some(NativeKind::ShadowEstimate),
+            Self::ReplayDomain(declared, _) if declared != rule => None,
+            Self::ReplayDomain(_, _) | Self::Domain(_) | Self::StencilModes(_) => Some(NativeKind::ShadowDomain),
+            _ => Some(NativeKind::Predicate),
         };
+        let native = native_kind
+            .filter(|_| self.rule().is_none_or(|expected| expected == rule))
+            .map(|kind| NativePredicate(rule, kind));
         let mut reason = reason;
         let outcome = match self {
             Self::Missing(input) => Outcome::Unresolved(input),
@@ -443,6 +443,13 @@ impl Predicate {
             Self::ReplayDecision(decision) => Outcome::Exact(decision.pass),
             Self::ReplayDomain(_, domain) => Outcome::ImageFenceDomain(Domain::MapResults(domain)),
         };
+        let native = native.map(|marker| {
+            if matches!(outcome, Outcome::ImageFenceDomain(_) | Outcome::Finite { .. }) {
+                NativePredicate(marker.0, NativeKind::ShadowDomain)
+            } else {
+                marker
+            }
+        });
         super::Visit { origin, rule, part, outcome, value, reason, predicate: None, native }
     }
 }
@@ -508,6 +515,11 @@ impl Witnesses {
     }
 
     fn record_visits(&mut self, rule: Rule, visits: &[super::Visit]) {
+        // Refill estimates cannot establish the command-time writer identity.
+        // The shared seal audit owns these obligations.
+        if matches!(rule, REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC) {
+            return;
+        }
         let record = self.0.entry(rule.id).or_default();
         for visit in visits.iter().filter(|visit| visit.rule == rule) {
             if matches!(visit.outcome, Outcome::Unresolved(_) | Outcome::NotApplicable(_)) {
@@ -519,26 +531,14 @@ impl Witnesses {
                 Outcome::Assumed { pass, .. } => ('P', pass),
                 Outcome::ImageFenceTainted { pass, .. } => ('T', pass),
                 Outcome::ImageFenceDomain(_) | Outcome::Finite { .. } => {
+                    assert_eq!(visit.native.unwrap().1, NativeKind::ShadowDomain);
                     record.modes.insert('V');
                     continue;
                 }
                 _ => continue,
             };
-            let expected_branch = match (rule, pass) {
-                (REPLAY_BACKING, true) => Some(MapBranch::Direct),
-                (REPLAY_BACKING, false) => Some(MapBranch::BackingRefused),
-                (REPLAY_ALIAS, true) => Some(MapBranch::AliasClear),
-                (REPLAY_ALIAS, false) => Some(MapBranch::AliasOverlap),
-                (REPLAY_RESIDENCY, true) => Some(MapBranch::UnitCoherent),
-                (REPLAY_RESIDENCY, false) => Some(MapBranch::UnitCut),
-                (REPLAY_DENSE, true) => Some(MapBranch::DenseStable),
-                (REPLAY_DENSE, false) => Some(MapBranch::DenseChanged),
-                _ => None,
-            };
-            if let Some(branch) = expected_branch {
-                assert_eq!(visit.native.and_then(|marker| marker.1), Some((branch, pass)),
-                    "{}: witness did not reach the deciding branch", rule.id);
-            }
+            assert_eq!(visit.native.unwrap().1, NativeKind::Predicate,
+                "{}: witness did not reach the deciding branch", rule.id);
             record.modes.insert(mode);
             record.cases.insert((mode, pass));
         }
@@ -565,6 +565,40 @@ fn witness_rejects_outcomes_from_another_rule() {
 
 #[cfg(test)]
 #[test]
+#[should_panic(expected = "witness did not reach the deciding branch")]
+fn witness_rejects_a_branch_name_assigned_after_the_memory_check() {
+    let check = crate::mem::direct_physical_alias(
+        [(0, 8)].into_iter(),
+        || [((), (8, 16))].into_iter(),
+    );
+    let mut visits = Visits::default();
+    visits.native_check(REPLAY_ALIAS, 0, Predicate::ReplayDecision(alias_decision(check)),
+        None, Some("disjoint_backings"));
+    Witnesses::default().record(REPLAY_ALIAS, &visits);
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_memory_partitions_count_as_domain_evaluations_only() {
+    let check = crate::mem::direct_physical_alias(
+        [(0, 8)].into_iter(),
+        || [((), (8, 16))].into_iter(),
+    );
+    let mut checks = MapChecks::default();
+    checks.add(alias_decision(check));
+    let mut visits = Visits::default();
+    visits.native_check(REPLAY_ALIAS, 0, Predicate::ReplayDomain(REPLAY_ALIAS, checks), None, None);
+    let marker = visits.items[0].native.unwrap();
+    assert_eq!(marker.1, NativeKind::ShadowDomain);
+    let mut witnesses = Witnesses::default();
+    witnesses.record(REPLAY_ALIAS, &visits);
+    let record = &witnesses.0[REPLAY_ALIAS.id];
+    assert!(record.modes.contains(&'V'));
+    assert!(record.cases.is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn wifimg_fence_witness_audit() {
     use crate::gpu::native_frame::{images, prtpics, resolve, ring};
     let mut witnesses = Witnesses::default();
@@ -573,8 +607,11 @@ fn wifimg_fence_witness_audit() {
     prtpics::descriptor::tests::wifimg_fence_wait_and_overflow_witnesses(&mut witnesses);
     images::wifimg_fence_witnesses(&mut witnesses);
 
-    let owned: std::collections::BTreeSet<_> = OWNED.iter().map(|rule| rule.id).collect();
-    assert_eq!(owned.len(), 32);
+    let owned: std::collections::BTreeSet<_> = OWNED.iter().copied()
+        .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE
+            | REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC))
+        .map(|rule| rule.id).collect();
+    assert_eq!(owned.len(), 25);
     let mut missing = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for line in super::CATALOGUE.lines().skip(1) {

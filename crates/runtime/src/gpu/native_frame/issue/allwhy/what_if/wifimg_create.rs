@@ -26,29 +26,10 @@ impl From<RestoreProof> for Predicate {
     fn from(_: RestoreProof) -> Self { Self(Producer::Restore) }
 }
 
-#[cfg_attr(test, track_caller)]
-pub(crate) fn native(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, part: u8, outcome: Outcome,
+pub(crate) fn native(v: &mut Visits, _proof: impl Into<Predicate>, rule: Rule, part: u8, outcome: Outcome,
     value: Option<u64>, reason: Option<&'static str>,
 ) {
-    let predicate = proof.into();
-    #[cfg(test)]
-    {
-        let source = match predicate.0 {
-            Producer::Create => CreateProof::SOURCE,
-            Producer::Placement => PlacementProof::SOURCE,
-            Producer::Restore => RestoreProof::SOURCE,
-        };
-        // Protect the audit even when a fixture is a Rust child module with
-        // access to its parent's private token constructor.
-        if std::panic::Location::caller().file() != source {
-            v.check(rule, part, outcome, value, reason);
-            return;
-        }
-    }
-    v.items.push(super::Visit {
-        origin: v.owner.map_or(super::Origin::Frame, super::Origin::Command),
-        rule, part, outcome, value, reason, predicate: Some(predicate), native: None,
-    });
+    v.image_shadow(rule, part, outcome, value, reason);
 }
 
 /// This cache belongs to a single diagnostic image store on the selected
@@ -316,6 +297,7 @@ pub(crate) fn assert_attempt<D: crate::gpu::native_frame::images::ImageDiagnosti
 #[cfg(test)]
 pub(crate) struct Witnesses {
     visits: Visits,
+    sealed: Vec<rdna::seal::WitnessBatch>,
     residuals: std::collections::BTreeMap<Rule, &'static str>,
 }
 
@@ -331,10 +313,14 @@ fn observed_pass(mode: &str, outcome: Outcome) -> Option<bool> {
 
 #[cfg(test)]
 impl Witnesses {
-    fn new() -> Self { Self { visits: Visits::default(), residuals: Default::default() } }
+    fn new() -> Self { Self { visits: Visits::default(), sealed: Vec::new(), residuals: Default::default() } }
 
     pub(crate) fn producer<D: crate::gpu::native_frame::images::ImageDiagnostics>(&mut self, diagnostics: &D) {
-        diagnostics.what_if(|v| self.visits.items.append(&mut v.items));
+        diagnostics.what_if(|v| {
+            self.visits.items.append(&mut v.items);
+            let sealed = v.take_sealed();
+            if sealed.events().count() != 0 { self.sealed.push(sealed); }
+        });
     }
 
     pub(crate) fn residual(&mut self, rule: Rule, missing: &'static str) {
@@ -369,22 +355,6 @@ fn wifimg_create_catalogue_rejects_unmarked_pass_and_fail() {
 #[cfg(test)]
 #[test]
 fn wifimg_create_catalogue_witness_audit() {
-    let owned = [
-        FORMAT_OFFER, CUBE_EXTENT_SELECTOR, CUBE_OFFER_CACHE, MSAA_OFFER_CACHE, MUTABLE_FORMAT_LIST,
-        SHARING_FAMILIES, MEMORY_REQUIREMENTS, DEVICE_LOCAL_TYPE, DEDICATED_ROUTE, DEDICATED_BUDGET,
-        DEDICATED_ALLOCATION, REUSE_BLOCK, POOL_BUDGET, ALLOCATE_BLOCK, TRY_MINIMUM_BLOCK, FREE_TOTAL,
-        ALIGN_OVERFLOW, EXTENT_OVERFLOW, RETAINED_PREFIX, RETAINED_SUFFIX, D32_DEVICE_RANGE,
-        DEVICE_SOURCE_ROUTE, OUTSIDE_MIPS, PARTIAL_VALUE_EXCLUSIONS, START_PATTERN, CLEAR_QUEUE,
-        COLOR_PATTERN_VALUE, COMPRESSED_PATTERN, STAGE_ALLOCATION, DEVICE_STAGING_COPY, MSAA_START_HOLE,
-        MSAA_VOIDED_SOURCE, MSAA_DEVICE_SOURCE, MSAA_HOST_STAGING, MSAA_PATTERN, PLANE_RANGE,
-        DEPTH_PATTERN, METADATA_ROUTE, METADATA_RECT_SOURCE, RAW_SOURCE_CHECK, STAGED_WORD_GEOMETRY,
-        RAW_SIZE_OR_ALLOC, DEPTH_CONTENTS_MUTATION, COMPUTE_QUEUE, DEVICE_BUFFER_ALLOCATION,
-        SOURCE_ADDRESS, CMD_STATE, DETILE_RECORD, RECORD_DEVICE_DRAWS, NO_JOBS, GRAPHICS_QUEUE,
-        HELD_SAMPLE_PIPELINE, HELD_IMAGE, SAMPLE_OFFSETS, DEPTH_READABLE_BYTES, MSAA_STAGE, UINT_SCRATCH,
-        RECORD_HELD_SAMPLES,
-    ];
-    let declared: std::collections::BTreeSet<_> = owned.iter().map(|rule| rule.id).collect();
-    assert_eq!(declared.len(), 58);
     let mut witnesses = Witnesses::new();
     let _device = crate::mem::test_state::DEVICE.lock();
     if let Err(why) = crate::gpu::vk::init() {
@@ -392,49 +362,20 @@ fn wifimg_create_catalogue_witness_audit() {
     }
     crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
     crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
-    let mut missing = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for row in super::CATALOGUE.lines().skip(1) {
-        let columns: Vec<_> = row.split('\t').collect();
-        let [owner, id, parts, _, mode, authority] = columns.as_slice() else {
-            panic!("malformed catalogue row {row}");
-        };
-        let Some(&rule) = owned.iter().find(|rule| &rule.id == id) else { continue };
-        assert!(seen.insert(*id), "duplicate owned check {id}");
-        let expected = if owner.starts_with("images/create.rs::") { Predicate(Producer::Create) }
-            else if owner.starts_with("images/memplace.rs::") { Predicate(Producer::Placement) }
-            else if owner.starts_with("images/depth_restore.rs::") { Predicate(Producer::Restore) }
-            else {
-                missing.push(format!("{id}: unexpected owner {owner}"));
-                continue;
-            };
-        if authority.is_empty() || rule.source.is_empty() {
-            missing.push(format!("{id}: missing primary source"));
-        }
-        if witnesses.visits.items.iter().any(|v| v.rule == rule && observed_pass(mode, v.outcome).is_some()
-            && v.predicate != Some(expected)) {
-            missing.push(format!("{id}: decisive visit without the owner's native predicate"));
-        }
-        let mut covered = true;
-        for part in parts.split('|').map(|p| p.parse::<u8>().unwrap()) {
-            let at = witnesses.sides(rule, mode, expected, Some(part));
-            // On a 64-bit host every u64 length converts to usize. The
-            // following reserve predicate is still tested on both sides.
-            let required = if rule == RAW_SIZE_OR_ALLOC && part == 0 && usize::BITS == u64::BITS {
-                [false, true]
-            } else {
-                [true, true]
-            };
-            covered &= at == required;
-        }
-        if covered && witnesses.sides(rule, mode, expected, None) == [true, true] {
-            println!("WIFIMG5A_ROW\t{id}\thandled\t{id}");
-        } else if let Some(reason) = witnesses.residuals.get(&rule) {
-            println!("WIFIMG5A_ROW\t{id}\trefused\t{reason}");
-        } else {
-            missing.push(format!("{id}: missing {mode} native predicate pass/fail or part witness"));
-        }
-    }
-    missing.extend(declared.difference(&seen).map(|id| format!("{id}: absent from catalogue")));
+    let sealed_rows = super::STAGING_FIXTURE_ROWS;
+    let catalogue = crate::seal_audit::catalogues::Catalogue::in_tree(crate::seal_audit::catalogues::runtime_path(), "wifimg").unwrap();
+    let rows = catalogue.catalogue_rows().unwrap();
+    let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|e| sealed_rows.contains(&e.row)).collect();
+    assert_eq!(rows.iter().filter(|r| sealed_rows.contains(&r.key)).count(), sealed_rows.len());
+    assert_eq!(entries.len(), 2 * sealed_rows.len());
+    let sealed_audit = crate::seal_audit::verify(rows, &entries, &witnesses.sealed,
+        crate::seal_audit::AuditMode::UNIT, &crate::seal_audit::Proofs::default()).unwrap();
+    // The fixtures also exercise other images and restore paths. Keep their
+    // events keyed to their own catalogue rows. Enforce this fixture's original
+    // obligations here and let the shared audit judge the rest.
+    let missing: Vec<_> = sealed_audit.missing().iter().filter(|line| {
+        sealed_rows.iter().any(|row| line.starts_with(&format!(
+            "wifimg | {} | {} | part={} | prerequisite={} |", row.owner, row.check, row.part, row.prerequisite)))
+    }).cloned().collect();
     assert!(missing.is_empty(), "image stand-in witness audit:\n{}", missing.join("\n"));
 }

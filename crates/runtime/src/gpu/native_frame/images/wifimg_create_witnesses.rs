@@ -249,7 +249,31 @@ fn shared_predicates(witness: &mut wi::Witnesses) {
 fn device_witnesses(witness: &mut wi::Witnesses) {
     let mut holes = HoleList::default();
     let mut rec = recorder();
-    let make = || NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    let make = || {
+        let images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        images.contents.ledger.diagnostics.what_if(w::Visits::staging_fixture);
+        images
+    };
+    let spec = createinfo::CreateSpec {
+        flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D,
+        format: COLOR, extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
+        mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL, usage: vk::ImageUsageFlags::TRANSFER_DST,
+        initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
+    };
+    for (fault, expected) in [(Call::CreateImage, CreateStage::Image), (Call::BindImageMemory, CreateStage::Bind)] {
+        let mut images = make();
+        let mut failed = Vec::new();
+        let outcome = with_failures(&[fault], || images.make_image_with(&spec, None, &None, |_, stage, image| {
+            failed.push((stage, image));
+        }));
+        assert_eq!(outcome, Err(name::IMAGE_CREATE));
+        let [(stage, image)] = failed.as_slice() else { panic!("expected one failure, got {failed:?}") };
+        assert_eq!(*stage, expected);
+        assert_eq!(*image == vk::Image::null(), expected == CreateStage::Image);
+        assert_eq!(images.active.placer.placed_of(&[*image]), [None]);
+        witness.producer(&images.contents.ledger.diagnostics);
+    }
     let layout_plan = color_plan(27, 1);
     let len = layout_plan.layout.as_ref().unwrap().slice_size;
     let host = OneRun { base: BASE, bytes: vec![0; len as usize], save_holes: Vec::new() };
@@ -339,6 +363,7 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
 
 fn host_staging_failure(witness: &mut wi::Witnesses, plan: Plan, host: &OneRun, rule: w::Rule, usage: vk::BufferUsageFlags) {
     let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    images.contents.ledger.diagnostics.what_if(w::Visits::staging_fixture);
     let mut rec = recorder();
     let mut holes = HoleList::default();
     let result = with_failures(&[Call::HostBuffer(usage)], || {

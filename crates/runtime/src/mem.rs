@@ -135,41 +135,75 @@ impl DirectBackingCheck {
     pub(crate) fn result(self) -> Result<DirectBacking, DirectBackingRefusal> { self.0 }
 }
 
-#[inline]
-pub(crate) fn check_direct_backing(
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
+
+#[inline(always)]
+pub(crate) fn check_direct_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: u64,
+    end: u64,
+    mapping_at: impl FnMut(u64) -> Option<BackingMapping>,
+    lifetime_at: impl FnOnce(u64, u64) -> Option<(u64, u64)>,
+    adopt: impl FnOnce(&DirectBackingCheck) -> bool,
+) -> DirectBackingCheck {
+    let check = resolve_direct_backing(evaluation, start, end, mapping_at, lifetime_at);
+    if adopt(&check) {
+        return rdna::consume_decision!(P, evaluation, "image.map.backing.consume", check);
+    }
+    check
+}
+
+#[inline(always)]
+fn resolve_direct_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
     start: u64,
     end: u64,
     mut mapping_at: impl FnMut(u64) -> Option<BackingMapping>,
     lifetime_at: impl FnOnce(u64, u64) -> Option<(u64, u64)>,
 ) -> DirectBackingCheck {
     use DirectBackingRefusal as Refusal;
-    DirectBackingCheck((|| {
-        let len = end.checked_sub(start).filter(|&len| len != 0).ok_or(Refusal::EmptyRange)?;
-        let mut at = start;
-        let mut physical: Option<u64> = None;
-        while at < end {
-            let row = mapping_at(at).filter(|row| row.end > at).ok_or(Refusal::Unmapped)?;
-            if row.kind != VmaKind::Direct {
-                return Err(Refusal::OtherKind(row.kind));
-            }
-            if row.prot == 0 {
-                return Err(Refusal::Inaccessible);
-            }
-            let offset = row.physical.ok_or(Refusal::Overflow)?;
-            if let Some(base) = physical {
-                if offset != base.checked_add(at - start).ok_or(Refusal::Overflow)? {
-                    return Err(Refusal::Discontinuous);
-                }
-            } else {
-                physical = Some(offset);
-            }
-            at = row.end;
+    let Some(len) = end.checked_sub(start).filter(|&len| len != 0) else {
+        return rdna::decide!(P, evaluation, "image.map.backing.empty", DirectBackingCheck(Err(Refusal::EmptyRange)));
+    };
+    let mut at = start;
+    let mut physical: Option<u64> = None;
+    while at < end {
+        let Some(row) = mapping_at(at).filter(|row| row.end > at) else {
+            return rdna::decide!(P, evaluation, "image.map.backing.unmapped", DirectBackingCheck(Err(Refusal::Unmapped)));
+        };
+        if row.kind != VmaKind::Direct {
+            return rdna::decide!(P, evaluation, "image.map.backing.other_kind", DirectBackingCheck(Err(Refusal::OtherKind(row.kind))));
         }
-        let physical = physical.ok_or(Refusal::Unmapped)?;
-        let physical_end = physical.checked_add(len).ok_or(Refusal::Overflow)?;
-        let (lifetime, exposure) = lifetime_at(physical, physical_end).ok_or(Refusal::AllocationLifetime)?;
-        Ok(DirectBacking { physical, len, lifetime, exposure })
-    })())
+        if row.prot == 0 {
+            return rdna::decide!(P, evaluation, "image.map.backing.inaccessible", DirectBackingCheck(Err(Refusal::Inaccessible)));
+        }
+        let Some(offset) = row.physical else {
+            return rdna::decide!(P, evaluation, "image.map.backing.missing_offset", DirectBackingCheck(Err(Refusal::Overflow)));
+        };
+        if let Some(base) = physical {
+            let Some(expected) = base.checked_add(at - start) else {
+                return rdna::decide!(P, evaluation, "image.map.backing.offset_overflow", DirectBackingCheck(Err(Refusal::Overflow)));
+            };
+            if offset != expected {
+                return rdna::decide!(P, evaluation, "image.map.backing.discontinuous", DirectBackingCheck(Err(Refusal::Discontinuous)));
+            }
+        } else {
+            physical = Some(offset);
+        }
+        at = row.end;
+    }
+    let Some(physical) = physical else {
+        // A nonempty range enters the loop. Every iteration that advances
+        // `at` has already assigned or verified the physical base.
+        return DirectBackingCheck(Err(Refusal::Unmapped));
+    };
+    let Some(physical_end) = physical.checked_add(len) else {
+        return rdna::decide!(P, evaluation, "image.map.backing.end_overflow", DirectBackingCheck(Err(Refusal::Overflow)));
+    };
+    let Some((lifetime, exposure)) = lifetime_at(physical, physical_end) else {
+        return rdna::decide!(P, evaluation, "image.map.backing.allocation_lifetime", DirectBackingCheck(Err(Refusal::AllocationLifetime)));
+    };
+    rdna::decide!(P, evaluation, "image.map.backing.direct", DirectBackingCheck(Ok(DirectBacking { physical, len, lifetime, exposure })))
 }
 
 /// A direct map exposes an existing writer if any existing direct physical
@@ -181,16 +215,38 @@ impl<T> DirectPhysicalAlias<T> {
     pub(crate) fn existing(self) -> Option<T> { self.0 }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn direct_physical_alias<T, I: Iterator<Item = (T, (u64, u64))>>(
-    mut ranges: impl Iterator<Item = (u64, u64)>,
+    ranges: impl Iterator<Item = (u64, u64)>,
+    direct: impl FnMut() -> I,
+) -> DirectPhysicalAlias<T> {
+    check_direct_physical_alias(&mut Evaluation::<Off>::off(), ranges, direct)
+}
+
+#[inline(always)]
+pub(crate) fn check_direct_physical_alias<P: EvaluationPolicy, T, I: Iterator<Item = (T, (u64, u64))>>(
+    evaluation: &mut Evaluation<'_, P>,
+    ranges: impl Iterator<Item = (u64, u64)>,
+    direct: impl FnMut() -> I,
+) -> DirectPhysicalAlias<T> {
+    let check = find_direct_physical_alias(evaluation, ranges, direct);
+    rdna::consume_decision!(P, evaluation, "image.map.alias.consume", check)
+}
+
+#[inline(always)]
+fn find_direct_physical_alias<P: EvaluationPolicy, T, I: Iterator<Item = (T, (u64, u64))>>(
+    evaluation: &mut Evaluation<'_, P>,
+    ranges: impl Iterator<Item = (u64, u64)>,
     mut direct: impl FnMut() -> I,
 ) -> DirectPhysicalAlias<T> {
-    DirectPhysicalAlias(ranges.find_map(|(lo, hi)| {
-        direct().find_map(|(identity, (other_lo, other_hi))| {
-            (lo < other_hi && other_lo < hi).then_some(identity)
-        })
-    }))
+    for (lo, hi) in ranges {
+        for (identity, (other_lo, other_hi)) in direct() {
+            if lo < other_hi && other_lo < hi {
+                return rdna::decide!(P, evaluation, "image.map.alias.overlap", DirectPhysicalAlias(Some(identity)));
+            }
+        }
+    }
+    rdna::decide!(P, evaluation, "image.map.alias.disjoint", DirectPhysicalAlias(None))
 }
 
 /// Direct memory visible at a guest interval while the map generation is stable.
@@ -5200,8 +5256,18 @@ impl MemState {
         Some((id, exposure, protected))
     }
 
-    pub(crate) fn direct_backing_check(&self, start: u64, end: u64) -> DirectBackingCheck {
-        check_direct_backing(start, end, |at| {
+    fn direct_backing_check(&self, start: u64, end: u64) -> DirectBackingCheck {
+        self.direct_backing_with(&mut Evaluation::<Off>::off(), start, end)
+    }
+
+    #[inline(always)]
+    pub(crate) fn direct_backing_with<P: EvaluationPolicy>(
+        &self,
+        evaluation: &mut Evaluation<'_, P>,
+        start: u64,
+        end: u64,
+    ) -> DirectBackingCheck {
+        check_direct_backing(evaluation, start, end, |at| {
             let v = self.find(at)?;
             Some(BackingMapping {
                 kind: v.kind,
@@ -5211,7 +5277,7 @@ impl MemState {
             })
         }, |physical, physical_end| {
             self.direct_lifetime_until(physical, physical_end).map(|(lifetime, exposure, _)| (lifetime, exposure))
-        })
+        }, |_| true)
     }
 
     fn direct_backing(&self, start: u64, end: u64) -> Option<DirectBacking> {

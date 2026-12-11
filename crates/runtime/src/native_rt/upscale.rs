@@ -201,9 +201,9 @@ pub static AB_FSR_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// embers (run -010504, docs/NATIVE-TRIED.md).
 const MASK_WEIGHTS: [f32; 5] = [4.0, 0.0, 1.0, 1.0, 0.9];
 
-/// `native set updump 1` (diagnosis): the next evaluation's inputs (at the render size) and the
-/// upscaler's own output (before the merge) written raw to the run's folder, once
-/// (`up-<flip>-<name>-<w>x<h>-<format>.raw`).
+/// `native set updump <n>` (diagnosis): the next n evaluations' inputs (at the render size) and
+/// the upscaler's own output (before the merge) written raw to the run's folder
+/// (`up-<flip>-<name>-<w>x<h>-<format>.raw`; n of 2 or more for consecutive frames).
 pub static AB_UP_DUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `native set maskdump 1` (diagnosis): the title's mask as the next evaluation reads it written
@@ -653,6 +653,26 @@ pub fn note_present() {
 }
 
 /// DLSS's mode for an evaluation from `render` to `out`: the one whose per-side ratio is nearest.
+/// DLSS's render-size ranges by mode and output size, asked at the first evaluation at each
+/// output size (`dlss_fit`).
+static DLSS_RANGES: parking_lot::Mutex<Vec<(Mode, (u32, u32), (u32, u32), (u32, u32))>> = parking_lot::Mutex::new(Vec::new());
+
+/// While DLSS is the choice: `render`, the display mode's render size for the output `out`, held
+/// inside DLSS's range for its mode there once that range is known. DLSS takes only its range
+/// (NGX refuses others) and Ultra Performance's is one size: 853x480 at 2560x1440, where the
+/// display mode's rounding to 4 pixels gave 852x480 and DLSS never ran (the title's TAA at 480p
+/// stretched to the screen, run 20261211-195711).
+pub fn dlss_fit(render: (u32, u32), out: (u32, u32)) -> (u32, u32) {
+    if choice() != Choice::Dlss || !active() {
+        return render;
+    }
+    let mode = mode_for(render, out);
+    match DLSS_RANGES.lock().iter().find(|r| r.0 == mode && r.1 == out) {
+        Some(&(_, _, lo, hi)) if lo.0 > 0 && lo.1 > 0 && hi.0 >= lo.0 && hi.1 >= lo.1 => (render.0.clamp(lo.0, hi.0), render.1.clamp(lo.1, hi.1)),
+        _ => render,
+    }
+}
+
 fn mode_for(render: (u32, u32), out: (u32, u32)) -> Mode {
     let r = out.1 as f32 / render.1.max(1) as f32;
     [Mode::NativeAa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance].into_iter().min_by(|a, b| (a.ratio() - r).abs().total_cmp(&(b.ratio() - r).abs())).unwrap_or(Mode::Quality)
@@ -1808,7 +1828,14 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     // the CPU reads once the GPU is past this frame.)
     let mut updump: Vec<(SendBuf, &'static str, vk::Format, (u32, u32))> = Vec::new();
     let mut updump_copy: Vec<(vk::Buffer, vk::Image, vk::ImageAspectFlags, (u32, u32))> = Vec::new();
-    if AB_UP_DUMP.swap(0, Relaxed) != 0 {
+    if AB_UP_DUMP.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+        // (The jitter this evaluation is told and the title's record it comes from, beside the
+        // images: the render's own shift between dumped frames tests it.)
+        if let Some(d) = crate::run_dir() {
+            let j = crate::jitter::for_flip(flip);
+            let text = format!("flip {flip} jitter_px {} {} record {:?}\n", eval.jitter.0, eval.jitter.1, j);
+            let _ = std::fs::write(d.join(format!("up-{flip}-jitter.txt")), text);
+        }
         let mut list: Vec<(&'static str, ::native::upscale::Img, (u32, u32))> = vec![("color", eval.color, render), ("motion", eval.motion, render), ("tmotion", t.motion.1, render), ("depth", eval.depth, render), ("output", eval.output, size)];
         list.extend(eval.reactive.map(|r| ("mask", r, render)));
         list.extend(eval.exposure.map(|x| ("exposure", x, (1, 1))));
@@ -1900,6 +1927,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             let mode = mode_for(render, size);
             if up.dlss_range.is_none_or(|r| (r.0, r.1, r.2) != (mode, render, size)) {
                 let sizes = d.lock().map_err(|_| "DLSS's lock was poisoned".to_string()).and_then(|d| d.render_sizes(mode, size));
+                // (Every mode's range at this output size kept for the display mode's render
+                // size, `dlss_fit`.)
+                if !DLSS_RANGES.lock().iter().any(|r| r.1 == size) {
+                    if let Ok(d) = d.lock() {
+                        for m in MODES {
+                            if let Ok((_, lo, hi)) = d.render_sizes(m, size) {
+                                DLSS_RANGES.lock().push((m, size, lo, hi));
+                            }
+                        }
+                    }
+                }
                 sl_messages();
                 let ok = match sizes {
                     Ok((best, lo, hi)) => {

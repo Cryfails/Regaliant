@@ -10,10 +10,15 @@
 //!
 //! A hook at the function's entry repeats that computation and keeps the camera's offset per
 //! title frame (its frame counter; the other callers, with 16 phases and world-space scales,
-//! are left out). The upscalers ask for the frame whose TAA they replace by the port's flip
-//! count (`for_flip`): the two counters differ by a constant, taken from the oldest kept frame
-//! at the first request and again whenever no kept frame matches (a TAA recorded again after a
-//! dropped stretch finds the same frame). `DS_JITTER_LOG=<n>` logs the first `n` calls.
+//! are left out). Each frame's view is the one the render thread made before the frame's submit
+//! (`note_submit`, at CRenderContext::SubmitAndFlip): the upscalers ask for the frame whose TAA
+//! they replace by the walk's flip count (`for_flip`), which is the frame's number there.
+//! `DS_JITTER_LOG=<n>` logs the first `n` calls.
+//!
+//! (Until 2026-12-11 the frame was taken as the oldest of the 16 kept at the first request and
+//! the counters' difference held from then on: 13-15 frames off in play, so every upscaler
+//! was told another frame's jitter, which only looked like two or three frames off since the
+//! jitter repeats every 8 or 17 frames. Measured on the render itself, run -203706.)
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -224,7 +229,7 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     }
     *LAST_VIEW.lock() = (vc, j.frame);
     q.push_back(j);
-    while q.len() > 16 {
+    while q.len() > KEPT {
         q.pop_front();
     }
     drop(q);
@@ -272,33 +277,88 @@ unsafe fn compute(base: u64, rdi: u64, rsi: u64, edx: u32) -> Option<Jitter> {
     }
 }
 
-/// The title's frame counter minus the port's flip count (i64::MIN: not known yet).
-static OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
-static RECALIBRATED: AtomicU64 = AtomicU64::new(0);
+/// Views kept (the walk is a frame or two behind the title's views in play, longer after a
+/// stall).
+const KEPT: usize = 64;
 
-/// The jitter of the frame whose TAA is recorded after `flips` flips (None: no jittered frame
-/// kept, as with the title's TAA off).
+/// Each submitted frame's view: the title's number for the frame at its submit and the counter
+/// of the newest view made since the submit before (`note_submit`).
+static BY_SUBMIT: Mutex<VecDeque<(u32, u64)>> = Mutex::new(VecDeque::new());
+/// A view's counter less its frame's number at the submit (i64::MIN: none paired yet; 1 in
+/// play): the frame's view where its submit paired none.
+static COUNTER_LESS_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// The jitter of the frame whose TAA is recorded after `flips` of the walk's flips (None: no
+/// view kept for it, as with the title's TAA off). The walk's flip count during a frame is the
+/// title's number for it plus `framegen::walk_less_title` less one (that one counts the flip
+/// that ends it): its view the one paired at its submit, else the one whose counter is the
+/// frame's number plus the difference the submits showed.
 pub fn for_flip(flips: u64) -> Option<Jitter> {
-    let mut q = QUEUE.lock();
-    let off = OFFSET.load(Ordering::Relaxed);
-    let want = |off: i64| (flips as i64).wrapping_add(off);
-    if off != i64::MIN {
-        if let Some(j) = q.iter().find(|j| j.frame as i64 == want(off)).copied() {
-            // (Frames older than the one before it are done.)
-            while q.front().is_some_and(|f| (f.frame as i64) < want(off) - 1) {
-                q.pop_front();
-            }
-            return Some(j);
+    let k = crate::native_rt::framegen::walk_less_title().unwrap_or(1);
+    let e = (flips + 1).wrapping_sub(k) as u32;
+    let paired = BY_SUBMIT.lock().iter().rev().find(|p| p.0 == e).map(|p| p.1);
+    let want = paired.or_else(|| {
+        let d = COUNTER_LESS_FRAME.load(Ordering::Relaxed);
+        (d != i64::MIN).then(|| (e as i64 + d) as u64)
+    })?;
+    let q = QUEUE.lock();
+    let j = q.iter().rev().find(|j| j.frame == want).copied();
+    if j.is_none() {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::warn!("jitter: no view kept for frame {e} (its counter {want}, {}): the upscalers without its jitter", if paired.is_some() { "paired at its submit" } else { "not paired" });
         }
     }
-    // The oldest kept frame is this one: the counters' difference taken from it.
-    let j = *q.front()?;
-    OFFSET.store(j.frame as i64 - flips as i64, Ordering::Relaxed);
-    let n = RECALIBRATED.fetch_add(1, Ordering::Relaxed);
-    if n < 8 {
-        crate::info!("jitter: title frame {} paired with flip {flips} ({} kept)", j.frame, q.len());
+    j
+}
+
+/// `jitterpairs <n>` (control): the title's next n submits logged (`note_submit`).
+static PAIRLOG_LEFT: AtomicU64 = AtomicU64::new(0);
+/// The views made by the last submit (`CALLS` then).
+static SUBMIT_SEEN: Mutex<(u64,)> = Mutex::new((0,));
+
+pub fn pairlog(n: u64) {
+    PAIRLOG_LEFT.store(n, Ordering::Relaxed);
+}
+
+/// The title's submit of its frame `e` (CRenderContext::SubmitAndFlip's entry, the render
+/// thread): paired with the newest camera view made since the submit before. The render thread
+/// makes a frame's view before its submit: one view a submit, its counter the frame's number
+/// plus one, in each of 80 submits logged standing, turning and with frame generation (run
+/// -205943), and the render's own shift between frames follows that view's jitter (run -205259).
+/// Logged while `jitterpairs` lasts; a change of the counter's difference said.
+pub fn note_submit(e: u32) {
+    let mut s = SUBMIT_SEEN.lock();
+    let calls = CALLS.load(Ordering::Relaxed);
+    let since: Vec<u64> = {
+        let q = QUEUE.lock();
+        let n = calls.saturating_sub(s.0) as usize;
+        q.iter().rev().take(n).rev().map(|j| j.frame).collect()
+    };
+    s.0 = calls;
+    drop(s);
+    if let Some(&c) = since.last() {
+        let mut b = BY_SUBMIT.lock();
+        b.push_back((e, c));
+        while b.len() > KEPT {
+            b.pop_front();
+        }
+        drop(b);
+        let d = c as i64 - e as i64;
+        let was = COUNTER_LESS_FRAME.swap(d, Ordering::Relaxed);
+        if was != d {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::info!("jitter: a frame's view counts its frame's number {d:+} (frame {e}, its view {c}; was {})", if was == i64::MIN { "not known".to_string() } else { format!("{was:+}") });
+            }
+        }
     }
-    Some(j)
+    let left = PAIRLOG_LEFT.load(Ordering::Relaxed);
+    if left == 0 || PAIRLOG_LEFT.compare_exchange(left, left - 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let list: Vec<String> = since.iter().map(|&f| format!("counter {f} ({:+})", f as i64 - e as i64)).collect();
+    crate::info!("jitter pairs: the title submits its frame {e} ({:.3} ms): views since the submit before: {}", crate::log::elapsed_ms(), if list.is_empty() { "none".to_string() } else { list.join("; ") });
 }
 
 /// Views jittered so far (diagnosis).

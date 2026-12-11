@@ -344,6 +344,7 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
     {
         let frame = unsafe { *regs.add(6) } as u32;
         crate::native_rt::framegen::note_submit(frame);
+        crate::jitter::note_submit(frame);
         let flip = crate::native_rt::framegen::walk_less_title().map(|k| u64::from(frame).wrapping_add(k));
         *LAST_WALK.lock() = flip.map(|f| (frame, f));
         if let Some(f) = flip {

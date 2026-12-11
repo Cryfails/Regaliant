@@ -1576,6 +1576,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::upscale::framegen::set_test_choice(n);
                 Ok(())
             }
+            "jitterpairs" => {
+                // `jitterpairs <n>`: the title's next n submits logged with the camera views
+                // made since the one before (diagnosis: which view's jitter a frame has).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(16);
+                jitter::pairlog(n);
+                Ok(())
+            }
             "viewdump" => {
                 // `viewdump <n>`: the main camera's view object for the next n title frames,
                 // written to the run folder (diagnosis: frame generation's camera constants).

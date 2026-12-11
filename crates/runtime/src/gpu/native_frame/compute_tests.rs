@@ -2094,8 +2094,10 @@ pub(super) mod seam_consumer {
                 assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
                 assert_eq!(t.rec.log, strict.rec.log);
                 let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
-                assert_eq!(report.matches("branch=shader.receipt.lookup.present").count(), usize::from(present), "{report}");
-                assert_eq!(report.matches("branch=shader.receipt.lookup.absent").count(), usize::from(enabled && !present), "{report}");
+                // The run-all audit also names every unwitnessed catalogue branch (`seal_gap`, `seal_row`); only the checks count.
+                let events = report.lines().filter(|line| !line.starts_with("seal_")).collect::<Vec<_>>().join("\n");
+                assert_eq!(events.matches("branch=shader.receipt.lookup.present").count(), usize::from(present), "{report}");
+                assert_eq!(events.matches("branch=shader.receipt.lookup.absent").count(), usize::from(enabled && !present), "{report}");
                 if present {
                     assert!(report.contains(&format!("stage=Compute program={hash:016x}")), "{report}");
                 } else if enabled {

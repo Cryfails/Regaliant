@@ -230,22 +230,24 @@ fn every_mrt_export_encoding_reaches_the_native_slot_gate() {
     for slot in 0..8 {
         for format in 0..16 {
             let mut regs = baseline.clone();
-            regs.set(Space::Ctx, col_reg, format << (4 * slot));
-            let mut branch = None;
+            let word = format << (4 * slot);
+            regs.set(Space::Ctx, col_reg, word);
+            let mut branches = Vec::new();
             let native = decoder.pixel_spec_observed::<false, true>(&regs, modes, |part, visit, value| {
-                if u32::from(part) == slot && let Some(marker) = visit.decisive_branch() {
-                    branch = Some((marker, value));
+                if let Some(marker) = visit.decisive_branch().filter(|marker| marker.0 == "pixel_export_format") {
+                    branches.push((u32::from(part), marker, value));
                 }
             });
             match native {
                 Ok(spec) => assert_eq!(spec.mrt[slot as usize].export_format, format as u8),
                 Err(error) => assert_eq!(error.detail, "spi_col_format"),
             }
-            assert_eq!(branch, Some(((
-                "pixel_export_format",
-                if format < 10 { "format_accepted" } else { "format_refused" },
-                format < 10,
-            ), Some(u64::from(format)))));
+            let expected = if format < 10 {
+                (0, ("pixel_export_format", "format_accepted", true), Some(u64::from(word)))
+            } else {
+                (slot, ("pixel_export_format", "format_refused", false), Some(u64::from(word)))
+            };
+            assert_eq!(branches, [expected]);
             assert_eq!(evaluate(&decoder, &regs, false, None).outcome, Outcome::StageSpecDomain {
                 passes: format < 10,
                 fails: format >= 10,

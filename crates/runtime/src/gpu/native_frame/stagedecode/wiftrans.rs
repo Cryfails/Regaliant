@@ -36,7 +36,6 @@ fn record_site(
         sites::PIXEL_POS => sites::PS_POS_EXIT,
         sites::PIXEL_COVERAGE => sites::PS_COVERAGE_EXIT,
         sites::PIXEL_ENABLE => sites::PS_ENABLE_EXIT,
-        sites::PIXEL_EXPORT => sites::PS_EXPORT_EXIT,
         sites::PIXEL_COUNT => sites::PS_COUNT_EXIT,
         sites::PIXEL_CONTROL => sites::PS_CONTROL_EXIT,
         sites::PIXEL_OFFSET => sites::PS_OFFSET_EXIT,
@@ -400,6 +399,24 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
             "spi_col_format",
         );
     }
+    if col.is_none() {
+        // The eight independent nibbles each use the same sourced 16-value
+        // domain above. Their conjunction has two outcome classes: all
+        // accepted, or at least one refused. Run a complete word from each
+        // class through the production gate, including a refusal in slot 7.
+        let (mut passes, mut fails) = (false, false);
+        for (word, guard) in [(0, "all_mrt_formats_accepted"), (10 << 28, "any_mrt_format_refused")] {
+            scope.guarded(at, guard, |scope| {
+                let refused = predicate::export_formats_refused::<true>(word, |part, visit, value| {
+                    record_stage(scope, at, part, visit, value, "spi_col_format");
+                });
+                passes |= !refused;
+                fails |= refused;
+            });
+        }
+        visit_source(scope, at, sites::PS_EXPORT_EXIT, 0, Outcome::StageSpecDomain { passes, fails }, None,
+            "spi_col_format_word_partition");
+    }
     let count = surveyed_context(regs, SPI_PS_IN_CONTROL, at, scope).map(|word| word & 63);
     if let Some(count) = count {
         record_stage(
@@ -469,22 +486,31 @@ fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Sco
     let word = context(regs, SPI_PS_INPUT_CNTL_0 + 4 * u32::from(slot));
     let mask = folded().cntl_mask;
     if !barycentric {
-        let outcome = word.map_or(Outcome::Unresolved("interpolant_word_unproved"), |word| {
-            if pixel_control_valid(word, mask) && !pixel_input_offset_bad(word) {
-                Outcome::Exact(pixel_wrap_supported(false, pixel_input_wrap(word) != 0))
+        if let Some(word) = word {
+            if let Some(visit) = predicate::survey_wrap::<true>(word, mask) {
+                record_stage(scope, at, slot, visit, Some(word.into()), translate::CYL_WRAP_UNOFFERED);
             } else {
-                Outcome::NotApplicable("invalid_interpolant")
+                visit_source(scope, at, sites::SURVEY_WRAP_INPUT, slot, Outcome::NotApplicable("invalid_interpolant"),
+                    Some(word.into()), translate::CYL_WRAP_UNOFFERED);
             }
-        });
-        visit_source(
-            scope,
-            at,
-            sites::SURVEY_WRAP_INPUT,
-            slot,
-            outcome,
-            word.map(u64::from),
-            translate::CYL_WRAP_UNOFFERED,
-        );
+        } else {
+            // gfx103 SPI_PS_INPUT_CNTL has six OFFSET bits, one FLAT_SHADE
+            // bit and four CYL_WRAP bits. After the native validity checks,
+            // constants and flat inputs cannot wrap. For every other valid
+            // input only zero versus nonzero CYL_WRAP affects this decision.
+            for (representative, guard) in [
+                (0x20, "valid_control && OFFSET==32"),
+                (1 << 10, "valid_control && OFFSET<32 && FLAT_SHADE==1"),
+                (0, "valid_control && OFFSET<32 && FLAT_SHADE==0 && CYL_WRAP==0"),
+                (1 << 13, "valid_control && OFFSET<32 && FLAT_SHADE==0 && CYL_WRAP!=0"),
+            ] {
+                scope.guarded(at, guard, |scope| {
+                    if let Some(visit) = predicate::survey_wrap::<true>(representative, mask) {
+                        record_stage(scope, at, slot, visit, Some(representative.into()), translate::CYL_WRAP_UNOFFERED);
+                    }
+                });
+            }
+        }
     }
     if let Some(word) = word {
         record_stage(
@@ -1004,6 +1030,67 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mrt_witness_marks_only_the_first_refusal_or_the_final_pass() {
+        let check = |word: u32, expected_slot: Option<u8>| {
+            let mut decisions = Vec::new();
+            let refused = predicate::export_formats_refused::<true>(word, |slot, visit, value| {
+                assert!(visit.rules().any(|check| check == Check::Site(sites::PS_EXPORT_EXIT)));
+                assert_eq!(value, Some(u64::from(word)));
+                decisions.push((slot, visit.decisive_branch().unwrap()));
+            });
+            assert_eq!(refused, expected_slot.is_some());
+            let expected_branch = if refused { "format_refused" } else { "format_accepted" };
+            assert_eq!(decisions, [(expected_slot.unwrap_or(0), ("pixel_export_format", expected_branch, !refused))]);
+            assert_eq!(predicate::export_formats_refused::<false>(word, |_, _, _| panic!("strict observation")), refused);
+        };
+        for slot in 0..8 {
+            for format in 0..16 {
+                check(format << (slot * 4), (format > 9).then_some(slot));
+            }
+        }
+        check(0x9999_9999, None);
+        check(0xf00a_0000, Some(4));
+    }
+
+    #[test]
+    fn surveyed_wrap_marks_only_valid_controls_on_devices_without_barycentrics() {
+        let mask = folded().cntl_mask;
+        let reserved_bit = mask & mask.wrapping_neg();
+        for offset in 0..64 {
+            for flat in 0..2 {
+                for wrap in 0..16 {
+                    let word = offset | flat << 10 | wrap << 13;
+                    let expected = (offset < 32 || offset == 32 && flat == 0)
+                        .then_some(wrap == 0 || offset == 32 || flat == 1);
+                    let survey = predicate::survey_wrap::<true>(word, mask);
+                    assert_eq!(survey.map(StagePredicateVisit::passes), expected);
+                    assert_eq!(predicate::survey_wrap::<false>(word, mask).and_then(StagePredicateVisit::decisive_branch), None);
+                    if let (Some(visit), Some(pass)) = (survey, expected) {
+                        let branch = if pass { "wrap_supported" } else { "wrap_unoffered" };
+                        assert_eq!(visit.decisive_branch(), Some(("survey_pixel_wrap", branch, pass)));
+                    }
+                    assert!(predicate::survey_wrap::<true>(word | reserved_bit, mask).is_none());
+                }
+            }
+        }
+
+        let mut regs = iface_baseline();
+        regs.set(Space::Ctx, (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4, 1 << 13);
+        let check = Check::Site(sites::SURVEY_WRAP_INPUT);
+        let mut offered = Scope::default();
+        interpolant(&regs, true, AT, 0, &mut offered);
+        assert_eq!(offered.shader_test_rows(AT, check).count(), 0);
+
+        regs.unprove_addr(SPI_PS_INPUT_CNTL_0);
+        let mut unknown = Scope::default();
+        interpolant(&regs, false, AT, 0, &mut unknown);
+        let outcomes: Vec<_> = unknown.shader_test_rows(AT, check).collect();
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!(outcomes.iter().filter(|(_, result, guarded)| *guarded && *result == Outcome::Exact(true)).count(), 3);
+        assert!(outcomes.contains(&(0, Outcome::Exact(false), true)));
     }
 
     struct Objects(usize, bool);
@@ -2348,7 +2435,7 @@ impl Visit<'_, '_> {
             Some(addr),
             hole.unwrap_or("-"),
         );
-        if hole == Some(refusal::SHADER_HEADER_UNREAD) {
+        if !matches!(object, StageObject::Found { .. }) {
             self.held_registration(stages, stage, addr);
         }
         let observed = Tried::new(self.mem.arena);
@@ -3075,6 +3162,7 @@ impl Visit<'_, '_> {
                     self.missing_stage_bytes(stage, Check::Registration, range, why);
                 }
             }
+            Some(StageObject::Absent) => self.residual(stage, Check::Registration, "shader_header_absent_in_held_bytes"),
             Some(object) => self.check(
                 stage, Check::Registration, Outcome::StageTainted { pass: predicate::registration(object).0.is_none(), source: "held_shader_header" },
                 Some(addr), "held_shader_registration_bytes",

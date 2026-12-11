@@ -926,7 +926,7 @@ fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Eviden
         observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
         if predicate::survey_barycentric(barycentric).passes() {
             observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
-                word.and_then(|word| predicate::survey_wrap(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
+                word.and_then(|word| predicate::survey_wrap::<false>(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
         }
     }
 }
@@ -1614,7 +1614,7 @@ pub trait StageObjects: Send + Sync {
     fn inspect(&self, _addr: u64) -> Option<(StageObject, Lookup)> {
         None
     }
-    /// Replay-only second read of a located header using the command's held bytes.
+    /// Replay-only search and decode using the command's held bytes.
     fn inspect_held_header(&self, _addr: u64, _read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
         None
     }

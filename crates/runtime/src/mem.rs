@@ -92,6 +92,10 @@ impl DmemBlock {
     pub(crate) fn test_block(size: u64, mtype: i32) -> Self {
         Self { size, mtype, ..Default::default() }
     }
+
+    pub(crate) fn test_image_allocation(size: u64, lifetime: u64, exposure: u64) -> Self {
+        Self { size, lifetime, image_exposure: exposure, ..Default::default() }
+    }
 }
 
 /// A fully mapped run of one direct allocation. Releasing and reusing the
@@ -102,6 +106,91 @@ pub(crate) struct DirectBacking {
     pub len: u64,
     pub lifetime: u64,
     pub exposure: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BackingMapping {
+    pub kind: VmaKind,
+    pub prot: u32,
+    pub physical: Option<u64>,
+    pub end: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DirectBackingRefusal {
+    EmptyRange,
+    Unmapped,
+    OtherKind(VmaKind),
+    Inaccessible,
+    Overflow,
+    Discontinuous,
+    AllocationLifetime,
+}
+
+/// The result of resolving a range against the native map and allocation tables.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectBackingCheck(Result<DirectBacking, DirectBackingRefusal>);
+
+impl DirectBackingCheck {
+    pub(crate) fn result(self) -> Result<DirectBacking, DirectBackingRefusal> { self.0 }
+}
+
+#[inline]
+pub(crate) fn check_direct_backing(
+    start: u64,
+    end: u64,
+    mut mapping_at: impl FnMut(u64) -> Option<BackingMapping>,
+    lifetime_at: impl FnOnce(u64, u64) -> Option<(u64, u64)>,
+) -> DirectBackingCheck {
+    use DirectBackingRefusal as Refusal;
+    DirectBackingCheck((|| {
+        let len = end.checked_sub(start).filter(|&len| len != 0).ok_or(Refusal::EmptyRange)?;
+        let mut at = start;
+        let mut physical: Option<u64> = None;
+        while at < end {
+            let row = mapping_at(at).filter(|row| row.end > at).ok_or(Refusal::Unmapped)?;
+            if row.kind != VmaKind::Direct {
+                return Err(Refusal::OtherKind(row.kind));
+            }
+            if row.prot == 0 {
+                return Err(Refusal::Inaccessible);
+            }
+            let offset = row.physical.ok_or(Refusal::Overflow)?;
+            if let Some(base) = physical {
+                if offset != base.checked_add(at - start).ok_or(Refusal::Overflow)? {
+                    return Err(Refusal::Discontinuous);
+                }
+            } else {
+                physical = Some(offset);
+            }
+            at = row.end;
+        }
+        let physical = physical.ok_or(Refusal::Unmapped)?;
+        let physical_end = physical.checked_add(len).ok_or(Refusal::Overflow)?;
+        let (lifetime, exposure) = lifetime_at(physical, physical_end).ok_or(Refusal::AllocationLifetime)?;
+        Ok(DirectBacking { physical, len, lifetime, exposure })
+    })())
+}
+
+/// A direct map exposes an existing writer if any existing direct physical
+/// range intersects it. Endpoints are half-open, as in the kernel map table.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectPhysicalAlias<T>(Option<T>);
+
+impl<T> DirectPhysicalAlias<T> {
+    pub(crate) fn existing(self) -> Option<T> { self.0 }
+}
+
+#[inline]
+pub(crate) fn direct_physical_alias<T, I: Iterator<Item = (T, (u64, u64))>>(
+    mut ranges: impl Iterator<Item = (u64, u64)>,
+    mut direct: impl FnMut() -> I,
+) -> DirectPhysicalAlias<T> {
+    DirectPhysicalAlias(ranges.find_map(|(lo, hi)| {
+        direct().find_map(|(identity, (other_lo, other_hi))| {
+            (lo < other_hi && other_lo < hi).then_some(identity)
+        })
+    }))
 }
 
 /// Direct memory visible at a guest interval while the map generation is stable.
@@ -4928,13 +5017,10 @@ impl MemState {
             }
         }
         if kind == VmaKind::Direct {
-            let mut alias = None;
-            for v in self.vmas.values() {
-                if v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size {
-                    alias = Some(v.start);
-                    break;
-                }
-            }
+            let alias = direct_physical_alias(
+                std::iter::once((phys, phys + size)),
+                || self.vmas.values().filter(|v| v.kind == VmaKind::Direct).map(|v| (v.start, (v.phys, v.phys + v.size))),
+            ).existing();
             if let Some(old) = alias.filter(|_| !crate::sections::on()) {
                 crate::warn!(
                     "direct memory aliasing: phys {phys:#x}+{size:#x} already mapped at {old:#x} (new va {addr:#x}); contents are NOT shared",
@@ -5092,7 +5178,10 @@ impl MemState {
 
     fn direct_lifetime(&self, physical: u64, len: u64) -> Option<(u64, u64, bool)> {
         let end = physical.checked_add(len)?;
-        if end == physical { return None }
+        self.direct_lifetime_until(physical, end)
+    }
+
+    fn direct_lifetime_until(&self, physical: u64, end: u64) -> Option<(u64, u64, bool)> {
         let mut at = physical;
         let mut lifetime = None;
         let mut protected = true;
@@ -5111,20 +5200,22 @@ impl MemState {
         Some((id, exposure, protected))
     }
 
+    pub(crate) fn direct_backing_check(&self, start: u64, end: u64) -> DirectBackingCheck {
+        check_direct_backing(start, end, |at| {
+            let v = self.find(at)?;
+            Some(BackingMapping {
+                kind: v.kind,
+                prot: v.prot,
+                physical: v.phys.checked_add(at - v.start),
+                end: v.end(),
+            })
+        }, |physical, physical_end| {
+            self.direct_lifetime_until(physical, physical_end).map(|(lifetime, exposure, _)| (lifetime, exposure))
+        })
+    }
+
     fn direct_backing(&self, start: u64, end: u64) -> Option<DirectBacking> {
-        let len = end.checked_sub(start)?;
-        let first = self.find(start).filter(|v| v.kind == VmaKind::Direct)?;
-        let physical = first.phys.checked_add(start - first.start)?;
-        let mut at = start;
-        while at < end {
-            let v = self.find(at).filter(|v| v.kind == VmaKind::Direct)?;
-            if v.prot == 0 || v.phys.checked_add(at - v.start)? != physical.checked_add(at - start)? {
-                return None;
-            }
-            at = v.end();
-        }
-        let (lifetime, exposure, _) = self.direct_lifetime(physical, len)?;
-        Some(DirectBacking { physical, len, lifetime, exposure })
+        self.direct_backing_check(start, end).result().ok()
     }
 
     /// The type of the allocated direct memory at physical `phys` (None: not allocated).

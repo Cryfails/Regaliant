@@ -21,8 +21,8 @@ rules! {
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
     CARRY_UNITS: "image.sparse.carry_units", "sparse::make::carry_units and State::carry";
     DEPTH_FEED: "image.sparse.register_depth_feed", "sparse::feed::register_depth and DepthLayout";
-    REPLAY_BACKING: "image.sparse.replay_backing", "savefmt::MapsMeta.gen0, mem::MapRec, and native sparse guest plane layouts";
-    REPLAY_ALIAS: "image.sparse.replay_alias", "mem::MapRec physical ranges and image plane declarations";
+    REPLAY_BACKING: "image.sparse.replay_backing", "mem::check_direct_backing, MemState::direct_lifetime and savefmt::MapsMeta.gen0";
+    REPLAY_ALIAS: "image.sparse.replay_alias", "mem::direct_physical_alias as used by MemState::map";
     REPLAY_RESIDENCY: "image.sparse.replay_residency", "mem::unmapped_runs and sparse::units::state_of";
     REPLAY_DENSE: "image.sparse.replay_dense_layer", "dense::layer_action and saved frame-start residency";
     REMAP_LAYOUT: "image.sparse.remap_layout", "NativeLayout and PlaneLayout::check_map_layout";
@@ -52,13 +52,15 @@ pub(crate) const MAP_LOG_RESIDUAL: &str = "kernel map log records generation and
 pub(crate) enum MapCase {
     Direct, Unmapped, Reserved, Inaccessible, Flexible, Module, Internal, Overflow,
     Disjoint, Aliased, Resident, NonResident, Mixed, DenseKept, DenseZeroed, DenseRefilled,
+    EmptyRange, Discontinuous, AllocationLifetime,
 }
 
 impl MapCase {
     const ALL: &[Self] = &[
         Self::Direct, Self::Unmapped, Self::Reserved, Self::Inaccessible, Self::Flexible, Self::Module, Self::Internal,
         Self::Overflow, Self::Disjoint, Self::Aliased, Self::Resident, Self::NonResident, Self::Mixed,
-        Self::DenseKept, Self::DenseZeroed, Self::DenseRefilled,
+        Self::DenseKept, Self::DenseZeroed, Self::DenseRefilled, Self::EmptyRange, Self::Discontinuous,
+        Self::AllocationLifetime,
     ];
 
     fn name(self) -> &'static str {
@@ -71,6 +73,9 @@ impl MapCase {
             Self::Module => "module",
             Self::Internal => "internal",
             Self::Overflow => "backing_offset_overflow",
+            Self::EmptyRange => "empty_backing_extent",
+            Self::Discontinuous => "direct_physical_discontinuity",
+            Self::AllocationLifetime => "direct_allocation_lifetime_unproven",
             Self::Disjoint => "no_cross_plane_physical_overlap",
             Self::Aliased => "cross_plane_physical_overlap",
             Self::Resident => "whole_unit_resident",
@@ -101,27 +106,30 @@ impl MapDecision {
     pub(crate) fn reason(self) -> Option<&'static str> { (!self.pass).then_some(self.case.name()) }
 }
 
-/// These are the deciding branches of the replay checks. The case generator
-/// has no way to construct a decision or mark a branch on its own.
-pub(crate) fn replay_backing(input: Option<(crate::mem::VmaKind, u32, Option<u64>)>, len: u64) -> MapDecision {
-    use crate::mem::VmaKind;
-    let case = match input {
-        Some((VmaKind::Direct, prot, Some(offset))) if prot != 0 && offset.checked_add(len).is_some() => {
+/// Convert the production predicate's result to the image audit's vocabulary.
+pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck) -> MapDecision {
+    use crate::mem::{DirectBackingRefusal as Refusal, VmaKind};
+    let case = match check.result() {
+        Ok(_) => {
             return MapDecision { rule: REPLAY_BACKING, branch: MapBranch::Direct, pass: true, case: MapCase::Direct };
         }
-        None => MapCase::Unmapped,
-        Some((VmaKind::Direct, 0, _)) => MapCase::Inaccessible,
-        Some((VmaKind::Direct, _, _)) => MapCase::Overflow,
-        Some((VmaKind::Reserved, _, _)) => MapCase::Reserved,
-        Some((VmaKind::Flexible, _, _)) => MapCase::Flexible,
-        Some((VmaKind::Module, _, _)) => MapCase::Module,
-        Some((VmaKind::Internal, _, _)) => MapCase::Internal,
+        Err(Refusal::Unmapped) => MapCase::Unmapped,
+        Err(Refusal::Inaccessible) => MapCase::Inaccessible,
+        Err(Refusal::Overflow) => MapCase::Overflow,
+        Err(Refusal::OtherKind(VmaKind::Reserved)) => MapCase::Reserved,
+        Err(Refusal::OtherKind(VmaKind::Flexible)) => MapCase::Flexible,
+        Err(Refusal::OtherKind(VmaKind::Module)) => MapCase::Module,
+        Err(Refusal::OtherKind(VmaKind::Internal)) => MapCase::Internal,
+        Err(Refusal::OtherKind(VmaKind::Direct)) => unreachable!("direct is the admitted kind"),
+        Err(Refusal::EmptyRange) => MapCase::EmptyRange,
+        Err(Refusal::Discontinuous) => MapCase::Discontinuous,
+        Err(Refusal::AllocationLifetime) => MapCase::AllocationLifetime,
     };
     MapDecision { rule: REPLAY_BACKING, branch: MapBranch::BackingRefused, pass: false, case }
 }
 
-pub(crate) fn replay_alias(first: &[(u64, u64)], second: &[(u64, u64)]) -> MapDecision {
-    if first.iter().any(|&(lo, hi)| second.iter().any(|&(other_lo, other_hi)| lo < other_hi && other_lo < hi)) {
+pub(crate) fn alias_decision(check: crate::mem::DirectPhysicalAlias<()>) -> MapDecision {
+    if check.existing().is_some() {
         MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasOverlap, pass: false, case: MapCase::Aliased }
     } else {
         MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasClear, pass: true, case: MapCase::Disjoint }
@@ -149,13 +157,15 @@ pub(crate) fn replay_dense(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, 
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MapChecks {
-    passes: u16,
-    fails: u16,
+    rule: Option<Rule>,
+    passes: u32,
+    fails: u32,
 }
 
 impl MapChecks {
     pub(crate) fn add(&mut self, decision: MapDecision) {
-        let mask = 1 << decision.case as u16;
+        assert_eq!(*self.rule.get_or_insert(decision.rule), decision.rule);
+        let mask = 1 << decision.case as u32;
         if decision.pass { self.passes |= mask; } else { self.fails |= mask; }
     }
 
@@ -163,8 +173,8 @@ impl MapChecks {
     pub(crate) fn fails_for_all(self) -> bool { self.passes == 0 && self.fails != 0 }
     pub(crate) fn passes_for_all(self) -> bool { self.passes != 0 && self.fails == 0 }
 
-    fn names(bits: u16) -> String {
-        let names = MapCase::ALL.iter().filter(|&&case| bits & (1 << case as u16) != 0).map(|&case| case.name());
+    fn names(bits: u32) -> String {
+        let names = MapCase::ALL.iter().filter(|&&case| bits & (1 << case as u32) != 0).map(|&case| case.name());
         if bits == 0 { "empty".to_owned() } else { names.collect::<Vec<_>>().join(",") }
     }
 }
@@ -362,7 +372,7 @@ impl Predicate {
             Self::Ingest { .. } => SINGLE_SAMPLE_INGEST,
             Self::RefusedRegion(_) => REFUSED_REGIONS,
             Self::ReplayDecision(decision) => decision.rule,
-            Self::ReplayDomain(rule, _) => rule,
+            Self::ReplayDomain(_, checks) => return checks.rule,
         })
     }
 
@@ -377,7 +387,11 @@ impl Predicate {
             Self::ReplayDecision(decision) => Some((decision.branch, decision.pass)),
             _ => None,
         };
-        let native = self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule, branch));
+        let native = match self {
+            Self::Missing(_) | Self::Outside(_) => None,
+            Self::ReplayDomain(declared, _) if declared != rule || self.rule() != Some(rule) => None,
+            _ => self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule, branch)),
+        };
         let mut reason = reason;
         let outcome = match self {
             Self::Missing(input) => Outcome::Unresolved(input),
@@ -496,6 +510,9 @@ impl Witnesses {
     fn record_visits(&mut self, rule: Rule, visits: &[super::Visit]) {
         let record = self.0.entry(rule.id).or_default();
         for visit in visits.iter().filter(|visit| visit.rule == rule) {
+            if matches!(visit.outcome, Outcome::Unresolved(_) | Outcome::NotApplicable(_)) {
+                continue;
+            }
             assert!(visit.native.is_some_and(|mark| mark.0 == visit.rule), "{}: scripted, unmarked or misattributed witness {visit:?}", rule.id);
             let (mode, pass) = match visit.outcome {
                 Outcome::Exact(pass) => ('E', pass),

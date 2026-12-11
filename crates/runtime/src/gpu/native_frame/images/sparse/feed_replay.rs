@@ -12,13 +12,17 @@ use crate::gpu::native_frame::{
     },
     savefmt::{MapPlane, PlaneChange},
 };
-use crate::mem::{MapChange, MapOperation, MapRec, VmaKind};
+use crate::mem::{self, BackingMapping, MapChange, MapOperation, MapRec, VmaKind};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "feed_replay/saved_planes.rs"]
+mod saved_planes;
+use saved_planes::{SavedPlaneIndex, SavedPlaneKey};
+
 type Span = (u64, u64);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Plane {
     start: u64,
     end: u64,
@@ -284,13 +288,18 @@ impl Mapping {
         }
     }
 
-    fn operand(self) -> Option<(VmaKind, u32, Option<u64>)> {
+    fn backing(self, end: u64) -> Option<BackingMapping> {
         match self {
             Self::Mapped {
                 kind,
                 prot,
                 physical,
-            } => Some((kind, prot, physical)),
+            } => Some(BackingMapping {
+                kind,
+                prot,
+                physical,
+                end,
+            }),
             Self::Gap => None,
             Self::Unknown { .. } => unreachable!("the unknown mapping has its own partition"),
         }
@@ -443,6 +452,15 @@ struct MapCounts {
     depends: usize,
     cross_checked: usize,
     conflicts: usize,
+    planes: BTreeMap<SavedPlaneKey, SavedPlaneCounts>,
+    unindexed_events: usize,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SavedPlaneCounts {
+    exact: usize,
+    depends: usize,
+    residual: usize,
 }
 
 fn record_case(
@@ -472,94 +490,111 @@ fn record_case(
     }
 }
 
-fn backing_domain(len: u64, protection: Option<u32>) -> MapChecks {
-    let mut domain = MapChecks::default();
-    domain.add(wf::replay_backing(None, len));
-    for kind in [
-        VmaKind::Reserved,
-        VmaKind::Flexible,
-        VmaKind::Module,
-        VmaKind::Internal,
-    ] {
-        domain.add(wf::replay_backing(
-            Some((kind, protection.unwrap_or(crate::mem::PROT_GPU_READ), None)),
-            len,
-        ));
-    }
-    let alternatives = [0, crate::mem::PROT_GPU_READ];
-    let protections = protection.as_slice();
-    for &prot in if protections.is_empty() {
-        &alternatives[..]
-    } else {
-        protections
-    } {
-        domain.add(wf::replay_backing(
-            Some((VmaKind::Direct, prot, Some(0))),
-            len,
-        ));
-    }
-    domain
+fn check_backing(
+    range: Span,
+    mapping: impl FnMut(u64) -> Option<BackingMapping>,
+    allocated: bool,
+) -> wf::MapDecision {
+    wf::backing_decision(mem::check_direct_backing(
+        range.0,
+        range.1,
+        mapping,
+        |_, _| {
+            // A shadow lifetime identity is used only for the class where every
+            // covered byte belongs to one allocation with the same exposure.
+            allocated.then_some((1, 0))
+        },
+    ))
 }
 
-/// The event's backing obligation is the conjunction of its clipped runs.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EventBacking {
-    AllPass,
-    Depends,
-    AllFail,
+fn alias_decision(first: &[Span], second: &[Span]) -> wf::MapDecision {
+    wf::alias_decision(mem::direct_physical_alias(first.iter().copied(), || {
+        second.iter().copied().map(|span| ((), span))
+    }))
 }
 
+/// A passing completion requires a nonzero-protection Direct run at every
+/// byte, one affine physical offset across all segments, and one allocation
+/// lifetime/exposure across that run. A known Direct segment pins the only
+/// possible base; with no known segment any fitting base is equivalent.
+/// If that completion fails, all completions fail. If it succeeds, a gap in
+/// an opaque segment or an unproved allocation supplies the failing class.
+/// This partitions the predicate's boolean result, independent of the number
+/// of VMAs or allocation boundaries omitted by an older save.
 fn backing_checks(
     table: &MappingTable,
     change: MapChange,
     range: Span,
     plane: Option<Plane>,
     scope: &mut Scope,
-) -> EventBacking {
-    let mut checks = EventBacking::AllPass;
-    for (segment, mapping) in table.segments(range) {
-        let len = segment.1 - segment.0;
-        if let Mapping::Unknown { prot, .. } = mapping {
-            // mem::map accepts every VmaKind; direct may have either zero or
-            // nonzero protection. Every physical offset with these facts is
-            // equivalent for this predicate. Alias identity is checked separately.
-            let domain = backing_domain(len, prot);
-            let availability = if domain.fails_for_all() {
-                EventBacking::AllFail
-            } else if domain.depends() {
-                EventBacking::Depends
-            } else {
-                EventBacking::AllPass
-            };
-            checks = checks.max(availability);
-            record_case(
-                scope,
-                wf::REPLAY_BACKING,
-                change.generation,
-                segment,
-                plane,
-                Predicate::ReplayDomain(wf::REPLAY_BACKING, domain),
-                None,
-                Some(wf::MAP_LOG_RESIDUAL),
-            );
-        } else {
-            let decision = wf::replay_backing(mapping.operand(), len);
-            if decision.reason().is_some() {
-                checks = EventBacking::AllFail;
-            }
-            record_case(
-                scope,
-                wf::REPLAY_BACKING,
-                change.generation,
-                segment,
-                plane,
-                Predicate::ReplayDecision(decision),
-                mapping.physical(len).map(|p| p.0),
-                decision.reason(),
-            );
+) -> bool {
+    let opaque = table
+        .segments(range)
+        .any(|(_, mapping)| mapping.unknown().is_some());
+    let first_direct = table
+        .segments(range)
+        .find_map(|((lo, hi), mapping)| mapping.physical(hi - lo).map(|(start, _)| (lo, start)));
+    let base = first_direct.map_or(Some(0), |(lo, start)| start.checked_sub(lo - range.0));
+    let completion = |at| {
+        let (end, mapping) = table.at(at, range.1);
+        match mapping {
+            Mapping::Unknown { prot, .. } => Some(BackingMapping {
+                kind: VmaKind::Direct,
+                prot: prot.unwrap_or(mem::PROT_GPU_READ),
+                physical: base.and_then(|base| base.checked_add(at - range.0)),
+                end,
+            }),
+            known => known.backing(end),
         }
-    }
-    checks
+    };
+    let best = check_backing(range, completion, true);
+    let depends = best.reason().is_none();
+    let (predicate, reason) = if opaque || depends {
+        let mut checks = MapChecks::default();
+        checks.add(best);
+        if depends {
+            checks.add(check_backing(range, completion, false));
+            if opaque {
+                checks.add(check_backing(
+                    range,
+                    |at| {
+                        let (end, mapping) = table.at(at, range.1);
+                        if mapping.unknown().is_some() {
+                            None
+                        } else {
+                            mapping.backing(end)
+                        }
+                    },
+                    false,
+                ));
+            }
+        }
+        let missing = if opaque {
+            wf::MAP_LOG_RESIDUAL
+        } else {
+            "saved_direct_allocation_lifetime"
+        };
+        (
+            Predicate::ReplayDomain(wf::REPLAY_BACKING, checks),
+            Some(missing),
+        )
+    } else {
+        (Predicate::ReplayDecision(best), best.reason())
+    };
+    let observed_base = first_direct
+        .filter(|&(lo, _)| lo == range.0)
+        .map(|(_, physical)| physical);
+    record_case(
+        scope,
+        wf::REPLAY_BACKING,
+        change.generation,
+        range,
+        plane,
+        predicate,
+        observed_base,
+        reason,
+    );
+    depends
 }
 
 fn intersect(a: Span, b: Span) -> Option<Span> {
@@ -596,7 +631,8 @@ fn note_frame_start_backings(
             let before = before.shifted(lo - span.0);
             let mapping = prot.map_or(before, |prot| before.with_prot(prot));
             let mut checks = MapChecks::default();
-            checks.add(wf::replay_backing(mapping.operand(), hi - lo));
+            checks.add(check_backing((lo, hi), |_| mapping.backing(hi), true));
+            checks.add(check_backing((lo, hi), |_| mapping.backing(hi), false));
             record_case(
                 scope,
                 wf::REPLAY_BACKING,
@@ -622,9 +658,9 @@ fn alias_checks(
     plane: Plane,
     other: Plane,
     scope: &mut Scope,
-) {
+) -> bool {
     let Some(subject) = intersect((plane.start, plane.end), (change.start, change.end)) else {
-        return;
+        return false;
     };
     let partner = (other.start, other.end);
     let subject_runs = physical_runs(table, subject);
@@ -637,7 +673,7 @@ fn alias_checks(
     };
     let subject_unknown = unknown(subject);
     let partner_unknown = unknown(partner);
-    let decision = wf::replay_alias(&subject_runs, &other_runs);
+    let decision = alias_decision(&subject_runs, &other_runs);
     if subject_unknown.is_empty() && partner_unknown.is_empty() {
         record_case(
             scope,
@@ -649,7 +685,7 @@ fn alias_checks(
             Some(other.image),
             decision.reason(),
         );
-        return;
+        return false;
     }
     let mut domain = MapChecks::default();
     domain.add(decision);
@@ -658,7 +694,7 @@ fn alias_checks(
     // replacement can target that backing, wherever its physical start was.
     if !subject_unknown.is_empty() {
         for &candidate in &other_runs {
-            let decision = wf::replay_alias(&[candidate], &other_runs);
+            let decision = alias_decision(&[candidate], &other_runs);
             domain.add(decision);
             let mut candidate_result = MapChecks::default();
             candidate_result.add(decision);
@@ -676,13 +712,13 @@ fn alias_checks(
     }
     if !partner_unknown.is_empty() {
         for &candidate in &subject_runs {
-            domain.add(wf::replay_alias(&subject_runs, &[candidate]));
+            domain.add(alias_decision(&subject_runs, &[candidate]));
         }
     }
     if !subject_unknown.is_empty() && !partner_unknown.is_empty() {
         let initial_first = physical_runs(&history.anchor, subject);
         let initial_second = physical_runs(&history.anchor, partner);
-        domain.add(wf::replay_alias(&initial_first, &initial_second));
+        domain.add(alias_decision(&initial_first, &initial_second));
         // Two distinct updates may name the same backing. One affine
         // direct mapping cannot make two disjoint offsets within it alias.
         let independent = subject_unknown
@@ -699,7 +735,7 @@ fn alias_checks(
                             || intersect(change_range, partner).is_none())
                 });
         if independent || intersect(subject, partner).is_some() {
-            domain.add(wf::replay_alias(&[(0, 1)], &[(0, 1)]));
+            domain.add(alias_decision(&[(0, 1)], &[(0, 1)]));
         }
     }
     record_case(
@@ -712,6 +748,7 @@ fn alias_checks(
         Some(other.image),
         Some(wf::MAP_LOG_RESIDUAL),
     );
+    domain.depends()
 }
 
 /// Availability orders absent/reserved, inaccessible, accessible. Mapping
@@ -1175,6 +1212,12 @@ fn observe_map_changes(
             by_plane.entry(plane).or_default().push(observation);
         }
     }
+    let mut variant_counts = BTreeMap::<u64, usize>::new();
+    for plane in candidates.keys().filter(|plane| plane.start == plane.image) {
+        *variant_counts.entry(plane.image).or_default() += 1;
+    }
+    let distinct_geometry =
+        |plane: Plane| variant_counts.get(&plane.image).copied().unwrap_or(0) <= 1;
     let at = |p: Plane, carried: bool, generation: u64| -> Option<bool> {
         let Some(records) = by_plane.get(&p) else {
             return carried.then_some(true);
@@ -1226,10 +1269,10 @@ fn observe_map_changes(
         if domain {
             note_frame_start_backings(&table, &history, change, event, None, scope);
             counts.domain += 1;
-            match event_checks {
-                EventBacking::AllPass => counts.passes += 1,
-                EventBacking::AllFail => counts.fails += 1,
-                EventBacking::Depends => counts.depends += 1,
+            if event_checks {
+                counts.depends += 1
+            } else {
+                counts.fails += 1
             }
         } else {
             counts.exact += 1;
@@ -1242,10 +1285,18 @@ fn observe_map_changes(
                 (status != Some(false)).then_some((plane, status.is_some()))
             })
             .collect();
+        let mut indexed_event = false;
         for &(plane, exact_registration) in &active {
             let Some(range) = intersect(event, (plane.start, plane.end)) else {
                 continue;
             };
+            indexed_event |= exact_registration;
+            let key = SavedPlaneKey::chronology(
+                by_plane
+                    .get(&plane)
+                    .map_or(0, |records| records[0].generation),
+                plane,
+            );
             if !exact_registration {
                 record_case(
                     scope,
@@ -1258,16 +1309,18 @@ fn observe_map_changes(
                     None,
                 );
             }
-            backing_checks(&table, change, range, Some(plane), scope);
+            let mut depends =
+                backing_checks(&table, change, (plane.start, plane.end), Some(plane), scope);
             if domain {
                 note_frame_start_backings(&table, &history, change, range, Some(plane), scope);
             }
             for &(other, _) in &active {
                 if other != plane {
-                    alias_checks(&table, &history, change, plane, other, scope);
+                    depends |= alias_checks(&table, &history, change, plane, other, scope);
                 }
             }
-            if planes.copy_samples.get(&plane.image) == Some(&1)
+            if distinct_geometry(plane)
+                && planes.copy_samples.get(&plane.image) == Some(&1)
                 && plane.aspect != vk::ImageAspectFlags::METADATA.as_raw()
                 && table
                     .segments(range)
@@ -1286,7 +1339,21 @@ fn observe_map_changes(
                     Some("saved_native_map_remap_consuming_queue"),
                 );
             }
-            if checked_units.insert(plane.image) {
+            let ambiguous_geometry = !distinct_geometry(plane)
+                && apertures.iter().any(|&a| intersect(a, range).is_some());
+            let mut missing_geometry = ambiguous_geometry;
+            if ambiguous_geometry {
+                record_case(
+                    scope,
+                    wf::REPLAY_RESIDENCY,
+                    change.generation,
+                    range,
+                    Some(plane),
+                    Predicate::Missing("saved_native_sparse_variant_geometry"),
+                    None,
+                    None,
+                );
+            } else if checked_units.insert(plane.image) {
                 if let Some(dense) = dense_before.get(&plane.image) {
                     dense_checks(&table, &history, change, plane, dense, scope);
                 } else if let Some(units) = planes.residency.get(&plane.image) {
@@ -1297,6 +1364,7 @@ fn observe_map_changes(
                         residency_checks(&table, &history, change, apertures, plane, unit, scope);
                     }
                 } else if apertures.iter().any(|&a| intersect(a, range).is_some()) {
+                    missing_geometry = true;
                     record_case(
                         scope,
                         wf::REPLAY_RESIDENCY,
@@ -1309,6 +1377,17 @@ fn observe_map_changes(
                     );
                 }
             }
+            let result = counts.planes.entry(key).or_default();
+            if !exact_registration || missing_geometry {
+                result.residual += 1;
+            } else if depends || domain {
+                result.depends += 1;
+            } else {
+                result.exact += 1;
+            }
+        }
+        if !indexed_event {
+            counts.unindexed_events += 1;
         }
     }
     counts
@@ -1353,7 +1432,7 @@ fn observe_saved_frame(
         .iter()
         .map(|&(_, base, size)| (base, base + size))
         .collect();
-    observe_map_changes(
+    let mut counts = observe_map_changes(
         changes,
         hold.as_deref(),
         &exact,
@@ -1361,7 +1440,34 @@ fn observe_saved_frame(
         &save.meta.map_planes[frame],
         planes,
         scope,
-    )
+    );
+    if save.meta.map_planes[frame].is_empty()
+        && let Some(meta) = &save.meta.maps[frame]
+    {
+        let index = SavedPlaneIndex::read(save, [frame]);
+        for &plane in index.at_hold(meta.gen0) {
+            let result = counts.planes.entry(plane).or_default();
+            let residual = if plane.end.is_some() {
+                "saved_native_plane_registration_generation"
+            } else {
+                "saved_native_plane_guest_extent"
+            };
+            for &change in changes {
+                if SavedPlaneIndex::possibly_touches(plane, (change.start, change.end)) {
+                    result.residual += 1;
+                    scope.native_image_ring(
+                        None,
+                        wf::REPLAY_BACKING,
+                        3,
+                        Predicate::Missing(residual),
+                        Some(plane.image),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -1420,9 +1526,100 @@ pub(super) mod tests {
         }
     }
 
+    fn production_backing_witnesses(witnesses: &mut wf::Witnesses) {
+        let mut mem = mem::MemState::for_test();
+        let mapping = |start, phys| mem::Vma {
+            start,
+            size: PAGE,
+            phys,
+            kind: VmaKind::Direct,
+            prot: PROT_GPU_READ,
+            mtype: 0,
+            name: String::new(),
+            slots: 0,
+            off: 0,
+            born: 0,
+        };
+        mem.vmas.insert(BASE, mapping(BASE, 0));
+        mem.vmas.insert(BASE + PAGE, mapping(BASE + PAGE, PAGE));
+        mem.dmem
+            .insert(0, mem::DmemBlock::test_image_allocation(PAGE, 1, 0));
+        mem.dmem
+            .insert(PAGE, mem::DmemBlock::test_image_allocation(PAGE, 1, 0));
+
+        let mut visits =
+            crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits::default();
+        let mut check = |mem: &mem::MemState, end, expected| {
+            let decision = wf::backing_decision(mem.direct_backing_check(BASE, end));
+            assert_eq!(decision.case(), expected);
+            visits.native_check(
+                wf::REPLAY_BACKING,
+                0,
+                Predicate::ReplayDecision(decision),
+                None,
+                decision.reason(),
+            );
+        };
+        let end = BASE + 2 * PAGE;
+        check(&mem, end, MapCase::Direct);
+        mem.dmem
+            .insert(PAGE, mem::DmemBlock::test_image_allocation(PAGE, 2, 0));
+        check(&mem, end, MapCase::AllocationLifetime);
+        mem.dmem
+            .insert(PAGE, mem::DmemBlock::test_image_allocation(PAGE, 1, 1));
+        check(&mem, end, MapCase::AllocationLifetime);
+        check(&mem, BASE + PAGE, MapCase::Direct);
+        mem.dmem.remove(&PAGE);
+        check(&mem, end, MapCase::AllocationLifetime);
+        mem.vmas.get_mut(&(BASE + PAGE)).unwrap().phys = 2 * PAGE;
+        check(&mem, end, MapCase::Discontinuous);
+        mem.vmas.remove(&(BASE + PAGE));
+        check(&mem, end, MapCase::Unmapped);
+        check(&mem, BASE, MapCase::EmptyRange);
+        for (kind, case) in [
+            (VmaKind::Reserved, MapCase::Reserved),
+            (VmaKind::Flexible, MapCase::Flexible),
+            (VmaKind::Module, MapCase::Module),
+            (VmaKind::Internal, MapCase::Internal),
+        ] {
+            mem.vmas.get_mut(&BASE).unwrap().kind = kind;
+            check(&mem, BASE + PAGE, case);
+        }
+        let first = mem.vmas.get_mut(&BASE).unwrap();
+        first.kind = VmaKind::Direct;
+        first.prot = 0;
+        check(&mem, BASE + PAGE, MapCase::Inaccessible);
+        let first = mem.vmas.get_mut(&BASE).unwrap();
+        first.prot = PROT_GPU_READ;
+        first.phys = u64::MAX;
+        check(&mem, BASE + PAGE, MapCase::Overflow);
+        witnesses.record(wf::REPLAY_BACKING, &visits);
+    }
+
+    #[test]
+    fn production_alias_uses_half_open_physical_ranges() {
+        for (first, second, expected) in [
+            (&[][..], &[(PAGE, 2 * PAGE)][..], MapCase::Disjoint),
+            (&[(0, PAGE)][..], &[(PAGE, 2 * PAGE)][..], MapCase::Disjoint),
+            (
+                &[(0, PAGE)][..],
+                &[(PAGE - 1, 2 * PAGE)][..],
+                MapCase::Aliased,
+            ),
+            (
+                &[(PAGE, 2 * PAGE), (3 * PAGE, 4 * PAGE)][..],
+                &[(3 * PAGE, 4 * PAGE)][..],
+                MapCase::Aliased,
+            ),
+        ] {
+            assert_eq!(alias_decision(first, second).case(), expected);
+        }
+    }
+
     pub(in crate::gpu::native_frame::images::sparse::feed) fn backing_witnesses(
         witnesses: &mut wf::Witnesses,
     ) {
+        production_backing_witnesses(witnesses);
         let start = [
             row(BASE, 2 * PAGE, VmaKind::Direct, 0),
             row(OTHER, PAGE, VmaKind::Direct, 4 * PAGE),
@@ -1469,8 +1666,9 @@ pub(super) mod tests {
         for rule in [wf::REPLAY_BACKING, wf::REPLAY_ALIAS, wf::REPLAY_RESIDENCY] {
             let outcomes = scope.fence_outcomes(rule);
             assert!(
-                outcomes.contains(&Outcome::Exact(true))
-                    && outcomes.contains(&Outcome::Exact(false))
+                rule == wf::REPLAY_BACKING
+                    || outcomes.contains(&Outcome::Exact(true))
+                        && outcomes.contains(&Outcome::Exact(false))
             );
             assert!(
                 outcomes
@@ -1574,13 +1772,11 @@ pub(super) mod tests {
             &mut scope,
         );
         assert_eq!(
-            counts,
-            MapCounts {
-                exact: 6,
-                cross_checked: 2,
-                ..MapCounts::default()
-            }
+            (counts.exact, counts.cross_checked, counts.conflicts),
+            (6, 2, 0)
         );
+        assert_eq!(counts.unindexed_events, 3);
+        assert_eq!(counts.planes.len(), 1);
         let observed = scope.fence_records(wf::REPLAY_BACKING);
         assert_eq!(
             observed.iter().filter(|visit| visit.0 == 3).count(),
@@ -1730,12 +1926,64 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn map_planes_at_one_address_use_their_own_registration_and_extent() {
+        let hold = [row(BASE, PAGE, VmaKind::Reserved, 0)];
+        let observations = [
+            plane(BASE, PAGE, 1, PlaneChange::Hold),
+            plane(BASE, PAGE, 3, PlaneChange::Retire),
+            plane(BASE, 2 * PAGE, 3, PlaneChange::Register),
+        ];
+        let events = [
+            change(2, BASE, BASE + PAGE, Some(MapOperation::HostWrite)),
+            change(
+                3,
+                BASE + PAGE,
+                BASE + 2 * PAGE,
+                Some(MapOperation::HostWrite),
+            ),
+            change(
+                4,
+                BASE + PAGE,
+                BASE + 2 * PAGE,
+                Some(MapOperation::HostWrite),
+            ),
+        ];
+        let counts = observe_map_changes(
+            &events,
+            Some(&hold),
+            &BTreeMap::new(),
+            &[],
+            &observations,
+            &ReplayPlanes::default(),
+            &mut Scope::default(),
+        );
+        assert_eq!(counts.unindexed_events, 1);
+        assert_eq!(counts.planes.len(), 2);
+        for (key, result) in counts.planes {
+            assert_eq!(key.start, BASE);
+            assert_eq!(
+                key.end,
+                Some(BASE + if key.generation == 1 { PAGE } else { 2 * PAGE })
+            );
+            assert_eq!(
+                result,
+                SavedPlaneCounts {
+                    exact: 1,
+                    depends: 0,
+                    residual: 0
+                }
+            );
+        }
+    }
+
+    #[test]
     fn map_domain_reads_the_real_4_2_capture_without_replaying() {
+        use std::io::Write;
         let Some(path) = std::env::var_os("NFSAVE_MAP_DOMAIN_CAPTURE") else {
             return;
         };
         let save = Save::open(std::path::Path::new(&path)).unwrap();
-        assert_eq!(save.meta.format, "NFSAVE3");
+        let mut report = std::io::stdout().lock();
         let mut total = MapCounts::default();
         for frame in 0..save.meta.frames {
             let stats = observe_saved_frame(
@@ -1751,18 +1999,56 @@ pub(super) mod tests {
             total.depends += stats.depends;
             total.cross_checked += stats.cross_checked;
             total.conflicts += stats.conflicts;
+            total.unindexed_events += stats.unindexed_events;
+            for (key, result) in stats.planes {
+                writeln!(report,
+                    "4-2 plane frame={frame} hold={} source={:?} image={:#x} aspect={:#x} start={:#x} end={:?} exact={} DEPENDS={} residual={}",
+                    key.generation, key.source, key.image, key.aspect, key.start, key.end,
+                    result.exact, result.depends, result.residual).unwrap();
+                let aggregate = total.planes.entry(key).or_default();
+                aggregate.exact += result.exact;
+                aggregate.depends += result.depends;
+                aggregate.residual += result.residual;
+            }
         }
-        println!(
-            "4-2 map events: exact={} domain={} FAILS-FOR-ALL={} PASSES-FOR-ALL={} DEPENDS={} cross-checked={} conflicts={}",
+        assert!(
+            !total.planes.is_empty(),
+            "the save supplied no plane identities"
+        );
+        let totals = total
+            .planes
+            .values()
+            .fold(SavedPlaneCounts::default(), |mut sum, plane| {
+                sum.exact += plane.exact;
+                sum.depends += plane.depends;
+                sum.residual += plane.residual;
+                sum
+            });
+        writeln!(
+            report,
+            "4-2 map events: exact={} domain={} FAILS-FOR-ALL={} PASSES-FOR-ALL={} DEPENDS={} cross-checked={} conflicts={} unindexed={}",
             total.exact,
             total.domain,
             total.fails,
             total.passes,
             total.depends,
             total.cross_checked,
-            total.conflicts
-        );
-        assert_eq!((total.exact, total.domain, total.cross_checked), (3, 45, 3));
+            total.conflicts,
+            total.unindexed_events
+        ).unwrap();
+        writeln!(
+            report,
+            "4-2 plane observations: identities={} exact={} DEPENDS={} residual={}",
+            total.planes.len(),
+            totals.exact,
+            totals.depends,
+            totals.residual
+        )
+        .unwrap();
+        if save.meta.format == "NFSAVE3" {
+            assert_eq!((total.exact, total.domain, total.cross_checked), (3, 45, 3));
+            assert!(totals.residual > 0, "legacy hold gaps must be named");
+        }
         assert_eq!(total.passes + total.fails + total.depends, total.domain);
         assert_eq!(total.conflicts, 0);
     }

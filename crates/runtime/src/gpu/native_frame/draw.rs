@@ -5638,7 +5638,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
                         watch.resource(res);
-                        let range = io.buffer_with(res, watch);
+                        let range = if watch.seals_ranges() {
+                            watch.under_exact_vsharp(!cx.unrun.tainted_now(), || io.buffer_with(res, watch))
+                        } else {
+                            io.buffer_with(res, watch)
+                        };
                         if watch.enabled() && matches!(*item, Item::Buffer { .. })
                             && matches!(range, Err(refusal::BUFFER_UNBOUNDED | refusal::BUFFER_UNBOUNDED_GLOBAL)) {
                             watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
@@ -7699,10 +7703,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
 
     fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, scope: &mut allwhy::what_if::Scope) -> Verdict {
         what_if_packet(*at, c, scope);
+        let range_replay = scope.range_replay_capture();
         let mut visit = DrawVisit { at: *at, scope };
         self.what_if_prefix(c, cx, &mut visit);
         let mut range_scope = allwhy::what_if::Scope::default();
-        let capture = allwhy::what_if::wifrange::Capture::new(*at, &mut range_scope, cx.io.rec.write_epoch());
+        let capture = allwhy::what_if::wifrange::Capture::native_draw(
+            *at, &mut range_scope, cx.io.rec.write_epoch(), range_replay,
+        );
         capture.set_context("draw_reaches_resource_binding");
         let verdict = self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit), &capture);
         scope.append_range_checks(*at, range_scope);

@@ -14,6 +14,8 @@ pub(in crate::gpu::native_frame) mod witnesses;
 mod witness_ranges;
 #[cfg(test)]
 pub(crate) mod seal_fixtures;
+#[cfg(test)]
+pub(crate) mod fixrangeb;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
@@ -515,8 +517,43 @@ pub(crate) enum PredicateVisit {
     Partition { id: &'static str, proof: &'static str },
 }
 
+// A diagnostic input provider can opt a specific native check into the seal.
+macro_rules! seal_range {
+    ($watch:expr, $predicate:literal, $part:expr, $operand:expr, $check:path) => {{
+        let operand = $operand;
+        let watch = $watch;
+        if watch.seals_ranges() {
+            match watch.seal_range($predicate, $part, operand, |operand, evaluation| $check(operand, evaluation)) {
+                Ok(result) => result,
+                Err(operand) => $check(operand, &mut rdna::seal::Evaluation::off()),
+            }
+        } else {
+            $check(operand, &mut rdna::seal::Evaluation::off())
+        }
+    }};
+}
+pub(crate) use seal_range;
+
 pub(crate) trait Watch: Copy {
     const ENABLED: bool;
+
+    #[inline(always)]
+    fn seals_ranges(self) -> bool { false }
+
+    #[inline(always)]
+    fn under_exact_vsharp<T>(self, _: bool, f: impl FnOnce() -> T) -> T { f() }
+
+    #[inline(always)]
+    fn seal_range<A, T>(
+        self,
+        _: &'static str,
+        _: usize,
+        operand: A,
+        _: impl FnOnce(A, &mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
+    ) -> Result<T, A> {
+        Err(operand)
+    }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>);
 
     #[inline(always)]
@@ -736,12 +773,18 @@ pub(crate) struct Capture<'a> {
     user: Cell<u32>,
     site: Cell<Site>,
     epoch: u64,
+    replay_capture: Option<u64>,
+    exact_range: Cell<bool>,
 }
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
         Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None), taint: Cell::new(None), predicate: Cell::new(None),
-            user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch }
+            user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch, replay_capture: None, exact_range: Cell::new(false) }
+    }
+
+    pub(in crate::gpu::native_frame) fn native_draw(at: At, scope: &'a mut Scope, epoch: u64, replay_capture: u64) -> Self {
+        Self { replay_capture: Some(replay_capture), ..Self::new(at, scope, epoch) }
     }
 
     pub(crate) fn set_context(&self, context: &'static str) {
@@ -776,6 +819,56 @@ impl<'a> Capture<'a> {
 
 impl Watch for &Capture<'_> {
     const ENABLED: bool = true;
+
+    fn seals_ranges(self) -> bool { self.replay_capture.is_some() }
+
+    fn under_exact_vsharp<T>(self, exact: bool, f: impl FnOnce() -> T) -> T {
+        let outer = self.exact_range.replace(exact);
+        let value = f();
+        self.exact_range.set(outer);
+        value
+    }
+
+    fn seal_range<A, T>(
+        self,
+        predicate: &'static str,
+        _: usize,
+        operand: A,
+        decide: impl FnOnce(A, &mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
+    ) -> Result<T, A> {
+        // The stage has already read the V# for the actual binding. A
+        // survey or a buffer without that resolved descriptor has no input.
+        let Some(capture) = self.replay_capture else { return Err(operand) };
+        let site = self.site.get();
+        if predicate != "descriptor.vsharp.oob_extent" || !self.exact_range.get() || site.resource.is_none() {
+            return Err(operand);
+        }
+        use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run};
+        let mut scope = self.scope.borrow_mut();
+        let mut evaluation = Evaluation::<On>::begin(&mut scope.sealed, || Input {
+            row: RowKey {
+                family: "wifrange",
+                owner: "../desc.rs::Vsharp::isa_bytes",
+                check: "descriptor.vsharp.oob_extent",
+                part: "0",
+                prerequisite: "All OOB_SELECT values jointly with the record count, before a shader extent is used",
+            },
+            scenario: "observed",
+            class: "resolved-vsharp",
+            occurrence: Occurrence {
+                command: self.at.cmd(),
+                version: self.epoch,
+                // The predicate consumes a resolved descriptor value. It
+                // does not query a backing allocation or reuse a receipt.
+                generation: 0,
+            },
+            run: Run::Replay { capture },
+            provenance: Provenance::Exact { facts: "resolved native buffer descriptor" },
+            device_offer: 0,
+            specialization: site.stage,
+        });
+        Ok(decide(operand, &mut evaluation))
+    }
     fn texture_components(self, words: Option<u16>) { self.components(words); }
     fn user_proven(self, index: usize) -> bool { index < 32 && self.user.get() & (1 << index) != 0 }
     fn user_mask(self, mask: u32) { self.user.set(mask); }

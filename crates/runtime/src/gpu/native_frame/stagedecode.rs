@@ -3214,6 +3214,99 @@ impl<C: Census> NativeStages<C> {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
+
+    #[inline(always)]
+    fn decide_sgpr_source<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<Addr, super::guest::Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Addr, super::guest::Why> {
+        match input() {
+            value @ Ok(_) => rdna::decide!(P, evaluation, "binding.sgpr.source.supplied", value),
+            value @ Err(_) => rdna::decide!(P, evaluation, "binding.sgpr.source.refused", value),
+        }
+    }
+
+    #[inline(always)]
+    fn check_sgpr_source<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<Addr, super::guest::Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Addr, super::guest::Why> {
+        let result = Self::decide_sgpr_source(input, evaluation);
+        rdna::consume_decision!(P, evaluation, "binding.sgpr.source.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_sgpr_word<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<u32, super::guest::Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<u32, super::guest::Why> {
+        match input() {
+            value @ Ok(_) => rdna::decide!(P, evaluation, "binding.sgpr.word.supplied", value),
+            value @ Err(_) => rdna::decide!(P, evaluation, "binding.sgpr.word.refused", value),
+        }
+    }
+
+    #[inline(always)]
+    fn check_sgpr_word<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<u32, super::guest::Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<u32, super::guest::Why> {
+        let result = Self::decide_sgpr_word(input, evaluation);
+        rdna::consume_decision!(P, evaluation, "binding.sgpr.word.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_sgpr_placement<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<BufRef, &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<BufRef, &'static str> {
+        match input() {
+            value @ Ok(_) => rdna::decide!(P, evaluation, "binding.sgpr.device_placement.supplied", value),
+            value @ Err(_) => rdna::decide!(P, evaluation, "binding.sgpr.device_placement.refused", value),
+        }
+    }
+
+    #[inline(always)]
+    fn check_sgpr_placement<P: rdna::seal::EvaluationPolicy>(
+        input: impl FnOnce() -> Result<BufRef, &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<BufRef, &'static str> {
+        let result = Self::decide_sgpr_placement(input, evaluation);
+        rdna::consume_decision!(P, evaluation, "binding.sgpr.device_placement.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_sgpr_address<P: rdna::seal::EvaluationPolicy>(
+        input: (u64, u32, u32), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u64, u64)> {
+        match input.0.checked_add(u64::from(input.1)).and_then(|start| {
+            start.checked_add(4 * u64::from(input.2)).map(|limit| (start, limit))
+        }) {
+            value @ Some(_) => rdna::decide!(P, evaluation, "binding.sgpr.address.bounded", value),
+            None => None,
+        }
+    }
+
+    #[inline(always)]
+    fn check_sgpr_address<P: rdna::seal::EvaluationPolicy>(
+        input: (u64, u32, u32), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u64, u64)> {
+        let result = Self::decide_sgpr_address(input, evaluation);
+        rdna::consume_decision!(P, evaluation, "binding.sgpr.address.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_sgpr_contents<'a, P: rdna::seal::EvaluationPolicy>(
+        input: (&'a dyn super::issue::seam::Arena, GuestRange), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<&'a str> {
+        match input.0.save_hole(input.1) {
+            None => rdna::decide!(P, evaluation, "binding.sgpr.device_contents.proved", None),
+            value @ Some(_) => rdna::decide!(P, evaluation, "binding.sgpr.device_contents.save_hole", value),
+        }
+    }
+
+    #[inline(always)]
+    fn check_sgpr_contents<'a, P: rdna::seal::EvaluationPolicy>(
+        input: (&'a dyn super::issue::seam::Arena, GuestRange), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<&'a str> {
+        let result = Self::decide_sgpr_contents(input, evaluation);
+        rdna::consume_decision!(P, evaluation, "binding.sgpr.device_contents.use", result)
+    }
+
     pub(super) fn sgpr_block<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &Plan, user: &[u32], addr: u64,
         mut observation: Option<(&str, &mut Evidence)>) -> Result<SgprBlock, Refuse> {
         let watch = guest.watch;
@@ -3225,7 +3318,7 @@ impl<C: Census> NativeStages<C> {
         for (index, (load, out)) in plan.loads.iter().zip(translate::load_offsets(plan)).enumerate() {
             watch.resource(index);
             let result = (|| -> Result<(), Refuse> {
-                let source = guest.chain_ptr(&load.ptr, user, addr);
+                let source = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.source", index, || guest.chain_ptr(&load.ptr, user, addr), Self::check_sgpr_source);
                 #[cfg(test)]
                 {
                     descriptor_branch!(SgprSource, source.is_ok());
@@ -3262,8 +3355,7 @@ impl<C: Census> NativeStages<C> {
                         return Ok(());
                     }
                 };
-                let start = base.checked_add(u64::from(load.offset));
-                let limit = start.and_then(|start| start.checked_add(4 * u64::from(load.dwords)));
+                let span = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.address", index, (base, load.offset, load.dwords), Self::check_sgpr_address);
                 if watch.enabled() {
                     let watch = watch.predicate("NativeStages::sgpr_block::load_span");
                     // pointer_decode supplies a 48-bit base. Both addends are bounded u32
@@ -3271,16 +3363,16 @@ impl<C: Census> NativeStages<C> {
                     watch.record(R::SgprAddress, 2, RangeOutcome::UnsignedWindow {
                         lo: 0, hi: super::ranges::GUEST_END - 1, max: super::ranges::GUEST_END - 1,
                     }, Some(base), None);
+                    let start = base.checked_add(u64::from(load.offset));
                     watch.record(R::SgprAddress, 0, RangeOutcome::Exact(start.is_some()), start, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
-                    watch.record(R::SgprAddress, 1, RangeOutcome::Exact(limit.is_some()), limit, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+                    watch.record(R::SgprAddress, 1, RangeOutcome::Exact(span.is_some()), span.map(|(_, limit)| limit), Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
                 }
-                let base = start.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
-                let limit = limit.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let (base, limit) = span.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
                 let mut at = base;
                 while at < limit {
                     let start = at;
                     let dword = out + ((start - base) / 4) as u32;
-                    let word = guest.word(at);
+                    let word = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.word", (dword - out) as usize, || guest.word(at), Self::check_sgpr_word);
                     #[cfg(test)]
                     descriptor_branch!(SgprWord, word.is_ok());
                     if watch.enabled() {
@@ -3311,7 +3403,7 @@ impl<C: Census> NativeStages<C> {
                             }
                             let range = GuestRange { base: start, len: at - start };
                             // The draw checks this range's device address and skipped writers before issuing the copy.
-                            let placement = guest.arena.locate(range);
+                            let placement = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.device_placement", index, || guest.arena.locate(range), Self::check_sgpr_placement);
                             #[cfg(test)]
                             descriptor_branch!(SgprPlacement, placement.is_ok());
                             watch.predicate("Arena::locate").assumed(R::SgprPlacement, 0, placement.is_ok(),
@@ -3329,7 +3421,7 @@ impl<C: Census> NativeStages<C> {
                                 if placement.is_err() || hole.is_some() { continue; }
                             }
                             placement.map_err(failed)?;
-                            if let Some(kind) = guest.arena.save_hole(range) {
+                            if let Some(kind) = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.device_contents", index, (guest.arena, range), Self::check_sgpr_contents) {
                                 if watch.enabled() { continue; }
                                 return Err(failed(not_proven_detail(kind)));
                             }

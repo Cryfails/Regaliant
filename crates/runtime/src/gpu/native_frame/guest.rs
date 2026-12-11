@@ -5,7 +5,7 @@
 use super::compute::{GuestRange, Verdict, decisive_table_visit, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
-use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
+use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch, seal_range}};
 use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
 use crate::gpu::desc::Vsharp;
 use rdna::analysis::{Prov, Ptr};
@@ -44,24 +44,21 @@ fn use_scalar_linearity<P: EvaluationPolicy>(linear: bool, evaluation: &mut Eval
 pub(super) fn scalar_vsharp_range_evaluated<W: Watch, P: EvaluationPolicy>(
     v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool), evaluation: &mut Evaluation<'_, P>,
 ) -> Result<GuestRange, Why> {
+    scalar_vsharp_range_with_linearity(v, watch, |v| {
+        let result = decide_scalar_linearity(v, evaluation);
+        use_scalar_linearity(result, evaluation)
+    }, on_linearity)
+}
+
+#[inline(always)]
+pub(super) fn scalar_vsharp_range_with_linearity<W: Watch>(
+    v: &Vsharp, watch: W, linearity: impl FnOnce(&Vsharp) -> bool, on_linearity: impl FnOnce(bool),
+) -> Result<GuestRange, Why> {
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    let linear = decide_scalar_linearity(v, evaluation);
-    if W::ENABLED {
-        watch.under_predicate("guest.rs::scalar_vsharp_range", || {
-            watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
-            decisive_table_visit(watch, R::BufferScalar, 0, "scalar_vsharp_has_linear_layout", linear, Some(u64::from(v.raw[1])));
-            // RDNA2 ISA §7.2.1 and Table 37: scalar loads do not use
-            // either vector address modifier. Cache swizzle is independent.
-            watch.record(R::BufferScalar, 1, Outcome::Relation {
-                domain: "vsharp_word1:u32,vsharp_word3:u32",
-                passes_if: "(word1 & 0x80000000) == 0 && (word3 & 0x00800000) == 0",
-            }, None, None);
-        });
-    }
-    if !use_scalar_linearity(linear, evaluation) {
+    if !linearity(v) {
         on_linearity(false);
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
@@ -354,6 +351,303 @@ fn check_pointer_slot<P: EvaluationPolicy>(at: u64, off: u32, len: u64, evaluati
     }
 }
 
+#[inline(always)]
+fn decide_writer_blocked<P: EvaluationPolicy>((book, blanket, deferred, range): (Option<BookRef<'_>>, bool, bool, GuestRange), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match !deferred && book.is_some_and(|book| if blanket { book.covers(range) } else { book.covers_known(range) }) {
+        true => rdna::decide!(P, evaluation, "guest.word.writer.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.word.writer.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_writer_blocked<P: EvaluationPolicy>(operand: (Option<BookRef<'_>>, bool, bool, GuestRange), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_writer_blocked(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.writer.use", result)
+}
+
+#[inline(always)]
+fn decide_ordered_word<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand() {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.word.value.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.word.value.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_ordered_word<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_ordered_word(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.value.use", result)
+}
+
+#[inline(always)]
+fn decide_ordered_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand() {
+        true => rdna::decide!(P, evaluation, "guest.word.device.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.word.device.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_ordered_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_ordered_device(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.device.use", result)
+}
+
+#[inline(always)]
+fn decide_forward_depth<P: EvaluationPolicy>(operand: u8, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand < FORWARD_DEPTH {
+        true => rdna::decide!(P, evaluation, "guest.word.forward_depth.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.word.forward_depth.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_forward_depth<P: EvaluationPolicy>(operand: u8, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_forward_depth(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.forward_depth.use", result)
+}
+
+#[inline(always)]
+fn decide_forward_source<P: EvaluationPolicy>(operand: (&dyn Arena, u64), evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match operand.0.forward_source(operand.1) {
+        some @ Some(_) => rdna::decide!(P, evaluation, "guest.word.forward_source.supplied", some),
+        None => rdna::decide!(P, evaluation, "guest.word.forward_source.unavailable", None),
+    }
+}
+
+#[inline(always)]
+fn check_forward_source<P: EvaluationPolicy>(operand: (&dyn Arena, u64), evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    let result = decide_forward_source(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.forward_source.use", result)
+}
+
+#[inline(always)]
+fn decide_save_route<'a, P: EvaluationPolicy>(operand: (&'a dyn Arena, GuestRange), evaluation: &mut Evaluation<'_, P>) -> Option<&'a str> {
+    match operand.0.save_hole(operand.1) {
+        hole @ Some(_) => rdna::decide!(P, evaluation, "guest.word.save_contents.yes", hole),
+        None => rdna::decide!(P, evaluation, "guest.word.save_contents.no", None),
+    }
+}
+
+#[inline(always)]
+fn check_save_route<'a, P: EvaluationPolicy>(operand: (&'a dyn Arena, GuestRange), evaluation: &mut Evaluation<'_, P>) -> Option<&'a str> {
+    let result = decide_save_route(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.save_contents.use", result)
+}
+
+#[inline(always)]
+fn decide_save_version<P: EvaluationPolicy>(operand: (&dyn Arena, Option<u32>, GuestRange, &str), evaluation: &mut Evaluation<'_, P>) -> Option<u32> {
+    match rewrote_version(operand.0, operand.1, operand.2, operand.3) {
+        some @ Some(_) => rdna::decide!(P, evaluation, "guest.word.save_version.supplied", some),
+        None => rdna::decide!(P, evaluation, "guest.word.save_version.unavailable", None),
+    }
+}
+
+#[inline(always)]
+fn check_save_version<P: EvaluationPolicy>(operand: (&dyn Arena, Option<u32>, GuestRange, &str), evaluation: &mut Evaluation<'_, P>) -> Option<u32> {
+    let result = decide_save_version(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.save_version.use", result)
+}
+
+#[inline(always)]
+fn decide_contents_proved<P: EvaluationPolicy>(operand: Option<u32>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand.is_some() {
+        true => rdna::decide!(P, evaluation, "guest.word.contents_proved.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.word.contents_proved.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_contents_proved<P: EvaluationPolicy>(operand: Option<u32>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_contents_proved(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.contents_proved.use", result)
+}
+
+#[inline(always)]
+fn decide_arena_word<P: EvaluationPolicy>(operand: (&dyn Arena, GuestRange, &mut [u8; 4]), evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    match operand.0.read(operand.1, operand.2) {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.word.arena_read.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.word.arena_read.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_arena_word<P: EvaluationPolicy>(operand: (&dyn Arena, GuestRange, &mut [u8; 4]), evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_arena_word(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.arena_read.use", result)
+}
+
+#[inline(always)]
+fn decide_chain_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand() {
+        true => rdna::decide!(P, evaluation, "guest.pointer.device_chain.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.pointer.device_chain.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_chain_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_chain_device(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.device_chain.use", result)
+}
+
+#[inline(always)]
+fn decide_slot_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand() {
+        true => rdna::decide!(P, evaluation, "guest.pointer.device_slot.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.pointer.device_slot.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_slot_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_slot_device(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.device_slot.use", result)
+}
+
+#[inline(always)]
+fn decide_source_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand() {
+        true => rdna::decide!(P, evaluation, "guest.word.device_source.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.word.device_source.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_source_device<P: EvaluationPolicy>(operand: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_source_device(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.word.device_source.use", result)
+}
+
+#[inline(always)]
+fn decide_provenance_word<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand() {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.provenance.word.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.provenance.word.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_provenance_word<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_provenance_word(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.provenance.word.use", result)
+}
+
+#[inline(always)]
+fn decide_provenance_address<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<Val, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<Val, Why> {
+    match operand() {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.provenance.address.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.provenance.address.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_provenance_address<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<Val, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<Val, Why> {
+    let result = decide_provenance_address(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.provenance.address.use", result)
+}
+
+#[inline(always)]
+fn decide_binding_word<P: EvaluationPolicy>(operand: Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.vsharp.binding_word.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.vsharp.binding_word.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_binding_word<P: EvaluationPolicy>(operand: Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_binding_word(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.vsharp.binding_word.use", result)
+}
+
+#[inline(always)]
+fn decide_scalar_word<P: EvaluationPolicy>(operand: Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand {
+        ok @ Ok(_) => rdna::decide!(P, evaluation, "guest.vsharp.scalar_word.supplied", ok),
+        err @ Err(_) => rdna::decide!(P, evaluation, "guest.vsharp.scalar_word.unavailable", err),
+    }
+}
+
+#[inline(always)]
+fn check_scalar_word<P: EvaluationPolicy>(operand: Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_scalar_word(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.vsharp.scalar_word.use", result)
+}
+
+#[inline(always)]
+fn decide_binding_clean<P: EvaluationPolicy>(operand: (Option<usize>, Option<&std::cell::RefCell<Vec<(u64, &'static str)>>>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match operand.0 == operand.1.map(|log| log.borrow().len()) {
+        true => rdna::decide!(P, evaluation, "guest.vsharp.no_substitution.yes", true),
+        false => rdna::decide!(P, evaluation, "guest.vsharp.no_substitution.no", false),
+    }
+}
+
+#[inline(always)]
+fn check_binding_clean<P: EvaluationPolicy>(operand: (Option<usize>, Option<&std::cell::RefCell<Vec<(u64, &'static str)>>>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_binding_clean(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.vsharp.no_substitution.use", result)
+}
+
+#[inline(always)]
+fn decide_pointer_low<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand() {
+        word @ Ok(_) => rdna::decide!(P, evaluation, "guest.pointer.low_word.supplied", word),
+        why @ Err(_) => rdna::decide!(P, evaluation, "guest.pointer.low_word.unavailable", why),
+    }
+}
+
+#[inline(always)]
+fn check_pointer_low<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_pointer_low(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.low_word.use", result)
+}
+
+#[inline(always)]
+fn decide_pointer_high<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand() {
+        word @ Ok(_) => rdna::decide!(P, evaluation, "guest.pointer.raw_high_word.supplied", word),
+        why @ Err(_) => rdna::decide!(P, evaluation, "guest.pointer.raw_high_word.unavailable", why),
+    }
+}
+
+#[inline(always)]
+fn check_pointer_high<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_pointer_high(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.raw_high_word.use", result)
+}
+
+#[inline(always)]
+fn decide_address_high<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    match operand() {
+        word @ Ok(_) => rdna::decide!(P, evaluation, "guest.pointer.address_high_word.supplied", word),
+        why @ Err(_) => rdna::decide!(P, evaluation, "guest.pointer.address_high_word.unavailable", why),
+    }
+}
+
+#[inline(always)]
+fn check_address_high<P: EvaluationPolicy>(operand: impl FnOnce() -> Result<u32, Why>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, Why> {
+    let result = decide_address_high(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.address_high_word.use", result)
+}
+
+#[inline(always)]
+fn decide_pair_form<'a, P: EvaluationPolicy>(
+    words: &'a [Prov], evaluation: &mut Evaluation<'_, P>,
+) -> Option<&'a [Prov; 2]> {
+    match <&[Prov; 2]>::try_from(words) {
+        Ok(pair) => rdna::decide!(P, evaluation, "guest.pointer.pair_form.pair", Some(pair)),
+        Err(_) => rdna::decide!(P, evaluation, "guest.pointer.pair_form.other", None),
+    }
+}
+
+#[inline(always)]
+fn check_pair_form<'a, P: EvaluationPolicy>(
+    words: &'a [Prov], evaluation: &mut Evaluation<'_, P>,
+) -> Option<&'a [Prov; 2]> {
+    let pair = decide_pair_form(words, evaluation);
+    rdna::consume_decision!(P, evaluation, "guest.pointer.pair_form.use", pair)
+}
 impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     fn pointer(&self, value: u64) -> Result<u64, Why> {
         let result = if OBSERVE {
@@ -421,7 +715,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// A word a skipped command may have written is not the save's (and not a copy's destination, whose source it may have changed).
     fn unrun_check(&self, addr: u64) -> Result<(), Why> {
         let r = GuestRange { base: addr, len: 4 };
-        let blocked = self.log.is_none() && self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) });
+        let blocked = seal_range!(self.watch, "guest.word.writer", 0, (self.unrun, self.blanket, self.log.is_some(), r), check_writer_blocked);
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::unrun_check", || {
                 self.watch.writer(blocked, r, self.unrun, self.blanket);
@@ -439,7 +733,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
 
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
         self.watch.under_predicate("guest.rs::GuestReader::word", || {
-            self.word_with_evidence(R::GuestWord, 0, || self.word_via(addr, 0))
+            self.word_with_evidence(R::GuestWord, 0, || seal_range!(self.watch, "guest.word.value", 0, || self.word_via(addr, 0), check_ordered_word))
         })
     }
 
@@ -483,14 +777,16 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         let r = GuestRange { base: addr, len: 4 };
         // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there, unless a proven
         // copy made it from memory the walk holds (`copyproof.rs`): then it is the word the copy read.
-        let device = self.gpu_written_raw(addr, 4);
+        let device = seal_range!(self.watch, "guest.word.device", 0, || self.gpu_written_raw(addr, 4), check_ordered_device);
         if W::ENABLED {
             self.watch.route(R::GuestDevice, device, "device_written");
             decisive_table_visit(self.watch, R::GuestDevice, 0, "ordered_read_uses_device_forwarding", device, Some(addr));
         }
         if device {
-            let within_budget = depth < FORWARD_DEPTH;
-            let source = if within_budget { self.arena.forward_source(addr) } else { None };
+            let within_budget = seal_range!(self.watch, "guest.word.forward_depth", usize::from(depth), depth, check_forward_depth);
+            let source = if within_budget {
+                seal_range!(self.watch, "guest.word.forward_source", 0, (self.arena, addr), check_forward_source)
+            } else { None };
             if W::ENABLED {
                 self.watch.exact(R::GuestCopyDepth, within_budget, Some(u64::from(depth)));
                 decisive_table_visit(self.watch, R::GuestCopyDepth, 0, "guest_forwarding_has_depth_budget", within_budget, Some(u64::from(depth)));
@@ -521,7 +817,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         }
         writer?;
         let mut version = None;
-        let hole = self.arena.save_hole(r);
+        let hole = seal_range!(self.watch, "guest.word.save_contents", 0, (self.arena, r), check_save_route);
         if W::ENABLED {
             self.watch.route(R::GuestSave, hole.is_some(), "saved_word_has_proof_hole");
             decisive_table_visit(self.watch, R::GuestSave, 0, "guest_read_requires_saved_page_version", hole.is_some(), Some(addr));
@@ -530,14 +826,14 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
             // that version's when no other hole names it (the kind is checked besides this one: any other one stays
             // a refusal) and the save holds a version of the page for this submission.
-            version = rewrote_version(self.arena, self.sub, r, kind);
+            version = seal_range!(self.watch, "guest.word.save_version", 0, (self.arena, self.sub, r, kind), check_save_version);
             if W::ENABLED {
                 self.watch.exact(R::GuestVersion, version.is_some(), self.sub.map(u64::from));
                 decisive_table_visit(self.watch, R::GuestVersion, 0, "ordered_read_found_saved_page_version", version.is_some(), self.sub.map(u64::from));
                 self.watch.exact(R::GuestContents, version.is_some(), Some(addr));
                 decisive_table_visit(self.watch, R::GuestContents, 0, "holed_word_has_proven_versioned_contents", version.is_some(), Some(addr));
             }
-            if version.is_none() {
+            if !seal_range!(self.watch, "guest.word.contents_proved", 0, version, check_contents_proved) {
                 match self.lax {
                     Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
                     None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
@@ -551,7 +847,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             Some(w) => w,
             None => {
                 let mut b = [0u8; 4];
-                let read = self.arena.read(r, &mut b);
+                let read = seal_range!(self.watch, "guest.word.arena_read", 0, (self.arena, r, &mut b), check_arena_word);
                 if W::ENABLED {
                     self.watch.result(R::GuestRead, &read);
                     decisive_table_visit(self.watch, R::GuestRead, 0, "arena_reads_current_guest_word", read.is_ok(), Some(addr));
@@ -590,6 +886,11 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// The 64-bit value a pointer is made of: two dwords read as one number (the arithmetic of a pointer, `s_add_u32` and
     /// `s_addc_u32` on the pair, is defined on every bit). To read or fetch through it, use [`Guest::ptr_addr`].
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
+        self.ptr_with_use::<false>(p, user, code_base)
+    }
+
+    #[inline]
+    fn ptr_with_use<const ADDRESS: bool>(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
         match p {
             Ptr::User(i) => {
                 let (lo, hi) = (self.user_word(user, *i as usize), self.user_word(user, *i as usize + 1));
@@ -608,12 +909,12 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }
             Ptr::Mem(inner, off) => {
                 let at = self.ptr_addr(inner, user, code_base)? + *off as u64;
-                self.word_pair(at, false)
+                self.word_pair_for_use::<ADDRESS>(at, false)
             }
             Ptr::Buffer(vsharp, off) => {
                 let range = self.scalar_binding(vsharp, user, code_base)?;
                 let at = self.pointer_slot(range, *off)?;
-                self.word_pair(at, false)
+                self.word_pair_for_use::<ADDRESS>(at, false)
             }
             Ptr::Pc(o) => Ok(code_base + *o),
         }
@@ -632,7 +933,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// V# lie in them) is refused by name and never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
     pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
         self.watch.under_predicate("guest.rs::GuestReader::ptr_addr", || {
-            let raw = self.ptr(p, user, code_base);
+            let raw = self.ptr_with_use::<true>(p, user, code_base);
             if W::ENABLED {
                 if let Ptr::User(index) = p {
                     let high = self.user_word(user, *index as usize + 1);
@@ -649,12 +950,19 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         })
     }
 
-    fn word_pair(&self, at: u64, address: bool) -> Result<u64, Why> {
+    fn word_pair_for_use<const ADDRESS: bool>(&self, at: u64, address: bool) -> Result<u64, Why> {
         // Read both addresses in the diagnostic instance. The canonical
         // instance preserves the original low-word-first short circuit.
-        let low = self.word(at);
+        let low = seal_range!(self.watch, "guest.pointer.low_word", 0, || self.word(at), check_pointer_low);
+        let read_high = || {
+            if ADDRESS {
+                seal_range!(self.watch, "guest.pointer.address_high_word", 1, || self.word(at + 4), check_address_high)
+            } else {
+                seal_range!(self.watch, "guest.pointer.raw_high_word", 1, || self.word(at + 4), check_pointer_high)
+            }
+        };
         if W::ENABLED {
-            let high = self.word(at + 4);
+            let high = read_high();
             self.word_result(R::PointerLo, 0, &low);
             self.word_result(R::PointerHi, 1, &high);
             if address && (low.is_err() || high.is_err()) {
@@ -663,18 +971,19 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }
             return Ok(u64::from(low?) | u64::from(high?) << 32);
         }
-        Ok(u64::from(low?) | u64::from(self.word(at + 4)?) << 32)
+        Ok(u64::from(low?) | u64::from(read_high()?) << 32)
     }
 
     pub(super) fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
-        let result = (|| match p {
+        let read = || match p {
             Prov::User(i) => self.user_word(user, *i as usize).ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
             Prov::Const(c) => Ok(*c),
             Prov::Mem(ptr, off) => self.word(self.ptr_addr(ptr, user, code_base)? + *off as u64),
             Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
-        })();
+        };
+        let result = seal_range!(self.watch, "guest.provenance.word", 0, read, check_provenance_word);
         self.watch.under_predicate("guest.rs::GuestReader::prov", || self.word_result(R::ProvWord, 0, &result));
         result
     }
@@ -687,7 +996,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             Ptr::Mem(inner, off) => match self.chain_ptr(inner, user, code_base)? {
                 Addr::Known(a) => {
                     let at = a + *off as u64;
-                    let device = self.gpu_written(at, 8);
+                    let device = seal_range!(self.watch, "guest.pointer.device_chain", 0, || self.gpu_written(at, 8), check_chain_device);
                     if W::ENABLED {
                         self.watch.under_predicate("guest.rs::GuestReader::chain_ptr", || {
                             self.watch.route(R::PointerDevice, device, "device_written_pair");
@@ -700,7 +1009,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                         }
                         return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
                     }
-                    self.pointer(self.word_pair(at, true)?).map(Addr::Known)
+                    self.pointer(self.word_pair_for_use::<true>(at, true)?).map(Addr::Known)
                 }
                 Addr::Gpu(mut c) => {
                     c.ops.push(Op::Deref64(*off));
@@ -717,21 +1026,21 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
         let descriptor = self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || {
-            self.read_binding_vsharp(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"), |known| super::ranges::observe_scalar_span(known, self.watch))
+            self.read_binding_vsharp::<true>(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"), |known| super::ranges::observe_scalar_span(known, self.watch))
         });
         scalar_vsharp_range_with(&descriptor?, self.watch)
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
-        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None, |_| {}))
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp::<false>(words, user, code_base, None, |_| {}))
     }
 
     pub(super) fn binding_vsharp_with(&self, words: &[Prov; 4], user: &[u32], code_base: u64, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
-        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None, missing))
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp::<false>(words, user, code_base, None, missing))
     }
 
     #[inline]
-    fn read_binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64, caller: Option<&'static str>, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
+    fn read_binding_vsharp<const SCALAR: bool>(&self, words: &[Prov; 4], user: &[u32], code_base: u64, caller: Option<&'static str>, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         let mut known = [None; 4];
@@ -747,6 +1056,11 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base))
                 }
             });
+            let result = if SCALAR {
+                seal_range!(self.watch, "guest.vsharp.scalar_word", i, result, check_scalar_word)
+            } else {
+                seal_range!(self.watch, "guest.vsharp.binding_word", i, result, check_binding_word)
+            };
             self.record_word_since(R::VsharpWord, i as u8, &result, taint_offset);
             if W::ENABLED && let Some(caller) = caller {
                 self.watch.under_predicate(caller, || self.record_word_since(R::VsharpWord, i as u8, &result, taint_offset));
@@ -772,7 +1086,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             return Err(why);
         }
         let v = Vsharp::decode(&raw);
-        let untouched = before == self.lax.map(|l| l.borrow().len());
+        let untouched = seal_range!(self.watch, "guest.vsharp.no_substitution", 0, (before, self.lax), check_binding_clean);
         if W::ENABLED {
             self.watch.exact(R::VsharpUntainted, untouched, Some(v.base));
             decisive_table_visit(self.watch, R::VsharpUntainted, 0, "vsharp_has_no_substituted_word", untouched, Some(v.base));
@@ -824,7 +1138,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         &self, range: GuestRange, off: u32, evaluation: &mut Evaluation<'_, P>,
     ) -> Result<Addr, Why> {
         let at = self.pointer_slot_evaluated(range, off, evaluation)?;
-        let device = self.gpu_written(at, 8);
+        let device = seal_range!(self.watch, "guest.pointer.device_slot", 0, || self.gpu_written(at, 8), check_slot_device);
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::pointer_in_binding", || {
                 self.watch.route(R::PointerDevice, device, "device_written_slot");
@@ -837,7 +1151,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }
             Ok(Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] }))
         } else {
-            let raw = self.word_pair(at, true)?;
+            let raw = self.word_pair_for_use::<true>(at, true)?;
             if W::ENABLED {
                 return self.pointer(raw).map(Addr::Known);
             }
@@ -848,7 +1162,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image
     /// table's entries, read by the CPU where it holds them and by the device where it does not.
     pub(super) fn word_src(&self, addr: u64) -> Result<Src, Why> {
-        let device = self.gpu_written(addr, 4);
+        let device = seal_range!(self.watch, "guest.word.device_source", 0, || self.gpu_written(addr, 4), check_source_device);
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::word_src", || {
                 self.watch.route(R::GuestDevice, device, "device_word_chain");
@@ -865,7 +1179,8 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// the address (known, or the chain the device follows to the pointer) and the bias to add to it: the words are the
     /// halves of `ptr + bias`, or the dword pair stored at `off` from `ptr`, or both known. Any other form is not resolved.
     pub(super) fn pair_addr(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32), Why> {
-        let result = (|| match d {
+        let pair = seal_range!(self.watch, "guest.pointer.pair_form", 0, d, check_pair_form);
+        let result = (|| match pair.ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED))? {
             [Prov::PtrLo(p0, b0), Prov::PtrHi(p1, b1)] if p0 == p1 && b0 == b1 => Ok((self.chain_ptr(p0, user, code_base)?, *b0)),
             [Prov::Mem(p0, o0), Prov::Mem(p1, o1)] if p0 == p1 && *o1 == o0.wrapping_add(4) => {
                 Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
@@ -883,7 +1198,6 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
                 }
             }
-            _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
         })();
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::pair_addr", || {
@@ -896,7 +1210,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
 
     /// `prov`, or the chain the device follows to the value (see `chain_ptr`).
     pub(super) fn chain_prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<Val, Why> {
-        let result = (|| match p {
+        let read = || match p {
             Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..) => self.prov(p, user, code_base).map(Val::Known),
             Prov::Mem(ptr, off) => match self.chain_ptr(ptr, user, code_base)? {
                 Addr::Known(a) => {
@@ -925,7 +1239,12 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     Val::Gpu(c)
                 }
             }),
-        })();
+        };
+        let result = if self.watch.seals_ranges() && matches!(p, Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..)) {
+            seal_range!(self.watch, "guest.provenance.address", 0, read, check_provenance_address)
+        } else {
+            read()
+        };
         if W::ENABLED && !matches!(p, Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..)) {
             self.watch.under_predicate("guest.rs::GuestReader::chain_prov", || {
                 match &result {

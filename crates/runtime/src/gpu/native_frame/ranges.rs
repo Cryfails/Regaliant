@@ -1,6 +1,6 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
-use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch}};
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch, seal_range}};
 use super::issue::seam::Arena;
 use super::compute::GuestRange;
 use super::draw::refusal;
@@ -314,6 +314,175 @@ const TARGET_PREFIX: &str = "remaining_span_can_intersect";
 const TARGET_MEMBERSHIP: &str = "span_contains_address";
 const TARGET_REMAINING: &str = "declared_bytes_remaining";
 
+#[inline(always)]
+fn decide_target_kind<P: EvaluationPolicy>(kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if matches!(kind, ResKind::Buffer | ResKind::ImageTable) {
+        rdna::decide!(P, evaluation, "range.target.resource_kind.buffer_or_table", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.resource_kind.other_kind", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_kind<P: EvaluationPolicy>(kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_kind(kind, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.resource_kind.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_words<P: EvaluationPolicy>(count: usize, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if vsharp_word_count(count) {
+        rdna::decide!(P, evaluation, "range.target.word_count.four_words", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.word_count.other_count", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_words<P: EvaluationPolicy>(count: usize, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_words(count, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.word_count.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_linear<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if descriptor_linear(v) {
+        rdna::decide!(P, evaluation, "range.target.linear.linear", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.linear.swizzled", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_linear<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_linear(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.linear.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_nonempty<P: EvaluationPolicy>(range: Option<GuestRange>, evaluation: &mut Evaluation<'_, P>) -> Option<GuestRange> {
+    match range {
+        Some(range) if nonempty_declaration(Some(range)) => rdna::decide!(P, evaluation, "range.target.nonempty.nonempty", Some(range)),
+        _ => rdna::decide!(P, evaluation, "range.target.nonempty.absent_or_empty", None),
+    }
+}
+
+#[inline(always)]
+fn check_target_nonempty<P: EvaluationPolicy>(range: Option<GuestRange>, evaluation: &mut Evaluation<'_, P>) -> Option<GuestRange> {
+    let selected = decide_target_nonempty(range, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.nonempty.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_prefix<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if before_end(query.0, query.1) {
+        rdna::decide!(P, evaluation, "range.target.prefix.may_intersect", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.prefix.past_prefix", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_prefix<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_prefix(query, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.prefix.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_membership<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if before_end(query.0, query.1) {
+        rdna::decide!(P, evaluation, "range.target.membership.contains", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.membership.outside", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_membership<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_membership(query, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.membership.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_independent<P: EvaluationPolicy>(input: (&[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !input.0.iter().any(|half| match half {
+        Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == input.1,
+        _ => false,
+    }) {
+        rdna::decide!(P, evaluation, "range.target.independent.independent", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.independent.source", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_independent<P: EvaluationPolicy>(input: (&[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_independent(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.independent.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_identity<P: EvaluationPolicy>(input: (GuestRange, GuestRange, &[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if input.0 == input.1 && input.2 == input.3 {
+        rdna::decide!(P, evaluation, "range.target.identity.same", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.identity.different", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_identity<P: EvaluationPolicy>(input: (GuestRange, GuestRange, &[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_identity(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.identity.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_earliest<P: EvaluationPolicy>(input: (usize, Option<usize>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if input.1.is_none_or(|prior| input.0 < prior) {
+        rdna::decide!(P, evaluation, "range.target.earliest_slot.selected", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.earliest_slot.retained", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_earliest<P: EvaluationPolicy>(input: (usize, Option<usize>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_earliest(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.earliest_slot.use", selected)
+}
+
+#[inline(always)]
+fn decide_vsharp_extent<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match v.isa_bytes() {
+        Some(bytes) => rdna::decide!(P, evaluation, "descriptor.vsharp.oob_extent.bounded", Some(bytes)),
+        None => rdna::decide!(P, evaluation, "descriptor.vsharp.oob_extent.unbounded", None),
+    }
+}
+
+#[inline(always)]
+fn vsharp_extent<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    let bytes = decide_vsharp_extent(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.vsharp.oob_extent.use", bytes)
+}
+
+#[inline(always)]
+fn decide_target_decode<P: EvaluationPolicy>(
+    decode: impl FnOnce() -> Result<Vsharp, Why>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, Why> {
+    match decode() {
+        binding @ Ok(_) => rdna::decide!(P, evaluation, "range.target.decoded.complete", binding),
+        refusal @ Err(_) => rdna::decide!(P, evaluation, "range.target.decoded.unproved", refusal),
+    }
+}
+
+#[inline(always)]
+fn check_target_decode<P: EvaluationPolicy>(
+    decode: impl FnOnce() -> Result<Vsharp, Why>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, Why> {
+    let binding = decide_target_decode(decode, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.decoded.use", binding)
+}
+
 fn vsharp_word_count(len: usize) -> bool { len == 4 }
 
 fn decoded_target<T, E>(binding: &Result<T, E>) -> bool { binding.is_ok() }
@@ -431,9 +600,9 @@ pub(super) fn linear_bytes_with(v: &Vsharp, access: impl FnOnce() -> Option<(u32
 
 #[inline(always)]
 fn decide_linear_bytes<P: EvaluationPolicy>(
-    v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, evaluation: &mut Evaluation<'_, P>,
+    v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
 ) -> Option<u64> {
-    if let Some(bytes) = v.isa_bytes() {
+    if let Some(bytes) = seal_range!(watch, "descriptor.vsharp.oob_extent", 0, v, vsharp_extent) {
         return rdna::decide!(P, evaluation, "range.linear_reach.from_descriptor", Some(bytes));
     }
     match access() {
@@ -447,7 +616,7 @@ fn decide_linear_bytes<P: EvaluationPolicy>(
 pub(super) fn linear_bytes_evaluated<P: EvaluationPolicy>(
     v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
 ) -> Option<u64> {
-    let bytes = decide_linear_bytes(v, access, evaluation);
+    let bytes = decide_linear_bytes(v, access, watch, evaluation);
     exact(watch, R::LinearReach, "linear_bytes", bytes.is_some(), bytes);
     rdna::consume_decision!(P, evaluation, "range.linear_reach.use", bytes)
 }
@@ -554,7 +723,8 @@ pub(super) struct RecordedBindings<'a> {
 }
 
 pub(super) fn earliest_slot_with(slot: usize, prior_slot: Option<usize>, watch: impl Watch) -> bool {
-    route(watch, R::TargetSelected, "earliest_equivalent_declaration", prior_slot.is_none_or(|prior| slot < prior))
+    route(watch, R::TargetSelected, "earliest_equivalent_declaration",
+        seal_range!(watch, "range.target.earliest_slot", slot, (slot, prior_slot), check_target_earliest))
 }
 
 impl<'a> RecordedBindings<'a> {
@@ -632,17 +802,17 @@ impl<'a> RecordedBindings<'a> {
         let watch = guest.watch;
         let mut targets = Vec::new();
         for (slot, res) in self.plan.resources.iter().enumerate() {
-            let compatible = matches!(res.kind, ResKind::Buffer | ResKind::ImageTable);
+            let compatible = seal_range!(watch, "range.target.resource_kind", slot, res.kind, check_target_kind);
             if !route(watch, R::TargetKind, "buffer_or_table_declaration", compatible) {
                 continue;
             }
             let count = res.dwords.len();
-            if !route(watch, R::TargetWords, TARGET_WORDS, vsharp_word_count(count)) {
+            if !route(watch, R::TargetWords, TARGET_WORDS, seal_range!(watch, "range.target.word_count", slot, count, check_target_words)) {
                 continue;
             }
             let words = <&[Prov; 4]>::try_from(res.dwords.as_slice()).expect("four descriptor words");
             let scalar = res.scalar || res.kind == ResKind::ImageTable;
-            let binding = guest.binding_vsharp_with(words, user, code_base, |known| {
+            let binding = seal_range!(watch, "range.target.decoded", slot, || guest.binding_vsharp_with(words, user, code_base, |known| {
                 if watch.enabled() {
                     // The command plan fixes the form even when the writer
                     // has not supplied its data. The decode consumes the
@@ -658,23 +828,26 @@ impl<'a> RecordedBindings<'a> {
                     observe_target_descriptor(known, scalar, watch);
                     observe_target_search(watch);
                 }
-            });
+            }), check_target_decode);
             exact(watch, R::TargetDecoded, TARGET_DECODED, decoded_target(&binding), None);
             let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if scalar {
-                super::guest::scalar_vsharp_range_deciding(&v, watch, |linear| {
+                super::guest::scalar_vsharp_range_with_linearity(&v, watch, |v| {
+                    seal_range!(watch, "range.target.linear", slot, v, check_target_linear)
+                }, |linear| {
                     route(watch, R::TargetLinear, TARGET_LINEAR, linear);
                 }).ok()
             } else if {
-                route(watch, R::TargetLinear, TARGET_LINEAR, descriptor_linear(&v))
+                route(watch, R::TargetLinear, TARGET_LINEAR, seal_range!(watch, "range.target.linear", slot, &v, check_target_linear))
                     && super::fmtbuf::v_sharp_fields(&v).is_ok()
             } {
-                v.isa_bytes().and_then(|len| guest_range_with(v.base, len, watch).ok())
+                seal_range!(watch, "descriptor.vsharp.oob_extent", slot, &v, vsharp_extent)
+                    .and_then(|len| guest_range_with(v.base, len, watch).ok())
             } else {
                 None
             };
-            let nonempty = range.filter(|r| nonempty_declaration(Some(*r)));
+            let nonempty = seal_range!(watch, "range.target.nonempty", slot, range, check_target_nonempty);
             route(watch, R::TargetNonempty, TARGET_NONEMPTY, nonempty.is_some());
             if let Some(range) = nonempty {
                 targets.push((RecordedBuffer { slot, range }, 0));
@@ -697,21 +870,20 @@ impl<'a> RecordedBindings<'a> {
         let mut target: Option<RecordedBuffer> = None;
         let watch = guest.watch;
         for &(view, prefix_end) in targets[..through].iter().rev() {
-            if !route(watch, R::TargetPrefix, TARGET_PREFIX, before_end(base, prefix_end)) {
+            if !route(watch, R::TargetPrefix, TARGET_PREFIX, seal_range!(watch, "range.target.prefix", view.slot, (base, prefix_end), check_target_prefix)) {
                 break;
             }
             let words = self.plan.resources[view.slot].dwords.as_slice();
-            let intersects = before_end(base, view.range.base + view.range.len);
-            let independent = || !prov.iter().any(|half| match half {
-                Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
-                _ => false,
-            });
+            let intersects = seal_range!(watch, "range.target.membership", view.slot,
+                (base, view.range.base + view.range.len), check_target_membership);
             if !route(watch, R::TargetMembership, TARGET_MEMBERSHIP, intersects)
-                || !route(watch, R::TargetIndependent, "not_the_pointer_source", independent()) {
+                || !route(watch, R::TargetIndependent, "not_the_pointer_source",
+                    seal_range!(watch, "range.target.independent", view.slot, (prov, words), check_target_independent)) {
                 continue;
             }
             if let Some(prior) = target {
-                let same = prior.range == view.range && self.plan.resources[prior.slot].dwords == words;
+                let same = seal_range!(watch, "range.target.identity", view.slot,
+                    (prior.range, view.range, self.plan.resources[prior.slot].dwords.as_slice(), words), check_target_identity);
                 if !exact(watch, R::TargetIdentity, "matching_declaration_identity", same, Some(view.slot as u64)) {
                     return None;
                 }

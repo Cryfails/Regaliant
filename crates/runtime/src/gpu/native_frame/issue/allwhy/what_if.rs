@@ -422,6 +422,8 @@ pub(crate) struct Scope {
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
+    range_replay_capture: Option<u64>,
+    range_replay_batches: Vec<rdna::seal::WitnessBatch>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -613,7 +615,17 @@ impl Scope {
         }
     }
 
+    pub(in crate::gpu::native_frame) fn range_replay_capture(&mut self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self.range_replay_capture.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(crate) fn append_range_checks(&mut self, at: At, mut source: Scope) {
+        if source.sealed.events().next().is_some() {
+            self.range_replay_batches.push(std::mem::take(&mut source.sealed));
+        }
+
         if let Some(mut checks) = source.checks.remove(&at) {
             self.checks.entry(at).or_default().append(&mut checks);
         }
@@ -933,6 +945,16 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        // Actual exact replay decisions are distinct from fixture partitions.
+        let mut range_branches = BTreeMap::new();
+        for batch in &self.range_replay_batches {
+            for (witness, _, input) in batch.events() {
+                *range_branches.entry((input.row.check, witness.branch(), witness.outcome())).or_insert(0usize) += 1;
+            }
+        }
+        for ((row, branch, outcome), count) in range_branches {
+            let _ = writeln!(text, "range_seal_observed check={row} branch={branch} outcome={outcome:?} count={count}");
+        }
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

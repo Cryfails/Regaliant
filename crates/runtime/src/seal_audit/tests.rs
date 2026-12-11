@@ -368,7 +368,14 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::fixrangeb;
+    let (range_b, range_b_expected) = fixrangeb::collect();
+    let range_b_domains = fixrangeb::domains();
+    let audit = verify(
+        rows, &entries, [&range_b],
+        AuditMode::Unit { expected: &range_b_expected },
+        &Proofs { domains: &range_b_domains, ..Proofs::default() },
+    ).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

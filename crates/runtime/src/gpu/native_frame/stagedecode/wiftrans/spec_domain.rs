@@ -72,6 +72,27 @@ impl<'a> Projection<'a> {
         self.assign(EQAA, 7 << 4, iter << 4, None);
     }
 
+    fn export_formats(&mut self) {
+        if self.known.proven_addr(SPI_SHADER_COL_FORMAT) {
+            return;
+        }
+        let mut rejected = None;
+        // Mesa gfx103 SPI_SHADER_COL_FORMAT has eight independent four-bit
+        // nibbles. The native gate is the conjunction of their acceptance.
+        // Holding the other seven at accepted format 0 isolates each of the
+        // sixteen values at each slot. No product of accepted classes can
+        // fail here, and one refused class suffices to fail the whole gate.
+        for slot in 0..8 {
+            for format in 0..16 {
+                let word = format << (4 * slot);
+                if predicate::export_formats_refused::<false>(word, |_, _, _| {}) {
+                    rejected.get_or_insert(word);
+                }
+            }
+        }
+        self.assign(SPI_SHADER_COL_FORMAT, u32::MAX, 0, rejected);
+    }
+
     fn controls(&mut self, per_sample: bool) {
         if per_sample {
             self.assign(SPI_BARYC_CNTL, 3 << 16, 2 << 16, Some(0));
@@ -176,6 +197,7 @@ pub(super) fn evaluate<C: Census>(
                 &fields.pixel_choices,
                 pixel_free_fields(k != 0),
             );
+            p.export_formats();
             p.controls(k != 0);
             let (pass, fail) = p.outcomes(|regs| {
                 stages.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current())
@@ -192,5 +214,44 @@ pub(super) fn evaluate<C: Census>(
             fails,
         },
         witness,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_mrt_export_encoding_reaches_the_native_slot_gate() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let decoder: NativeStages = NativeStages::with_device(false, DeviceFacts::default());
+    let baseline = iface_baseline().proven_for_test();
+    let modes = &crate::gpu::offer_modes::Modes::NONE;
+    let col_reg = (SPI_SHADER_COL_FORMAT - 0x28000) / 4;
+    for slot in 0..8 {
+        for format in 0..16 {
+            let mut regs = baseline.clone();
+            regs.set(Space::Ctx, col_reg, format << (4 * slot));
+            let mut branch = None;
+            let native = decoder.pixel_spec_observed::<false, true>(&regs, modes, |part, visit, value| {
+                if u32::from(part) == slot && let Some(marker) = visit.decisive_branch() {
+                    branch = Some((marker, value));
+                }
+            });
+            match native {
+                Ok(spec) => assert_eq!(spec.mrt[slot as usize].export_format, format as u8),
+                Err(error) => assert_eq!(error.detail, "spi_col_format"),
+            }
+            assert_eq!(branch, Some(((
+                "pixel_export_format",
+                if format < 10 { "format_accepted" } else { "format_refused" },
+                format < 10,
+            ), Some(u64::from(format)))));
+            assert_eq!(evaluate(&decoder, &regs, false, None).outcome, Outcome::StageSpecDomain {
+                passes: format < 10,
+                fails: format >= 10,
+            });
+            regs.unprove_addr(SPI_SHADER_COL_FORMAT);
+            let domain = evaluate(&decoder, &regs, false, None);
+            assert_eq!(domain.outcome, Outcome::StageSpecDomain { passes: true, fails: true });
+            assert_eq!(domain.witness.unwrap().1.mrt[slot as usize].export_format, 0);
+        }
     }
 }

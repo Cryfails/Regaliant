@@ -1273,6 +1273,38 @@ impl crate::gpu::native_pass::direct::capture::MemRead for View<'_> {
     }
 }
 
+/// Both header reads use the game's registration layout. The replay
+/// observation can supply exact held bytes from outside the live table.
+trait HeaderView {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Option<()>;
+
+    fn rd32(&self, addr: u64) -> Option<u32> {
+        let mut bytes = [0; 4];
+        self.read(addr, &mut bytes)?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    fn rd64(&self, addr: u64) -> Option<u64> {
+        let mut bytes = [0; 8];
+        self.read(addr, &mut bytes)?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    fn rd8(&self, addr: u64) -> Option<u8> {
+        self.rd32(addr & !3).map(|word| (word >> (8 * (addr & 3))) as u8)
+    }
+}
+
+impl HeaderView for View<'_> {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Option<()> { View::read(self, addr, out) }
+    fn rd32(&self, addr: u64) -> Option<u32> { View::rd32(self, addr) }
+    fn rd64(&self, addr: u64) -> Option<u64> { View::rd64(self, addr) }
+}
+
+impl<F: Fn(u64, &mut [u8]) -> Option<()>> HeaderView for F {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Option<()> { self(addr, out) }
+}
+
 /// A view that notes whether a read fell outside the saved blocks (the record is then unread, not laid out wrongly).
 struct Tracked<'a> {
     view: View<'a>,
@@ -1431,52 +1463,49 @@ impl SavedRegistry {
     /// is a named hole (`SHADER_HEADER_UNREAD`), one that names another program than the code it follows too
     /// (`SHADER_HEADER_PROGRAM_DIFFERS`); a stage with no header after its code stays unregistered.
     fn find_stage<const OBSERVE: bool>(&self, code: u64) -> Staged {
-        use crate::hle::libs::agc::shader::*;
         self.with_view(|v| {
             let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
             let Some(hd) = Self::header_after(v, code) else { return absent };
-            let h = hd.at;
             if !OBSERVE {
-                self.note_found(h, code);
+                self.note_found(hd.at, code);
             }
-            let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
-            // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
-            let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
-            let Some(kind) = hd.kind else { return refused(refusal::SHADER_HEADER_UNREAD) };
-            let instance = instance_of_header(h, kind, &|a| v.rd32(a));
-            let slot_check = instance_slot_with(h, |a, out| v.read(a, out));
-            // The registration the header makes: the size from the program address its program register pair names.
-            let lookup = match program_register(kind) {
-                // Not a stage the game registers a program for (`register_saved_shader`: "stage_without_program_register"): a named hole.
-                None => return refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER),
-                Some(lo_reg) => {
-                    let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
-                    let mut found = Lookup::Absent;
-                    for i in 0..n.saturating_sub(1) {
-                        let e = regs + 8 * i;
-                        let Some(reg) = v.rd32(e) else { return refused(refusal::SHADER_HEADER_UNREAD) };
-                        if reg != lo_reg {
-                            continue;
-                        }
-                        let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
-                        let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
-                        if program != code {
-                            return hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
-                        }
-                        let bytes = match registered_size(code + hd.size as u64 - program) {
-                            Ok(b) => b,
-                            Err(name) => return refused(name),
-                        };
-                        // The registration number is the header's address: stable from frame to frame, so a stage's
-                        // decode made last frame is still its decode when the same header registers the same program.
-                        found = Lookup::Registered { number: h, size: bytes };
-                        break;
-                    }
-                    found
-                }
-            };
-            Staged { object: StageObject::Found { header: h, kind, instance, slot_check }, lookup }
+            Self::decode_stage(v, code, hd)
         })
+    }
+
+    fn decode_stage(v: &impl HeaderView, code: u64, hd: Header) -> Staged {
+        use crate::hle::libs::agc::shader::*;
+        let h = hd.at;
+        let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
+        // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
+        let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
+        let Some(kind) = hd.kind else { return refused(refusal::SHADER_HEADER_UNREAD) };
+        let instance = instance_of_header(h, kind, &|a| v.rd32(a));
+        let slot_check = instance_slot_with(h, |a, out| v.read(a, out));
+        // The registration the header makes: the size from the program address its program register pair names.
+        let Some(lo_reg) = program_register(kind) else { return refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER) };
+        let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
+        let mut lookup = Lookup::Absent;
+        for i in 0..n.saturating_sub(1) {
+            let e = regs + 8 * i;
+            let Some(reg) = v.rd32(e) else { return refused(refusal::SHADER_HEADER_UNREAD) };
+            if reg != lo_reg {
+                continue;
+            }
+            let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
+            let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
+            if program != code {
+                return hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
+            }
+            let bytes = match registered_size(code + hd.size as u64 - program) {
+                Ok(b) => b,
+                Err(name) => return refused(name),
+            };
+            // The registration number is the header's address: stable from frame to frame.
+            lookup = Lookup::Registered { number: h, size: bytes };
+            break;
+        }
+        Staged { object: StageObject::Found { header: h, kind, instance, slot_check }, lookup }
     }
 
     fn staged(&self, code: u64) -> Staged {
@@ -1522,6 +1551,20 @@ impl StageObjects for SavedRegistry {
         let known = self.stages.lock().get(&addr).copied();
         let stage = known.unwrap_or_else(|| self.find_stage::<true>(addr));
         Some((stage.object, stage.lookup))
+    }
+
+    fn inspect_held_header(&self, addr: u64, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
+        use crate::hle::libs::agc::shader::{SHADER_SIZE, TYPE};
+        let h = self.with_view(|v| Self::header_after(v, addr))?.at;
+        let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
+        let (Some(magic), Some(version), Some(size)) = (read.rd32(h), read.rd32(h + 4), read.rd32(h + SHADER_SIZE)) else {
+            return Some(unread);
+        };
+        if magic != HEADER_MAGIC || version != HEADER_VERSION || addr + ((u64::from(size) + 255) & !255) != h {
+            return Some(StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
+        }
+        let header = Header { at: h, kind: read.rd8(h + TYPE), size };
+        Some(Self::decode_stage(&read, addr, header).object)
     }
 
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
@@ -2002,6 +2045,23 @@ mod tests {
                 assert!(host.holes().is_empty(), "a search makes no hole");
             }
         }
+    }
+
+    #[test]
+    fn replay_header_rechecks_the_saved_bytes_outside_the_live_table() {
+        let h = OB + 0x100;
+        let mut mem = vec![0; 0x1_0000];
+        put_header(&mut mem, OB, h, 2, OB, 0x100, OB + 0x160, 0, 0);
+        let (host, reg) = cut_rig("reg-held-header", &mem, vec![(OB, h + 0x5a - OB)]);
+        let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
+        assert_eq!(reg.object(OB), unread);
+        let recovered = reg.inspect_held_header(OB, &|addr, out| host.read_for_what_if(addr, out).ok());
+        assert!(matches!(recovered, Some(StageObject::Found { header, kind: 2, .. }) if header == h));
+        assert_eq!(reg.inspect_held_header(OB, &|addr, out| {
+            (addr != OB + 0x160 + 12).then(|| host.read_for_what_if(addr, out).ok()).flatten()
+        }), Some(unread));
+        assert_eq!(reg.object(OB), unread);
+        assert!(host.holes().is_empty());
     }
 
     #[test]

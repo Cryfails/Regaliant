@@ -1541,6 +1541,10 @@ pub trait StageObjects: Send + Sync {
     fn inspect(&self, _addr: u64) -> Option<(StageObject, Lookup)> {
         None
     }
+    /// Replay-only second read of a located header using the command's held bytes.
+    fn inspect_held_header(&self, _addr: u64, _read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
+        None
+    }
     /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
     /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
     /// when the words are there and do not lay out as a record.
@@ -1583,10 +1587,14 @@ fn register(objects: &dyn StageObjects, addr: u64) -> Result<Registered, &'stati
     if addr == 0 {
         return Ok(Registered { instance: Instance::Unread, header: None, slot_check: None });
     }
-    match objects.object(addr) {
+    let object = objects.object(addr);
+    if let Some(name) = predicate::registration(object).0 {
+        return Err(name);
+    }
+    match object {
         StageObject::Found { header, kind, instance, slot_check } => Ok(Registered { instance, header: Some((header, kind)), slot_check: Some(slot_check) }),
         StageObject::Absent => Ok(Registered { instance: Instance::Unread, header: None, slot_check: None }),
-        StageObject::Hole(name) => Err(name),
+        StageObject::Hole(_) => unreachable!("registration already refused the hole"),
     }
 }
 
@@ -2405,7 +2413,7 @@ impl<C: Census> NativeStages<C> {
             return Err(failed("ps_in_control_count"));
         };
         let col = ctx(SPI_SHADER_COL_FORMAT);
-        if (0..8).any(|m| pixel_export_bad(col, m)) {
+        if predicate::export_formats_refused::<OBSERVE>(col, &mut visit) {
             return Err(failed("spi_col_format"));
         }
         let mut spec = self.common_spec(StageKind::Fragment);
@@ -4170,12 +4178,17 @@ mod tests {
         let mut spirv = lowered.unwrap().spirv;
         spirv.splice(5..5, [(2 << 16) | Op::Capability as u32, Capability::Float64 as u32]);
         for offered in [false, true] {
-            let mut report = Report::default();
+            // The translator declares other capabilities, including Int64
+            // and image gather. Isolate the Float64 decision in this fixture.
+            let mut report = Report::everything();
             report.features.shader_float64 = offered;
             let offer = Offer::from_report(report);
             let plan = rdna::analysis::analyze_native(&[], 0, 0, &Default::default());
             let (result, visit) = translation_offer(Some(&offer), || Some(&offer), &spirv, StageKind::Fragment, &plan);
-            assert_eq!(result.is_ok(), offered, "reported shaderFloat64");
+            assert_eq!(
+                result.as_ref().err().map(|error| error.detail),
+                (!offered).then_some("capability_not_offered(Float64)"),
+            );
             witness(visit, "-");
             let (_, visit) = predicate::result(result, site::POST_TRANSLATION);
             witness(visit, "-");

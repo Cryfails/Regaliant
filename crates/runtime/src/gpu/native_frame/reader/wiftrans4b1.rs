@@ -84,6 +84,27 @@ pub(crate) fn audit_reader_fixtures() {
     reservation_failure_and_replay_live_boundaries();
 }
 
+#[test]
+fn packet_extent_partition_covers_every_type_and_count() {
+    for bytes in [0, 3, 4, 7, 8, 19, 65535, 65536, 65540] {
+        let WhatIfOutcome::PacketExtentDomain { counted_passes, single_fits } =
+            missing_header_extent_domain(bytes) else { panic!("missing extent partition") };
+        for packet_type in 0..4 {
+            for count in 0..0x4000 {
+                let header = packet_type << 30 | count << 16;
+                let expected = match packet_type {
+                    1 => PacketExtent::Unknown,
+                    2 => if single_fits { PacketExtent::Fits } else { PacketExtent::Truncated },
+                    3 if count == 0x3fff => if single_fits { PacketExtent::Fits } else { PacketExtent::Truncated },
+                    _ if count < u32::from(counted_passes) => PacketExtent::Fits,
+                    _ => PacketExtent::Truncated,
+                };
+                assert_eq!(packet_extent(header_extent(header), bytes), expected);
+            }
+        }
+    }
+}
+
 fn opcode_matches_and_flow() {
     // Every PAL type-3 opcode fits in eight bits. Run through the parser
     // with one legal payload size for each arm; zero reserved bits are

@@ -14,6 +14,7 @@ struct Witnesses {
     varies: bool,
     static_guards: BTreeSet<bool>,
     dispositions: BTreeSet<&'static str>,
+    decisive: BTreeSet<(&'static str, &'static str, bool)>,
 }
 
 thread_local! {
@@ -58,6 +59,9 @@ pub(crate) fn collect(scope: &Scope) {
             if !row.has_native_predicate() {
                 continue;
             }
+            if let Some(branch) = row.decisive_branch() {
+                witnesses.decisive.insert(branch);
+            }
             match row.outcome {
                 Outcome::Exact(true) => witnesses.pass = true,
                 Outcome::Selector { taken: true, .. } => witnesses.pass = true,
@@ -74,6 +78,38 @@ pub(crate) fn collect(scope: &Scope) {
             }
         }
     });
+}
+
+fn decisive_pair(id: &str, witness: Option<&Witnesses>) -> Option<bool> {
+    use super::wiftrans_stage as site;
+    let (predicate, pass, fail) = match id {
+        "stream_tail" => ("packet_extent", "extent_fits", "extent_undefined"),
+        id if id == site::WALK_IN_RANGE.id => ("packet_extent", "extent_fits", "extent_truncated"),
+        id if id == site::PS_EXPORT_EXIT.id || id == site::PIXEL_EXPORT.id || id == "stage.pixel.export_format" =>
+            ("pixel_export_format", "format_accepted", "format_refused"),
+        "stage.program.registration" => ("stage_registration", "registration_accepted", "registration_refused"),
+        "stage.resources" => ("stage_resource_result", "resources_resolved", "resources_refused"),
+        "stage.payload" => ("stage_payload_result", "payload_resolved", "payload_refused"),
+        _ => return None,
+    };
+    Some(witness.is_some_and(|w| {
+        w.decisive.contains(&(predicate, pass, true)) && w.decisive.contains(&(predicate, fail, false))
+            && (id != "stream_tail" || w.decisive.contains(&(predicate, "extent_truncated", false)))
+    }))
+}
+
+#[test]
+fn extent_audit_rejects_partitions_other_predicates_and_wrong_branch_outcomes() {
+    let mut witness = Witnesses { pass: true, fail: true, varies: true, ..Default::default() };
+    witness.decisive.extend([
+        ("packet_extent", "extent_fits", true),
+        ("packet_extent", "extent_truncated", false),
+        ("packet_header", "extent_undefined", false),
+        ("packet_extent", "extent_undefined", true),
+    ]);
+    assert_eq!(decisive_pair("stream_tail", Some(&witness)), Some(false));
+    witness.decisive.insert(("packet_extent", "extent_undefined", false));
+    assert_eq!(decisive_pair("stream_tail", Some(&witness)), Some(true));
 }
 
 fn owned(owner: &str) -> bool {
@@ -158,11 +194,11 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
             "V" => witness.is_some_and(|w| w.varies) || packet_fields_are_captured(id),
             _ => false,
         };
-        if status != "visitor" || !evaluated || !witness.is_some_and(|w| w.pass && w.fail) {
+        let pair = decisive_pair(id, witness).unwrap_or_else(|| witness.is_some_and(|w| w.pass && w.fail));
+        if status != "visitor" || !evaluated || !pair {
             missing.push(format!(
-                "{id} {owner}: mode={mode} evaluated={evaluated} pass={} fail={}",
-                witness.is_some_and(|w| w.pass),
-                witness.is_some_and(|w| w.fail)
+                "{id} {owner}: mode={mode} evaluated={evaluated} matching_pair={pair} branches={:?}",
+                witness.map(|w| &w.decisive),
             ));
         }
     }

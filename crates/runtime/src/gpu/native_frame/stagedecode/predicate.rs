@@ -16,6 +16,7 @@ pub struct StagePredicateVisit {
     outcome: Outcome,
     rules: &'static [Check],
     site: Option<site::Site>,
+    branch: Option<(&'static str, &'static str, bool)>,
 }
 
 impl StagePredicateVisit {
@@ -29,7 +30,7 @@ impl StagePredicateVisit {
     }
 
     pub(super) fn new(outcome: Outcome, rules: &'static [Check]) -> Self {
-        Self { outcome, rules, site: None }
+        Self { outcome, rules, site: None, branch: None }
     }
 
     #[inline]
@@ -44,6 +45,17 @@ impl StagePredicateVisit {
 
     pub(crate) fn certifies(self, check: Check, outcome: Outcome) -> bool {
         outcome == self.outcome && self.rules().any(|rule| rule == check)
+    }
+
+    pub(crate) fn decisive_branch(self) -> Option<(&'static str, &'static str, bool)> {
+        self.branch
+    }
+
+    #[inline]
+    fn with_branch(mut self, predicate: &'static str, pass: &'static str, fail: &'static str) -> Self {
+        let taken = self.passes();
+        self.branch = Some((predicate, if taken { pass } else { fail }, taken));
+        self
     }
 }
 
@@ -65,8 +77,14 @@ pub(super) fn result<T, E>(
         Ok(_) => true,
         Err(_) => false,
     };
-    (result, StagePredicateVisit::new(Outcome::Exact(pass), &[])
-        .with_site(rule))
+    let visit = match rule {
+        site::PRE_FACTS => visit!(pass; Check::Resources)
+            .with_branch("stage_resource_result", "resources_resolved", "resources_refused"),
+        site::POST_PAYLOAD => visit!(pass; Check::StagePayload)
+            .with_branch("stage_payload_result", "payload_resolved", "payload_refused"),
+        _ => StagePredicateVisit::new(Outcome::Exact(pass), &[]),
+    };
+    (result, visit.with_site(rule))
 }
 
 #[inline]
@@ -228,7 +246,8 @@ pub(super) fn registration(object: StageObject) -> (Option<&'static str>, StageP
     };
     (
         hole,
-        visit!(hole.is_none(); Check::Registration, Check::Site(site::PROGRAM_OBJECT_HOLE)),
+        visit!(hole.is_none(); Check::Registration, Check::Site(site::PROGRAM_OBJECT_HOLE))
+            .with_branch("stage_registration", "registration_accepted", "registration_refused"),
     )
 }
 
@@ -393,6 +412,22 @@ pub(super) fn input_count(count: u32) -> StagePredicateVisit {
 pub(super) fn export_format(col: u32, slot: u32) -> StagePredicateVisit {
     visit!((col >> (4 * slot)) & 15 <= 9;
         Check::ExportFormat, Check::Site(site::PIXEL_EXPORT), Check::Site(site::PS_EXPORT_EXIT))
+}
+
+/// The decoder's short-circuiting MRT gate. Only the reached slots can
+/// issue a decisive branch marker; a projected nibble alone cannot.
+#[inline]
+pub(super) fn export_formats_refused<const OBSERVE: bool>(
+    col: u32, mut observe: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+) -> bool {
+    (0..8).any(|slot| {
+        let visit = export_format(col, slot);
+        if OBSERVE {
+            let field = u64::from((col >> (4 * slot)) & 15);
+            observe(slot as u8, visit.with_branch("pixel_export_format", "format_accepted", "format_refused"), Some(field));
+        }
+        !visit.passes()
+    })
 }
 
 #[inline]

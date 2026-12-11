@@ -54,7 +54,7 @@ pub(crate) enum Check {
 }
 
 impl Check {
-    pub(super) fn metadata(self) -> (&'static str, &'static str, &'static str) {
+    pub(in crate::gpu::native_frame) fn metadata(self) -> (&'static str, &'static str, &'static str) {
         use Check::*;
         let (id, source) = match self {
             Site(site) => (site.id, site.source),
@@ -886,8 +886,11 @@ pub(super) mod tests {
         );
         assert!(out.contains("type2_filler"), "{out}");
         assert!(!out.contains("bytes=[0x1000,0x1010)"), "{out}");
+        assert!(out.lines().any(|line| line.starts_with("check=stream_tail ")
+            && line.contains("predicate=packet_extent branch=extent_undefined branch_pass=false")), "{out}");
         let unchanged = read(&[2 << 30, 0xffff_1000], 2, 0x2000);
         assert!(!unchanged.contains("stream_tail="), "{unchanged}");
+        assert!(!unchanged.contains("check=stream_tail "), "{unchanged}");
     }
 
     #[test]
@@ -1061,11 +1064,15 @@ pub(super) mod tests {
         check(&normal, sites::WALK_IN_RANGE, true);
         check(&normal, sites::WALK_PACKET_VALID, true);
         assert!(!normal.contains("stream_tail="));
+        assert!(normal.lines().any(|line| line.starts_with("check=stream_tail ")
+            && line.contains("predicate=packet_extent branch=extent_fits branch_pass=true")), "{normal}");
         assert!(outcome(&whole(&[0xffff_1000]), sites::WALK_NOP).contains("taken=true"));
         let truncated = [packet(op::NOP, 4), 0];
         for (limit, valid) in [(0x1008, false), (0x2000, true)] {
             let out = read(&truncated, 2, limit);
             check(&out, sites::WALK_IN_RANGE, false);
+            assert!(out.lines().any(|line| line.starts_with("check=stream_tail ")
+                && line.contains("predicate=packet_extent branch=extent_truncated branch_pass=false")), "{out}");
             check(&out, sites::WALK_OVERRUN_VALID, valid);
             assert!(out.contains("bytes=[0x1000,0x1008)"));
             assert!(!out.contains("reader_flow="));

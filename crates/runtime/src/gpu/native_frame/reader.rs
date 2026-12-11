@@ -244,6 +244,18 @@ impl ReaderPredicateVisit {
     pub(crate) fn evidence(self) -> (TranslationCheck, WhatIfOutcome, u64, &'static str) {
         (self.check, self.outcome, self.operand, self.reason)
     }
+
+    pub(crate) fn decisive_branch(self) -> Option<(&'static str, &'static str, bool)> {
+        match (self.check, self.outcome) {
+            (TranslationCheck::StreamTail, WhatIfOutcome::Selector { route, taken }) => {
+                Some(("packet_extent", route, taken))
+            }
+            (TranslationCheck::Site(site), WhatIfOutcome::Exact(pass)) if site == sites::WALK_IN_RANGE => {
+                Some(("packet_extent", if pass { "extent_fits" } else { "extent_truncated" }, pass))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A command buffer as the walk reads it: small buffers copied, larger ones read from memory.
@@ -589,13 +601,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     }),
                 };
                 match held {
-                    Ok((word, false)) => self.reader_rule_predicate(start, TranslationCheck::StreamTail,
-                        suffix_header_fits(word, len), u64::from(word), "held_suffix_header"),
-                    Ok((word, true)) => self.what_if_reader(start, TranslationCheck::StreamTail,
-                        WhatIfOutcome::Tainted { pass: suffix_header_fits(word, len) },
-                        Some(u64::from(word)), "suffix_cpu_specimen"),
+                    Ok((word, tainted)) => {
+                        let pass = packet_extent(header_extent(word), len) == PacketExtent::Fits;
+                        let outcome = if tainted { WhatIfOutcome::Tainted { pass } } else { WhatIfOutcome::Exact(pass) };
+                        self.what_if_reader(start, TranslationCheck::StreamTail, outcome,
+                            Some(u64::from(word)), "shadow_held_suffix_header");
+                    }
                     Err(reason) => self.what_if_reader(start, TranslationCheck::StreamTail,
-                        WhatIfOutcome::Unresolved(reason), Some(len), "suffix_header_unavailable"),
+                        missing_header_extent_domain(len), Some(len), reason),
                 }
             }
         }
@@ -720,6 +733,33 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             self.emit_reader_visit(at, ReaderPredicateVisit { check, outcome: WhatIfOutcome::Exact(pass), operand, reason });
         }
+    }
+
+    #[inline(always)]
+    fn check_packet_extent(&mut self, at: u64, dwords: Option<u64>, bytes: u64) -> PacketExtent {
+        let extent = packet_extent(dwords, bytes);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            self.record_packet_extent(at, dwords, bytes, extent);
+        }
+        extent
+    }
+
+    #[inline(never)]
+    fn record_packet_extent(&mut self, at: u64, dwords: Option<u64>, bytes: u64, extent: PacketExtent) {
+        let (taken, route, reason) = match extent {
+            PacketExtent::Fits => (true, "extent_fits", "-"),
+            PacketExtent::Truncated => (false, "extent_truncated", name::PACKET_PAST_RANGE_END),
+            PacketExtent::Unknown => (false, "extent_undefined", name::STOP_BAD_HEADER),
+        };
+        if let Some(dwords) = dwords {
+            self.reader_check(at, sites::WALK_IN_RANGE, taken, 4 * dwords, reason);
+        }
+        self.emit_reader_visit(at, ReaderPredicateVisit {
+            check: TranslationCheck::StreamTail,
+            outcome: WhatIfOutcome::Selector { taken, route },
+            operand: bytes,
+            reason,
+        });
     }
 
     #[inline(always)]
@@ -897,21 +937,26 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
                 // Type 0: a base register and (count + 1) values; skipped by name.
                 0 => {
-                    let n = ((h >> 16) & 0x3FFF) as u64 + 1;
+                    let dwords = counted_dwords((h >> 16) & 0x3fff);
                     self.skips.note(name::TYPE0_PACKET);
                     if self.reader_static(cur, sites::WALK_TYPE0_POLICY, D::ENABLED, u64::from(h), "what_if_enables_replay_diagnostics") {
                         self.replay_unindexed_finding(name::TYPE0_PACKET, NO_DETAIL);
                     }
-                    if <D::WhatIf as WhatIfPolicy>::ENABLED && 4 * (n + 1) > end - cur {
+                    if <D::WhatIf as WhatIfPolicy>::ENABLED
+                        && packet_extent(Some(dwords), end - cur) == PacketExtent::Truncated {
                         self.what_if_suffix(cur, end - cur, name::TYPE0_PACKET);
                     }
-                    cur += 4 * (n + 1);
+                    cur += 4 * dwords;
                     continue;
                 }
-                // Type 1 has no known length: the stream cannot be followed.
+                // Type 1 has no sourced extent. The same extent decision
+                // that gates type 3 stops here without reading a payload.
                 _ => {
-                    self.stop_range(name::STOP_BAD_HEADER, cur, cur, end - cur);
-                    break;
+                    if self.check_packet_extent(cur, None, end - cur) == PacketExtent::Unknown {
+                        self.stop_range(name::STOP_BAD_HEADER, cur, cur, end - cur);
+                        break;
+                    }
+                    unreachable!("type 1 cannot supply an extent");
                 }
             }
             let count = (h >> 16) & 0x3FFF;
@@ -921,14 +966,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 cur += 4;
                 continue;
             }
-            let n = count as u64 + 1; // payload dwords
-            let next = cur + 4 * (n + 1);
+            let dwords = counted_dwords(count);
+            let n = dwords - 1; // payload dwords
+            let next = cur + 4 * dwords;
             // A packet whose payload passes the end of its range (a submission's buffer, an indirect buffer, a chained buffer) is not run:
             // named `packet_past_range_end:<op>` (no allowance for padding or trailing packets), the buffer's walk ends. A packet that also
             // leaves guest memory stays the stop `packet_overruns_its_buffer`. The one compare is the one that was already made.
-            if !self.reader_check(cur, sites::WALK_IN_RANGE, packet_extent_fits(n + 1, end - cur), 4 * (n + 1), name::PACKET_PAST_RANGE_END) {
+            if self.check_packet_extent(cur, Some(dwords), end - cur) == PacketExtent::Truncated {
                 self.shadow_short_payload(cur, opcode, n, &f);
-                let valid = host.valid(cur, 4 * (n + 1));
+                let valid = host.valid(cur, 4 * dwords);
                 if self.reader_check(cur, sites::WALK_OVERRUN_VALID, valid, cur, name::STOP_PACKET_OVERRUN) {
                     self.skips.note_detail(name::PACKET_PAST_RANGE_END, opcode);
                     if self.reader_static(cur, sites::WALK_OVERRUN_POLICY, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
@@ -942,7 +988,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
                 break;
             }
-            let valid = host.valid(cur, 4 * (n + 1));
+            let valid = host.valid(cur, 4 * dwords);
             if !self.reader_check(cur, sites::WALK_PACKET_VALID, valid, cur, name::STOP_PACKET_OVERRUN) {
                 self.shadow_short_payload(cur, opcode, n, &f);
                 self.stop_range(name::STOP_PACKET_OVERRUN, cur, cur, end - cur);
@@ -2129,23 +2175,56 @@ fn branch_target_present(target: u64, size: u32) -> bool {
     target != 0 && size != 0
 }
 
-/// PAL's four header types exhaust the top two bits. The count in types
-/// 0 and 3 is one less than the payload dwords, except the short NOP.
-/// Type 1 has no known extent. This only evaluates the first packet's
-/// structural guard; subsequent command order after a stop is unknown.
-fn suffix_header_fits(header: u32, bytes: u64) -> bool {
-    let dwords = match header >> 30 {
-        1 => return false,
-        2 => 1,
-        3 if header_only_nop(header) => 1,
-        _ => u64::from((header >> 16) & 0x3fff) + 2,
-    };
-    packet_extent_fits(dwords, bytes)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketExtent {
+    Fits,
+    Truncated,
+    Unknown,
 }
 
 #[inline(always)]
-fn packet_extent_fits(dwords: u64, bytes: u64) -> bool {
-    4 * dwords <= bytes
+fn packet_extent(dwords: Option<u64>, bytes: u64) -> PacketExtent {
+    match dwords {
+        Some(dwords) if 4 * dwords <= bytes => PacketExtent::Fits,
+        Some(_) => PacketExtent::Truncated,
+        None => PacketExtent::Unknown,
+    }
+}
+
+#[inline(always)]
+fn counted_dwords(count: u32) -> u64 {
+    u64::from(count) + 2
+}
+
+/// PAL PM4_PFP_TYPE_3_HEADER supplies TYPE and COUNT. Captured type 0
+/// packets use the same count width, type 2 is a one-word filler, and
+/// CmdUtil::BuildNop uses the last type-3 count for a one-word NOP.
+fn header_extent(header: u32) -> Option<u64> {
+    match header >> 30 {
+        1 => None,
+        2 => Some(1),
+        3 if header_only_nop(header) => Some(1),
+        _ => Some(counted_dwords((header >> 16) & 0x3fff)),
+    }
+}
+
+fn missing_header_extent_domain(bytes: u64) -> WhatIfOutcome {
+    // TYPE exhausts four encodings. Ordinary COUNT is fourteen bits and
+    // its extent grows monotonically, so one search covers every count.
+    // Type 1 has no extent. Type 2 and the short NOP share the one-dword case.
+    let (mut lo, mut hi) = (0, 0x4000);
+    while lo < hi {
+        let count = (lo + hi) / 2;
+        if packet_extent(Some(counted_dwords(count)), bytes) == PacketExtent::Fits {
+            lo = count + 1;
+        } else {
+            hi = count;
+        }
+    }
+    WhatIfOutcome::PacketExtentDomain {
+        counted_passes: lo as u16,
+        single_fits: packet_extent(header_extent(2 << 30), bytes) == PacketExtent::Fits,
+    }
 }
 
 /// AMD PAL CmdUtil::BuildNop uses count 0x3fff for the one-dword form.

@@ -159,6 +159,7 @@ pub(crate) enum Outcome {
     ProgramEnable { known_mask: u64, known_bits: u64 },
     InterfaceDomain { success_possible: bool, failure_possible: bool },
     StageSpecDomain { passes: bool, fails: bool },
+    PacketExtentDomain { counted_passes: u16, single_fits: bool },
     VertexOutputDomain { reads_layout: bool },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
@@ -522,6 +523,9 @@ impl Scope {
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
                 if check.has_native_predicate() {
                     text.push_str(" native_predicate=true");
+                    if let Some((predicate, branch, pass)) = check.decisive_branch() {
+                        let _ = write!(text, " predicate={predicate} branch={branch} branch_pass={pass}");
+                    }
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
@@ -609,6 +613,13 @@ impl Scope {
 }
 
 impl Check {
+    fn decisive_branch(&self) -> Option<(&'static str, &'static str, bool)> {
+        match self.native_predicate? {
+            NativePredicate::Reader(visit) => visit.decisive_branch(),
+            NativePredicate::Stage(visit) => visit.decisive_branch(),
+        }
+    }
+
     fn has_native_predicate(&self) -> bool {
         let Rule::WifTrans(rule) = self.rule else { return false };
         match self.native_predicate {
@@ -718,6 +729,10 @@ fn template_for(result: Outcome, reason: &str) -> String {
             };
             format!("mode=OVER-VALUES outcome={result} domain=graphics_stage_register_fields pass_possible={passes} fail_possible={fails} reason={reason}")
         }
+        Outcome::PacketExtentDomain { counted_passes, single_fits } => {
+            let result = if single_fits || counted_passes != 0 { "DEPENDS" } else { "FAILS-FOR-ALL" };
+            format!("mode=OVER-VALUES outcome={result} domain=pm4_type:u2,count:u14 type0_pass_count_below={counted_passes} type1=undefined type2_fits={single_fits} type3_pass_count_below={} type3_count_0x3fff_fits={single_fits} coverage=exact_partition reason={reason}", counted_passes.min(0x3fff))
+        }
         Outcome::VertexOutputDomain { reads_layout } => {
             if reads_layout {
                 format!("mode=OVER-VALUES outcome=DEPENDS domain=PA_CL_VS_OUT_CNTL:u32 mask=0xefffff pass=layout_constraints_met fail=any_layout_constraint_violated pass_example=0x0 fail_example=0x1 coverage=exact_partition reason={reason}")
@@ -773,6 +788,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::ProgramEnable { known_bits: 0, .. } => Some(4),
         Outcome::InterfaceDomain { success_possible, failure_possible: true } => Some(if success_possible { 4 } else { 2 }),
         Outcome::StageSpecDomain { passes, fails: true } => Some(if passes { 4 } else { 2 }),
+        Outcome::PacketExtentDomain { counted_passes, single_fits } =>
+            Some(if single_fits || counted_passes != 0 { 4 } else { 2 }),
         Outcome::VertexOutputDomain { reads_layout: true } => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
         Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),

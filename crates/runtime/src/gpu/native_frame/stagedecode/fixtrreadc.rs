@@ -41,14 +41,6 @@ pub(crate) fn stage_field_fixtures() -> WitnessBatch {
             }
         }
     }
-    for aa in 0..8 {
-        for iter in 0..8 {
-            for addr in [0, 1 << 14] {
-                let mode = super::super::msaa::pixel_mode_fields(aa, || iter, addr);
-                check(Field::SampleMode(mode), (1..=4).contains(&aa) && iter != 0);
-            }
-        }
-    }
     for pos in 0..4 {
         check(Field::SamplePosition(pos << 16), pos == 2);
     }
@@ -59,30 +51,6 @@ pub(crate) fn stage_field_fixtures() -> WitnessBatch {
         check(Field::InputEnable(held, held), true);
         for bit in 0..32 {
             check(Field::InputEnable(held, held ^ (1 << bit)), false);
-        }
-    }
-    for count in 0..64 {
-        check(Field::InputCount(count), count <= 32);
-    }
-    let mask = layouts.cntl_mask;
-    check(Field::InputBits(!mask, mask), true);
-    for bit in 0..32 {
-        check(Field::InputBits(1 << bit, mask), mask & (1 << bit) == 0);
-    }
-    for offset in 0..64 {
-        for flat in 0..2 {
-            check(Field::InputOffset(offset | (flat << 10)), offset < 32 || offset == 32 && flat == 0);
-        }
-    }
-    for barycentric in [false, true] {
-        for (offset, flat) in [(0, 0), (31, 0), (32, 0), (0, 1)] {
-            for wrap in 0..16 {
-                let word = offset | (flat << 10) | (wrap << 13);
-                check(
-                    Field::InputWrap { barycentric, needed: pixel_input_wrap(word) != 0 },
-                    barycentric || offset == 32 || flat != 0 || wrap == 0,
-                );
-            }
         }
     }
     assert!(batch.events().any(|(event, _, _)| event.outcome() == Outcome::Pass));
@@ -158,12 +126,6 @@ pub(crate) fn stage_flow_fixtures() -> WitnessBatch {
         for count in 0..=2 {
             check(Field::UserBlock { regs, base: PS_USER_DATA, count }, bits & ((1 << count) - 1) == (1 << count) - 1);
         }
-    }
-    for per_sample in [None, Some(true), Some(false)] {
-        check(Field::SurveySample(per_sample), per_sample != Some(false));
-    }
-    for barycentric in [false, true] {
-        check(Field::SurveyBarycentric(barycentric), !barycentric);
     }
     for kind in [StageKind::Vertex, StageKind::Fragment] {
         check(Field::StageVertex(kind), kind == StageKind::Vertex);
@@ -265,7 +227,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
             } else {
                 stages.adopt_pixel_registers::<false, false, _, _>(
                     regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
-                    interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
+                    pixel_seal::NativePixel, interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
                 )
             };
             let native = if vertex { stages.vertex_spec(regs, None) } else { stages.pixel_spec_with(regs, modes) };
@@ -274,37 +236,17 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
                 if success { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail });
         }
     }
-    let found = StageObject::Found { header: 0x100, kind: 1, instance: Instance::NoSlot, slot_check: Ok(None) };
-    for object in [StageObject::Absent, found, StageObject::Hole(refusal::SHADER_HEADER_UNREAD)] {
-        for &key in REGISTRATION_E {
-            let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_registration(evaluation, object));
-            assert_eq!(got, predicate::registration_hole(object));
-        }
-    }
-    struct Registry(Option<(StageObject, Lookup)>);
-    impl StageObjects for Registry {
-        fn object(&self, addr: u64) -> StageObject {
-            self.inspect(addr).map_or(StageObject::Absent, |(object, _)| object)
-        }
-        fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
-            if addr == 0x100 { self.0 } else { None }
-        }
-        fn record(&self, _: u64, _: u32) -> Result<Vec<u8>, &'static str> {
-            Err("unused_header_record")
-        }
-    }
-    for &key in OBJECT_E {
-        for object in [None, Some((StageObject::Absent, Lookup::Absent)),
-            Some((found, Lookup::Registered { number: 1, size: 4 }))] {
-            let registry = Registry(object);
-            assert_eq!(scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_object(evaluation, &registry, 0x100, None)), registry.inspect(0x100));
-        }
-    }
     for &key in PROGRAM_E {
         for (words, expected) in [(&[END_PGM][..], true), (&[0xf000_0f08][..], false)] {
-            let code = NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), content_hash(words)).map_err(failed);
+            use super::super::issue::seam::fakes::{NoImages, OneRun};
+            use super::object_fixture::{Header, ShaderFixture};
+            let program = 0x1000;
+            let stages: ShaderFixture<super::super::images::NoDiag> =
+                ShaderFixture::new(program, words, Header::Registered, DeviceFacts::default());
+            let arena = OneRun { base: program, bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(), save_holes: Vec::new() };
+            let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+            let lookup = stages.inspect_replay_object(program, &arena).unwrap().1;
+            let code = stages.observe_program(&mem, program, lookup).map_err(failed);
             let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
                 |evaluation| adopt_program(evaluation, code));
             assert_eq!(got.is_ok(), expected);
@@ -346,7 +288,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
             let before = batch.events().count();
             let result = stages.adopt_pixel_registers::<false, false, _, _>(
                 &regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
-                native_pixel_interface, |_, info| native_mrt_class(info),
+                pixel_seal::NativePixel, native_pixel_interface, |_, info| native_mrt_class(info),
                 |word, interlock| scenario(&mut batch, Run::Fixture, at, POPS_FORM_V[0], varied.clone(),
                     |evaluation| adopt_pops_form(evaluation, word, interlock)),
                 |_, _, _| {}, || false,
@@ -365,7 +307,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
         }
         let result = stages.adopt_pixel_registers::<false, false, _, _>(
             &regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
-            native_pixel_interface, |slot, info| mrt_class_trial(&mut batch, Run::Fixture, at, slot, info),
+            pixel_seal::NativePixel, native_pixel_interface, |slot, info| mrt_class_trial(&mut batch, Run::Fixture, at, slot, info),
             pixel_pops, |_, _, _| {}, || false,
         );
         assert_eq!(result, stages.pixel_spec_with(&regs, modes));
@@ -377,27 +319,10 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
 }
 
 pub(crate) fn stage_resource_fixtures() -> WitnessBatch {
+    use super::super::issue::seam::fakes::OneRun;
     use outcome_seal::*;
     use rdna::seal::Provenance;
     use rdna::analysis::{Ptr, ScalarLoad};
-
-    struct PayloadArena(bool);
-    impl Arena for PayloadArena {
-        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> {
-            Err("arena_gap")
-        }
-        fn save_hole(&self, _: GuestRange) -> Option<&str> {
-            None
-        }
-        fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-            if self.0 && range == (GuestRange { base: 0x1000, len: 4 }) {
-                out.copy_from_slice(&42u32.to_le_bytes());
-                Ok(())
-            } else {
-                Err("arena_gap")
-            }
-        }
-    }
 
     let mut batch = WitnessBatch::default();
     let at = At { queue: 0, submit: 1, seq: 0, packet: 0 };
@@ -408,23 +333,22 @@ pub(crate) fn stage_resource_fixtures() -> WitnessBatch {
         preserved: "buffer descriptor provenance and all other opcode fields",
     };
     let plan = Plan { loads: vec![ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 1 }], ..Plan::default() };
-    for present in [true, false] {
-        let arena = PayloadArena(present);
+    let absent = OneRun { base: 0x1000, bytes: Vec::new(), save_holes: Vec::new() };
+    let present = OneRun { base: 0x1000, bytes: 42u32.to_le_bytes().to_vec(), save_holes: Vec::new() };
+    for (arena, available) in [(&present, true), (&absent, false)] {
         let guest = Guest {
-            arena: &arena, stale: &Default::default(), unrun: None, blanket: false,
+            arena, stale: &Default::default(), unrun: None, blanket: false,
             log: None, sub: None, lax: None, watch: (),
         };
         let result = NativeStages::<super::super::images::NoDiag>::sgpr_block(&guest, &plan, &[0x1000, 0], 0, None);
         for &key in PAYLOAD_E {
             let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
                 |evaluation| adopt_payload(evaluation, result.clone(), |_| (None, true)).0);
-            assert_eq!(got.is_ok(), present);
+            assert_eq!(got.is_ok(), available);
         }
     }
     // The exact read failed before the replay adopted the replacement.
     // Its pending refusal must disappear, even though the replacement passes.
-    let absent = PayloadArena(false);
-    let present = PayloadArena(true);
     let guest = Guest {
         arena: &absent, stale: &Default::default(), unrun: None, blanket: false,
         log: None, sub: None, lax: None, watch: (),
@@ -503,84 +427,26 @@ pub(crate) fn stage_resource_fixtures() -> WitnessBatch {
     batch
 }
 
-pub(crate) fn stage_survey_fixtures() -> WitnessBatch {
+pub(crate) fn stage_decode_cache_fixtures() -> WitnessBatch {
+    use super::super::issue::seam::fakes::OneRun;
+    use super::object_fixture::{Header, ShaderFixture};
     use outcome_seal::*;
     use rdna::seal::Provenance;
-    use super::super::regs::Space;
     let mut batch = WitnessBatch::default();
     let at = At { queue: 0, submit: 1, seq: 0, packet: 0 };
-    let exact = Provenance::Exact { facts: "fixture program identity or control word" };
-    let varied = Provenance::Varied {
-        domain: "all raster and shader iteration encodings and both register proof bits",
-        representative: "held or unproved register pair",
-        preserved: "unrelated register fields",
-    };
-    let ctx = |addr| Regs::resolve(addr).unwrap().1;
-    for aa in 0..8 {
-        for iter in 0..8 {
-            for proved in 0..4 {
-                let mut regs = Regs::unwritten();
-                regs.set(Space::Sh, PS_PGM_LO, 1);
-                regs.set(Space::Sh, PS_PGM_HI, 0);
-                if proved & 1 != 0 { regs.set(Space::Ctx, ctx(0x28be0), aa); }
-                if proved & 2 != 0 { regs.set(Space::Ctx, ctx(0x28804), iter << 4); }
-                let expected = if proved & 1 == 0 {
-                    None
-                } else if !(1..=4).contains(&aa) {
-                    Some(false)
-                } else {
-                    (proved & 2 != 0).then_some(iter != 0)
-                };
-                let mut evidence = Evidence::default();
-                let before = batch.events().count();
-                observe_stage_registers_with(&regs, false, &mut evidence, |regs| {
-                    let mode = scenario(&mut batch, Run::Fixture, at, SURVEY_MODE_V[0], varied.clone(),
-                        |evaluation| adopt_survey_mode(evaluation, regs));
-                    assert_eq!(mode, expected);
-                    mode
-                }, predicate::survey_wrap::<false>);
-                assert_eq!(batch.events().count(), before + 1);
-            }
-        }
-    }
-    let reserved = folded().cntl_mask;
-    let reserved_bit = reserved & reserved.wrapping_neg();
-    let mut regs = Regs::unwritten();
-    regs.set(Space::Sh, PS_PGM_LO, 1);
-    regs.set(Space::Sh, PS_PGM_HI, 0);
-    regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 1);
-    for bits in [0, reserved_bit] {
-        for offset in 0..64 {
-            for flat in 0..2 {
-                for wrap in 0..16 {
-                    let word = bits | offset | (flat << 10) | (wrap << 13);
-                    regs.set(Space::Ctx, ctx(SPI_PS_INPUT_CNTL_0), word);
-                    let before = batch.events().count();
-                    let mut evidence = Evidence::default();
-                    observe_stage_registers_with(&regs, false, &mut evidence, survey_sample_mode,
-                        |word, reserved| {
-                            let checked = scenario(&mut batch, Run::Fixture, at, SURVEY_WRAP_E[0], exact.clone(),
-                                |evaluation| adopt_survey_wrap(evaluation, word, reserved));
-                            assert_eq!(checked, (bits == 0 && (offset < 32 || offset == 32 && flat == 0)).then_some(word));
-                            checked.map(predicate::wrap_visit::<false>)
-                        },
-                    );
-                    assert_eq!(batch.events().count(), before + 1);
-                }
-            }
-        }
-    }
-    let before = batch.events().count();
-    observe_stage_registers_with(&regs, true, &mut Evidence::default(), survey_sample_mode,
-        |_, _| panic!("offered barycentrics skip the survey wrap guard"));
-    assert_eq!(batch.events().count(), before);
+    let exact = Provenance::Exact { facts: "fixture program bytes and cache identity" };
     let words = [END_PGM];
-    let hash = content_hash(&words);
-    let code = NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), hash).unwrap();
-    let cache = HashMap::from_iter([(hash, code)]);
-    for (key, bytes, expected) in [(hash, &words[..], true), (hash, &[u32::MAX][..], false), (hash ^ 1, &words[..], false)] {
+    let program = 0x1000;
+    let arena = OneRun { base: program, bytes: END_PGM.to_le_bytes().to_vec(), save_holes: Vec::new() };
+    let mut stages: ShaderFixture<super::super::images::NoDiag> =
+        ShaderFixture::new(program, &words, Header::Headerless, DeviceFacts::default());
+    let lookup = stages.registry.lookup(program);
+    stages.read_program(&arena, program, lookup).unwrap();
+    for (bytes, expected) in [(&words[..], true), (&[0xbf80_0000, END_PGM][..], false)] {
+        let key = content_hash(bytes);
         let got = scenario(&mut batch, Run::Fixture, at, DECODE_CACHE_E[0], exact.clone(),
-            |evaluation| adopt_decode_cache(evaluation, &cache, key, bytes));
+            |evaluation| adopt_decode_cache(evaluation, &stages.decoded, key, bytes));
+        assert_eq!(got.is_some(), stages.cached_observed_code(key, bytes).is_some());
         assert_eq!(got.is_some(), expected);
     }
     batch

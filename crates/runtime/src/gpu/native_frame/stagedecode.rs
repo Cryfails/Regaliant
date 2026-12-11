@@ -69,6 +69,9 @@ pub(crate) use offer_seal::device_offer_seal_fixtures;
 #[cfg(test)]
 pub(crate) use wiftrans::mrt_seal_fixtures;
 mod field_seal;
+mod pixel_seal;
+#[cfg(test)]
+pub(crate) use pixel_seal::tests::stage_pixel_plan_fixtures;
 mod outcome_seal;
 mod close_seal;
 mod writer_seal;
@@ -79,6 +82,10 @@ pub(crate) use close_seal::{census_domain_proof, stage_close_fixtures};
 pub(super) mod lowering_seal;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;
+#[cfg(test)]
+mod object_fixture;
+#[cfg(test)]
+pub(crate) use object_fixture::stage_object_seal_fixtures;
 pub use predicate::StagePredicateVisit;
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
@@ -903,19 +910,14 @@ fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option
 }
 
 fn survey_sample_mode(regs: &Regs) -> Option<bool> {
-    outcome_seal::adopt_survey_mode(&mut rdna::seal::Evaluation::off(), regs)
+    match regs.proven_addr(0x28be0).then(|| super::msaa::log2_samples(regs)) {
+        Some(Ok(0) | Err(_)) => Some(false),
+        Some(Ok(_)) => regs.proven_addr(0x28804).then(|| (targets::ctx(regs, 0x28804) >> 4) & 7 != 0),
+        None => None,
+    }
 }
 
 fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
-    observe_stage_registers_with(regs, barycentric, evidence, survey_sample_mode, predicate::survey_wrap::<false>);
-}
-
-#[inline]
-fn observe_stage_registers_with(
-    regs: &Regs, barycentric: bool, evidence: &mut Evidence,
-    sample_mode: impl FnOnce(&Regs) -> Option<bool>,
-    mut wrap: impl FnMut(u32, u32) -> Option<StagePredicateVisit>,
-) {
     let f = folded();
     let ctx = |addr| close_seal::adopt_context(&mut rdna::seal::Evaluation::off(), regs, addr);
     observe_stage_rule(LEGACY_STAGE_ENABLED, "vgt_shader_stages_en", ctx(VGT_SHADER_STAGES_EN).map(vertex_legacy_stages), evidence);
@@ -929,7 +931,7 @@ fn observe_stage_registers_with(
     }
 
     let addr = ctx(SPI_PS_INPUT_ADDR);
-    let per_sample = sample_mode(regs);
+    let per_sample = survey_sample_mode(regs);
     observe_interface(regs, &f.pixel, &f.pixel_choices, per_sample, evidence);
     if predicate::survey_sample_applies(per_sample).passes() {
         let position = per_sample.zip(ctx(SPI_BARYC_CNTL)).map(|(_, word)| sample_position_bad(word));
@@ -953,7 +955,7 @@ fn observe_stage_registers_with(
         observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
         if predicate::survey_barycentric(barycentric).passes() {
             observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
-                word.and_then(|word| wrap(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
+                word.and_then(|word| predicate::survey_wrap(word, f.cntl_mask)).map(|pass| !pass), evidence);
         }
     }
 }
@@ -1717,6 +1719,7 @@ impl StageObjects for MappedObjects {
 }
 
 /// A stage's shader object as the draw uses it: the instance decision, the header's address and kind, and the second decode.
+#[derive(Debug, PartialEq, Eq)]
 struct Registered {
     instance: Instance,
     header: Option<(u64, u8)>,
@@ -1729,15 +1732,7 @@ fn register(objects: &dyn StageObjects, addr: u64) -> Result<Registered, &'stati
     if addr == 0 {
         return Ok(Registered { instance: Instance::Unread, header: None, slot_check: None });
     }
-    let object = objects.object(addr);
-    if let Some(name) = predicate::registration_hole(object) {
-        return Err(name);
-    }
-    match object {
-        StageObject::Found { header, kind, instance, slot_check } => Ok(Registered { instance, header: Some((header, kind)), slot_check: Some(slot_check) }),
-        StageObject::Absent => Ok(Registered { instance: Instance::Unread, header: None, slot_check: None }),
-        StageObject::Hole(_) => unreachable!("registration hole already returned"),
-    }
+    outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), objects.object(addr))
 }
 
 /// The program register a stage's header record is normalised for (the vertex stage is the NGG stage, the pixel stage the PS).
@@ -2523,18 +2518,12 @@ impl<C: Census> NativeStages<C> {
 
     #[inline]
     fn inspect_object(&self, addr: u64) -> Option<(StageObject, Lookup)> {
-        translation_decision!(Object,
-            outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), &*self.objects, addr, None),
-            Option::is_some)
+        self.objects.inspect(addr)
     }
 
     #[inline]
-    fn inspect_replay_object<P: rdna::seal::EvaluationPolicy>(
-        &self, addr: u64, extra: &dyn Arena, evaluation: &mut rdna::seal::Evaluation<'_, P>,
-    ) -> Option<(StageObject, Lookup)> {
-        translation_decision!(Object,
-            outcome_seal::adopt_object(evaluation, &*self.objects, addr, Some(extra)),
-            Option::is_some)
+    fn inspect_replay_object(&self, addr: u64, extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
+        self.objects.inspect_replay(addr, extra)
     }
 
     fn observe_program(&self, mem: &StageMem<'_>, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
@@ -2692,7 +2681,7 @@ impl<C: Census> NativeStages<C> {
         let mut state = ();
         let mut registers = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
         self.adopt_pixel_registers::<COUNT, OBSERVE, P, _>(
-            regs, modes, evaluation, &mut registers, native_pixel_interface,
+            regs, modes, evaluation, &mut registers, pixel_seal::NativePixel, native_pixel_interface,
             |_, info| native_mrt_class(info), pixel_pops, visit, census,
         )
     }
@@ -2701,19 +2690,21 @@ impl<C: Census> NativeStages<C> {
     fn adopt_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
         exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        pixel: impl pixel_seal::PixelPlan,
         interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
         mrt: impl FnMut(u8, u32) -> u8,
         pops: impl FnOnce(u32, bool) -> Result<targets::PopsForm, &'static str>,
         visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
         census: impl FnOnce() -> bool,
     ) -> Result<Spec, Refuse> {
-        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, interface, mrt, pops, visit, census);
+        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, pixel, interface, mrt, pops, visit, census);
         rdna::consume_decision!(Q, registers, "translation.stage.registers.pixel.consume", result)
     }
 
     fn check_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
         exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        mut pixel: impl pixel_seal::PixelPlan,
         interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
         mut mrt: impl FnMut(u8, u32) -> u8,
         pops: impl FnOnce(u32, bool) -> Result<targets::PopsForm, &'static str>,
@@ -2728,8 +2719,8 @@ impl<C: Census> NativeStages<C> {
         // every sample: RADV `radv_emit_rasterization_samples` then writes SPI_BARYC_CNTL.POS_FLOAT_LOCATION 2 (the position at the sample, which is
         // what Vulkan's FragCoord is under sample shading), and the program that reads the sample id has the ANCILLARY VGPR enabled (LLPC: the id is
         // Ancillary[11:8]). Those two fields are this rule's, not the pinned zero of a one-sample draw; every other field of both words is pinned as ever.
-        let (mode, sampled) = predicate::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
-        let per_sample = sampled.passes();
+        let mode = pixel.sample_mode(regs, ctx(SPI_PS_INPUT_ADDR));
+        let per_sample = mode == translate::SampleMode::PerSample;
         let free = pixel_free_fields(per_sample);
         if let Some(d) = interface(regs, &f.pixel, &f.pixel_choices, free) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
@@ -2749,9 +2740,10 @@ impl<C: Census> NativeStages<C> {
         if !pixel_input_layout_matches(ctx(SPI_PS_INPUT_ENA), ctx(SPI_PS_INPUT_ADDR)) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_layout", Err(failed("ps_input_ena")));
         }
-        let Some(input_count) = pixel_input_count(in_control) else {
+        let input_count = in_control & 63;
+        if !pixel.count(input_count) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed("ps_in_control_count")));
-        };
+        }
         let col = ctx(SPI_SHADER_COL_FORMAT);
         if predicate::adopt_export_formats::<OBSERVE, P>(exports, col, &mut visit).is_some() {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.mrt", Err(failed("spi_col_format")));
@@ -2774,22 +2766,20 @@ impl<C: Census> NativeStages<C> {
         let mut controls = Vec::new();
         for n in 0..input_count {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
-            let off = c & 0x3F;
-            if !pixel_control_valid(c, f.cntl_mask) {
-                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_bits", Err(failed("ps_input_control_bits")));
-            }
-            controls.push(c);
             // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
             // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
             // FLAT_SHADE): the translator has no passthrough form.
-            if pixel_input_offset_bad(c) {
-                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_offset", Err(failed("ps_input_offset")));
-            }
-            spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
+            let input = match pixel.control(c, f.cntl_mask) {
+                Ok(input) => input,
+                Err(pixel_seal::ControlRefusal::Bits) => return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_bits", Err(failed("ps_input_control_bits"))),
+                Err(pixel_seal::ControlRefusal::Offset) => return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_offset", Err(failed("ps_input_offset"))),
+            };
+            controls.push(c);
+            spec.ps_inputs.push(input);
         }
         spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
         // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
-        if !pixel_wrap_supported(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
+        if !pixel.wrap(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_wrap", Err(failed(translate::CYL_WRAP_UNOFFERED)));
         }
         let count_words = translation_decision!(PixelCensus, census(), |value: &bool| *value);
@@ -4517,24 +4507,12 @@ mod tests {
         [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28]
     }
 
-    /// The registry of the game's shader objects: the program's registration, of the size the reader has.
-    struct Registered(std::sync::Mutex<Lookup>);
-
-    impl ProgramRegistry for Registered {
-        fn epoch(&self) -> u64 {
-            0
-        }
-        fn lookup(&self, addr: u64) -> Lookup {
-            if addr == PROGRAM { *self.0.lock().unwrap() } else { Lookup::Absent }
-        }
+    fn registered() -> object_fixture::ShaderFixture<super::super::images::NoDiag> {
+        object_fixture::ShaderFixture::new(PROGRAM, &READER, object_fixture::Header::Registered, DeviceFacts::default())
     }
 
-    fn registered() -> Registered {
-        Registered(std::sync::Mutex::new(Lookup::Registered { number: 1, size: 4 * READER.len() }))
-    }
-
-    fn lane(registry: &Arc<Registered>) -> NativeStages {
-        NativeStages::with_registry(false, DeviceFacts::default(), registry.clone())
+    fn lane(registry: &object_fixture::ShaderFixture<super::super::images::NoDiag>) -> NativeStages {
+        NativeStages::with_registry(false, DeviceFacts::default(), registry.registry.clone())
     }
 
     /// The registers of a draw with the reader as its vertex stage over `table`, no pixel stage.
@@ -4750,9 +4728,12 @@ mod tests {
         assert_ne!(a.code.hash, b.code.hash);
         assert_eq!(facts_of(&b), facts_of(&decode(&mut lane(&registry), &mem, &regs).unwrap()));
         // The game registers another shader object at the address: the registry's answer is part of the entry.
-        *registry.0.lock().unwrap() = Lookup::Registered { number: 2, size: 4 * (READER.len() - 1) };
+        let shorter = object_fixture::ShaderFixture::new(PROGRAM, &READER[..READER.len() - 1],
+            object_fixture::Header::Registered, DeviceFacts::default());
+        assert_ne!(registry.registry.lookup(PROGRAM), shorter.registry.lookup(PROGRAM));
+        warm.registry = shorter.registry.clone();
         let c = decode(&mut warm, &mem, &regs);
-        assert_eq!(c.map(|s| s.code.hash).ok(), decode(&mut lane(&registry), &mem, &regs).map(|s| s.code.hash).ok());
+        assert_eq!(c.map(|s| s.code.hash).ok(), decode(&mut lane(&shorter), &mem, &regs).map(|s| s.code.hash).ok());
     }
 
     /// An arena that keeps no stamps is read every time (nothing is remembered over its reads).
@@ -5111,7 +5092,7 @@ mod tests {
         assert_eq!(stages.take_table_census(), None);
 
         let mut stages = NativeStages::<super::super::issue::allwhy::ReplayCensus>::with_objects(
-            false, DeviceFacts::default(), registry.clone(), Arc::new(MappedObjects::default()),
+            false, DeviceFacts::default(), registry.registry.clone(), Arc::new(MappedObjects::default()),
         );
         assert_eq!(stages.pixel_stage(&regs, &sm).err().unwrap().name, cs_refusal::IMAGE_TABLE_EXTENT);
         let before = mem.reads.get();

@@ -1,6 +1,6 @@
 //! Native stage results adopted by the stage decoder and its replay consumer.
 
-use super::{Arc, Code, Facts, Lookup, Pin, Choice, Planned, Refuse, Regs, ResSpec, SgprBlock, Spec, StageObject, targets::PopsForm};
+use super::{Arc, Code, Facts, Instance, Pin, Choice, Planned, Refuse, Registered, Regs, ResSpec, SgprBlock, Spec, StageObject, targets::PopsForm};
 use rdna::translate::{MimgFacts, fmtplan::FormatPlan};
 use crate::gpu::native_frame::{compute::At, issue::allwhy::what_if::{On, Policy, Scope}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
@@ -12,40 +12,19 @@ pub(super) fn adopt_interface<P: EvaluationPolicy>(evaluation: &mut Evaluation<'
 }
 
 #[inline(always)]
-fn check_registration<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: StageObject) -> Option<&'static str> {
+fn check_object<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: StageObject) -> Result<Registered, &'static str> {
     match object {
-        StageObject::Hole(name) => rdna::decide!(P, evaluation, "translation.stage.registration.refused", Some(name)),
-        StageObject::Absent | StageObject::Found { .. } => rdna::decide!(P, evaluation, "translation.stage.registration.accepted", None),
+        StageObject::Found { header, kind, instance, slot_check } => rdna::decide!(P, evaluation,
+            "translation.stage.object.registered", Ok(Registered { instance, header: Some((header, kind)), slot_check: Some(slot_check) })),
+        StageObject::Absent => rdna::decide!(P, evaluation, "translation.stage.object.headerless",
+            Ok(Registered { instance: Instance::Unread, header: None, slot_check: None })),
+        StageObject::Hole(reason) => rdna::decide!(P, evaluation, "translation.stage.object.refused", Err(reason)),
     }
 }
 
 #[inline(always)]
-pub(super) fn adopt_registration<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: StageObject) -> Option<&'static str> {
-    let result = check_registration(evaluation, object);
-    rdna::consume_decision!(P, evaluation, "translation.stage.registration.consume", result)
-}
-
-#[inline(always)]
-fn check_object<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, objects: &dyn super::StageObjects, addr: u64,
-    extra: Option<&dyn super::Arena>,
-) -> Option<(StageObject, Lookup)> {
-    let object = match extra {
-        Some(extra) => objects.inspect_replay(addr, extra),
-        None => objects.inspect(addr),
-    };
-    match object {
-        Some(object) => rdna::decide!(P, evaluation, "translation.stage.object.available", Some(object)),
-        None => rdna::decide!(P, evaluation, "translation.stage.object.unavailable", None),
-    }
-}
-
-#[inline(always)]
-pub(super) fn adopt_object<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, objects: &dyn super::StageObjects, addr: u64,
-    extra: Option<&dyn super::Arena>,
-) -> Option<(StageObject, Lookup)> {
-    let result = check_object(evaluation, objects, addr, extra);
+pub(super) fn adopt_object<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: StageObject) -> Result<Registered, &'static str> {
+    let result = check_object(evaluation, object);
     rdna::consume_decision!(P, evaluation, "translation.stage.object.consume", result)
 }
 
@@ -176,43 +155,6 @@ pub(super) fn adopt_image_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<
 }
 
 #[inline(always)]
-fn check_survey_mode<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs) -> Option<bool> {
-    use super::super::msaa;
-    let mode = match regs.proven_addr(0x28be0).then(|| msaa::log2_samples(regs)) {
-        Some(Ok(0) | Err(_)) => Some(false),
-        Some(Ok(_)) => regs.proven_addr(0x28804).then(|| (super::targets::ctx(regs, 0x28804) >> 4) & 7 != 0),
-        None => None,
-    };
-    match mode {
-        Some(true) => rdna::decide!(P, evaluation, "translation.stage.survey_mode.per_sample", Some(true)),
-        Some(false) => rdna::decide!(P, evaluation, "translation.stage.survey_mode.single", Some(false)),
-        None => rdna::decide!(P, evaluation, "translation.stage.survey_mode.unproved", None),
-    }
-}
-
-#[inline(always)]
-pub(super) fn adopt_survey_mode<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs) -> Option<bool> {
-    let result = check_survey_mode(evaluation, regs);
-    rdna::consume_decision!(P, evaluation, "translation.stage.survey_mode.consume", result)
-}
-
-#[inline(always)]
-fn check_survey_wrap<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32, reserved: u32) -> Option<u32> {
-    use super::field_seal::{Field, native_field};
-    let word = (native_field(Field::InputBits(word, reserved)) && native_field(Field::InputOffset(word))).then_some(word);
-    match word {
-        Some(word) => rdna::decide!(P, evaluation, "translation.stage.survey_wrap.valid", Some(word)),
-        None => rdna::decide!(P, evaluation, "translation.stage.survey_wrap.invalid", None),
-    }
-}
-
-#[inline(always)]
-pub(super) fn adopt_survey_wrap<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32, reserved: u32) -> Option<u32> {
-    let result = check_survey_wrap(evaluation, word, reserved);
-    rdna::consume_decision!(P, evaluation, "translation.stage.survey_wrap.consume", result)
-}
-
-#[inline(always)]
 fn check_decode_cache<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, cache: &'a super::HashMap<u64, Arc<Code>>, hash: u64, words: &[u32]) -> Option<&'a Arc<Code>> {
     match cache.get(&hash).filter(|known| known.words == words) {
         Some(code) => rdna::decide!(P, evaluation, "translation.stage.decode_cache.hit", Some(code)),
@@ -276,12 +218,9 @@ pub(super) const INTERFACE_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with", check: "site.37346a6d50c8.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
-pub(super) const REGISTRATION_E: &[RowKey<'static>] = &[
+pub(super) const OBJECT_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "stage.program.registration", part: "0", prerequisite: "both program address halves proved" },
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.7b82e1ea889f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-];
-
-pub(super) const OBJECT_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.db38f6822cc3.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.107b9798a078.3", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
@@ -347,14 +286,6 @@ pub(super) const RESOURCE_SPEC_E: &[RowKey<'static>] = &[
 
 pub(super) const IMAGE_FORM_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::stage_pre", check: "site.d7bfeb832f9f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-];
-
-pub(super) const SURVEY_MODE_V: &[RowKey<'static>] = &[
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_stage_registers", check: "site.75aa0ca0eaba.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-];
-
-pub(super) const SURVEY_WRAP_E: &[RowKey<'static>] = &[
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_stage_registers", check: "site.5e6155cb608f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
 pub(super) const DECODE_CACHE_E: &[RowKey<'static>] = &[

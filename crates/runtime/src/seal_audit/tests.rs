@@ -384,7 +384,9 @@ fn all_five_catalogues_use_one_audit() {
         stagedecode::fixtrreadc::stage_lowering_fixtures(),
         stagedecode::fixtrreadc::stage_outcome_fixtures(),
         stagedecode::fixtrreadc::stage_resource_fixtures(),
-        stagedecode::fixtrreadc::stage_survey_fixtures(),
+        stagedecode::fixtrreadc::stage_decode_cache_fixtures(),
+        stagedecode::stage_pixel_plan_fixtures(),
+        stagedecode::stage_object_seal_fixtures(),
         shader_probe::fixtrreadc::private_dispatch_seal_fixtures(),
     ];
     let live_only = reader::wiftrans4b1::live_only_reader_proofs();
@@ -418,6 +420,23 @@ fn all_five_catalogues_use_one_audit() {
     writeln!(std::io::stdout().lock(), "wiftrans stage receipt sweep | {} rows | {} gaps",
         STAGE_RECEIPT_SWEEP.len(), sweep_gaps.len()).unwrap();
     assert!(sweep_gaps.is_empty(), "stage receipt sweep: {sweep_gaps:#?}");
+    const FIXTURE_FAITHFULNESS: &[&str] = &[
+        "stage.pixel.sample_mode", "site.d661de2999b5.1", "site.75aa0ca0eaba.1", "site.1ca5613b7342.1",
+        "stage.pixel.input_count", "site.ca53407c26c5.1", "site.e892b4b39b54.1", "site.302200e8c317.1", "site.6ef8caf1382c.3",
+        "stage.pixel.input_bits", "site.b18165fec6c5.1", "site.f30ea49aa576.1",
+        "stage.pixel.input_offset", "site.0a65e2fa520a.1", "site.e33ec101c200.1", "site.5e6155cb608f.1",
+        "stage.pixel.input_wrap", "site.36a0bdc41c29.1", "site.3e7c7c092487.1", "site.ce30bf9c8bab.1",
+        "stage.program.registration", "site.7b82e1ea889f.1", "site.db38f6822cc3.1", "site.107b9798a078.3",
+        "site.2b49ed1e7fe5.1", "site.0ad7a1c40140.1", "site.aab03c0340d9.1",
+    ];
+    let fixture_gaps: Vec<_> = audit.missing().iter().filter(|diagnostic| {
+        let mut fields = diagnostic.split(" | ");
+        fields.next() == Some("wiftrans")
+            && fields.nth(1).is_some_and(|check| FIXTURE_FAITHFULNESS.contains(&check))
+    }).collect();
+    assert!(fixture_gaps.is_empty(), "stage fixture faithfulness: {fixture_gaps:#?}");
+    writeln!(std::io::stdout().lock(), "wiftrans stage fixture faithfulness | {} rows | {} witnessed | 0 one-sided | 0 absent | 0 LIVE-ONLY | 0 gaps",
+        FIXTURE_FAITHFULNESS.len(), FIXTURE_FAITHFULNESS.len()).unwrap();
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

@@ -18,7 +18,6 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Decision {
-    Object,
     Registration,
     DecodeCache,
     Program,
@@ -79,7 +78,6 @@ impl Decision {
             Self::Program => "registered_saved_program_bytes",
             Self::Resources => "captured_stage_resource_operands",
             Self::Payload => "captured_scalar_load_operands",
-            Self::Object => "saved_registry_lookup",
             Self::DecodeCache => "saved_program_and_decode_cache",
             Self::TableLayout | Self::TableResource => "native_analyzed_resources",
             Self::ObservedFormat => "native_format_plan_result",
@@ -162,16 +160,6 @@ const ROWS: &[(&str, Decision, Input)] = &[
         "site.011f09ed1c94.1",
         Payload,
         Exact("captured_scalar_load_operands"),
-    ),
-    (
-        "site.db38f6822cc3.1",
-        Object,
-        Exact("saved_registry_lookup"),
-    ),
-    (
-        "site.107b9798a078.3",
-        Object,
-        Exact("saved_registry_lookup"),
     ),
     (
         "site.2b49ed1e7fe5.1",
@@ -419,45 +407,9 @@ impl Memory<'_> {
     }
 }
 
-struct ObjectHost {
-    words: usize,
-    available: bool,
-}
-
-impl ProgramRegistry for ObjectHost {
-    fn epoch(&self) -> u64 {
-        0
-    }
-
-    fn lookup(&self, _: u64) -> Lookup {
-        Lookup::Registered {
-            number: 1,
-            size: self.words * 4,
-        }
-    }
-}
-
-impl StageObjects for ObjectHost {
-    fn object(&self, _: u64) -> StageObject {
-        StageObject::Absent
-    }
-
-    fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
-        self.available
-            .then(|| (self.object(addr), self.lookup(addr)))
-    }
-
-    fn record(&self, _: u64, _: u32) -> Result<Vec<u8>, &'static str> {
-        Err("fixture_no_header")
-    }
-}
-
-fn stages_for<C: Census>(words: &[u32], available: bool, device: DeviceFacts) -> NativeStages<C> {
-    let host = Arc::new(ObjectHost {
-        words: words.len(),
-        available,
-    });
-    NativeStages::with_objects(false, device, host.clone(), host)
+fn stages_for<C: Census>(words: &[u32], device: DeviceFacts) -> super::object_fixture::ShaderFixture<C> {
+    use super::object_fixture::{Header, ShaderFixture};
+    ShaderFixture::new(PROGRAM, words, Header::Registered, device)
 }
 
 fn code(words: &[u32]) -> Arc<Code> {
@@ -490,13 +442,8 @@ fn branch_fixtures() {
     };
     let mem = memory.stage_mem();
     let regs = pixel_regs(&[]);
-    let mut stages = stages_for::<NoDiag>(memory.words, true, DeviceFacts::default());
-    assert!(stages.inspect_object(PROGRAM).is_some());
-    assert!(
-        stages_for::<NoDiag>(memory.words, false, DeviceFacts::default())
-            .inspect_object(PROGRAM)
-            .is_none()
-    );
+    let mut stages = stages_for::<NoDiag>(memory.words, DeviceFacts::default());
+    assert!(matches!(stages.inspect_object(PROGRAM), Some((StageObject::Found { .. }, Lookup::Registered { .. }))));
     let lookup = stages.registry.lookup(PROGRAM);
     assert!(stages.observe_program(&mem, PROGRAM, lookup).is_ok());
     let pre = stages
@@ -524,7 +471,7 @@ fn branch_fixtures() {
         stages.vertex_spec(&bad_vertex, None).unwrap_err().detail,
         LEGACY_STAGE_ENABLED
     );
-    let replay = stages_for::<ReplayCensus>(memory.words, true, DeviceFacts::default());
+    let replay = stages_for::<ReplayCensus>(memory.words, DeviceFacts::default());
     assert!(replay.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
     // COUNT=false in the shadow for both the census and no-census policies.
     assert!(stages.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
@@ -548,9 +495,7 @@ fn branch_fixtures() {
     let mut ordered = regs.clone();
     write_ctx(&mut ordered, DB_SHADER_CONTROL, 1 << 16);
     let supports_pops = stages_for::<NoDiag>(
-        memory.words,
-        true,
-        DeviceFacts {
+        memory.words, DeviceFacts {
             pixel_interlock: true,
             ..Default::default()
         },
@@ -646,7 +591,7 @@ fn branch_fixtures() {
     let user = [DATA as u32, 0, 0];
     let table_regs = pixel_regs(&user);
     let table_mem = table_memory.stage_mem();
-    let mut table_stages = stages_for::<NoDiag>(&table, true, DeviceFacts::default());
+    let mut table_stages = stages_for::<NoDiag>(&table, DeviceFacts::default());
     assert_eq!(
         table_stages
             .stage_pre(StageKind::Fragment, &table_regs, &table_mem, PROGRAM, None)
@@ -689,7 +634,7 @@ fn branch_fixtures() {
         data: None,
         device_data: false,
     };
-    let mut fmt_stages = stages_for::<NoDiag>(&words, true, DeviceFacts::default());
+    let mut fmt_stages = stages_for::<NoDiag>(&words, DeviceFacts::default());
     let vsharp = [DATA as u32, 0, 64, 3 << 28];
     assert_eq!(
         fmt_stages
@@ -712,7 +657,7 @@ fn branch_fixtures() {
         data: None,
         device_data: false,
     };
-    let mut rejected = stages_for::<NoDiag>(&bad_lower, true, DeviceFacts::default());
+    let mut rejected = stages_for::<NoDiag>(&bad_lower, DeviceFacts::default());
     let pre = rejected
         .stage_pre(
             StageKind::Fragment,
@@ -808,7 +753,7 @@ fn branch_fixtures() {
             data: None,
             device_data: false,
         };
-        let mut stages = stages_for::<NoDiag>(&words, true, DeviceFacts::default());
+        let mut stages = stages_for::<NoDiag>(&words, DeviceFacts::default());
         let mut invalid = vsharp;
         invalid[3] |= 3 << 30;
         let result = stages.stage_pre(

@@ -29,8 +29,6 @@ pub(super) enum Field<'a> {
     UserCount { regs: &'a super::Regs, rsrc: u32 },
     UserWord { regs: &'a super::Regs, reg: u32 },
     UserBlock { regs: &'a super::Regs, base: u32, count: u16 },
-    SurveySample(Option<bool>),
-    SurveyBarycentric(bool),
     StageVertex(super::StageKind),
     StageFragment(super::StageKind),
     FinishVertex(super::StageKind),
@@ -65,12 +63,7 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             }
             rdna::decide!(P, evaluation, "translation.field.choice.fail", false)
         }
-        Field::SampleMode(mode) => {
-            if mode == SampleMode::PerSample {
-                return rdna::decide!(P, evaluation, "translation.field.sample_mode.pass", true);
-            }
-            rdna::decide!(P, evaluation, "translation.field.sample_mode.fail", false)
-        }
+        Field::SampleMode(mode) => mode == SampleMode::PerSample,
         Field::SamplePosition(baryc) => {
             if (baryc >> 16) & 3 == 2 {
                 return rdna::decide!(P, evaluation, "translation.field.sample_position.pass", true);
@@ -95,18 +88,10 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             }
             rdna::decide!(P, evaluation, "translation.field.input_count.fail", false)
         }
-        Field::InputBits(word, reserved) => {
-            if word & reserved == 0 {
-                return rdna::decide!(P, evaluation, "translation.field.input_bits.pass", true);
-            }
-            rdna::decide!(P, evaluation, "translation.field.input_bits.fail", false)
-        }
+        Field::InputBits(word, reserved) => word & reserved == 0,
         Field::InputOffset(control) => {
             let offset = control & 63;
-            if offset < 32 || offset == 32 && control & (1 << 10) == 0 {
-                return rdna::decide!(P, evaluation, "translation.field.input_offset.pass", true);
-            }
-            rdna::decide!(P, evaluation, "translation.field.input_offset.fail", false)
+            offset < 32 || offset == 32 && control & (1 << 10) == 0
         }
         Field::InputWrap { barycentric, needed } => {
             if barycentric || !needed {
@@ -173,18 +158,6 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
                 return rdna::decide!(P, evaluation, "translation.field.user_block.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.user_block.fail", false)
-        }
-        Field::SurveySample(per_sample) => {
-            if per_sample != Some(false) {
-                return rdna::decide!(P, evaluation, "translation.field.survey_sample.pass", true);
-            }
-            rdna::decide!(P, evaluation, "translation.field.survey_sample.fail", false)
-        }
-        Field::SurveyBarycentric(barycentric) => {
-            if !barycentric {
-                return rdna::decide!(P, evaluation, "translation.field.survey_barycentric.pass", true);
-            }
-            rdna::decide!(P, evaluation, "translation.field.survey_barycentric.fail", false)
         }
         Field::StageVertex(kind) => {
             if kind == super::StageKind::Vertex {
@@ -253,10 +226,7 @@ impl Field<'_> {
             Self::Choice { .. } => ("each value of the folded field mask", &[
                 ("observe_stage_registers", "stage.interface.choice", "active stage", true),
             ]),
-            Self::SampleMode(..) => ("all raster and iteration encodings and both coverage-bit values", &[
-                ("pixel_spec_with", "stage.pixel.sample_mode", "applicable stage or decoded packet", true),
-                ("pixel_spec_with", "site.d661de2999b5.1", "reached reader or stage decision under the named prerequisites", true),
-            ]),
+            Self::SampleMode(..) => ("pixel-plan decision", &[]),
             Self::SamplePosition(..) => ("all four POS_FLOAT_LOCATION encodings on the per-sample route", &[
                 ("pixel_spec_with", "stage.pixel.sample_position", "applicable stage or decoded packet", true),
                 ("pixel_spec_with", "site.7002fa6227ce.1", "reader or stage operands available, or the named proof/value domain", true),
@@ -272,28 +242,7 @@ impl Field<'_> {
                 ("pixel_spec_with", "site.4d092eec2244.1", "reader or stage operands available, or the named proof/value domain", true),
                 ("pixel_spec_with", "site.0cd1bb63ccc3.1", "reached reader or stage decision under the named prerequisites", true),
             ]),
-            Self::InputCount(..) => ("all 64 NUM_INTERP encodings", &[
-                ("observe_stage_registers", "site.302200e8c317.1", "reached reader or stage decision under the named prerequisites", true),
-                ("observe_stage_registers", "site.6ef8caf1382c.3", "reached reader or stage decision under the named prerequisites", true),
-                ("pixel_spec_with", "stage.pixel.input_count", "applicable stage or decoded packet", true),
-                ("pixel_spec_with", "site.ca53407c26c5.1", "reader or stage operands available, or the named proof/value domain", true),
-                ("pixel_spec_with", "site.e892b4b39b54.1", "reached reader or stage decision under the named prerequisites", true),
-            ]),
-            Self::InputBits(..) => ("none or at least one bit in the reserved mask", &[
-                ("pixel_spec_with", "stage.pixel.input_bits", "applicable stage or decoded packet", true),
-                ("pixel_spec_with", "site.b18165fec6c5.1", "reader or stage operands available, or the named proof/value domain", true),
-                ("pixel_spec_with", "site.f30ea49aa576.1", "reached reader or stage decision under the named prerequisites", true),
-            ]),
-            Self::InputOffset(..) => ("all 64 OFFSET encodings at both FLAT_SHADE values", &[
-                ("pixel_spec_with", "stage.pixel.input_offset", "applicable stage or decoded packet", true),
-                ("pixel_spec_with", "site.0a65e2fa520a.1", "reader or stage operands available, or the named proof/value domain", true),
-                ("pixel_spec_with", "site.e33ec101c200.1", "reached reader or stage decision under the named prerequisites", true),
-            ]),
-            Self::InputWrap { .. } => ("available or unavailable barycentrics and zero or nonzero native wrap", &[
-                ("pixel_spec_with", "stage.pixel.input_wrap", "applicable stage or decoded packet", true),
-                ("pixel_spec_with", "site.36a0bdc41c29.1", "reader or stage operands available, or the named proof/value domain", true),
-                ("pixel_spec_with", "site.3e7c7c092487.1", "reached reader or stage decision under the named prerequisites", true),
-            ]),
+            Self::InputCount(..) | Self::InputBits(..) | Self::InputOffset(..) | Self::InputWrap { .. } => ("pixel-plan decision", &[]),
             Self::PlanErrors(..) => ("native analysis result for the program and user register count", &[
                 ("stage_pre", "site.0888d137f07f.1", "reached reader or stage decision under the named prerequisites", false),
                 ("observe_unprepared", "site.41ae13868221.1", "reached reader or stage decision under the named prerequisites", false),
@@ -331,12 +280,6 @@ impl Field<'_> {
             Self::UserWord { .. } => ("an individual proof bit in the declared user SGPR block", &[]),
             Self::UserBlock { .. } => ("proof bits of the declared contiguous user SGPR block", &[
                 ("observe_unprepared", "site.107b9798a078.7", "reached reader or stage decision under the named prerequisites", false),
-            ]),
-            Self::SurveySample(..) => ("all three observed sample mode proof states", &[
-                ("observe_stage_registers", "site.1ca5613b7342.1", "reached reader or stage decision under the named prerequisites", false),
-            ]),
-            Self::SurveyBarycentric(..) => ("current device's barycentrics offer", &[
-                ("observe_stage_registers", "site.ce30bf9c8bab.1", "reached reader or stage decision under the named prerequisites", false),
             ]),
             Self::StageVertex(..) => ("native vertex and fragment stages", &[
                 ("stage_pre", "site.67fafe0f3920.1", "reached reader or stage decision under the named prerequisites", false),

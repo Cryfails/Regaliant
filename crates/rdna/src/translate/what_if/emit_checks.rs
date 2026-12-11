@@ -1294,7 +1294,7 @@ field!(
     EXP_EMPTY_EN,
     "rdna.emission.exp.empty_en",
     "export_enable_empty_non_null",
-    "AMD RDNA2 ISA §13.9 Table 106 EXP EN and NULL pixel shader export"
+    "AMD RDNA2 ISA §13.9 Table 106 EXP EN and NULL pixel shader export (EN=0 writes no channel); the same no-write meaning for MRT0-7 and MRTZ, rule export_enable_empty_color_no_write (best evidence, owner G391: the game's own pixel programs emit it, LLVM AMDGPU gfx10 disassembler accepts it); POS, PRIM and PARAM stay refused"
 );
 field!(
     SDWA_DST_SEL,
@@ -1755,18 +1755,21 @@ pub(in crate::translate) fn export_fields<H: EmissionHook>(
     if !H::ACTIVE {
         packed?;
     }
+    // EN=0 is the no-write form for the NULL target (ISA Table 106) and, by the rule
+    // `export_enable_empty_color_no_write` (`translate::mem::EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`), for MRT0-7 and MRTZ (targets 0-9);
+    // POS0-4, PRIM and PARAM keep the named refusal, no source defines them.
     let empty = EXP_EMPTY_EN.check(
         mask,
-        mask != 0 || target == 9,
+        mask != 0 || target <= 9,
         || {
             field_domain(
-                if target == 9 {
-                    "EXP EN (NULL target)"
+                if target <= 9 {
+                    "EXP EN (colour, depth and NULL targets)"
                 } else {
-                    "EXP EN (data target)"
+                    "EXP EN (position, primitive and parameter targets)"
                 },
                 16,
-                if target == 9 { 0xffff } else { 0xfffe },
+                if target <= 9 { 0xffff } else { 0xfffe },
             )
         },
         hook,

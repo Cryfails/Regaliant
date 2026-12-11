@@ -2461,6 +2461,31 @@ mod tests {
         r.set(Space::Ctx, (a - 0x28000) / 4, v);
     }
 
+    /// `export_enable_empty_color_no_write`: the write mask of every location follows the program's real outputs. A pixel program whose only
+    /// export to slot 0 has EN=0 (and a real one to slot 2) gets mask 0 at slot 0 and every slot it never exports, while the draw's
+    /// CB_TARGET_MASK and SPI_SHADER_COL_FORMAT would otherwise write them; a program with a real slot-0 export is unchanged.
+    #[test]
+    fn a_no_write_export_gives_its_location_a_zero_write_mask() {
+        let mut spec = crate::gpu::native_frame::stagedecode::common_spec_of(&crate::gpu::native_frame::stagedecode::DeviceFacts::default(), rdna::translate::Stage::Fragment);
+        for slot in 0..8 {
+            spec.mrt[slot] = rdna::translate::MrtSpec { export_format: 1, class: 0 };
+        }
+        let export = |target: u32, en: u32| 0xf800_0000 | 1 << 11 | target << 4 | en;
+        let mut regs = Regs::default();
+        set(&mut regs, 0x28238, 0xFFFF_FFFF);
+        set(&mut regs, 0x2823C, 0xFFFF_FFFF);
+        set(&mut regs, 0x28714, 0x1111_1111);
+        for (words, expected) in [
+            ([export(0, 0), 0, export(2, 0xf), 0, 0xbf81_0000], [0u8, 0, 0xF, 0, 0, 0, 0, 0]),
+            ([export(0, 0xf), 0, export(2, 0xf), 0, 0xbf81_0000], [0xF, 0, 0xF, 0, 0, 0, 0, 0]),
+        ] {
+            let code = rdna::decode_native_program(&words).unwrap();
+            let out = rdna::translate::translate_for_stage(&code, &rdna::analysis::Plan::default(), &spec, rdna::translate::SgFrame::Exact32, 32, false).unwrap();
+            let sel = ColorSelect::of(&regs, out.mrt_mask);
+            assert_eq!(std::array::from_fn::<u8, 8, _>(|i| sel.mask(i)), expected, "{words:x?}");
+        }
+    }
+
     /// RG16F colour 0 at 0x10d0980000, 3840x2160, mode 27, with the draw writing slot 0.
     fn color0(r: &mut Regs) {
         set(r, 0x28808, 0x00CC0010);

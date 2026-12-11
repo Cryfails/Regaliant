@@ -1205,27 +1205,28 @@ fn memory_packed_export_domain(classes: &[(&str, &str)], premises: &str) -> bool
         return false;
     }
     // COMPR pairs XY and ZW. A partially enabled pair is reserved.
-    // EN=0 is a valid null mask only on a NULL target, checked earlier.
+    // EN=0 writes no channel (NULL target, and by `export_enable_empty_color_no_write` MRTZ): it translates and never reaches mrtz.
     for mask in 0..16 {
         if [3, 12, 15].contains(&mask) {
             continue;
         }
         let program = exp_program(8, mask, true);
-        let error = translate_for_replay(
+        let result = translate_for_replay(
             &program.code,
             &program.plan,
             &program.spec,
             SgFrame::Exact32,
             32,
             false,
-        )
-        .err();
-        let expected = if mask == 0 {
-            "export_enable_empty_non_null"
+        );
+        let ok = if mask == 0 {
+            result.is_ok_and(|out| !out.writes_depth && out.mrt_mask == 0)
         } else {
-            "export_compressed_enable_reserved"
+            result
+                .err()
+                .is_some_and(|reason| reason.starts_with("export_compressed_enable_reserved"))
         };
-        if !error.is_some_and(|reason| reason.starts_with(expected)) {
+        if !ok {
             return false;
         }
     }
@@ -1301,7 +1302,7 @@ fn one_sided(f: &mut Fixtures) {
         "packed_export",
         FIELD_ACCEPTED,
         MRTZ_PREMISES,
-        "export_fields rejects reserved COMPR/EN and the zero non-NULL mask before mrtz",
+        "export_fields rejects reserved COMPR/EN before mrtz, and an EN=0 export returns as no-write before it",
         memory_packed_export_domain,
     );
     f.pass_only(

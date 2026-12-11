@@ -43,6 +43,7 @@ pub struct Ctx {
     /// its presents never hold the main queue's lock (None: the family has one queue).
     pub present_queue: Option<Mutex<vk::Queue>>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
+    cp_memory_types: u32,
     pub limits: vk::PhysicalDeviceLimits,
     pub surface_i: ash::khr::surface::Instance,
     pub win32_i: ash::khr::win32_surface::Instance,
@@ -1528,6 +1529,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let device_digest = device_digest(&dci);
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        let mem_props = instance.get_physical_device_memory_properties(pdev);
+        let cp_memory_types = cp_memory_type_mask(&mem_props, &dci);
         crate::gpu::offer::set_shader_offer(offer, &features, &f12, |name| {
             dexts.iter().any(|&ext| CStr::from_ptr(ext).to_bytes() == name.as_bytes())
         }, &float_facts);
@@ -1611,7 +1614,6 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             }
             crate::info!("Vulkan depth-comparison sampling support: {}", have.join(", "));
         }
-        let mem_props = instance.get_physical_device_memory_properties(pdev);
         // (0 where the extension is not enabled: the limit belongs to the extension, `Ctx::push_descriptors` is never called then.)
         let max_push = if push_ext.is_some() {
             let mut pd = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
@@ -1699,6 +1701,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             queue_family_properties,
             present_queue,
             mem_props,
+            cp_memory_types,
             limits: props.limits,
             device_name,
             validation,
@@ -2505,10 +2508,55 @@ pub(in crate::gpu) fn adopt_cp_queue_family<P: rdna::seal::EvaluationPolicy>(
 
 pub(in crate::gpu) const CP_HEAP_NO_FIT: &str = "cp_heap_no_fit";
 
+/// `create` must have a valid device creation chain for the logical device.
+pub(in crate::gpu) unsafe fn cp_memory_type_mask(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    create: &vk::DeviceCreateInfo<'_>,
+) -> u32 {
+    use vk::MemoryPropertyFlags as Flags;
+
+    let mut coherent_enabled = false;
+    let mut node = create.p_next.cast::<vk::BaseInStructure>();
+    while let Some(info) = unsafe { node.as_ref() } {
+        if info.s_type == vk::StructureType::PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD {
+            coherent_enabled = unsafe { (*node.cast::<vk::PhysicalDeviceCoherentMemoryFeaturesAMD>()).device_coherent_memory } == vk::TRUE;
+            break;
+        }
+        node = info.p_next;
+    }
+
+    // VUID-vkAllocateMemory-deviceCoherentMemory-02790 requires deviceCoherentMemory.
+    // VkMemoryPropertyFlagBits: "Uncached device memory is always device coherent."
+    // Ordinary CP buffers cannot bind protected or lazily allocated memory
+    // (vkBindBufferMemory and VkMemoryRequirements, Resource Memory Association).
+    let mut excluded = Flags::PROTECTED | Flags::LAZILY_ALLOCATED;
+    if !coherent_enabled {
+        excluded |= Flags::DEVICE_COHERENT_AMD | Flags::DEVICE_UNCACHED_AMD;
+    }
+
+    // VUID-vkAllocateMemory-tileMemoryHeap-10976 requires tileMemoryHeap, which
+    // this device does not enable. CP blocks also need contents across submissions.
+    // VkMemoryHeapFlagBits assigns 0x00000008 to VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM.
+    const TILE_MEMORY: vk::MemoryHeapFlags = vk::MemoryHeapFlags::from_raw(0x0000_0008);
+    let mut mask = 0;
+    for i in 0..memory.memory_type_count {
+        let ty = memory.memory_types[i as usize];
+        let heap = ty.heap_index as usize;
+        if !ty.property_flags.intersects(excluded)
+            && heap < memory.memory_heap_count as usize
+            && !memory.memory_heaps[heap].flags.contains(TILE_MEMORY)
+        {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
 fn decide_cp_heap_type<P: rdna::seal::EvaluationPolicy>(
     memory: &vk::PhysicalDeviceMemoryProperties,
     budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
     requirements: vk::MemoryRequirements,
+    eligible_types: u32,
     evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<u32, &'static str> {
     // VkMemoryRequirements: "Bit `i` is set if and only if the memory type `i` ... is supported for the resource."
@@ -2516,10 +2564,11 @@ fn decide_cp_heap_type<P: rdna::seal::EvaluationPolicy>(
     // Admit the first compatible device-local type that fits in the reported headroom.
     // Without the extension, VkMemoryHeap::size is "the total memory size in bytes in the heap".
     // Vulkan allocation can still refuse the selected type.
+    let candidates = requirements.memory_type_bits & eligible_types;
     for i in 0..memory.memory_type_count {
         let ty = memory.memory_types[i as usize];
         let heap = ty.heap_index as usize;
-        if requirements.memory_type_bits & (1 << i) == 0
+        if candidates & (1 << i) == 0
             || !ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             || heap >= memory.memory_heap_count as usize
         {
@@ -2540,9 +2589,10 @@ pub(in crate::gpu) fn cp_heap_type<P: rdna::seal::EvaluationPolicy>(
     memory: &vk::PhysicalDeviceMemoryProperties,
     budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
     requirements: vk::MemoryRequirements,
+    eligible_types: u32,
     evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<u32, &'static str> {
-    let choice = decide_cp_heap_type(memory, budget, requirements, evaluation);
+    let choice = decide_cp_heap_type(memory, budget, requirements, eligible_types, evaluation);
     rdna::consume_decision!(P, evaluation, "wifcomp.cp.heap.use", choice)
 }
 
@@ -2786,15 +2836,15 @@ impl Ctx {
                 let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
                 unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
             }
-            let report = (&self.mem_props, self.memory_budget.then_some(&budget), req);
+            let report = (&self.mem_props, self.memory_budget.then_some(&budget), req, self.cp_memory_types);
             #[cfg(test)]
             let fixture = test_failure::cp_heap_report();
             #[cfg(test)]
             let report = fixture.as_ref().map_or(report, |fixture| {
-                (&fixture.memory, fixture.budget.as_ref(), fixture.requirements)
+                (&fixture.memory, fixture.budget.as_ref(), fixture.requirements, fixture.eligible_types)
             });
-            let (memory, budget, req) = report;
-            let memory_type = cp_heap_type(memory, budget, req, evaluation)?;
+            let (memory, budget, req, eligible_types) = report;
+            let memory_type = cp_heap_type(memory, budget, req, eligible_types, evaluation)?;
             #[cfg(test)]
             if let Some(error) = test_failure::cp_heap_allocate(memory_type) {
                 return Err(format!("vkAllocateMemory({}): {error}", req.size));

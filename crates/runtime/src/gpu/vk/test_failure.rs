@@ -28,6 +28,7 @@ pub(crate) struct CpHeapReport {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub budget: Option<vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>>,
     pub requirements: vk::MemoryRequirements,
+    pub eligible_types: u32,
 }
 
 struct CpHeapProbe {

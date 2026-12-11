@@ -1464,7 +1464,7 @@ pub(in crate::gpu) mod w2_begin_fixture {
             assert!(REAL.set(device.clone()).is_ok());
             super::super::Ctx {
                 direct: None, pdev: vk::PhysicalDevice::null(), queue: Mutex::new(vk::Queue::null()),
-                queue_family: 0, queue_family_properties: Vec::new(), present_queue: None, mem_props: Default::default(), limits: Default::default(),
+                queue_family: 0, queue_family_properties: Vec::new(), present_queue: None, mem_props: Default::default(), cp_memory_types: 0, limits: Default::default(),
                 surface_i: ash::khr::surface::Instance::new(&entry, &instance),
                 win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
                 swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),

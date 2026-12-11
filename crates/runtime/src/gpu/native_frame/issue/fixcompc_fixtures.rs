@@ -70,6 +70,7 @@ fn device_reports() -> WitnessBatch {
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     budget.heap_budget[..3].copy_from_slice(&[100, 200, 256]);
     budget.heap_usage[..3].copy_from_slice(&[40, 10, 0]);
+    let eligible_types = unsafe { device::cp_memory_type_mask(&memory, &vk::DeviceCreateInfo::default()) };
     for (reported, bits, size, expected) in [
         (false, 0b111, 128, Ok(1)), (false, 0b111, 129, Ok(2)),
         (false, 0b111, 257, Err(CP_HEAP_NO_FIT)), (false, 0b001, 1, Err(CP_HEAP_NO_FIT)),
@@ -80,10 +81,73 @@ fn device_reports() -> WitnessBatch {
         let requirement = vk::MemoryRequirements { size, alignment: 1, memory_type_bits: bits };
         let offer = reported.then_some(&budget);
         let mut trace = seal::Trace::<On>::new(&mut batch, Run::Fixture, Some(AT), 0);
-        assert_eq!(device::cp_heap_type(&memory, offer, requirement, &mut trace.entry(&seal::CP_HEAP, || size)), expected);
-        assert_eq!(device::cp_heap_type(&memory, offer, requirement, &mut Evaluation::off()), expected);
+        assert_eq!(device::cp_heap_type(&memory, offer, requirement, eligible_types, &mut trace.entry(&seal::CP_HEAP, || size)), expected);
+        assert_eq!(device::cp_heap_type(&memory, offer, requirement, eligible_types, &mut Evaluation::off()), expected);
+    }
+    for (report, expected) in cp_heap_feature_reports() {
+        let mut trace = seal::Trace::<On>::new(&mut batch, Run::Fixture, Some(AT), 0);
+        let choice = device::cp_heap_type(
+            &report.memory, report.budget.as_ref(), report.requirements, report.eligible_types,
+            &mut trace.entry(&seal::CP_HEAP, || report.requirements.size),
+        );
+        assert_eq!(choice, expected);
     }
     batch
+}
+
+fn cp_heap_feature_reports() -> impl Iterator<Item = (CpHeapReport, Result<u32, &'static str>)> {
+    use ash::vk::{self, MemoryPropertyFlags as Memory};
+    use crate::gpu::vk::{CP_HEAP_NO_FIT, cp_memory_type_mask};
+
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: 7, memory_heap_count: 5, ..Default::default()
+    };
+    let local = Memory::DEVICE_LOCAL;
+    let coherent = local | Memory::DEVICE_COHERENT_AMD;
+    for (i, (property_flags, heap_index)) in [
+        (local, 0),
+        (local, 2),
+        (local | Memory::HOST_VISIBLE | Memory::HOST_COHERENT, 1),
+        (local | Memory::LAZILY_ALLOCATED, 0),
+        (local | Memory::PROTECTED, 0),
+        (coherent, 3),
+        (coherent | Memory::DEVICE_UNCACHED_AMD, 4),
+    ].into_iter().enumerate() {
+        memory.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+    }
+    memory.memory_heaps[..5].fill(vk::MemoryHeap { size: 4 * BLOCK, flags: vk::MemoryHeapFlags::DEVICE_LOCAL });
+    // VkMemoryHeapFlagBits: VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM = 0x00000008.
+    memory.memory_heaps[2].flags |= vk::MemoryHeapFlags::from_raw(0x0000_0008);
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    budget.heap_budget[..5].fill(2 * BLOCK);
+    budget.heap_usage[..2].fill(BLOCK + 1);
+
+    [
+        (None, true, 0b110_0101, Err(CP_HEAP_NO_FIT)),
+        (Some(false), true, 0b110_0101, Err(CP_HEAP_NO_FIT)),
+        (Some(true), true, 0b110_0101, Ok(5)),
+        (Some(false), false, 0b010_0000, Err(CP_HEAP_NO_FIT)),
+        (Some(true), false, 0b010_0000, Ok(5)),
+        (Some(false), false, 0b100_0000, Err(CP_HEAP_NO_FIT)),
+        (Some(true), false, 0b100_0000, Ok(6)),
+        (Some(false), false, 0b110_0101, Ok(0)),
+        (Some(true), false, 0b110_0101, Ok(0)),
+    ].into_iter().map(move |(enabled, reported, memory_type_bits, expected)| {
+        let mut feature = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default()
+            .device_coherent_memory(enabled == Some(true));
+        let extensions = [ash::amd::device_coherent_memory::NAME.as_ptr()];
+        let mut create = vk::DeviceCreateInfo::default();
+        if enabled.is_some() {
+            create = create.enabled_extension_names(&extensions).push_next(&mut feature);
+        }
+        let mut core = vk::PhysicalDeviceVulkan11Features::default().protected_memory(true);
+        let create = create.push_next(&mut core);
+        let eligible_types = unsafe { cp_memory_type_mask(&memory, &create) };
+        // The ordinary buffer's mask excludes the tile, lazy, and protected types.
+        assert_eq!(eligible_types, if enabled == Some(true) { 0b110_0101 } else { 0b000_0101 });
+        let requirements = vk::MemoryRequirements { size: BLOCK, alignment: BLOCK, memory_type_bits };
+        (CpHeapReport { memory, budget: reported.then_some(budget), requirements, eligible_types }, expected)
+    })
 }
 
 #[test]
@@ -126,12 +190,14 @@ fn cp_heap_recording_policies_adopt_the_same_memory_type_and_refusal() {
     budget.heap_usage[..2].copy_from_slice(&[BLOCK + 1, BLOCK]);
     let mut no_fit = budget;
     no_fit.heap_usage[1] += 1;
-    for (budget, expected) in [
-        (None, (ARENA_FRAME_SPACE_ALLOC, Some(0))),
-        (Some(budget), (ARENA_FRAME_SPACE_ALLOC, Some(1))),
-        (Some(no_fit), (CP_HEAP_NO_FIT, None)),
-    ] {
-        let report = CpHeapReport { memory, budget, requirements };
+    let eligible_types = unsafe { crate::gpu::vk::cp_memory_type_mask(&memory, &vk::DeviceCreateInfo::default()) };
+    let budget_reports = [(None, Ok(0)), (Some(budget), Ok(1)), (Some(no_fit), Err(CP_HEAP_NO_FIT))]
+        .into_iter().map(|(budget, expected)| (CpHeapReport { memory, budget, requirements, eligible_types }, expected));
+    for (report, expected) in budget_reports.chain(cp_heap_feature_reports()) {
+        let expected = match expected {
+            Ok(index) => (ARENA_FRAME_SPACE_ALLOC, Some(index)),
+            Err(reason) => (reason, None),
+        };
         check::<NoDiag>(&fixture, report, expected);
         check::<StrictCensus>(&fixture, report, expected);
         check::<Collect>(&fixture, report, expected);

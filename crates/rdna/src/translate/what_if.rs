@@ -1,6 +1,9 @@
 //! Replay-only observations of RDNA translator predicates.
 //! The strict and live entry points do not call these visitors.
 
+pub(super) mod mem_checks;
+pub use mem_checks::{MemoryVisit, memory_lowering};
+
 mod float_checks;
 pub use float_checks::float_mode;
 mod export_checks;

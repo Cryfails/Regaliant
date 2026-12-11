@@ -4579,42 +4579,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         sb_u32: b.type_pointer(None, StorageClass::StorageBuffer, u32t),
     };
     let sampler_ty = b.type_sampler();
-    // Wave-aggregated appends per subgroup: structured translations only
-    // (each subgroup runs the appends' blocks together).
-    let structured = {
-        let starts = block_starts(code);
-        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
-    };
-    let (sg, sg_why) = match spec.sg_appends {
-        false => (Appends::default(), None),
-        true if !structured => (Appends::default(), Some("a dispatcher translation")),
-        true => match subgroup_appends(code, spec) {
-            Ok(a) => (a, None),
-            Err(why) => (Appends::default(), Some(why)),
-        },
-    };
-    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
-    // Wave-mask mode for a single wave that reads a lane mask as a value
-    // (a ballot it stores or counts); one that reads none runs on votes, as
-    // several waves do: each vote one workgroup barrier at a lane-dependent
-    // branch, `masked_skip` sparing most, against a ballot at every compare
-    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
-    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
-    // (In wave-mask mode the appends are exact.)
-    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
-    let sg = if wave_masks { Appends::default() } else { sg };
-    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
-    // too, by address), where the translation allows.
-    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base);
-    let sg_waves_why = if !sg_waves_asked {
-        None
-    } else if !wave_masks {
-        Some("not in wave-mask mode")
-    } else {
-        sg_waves_refusal(spec, code, structured)
-    };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let (sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why) = wave_setup(code, spec);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
     if preflight::wrap_unoffered(spec) {
@@ -4868,11 +4833,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
     // Images whose instructions select a mip level (bound one view per level
     // when they are storage images).
-    let mip_res: BTreeSet<usize> = code
-        .iter()
-        .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
-        .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
-        .collect();
+    let mip_res = mip_resources(code, plan);
     // The resources a class-agnostic spec may name (`NumClass::Any`), found only when the spec has one.
     let agnostic: BTreeSet<usize> = if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { class: NumClass::Any, .. })) {
         class_agnostic_images(code, plan).into_iter().collect()
@@ -5668,6 +5629,63 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
 /// disables it, `DS_WAVEMASK=<hex address>[,...]` keeps it for those
 /// shaders only).
+// The replay proof needs the same control-flow and wave-mask choice as the
+// emitter. The remainder of translation consumes these facts without visiting.
+#[inline]
+fn wave_setup(
+    code: &[Inst], spec: &Spec,
+) -> (Appends, Option<&'static str>, bool, bool, bool, Option<&'static str>) {
+    // Wave-aggregated appends per subgroup: structured translations only
+    // (each subgroup runs the appends' blocks together).
+    let structured = {
+        let starts = block_starts(code);
+        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
+    };
+    let (sg, sg_why) = match spec.sg_appends {
+        false => (Appends::default(), None),
+        true if !structured => (Appends::default(), Some("a dispatcher translation")),
+        true => match subgroup_appends(code, spec) {
+            Ok(a) => (a, None),
+            Err(why) => (Appends::default(), Some(why)),
+        },
+    };
+    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // Wave-mask mode for a single wave that reads a lane mask as a value
+    // (a ballot it stores or counts); one that reads none runs on votes, as
+    // several waves do: each vote one workgroup barrier at a lane-dependent
+    // branch, `masked_skip` sparing most, against a ballot at every compare
+    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
+    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
+    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    // (In wave-mask mode the appends are exact.)
+    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
+    let sg = if wave_masks { Appends::default() } else { sg };
+    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
+    // too, by address), where the translation allows.
+    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base);
+    let sg_waves_why = if !sg_waves_asked {
+        None
+    } else if !wave_masks {
+        Some("not in wave-mask mode")
+    } else {
+        sg_waves_refusal(spec, code, structured)
+    };
+    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    (sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why)
+}
+
+fn mip_resources(code: &[Inst], plan: &Plan) -> BTreeSet<usize> {
+    code
+        .iter()
+        .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
+        .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
+        .collect()
+}
+
+fn memory_subgroup_waves(code: &[Inst], spec: &Spec) -> bool {
+    wave_setup(code, spec).4
+}
+
 fn wave_masks_wanted(addr: u64) -> bool {
     match std::env::var("DS_WAVEMASK") {
         Err(_) => true,

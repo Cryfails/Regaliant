@@ -228,7 +228,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
         "plan_errors",
     );
     let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
-    super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
+    super::wiftrans_rdna::memory_and_sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     if let Some(plan) = usable {
         super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);

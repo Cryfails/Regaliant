@@ -228,7 +228,7 @@ pub(crate) fn memory_exports(
     });
 }
 
-pub(crate) fn sampler_checks(
+pub(crate) fn memory_and_sampler_checks(
     scope: &mut Scope,
     at: At,
     part: u8,
@@ -238,6 +238,27 @@ pub(crate) fn sampler_checks(
     spec: Option<&Spec>,
 ) {
     what_if::sampler_checks(code, stage, plan, spec, |row| record(scope, at, part, row));
+    what_if::memory_lowering(code, stage, plan, spec, |marked| {
+        let row = marked.visit();
+        debug_assert_eq!(marked.native_check_id(), row.site.id);
+        if marked.selector {
+            let outcome = match row.verdict {
+                Verdict::Exact(passed) | Verdict::Assumed { pass: passed, .. } => Outcome::Selector {
+                    taken: !passed, route: "geometry_shader_per_vertex_inputs",
+                },
+                Verdict::Projected(domain) => Outcome::Selector {
+                    taken: domain.applicable_bits & !domain.pass_bits != 0,
+                    route: "geometry_shader_per_vertex_inputs_possible",
+                },
+                _ => unreachable!("memory selectors carry proof or field-domain facts"),
+            };
+            wiftrans::record(scope, at, wiftrans::Check::Rdna(row.site), part, outcome, row.operand, row.site.refusal);
+        } else if matches!(row.verdict, Verdict::Projected(_)) {
+            scope.guarded(at, "memory_lowering_operand_domain", |scope| record(scope, at, part, row));
+        } else {
+            record(scope, at, part, row);
+        }
+    });
 }
 
 pub(crate) fn resource_layout(
@@ -362,6 +383,23 @@ pub(super) fn category(domain: Projection, conditional: bool) -> Option<u8> {
 mod tests {
     use super::super::{Frame, Summary};
     use super::*;
+
+    #[test]
+    fn memory_lowering_report_keeps_the_exact_warning_and_opcode_domain() {
+        let at = At { queue: 0, submit: 2, seq: 3, packet: 0x1000 };
+        let words = [0xe200_0000, 0x8000_0000, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze(&code, 4, 0);
+        let mut scope = Scope::default();
+        memory_and_sampler_checks(&mut scope, at, 0, &code, Stage::Compute, Some(&plan), None);
+        let mut report = String::new();
+        scope.canonical(&Frame::new(0));
+        scope.report(0, &mut report, &mut Summary::default());
+        assert!(report.contains("check=site.2eb0448bf6a7.1 "), "{report}");
+        assert!(report.contains("mode=EXACT outcome=FAIL reason=buffer_formatted_load_d16_unsupported"), "{report}");
+        assert!(report.contains("domain=\"MUBUF.OP 128..191\""), "{report}");
+        assert!(report.contains("visited_unregistered=0"), "{report}");
+    }
 
     #[test]
     fn rdna_replay_report_keeps_exact_and_projected_occurrences() {

@@ -834,7 +834,7 @@ impl Visit<'_, '_> {
             }
         };
         let plain = full.as_ref().map(plain_spec);
-        wiftrans_rdna::sampler_checks(self.scope, self.at, stage.part, &code.insts, stage_kind, plan, plain.as_ref());
+        wiftrans_rdna::memory_and_sampler_checks(self.scope, self.at, stage.part, &code.insts, stage_kind, plan, plain.as_ref());
         if let Some(plan) = plan {
             wiftrans_rdna::resource_layout(self.scope, self.at, stage.part, &code.insts, plan, plain.as_ref());
         }

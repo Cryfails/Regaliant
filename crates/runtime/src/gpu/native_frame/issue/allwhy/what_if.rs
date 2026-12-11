@@ -482,7 +482,8 @@ impl Scope {
                 let occurrence = occurrences.entry((check.rule, check.part, check.records)).or_insert(0usize);
                 let (id, default_reason, _) = check.rule.metadata(&self.draw_rules);
                 let reason = check.reason.unwrap_or(default_reason);
-                if reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default()) {
+                let executable = !check.records.is_some_and(wifdraw::RecordSet::not_selected);
+                if executable && reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }

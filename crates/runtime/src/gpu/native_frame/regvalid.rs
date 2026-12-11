@@ -620,7 +620,7 @@ impl DrawProof {
 pub fn draw(regs: &Regs, opcode: u32) -> Result<DrawProof, &'static str> {
     use super::super::targets;
     // A CB resolve has its own surface inputs and never consumes geometry or shader state.
-    if regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
+    if regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::is_cb_resolve_mode(targets::cb_mode(regs)) {
         return resolve_proof(regs).map(|r| DrawProof(DrawInputs::Resolve(r)));
     }
     geometry_proof(draw_table(), regs, opcode).map(|g| DrawProof(DrawInputs::Geometry(g)))

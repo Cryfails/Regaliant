@@ -17,7 +17,7 @@
 //! Cost: per draw, one word read and one mask compare per row for the registers of the targets the draw has: 9 rows for a depth target
 //! with every plane and HTILE, 8 for a written colour slot (9 with DCC). No allocation; the rows are a constant table.
 
-use super::{ctx, ColorTarget, DepthTarget, Regs, MAX_COLOR};
+use super::{ctx, ColorTarget, DepthTarget, Regs, MAX_COLOR, NativeTargetCheck};
 
 /// One register of the table: the refusal's name, its address (`stride` bytes apart per colour slot), the bits its fields list.
 struct Row {
@@ -28,8 +28,9 @@ struct Row {
 }
 
 impl Row {
-    fn allows(&self, word: u32) -> bool {
-        word & !self.listed == 0
+    #[inline]
+    fn check(&self, word: u32) -> NativeTargetCheck {
+        NativeTargetCheck(self.refusal, word & !self.listed == 0)
     }
 }
 
@@ -83,7 +84,7 @@ const HTILE: &[Row] = &[
 
 /// The first row of `rows` (slot `n`) whose register has a bit set outside its listed fields.
 fn first(regs: &Regs, rows: &[Row], n: u32) -> Option<&'static str> {
-    rows.iter().find(|r| !r.allows(ctx(regs, r.addr + r.stride * n))).map(|r| r.refusal)
+    rows.iter().find(|r| !r.check(ctx(regs, r.addr + r.stride * n)).1).map(|r| r.refusal)
 }
 
 /// Refuses the draw by the name of the first register of its targets that has a reserved bit set: `Ok` when every register the
@@ -114,14 +115,14 @@ fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evid
         let addr = row.addr + row.stride * slot;
         if !regs.proven_addr(addr) {
             evidence.unevaluated(row.refusal);
-        } else if !row.allows(ctx(regs, addr)) {
+        } else if !row.check(ctx(regs, addr)).1 {
             evidence.failure(row.refusal);
             evidence.detail(row.refusal, format!("{addr:#x}"));
         }
     }
 }
 
-use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS, Visit}};
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DecisionForm, DrawRule, REGISTERS, Visit}};
 
 fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, guard: &'static str, visit: &mut Visit<'_>) {
     let evaluate = |visit: &mut Visit<'_>| {
@@ -129,10 +130,11 @@ fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, gu
             let id = DrawRule::new(row.refusal, row.refusal, REGISTERS);
             let addr = row.addr + row.stride * slot;
             let word = regs.proven_addr(addr).then(|| ctx(regs, addr));
-            let outcome = if selected == Some(false) { Outcome::NotApplicable(guard) } else {
-                word.map_or(Outcome::MaskEqual { mask: !row.listed, expected: 0 }, |word| Outcome::Exact(row.allows(word)))
-            };
-            visit.check(id, slot as u8, outcome, word.map(u64::from));
+            match (selected, word) {
+                (Some(false), _) => visit.check(id, slot as u8, Outcome::NotApplicable(guard), word.map(u64::from)),
+                (_, Some(word)) => visit.target_decision(id, slot as u8, Some(u64::from(word)), None, DecisionForm::Exact, row.check(word)),
+                (_, None) => visit.check(id, slot as u8, Outcome::MaskEqual { mask: !row.listed, expected: 0 }, None),
+            }
         }
     };
     if selected.is_none() { visit.guarded(guard, evaluate); } else { evaluate(visit); }

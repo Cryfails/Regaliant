@@ -1,7 +1,7 @@
 //! Colour load policy shared by raster and fixed-function resolve.
 
 use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, refusal};
-use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
+use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}, draw_check, draw_selector};
 use crate::gpu::native_frame::images::CoverRect;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +34,7 @@ pub(super) fn what_if_attachment_uses(colors: &[Option<Surface>], targets: &Targ
     let layers = targets.layered.unwrap_or(1);
     for (slot, (surface, target)) in colors.iter().zip(&targets.colors).enumerate() {
         let taken = attachment_use(surface.as_ref(), target.as_ref(), layers).is_some();
-        visit.check(USE, slot as u8, Outcome::Selector { taken, route: "declare_color_attachment_use" }, None);
+        draw_selector(visit, USE, slot as u8, taken, "declare_color_attachment_use", None);
     }
 }
 
@@ -87,7 +87,7 @@ impl Plan {
             (needed, cx.images.color_pass_holes(loads, needed))
         } else {
             let full = cx.images.color_pass_holes(loads, preferred);
-            if full.iter().all(Vec::is_empty) {
+            if full.iter().all(|holes| color_load_proved(holes)) {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     let narrow = cx.images.color_pass_holes(loads, needed);
                     visit.guarded("preferred_area_not_selected", |visit| what_if_loads(cx, loads, needed, &narrow, false, visit));
@@ -103,9 +103,13 @@ impl Plan {
         let mut refused = false;
         let unknown = loads.iter().any(Option::is_some) && cx.unrun.unknown() != 0;
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.check(AREA, 0, Outcome::Selector { taken: area == preferred, route: "preferred_color_area" }, None);
-            let writer = if loads.iter().any(Option::is_some) { Outcome::Exact(!unknown) } else { Outcome::NotApplicable("no_color_load") };
-            visit.check(UNKNOWN_WRITER, 0, writer, Some(cx.unrun.unknown()));
+            draw_selector(visit, AREA, 0, area == preferred, "preferred_color_area", None);
+            let count = Some(cx.unrun.unknown());
+            if loads.iter().any(Option::is_some) {
+                draw_check(visit, UNKNOWN_WRITER, 0, !unknown, count);
+            } else {
+                visit.check(UNKNOWN_WRITER, 0, Outcome::NotApplicable("no_color_load"), count);
+            }
             what_if_loads(cx, loads, area, &holes, area == preferred, visit);
         }
         let unknown_roots = if unknown && cx.unrun.run_all() { cx.unrun.unknown_roots() } else { Vec::new() };
@@ -130,7 +134,7 @@ impl Plan {
             }
             let load = if let Some(bits) = clear {
                 ColorLoad::Clear(*bits)
-            } else if unknown || !holes.is_empty() {
+            } else if unknown || !color_load_proved(&holes) {
                 if unknown {
                     let base = read.surface.base;
                     if cx.unrun.run_all() {
@@ -147,7 +151,7 @@ impl Plan {
                         cx.io.holes.hole(hole);
                     }
                 }
-                if !holes.is_empty() {
+                if !color_load_proved(&holes) {
                     name_holes::<OBSERVE>(cx, named, *read, holes, evidence.as_deref_mut(), shadow.as_deref_mut().map(|visit| (visit, slot as u8)));
                 }
                 refused = true;
@@ -156,7 +160,7 @@ impl Plan {
                 ColorLoad::Load
             };
             if OBSERVE && let Some(visit) = &mut shadow {
-                visit.check(DIAGNOSTIC, slot as u8, Outcome::Selector { taken: load == ColorLoad::Diagnostic, route: "color_load_diagnostic" }, Some(read.surface.base));
+                draw_selector(visit, DIAGNOSTIC, slot as u8, load == ColorLoad::Diagnostic, "color_load_diagnostic", Some(read.surface.base));
             }
             colors.push(Some((read.surface.view, load)));
         }
@@ -167,6 +171,8 @@ impl Plan {
     }
 }
 
+fn color_load_proved(holes: &[Hole]) -> bool { holes.is_empty() }
+
 fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &[Vec<Hole>], preferred: bool, visit: &mut DrawVisit<'_>) {
     // VkAttachmentLoadOp: "the previous contents of the image within the render area will be preserved".
     for (slot, (read, holes)) in loads.iter().zip(holes).enumerate() {
@@ -176,8 +182,9 @@ fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &
             continue;
         };
         cx.images.what_if_color_attachment(&read.surface, read.layers, area, part, visit);
-        visit.check(LOAD, part, Outcome::Exact(holes.is_empty()), Some(read.surface.base));
-        if !holes.is_empty() && holes.iter().all(|hole| matches!(hole.name.as_str(), super::hole::READ_BEFORE_WRITE | "color_attachment_store_pending")) {
+        let proved = color_load_proved(holes);
+        draw_check(visit, LOAD, part, proved, Some(read.surface.base));
+        if !proved && holes.iter().all(|hole| matches!(hole.name.as_str(), super::hole::READ_BEFORE_WRITE | "color_attachment_store_pending")) {
             // The layer, rectangle and incarnation were supplied by the real load. The
             // temporary proposition changes only its ordered producer proof.
             visit.check(LOAD, part, Outcome::Assumed { pass: true, proof: "ordered_store_covers_same_attachment_cells" }, Some(read.surface.base));
@@ -193,7 +200,7 @@ fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, 
     for h in holes {
         let new = named.insert((h.addr, h.name.clone()));
         if OBSERVE && let Some((visit, slot)) = &mut shadow {
-            visit.check(HOLE_NAME, *slot, Outcome::Selector { taken: new, route: "emit_attachment_hole" }, Some(h.addr));
+            draw_selector(visit, HOLE_NAME, *slot, new, "emit_attachment_hole", Some(h.addr));
         }
         if new {
             if OBSERVE {

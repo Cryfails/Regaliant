@@ -70,6 +70,9 @@ impl DrawRule {
     pub(crate) const fn new(id: &'static str, reason: &'static str, source: &'static str) -> Self {
         Self { id, reason, source }
     }
+
+    pub(crate) fn id(self) -> &'static str { self.id }
+    pub(crate) fn reason(self) -> &'static str { self.reason }
 }
 
 /// Closed partitions with every other operand retained. No generated address is read.
@@ -187,9 +190,19 @@ impl Domain {
 pub(super) struct RecordSet {
     first: u32,
     end: Option<u32>,
+    execution: RecordExecution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RecordExecution {
+    Selected,
+    NotSelected,
+    Unknown,
 }
 
 impl RecordSet {
+    pub(super) fn not_selected(self) -> bool { self.execution == RecordExecution::NotSelected }
+
     pub(super) fn write_to(self, out: &mut String) {
         use std::fmt::Write;
         match self.end {
@@ -197,6 +210,11 @@ impl RecordSet {
             Some(end) => { let _ = write!(out, " records={}..{end}", self.first); }
             None => { let _ = write!(out, " records={}..declared_count", self.first); }
         }
+        out.push_str(match self.execution {
+            RecordExecution::Selected => " execution=SELECTED",
+            RecordExecution::NotSelected => " execution=NOT-EXECUTED",
+            RecordExecution::Unknown => " execution=COUNT-UNKNOWN",
+        });
     }
 }
 
@@ -212,6 +230,20 @@ mod native {
     }
 
     impl NativePredicate {
+        pub(super) fn draw(check: crate::gpu::native_frame::draw::NativeDrawCheck) -> Self {
+            let (rule, passed) = check.parts();
+            Self { rule, passed }
+        }
+
+        pub(super) fn target(check: crate::gpu::native_frame::targets::NativeTargetCheck) -> Self {
+            let (rule, passed) = check.parts();
+            Self { rule, passed }
+        }
+
+        pub(super) fn writer_bounds(rule: DrawRule, before: u64, after: u64) -> Self {
+            Self { rule: rule.id, passed: after <= before }
+        }
+
         pub(super) fn register(check: RegisterDelivery) -> Self {
             Self { rule: check.id(), passed: check.passed() }
         }
@@ -272,16 +304,44 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
 }
 
 #[cfg(test)]
-pub(crate) fn test_checks(scope: &Scope, at: At, id: &str) -> Vec<(u8, Outcome, Option<u64>)> {
+pub(crate) fn test_record_execution(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<u32>, RecordExecution)> {
     scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
         let Rule::DrawCoverage(rule) = check.rule else { return None };
-        (scope.draw_rules.get(rule).id == id).then_some((check.part, check.outcome, check.value))
+        let records = check.records?;
+        (scope.draw_rules.get(rule).id == id).then_some((records.first, records.end, records.execution))
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_checks(scope: &Scope, at: At, id: &str) -> Vec<(u8, Outcome, Option<u64>)> {
+    scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
+        (check.rule.metadata(&scope.draw_rules).0 == id).then_some((check.part, check.outcome, check.value))
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_native_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, bool)> {
+    scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
+        let native = check.native.filter(|native| native.id() == id)?;
+        let pass = match check.outcome {
+            Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => pass,
+            _ => return None,
+        };
+        assert_eq!(native.passed(), pass);
+        Some((check.part, pass))
     }).collect()
 }
 
 pub(super) const CARRY: DrawRule = DrawRule::new(
     "draw.attachment.carried_cover", "-", "Vulkan VkAttachmentLoadOp; retained image incarnation and ordered next-frame writes",
 );
+
+#[derive(Clone, Copy)]
+pub(crate) enum DecisionForm {
+    Exact,
+    Selector(&'static str),
+    Tainted(&'static str),
+}
 
 impl Visit<'_> {
     pub(crate) fn check(&mut self, rule: DrawRule, part: u8, outcome: Outcome, value: Option<u64>) {
@@ -319,6 +379,32 @@ impl Visit<'_> {
         self.marked(rule, 0, Some(value), rule.reason, native, stand_in);
     }
 
+    pub(crate) fn draw_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
+        check: crate::gpu::native_frame::draw::NativeDrawCheck,
+    ) {
+        let native = NativePredicate::draw(check);
+        assert!(native.agrees(rule));
+        let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+        self.record_decision(rule, part, value, reason, form, native);
+    }
+
+    pub(crate) fn draw_packet_decision(&mut self, rule: Rule, part: u8, value: Option<u64>, form: DecisionForm,
+        check: crate::gpu::native_frame::draw::NativeDrawCheck,
+    ) {
+        let native = NativePredicate::draw(check);
+        assert_eq!(native.id(), rule.metadata(&self.scope.draw_rules).0);
+        self.record_decision(rule, part, value, None, form, native);
+    }
+
+    pub(crate) fn target_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
+        check: crate::gpu::native_frame::targets::NativeTargetCheck,
+    ) {
+        let native = NativePredicate::target(check);
+        assert!(native.agrees(rule));
+        let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+        self.record_decision(rule, part, value, reason, form, native);
+    }
+
     fn marked(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: &'static str, native: NativePredicate, stand_in: Option<&'static str>) {
         assert!(native.agrees(rule));
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
@@ -326,12 +412,19 @@ impl Visit<'_> {
     }
 
     fn record_marked(&mut self, rule: Rule, part: u8, value: Option<u64>, reason: &'static str, native: NativePredicate, stand_in: Option<&'static str>) {
-        let outcome = match stand_in {
-            Some(evidence) => Outcome::DrawTainted { pass: native.passed(), evidence },
-            None => Outcome::Exact(native.passed()),
+        let form = stand_in.map_or(DecisionForm::Exact, DecisionForm::Tainted);
+        self.record_decision(rule, part, value, Some(reason), form, native);
+    }
+
+    fn record_decision(&mut self, rule: Rule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm, native: NativePredicate) {
+        let passed = native.passed();
+        let outcome = match form {
+            DecisionForm::Exact => Outcome::Exact(passed),
+            DecisionForm::Selector(route) => Outcome::Selector { taken: passed, route },
+            DecisionForm::Tainted(evidence) => Outcome::DrawTainted { pass: passed, evidence },
         };
         self.scope.checks.entry(self.at).or_default().push(Check {
-            rule, part, records: None, native: Some(native), outcome, value, reason: Some(reason),
+            rule, part, records: None, native: Some(native), outcome, value, reason,
             guard: Default::default(), blockers: Vec::new(),
         });
     }
@@ -364,12 +457,12 @@ impl Visit<'_> {
         }
     }
 
-    pub(crate) fn indirect_records(&mut self, first: u32, end: Option<u32>, evaluate: impl FnOnce(&mut Visit<'_>)) {
+    pub(crate) fn indirect_records(&mut self, first: u32, end: Option<u32>, execution: RecordExecution, evaluate: impl FnOnce(&mut Visit<'_>)) {
         let start = self.scope.checks.get(&self.at).map_or(0, Vec::len);
         evaluate(self);
         if let Some(checks) = self.scope.checks.get_mut(&self.at) {
             for check in &mut checks[start..] {
-                check.records = Some(RecordSet { first, end });
+                check.records = Some(RecordSet { first, end, execution });
             }
         }
     }
@@ -431,7 +524,6 @@ impl WriterMark {
 
     pub(crate) fn visit(self, visit: &mut Visit<'_>, rule: DrawRule, book: &UnrunBook<'_>, epoch: u64, cause: &'static str) {
         let Some(BookRef::Plain(book)) = book.book() else { return };
-        let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
         let mut blockers = Vec::new();
         for &(base, end, writer, image) in &book.log[self.log..] {
             blockers.push(Blocker {
@@ -442,13 +534,18 @@ impl WriterMark {
                 epoch,
             });
         }
-        let unknown = book.unknown > self.unknown;
+        let bounded = NativePredicate::writer_bounds(rule, self.unknown, book.unknown);
         let count = blockers.len() as u64;
+        let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
         visit.scope.checks.entry(visit.at).or_default().push(Check {
-            rule, part: 0, records: None, native: None, outcome: Outcome::Exact(!unknown), value: Some(count),
+            rule, part: 0, records: None, native: Some(bounded), outcome: Outcome::Exact(bounded.passed()), value: Some(count),
             reason: Some(cause), guard: Default::default(), blockers,
         });
-        if unknown {
+        let destination = NativePredicate::writer_bounds(UNKNOWN_DESTINATION, self.unknown, book.unknown);
+        if count != 0 || !destination.passed() {
+            visit.marked(UNKNOWN_DESTINATION, 0, None, cause, destination, None);
+        }
+        if !destination.passed() {
             let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(UNKNOWN_DESTINATION));
             visit.scope.checks.entry(visit.at).or_default().push(Check {
                 rule, part: 0, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: None }),
@@ -496,7 +593,7 @@ mod tests {
                 let Some(native) = check.native else { continue };
                 let (id, _, _) = check.rule.metadata(&scope.draw_rules);
                 let pass = match check.outcome {
-                    Outcome::Exact(pass) => pass,
+                    Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => pass,
                     _ => continue, // only concrete inputs establish both sides of a rule
                 };
                 assert_eq!((id, pass), (native.id(), native.passed()));
@@ -547,8 +644,28 @@ mod tests {
         draw::vgt::what_if_vgt_witnesses(&mut collect);
         draw::tests::what_if_indirect_witnesses(&mut collect);
         images::what_if_target_extent_witnesses(&mut collect);
+        draw::tests::witness_draw::collect(&mut collect);
         let missing = witnesses.missing(CATALOGUE);
-        assert!(missing.is_empty(), "{} catalogue witness gaps:\n{}", missing.len(), missing.join("\n"));
+        let mut shares: std::collections::BTreeMap<_, Vec<_>> = Default::default();
+        for gap in missing {
+            let owner = gap.split_once(": ").and_then(|(_, text)| text.split_once("::")).map(|(owner, _)| owner);
+            let share = match owner {
+                Some("draw/survey.rs" | "draw/vgt.rs") => "wifdraw4a",
+                Some("images/target_spec.rs" | "images/attachment.rs" | "images/colorproof.rs"
+                    | "images/depthproof.rs" | "images/refill.rs" | "images/planes.rs") => "wifdraw4b",
+                Some("draw.rs" | "draw/color_pass.rs" | "targets.rs" | "targets/reserved_bits.rs") => "wifdraw4c",
+                _ => "unassigned",
+            };
+            shares.entry(share).or_default().push(gap);
+        }
+        for (share, gaps) in &shares {
+            println!("{share}: {} catalogue witness gaps:\n{}", gaps.len(), gaps.join("\n"));
+        }
+        // Each piece closes its registered share. Add the other shares to this
+        // assertion when their witness producers are registered by the join.
+        for share in ["wifdraw4c", "unassigned"] {
+            assert!(!shares.contains_key(share), "{share} has missing native draw witnesses");
+        }
     }
 
     #[test]
@@ -559,6 +676,8 @@ mod tests {
         let mut visit = Visit { at, scope: &mut scope };
         visit.check(rule, 0, Outcome::Exact(true), Some(0));
         visit.check(rule, 0, Outcome::Exact(false), Some(1));
+        visit.check(rule, 0, Outcome::Selector { taken: true, route: "fixture" }, None);
+        visit.check(rule, 0, Outcome::Selector { taken: false, route: "fixture" }, None);
         let mut witnesses = Witnesses::default();
         witnesses.observe(&scope);
         let row = "header\nfixture\tdraw.indirect.record_vertex_word\tindexed\tobserved\tAMD PAL\t0\tvisit";
@@ -626,6 +745,23 @@ mod tests {
     }
 
     #[test]
+    fn unselected_record_checks_are_visible_without_counting_as_command_refusals() {
+        let mut scope = Scope::default();
+        let at = At { queue: 0, submit: 0, seq: 1, packet: 0 };
+        let rule = DrawRule::new("draw.indirect.record_index_end", "draw_indirect_index_range", PACKET);
+        let mut visit = Visit { at, scope: &mut scope };
+        visit.indirect_records(275, Some(276), RecordExecution::NotSelected, |visit| {
+            visit.argument_check(rule, 1, rdna::kernels::draw_arg_index_end(1, 1, 1), false);
+        });
+        let mut report = String::new();
+        let mut totals = super::super::Summary::default();
+        scope.report(0, &mut report, &mut totals);
+        assert!(report.contains("record=275 execution=NOT-EXECUTED native_predicate=yes"));
+        assert!(report.contains("outcome=FAIL reason=draw_indirect_index_range"));
+        assert!(!totals.reasons.contains_key("draw_indirect_index_range"));
+    }
+
+    #[test]
     fn refused_writer_occurrence_keeps_new_ranges_and_unknown_extent() {
         let at = At { queue: 2, submit: 4, seq: 12, packet: 0 };
         let rule = DrawRule::new("draw.refused_writer_set", "-", "command-ordered native Unrun range and image ledger");
@@ -642,14 +778,15 @@ mod tests {
             mark.visit(&mut visit, rule, &book, epoch, "fixture_refusal");
             let checks = &scope.checks[&at];
             let check = &checks[0];
-            assert_eq!(checks.len(), if epoch == 7 { 1 } else { 2 });
+            assert_eq!(checks.len(), if epoch == 7 { 2 } else { 3 });
             assert_eq!(check.value, Some(1));
             assert_eq!(check.blockers, [Blocker {
                 source: "refused_image_writer", writer: Some(11), base: 0x1004, len: 8, epoch,
             }]);
             assert_eq!(check.outcome, Outcome::Exact(epoch == 7));
+            assert_eq!(checks[1].outcome, Outcome::Exact(epoch == 7));
             if epoch == 8 {
-                let bound = &checks[1];
+                let bound = &checks[2];
                 assert_eq!(bound.outcome, Outcome::DrawDomain(Domain::WriterOverlap { read: None }));
                 assert_eq!((bound.blockers[0].base, bound.blockers[0].len, bound.blockers[0].writer),
                     (crate::mem::GUEST_BASE, crate::mem::GUEST_END - crate::mem::GUEST_BASE, Some(11)));

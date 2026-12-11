@@ -3121,21 +3121,35 @@ fn index_type_of(regs: &Regs) -> Result<(vk::IndexType, u64), &'static str> {
 
 #[inline(always)]
 fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str> {
-    match value {
+    index_type_predicate(value).0
+}
+
+#[inline(always)]
+fn index_type_predicate(value: u32) -> (Result<(vk::IndexType, u64), &'static str>, NativeDrawCheck) {
+    let decoded = match value {
         0 => Ok((vk::IndexType::UINT16, 2)),
         1 => Ok((vk::IndexType::UINT32, 4)),
         _ => Err(refusal::INDEX_TYPE_UNSUPPORTED),
-    }
+    };
+    (decoded, NativeDrawCheck("draw.index.type", decoded.is_ok()))
 }
 
 fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
-    use allwhy::what_if::{Outcome, Rule};
-    shadow.check(at, Rule::DrawPredication, 0, Outcome::Exact(!c.predicated), None);
-    if c.predicated {
+    use allwhy::what_if::Rule;
+    let check = draw_predication(c.predicated);
+    let admitted = check.1;
+    DrawVisit { at, scope: shadow }.draw_packet_decision(Rule::DrawPredication, 0, None, DecisionForm::Exact,
+        check);
+    if !admitted {
         shadow.guarded(at, "draw_predicate_executes", |shadow| what_if_route(at, c, shadow));
     } else {
         what_if_route(at, c, shadow);
     }
+}
+
+#[inline]
+fn draw_predication(predicated: bool) -> NativeDrawCheck {
+    NativeDrawCheck("draw.predication", !predicated)
 }
 
 fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
@@ -3143,12 +3157,12 @@ fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope
     use super::regs::regvalid;
     let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
     match mode {
-        Some(mode) => shadow.check(at, Rule::DrawRoute, 0,
-            Outcome::Selector { taken: mode == targets::CB_MODE_RESOLVE, route: "resolve" }, Some(u64::from(mode))),
+        Some(mode) => Visit { at, scope: shadow }.draw_packet_decision(Rule::DrawRoute, 0, Some(u64::from(mode)),
+            DecisionForm::Selector("resolve"), NativeDrawCheck("draw.color_route", targets::is_cb_resolve_mode(mode))),
         None => shadow.check(at, Rule::DrawRoute, 0,
             Outcome::Finite { encodings: 8, pass_bits: 1 << targets::CB_MODE_RESOLVE }, None),
     }
-    if mode == Some(targets::CB_MODE_RESOLVE) {
+    if mode.is_some_and(targets::is_cb_resolve_mode) {
         regvalid::what_if_draw(c.regs, c.opcode, true, &mut Visit { at, scope: shadow });
         shadow.check(at, Rule::DrawIndexType, 0, Outcome::NotApplicable("cb_resolve"), None);
     } else if mode.is_none() {
@@ -3181,8 +3195,9 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
     let regs = c.regs;
     let width = if regs.proven_addr(0x3090c) {
         let encoding = regs.get(Space::Uc, 0x243) & 3;
-        let result = index_type_encoding(encoding);
-        shadow.check(at, Rule::DrawIndexType, 0, Outcome::Exact(result.is_ok()), Some(u64::from(encoding)));
+        let (result, check) = index_type_predicate(encoding);
+        Visit { at, scope: shadow }.draw_packet_decision(Rule::DrawIndexType, 0, Some(u64::from(encoding)),
+            DecisionForm::Exact, check);
         result.ok().map(|(_, width)| width)
     } else {
         let pass_bits = (0..4).filter(|value| index_type_encoding(*value).is_ok()).fold(0, |bits, value| bits | (1 << value));
@@ -3203,9 +3218,13 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
     }
     let sentinel = regs.proven_addr(0x2840c).then(|| targets::ctx(regs, 0x2840c));
     let assign = |shadow: &mut allwhy::what_if::Scope, width| {
-        let expected = restart_value(width);
-        let result = sentinel.map_or(Outcome::MaskEqual { mask: u32::MAX, expected }, |word| Outcome::Exact(word == expected));
-        shadow.check(at, Rule::DrawRestartIndex, width as u8, result, sentinel.map(u64::from));
+        if let Some(word) = sentinel {
+            Visit { at, scope: shadow }.draw_packet_decision(Rule::DrawRestartIndex, width as u8, Some(u64::from(word)),
+                DecisionForm::Exact, restart_index_predicate(word, width));
+        } else {
+            let expected = restart_value(width);
+            shadow.check(at, Rule::DrawRestartIndex, width as u8, Outcome::MaskEqual { mask: u32::MAX, expected }, None);
+        }
     };
     let by_width = |shadow: &mut allwhy::what_if::Scope| match width {
         Some(width) => assign(shadow, width),
@@ -3236,14 +3255,18 @@ fn restart_value(width: u64) -> u32 {
     if width == 2 { 0xffff } else { u32::MAX }
 }
 
+#[inline]
+fn restart_index_predicate(word: u32, width: u64) -> NativeDrawCheck {
+    NativeDrawCheck("draw.index.restart", word == restart_value(width))
+}
+
 fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     use targets::ctx;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
     // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
     if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
-        let all_ones = restart_value(width);
-        if ctx(regs, 0x2840C) != all_ones {
+        if !restart_index_predicate(ctx(regs, 0x2840C), width).1 {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
         }
     }
@@ -4177,7 +4200,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
         let start = self.dev.draw_start();
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.result(survey::DRAW_START, 0, &start, None);
+            draw_result(visit, survey::DRAW_START, 0, &start, None);
         }
         start?;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
@@ -4185,7 +4208,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if !direct && !indirect {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
-        if c.predicated {
+        if !draw_predication(c.predicated).1 {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
@@ -4219,7 +4242,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             _ => self.plan_indirect(c, cx)?,
         };
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.check(survey::ISSUE_PLANNED, 0, allwhy::what_if::Outcome::Selector { taken: planned.is_some(), route: "issue_has_geometry" }, None);
+            draw_selector(visit, survey::ISSUE_PLANNED, 0, planned.is_some(), "issue_has_geometry", None);
         }
         let Some(mut issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
@@ -4232,7 +4255,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             self.stages.prepare(regs, &mem)
         };
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.result(survey::STAGE_PREPARE, 0, &stages, None);
+            draw_result(visit, survey::STAGE_PREPARE, 0, &stages, None);
         }
         let made = match stages {
             Ok(p) => Ok(p),
@@ -4242,18 +4265,19 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 // draw depends on it): the same inert draw as below, decided from the code alone.
                 let regs_inert = inert_regs(regs);
                 if OBSERVE && let Some(visit) = &mut shadow {
-                    visit.check(survey::INERT_REGISTERS, 0, allwhy::what_if::Outcome::Exact(regs_inert), None);
+                    draw_check(visit, survey::INERT_REGISTERS, 0, regs_inert, None);
                 }
                 let code = regs_inert.then(|| self.stages.code_only(regs, &mem));
+                let code_inert = code.as_ref().and_then(|result| result.as_ref().ok()).map(Vec::is_empty);
                 if OBSERVE && let Some(visit) = &mut shadow {
-                    let outcome = match &code {
-                        Some(Ok(stores)) => allwhy::what_if::Outcome::Exact(stores.is_empty()),
-                        Some(Err(why)) => allwhy::what_if::Outcome::Unresolved(why),
-                        None => allwhy::what_if::Outcome::NotApplicable("registers_can_write"),
-                    };
-                    visit.check(survey::INERT_STAGE_CODE, 0, outcome, None);
+                    use allwhy::what_if::Outcome;
+                    match (&code, code_inert) {
+                        (_, Some(inert)) => draw_check(visit, survey::INERT_STAGE_CODE, 0, inert, None),
+                        (Some(Err(why)), None) => visit.check(survey::INERT_STAGE_CODE, 0, Outcome::Unresolved(why), None),
+                        _ => visit.check(survey::INERT_STAGE_CODE, 0, Outcome::NotApplicable("registers_can_write"), None),
+                    }
                 }
-                if matches!(code, Some(Ok(stores)) if stores.is_empty()) {
+                if code_inert == Some(true) {
                     self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
                     return Ok(Drawn::default());
                 }
@@ -4345,14 +4369,24 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             }
         }
         if OBSERVE && let Some(visit) = &mut shadow {
-            survey::what_if_resolve_views(&src, &dst, visit);
+            draw_result(visit, survey::RESOLVE_VIEW, 0, &src, None);
+            draw_result(visit, survey::RESOLVE_VIEW, 1, &dst, None);
+            if src.is_err() || dst.is_err() {
+                visit.guarded("source_and_destination_views_bind", |visit| {
+                    visit.check(survey::RESOLVE_ALIAS, 0, allwhy::what_if::Outcome::DrawDomain(allwhy::what_if::wifdraw::Domain::ResolveImages), None);
+                });
+            }
         }
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
             survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), Some("resolve_views_bound"), visit);
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = (src?, dst?);
-        if src.image == dst.image {
+        let distinct = src.image != dst.image;
+        if OBSERVE && let Some(visit) = &mut shadow {
+            draw_check(visit, survey::RESOLVE_ALIAS, 0, distinct, None);
+        }
+        if !distinct {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::NotApplicable("resolve_images_alias"), None);
             }
@@ -4363,9 +4397,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area, evidence, shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
             if plan.as_ref().ok().and_then(|p| p.colors[0]).is_some_and(|(_, load)| load == ColorLoad::Diagnostic) {
-                visit.named(survey::RESOLVE_SOURCE_LOAD, 0, allwhy::what_if::Outcome::DrawTainted { pass: true, evidence: "diagnostic_color_load" }, None, refusal::COLOR_LOAD_UNPROVEN);
+                let rule = survey::RESOLVE_SOURCE_LOAD;
+                let native = NativeDrawCheck(rule.id(), plan.is_ok());
+                visit.draw_decision(rule, 0, None, Some(refusal::COLOR_LOAD_UNPROVEN), DecisionForm::Tainted("diagnostic_color_load"), native);
             } else {
-                visit.result(survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
+                draw_result(visit, survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
             }
             if plan.is_err() {
                 survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), Some("resolve_source_load_plan_legal"), visit);
@@ -4380,7 +4416,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let used = cx.io.rec.failed().map_or(Ok(()), Err);
         if OBSERVE && let Some(visit) = &mut shadow {
             survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), None, visit);
-            visit.result(survey::RESOLVE_RECORDING, 0, &used, None);
+            draw_result(visit, survey::RESOLVE_RECORDING, 0, &used, None);
             if used.is_err() {
                 survey::what_if_unreached_resolve_operations(visit, 1, "resolve_image_use_succeeds");
             }
@@ -4389,7 +4425,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let cb = cx.io.rec.cmd();
         let recorded = cx.io.rec.failed().or_else(|| (cb == vk::CommandBuffer::null()).then_some(refusal::DRAW_NO_COMMAND_BUFFER)).map_or(Ok(()), Err);
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.result(survey::RESOLVE_RECORDING, 1, &recorded, None);
+            draw_result(visit, survey::RESOLVE_RECORDING, 1, &recorded, None);
             if recorded.is_err() {
                 survey::what_if_unreached_resolve_operations(visit, 2, "resolve_has_recording_command_buffer");
             }
@@ -4410,7 +4446,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         let opened = cx.images.begin_color_pass(&loads, area, clears, None, &mut |_| self.dev.begin_rendering(cb, &views));
         if OBSERVE && let Some(visit) = &mut shadow {
-            visit.result(survey::RESOLVE_RECORDING, 2, &opened, None);
+            draw_result(visit, survey::RESOLVE_RECORDING, 2, &opened, None);
         }
         opened?;
         self.dev.end_rendering(cb);
@@ -4492,7 +4528,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let needs_setup = bound && !cx.images.depth_planned(regs);
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
-            visit.check(survey::INERT_DEPTH_SETUP, 0, Outcome::Selector { taken: needs_setup, route: "inert_depth_needs_binding" }, None);
+            draw_selector(visit, survey::INERT_DEPTH_SETUP, 0, needs_setup, "inert_depth_needs_binding", None);
             if !needs_setup {
                 visit.check(survey::INERT_DEPTH_SETUP, 1, Outcome::NotApplicable(if bound { "inert_depth_already_planned" } else { "inert_depth_unbound" }), None);
             }
@@ -4506,7 +4542,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 cx.images.depth_target(&mut cx.io, regs)
             };
             if OBSERVE && let Some(visit) = &mut shadow {
-                visit.result(survey::INERT_DEPTH_SETUP, 1, &result, None);
+                draw_result(visit, survey::INERT_DEPTH_SETUP, 1, &result, None);
             }
         }
     }
@@ -4554,19 +4590,16 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // decoded once, as before; only their order against the program moved.
         let decoded = targets::decode(regs, sel);
         if OBSERVE && let Some(visit) = &mut shadow {
-            survey::what_if_target_decode(&decoded, cx.unrun.tainted_now(), visit);
+            draw_result_with_taint(visit, survey::TARGET_DECODE, &decoded, None,
+                cx.unrun.tainted_now(), "target_inputs_equal_actual_run_all_stage_and_register_inputs");
         }
         if let Ok((t, _)) = &decoded {
             super::msaa::sample_shading_offered(t.raster.per_sample, self.dev.caps())?;
         }
         let program = cx.shaders.graphics(&key);
         if OBSERVE && let Some(visit) = &mut shadow {
-            if cx.unrun.tainted_now() {
-                let outcome = allwhy::what_if::Outcome::DrawTainted { pass: program.is_ok(), evidence: "store_key_equals_actual_run_all_graphics_key" };
-                visit.named(survey::PROGRAM_STORE, 0, outcome, key.key, program.as_ref().err().copied().unwrap_or("-"));
-            } else {
-                visit.result(survey::PROGRAM_STORE, 0, &program, key.key);
-            }
+            draw_result_with_taint(visit, survey::PROGRAM_STORE, &program, key.key,
+                cx.unrun.tainted_now(), "store_key_equals_actual_run_all_graphics_key");
         }
         let program = program?;
         let (tgt, facts) = decoded?;
@@ -5084,10 +5117,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census) } else { proved };
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
-            let result = if cx.unrun.tainted_now() { Outcome::NotApplicable("tainted_draw_cannot_prove_overwrite") }
-                else if !overwrites.as_ref().is_some_and(|over| over.depth || over.stencil) { Outcome::NotApplicable("no_writable_unconditional_depth_or_stencil_plane") }
-                else { Outcome::Exact(proved.is_some()) };
-            visit.check(survey::DEPTH_OVERWRITE, 8, result, None);
+            if cx.unrun.tainted_now() {
+                visit.check(survey::DEPTH_OVERWRITE, 8, Outcome::NotApplicable("tainted_draw_cannot_prove_overwrite"), None);
+            } else if !overwrites.as_ref().is_some_and(|over| over.depth || over.stencil) {
+                visit.check(survey::DEPTH_OVERWRITE, 8, Outcome::NotApplicable("no_writable_unconditional_depth_or_stencil_plane"), None);
+            } else {
+                draw_check(visit, survey::DEPTH_OVERWRITE, 8, proved.is_some(), None);
+            }
         }
         let group = self.group.as_ref().expect("a group is open");
         // The vertex input: the vertex stage's attribute loads (`vtxin`), and which of its resources the vertex input unit does not serve
@@ -6041,7 +6077,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 };
                 if OBSERVE && let Some(visit) = &mut shadow {
                     use allwhy::what_if::Outcome;
-                    visit.result(survey::TARGET_NATIVE_BIND, slot as u8, &bound, decoded.map(|d| d.base));
+                    draw_result(visit, survey::TARGET_NATIVE_BIND, slot as u8, &bound, decoded.map(|d| d.base));
                     if bound.is_err() {
                         for later in tgt.colors[slot + 1..].iter().flatten() {
                             visit.check(survey::TARGET_NATIVE_BIND, later.slot, Outcome::Unresolved("earlier_color_bind_refused"), Some(later.base));
@@ -6070,7 +6106,9 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             } else {
                 cx.images.depth_target_draw(&mut cx.io, regs, pattern, defer)
             };
-            if OBSERVE && let Some(visit) = &mut shadow { visit.result(survey::TARGET_NATIVE_BIND, 8, &bound, Some(d.base)); }
+            if OBSERVE && let Some(visit) = &mut shadow {
+                draw_result(visit, survey::TARGET_NATIVE_BIND, 8, &bound, Some(d.base));
+            }
             let (surface, clear) = bound?;
             (Some(surface), clear)
         } else {
@@ -6564,7 +6602,35 @@ fn place_buffer(
 }
 
 use super::issue::allwhy;
-use allwhy::what_if::wifdraw::Visit as DrawVisit;
+use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Visit as DrawVisit};
+
+/// A concrete result from the draw lane or one of its shared operand predicates.
+pub(in crate::gpu::native_frame) struct NativeDrawCheck(&'static str, bool);
+
+impl NativeDrawCheck {
+    pub(in crate::gpu::native_frame) fn parts(self) -> (&'static str, bool) { (self.0, self.1) }
+}
+
+fn draw_check(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, pass: bool, value: Option<u64>) {
+    visit.draw_decision(rule, part, value, None, DecisionForm::Exact, NativeDrawCheck(rule.id(), pass));
+}
+
+fn draw_selector(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, taken: bool, route: &'static str, value: Option<u64>) {
+    visit.draw_decision(rule, part, value, None, DecisionForm::Selector(route), NativeDrawCheck(rule.id(), taken));
+}
+
+fn draw_result<T>(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, result: &Result<T, &'static str>, value: Option<u64>) {
+    let reason = result.as_ref().err().copied().unwrap_or(rule.reason());
+    visit.draw_decision(rule, part, value, Some(reason), DecisionForm::Exact, NativeDrawCheck(rule.id(), result.is_ok()));
+}
+
+fn draw_result_with_taint<T>(visit: &mut DrawVisit<'_>, rule: DrawRule, result: &Result<T, &'static str>, value: Option<u64>,
+    tainted: bool, evidence: &'static str,
+) {
+    let form = if tainted { DecisionForm::Tainted(evidence) } else { DecisionForm::Exact };
+    let reason = result.as_ref().err().copied().unwrap_or(rule.reason());
+    visit.draw_decision(rule, 0, value, Some(reason), form, NativeDrawCheck(rule.id(), result.is_ok()));
+}
 
 impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Verdict {
@@ -6580,7 +6646,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
             let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
             targets::what_if_targets(c.regs, c.opcode, select, &crate::gpu::offer_modes::current(), visit);
-            survey::what_if_draw_result(&result, cx.unrun.tainted_now(), visit);
+            let detail = result.as_ref().err().and_then(|skip| skip.detail).map(u64::from);
+            let reason = result.as_ref().err().map_or("-", |skip| skip.name);
+            let native = NativeDrawCheck(survey::NATIVE_DRAW.id(), result.is_ok());
+            visit.draw_decision(survey::NATIVE_DRAW, 0, detail, Some(reason), DecisionForm::Exact, native);
+            draw_check(visit, survey::NATIVE_TAINT, 0, !cx.unrun.tainted_now(), None);
         }
         if OBSERVE {
             let evidence = evidence.as_mut().expect("run-all evidence");

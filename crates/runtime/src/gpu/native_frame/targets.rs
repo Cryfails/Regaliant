@@ -493,7 +493,7 @@ fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &
     if ordered && !pops_samples_supported((shader >> 20) & 7) {
         refuse(refusal::POPS_OVERLAP_SAMPLES_RESERVED)?;
     }
-    if shader & (1 << 17) != 0 {
+    if !pops_exec_supported(shader) {
         refuse(refusal::DB_SHADER_ORDER_UNMODELED)?;
     }
     Ok(if ordered { PopsRequest::Required } else { PopsRequest::Off })
@@ -502,6 +502,8 @@ fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &
 fn pops_samples_supported(log2: u32) -> bool {
     log2 <= 4
 }
+
+fn pops_exec_supported(shader: u32) -> bool { shader & (1 << 17) == 0 }
 
 pub(super) fn observe_pops(shader: u32, resolve: Option<bool>, pixel_interlock: impl FnOnce() -> bool, evidence: &mut super::issue::allwhy::Evidence) {
     let request = pops_checks(shader, |name| {
@@ -719,7 +721,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     slot_fields(regs, n, log2)?;
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
-    let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
+    let (width, height) = color_extent(a2);
     let slices = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), a2, a3)
         // On refusal, keep the bind's precedence for a slot with more than one invalid field.
         .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
@@ -741,6 +743,25 @@ pub(super) const CB_COLOR_CONTROL: u32 = 0x28808;
 pub(super) fn cb_mode(regs: &Regs) -> u32 {
     (ctx(regs, CB_COLOR_CONTROL) >> 4) & 7
 }
+
+pub(super) fn is_cb_resolve_mode(mode: u32) -> bool { mode == CB_MODE_RESOLVE }
+
+fn color_extent(attrib2: u32) -> (u32, u32) {
+    (((attrib2 >> 14) & 0x3FFF) + 1, (attrib2 & 0x3FFF) + 1)
+}
+
+fn resolve_samples_supported(fragments: u32) -> bool { (1..=3).contains(&fragments) }
+fn resolve_samples_match(samples: u32, fragments: u32) -> bool { samples == fragments }
+fn resolve_single_layer((first, last): (u32, u32)) -> bool { first == last }
+
+// si_do_CB_resolve binds no depth or blending, writes all four channels of slot 1,
+// and copies the source. Entries retain their order in the replay report.
+const RESOLVE_CONTROLS: [(u32, u32, u32); 5] = [
+    (0x28040, 3, 0), (0x28044, 1, 0), (0x28238, 0xf0, 0xf0),
+    (0x28784, 1 << 30, 0), (CB_COLOR_CONTROL, 0xff0000, 0xcc0000),
+];
+
+fn resolve_control_matches(word: u32, mask: u32, required: u32) -> bool { word & mask == required }
 
 /// Inputs of resolve admission and setup before selecting view and metadata fields. The image
 /// layout scan in images/target_spec.rs reads every slot's format, including unused MRTs.
@@ -768,23 +789,17 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     use super::msaa::refusal as mr;
     let a0 = ctx(regs, 0x28C74);
     let (ns, nf) = ((a0 >> 12) & 7, (a0 >> 15) & 3);
-    if ns != nf {
+    if !resolve_samples_match(ns, nf) {
         return Err(refusal::TARGET_EQAA_UNMODELED);
     }
-    if !(1..=3).contains(&nf) {
+    if !resolve_samples_supported(nf) {
         return Err(mr::RESOLVE_FORM);
     }
     let (Some(source), Some(dest)) = (color_slot(regs, 0, nf)?, color_slot(regs, 1, 0)?) else { return Err(mr::RESOLVE_FORM) };
-    let single_layer = |t: &ColorTarget| t.slices.0 == t.slices.1;
-    let no_depth = ctx(regs, 0x28040) & 3 == 0 && ctx(regs, 0x28044) & 1 == 0;
-    // CB_TARGET_MASK slot 1's four channels (nibble 1), CB_BLEND1_CONTROL.ENABLE (bit 30), the logic op of CB_COLOR_CONTROL.ROP3 (bits 23:16: COPY, 0xCC).
     if (source.format, source.width, source.height) != (dest.format, dest.width, dest.height)
-        || !single_layer(&source)
-        || !single_layer(&dest)
-        || !no_depth
-        || (ctx(regs, 0x28238) >> 4) & 0xF != 0xF
-        || ctx(regs, 0x28784) & (1 << 30) != 0
-        || (ctx(regs, 0x28808) >> 16) & 0xFF != 0xCC
+        || !resolve_single_layer(source.slices)
+        || !resolve_single_layer(dest.slices)
+        || !RESOLVE_CONTROLS.into_iter().all(|(addr, mask, required)| resolve_control_matches(ctx(regs, addr), mask, required))
     {
         return Err(mr::RESOLVE_FORM);
     }
@@ -1085,18 +1100,50 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
 }
 
 use super::issue::allwhy::Evidence;
-use super::issue::allwhy::what_if::{Outcome as DrawOutcome, wifdraw::{self, DrawRule, REGISTERS, Visit as DrawVisit}};
+use super::issue::allwhy::what_if::{Outcome as DrawOutcome, wifdraw::{self, DecisionForm, DrawRule, REGISTERS, Visit as DrawVisit}};
+
+/// A concrete result from the target selectors, decoders, or device admission.
+pub(in crate::gpu::native_frame) struct NativeTargetCheck(&'static str, bool);
+
+impl NativeTargetCheck {
+    pub(in crate::gpu::native_frame) fn parts(self) -> (&'static str, bool) { (self.0, self.1) }
+}
+
+fn target_check(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, pass: bool, value: Option<u64>) {
+    visit.target_decision(rule, part, value, None, DecisionForm::Exact, NativeTargetCheck(rule.id(), pass));
+}
+
+fn target_selector(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, taken: bool, route: &'static str) {
+    visit.target_decision(rule, part, None, None, DecisionForm::Selector(route), NativeTargetCheck(rule.id(), taken));
+}
+
+fn target_result<T>(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, result: Result<T, &'static str>) {
+    let reason = result.as_ref().err().copied().unwrap_or(rule.reason());
+    visit.target_decision(rule, part, None, Some(reason), DecisionForm::Exact, NativeTargetCheck(rule.id(), result.is_ok()));
+}
 
 pub(super) fn what_if_pops(regs: &Regs, mode: Option<u32>, offer: impl Fn() -> bool, visit: &mut DrawVisit<'_>) {
     const SAMPLES: DrawRule = DrawRule::new("draw.pops.overlap_samples", refusal::POPS_OVERLAP_SAMPLES_RESERVED, "AMD gfx103 DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER and OVERLAP_SAMPLE_COUNT");
     const EXEC: DrawRule = DrawRule::new("draw.pops.exec_if_overlapped", refusal::DB_SHADER_ORDER_UNMODELED, "AMD gfx103 DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED and RDNA2 ISA 3.12.2");
     const INTERLOCK: DrawRule = DrawRule::new("draw.pops.interlock_offer", refusal::PS_OVERLAP_ORDER_UNOFFERED, "Vulkan Fragment Operations / Interlocked Operations; PixelInterlockOrderedEXT");
     let word = regs.proven_addr(DB_SHADER_CONTROL).then(|| ctx(regs, DB_SHADER_CONTROL));
-    visit.check(EXEC, 0, wifdraw::mask(word, 1 << 17, 0), word.map(u64::from));
+    if let Some(word) = word {
+        target_check(visit, EXEC, 0, pops_exec_supported(word), Some(u64::from(word)));
+    } else {
+        visit.check(EXEC, 0, wifdraw::mask(None, 1 << 17, 0), None);
+    }
     let ordered = |visit: &mut DrawVisit<'_>| {
         let samples = word.map(|word| (word >> 20) & 7);
-        visit.check(SAMPLES, 0, wifdraw::field(samples, 8, pops_samples_supported), samples.map(u64::from));
-        let device = |visit: &mut DrawVisit<'_>| visit.check(INTERLOCK, 0, DrawOutcome::Exact(offer()), None);
+        if let Some(samples) = samples {
+            target_check(visit, SAMPLES, 0, pops_samples_supported(samples), Some(u64::from(samples)));
+        } else {
+            visit.check(SAMPLES, 0, wifdraw::field(None, 8, pops_samples_supported), None);
+        }
+        let device = |visit: &mut DrawVisit<'_>| {
+            // Evaluate under the ordered route even if another POPS field refuses.
+            let admitted = PopsRequest::Required.resolve(&offer).is_ok();
+            target_check(visit, INTERLOCK, 0, admitted, None);
+        };
         match mode {
             Some(CB_MODE_RESOLVE) => visit.check(INTERLOCK, 0, DrawOutcome::NotApplicable("cb_resolve"), None),
             Some(_) => device(visit),
@@ -1129,9 +1176,15 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
                 let shift = 4 * slot;
                 let masked_off = [0x28238, 0x2823c, 0x28714].into_iter().any(|addr| regs.proven_addr(addr) && (ctx(regs, addr) >> shift) & 15 == 0);
                 let masks_proved = [0x28238, 0x2823c, 0x28714].into_iter().all(|addr| regs.proven_addr(addr));
-                let active = if masked_off { Some(false) } else { select.filter(|_| masks_proved).map(|select| select.mask(slot as usize) != 0) };
+                let native = select.filter(|_| masks_proved).map(|select| select.mask(slot as usize) != 0);
+                let active = if masked_off { Some(false) } else { native };
                 let part = slot as u8;
-                visit.check(COLOR_SLOT, part, active.map_or(DrawOutcome::Finite { encodings: 2, pass_bits: 2 }, |taken| DrawOutcome::Selector { taken, route: "selected_color_slot" }), None);
+                if let Some(taken) = native {
+                    target_selector(visit, COLOR_SLOT, part, taken, "selected_color_slot");
+                } else {
+                    visit.check(COLOR_SLOT, part, active.map_or(DrawOutcome::Finite { encodings: 2, pass_bits: 2 },
+                        |taken| DrawOutcome::Selector { taken, route: "selected_color_slot" }), None);
+                }
                 let describe = |visit: &mut DrawVisit<'_>| {
                     let format = super::images::color_info_addr(slot);
                     let bound = regs.proven_addr(format).then(|| (ctx(regs, format) >> 2) & 31 != 0);
@@ -1155,7 +1208,11 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
         let selected = select_inputs.into_iter().all(|addr| regs.proven_addr(addr)).then(|| {
             uses_depth_attachment(regs, ctx(regs, 0x28040) & 3 != 0, &ds_facts_of(regs))
         });
-        visit.check(DEPTH_SLOT, 8, selected.map_or(DrawOutcome::Finite { encodings: 2, pass_bits: 2 }, |taken| DrawOutcome::Selector { taken, route: "depth_attachment_used" }), None);
+        if let Some(taken) = selected {
+            target_selector(visit, DEPTH_SLOT, 8, taken, "depth_attachment_used");
+        } else {
+            visit.check(DEPTH_SLOT, 8, DrawOutcome::Finite { encodings: 2, pass_bits: 2 }, None);
+        }
         let describe = |visit: &mut DrawVisit<'_>| {
             reserved_bits::what_if_depth(regs, visit);
             super::images::what_if_target_spec(regs, None, visit);
@@ -1165,7 +1222,7 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
                 visit.check(DEPTH_FORM, 8, DrawOutcome::Unresolved("depth_target_form_registers_incomplete"), None);
                 return;
             };
-            visit.named(DEPTH_FORM, 8, DrawOutcome::Exact(shape.is_ok()), None, shape.err().unwrap_or("-"));
+            target_result(visit, DEPTH_FORM, 8, shape);
         };
         match selected {
             Some(true) => describe(visit),
@@ -1183,6 +1240,15 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
     }
 }
 
+#[cfg(test)]
+pub(super) fn what_if_reserved_target(regs: &Regs, slot: Option<(u32, bool)>, visit: &mut DrawVisit<'_>) {
+    if let Some((slot, selected)) = slot {
+        reserved_bits::what_if_slot(regs, slot, Some(selected), visit);
+    } else {
+        reserved_bits::what_if_depth(regs, visit);
+    }
+}
+
 fn what_if_resolve(regs: &Regs, visit: &mut DrawVisit<'_>) {
     const SAMPLES: DrawRule = DrawRule::new("draw.resolve.source_samples", super::msaa::refusal::RESOLVE_FORM, REGISTERS);
     const SOURCE_EQAA: DrawRule = DrawRule::new("draw.resolve.source_fragments_match", refusal::TARGET_EQAA_UNMODELED, REGISTERS);
@@ -1190,28 +1256,35 @@ fn what_if_resolve(regs: &Regs, visit: &mut DrawVisit<'_>) {
     let word = |addr| regs.proven_addr(addr).then(|| ctx(regs, addr));
     let attr = word(0x28c74);
     let frags = attr.map(|word| (word >> 15) & 3);
-    visit.check(SAMPLES, 0, wifdraw::field(frags, 4, |f| (1..=3).contains(&f)), frags.map(u64::from));
-    visit.check(SOURCE_EQAA, 0, attr.map_or(DrawOutcome::DrawDomain(wifdraw::Domain::EqualSampleCounts { sample_max: 7, fragment_max: 3 }),
-        |word| DrawOutcome::Exact((word >> 12) & 7 == (word >> 15) & 3)), attr.map(u64::from));
-    for (part, (addr, mask, want)) in [
-        (0x28040, 3, 0), (0x28044, 1, 0), (0x28238, 0xf0, 0xf0),
-        (0x28784, 1 << 30, 0), (CB_COLOR_CONTROL, 0xff0000, 0xcc0000),
-    ].into_iter().enumerate() {
-        let value = word(addr);
-        visit.check(SHAPE, part as u8, wifdraw::mask(value, mask, want), value.map(u64::from));
+    if let Some((word, fragments)) = attr.zip(frags) {
+        target_check(visit, SAMPLES, 0, resolve_samples_supported(fragments), Some(u64::from(fragments)));
+        target_check(visit, SOURCE_EQAA, 0, resolve_samples_match((word >> 12) & 7, fragments), Some(u64::from(word)));
+    } else {
+        visit.check(SAMPLES, 0, wifdraw::field(None, 4, resolve_samples_supported), None);
+        visit.check(SOURCE_EQAA, 0, DrawOutcome::DrawDomain(wifdraw::Domain::EqualSampleCounts { sample_max: 7, fragment_max: 3 }), None);
+    }
+    for (part, (addr, mask, want)) in RESOLVE_CONTROLS.into_iter().enumerate() {
+        if let Some(value) = word(addr) {
+            target_check(visit, SHAPE, part as u8, resolve_control_matches(value, mask, want), Some(u64::from(value)));
+        } else {
+            visit.check(SHAPE, part as u8, wifdraw::mask(None, mask, want), None);
+        }
     }
     for slot in [0, 1] {
         let view = word(0x28c6c + 0x3c * slot);
-        let one_layer = view.map_or(DrawOutcome::Unresolved("resolve_slice_endpoints_absent"), |view| {
-            let (lo, hi) = super::images::color_view_slices(view);
-            DrawOutcome::Exact(lo == hi)
-        });
-        visit.check(SHAPE, 5 + slot as u8, one_layer, view.map(u64::from));
+        if let Some(view) = view {
+            target_check(visit, SHAPE, 5 + slot as u8, resolve_single_layer(super::images::color_view_slices(view)), Some(u64::from(view)));
+        } else {
+            visit.check(SHAPE, 5 + slot as u8, DrawOutcome::Unresolved("resolve_slice_endpoints_absent"), None);
+        }
     }
     let src = word(0x28ec0);
     let dst = word(0x28ec4);
-    let extents = src.zip(dst).map_or(DrawOutcome::Unresolved("resolve_extents_absent"), |(src, dst)| DrawOutcome::Exact((src ^ dst) & 0x0fff_ffff == 0));
-    visit.check(SHAPE, 7, extents, None);
+    if let Some((src, dst)) = src.zip(dst) {
+        target_check(visit, SHAPE, 7, color_extent(src) == color_extent(dst), None);
+    } else {
+        visit.check(SHAPE, 7, DrawOutcome::Unresolved("resolve_extents_absent"), None);
+    }
 }
 
 #[inline]

@@ -1,6 +1,7 @@
 use super::*;
 use super::super::effects::dma_ranges::{DmaRanges, Insert, MAX_RANGES};
 use super::super::issue::allwhy::what_if::Scope;
+use core::fmt::Debug;
 
 const AT: At = At { queue: 1, submit: 2, seq: 3, packet: 0x1000 };
 const SRC: u64 = 0x1000_0000;
@@ -361,6 +362,284 @@ fn source_domains(record: &mut impl FnMut(&Scope)) {
         }
     }
     record(&scope);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_frame) enum DescriptorOutcome {
+    Pass,
+    Refused(&'static str),
+    OutOfExtent,
+    UncheckedStride,
+}
+
+type Require<'a> = dyn FnMut(&Scope, Check, u8, DescriptorOutcome, &dyn Debug) + 'a;
+
+pub(in crate::gpu::native_frame) fn descriptor_variants(mut require: impl FnMut(&Scope, Check, u8, DescriptorOutcome, &dyn Debug)) {
+    for width in 1..=4 {
+        format_and_swizzle_variants(width, &mut require);
+        vector_extent_and_stride_variants(width, &mut require);
+        descriptor_prerequisites(width, &mut require);
+    }
+    scalar_size_variants(&mut require);
+}
+
+// Table 37 gives the 7-bit format, four 3-bit selects, 14-bit byte stride,
+// and two OOB bits. Table 47 supplies the encoding of 32-bit UINT/SINT at
+// each arity. Keep these expectations independent of rdna::format::gfx10.
+const UINT_FORMAT: [u32; 4] = [20, 62, 72, 75];
+const IDENTITY: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+const MAX_STRIDE: u32 = (1 << 14) - 1;
+
+fn vector_words(width: u8) -> [u32; 8] {
+    let stride = 4 * u32::from(width);
+    let format = UINT_FORMAT[usize::from(width - 1)];
+    let descriptor = |base: u64| [base as u32, stride << 16, 4, 1 << 24 | format << 12 | IDENTITY];
+    let [s0, s1, s2, s3] = descriptor(SRC);
+    let [d0, d1, d2, d3] = descriptor(DST);
+    [s0, s1, s2, s3, d0, d1, d2, d3]
+}
+
+// Table 31: MUBUF FORMAT_* reads FORMAT and DST_SEL from the resource.
+// Dword forms derive the format and use identity selects. MTBUF takes the
+// format from the instruction and is outside this descriptor rule.
+fn vector_shape(width: u8, formatted: bool, indexed: bool, offsets: [u32; 2]) -> CopyShape {
+    use super::tests::{insts, mubuf, prog, sopp};
+    let form = if formatted {
+        ["format_x", "format_xy", "format_xyz", "format_xyzw"]
+    } else {
+        ["dword", "dwordx2", "dwordx3", "dwordx4"]
+    }[usize::from(width - 1)];
+    let load = mubuf(&format!("buffer_load_{form}"), 4, 0, 0, indexed, false, offsets[0]);
+    let store = mubuf(&format!("buffer_store_{form}"), 4, 0, 4, indexed, false, offsets[1]);
+    let wait = sopp("s_waitcnt", 0);
+    let end = sopp("s_endpgm", 0);
+    prove(&insts(&prog(&[&load, &[wait], &store, &[end]])), 8).unwrap()
+}
+
+fn variant_dispatch(
+    shape: &CopyShape, words: &[u32], local: [u32; 3], expected: Result<(), &'static str>, case: &dyn Debug,
+) -> Scope {
+    let strict = dispatch_copy(shape, words, RSRC2, GROUPS, local, true, &unread);
+    let mut scope = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+    let known = words.iter().copied().map(Some).collect::<Vec<_>>();
+    let replay = dispatch_copy_known(shape, &known, RSRC2, GROUPS, local, true, &unread, &mut trace);
+    assert_eq!(strict.as_ref().map(|_| ()).map_err(|e| *e), expected, "strict {case:?}");
+    assert_eq!(replay.as_ref().map(|_| ()).map_err(|e| *e), expected, "replay {case:?}");
+    if let (Ok(strict), Ok(replay)) = (strict, replay) {
+        assert_eq!((strict.src, strict.dst), (replay.src, replay.dst), "ranges {case:?}");
+        for offset in (0..strict.dst.len).step_by(4) {
+            let addr = strict.dst.base + offset;
+            assert_eq!(strict.source_of(addr), replay.source_of(addr), "mapping {case:?} offset {offset}");
+        }
+    }
+    scope
+}
+
+fn flag_variant(require: &mut Require<'_>, shape: &CopyShape, words: &[u32], slot: usize,
+    expected: Result<(), &'static str>, case: &dyn Debug,
+) {
+    // One lane isolates the descriptor-flag gate. A bad indexed store stride
+    // can otherwise fail the earlier dense store layout before reaching it.
+    let scope = variant_dispatch(shape, words, [1; 3], expected, case);
+    let check = if slot == 0 { Check::CopySourceDescFlags } else { Check::CopyStoreDescFlags };
+    require(&scope, check, 0, expected.map_or_else(DescriptorOutcome::Refused, |()| DescriptorOutcome::Pass), case);
+}
+
+fn format_and_swizzle_variants(width: u8, require: &mut Require<'_>) {
+    let typed = vector_shape(width, true, true, [0; 2]);
+    let raw = vector_shape(width, false, true, [0; 2]);
+    let baseline = vector_words(width);
+    let identity_format = UINT_FORMAT[usize::from(width - 1)];
+    for slot in [0, 4] {
+        for format in 0..128 {
+            let mut words = baseline;
+            words[slot + 3] = (words[slot + 3] & !(127 << 12)) | format << 12;
+            let expected = if format == identity_format || format == identity_format + 1 { Ok(()) } else { Err(why::FORMAT) };
+            flag_variant(require, &typed, &words, slot, expected, &("FORMAT", width, slot, format));
+        }
+        for channel in 0..4 {
+            for select in 0..8 {
+                let mut words = baseline;
+                let shift = 3 * channel;
+                words[slot + 3] = (words[slot + 3] & !(7 << shift)) | select << shift;
+                let expected = if channel < u32::from(width) && select != 4 + channel { Err(why::SWIZZLE) } else { Ok(()) };
+                flag_variant(require, &typed, &words, slot, expected, &("DST_SEL", width, slot, channel, select));
+            }
+        }
+        for stride in 0..=MAX_STRIDE {
+            let mut words = baseline;
+            words[slot + 1] = stride << 16;
+            let expected = if stride == 4 * u32::from(width) { Ok(()) } else { Err(why::STRIDE) };
+            flag_variant(require, &typed, &words, slot, expected, &("typed STRIDE", width, slot, stride));
+        }
+        // Separate the address-flags short circuit from component swizzles.
+        for flags in 0..8 {
+            let mut words = baseline;
+            words[slot + 1] |= (flags & 3) << 30;
+            words[slot + 3] |= (flags >> 2) << 23;
+            let expected = if flags == 0 { Ok(()) } else { Err(why::ADDRESSING) };
+            flag_variant(require, &typed, &words, slot, expected, &("address flags", width, slot, flags));
+        }
+
+        // Raw dwords derive their format and select from the opcode. Use two
+        // valid buffer format encodings with different widths and number kinds.
+        let control = dispatch_copy(&raw, &baseline, RSRC2, GROUPS, LOCAL, true, &unread).unwrap();
+        for (format, selects) in [(5, 0), (22, 0xfff)] {
+            let mut words = baseline;
+            words[slot + 3] = 1 << 24 | format << 12 | selects;
+            flag_variant(require, &raw, &words, slot, Ok(()), &("raw invariant", width, slot, format, selects));
+            let copy = dispatch_copy(&raw, &words, RSRC2, GROUPS, LOCAL, true, &unread).unwrap();
+            assert_eq!((copy.src, copy.dst), (control.src, control.dst));
+            for offset in (0..copy.dst.len).step_by(4) {
+                let addr = copy.dst.base + offset;
+                assert_eq!(copy.source_of(addr), control.source_of(addr));
+            }
+        }
+    }
+}
+
+fn vector_extent_and_stride_variants(width: u8, require: &mut Require<'_>) {
+    use Check::*;
+    use DescriptorOutcome::*;
+    let bytes = 4 * u32::from(width);
+    let typed = vector_shape(width, true, true, [0; 2]);
+    for mode in 0..4 {
+        let mut words = vector_words(width);
+        for slot in [0, 4] {
+            words[slot + 3] |= mode << 28;
+            words[slot + 2] = if mode <= 1 { 4 } else { 4 * bytes };
+        }
+        let case = ("vector extent", width, mode, "fits");
+        let scope = variant_dispatch(&typed, &words, LOCAL, Ok(()), &case);
+        require(&scope, CopyStoreExtent, 0, Pass, &case);
+        require(&scope, CopySourceExtent, 1, Pass, &case);
+        require(&scope, CopyElements, 0, Pass, &case);
+
+        let mut short_source = words;
+        short_source[2] -= 1;
+        let case = ("vector extent", width, mode, "short source");
+        let scope = variant_dispatch(&typed, &short_source, LOCAL, Err(why::SOURCE_RANGE), &case);
+        require(&scope, CopySourceExtent, 1, Refused(why::SOURCE_RANGE), &case);
+
+        words[6] = if mode <= 1 { 0 } else { bytes - 1 };
+        let case = ("vector extent", width, mode, "first store dropped");
+        let scope = variant_dispatch(&typed, &words, LOCAL, Err(why::EMPTY), &case);
+        require(&scope, CopyStoreExtent, 0, OutOfExtent, &case);
+        require(&scope, CopyElements, 0, Refused(why::EMPTY), &case);
+
+        // Table 35 and the existing proof's indexed-access guard. An offset
+        // that fits the whole buffer can still cross the end of one record.
+        for indexed in [false, true] {
+            for formatted in [false, true] {
+                for (slot, check, part, reason) in [(0, CopySourceStride, 0, why::SOURCE_RANGE), (4, CopyStoreStride, 2, why::STORE_RANGE)] {
+                    for offset in [0, 4] {
+                        let offsets = if slot == 0 { [offset, 0] } else { [0, offset] };
+                        let shape = vector_shape(width, formatted, indexed, offsets);
+                        let raw_strides = [0, 1, bytes - 1, bytes, bytes + 3, bytes + 4, bytes + 5, MAX_STRIDE];
+                        let strides = if formatted { &[bytes][..] } else { &raw_strides };
+                        for &stride in strides {
+                            let mut words = vector_words(width);
+                            words[slot + 1] = stride << 16;
+                            words[slot + 2] = 4 * bytes;
+                            words[slot + 3] |= mode << 28;
+                            let checked = stride != 0 && (indexed || mode == 0);
+                            let (expected, outcome, part) = if !checked {
+                                (Ok(()), UncheckedStride, 0)
+                            } else if offset + bytes > stride {
+                                (Err(reason), Refused(reason), part)
+                            } else {
+                                (Ok(()), Pass, part)
+                            };
+                            // A structured extent with stride 1 needs enough
+                            // records to let the record test decide the case.
+                            let case = ("record stride", width, mode, indexed, formatted, slot, offset, stride);
+                            let scope = variant_dispatch(&shape, &words, [1; 3], expected, &case);
+                            require(&scope, check, part, outcome, &case);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn descriptor_prerequisites(width: u8, require: &mut Require<'_>) {
+    use Check::*;
+    use DescriptorOutcome::*;
+    let typed = vector_shape(width, true, true, [0; 2]);
+    let words = vector_words(width);
+    let case = ("formatted descriptor prerequisites", width);
+    let scope = variant_dispatch(&typed, &words, LOCAL, Ok(()), &case);
+    for check in [CopyStoreDesc, CopyStoreBase, CopySourceDesc, CopySourceBufferOffset] {
+        require(&scope, check, 0, Pass, &case);
+    }
+
+    // Keep address formation valid while invalidating the later prerequisite.
+    // These are proof operands, so the refusal is checked at the actual gate.
+    for check in [CopyStoreDesc, CopyStoreBase, CopySourceDesc, CopySourceBufferOffset] {
+        let mut shape = typed.clone();
+        let first = shape.stores[0].data[0];
+        let Nd::Ld(_, req) = shape.nodes[first as usize] else { unreachable!() };
+        let mut nodes = shape.nodes.to_vec();
+        let mut reqs = shape.reqs.to_vec();
+        let reason = match check {
+            CopyStoreDesc => {
+                let Req::Buf { vs, .. } = &mut shape.stores[0].req else { unreachable!() };
+                *vs = 8;
+                why::USER_SHORT
+            }
+            CopyStoreBase => {
+                nodes[shape.stores[0].addr as usize] = Nd::Const(DST - 4);
+                let mut deps = shape.dep.to_vec();
+                deps[shape.stores[0].addr as usize] = false;
+                shape.dep = deps.into();
+                why::STORE_RANGE
+            }
+            CopySourceDesc => {
+                let Req::Buf { vs, .. } = &mut reqs[req as usize] else { unreachable!() };
+                *vs = 8;
+                why::USER_SHORT
+            }
+            CopySourceBufferOffset => {
+                let Req::Buf { off, .. } = &mut reqs[req as usize] else { unreachable!() };
+                *off = UNK;
+                why::EXPANSION
+            }
+            _ => unreachable!(),
+        };
+        // The record width and its controls remain the same as the passing case.
+        shape.nodes = nodes.into();
+        shape.reqs = reqs.into();
+        let case = (case, check);
+        let scope = variant_dispatch(&shape, &words, [1; 3], Err(reason), &case);
+        require(&scope, check, 0, Refused(reason), &case);
+    }
+}
+
+fn scalar_size_variants(require: &mut Require<'_>) {
+    use DescriptorOutcome::*;
+    for mode in 0..4 {
+        for stride in [0, 4, 9, MAX_STRIDE] {
+            for records in [0, 1, 3, 4, 16] {
+                let mut specimen = Specimen::new();
+                specimen.source(specimen.src_base, Req::SBuf { vs: 0, off: 0, dwords: 1 });
+                let mut words = user();
+                words[..4].copy_from_slice(&[SRC as u32, stride << 16, records, 1 << 24 | mode << 28]);
+                let unbounded = records != 0 && matches!(mode, 1 | 2);
+                let bytes = if mode == 0 && stride != 0 { records * stride } else { records };
+                let expected = if unbounded || bytes < 4 { Err(why::CONSTANT_BUFFER) } else { Ok(()) };
+                let case = ("scalar extent", mode, stride, records);
+                let scope = variant_dispatch(&specimen.shape(), &words, LOCAL, expected, &case);
+                let size = if unbounded { Refused(why::CONSTANT_BUFFER) } else { Pass };
+                require(&scope, Check::CopySourceBufferSize, 0, size, &case);
+                if !unbounded {
+                    let extent = if bytes < 4 { Refused(why::CONSTANT_BUFFER) } else { Pass };
+                    require(&scope, Check::CopySourceExtent, 0, extent, &case);
+                }
+            }
+        }
+    }
 }
 
 fn program_operands(record: &mut impl FnMut(&Scope)) {

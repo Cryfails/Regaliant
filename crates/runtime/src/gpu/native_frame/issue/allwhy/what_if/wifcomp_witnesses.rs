@@ -85,9 +85,46 @@ fn copy_audit_requires_origin_and_residual_input_provenance() {
     }
 }
 
+fn audit_descriptor_variants() -> BTreeSet<&'static str> {
+    use copyproof::copy_witnesses::{DescriptorOutcome, descriptor_variants};
+    let mut pairs = BTreeSet::new();
+    descriptor_variants(|scope, check, part, expected, case| {
+        let matches = scope.checks.values().flatten().any(|sample| {
+            if !sample.native_copy_predicate || sample.rule != check.rule() || sample.part != part {
+                return false;
+            }
+            match expected {
+                DescriptorOutcome::Pass => matches!(sample.outcome, Outcome::Exact(true) | Outcome::Selector { taken: true, .. }),
+                DescriptorOutcome::Refused(reason) => sample.outcome == Outcome::Exact(false) && sample.reason == Some(reason),
+                DescriptorOutcome::OutOfExtent => sample.outcome == Outcome::Selector { taken: false, route: "first_store_in_descriptor" },
+                DescriptorOutcome::UncheckedStride => sample.outcome == Outcome::NotApplicable("descriptor_does_not_check_record_stride"),
+            }
+        });
+        assert!(matches, "{case:?}: {} part {part} did not emit {expected:?}", check.rule().metadata().0);
+        match expected {
+            DescriptorOutcome::Pass => { pairs.insert((check, true)); }
+            DescriptorOutcome::Refused(_) | DescriptorOutcome::OutOfExtent => { pairs.insert((check, false)); }
+            DescriptorOutcome::UncheckedStride => {}
+        }
+    });
+
+    use Check::*;
+    // The descriptor is read at these gates. Elements uses the resulting
+    // clipped prefix. Other copy and DMA rows keep their original audit.
+    [CopyStoreDesc, CopyStoreDescFlags, CopyStoreBase, CopyStoreExtent, CopyStoreStride,
+        CopyElements, CopySourceDesc, CopySourceDescFlags, CopySourceBufferSize,
+        CopySourceBufferOffset, CopySourceExtent, CopySourceStride]
+        .into_iter().map(|check| {
+            let id = check.rule().metadata().0;
+            assert!(pairs.contains(&(check, true)) && pairs.contains(&(check, false)), "{id}: missing descriptor variant pair");
+            id
+        }).collect()
+}
+
 #[test]
 fn catalogue_requires_witnesses_or_named_residuals() {
     let witnesses = fixtures();
+    let mut descriptor_rows = audit_descriptor_variants();
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
     let (mut witnessed, mut residual, mut live, mut parallel_unproved) = (0, 0, 0, 0);
@@ -121,6 +158,7 @@ fn catalogue_requires_witnesses_or_named_residuals() {
             "paired" => {
                 if row.detail == COPY_FIXTURE {
                     assert!(copy_lane_owner(row.owner), "{} belongs to another piece", row.id);
+                    descriptor_rows.remove(row.id);
                     copy_count += 1;
                 }
                 let Some(samples) = witnesses.0.get(row.id) else {
@@ -146,6 +184,7 @@ fn catalogue_requires_witnesses_or_named_residuals() {
     for id in witnesses.0.keys().filter(|id| !seen.contains(*id)) {
         missing.push(format!("{id}: fixture rule absent from catalogue"));
     }
+    assert!(descriptor_rows.is_empty(), "descriptor rules missing from native copy catalogue: {descriptor_rows:?}");
     assert!(missing.is_empty(), "wifcomp audit missing:\n{}", missing.join("\n"));
     assert_eq!(copy_count, 49, "every copy lane row must have a native predicate fixture");
     println!("wifcomp audit: {} rules, {witnessed} paired, {residual} residual, {live} live-only, {parallel_unproved} parallel rows still unproved", seen.len());

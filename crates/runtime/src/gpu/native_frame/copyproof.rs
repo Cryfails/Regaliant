@@ -1645,7 +1645,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
                 let inside = if hi + u128::from(last_dw) <= u128::from(v.stride) { Ok(()) } else { Err(why::STORE_RANGE) };
                 trace.copy_capture(Check::CopyStoreStride, index, 2, inside)?;
             } else if WHAT_IF {
-                trace.indexed(Check::CopyStoreStride, index, 0,
+                trace.copy_predicate(Check::CopyStoreStride, index, 0,
                     super::issue::allwhy::what_if::Outcome::NotApplicable("descriptor_does_not_check_record_stride"), None);
             }
         }
@@ -1722,7 +1722,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
                     let inside = if inner_hi + 4 * u128::from(dwords) <= u128::from(v.stride) { Ok(()) } else { Err(why::SOURCE_RANGE) };
                     trace.copy_capture(Check::CopySourceStride, index, 0, inside)?;
                 } else if WHAT_IF {
-                    trace.indexed(Check::CopySourceStride, index, 0,
+                    trace.copy_predicate(Check::CopySourceStride, index, 0,
                         super::issue::allwhy::what_if::Outcome::NotApplicable("descriptor_does_not_check_record_stride"), None);
                 }
             }

@@ -2304,10 +2304,11 @@ pub trait ShaderStore: ComputeStore {
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }
-    /// The serialized specialization the compute store actually lowered.
-    /// The replay observer can use it even when there is no driver object.
+    /// The serialized specialization for this header and, when supplied, the
+    /// dispatch's resource facts. WhatIf needs no driver object to read it.
     fn what_if_compute_spec(
-        &self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>,
+        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader,
+        _resources: Option<&super::super::compute::WhatIfComputeResources>,
     ) -> Result<&str, &'static str> {
         Err(super::super::compute::refusal::STORE_MISS)
     }
@@ -2409,11 +2410,10 @@ pub trait DispatchConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     /// Used only by the setup-selected diagnostic replay.
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
-    #[allow(clippy::type_complexity)]
     fn what_if_compute_specs(
         &self, _at: &At, _program: u64, _regs: &Regs, _cx: &Ctx<'_>,
-    ) -> Result<(Vec<Option<rdna::translate::ResSpec>>, bool), &'static str> {
-        Err("compute_store_resource_inputs_unavailable")
+    ) -> Result<super::super::compute::WhatIfComputeResources, super::super::compute::WhatIfComputeInputError> {
+        Err(super::super::compute::WhatIfComputeInputError::Absent("compute_store_resource_inputs_unavailable"))
     }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {

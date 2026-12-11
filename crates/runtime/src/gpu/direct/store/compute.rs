@@ -19,7 +19,7 @@ use super::recipe::{self, RecipeRow};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
 use crate::gpu::native_pass::direct::store_id::Fnv;
 use crate::gpu::desc::{Tsharp, Vsharp};
-use crate::gpu::native_frame::compute::{buffer_spec, image_spec};
+use crate::gpu::native_frame::compute::{WhatIfComputeResources, buffer_spec, image_spec, spec_fits};
 use crate::gpu::shaders::{self, Resolved, hash_words};
 use crate::gpu::spirv_code;
 use rdna::analysis::ResKind;
@@ -1095,6 +1095,8 @@ pub(crate) mod lookup {
     pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
     /// A dispatch's own resource specs match none of the stored programs of its id (`ComputeIndex::facts_for`).
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
+    /// The candidates still differ in a resource specialization the replay does not have.
+    pub const STORE_RESOURCE_INPUTS_UNPROVED: &str = "compute_store_resource_inputs_unproved";
     pub const STORE_NOT_READY: &str = "store_not_ready";
 }
 
@@ -1208,6 +1210,51 @@ impl ComputeIndex {
         });
         let Some(first) = hits.next() else { return Err(lookup::STORE_SPEC_UNMATCHED) };
         if hits.all(|f| first.same_program(f)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) }
+    }
+
+    /// WhatIf needs the specialization of this dispatch, even if the ordinary
+    /// consumer would stop at an ambiguous store lookup. The stored RSRC2 and
+    /// local size must both agree before resource facts can select a program.
+    /// A GPU-written V# requires addresses. A CPU-known V# can also use them.
+    /// The whole-game store may have a compatible one-form image specialization
+    /// (for example, Any class). Prefer an exact capture key when it is known.
+    pub(crate) fn facts_for_dispatch(
+        &self, id: &ComputeId, header: &DispatchHeader, resources: &WhatIfComputeResources,
+    ) -> Result<&Facts, &'static str> {
+        let forms = self.by_id.get(id).ok_or(lookup::STORE_MISS)?;
+        let mut candidates = forms.iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).peekable();
+        if candidates.peek().is_none() {
+            return Err(lookup::STORE_HEADER_UNMATCHED);
+        }
+        let matches = |compatible: bool| candidates.clone().filter(move |f| {
+            (!resources.needs_addresses || f.addresses)
+                && resources.specs.len() == f.resources.len()
+                && resources.specs.iter().zip(&f.resources).enumerate().all(|(i, (&actual, &stored))| {
+                    actual.is_none_or(|actual| {
+                        stored == actual || compatible && (spec_fits(stored, actual)
+                            || resources.arrayed_2d.binary_search(&i).is_ok()
+                                && matches!(actual, ResSpec::Image { dim: tr::ImageDim::D2, class, depth }
+                                    if spec_fits(stored, ResSpec::Image { dim: tr::ImageDim::D2Array, class, depth })))
+                    })
+                })
+        }).peekable();
+        if resources.specs.iter().any(Option::is_none) {
+            let mut possible = matches(true);
+            let first = possible.next().ok_or(lookup::STORE_SPEC_UNMATCHED)?;
+            // If every compatible form agrees at all unknown slots, those
+            // slots cannot break a tie between exact and generic known facts.
+            if possible.any(|other| resources.specs.iter().zip(first.resources.iter().zip(&other.resources))
+                .any(|(actual, (a, b))| actual.is_none() && a != b))
+            {
+                return Err(lookup::STORE_RESOURCE_INPUTS_UNPROVED);
+            }
+        }
+        let mut hits = matches(false);
+        if hits.peek().is_none() {
+            hits = matches(true);
+        }
+        let first = hits.next().ok_or(lookup::STORE_SPEC_UNMATCHED)?;
+        if hits.all(|other| first.same_program(other)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) }
     }
 
     /// Gives the index the recipe of a stored program: where each of its resources sits in the descriptor set.

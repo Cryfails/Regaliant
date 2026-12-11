@@ -487,22 +487,22 @@ fn prepare_with<const REPLAY: bool>(
     if !uses_special && wave.is_none() && quad.is_none() {
         return Ok(None);
     }
-    let raw = collision_input(wave) | collision_input(quad);
-    if REPLAY {
+    let native_range = REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32;
+    if native_range {
         let mut domain = Projection { fields: "SPI_SHADER_PGM_RSRC2_PS USER_SGPR[5:0], count clamped to 32; collision enables and user_base held", encodings: 64, applicable_bits: 0, pass_bits: 0 };
         for raw_count in 0..64 {
-            // ps_collision_sgprs places each enabled input after the user data.
+            // Mesa gfx103 gives five low count bits and one high bit. The native
+            // stage clamps every encoding to 32. With the enable bits held,
+            // ps_collision_sgprs places the same optional slots after that count.
             let shift = |slot: Option<u32>| slot.map(|r| r - u32::from(spec.user_sgprs) + u32::from(raw_count.min(32)));
-            collision_input_check(shift(wave), shift(quad), false, &mut Proofs::<true, _>(|row: Visit| {
+            let _ = require_collision_inputs(shift(wave), shift(quad), false, &mut Proofs::<true, _>(|row: Visit| {
                 domain.observe(raw_count, row.verdict.exact_result());
             }));
         }
         proofs.project(INPUT_RANGE, None, domain);
     }
-    let native_range = REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32;
-    if !collision_input_check(wave, quad, native_range, proofs) {
-        return Err(INPUT_UNAVAILABLE.into());
-    }
+    require_collision_inputs(wave, quad, native_range, proofs)?;
+    let raw = collision_input(wave) | collision_input(quad);
     if !uses_special {
         check_reads(code, raw, None, proofs)?;
         return Ok(None);
@@ -561,11 +561,14 @@ fn collision_input(reg: Option<u32>) -> u128 {
 }
 
 #[inline]
-fn collision_input_check<const REPLAY: bool>(
+fn require_collision_inputs<const REPLAY: bool>(
     wave: Option<u32>, quad: Option<u32>, native_range: bool,
     proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
-) -> bool {
-    if wave.is_none_or(|r| r < u32::from(OP_VCC_LO)) && quad.is_none_or(|r| r < u32::from(OP_VCC_LO)) {
+) -> R<()> {
+    if wave.is_some_and(|r| r >= u32::from(OP_VCC_LO)) || quad.is_some_and(|r| r >= u32::from(OP_VCC_LO)) {
+        proofs.decided(INPUT_RANGE, None, false);
+        Err(INPUT_UNAVAILABLE.into())
+    } else {
         if REPLAY && native_range {
             // All 64 raw count values clamp to at most 32 in the native
             // PS spec. After user data and the packed input word, the
@@ -579,10 +582,7 @@ fn collision_input_check<const REPLAY: bool>(
         } else {
             proofs.decided(INPUT_RANGE, None, true);
         }
-        true
-    } else {
-        proofs.decided(INPUT_RANGE, None, false);
-        false
+        Ok(())
     }
 }
 

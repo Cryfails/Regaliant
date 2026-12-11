@@ -1671,6 +1671,20 @@ impl DispatchHeader {
 /// its spec: the stored variant's is taken, and the device checks the descriptor against it).
 pub type DispatchSpecs = [Option<ResSpec>];
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WhatIfComputeInputError {
+    Absent(&'static str),
+    Refused(&'static str),
+}
+
+#[derive(Default)]
+pub struct WhatIfComputeResources {
+    pub specs: Vec<Option<ResSpec>>,
+    pub needs_addresses: bool,
+    /// Plain 2D images the native shader accesses through a one-layer array view.
+    pub arrayed_2d: Vec<usize>,
+}
+
 /// The native store has no compute form yet (lane F, after g181 merges): every lookup misses.
 pub struct NoComputeStore;
 
@@ -3024,10 +3038,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     }
                     Err(e) => return Err(e),
                 };
-                return Ok(match read_table(&guest, source, false)? {
-                    TableRead::Cpu(entries, _) => table_spec(&entries),
-                    TableRead::Device(_) => None,
-                });
+                return match read_table(&guest, source, OBSERVE)? {
+                    TableRead::Cpu(entries, _) => {
+                        let spec = table_spec(&entries);
+                        if OBSERVE && spec.is_none() {
+                            return Err(Why::new("image_table_no_entry"));
+                        }
+                        Ok(spec)
+                    }
+                    TableRead::Device(_) => Ok(None),
+                };
             }
             let mut w = [0u32; 8];
             let mut gpu = false;
@@ -4710,16 +4730,41 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
 
     fn what_if_compute_specs(
         &self, at: &At, program: u64, regs: &Regs, cx: &Ctx<'_>,
-    ) -> Result<(Vec<Option<ResSpec>>, bool), &'static str> {
+    ) -> Result<WhatIfComputeResources, WhatIfComputeInputError> {
+        use WhatIfComputeInputError::{Absent, Refused};
         let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
-        if (0..((rsrc2 >> 1) & 0x1f)).any(|i| !regs.proven(Space::Sh, REG_USER_DATA + i)) {
-            return Err("compute_store_user_sgprs_unproved");
+        let users = (rsrc2 >> 1) & 0x1f;
+        if users > MAX_USER_SGPRS {
+            return Err(Refused(refusal::USER_SGPR_OVER_16));
         }
+        if (0..users).any(|i| !regs.proven(Space::Sh, REG_USER_DATA + i)) {
+            return Err(Absent("compute_store_user_sgprs_unproved"));
+        }
+        let input_error = |why: Why| {
+            let name = intern_name(&why.hole);
+            match why.verdict {
+                refusal::PGM_UNREADABLE | refusal::DESC_NOT_PROVEN | refusal::DESC_UNRESOLVED
+                | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ | hole::ARENA_GAP
+                | "unknown:image_table_format:device_offer" => Absent(name),
+                _ => Refused(name),
+            }
+        };
         let arena = cx.io.arena;
         let analysed = self.observed_plan(arena, program, program_address(regs), rsrc2, tid_seeds(regs))
-            .map_err(|why| intern_name(&why.hole))?;
-        self.dispatch_specs_of::<true>(arena, cx.unrun.book(), at, regs, &analysed, false)
-            .map_err(|why| intern_name(&why.hole))
+            .map_err(input_error)?;
+        let (mut specs, needs_addresses) = self.dispatch_specs_of::<true>(arena, cx.unrun.book(), at, regs, &analysed, false)
+            .map_err(input_error)?;
+        let mut arrayed_2d = Vec::new();
+        for (i, (spec, res)) in specs.iter_mut().zip(&analysed.plan.resources).enumerate() {
+            match res.kind {
+                ResKind::Global => *spec = Some(ResSpec::Global),
+                ResKind::Sampler => *spec = Some(ResSpec::Sampler),
+                ResKind::Image if matches!(spec, Some(ResSpec::Image { dim: ImageDim::D2, .. }))
+                    && analysed.mimg.get(&i).is_some_and(|f| rdna::translate::array_view_of_2d(ImageDim::D2, f)) => arrayed_2d.push(i),
+                _ => {}
+            }
+        }
+        Ok(WhatIfComputeResources { specs, needs_addresses, arrayed_2d })
     }
 
     fn begin_frame(&mut self) {

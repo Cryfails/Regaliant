@@ -153,6 +153,16 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Observer<REPLAY, F> {
         }
     }
 
+    pub(crate) fn lod_offset_allocated(&mut self, operand: u64) {
+        if REPLAY {
+            let check = NativePredicate::all_structure(
+                true,
+                "native_lowering_reached_lod_feedback_for_an_admitted_image_table",
+                "table_offsets_keys_equal_distinct_image_tables_load_pcs; all_allocated_before_instruction_emission_and_never_removed",
+            ).at_branch(LOD_OFFSET);
+            (self.0)(Visit { site: LOD_OFFSET, operand: Some(operand), verdict: Verdict::Native(check) });
+        }
+    }
 }
 
 /// Run the native plan analysis, including its early refusals, with replay visits.

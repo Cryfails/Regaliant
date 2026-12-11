@@ -648,6 +648,44 @@ fn pops_shared_predicates_have_native_witnesses() {
 }
 
 #[test]
+fn pops_collision_slot_range_records_the_decisive_native_branches() {
+    use super::super::what_if::pops_checks::DecisionAudit;
+
+    let code = crate::decode_native_program(&[END]).unwrap();
+    let mut audit = DecisionAudit::default();
+    for wave64 in [false, true] {
+        for loads in [0, RSRC2_LOAD_COLLISION_WAVEID, RSRC2_LOAD_INTRAWAVE_COLLISION,
+            RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION] {
+            // With one slot the boundary is base + count + 1; with two it
+            // is base + count + 2. The entire Spec domain either lies below
+            // both boundaries, crosses one, or crosses both. With neither
+            // enable, this ordinary program does not reach the range check.
+            for sum in [0, OP_VCC_LO - 3, OP_VCC_LO - 2, OP_VCC_LO - 1, OP_VCC_LO, u16::MAX] {
+                for base in [0, sum / 2, sum] {
+                    let spec = Spec { wave64, ..spec(sum - base, base, loads, true) };
+                    let fits = match loads.count_ones() {
+                        0 => true,
+                        n => u32::from(sum) + n < u32::from(OP_VCC_LO),
+                    };
+                    assert_eq!(prepare(&code, &spec).err().as_deref(), (!fits).then_some(INPUT_UNAVAILABLE));
+                    let mut reached = 0;
+                    assert_eq!(observe_prepare(&code, &spec, |row| {
+                        if row.site == INPUT_RANGE && let Verdict::Native(check) = row.verdict {
+                            assert_eq!(check.branch_id(), Some(INPUT_RANGE.id));
+                            assert_eq!(check.passed(), fits);
+                            reached += 1;
+                            audit.visit(row);
+                        }
+                    }), fits.then_some(0));
+                    assert_eq!(reached, usize::from(loads != 0));
+                }
+            }
+        }
+    }
+    audit.require_both(&[INPUT_RANGE]);
+}
+
+#[test]
 fn pops_one_sided_protocol_domain_has_native_witnesses() {
     let loads = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
     let check = |words: &[u32], spec: &Spec, expected: &[&Site]| {
@@ -791,6 +829,11 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
                     let fit = native(&rows, INPUT_RANGE);
                     assert!(fit.uniform_domain() && fit.passed());
                     assert_eq!(fit.branch_id(), Some(INPUT_RANGE.id));
+                    assert!(rows.iter().any(|row| row.site == INPUT_RANGE && matches!(
+                        row.verdict, Verdict::Projected(Projection {
+                            encodings: 64, applicable_bits: u64::MAX, pass_bits: u64::MAX, ..
+                        })
+                    )));
                     assert_eq!(native(&rows, NON_FRAGMENT).passed(), stage == Stage::Fragment);
                 }
             }

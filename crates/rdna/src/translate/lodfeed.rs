@@ -421,11 +421,13 @@ pub(super) fn table_admitted<const REPLAY: bool>(
     }
 }
 
-/// A declared table load PC has precisely one offset variable. The translator
-/// assigns it for every distinct PC in image_tables before emitting the first
-/// instruction and never removes an entry. The two outcomes below distinguish
-/// map membership only. MIMG opcode, SMEM origin, and Buffer/Global resources
-/// do not change the lookup. A V# operand of MUBUF/MTBUF cannot select a T# table.
+/// `translate_with_checks` allocates a SPIR-V variable for every distinct value
+/// in `image_tables` before emitting any instruction. Neither map changes after
+/// allocation. `image_info` requests an offset only for a PC from `image_tables`.
+/// Thus every reaching MIMG operand has an allocated variable, for either SMEM
+/// origin, regardless of the PC value or whether several operands share it.
+/// Plain images have no offset lookup. A written table is refused separately by
+/// `table_admitted`. The runtime index into the table has its own bounds check.
 #[inline]
 fn table_offset<const REPLAY: bool>(
     offsets: &crate::HashMap<u32, Word>, ins: &Inst, pc: u32,
@@ -435,7 +437,7 @@ fn table_offset<const REPLAY: bool>(
     match offsets.get(&pc) {
         Some(&offset) => {
             if REPLAY {
-                observer.decided(LOD_OFFSET, operand(), true);
+                observer.lod_offset_allocated(operand());
             }
             Ok(offset)
         }
@@ -1116,7 +1118,7 @@ mod tests {
 
         // A global S_LOAD and a V# S_BUFFER_LOAD both establish a table PC.
         // Sample the first PC twice, and independently sample a second PC.
-        // A plain T# has no table PC. No instruction removes an allocated PC.
+        // These cover shared and distinct allocations; no instruction removes one.
         for scalar_buffer in [false, true] {
             for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
                 for form in [
@@ -1173,7 +1175,8 @@ mod tests {
                     assert_eq!(rows.iter().filter_map(|row| row.operand).collect::<Vec<_>>(), expected, "{stage:?} {form}");
                     for row in rows {
                         let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
-                        assert!(check.passed());
+                        assert!(check.passed() && check.uniform_domain());
+                        assert!(check.program_structure().is_some());
                         assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
                     }
                     spec.lod_stats = false;
@@ -1184,10 +1187,24 @@ mod tests {
                 }
             }
         }
+
+        let code = crate::decode_native_program(&program("image_load")).unwrap();
+        let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+        assert!(plan.errors.is_empty() && plan.resources.iter().all(|r| r.kind != ResKind::ImageTable));
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 32;
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.lod_stats = true;
+        spec.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }];
+        let observed = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+            assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
+        }).unwrap();
+        assert_eq!(observed.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
     }
 
     #[test]
-    fn table_offset_and_admission_witnesses_cover_stores_and_atomics() {
+    fn image_table_admission_distinguishes_table_writes_and_other_writes() {
         use super::super::what_if::{Verdict, pops_checks::{self, DecisionAudit}};
         use crate::tables::MUBUF;
 
@@ -1205,7 +1222,6 @@ mod tests {
                 let buffer = name.starts_with("buffer");
                 let class = if name.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
                 let mut table_audit = DecisionAudit::default();
-                let mut offset_audit = DecisionAudit::default();
                 for aliases_table in [false, true] {
                     if buffer && aliases_table {
                         continue; // MUBUF has no T# operand.
@@ -1247,14 +1263,19 @@ mod tests {
                         ResKind::Global => ResSpec::Global,
                         ResKind::Sampler => ResSpec::Sampler,
                     }).collect();
+                    let mut offset_visits = 0;
                     let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
                         if row.site == LOD_OFFSET {
                             assert!(!aliases_table, "{name}: refused before offset allocation");
                             assert_eq!(row.operand, Some((16u64 << 32) | 8));
-                            offset_audit.visit(row);
+                            let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
+                            assert!(check.passed() && check.uniform_domain());
+                            assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
+                            offset_visits += 1;
                         }
                         table_audit.visit(row);
                     });
+                    assert_eq!(offset_visits, usize::from(!aliases_table), "{name}");
                     let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false);
                     if aliases_table {
                         let error = out.err().expect("written table refused");
@@ -1268,16 +1289,6 @@ mod tests {
                         if !buffer && class == NumClass::Float {
                             assert_eq!(count(&module, Op::ImageWrite), 1);
                         }
-                        // A different PC being present cannot satisfy the
-                        // actual lookup. This tests the defensive branch on a
-                        // broken map, which translation cannot construct.
-                        let offsets = [(0, 1)].into_iter().collect();
-                        let read = code.iter().find(|ins| ins.pc == 16).unwrap();
-                        let mut observer = Observer::<true, _>(|row: Visit| {
-                            assert_eq!(row.verdict.exact_result(), Some(false));
-                            offset_audit.visit(row);
-                        });
-                        assert!(table_offset(&offsets, read, 8, &mut observer).unwrap_err().ends_with("not translated"));
                     }
                     spec.lod_stats = false;
                     let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
@@ -1285,7 +1296,6 @@ mod tests {
                     });
                     assert_eq!(plain.is_err(), aliases_table);
                 }
-                offset_audit.require_both(&[LOD_OFFSET]);
                 if !buffer {
                     table_audit.require_both(&[LOD_TABLE_WRITES]);
                 }

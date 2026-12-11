@@ -42,7 +42,7 @@ pub(super) fn conditional(mut row: Visit, premise: &'static str) -> Visit {
         }
         row.verdict = Verdict::NativeEmission(NativeEmission(mode, premises, decision));
     }
-    row
+    shadow_visit(row)
 }
 
 pub(super) fn after_refusal(
@@ -110,7 +110,7 @@ fn independent(
         if let Verdict::NativeEmission(evidence) = row.verdict {
             decided.insert(evidence.decision().predicate);
         }
-        visit(row);
+        visit(shadow_visit(row));
     };
     let missing = match (inputs.plan, inputs.spec, frame, inputs.prefix_only) {
         (_, _, _, true) => Some("native_instruction_stream_refused"),
@@ -431,16 +431,21 @@ fn stage_rules(code: &[Inst], inputs: &EmissionInputs<'_>, hook: &mut impl Emiss
         if spec.batched {
             BATCH_INPUT.accepts(0, batch_input_ok(spec), hook);
         }
-        let exports = code.iter().any(|i| {
-            i.enc == Enc::Exp
-                && i.exp_target() == 8
-                && if i.exp_compr() {
-                    mem::packed_export_enable_supported(i.exp_en()) && i.exp_en() & 3 != 0
-                } else {
-                    i.exp_en() & 3 != 0
-                }
-        });
-        EARLY_DEPTH.accepts(0, early_depth_ok(spec, exports), hook);
+        // The production consumer reads the builder's depth/stencil outputs
+        // and dropped stencil flag. Without that builder result the only
+        // partition it distinguishes is whether their disjunction is true.
+        // An EXP encoding alone cannot prove that the builder wrote an output.
+        if spec.tests_declare == translate::TestsDeclare::Nothing {
+            EARLY_DEPTH.accepts(0, early_depth_ok(spec, false), hook);
+        } else {
+            for (exports, proof) in [
+                (false, "the builder produces no depth, stencil or dropped stencil output"),
+                (true, "the builder produces a depth, stencil or dropped stencil output"),
+            ] {
+                EARLY_DEPTH.accepts(0, early_depth_ok(spec, exports),
+                    &mut ReportEmission(|row| hook.visit(conditional(row, proof))));
+            }
+        }
     }
     if let Some(plan) = inputs.plan {
         let ring = translate::emission_ring_writes(plan, spec);

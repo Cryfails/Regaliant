@@ -1444,6 +1444,48 @@ mod seam_consumer {
     }
 
     #[test]
+    fn replay_compute_keeps_gpu_written_tsharp_words_as_native_chains() {
+        use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+        use super::super::resolve::{Chain, Op, Src};
+        let mut t = rig(vec![]);
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Sh, REG_RSRC2, 4);
+        regs.set(Space::Sh, REG_USER_DATA, TABLE as u32);
+        regs.set(Space::Sh, REG_USER_DATA + 1, (TABLE >> 32) as u32);
+        let words = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        put(&mut t.arena.bytes, TABLE, &words);
+        let image = replay_resource(ResKind::Image, (0..8)
+            .map(|i| Prov::Mem(Ptr::User(0), 4 * i)).collect());
+        let plan = Plan { resources: vec![image], ..Plan::default() };
+        let cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let known = image_spec(&crate::gpu::desc::Tsharp::decode(&words)).unwrap();
+        assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan), [ReplayResourceSpec::Known(known)]);
+        struct WithWriter<'a>(&'a OneRun);
+        impl Arena for WithWriter<'_> {
+            fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+                self.0.locate(range)
+            }
+            fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                self.0.read(range, out)
+            }
+            fn save_hole(&self, range: GuestRange) -> Option<&str> {
+                self.0.save_hole(range)
+            }
+            fn gpu_written(&self, range: GuestRange) -> bool {
+                range.base < TABLE + 16 && range.base + range.len > TABLE + 12
+            }
+        }
+        let arena = WithWriter(&t.arena);
+        let cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let mut sources = words.map(Src::Known);
+        sources[3] = Src::Chain(Chain { base: TABLE, ops: vec![Op::Deref32(12)] });
+        assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan),
+            [ReplayResourceSpec::Device(vec![Ok(sources)])]);
+    }
+
+    #[test]
     fn replay_compute_table_uses_its_first_captured_entry_and_names_an_unrun_writer() {
         use rdna::analysis::{Plan, Prov, ResKind};
         use ReplayResourceSpec::{Known, Missing};

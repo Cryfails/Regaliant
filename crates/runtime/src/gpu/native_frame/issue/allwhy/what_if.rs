@@ -152,6 +152,7 @@ pub(crate) enum Outcome {
     RdnaMasked(rdna::translate::what_if::Masked),
     RdnaBounded(rdna::translate::what_if::Bounded),
     RdnaEmission(rdna::translate::what_if::NativeEmission),
+    DescriptorClasses { passed: u128, failed: u128 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
@@ -576,6 +577,10 @@ impl Scope {
         let cost = self.private_shader_cost;
         let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} bytes={} elapsed_us={}",
             cost.jobs, cost.submits, cost.jobs, cost.bytes, cost.elapsed_us);
+        if cost.descriptor_batches != 0 {
+            let _ = writeln!(text, "descriptor_snapshot_cost dispatches={} rows={} allocation_bytes={} additional_submits=0",
+                cost.descriptor_batches, cost.descriptor_rows, cost.descriptor_allocation);
+        }
         totals.frames += 1;
         totals.classified += classified;
         totals.unresolved += unresolved;
@@ -649,6 +654,10 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::RdnaMasked(domain) => wiftrans_rdna::describe_masked(domain, reason),
         Outcome::RdnaBounded(domain) => wiftrans_rdna::describe_bounded(domain, reason),
         Outcome::RdnaEmission(proof) => wiftrans_rdna::describe_emission(proof, reason),
+        Outcome::DescriptorClasses { passed, failed } => {
+            let label = if failed == 0 { "PASSES-FOR-ALL" } else if passed == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={label} domain=compute_descriptor_specializations pass={passed} fail={failed} coverage=covering_partition proof={reason}")
+        }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
@@ -680,6 +689,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::RdnaMasked(domain) => wiftrans_rdna::masked_category(domain, conditional),
         Outcome::RdnaBounded(domain) if domain.pass_through < domain.max => Some(4),
         Outcome::RdnaEmission(proof) => wiftrans_rdna::emission_category(proof, conditional),
+        Outcome::DescriptorClasses { passed: 0, .. } => Some(if conditional { 2 } else { 1 }),
+        Outcome::DescriptorClasses { failed, .. } if failed != 0 => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
         Outcome::ProbeObserved => Some(8),

@@ -28,6 +28,10 @@ impl Witnesses {
             self.invalid.insert((row.site.id, self.fixture));
             return;
         };
+        let decision = checked.decision();
+        let Some(production_pass) = decision.production_pass() else {
+            return;
+        };
         let pass = match checked.mode() {
             NativeEmissionMode::AssumeProof { pass, proof, .. } => {
                 assert!(!proof.is_empty());
@@ -42,14 +46,22 @@ impl Witnesses {
                 actual_pass
             }
         };
-        assert_eq!(
-            checked.decision(),
-            NativeDecision {
-                predicate: row.site.id,
-                pass
-            }
-        );
-        *self.by_site.entry(row.site.id).or_default() |= if pass { 1 } else { 2 };
+        if decision.predicate != row.site.id || production_pass != pass {
+            self.invalid.insert((row.site.id, self.fixture));
+            return;
+        }
+        *self.by_site.entry(decision.predicate).or_default() |= if production_pass { 1 } else { 2 };
+    }
+
+    fn missing(&self, expected: BTreeSet<&'static str>) -> Vec<(&'static str, &'static str)> {
+        expected.into_iter()
+            .filter_map(|id| match self.by_site.get(id) {
+                Some(3) => None,
+                Some(1) => Some((id, "fail")),
+                Some(2) => Some((id, "pass")),
+                _ => Some((id, "pass and fail")),
+            })
+            .collect()
     }
 }
 
@@ -159,6 +171,16 @@ fn translation_fixtures(found: &mut Witnesses) {
     spec.gpu_res = 1;
     compare_translation(&global, &resources, &spec, false, found);
     spec.gpu_res = 0;
+    spec.bindless = true;
+    spec.addresses = false;
+    compare_translation(&global, &resources, &spec, false, found);
+    spec.addresses = true;
+    spec.batched = true;
+    let mut unbounded = resources.clone();
+    unbounded.resources[0].proven_extent = None;
+    compare_translation(&global, &unbounded, &spec, false, found);
+    spec.bindless = false;
+    spec.batched = false;
     for segment in [0, 1, 2, 3] {
         let load = 0xdc30_000c | segment << 14;
         let code = crate::decode_program(&[
@@ -738,20 +760,42 @@ fn emission_witness_audit() {
     translation_fixtures(&mut found);
     emitter_fixtures(&mut found);
     append_fixtures(&mut found);
-    let missing: Vec<_> = expected
-        .into_iter()
-        .filter_map(|id| match found.by_site.get(id) {
-            Some(3) => None,
-            Some(1) => Some((id, "fail")),
-            Some(2) => Some((id, "pass")),
-            _ => Some((id, "pass and fail")),
-        })
-        .collect();
+    let missing = found.missing(expected);
     assert!(
         missing.is_empty() && found.invalid.is_empty(),
         "missing native emission witnesses {missing:#?}; unmarked witnesses {:#?}",
         found.invalid
     );
+}
+
+#[test]
+fn shadow_only_early_depth_witness_fails_the_production_audit() {
+    let code = decode(&[0xf800_0081, 0, END]);
+    let mut spec = ps_spec(&[]);
+    spec.tests_declare = TestsDeclare::EarlyFragmentTests;
+    let mut found = Witnesses::default();
+    let mut shadow_branches = BTreeSet::new();
+    emission_inputs(&code, EmissionInputs {
+        stage: spec.stage, plan: None, spec: Some(&spec), wave64: None, local: None,
+        pops_memory_model: false, prefix_only: false, spec_assumption: None,
+    }, |row| {
+        if row.site == &EARLY_DEPTH.site && let Verdict::NativeEmission(check) = row.verdict {
+            assert!(!check.decision().is_production());
+            assert!(check.prerequisites()[0].is_some());
+            shadow_branches.insert(check.decision().pass);
+        }
+        found.see(row);
+    });
+    assert_eq!(shadow_branches, [false, true].into_iter().collect());
+    let expected = BTreeSet::from([EARLY_DEPTH.site.id]);
+    assert_eq!(found.missing(expected.clone()), [(EARLY_DEPTH.site.id, "pass and fail")]);
+
+    let plan = plan(&code, &spec);
+    compare_translation(&code, &plan, &spec, false, &mut found);
+    assert_eq!(found.missing(expected.clone()), [(EARLY_DEPTH.site.id, "pass")]);
+    spec.tests_declare = TestsDeclare::Nothing;
+    compare_translation(&code, &plan, &spec, false, &mut found);
+    assert!(found.missing(expected).is_empty());
 }
 
 #[test]
@@ -1111,7 +1155,7 @@ fn shadow_fixed_binding_reaches_both_deciding_branches_behind_preflight() {
         assert!(rows.iter().any(|row| {
             row.site == &FIXED_BINDINGS.site
                 && matches!(row.verdict, Verdict::NativeEmission(proof)
-                    if proof.decision() == (NativeDecision { predicate: FIXED_BINDINGS.site.id, pass: addresses })
+                    if proof.decision() == NativeDecision::new(FIXED_BINDINGS.site.id, addresses, true)
                     && proof.prerequisites().contains(&Some(shadow::AFTER_REFUSAL)))
         }), "{addresses}: {rows:?}");
     }
@@ -1142,7 +1186,7 @@ fn shadow_restarts_past_a_refused_instruction_and_uses_native_hoist_state() {
         assert!(
             rows.iter()
                 .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
-            if proof.decision() == (NativeDecision { predicate: rule.site.id, pass: true }))),
+            if proof.decision().predicate == rule.site.id && proof.decision().pass)),
             "{}: {rows:?}",
             rule.site.id
         );
@@ -1150,7 +1194,7 @@ fn shadow_restarts_past_a_refused_instruction_and_uses_native_hoist_state() {
     assert!(
         rows.iter()
             .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
-        if proof.decision() == (NativeDecision { predicate: SGPR_ENTRY_OFFSET.site.id, pass: true })
+        if proof.decision() == NativeDecision::new(SGPR_ENTRY_OFFSET.site.id, true, true)
         && proof.prerequisites().contains(&Some(shadow::AFTER_REFUSAL))))
     );
 
@@ -1189,7 +1233,7 @@ fn shadow_writer_partitions_visit_the_same_fixed_and_subgroup_predicates() {
             assert!(
                 rows.iter()
                     .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
-                if proof.decision() == (NativeDecision { predicate: rule.site.id, pass })
+                if proof.decision() == NativeDecision::new(rule.site.id, pass, true)
                 && proof.prerequisites()[0].is_some())),
                 "{} {pass}: {rows:?}",
                 rule.site.id
@@ -1207,7 +1251,7 @@ fn shadow_writer_partitions_visit_the_same_fixed_and_subgroup_predicates() {
                 unproven && uses_subgroup
             );
             assert!(matches!(direct[0].verdict, Verdict::NativeEmission(proof)
-                if proof.decision() == (NativeDecision { predicate: PARTIAL_SUBGROUP.site.id, pass: !(unproven && uses_subgroup) })
+                if proof.decision() == NativeDecision::new(PARTIAL_SUBGROUP.site.id, !(unproven && uses_subgroup), false)
                 && proof.prerequisites()[0].is_none()));
         }
     }

@@ -39,6 +39,40 @@ pub struct NativeEmission(
 pub struct NativeDecision {
     pub predicate: &'static str,
     pub pass: bool,
+    branch: DecisionBranch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DecisionBranch {
+    ProductionPass,
+    ProductionFail,
+    ShadowPass,
+    ShadowFail,
+}
+
+impl NativeDecision {
+    fn new(predicate: &'static str, pass: bool, shadow: bool) -> Self {
+        let branch = match (shadow, pass) {
+            (false, true) => DecisionBranch::ProductionPass,
+            (false, false) => DecisionBranch::ProductionFail,
+            (true, true) => DecisionBranch::ShadowPass,
+            (true, false) => DecisionBranch::ShadowFail,
+        };
+        Self { predicate, pass, branch }
+    }
+
+    pub fn is_production(self) -> bool {
+        self.production_pass().is_some()
+    }
+
+    /// A production branch ID and its independently recorded result must agree.
+    pub fn production_pass(self) -> Option<bool> {
+        match self.branch {
+            DecisionBranch::ProductionPass if self.pass => Some(true),
+            DecisionBranch::ProductionFail if !self.pass => Some(false),
+            _ => None,
+        }
+    }
 }
 
 impl NativeEmission {
@@ -53,6 +87,18 @@ impl NativeEmission {
     pub fn decision(self) -> NativeDecision {
         self.2
     }
+
+    fn shadowed(mut self) -> Self {
+        self.2 = NativeDecision::new(self.2.predicate, self.2.pass, true);
+        self
+    }
+}
+
+fn shadow_visit(mut row: Visit) -> Visit {
+    if let Verdict::NativeEmission(check) = row.verdict {
+        row.verdict = Verdict::NativeEmission(check.shadowed());
+    }
+    row
 }
 
 /// Statically select emission instrumentation at the translation entry point.
@@ -128,7 +174,7 @@ impl Proof {
         hook: &mut H,
     ) -> bool {
         if H::ACTIVE {
-            let _ = self.require(operand, pass.then_some(()), &mut |row| hook.visit(row));
+            let _ = self.require(operand, pass.then_some(()), hook);
         }
         pass
     }
@@ -141,7 +187,7 @@ impl Proof {
         hook: &mut H,
     ) -> Result<T, &'static str> {
         if H::ACTIVE {
-            self.require(operand, value, &mut |row| hook.visit(row))
+            self.require(operand, value, hook)
         } else {
             value.ok_or(self.site.refusal)
         }
@@ -150,26 +196,26 @@ impl Proof {
     /// The strict instantiation supplies an empty callback. It takes the same
     /// value or named error and needs no report state or runtime mode test.
     #[inline(always)]
-    pub(in crate::translate) fn require<T>(
+    fn require<T>(
         &'static self,
         operand: u32,
         value: Option<T>,
-        visit: &mut impl FnMut(Visit),
+        hook: &mut impl EmissionHook,
     ) -> Result<T, &'static str> {
         match value {
             Some(value) => {
-                self.decision(operand, true, visit);
+                self.decision(operand, true, hook);
                 Ok(value)
             }
             None => {
-                self.decision(operand, false, visit);
+                self.decision(operand, false, hook);
                 Err(self.site.refusal)
             }
         }
     }
 
-    fn decision(&'static self, operand: u32, pass: bool, visit: &mut impl FnMut(Visit)) {
-        visit(Visit {
+    fn decision<H: EmissionHook>(&'static self, operand: u32, pass: bool, hook: &mut H) {
+        hook.visit(Visit {
             site: &self.site,
             operand: Some(u64::from(operand)),
             verdict: Verdict::NativeEmission(NativeEmission(
@@ -179,10 +225,7 @@ impl Proof {
                     advisory: self.advisory,
                 },
                 [None; 4],
-                NativeDecision {
-                    predicate: self.site.id,
-                    pass,
-                },
+                NativeDecision::new(self.site.id, pass, H::SHADOW),
             )),
         });
     }
@@ -897,12 +940,12 @@ impl Field {
         pass.then_some(()).ok_or(self.site.refusal)
     }
 
-    fn report(
+    fn report<H: EmissionHook>(
         &'static self,
         operand: u32,
         pass: bool,
         domain: Projection,
-        hook: &mut impl EmissionHook,
+        hook: &mut H,
     ) {
         hook.visit(Visit {
             site: &self.site,
@@ -913,10 +956,7 @@ impl Field {
                     domain,
                 },
                 [None; 4],
-                NativeDecision {
-                    predicate: self.site.id,
-                    pass,
-                },
+                NativeDecision::new(self.site.id, pass, H::SHADOW),
             )),
         });
     }
@@ -1488,7 +1528,7 @@ pub fn append_proofs(
     stage: Stage,
     wave64: bool,
     local: [u32; 3],
-    visit: impl FnMut(Visit),
+    mut visit: impl FnMut(Visit),
 ) {
     if stage != Stage::Compute || translate::has_append(code) {
         let _ = translate::subgroup_append_proof(
@@ -1496,16 +1536,16 @@ pub fn append_proofs(
             stage,
             wave64,
             local,
-            &mut ReportEmission(visit),
+            &mut ReportEmission(|row| visit(shadow_visit(row))),
         );
     }
 }
 
 /// Evaluate the FLAT family even when a missing resource cannot produce a
 /// complete translation. No address or resource operands enter SEG's check.
-pub fn memory_segment(ins: &Inst, visit: impl FnMut(Visit)) {
+pub fn memory_segment(ins: &Inst, mut visit: impl FnMut(Visit)) {
     if matches!(ins.enc, Enc::Flat | Enc::Scratch | Enc::Global) {
-        let _ = flat_segment(ins, &mut ReportEmission(visit));
+        let _ = flat_segment(ins, &mut ReportEmission(|row| visit(shadow_visit(row))));
     }
 }
 

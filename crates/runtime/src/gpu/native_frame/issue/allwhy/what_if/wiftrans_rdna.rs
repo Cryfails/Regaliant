@@ -60,15 +60,16 @@ pub(crate) fn translate_emission(
 pub(super) fn describe_emission(check: NativeEmission, reason: &str) -> String {
     let decision = check.decision();
     let branch = if decision.pass { "pass" } else { "fail" };
+    let kind = if decision.is_production() { "native" } else { "shadow" };
     match check.mode() {
         NativeEmissionMode::AssumeProof { pass, proof, advisory } => {
             let result = if pass { "PASS" } else { "FAIL" };
             let prerequisite: String = check.prerequisites().into_iter().flatten().map(|p| format!(" prerequisite={p:?}")).collect();
-            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native branch={}:{branch} advisory={advisory}{prerequisite} reason={reason}", decision.predicate)
+            format!("mode=ASSUMED({proof:?}) outcome={result} predicate={kind} branch={}:{branch} advisory={advisory}{prerequisite} reason={reason}", decision.predicate)
         }
         NativeEmissionMode::Encodings { actual_pass, domain } => {
             let result = describe_projection(domain, reason);
-            format!("{result} predicate=native branch={}:{branch} actual_pass={actual_pass}", decision.predicate)
+            format!("{result} predicate={kind} branch={}:{branch} actual_pass={actual_pass}", decision.predicate)
         }
     }
 }
@@ -94,6 +95,15 @@ struct Program {
     pops_instructions: [Option<Arc<[Visit]>>; 2],
     pops: Vec<(Spec, Arc<[Visit]>)>,
     emission: Vec<(EmissionCacheKey, Arc<[Visit]>)>,
+    image_classes: Vec<(DescriptorClassKey, (u128, u128))>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DescriptorClassKey {
+    spec: Spec,
+    plan_key: Option<(u16, rdna::analysis::Seeds)>,
+    resources: Vec<Vec<rdna::translate::ResSpec>>,
+    pops_memory_model: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -134,6 +144,7 @@ impl Programs {
             pops_instructions: [None, None],
             pops: Vec::new(),
             emission: Vec::new(),
+            image_classes: Vec::new(),
         });
         entries.last_mut().unwrap()
     }
@@ -190,6 +201,65 @@ fn cached_emission(
         rows
     };
     emission(scope, at, part, &rows);
+}
+
+/// The entire product is needed: a native refusal in one resource can hide
+/// another resource's deciding branch. Only the original builder's result
+/// classifies a case. The independently evaluated shadow traces have no vote.
+pub(super) fn compute_descriptor_classes(
+    scope: &mut Scope,
+    words: &[u32],
+    code: &[rdna::Inst],
+    plan: &rdna::analysis::Plan,
+    plan_key: Option<(u16, rdna::analysis::Seeds)>,
+    mut spec: Spec,
+    resources: &[Vec<rdna::translate::ResSpec>],
+    pops_memory_model: bool,
+) -> (u128, u128) {
+    let program = scope.rdna_programs.program(words);
+    if let Some((_, result)) = program.image_classes.iter().find(|(key, _)| {
+        key.spec == spec && key.plan_key == plan_key && key.resources == resources
+            && key.pops_memory_model == pops_memory_model
+    }) {
+        return *result;
+    }
+    let key = DescriptorClassKey { spec: spec.clone(), plan_key, resources: resources.to_vec(), pops_memory_model };
+    let modes = crate::gpu::offer_modes::current();
+    let stage = ash::vk::ShaderStageFlags::COMPUTE;
+    let mut choices = vec![0; resources.len()];
+    spec.resources = resources.iter().map(|domain| domain[0]).collect();
+    let mut passing = 0u128;
+    let mut failing = 0u128;
+    loop {
+        let result = rdna::translate::translate_for_stage(
+            code, plan, &spec, modes.frame(stage), modes.stage_lanes(stage), pops_memory_model,
+        );
+        if result.is_ok() {
+            passing = passing.saturating_add(1);
+        } else {
+            failing = failing.saturating_add(1);
+        }
+        // Mixed-radix successor. Changing one slot at a time avoids building
+        // the Cartesian product or retaining any of its private SPIR-V.
+        let mut next = false;
+        for ((index, domain), slot) in choices.iter_mut().zip(resources).zip(&mut spec.resources) {
+            *index += 1;
+            next = *index < domain.len();
+            if !next {
+                *index = 0;
+            }
+            *slot = domain[*index];
+            if next {
+                break;
+            }
+        }
+        if !next {
+            break;
+        }
+    }
+    let result = (passing, failing);
+    program.image_classes.push((key, result));
+    result
 }
 
 pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {

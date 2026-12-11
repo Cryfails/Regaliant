@@ -3918,14 +3918,21 @@ impl K {
 /// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
-    build_desc_resolve::<false>().expect("descriptor resolver kernel")
+    build_desc_resolve::<false, false>().expect("descriptor resolver kernel")
 }
 
 /// Replay-only output. The extra address is in the host-written batch header.
 pub const RESOLVE_PICTURE_HEADER_DWORDS: u32 = 6;
 
 pub fn desc_resolve_pictures() -> Vec<u32> {
-    build_desc_resolve::<true>().expect("descriptor resolver picture kernel")
+    build_desc_resolve::<true, false>().expect("descriptor resolver picture kernel")
+}
+
+/// WhatIf's command-time descriptor snapshot. It uses the native chain
+/// evaluator with the supplied proved run table, and writes only private
+/// raw words and a status marker. It has no binding-key or refusal-ring use.
+pub fn desc_resolve_probe() -> Vec<u32> {
+    build_desc_resolve::<false, true>().expect("descriptor readback kernel")
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4128,7 +4135,7 @@ fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
     Ok(())
 }
 
-fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
+fn build_desc_resolve<const PICTURES: bool, const PROBE: bool>() -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -4417,6 +4424,46 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
         append_resolve_entry(&mut k, ring, [ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]])?;
         k.b.ret()?;
         k.b.end_function()?;
+    }
+
+    if PROBE {
+        let fty = k.b.type_function(void, []);
+        let f = k.b.begin_function(void, None, FunctionControl::NONE, fty)?;
+        k.b.begin_block(None)?;
+        let g = k.b.load(v3, None, gid_v, None, [])?;
+        let gx = k.b.composite_extract(u32t, None, g, [0])?;
+        let (lo, hi) = (k.pc(0)?, k.pc(1)?);
+        let header = k.join(lo, hi)?;
+        let count = k.ld_at(header, 12)?;
+        let inside = k.b.u_less_than(k.bool_, None, gx, count)?;
+        k.if_(inside, |k| {
+            let jobs = k.at(header, u64::from(RESOLVE_HEADER_DWORDS) * 4)?;
+            let gx = k.b.u_convert(k.u64t, None, gx)?;
+            let stride = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
+            let off = k.b.i_mul(k.u64t, None, gx, stride)?;
+            let job = k.b.i_add(k.u64t, None, jobs, off)?;
+            let (lo, hi) = (k.ld_at(job, 8)?, k.ld_at(job, 12)?);
+            let dst = k.join(lo, hi)?;
+            let zero = k.c(0);
+            k.put32(k.g_fail, zero)?;
+            for i in 0..8u64 {
+                let rec = k.at(job, 4 * (u64::from(RESOLVE_WORDS_AT) + i * u64::from(RESOLVE_WORD_DWORDS)))?;
+                let bits = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
+                let bits = k.lo(bits)?;
+                let word = k.at(dst, 4 * (i + 1))?;
+                k.st(word, bits)?;
+            }
+            let failure = k.get32(k.g_fail)?;
+            let ok = k.eq(failure, zero)?;
+            let ready = k.c(1);
+            let status = k.b.select(k.u32t, None, ok, ready, failure)?;
+            k.st(dst, status)
+        })?;
+        k.b.ret()?;
+        k.b.end_function()?;
+        k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
+        k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
+        return Ok(finish(k.b));
     }
 
     // ---- lookup(purpose) -> u64: the key table entry of the words in g_w and the purpose (0: none).

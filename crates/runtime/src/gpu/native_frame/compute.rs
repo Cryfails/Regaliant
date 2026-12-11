@@ -2268,17 +2268,22 @@ pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
     Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: image_num_class(t.format).ok()?, depth: false })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplayResourceSpec {
     Known(ResSpec),
     Missing(&'static str),
     Refused(&'static str),
+    // The native descriptor walk proved the sources. WhatIf takes their
+    // command-time value before the canonical dispatch can overwrite them.
+    Device(Vec<Result<[Src; 8], &'static str>>),
+    Unavailable(&'static str),
+    EmptyTable,
 }
 
 fn replay_resource_specs(
     guest: &super::guest::GuestReader<'_, true>, plan: &Plan, user: &[u32], known: u32, code_base: u64,
 ) -> Vec<ReplayResourceSpec> {
-    use ReplayResourceSpec::{Known, Missing, Refused};
+    use ReplayResourceSpec::{Device, EmptyTable, Known, Missing, Refused};
     use std::borrow::Cow;
 
     // A missing SGPR cannot contribute a table's source or an independent
@@ -2307,27 +2312,115 @@ fn replay_resource_specs(
             if res.dwords.len() != 8 {
                 return Missing("compute_image_descriptor_extent_unproved");
             }
-            match dispatch_descriptor(guest, res, user, code_base) {
-                Ok(Some(words)) => image_spec(&Tsharp::decode(&words)).map_or_else(Refused, Known),
-                Ok(None) => Missing(refusal::DESC_GPU_WRITTEN_LOAD),
-                Err(why) => Missing(why.verdict),
+            let mut sources = [const { Src::Known(0) }; 8];
+            for (source, prov) in sources.iter_mut().zip(&res.dwords) {
+                match guest.chain_prov(prov, user, code_base) {
+                    Ok(value) => *source = value.src(),
+                    Err(why) => return Missing(why.verdict),
+                }
             }
+            replay_image_words(&sources)
+                .map_or_else(|| Device(vec![Ok(sources)]), |words| {
+                    image_spec(&Tsharp::decode(&words)).map_or_else(Refused, Known)
+                })
         }
         ResKind::ImageTable => {
             let source = prove_table_source::<true, ()>(guest, &readable, i, &bindings, user, code_base);
-            match source.and_then(|source| read_table(guest, source, false)) {
-                Ok(TableRead::Device(_)) => Missing(refusal::DESC_GPU_WRITTEN_LOAD),
+            let source = match source {
+                Ok(source) => source,
+                Err(why) => return Missing(why.verdict),
+            };
+            if source.device_owned(guest) {
+                return replay_device_table(guest, &source);
+            }
+            match read_table(guest, source, false) {
+                Ok(TableRead::Device(_)) => unreachable!("checked descriptor table ownership"),
                 Ok(TableRead::Cpu(entries, unread)) => {
                     let first = entries.iter().position(Option::is_some).unwrap_or(entries.len());
                     if let Some(&(_, why)) = unread.iter().find(|&&(slot, _)| (slot as usize) < first) {
                         return Missing(why);
                     }
-                    table_spec(&entries).map_or(Missing("compute_image_table_no_specializing_entry"), Known)
+                    table_spec(&entries).map_or(EmptyTable, Known)
                 }
                 Err(why) => Missing(why.verdict),
             }
         }
     }).collect()
+}
+
+fn replay_device_table(guest: &super::guest::GuestReader<'_, true>, source: &TableSource) -> ReplayResourceSpec {
+    use ReplayResourceSpec::{Device, EmptyTable, Known, Missing, Unavailable};
+    if let Err(reason) = super::bindless::table_gate(source.entries) {
+        return Unavailable(reason);
+    }
+    let limit = super::issue::allwhy::what_if::shader_probe::MAX_DESCRIPTOR_ROWS;
+    let mut prefix = Vec::new();
+    for k in 0..source.entries.min(limit) {
+        let words = match source.entry_sources(guest, k) {
+            Ok(words) => words,
+            Err(why) if prefix.is_empty() => return Missing(why.verdict),
+            Err(why) => {
+                prefix.push(Err(why.verdict));
+                return Device(prefix);
+            }
+        };
+        let Some(known) = replay_image_words(&words) else {
+            prefix.push(Ok(words));
+            continue;
+        };
+        match replay_table_entry(known) {
+            Ok(Some(spec)) if prefix.is_empty() => return Known(spec),
+            Ok(Some(_)) => {
+                // Whatever earlier candidates contain, the first usable
+                // entry lies in this prefix.
+                prefix.push(Ok(words));
+                return Device(prefix);
+            }
+            Ok(None) => {}
+            Err(reason) if prefix.is_empty() => return Unavailable(reason),
+            Err(reason) => {
+                prefix.push(Err(reason));
+                return Device(prefix);
+            }
+        }
+    }
+    if source.entries > limit {
+        if prefix.is_empty() {
+            return Unavailable("descriptor_snapshot_table_budget");
+        }
+        // A usable captured entry can still specialize the table. If the
+        // recorded prefix has none, the next entry is beyond the bound.
+        prefix.push(Err("descriptor_snapshot_table_budget"));
+    }
+    if prefix.is_empty() { EmptyTable } else { Device(prefix) }
+}
+
+pub(super) fn replay_image_words(sources: &[Src; 8]) -> Option<[u32; 8]> {
+    let mut words = [0; 8];
+    for (word, source) in words.iter_mut().zip(sources) {
+        let Src::Known(value) = source else { return None };
+        *word = *value;
+    }
+    Some(words)
+}
+
+/// A fully observed table selects the first usable T#, by the same checks
+/// read_table uses in the CPU path. Earlier unobserved entries cannot be
+/// skipped in favor of later entries.
+pub(super) fn replay_table_entry(words: [u32; 8]) -> Result<Option<ResSpec>, &'static str> {
+    let t = Tsharp::decode(&words);
+    if replay_table_usable(&t)? {
+        return image_spec(&t).map(Some);
+    }
+    Ok(None)
+}
+
+fn replay_table_usable(t: &Tsharp) -> Result<bool, &'static str> {
+    Ok(t.base != 0 && match super::images::vkformat::observe_resolve(t.format) {
+        Ok(Some(_)) => true,
+        Ok(None) => return Err("unknown:image_table_format:device_offer"),
+        Err(_) => false,
+    } && ImageDim::from_type(t.ty, t.depth).is_some())
 }
 
 /// A buffer resource placed on the device.
@@ -2477,6 +2570,35 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
 }
 
 impl<P> TableSource<P> {
+    fn device_owned<const OBSERVE: bool>(&self, guest: &super::guest::GuestReader<'_, OBSERVE>) -> bool {
+        match &self.addr {
+            Addr::Gpu(_) => true,
+            Addr::Known(_) => guest.gpu_written(self.base, 32 * self.entries),
+        }
+    }
+
+    fn entry_sources<const OBSERVE: bool>(
+        &self, guest: &super::guest::GuestReader<'_, OBSERVE>, k: u64,
+    ) -> Result<[Src; 8], Why> {
+        let mut words = [const { Src::Known(0) }; 8];
+        for (j, word) in words.iter_mut().enumerate() {
+            let off = self.bias + 32 * k + 4 * j as u64;
+            *word = match &self.addr {
+                Addr::Known(_) => guest.word_src(self.base + 32 * k + 4 * j as u64)?,
+                Addr::Gpu(c) => {
+                    if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
+                        return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
+                    }
+                    let mut c = c.clone();
+                    c.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(off)
+                        .map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
+                    Src::Chain(c)
+                }
+            };
+        }
+        Ok(words)
+    }
+
     pub(super) fn include_backing(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize) {
         for &(_, backing, bias) in plan.table_backings.iter().filter(|row| row.0 == index) {
             if let Some(delta) = bias.checked_add(self.residue) {
@@ -2566,35 +2688,15 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
 }
 
 pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestReader<'_, OBSERVE>, source: TableSource<P>, strict: bool) -> Result<TableRead, Why> {
-    let TableSource { addr, bias, base, entries: n, .. } = source;
+
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
-    super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
-    let on_device = match &addr {
-        Addr::Gpu(_) => true,
-        Addr::Known(_) => guest.gpu_written(base, 32 * n),
-    };
-    if on_device {
-        let mut entries = Vec::with_capacity(n as usize);
-        for k in 0..n {
-            let mut words: Vec<Src> = Vec::with_capacity(8);
-            for j in 0..8u64 {
-                let off = bias + 32 * k + 4 * j;
-                words.push(match &addr {
-                    Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j)?,
-                    Addr::Gpu(c) => {
-                        if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
-                            return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
-                        }
-                        let mut c = c.clone();
-                        c.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(off).map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
-                        Src::Chain(c)
-                    }
-                });
-            }
-            entries.push(<[Src; 8]>::try_from(words).expect("eight words"));
-        }
+    super::bindless::table_gate(source.entries).map_err(|name| Why::at(name, source.base))?;
+    if source.device_owned(guest) {
+        let entries = (0..source.entries).map(|k| source.entry_sources(guest, k))
+            .collect::<Result<_, _>>()?;
         return Ok(TableRead::Device(entries));
     }
+    let TableSource { base, entries: n, .. } = source;
     let mut entries = Vec::with_capacity(n as usize);
     let mut unread = Vec::new();
     let mut first: Option<ImageDim> = None;
@@ -2617,11 +2719,7 @@ pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestRead
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
         // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
         let usable = why.is_none() && t.base != 0 && (if OBSERVE {
-            match super::images::vkformat::observe_resolve(t.format) {
-                Ok(Some(_)) => true,
-                Ok(None) => return Err(Why::at("unknown:image_table_format:device_offer", a)),
-                Err(_) => false,
-            }
+            replay_table_usable(&t).map_err(|name| Why::at(name, a))?
         } else {
             super::images::vkformat::resolve(t.format).is_ok()
         }) && dim.is_some() && first.is_none_or(|f| Some(f) == dim);

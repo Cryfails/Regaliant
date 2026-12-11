@@ -112,24 +112,6 @@ impl Plan {
     pub(super) fn open<const OBSERVE: bool>(
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
-        evidence: Option<&mut super::allwhy::Evidence>,
-        shadow: Option<&mut DrawVisit<'_>>,
-    ) -> Result<Self, &'static str> {
-        Self::open_with::<OBSERVE, false>(cx, named, reads, clears, needed, preferred, evidence, shadow)
-    }
-
-    pub(super) fn open_resolve<const OBSERVE: bool>(
-        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
-        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
-        evidence: Option<&mut super::allwhy::Evidence>,
-        shadow: Option<&mut DrawVisit<'_>>,
-    ) -> Result<Self, &'static str> {
-        Self::open_with::<OBSERVE, true>(cx, named, reads, clears, needed, preferred, evidence, shadow)
-    }
-
-    fn open_with<const OBSERVE: bool, const RESOLVE: bool>(
-        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
-        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Self, &'static str> {
@@ -159,14 +141,7 @@ impl Plan {
         let mut refused = false;
         let unknown = if loads.iter().any(Option::is_some) {
             let writers = cx.unrun.unknown();
-            let known_destinations = color_writer_admission(&mut rdna::seal::Evaluation::off(), writers);
-            if OBSERVE && let Some(visit) = &mut shadow {
-                visit.check(UNKNOWN_WRITER, 0, Outcome::Exact(known_destinations), Some(writers));
-                if !known_destinations {
-                    what_if_color_writer(writers, visit);
-                }
-            }
-            !known_destinations
+            !load_writers_known::<OBSERVE>(writers, shadow.as_deref_mut())
         } else {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(UNKNOWN_WRITER, 0, Outcome::NotApplicable("no_color_load"), Some(cx.unrun.unknown()));
@@ -225,43 +200,11 @@ impl Plan {
             };
             colors.push(Some((read.surface.view, load)));
         }
-        let plan = Self { area, colors };
-        if OBSERVE && RESOLVE && cx.unrun.run_all()
-            && let Some(mut evaluation) = shadow.and_then(resolve_plan_evaluation)
-        {
-            return adopt_load_plan(&mut evaluation, plan, refused, || true, unknown);
+        if refused && !cx.unrun.run_all() {
+            return Err(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN });
         }
-        adopt_load_plan(&mut rdna::seal::Evaluation::off(), plan, refused, || cx.unrun.run_all(), unknown)
+        Ok(Self { area, colors })
     }
-}
-
-const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
-    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.source_load_plan",
-    part: "occurrence", prerequisite: "distinct bound source and destination",
-};
-
-fn resolve_plan_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
-    visit.evaluation(RESOLVE_LOAD_ROW, "run_all_bound_views", "source_plan",
-        rdna::seal::Provenance::Exact { facts: "admitted distinct bound images and native source LOAD/clear plan" },
-        0, "fixed_color_resolve")
-}
-
-#[inline]
-fn finish_load_plan<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Plan, refused: bool, run_all: impl FnOnce() -> bool, unknown: bool,
-) -> Result<Plan, &'static str> {
-    if refused && !run_all() {
-        return Err(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN });
-    }
-    rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.accepted", Ok(plan))
-}
-
-#[inline]
-fn adopt_load_plan<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Plan, refused: bool, run_all: impl FnOnce() -> bool, unknown: bool,
-) -> Result<Plan, &'static str> {
-    let selected = finish_load_plan(evaluation, plan, refused, run_all, unknown);
-    rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", selected)
 }
 
 #[inline]
@@ -319,30 +262,24 @@ fn color_writer_admission<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.color_pass.unknown_writer.consume", known)
 }
 
-fn what_if_color_writer(unknown_writers: u64, visit: &mut DrawVisit<'_>) {
+#[inline]
+fn load_writers_known<const OBSERVE: bool>(writers: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
     use rdna::seal::{Provenance, RowKey};
-    let row = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open",
+    const ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open",
         check: "draw.color_pass.unknown_writer", part: "predicate part", prerequisite: "at least one LOAD slot" };
-    // Only emptiness of the unresolved-writer set can change this guard.
-    // Keep every LOAD slot fixed and vary whether a destination stays unknown.
-    let mut probe = |class, count| {
-        if let Some(mut evaluation) = visit.evaluation(row, "assume_writer_extents", class,
-            Provenance::Premise { missing: "destination extents of command-entry unknown writers",
-                preserved: "the current LOAD slots, their ranges and the command-entry writer prefix" },
+    if OBSERVE && let Some(visit) = visit {
+        let known = if let Some(mut evaluation) = visit.evaluation(ROW, "command_entry_writer_book", "load_writers",
+            Provenance::Exact { facts: "unknown refused-writer count in the actual command-entry book" },
             0, "color_load_writer")
         {
-            color_writer_admission(&mut evaluation, count)
+            color_writer_admission(&mut evaluation, writers)
         } else {
-            color_writer_admission(&mut rdna::seal::Evaluation::off(), count)
-        }
-    };
-    let no_unknown_writers = probe("all_destinations_known", 0);
-    let unknown_writer = probe("destination_still_unknown", unknown_writers);
-    visit.guarded("preceding_writer_destination_extents", |visit| {
-        visit.check(UNKNOWN_WRITER, 0, Outcome::Finite {
-            encodings: 2, pass_bits: u64::from(no_unknown_writers) | (u64::from(unknown_writer) << 1),
-        }, None);
-    });
+            color_writer_admission(&mut rdna::seal::Evaluation::off(), writers)
+        };
+        visit.check(UNKNOWN_WRITER, 0, Outcome::Exact(known), Some(writers));
+        return known;
+    }
+    color_writer_admission(&mut rdna::seal::Evaluation::off(), writers)
 }
 
 const DIAGNOSTIC_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {

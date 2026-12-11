@@ -29,7 +29,7 @@ pub(super) fn legacy_draw_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, 
     }
 }
 
-pub(crate) fn domains() -> [DomainProof<'static>; 4] {
+pub(crate) fn domains() -> [DomainProof<'static>; 5] {
     const START_PREMISES: &str = "saved replay constructs VkDraw, which inherits DrawDevice::draw_start";
     const PREDICATE_PREMISES: &str = "identified draw has predication enabled and its GPU predicate is unresolved";
     const COLOR_PREMISES: &str = "color slot has a native bound surface and a decoded target";
@@ -41,6 +41,11 @@ pub(crate) fn domains() -> [DomainProof<'static>; 4] {
     ];
     const RESOLVE_PREMISES: &str = "decoded fixed CB resolve with two successful native attachment binds";
     const RESOLVE_CLASSES: &[(&str, &str)] = &[("observed", "bound_resolve_images")];
+    const SOURCE_PREMISES: &str = "run-all CB resolve after two successful distinct native view binds";
+    const SOURCE_CLASSES: &[(&str, &str)] = &[
+        ("run_all_bound_views", "source_plan"),
+        ("diagnostic_source_contents", "diagnostic_clear"),
+    ];
     [
         DomainProof {
             row: RowKey { family: "wifdraw", owner: "draw.rs::run", check: "draw.recorder.start",
@@ -95,6 +100,18 @@ pub(crate) fn domains() -> [DomainProof<'static>; 4] {
                 && fixed_resolve_bound_images_are_distinct(),
             earlier_stop: None, stop_inputs: &[],
         },
+        DomainProof {
+            row: RESOLVE_LOAD_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "draw.resolve.source_load_plan", branch: "draw.resolve.source_load_plan.accepted",
+            source: "Vulkan VkAttachmentLoadOp; native color pass load plan", premises: SOURCE_PREMISES,
+            classes: SOURCE_CLASSES,
+            exclusion: "one bound source is LOAD with no hole, CLEAR from its native clear job, or Diagnostic for an unproved LOAD; Plan::open only rejects the last case outside run-all",
+            test: "fixdrawsc3_source_plan_legal_domain",
+            executable: |classes, premises| classes == SOURCE_CLASSES && premises == SOURCE_PREMISES
+                && fixdrawsc3_resolve_source_domain(),
+            earlier_stop: None, stop_inputs: &[],
+        },
     ]
 }
 pub(crate) fn batches() -> Vec<rdna::seal::WitnessBatch> {
@@ -106,6 +123,7 @@ pub(crate) fn batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.extend(packet_geometry());
     batches.extend(stages());
     batches.extend(resolve());
+    batches.extend(load_writer_plans());
     let mut scope = Scope::seal_fixture();
     assert!(attachment_uses_cover_slots(Some(&mut scope)));
     batches.push(scope.take_sealed());
@@ -519,6 +537,9 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     assert_eq!(verdict, Verdict::Done);
     let resolved = scope.take_sealed();
     assert_eq!(resolved.events().filter(|(_, _, input)| input.row == RESOLVE_IDENTITY_ROW).count(), 1);
+    assert!(resolved.events().any(|(event, _, input)| input.row == RESOLVE_LOAD_ROW
+        && input.provenance.kind() == rdna::seal::InputKind::Exact
+        && event.branch() == "draw.resolve.source_load_plan.accepted"));
     assert!(!distinct_resolve_images::<false>(src.image, src.image, None));
     let mut batches = vec![resolved];
 
@@ -528,7 +549,8 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
         let (verdict, mut scope) = native_draw(&mut rig, &no_backing, AUTO, false);
         assert!(matches!(verdict, Verdict::Skip(_) | Verdict::SkipDetail(..)));
         let failed_bind = scope.take_sealed();
-        assert!(failed_bind.events().all(|(_, _, input)| input.row != RESOLVE_IDENTITY_ROW));
+        assert!(failed_bind.events().all(|(_, _, input)| input.row != RESOLVE_IDENTITY_ROW
+            && input.row != RESOLVE_LOAD_ROW));
         batches.push(failed_bind);
     }
 
@@ -546,20 +568,95 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
     assert_eq!(verdict, Verdict::Done);
     let diagnostic = scope.take_sealed();
-    assert!(diagnostic.events().any(|(event, _, input)| input.row.check == "draw.resolve.source_load_plan"
+    assert!(diagnostic.events().any(|(event, _, input)| input.row == RESOLVE_LOAD_ROW
+        && input.provenance.kind() == rdna::seal::InputKind::Premise
         && event.branch() == "draw.resolve.source_load_plan.accepted"));
     batches.push(diagnostic);
 
-    rig.unrun = Unrun::default();
-    rig.unrun.run_all = true;
-    rig.unrun.raise("register_unwritten:CB_COLOR_CONTROL");
-    let mut scope = Scope::seal_fixture();
-    let mut visit = DrawVisit { at: AT, scope: &mut scope };
-    let mut named = BTreeSet::new();
-    let mut evidence = allwhy::Evidence::default();
-    assert!(color_pass::Plan::open::<true>(&mut rig.context(), &mut named, &loads,
-        &[None], area, area, Some(&mut evidence), Some(&mut visit)).is_ok());
-    batches.push(scope.take_sealed());
     rig.finish();
     batches
+}
+
+fn load_writer_plans() -> Vec<rdna::seal::WitnessBatch> {
+    let regs = resolve_regs();
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let area = (0, 0, pair.source.width, pair.source.height);
+    let mut rig = NativeRig::new();
+    let src = rig.bind_color(&regs, 0);
+    rig.clear(src, area, pair.samples);
+    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    let at = At { seq: 3, ..AT };
+    let mut batches = Vec::new();
+    for writers in 0..=2 {
+        rig.unrun = Unrun { run_all: true, ..Unrun::default() };
+        for seq in 0..writers {
+            rig.unrun.cmd = At { seq, ..AT }.cmd();
+            rig.unrun.raise("register_unwritten:CB_COLOR_CONTROL");
+        }
+        rig.unrun.cmd = at.cmd();
+        for clear in [None, Some([0; 4])] {
+            let mut scope = Scope::seal_fixture();
+            let mut visit = DrawVisit { at, scope: &mut scope };
+            let plan = color_pass::Plan::open::<true>(&mut rig.context(), &mut BTreeSet::new(), &loads,
+                &[clear], area, area, Some(&mut allwhy::Evidence::default()), Some(&mut visit)).unwrap();
+            let want = clear.map(ColorLoad::Clear).unwrap_or(if writers == 0 { ColorLoad::Load } else { ColorLoad::Diagnostic });
+            assert_eq!(plan.colors[0].unwrap().1, want);
+            let batch = scope.take_sealed();
+            let checks: Vec<_> = batch.events().filter(|(_, _, input)| input.row.check == "draw.color_pass.unknown_writer").collect();
+            if clear.is_some() {
+                assert!(checks.is_empty());
+            } else {
+                let [(event, _, input)] = checks.as_slice() else { panic!("expected a single adopted writer result") };
+                assert_eq!(input.provenance.kind(), rdna::seal::InputKind::Exact);
+                assert_eq!(input.occurrence.command, at.cmd());
+                assert_eq!(event.outcome(), if writers == 0 { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail });
+            }
+            batches.push(batch);
+        }
+    }
+    rig.unrun.run_all = false;
+    let strict = color_pass::Plan::open::<false>(&mut rig.context(), &mut BTreeSet::new(), &loads,
+        &[None], area, area, None, None);
+    assert!(matches!(strict, Err(refusal::UNRUN_WRITER_READ)));
+    let no_load = color_pass::Plan::open::<false>(&mut rig.context(), &mut BTreeSet::new(), &loads,
+        &[Some([0; 4])], area, area, None, None).unwrap();
+    assert_eq!(no_load.colors[0].unwrap().1, ColorLoad::Clear([0; 4]));
+    rig.finish();
+    batches
+}
+
+fn fixdrawsc3_resolve_source_domain() -> bool {
+    // The sample proof covers every source/destination encoding. Once two
+    // distinct views bind, a single source slot has exactly three load forms.
+    if !fixed_resolve_bound_images_are_distinct() {
+        return false;
+    }
+    let regs = resolve_regs();
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let area = (0, 0, pair.source.width, pair.source.height);
+    let mut rig = NativeRig::new();
+    let src = rig.bind_color(&regs, 0);
+    let dst = rig.bind_color(&regs, 1);
+    rig.clear(src, area, pair.samples);
+    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    rig.unrun.run_all = true;
+    let mut proved = distinct_resolve_images::<false>(src.image, dst.image, None);
+    for (clear, want) in [(None, ColorLoad::Load), (Some([0; 4]), ColorLoad::Clear([0; 4])), (None, ColorLoad::Diagnostic)] {
+        if want == ColorLoad::Diagnostic {
+            rig.imgs.refuse_color_area(src.base, (0, 1), area);
+        }
+        let plan = resolve_source_load::<false>(&mut rig.context(), &mut BTreeSet::new(), &loads, clear, area, None, None);
+        proved &= adopt_resolve_source_load::<false>(plan, None).is_ok_and(|plan| plan.colors[0].unwrap().1 == want);
+    }
+    rig.finish();
+    proved
+}
+
+#[test]
+fn fixdrawsc3_source_plan_legal_domain() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    crate::gpu::native_pass::direct::device::enable_tool();
+    crate::gpu::vk::init().expect("native draw seal fixtures require Vulkan");
+    crate::hle::kernel::time::init_fixture_once(1_000_000_000);
+    assert!(fixdrawsc3_resolve_source_domain());
 }

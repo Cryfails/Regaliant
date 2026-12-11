@@ -413,6 +413,12 @@ fn all_five_catalogues_use_one_audit() {
         .lock()
         .write_all(audit.report().as_bytes())
         .unwrap();
+    assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.color_pass.unknown_writer | ")));
+    let source_load_gaps: Vec<_> = audit.missing().iter()
+        .filter(|gap| gap.contains(" | draw.resolve.source_load_plan | "))
+        .collect();
+    assert!(source_load_gaps.iter().all(|gap| gap.contains(" | prescribed=T ")),
+        "uncovered non-writer resolve source plan inputs: {source_load_gaps:?}");
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

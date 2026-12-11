@@ -576,7 +576,7 @@ draw.rs::run	draw.stage.prepared	nonzero work reaching stage preparation	E	AMD R
 draw.rs::issue	draw.program.store	actual graphics key	E	native graphics store and translated graphics key	predicate part	visit
 draw/color_pass.rs::Plan::open	draw.color_pass.preferred_area	preferred and needed areas plus slot loads	E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
 draw/color_pass.rs::Plan::open	draw.color_pass.load_contents	LOAD of bound slot and proved geometry	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
-draw/color_pass.rs::Plan::open	draw.color_pass.unknown_writer	at least one LOAD slot	P	command-entry Unrun book	predicate part	visit
+draw/color_pass.rs::Plan::open	draw.color_pass.unknown_writer	at least one LOAD slot	E	command-entry Unrun book	predicate part	visit
 draw/color_pass.rs::name_holes	draw.color_pass.hole_dedup	concrete attachment hole	E	draw lane named attachment hole set	predicate part	visit
 draw/color_pass.rs::Plan::open	draw.color_pass.diagnostic_load	bound slot and strict LOAD result	T/E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
 draw/color_pass.rs::attachment_uses	draw.color_pass.attachment_use	bound surface and target	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit

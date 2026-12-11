@@ -6352,7 +6352,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
             }
         }
-        let plan = plan?;
+        let plan = adopt_resolve_source_load::<OBSERVE>(plan, shadow.as_deref_mut())?;
         let used = resolve_image_uses::<OBSERVE>(cx.io.rec, [
             ImageUse::color(src.image, source_layers),
             ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
@@ -8975,11 +8975,16 @@ fn resolve_view_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::sea
     }, 0, "fixed_color_resolve")
 }
 
+const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.source_load_plan",
+    part: "occurrence", prerequisite: "distinct bound source and destination",
+};
+
 fn resolve_source_load<const REPORT: bool>(
     cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<color_pass::Read>],
     clear: Option<[u32; 4]>, area: super::images::CoverRect, evidence: Option<&mut allwhy::Evidence>, mut visit: Option<&mut DrawVisit<'_>>,
 ) -> Result<color_pass::Plan, &'static str> {
-    let plan = color_pass::Plan::open_resolve::<REPORT>(cx, named, reads, &[clear], area, area, evidence, visit.as_deref_mut());
+    let plan = color_pass::Plan::open::<REPORT>(cx, named, reads, &[clear], area, area, evidence, visit.as_deref_mut());
     if REPORT && let Some(visit) = visit {
         if plan.as_ref().is_ok_and(|plan| plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic)) {
             visit.named(survey::RESOLVE_SOURCE_LOAD, 0, allwhy::what_if::Outcome::DrawTainted {
@@ -8990,6 +8995,51 @@ fn resolve_source_load<const REPORT: bool>(
         }
     }
     plan
+}
+
+#[inline]
+fn admitted_resolve_source_plan<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Result<color_pass::Plan, &'static str>,
+) -> Result<color_pass::Plan, &'static str> {
+    // VkAttachmentLoadOp: for LOAD, "the previous contents of the image
+    // within the render area will be preserved". A refused plan cannot record.
+    match plan {
+        Ok(plan) => rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.accepted", Ok(plan)),
+        Err(reason) => Err(reason),
+    }
+}
+
+#[inline]
+fn consume_resolve_source_plan<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Result<color_pass::Plan, &'static str>,
+) -> Result<color_pass::Plan, &'static str> {
+    let plan = admitted_resolve_source_plan(evaluation, plan);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", plan)
+}
+
+#[inline]
+fn adopt_resolve_source_load<const REPORT: bool>(
+    plan: Result<color_pass::Plan, &'static str>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<color_pass::Plan, &'static str> {
+    use rdna::seal::Provenance;
+    // Only resolve_cb calls this, after both native views bind and its alias
+    // guard admits their distinct images. A diagnostic source keeps both views
+    // and the decoded area, but supplies a clear for the unproved source LOAD.
+    if REPORT && let Some(visit) = visit && let Ok(candidate) = &plan {
+        let (scenario, class, provenance) = match candidate.colors[0].expect("fixed resolve source is bound").1 {
+            ColorLoad::Diagnostic => ("diagnostic_source_contents", "diagnostic_clear", Provenance::Premise {
+                missing: "source contents for strict LOAD, replaced by the replay diagnostic clear",
+                preserved: "distinct bound source and destination, decoded render area and layer",
+            }),
+            ColorLoad::Load | ColorLoad::Clear(_) => ("run_all_bound_views", "source_plan", Provenance::Exact {
+                facts: "distinct bound source and destination and native source LOAD or clear",
+            }),
+        };
+        if let Some(mut evaluation) = visit.evaluation(RESOLVE_LOAD_ROW, scenario, class, provenance, 0, "fixed_color_resolve") {
+            return consume_resolve_source_plan(&mut evaluation, plan);
+        }
+    }
+    consume_resolve_source_plan(&mut rdna::seal::Evaluation::off(), plan)
 }
 
 fn resolve_image_uses<const REPORT: bool>(recorder: &mut dyn Recorder, uses: [ImageUse; 2], visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {

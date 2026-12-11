@@ -71,10 +71,12 @@ fn check_tsharp_sample_fields(base_level: u32, last_level: u32, max_mip: u32, mu
     Ok(())
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_tsharp_sample_fields(base_level: u32, last_level: u32, max_mip: u32, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
+/// The multisample fields of a T# in the native order (`samples_of_tsharp` stops at the first field it refuses): the first refused field
+/// is the stop of the texture decode's `stop` unless an earlier rule made it; every later one is a research line.
+pub(in crate::gpu::native_frame::images) fn observe_tsharp_sample_fields(base_level: u32, last_level: u32, max_mip: u32,
+    stop: &mut crate::gpu::native_frame::issue::allwhy::NativeStop, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
     let _ = check_tsharp_sample_fields(base_level, last_level, max_mip, |field| {
-        evidence.failure(name::TEXTURE_MSAA_RANGE);
-        evidence.detail(name::TEXTURE_MSAA_RANGE, field);
+        stop.refuse(evidence, name::TEXTURE_MSAA_RANGE, Some(field.to_owned()));
         Ok(())
     });
 }

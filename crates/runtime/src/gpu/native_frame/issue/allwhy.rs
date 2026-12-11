@@ -411,6 +411,8 @@ pub(crate) enum ImageResult {
     Blocked(ImageStage),
     Fallback(&'static str),
     DeferredContents { name: String, sources: BTreeSet<ImageSource> },
+    /// A rule's own predicate after the operation's native stop (`after`): a research line only (`Evidence::research`).
+    Research { name: &'static str, after: &'static str },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,6 +450,9 @@ pub(crate) struct Evidence {
     strict: BTreeMap<Name, Failure>,
     taint: BTreeSet<Name>,
     unknown: BTreeSet<Name>,
+    /// Research lines: what a rule's own predicate found after the command's native stop (`research`). Diagnostic only: never a
+    /// failing rule of the row, never counted in the totals, never a root, never sealed.
+    research: BTreeSet<String>,
     pending_images: BTreeMap<(ImageWork, ImageCheck), usize>,
     image_fallbacks: BTreeSet<String>,
     emitted_attachments: BTreeSet<Hole>,
@@ -470,7 +475,8 @@ impl Evidence {
     pub(crate) fn reason_lines(&self) -> Vec<String> {
         let failures = self.strict.iter().map(|(name, f)| format!("failure {name} {:?}", f.details));
         let unknown = self.unknown.iter().map(|name| format!("unevaluated {name}"));
-        failures.chain(unknown).collect()
+        let research = self.research.iter().map(|line| format!("research {line}"));
+        failures.chain(unknown).chain(research).collect()
     }
 
     pub(crate) fn has_failure(&self) -> bool {
@@ -553,6 +559,57 @@ impl Evidence {
         target.writers.extend(source.writers);
     }
 
+    /// A finding of the research pass after a native stop: `<rule>: <where>: after native stop at <stop>`. The native decision is the
+    /// stop alone (its own `failure`); this line explains what a later rule's predicate says on the inputs read so far and is never a
+    /// failing rule, a root, a witness or a sealed outcome. Cost: one string per finding, run-all only, only on a refused command.
+    pub(crate) fn research(&mut self, line: impl Into<String>) {
+        self.research.insert(line.into());
+    }
+
+    /// Merges a nested observer's evidence of the same command (`related()` scratch) into this one, as if it had been written here.
+    pub(crate) fn absorb(&mut self, later: Evidence) {
+        let Evidence { strict, taint, unknown, research, pending_images, image_fallbacks, emitted_attachments, names: _, writes: _,
+            observe_table_slots, want_table_probe, table_slot_domains, table_probe } = later;
+        for (name, failure) in strict {
+            let target = self.strict.entry(name).or_default();
+            target.observed_cause |= failure.observed_cause;
+            target.missing_writer |= failure.missing_writer;
+            target.independent |= failure.independent;
+            target.cascade |= failure.cascade;
+            target.writers.extend(failure.writers);
+            target.details.extend(failure.details);
+        }
+        self.taint.extend(taint);
+        self.unknown.extend(unknown);
+        self.research.extend(research);
+        for ((work, check), uses) in pending_images {
+            let target = self.pending_images.entry((work, check)).or_default();
+            *target = if matches!(work, ImageWork::Refill(..)) { 1 } else { *target + uses };
+        }
+        self.image_fallbacks.extend(image_fallbacks);
+        self.emitted_attachments.extend(emitted_attachments);
+        self.observe_table_slots |= observe_table_slots;
+        self.want_table_probe |= want_table_probe;
+        self.table_slot_domains.extend(table_slot_domains);
+        if self.table_probe.is_none() {
+            self.table_probe = table_probe;
+        }
+    }
+
+    /// A nested observer's evidence written after the command's native stop `stop`: its failing rules come back as research lines (each
+    /// with its details), never as a failing rule or a root of the command; everything else (unevaluated and pending checks, taints,
+    /// fallbacks) keeps its own meaning, as `absorb`. Nothing is dropped.
+    pub(crate) fn absorb_research(&mut self, mut later: Evidence, stop: &str) {
+        for (name, failure) in std::mem::take(&mut later.strict) {
+            // The stop's own refusal reached again by a later observer is the same refusal, not a new finding.
+            if &*name == stop { continue; }
+            let details: Vec<_> = failure.details.into_iter().collect();
+            let line = if details.is_empty() { name.to_string() } else { format!("{name} {}", details.join(" ")) };
+            self.research.insert(format!("{line}: after native stop at {stop}"));
+        }
+        self.absorb(later);
+    }
+
     pub(crate) fn unevaluated(&mut self, check: impl AsRef<str>) {
         self.unknown.insert(self.named(check.as_ref()));
     }
@@ -585,6 +642,9 @@ impl Evidence {
             ImageResult::Blocked(by) => self.unevaluated(format!("{}:requires {by:?}", finding.location())),
             ImageResult::Fallback(name) => {
                 self.image_fallbacks.insert(format!("{name} {}", finding.location()));
+            }
+            ImageResult::Research { name, after } => {
+                self.research(format!("{name}: {}: after native stop at {after}", finding.location()));
             }
             ImageResult::DeferredContents { name, sources } => {
                 self.actual_failure(name);
@@ -1024,6 +1084,7 @@ impl Frame {
             target.details.extend(failure.details.iter().cloned());
         }
         facts.unknown.extend(input.unknown.iter().cloned());
+        facts.research.extend(input.research.iter().cloned());
         facts.taint.extend(input.taint.iter().cloned());
     }
 
@@ -1190,6 +1251,10 @@ impl Frame {
             }
             if findings == 0 {
                 line.push_str(" reasons=[]");
+            }
+            // Diagnostic lines after the native stop: printed, never counted (not a finding, not in the totals).
+            for research in row.evidence.research {
+                let _ = write!(line, " research:{research:?}");
             }
             formatted.insert(key, line);
         }
@@ -1908,4 +1973,97 @@ mod tests {
         assert_eq!(frame.rows[1].at.seq, 3);
         assert!(frame.rows[1].evidence.contains(crate::gpu::native_frame::name::UNKNOWN_OP_PREFIX));
     }
+}
+
+/// One native decision sequence observed in run-all (a target bind, the slot refills): its first refusal, in the native order, is the
+/// native stop and the only failing rule; every refusal the observer finds after it is the research pass's, a research line
+/// (`Evidence::research`), never a failing rule, a root or a sealed outcome. Cost: run-all only; a nested observer after the stop
+/// writes into one scratch evidence (`Evidence::related`) that is folded back as research lines.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct NativeStop {
+    at: Option<Name>,
+}
+
+impl NativeStop {
+    pub(crate) fn at(&self) -> Option<&str> {
+        self.at.as_deref()
+    }
+
+    /// A sequence whose native stop was already credited by the caller (`why`, a failing rule of `evidence`): everything it sees is research.
+    pub(crate) fn after(evidence: &Evidence, why: &str) -> Self {
+        Self { at: Some(evidence.named(why)) }
+    }
+
+    /// `why` refused at `place`: the native stop when none was made yet, else a research line. The stop's own refusal seen again with no
+    /// place (a summary of the same decision) adds nothing.
+    pub(crate) fn refuse(&mut self, evidence: &mut Evidence, why: &'static str, place: Option<String>) {
+        if place.is_none() && self.at.as_deref() == Some(why) {
+            return;
+        }
+        match &self.at {
+            None => {
+                self.at = Some(evidence.named(why));
+                evidence.failure(why);
+                if let Some(place) = place {
+                    evidence.detail(why, place);
+                }
+            }
+            Some(stop) => evidence.research(match place {
+                Some(place) => format!("{why}: {place}: after native stop at {stop}"),
+                None => format!("{why}: after native stop at {stop}"),
+            }),
+        }
+    }
+
+    /// A nested observer that stops at its own first refusal (it writes at most the one failing rule of its own decision). Before the
+    /// stop its evidence is the command's and its refusal becomes the stop; after the stop it is research. Returns whether it refused.
+    pub(crate) fn nested(&mut self, evidence: &mut Evidence, observe: impl FnOnce(&mut Evidence)) -> bool {
+        let mut scratch = evidence.related();
+        observe(&mut scratch);
+        let refused = scratch.strict.keys().next().cloned();
+        match &self.at {
+            None => {
+                self.at = refused.clone();
+                evidence.absorb(scratch);
+            }
+            Some(stop) => {
+                let stop = stop.clone();
+                evidence.absorb_research(scratch, &stop);
+            }
+        }
+        refused.is_some()
+    }
+}
+
+/// fixm4tgt: one native decision sequence credits its first refusal only. A later refusal and a nested observer's failing rule after
+/// the stop are research lines (with the nested details); a nested observer's unevaluated check keeps its own channel. Before any stop,
+/// a nested observer's refusal is the stop and stays the command's one failing rule.
+#[cfg(test)]
+#[test]
+fn fixm4tgt_native_stop_credits_only_the_first_refusal() {
+    let mut evidence = Evidence::default();
+    let mut stop = NativeStop::default();
+    stop.refuse(&mut evidence, "first_rule", Some("here".to_owned()));
+    stop.refuse(&mut evidence, "second_rule", None);
+    assert!(stop.nested(&mut evidence, |e| {
+        e.failure("nested_rule");
+        e.detail("nested_rule", "d");
+        e.unevaluated("nested:check");
+    }));
+    assert_eq!(evidence.reason_lines(), [
+        "failure first_rule {\"here\"}".to_owned(),
+        "unevaluated nested:check".to_owned(),
+        "research nested_rule d: after native stop at first_rule".to_owned(),
+        "research second_rule: after native stop at first_rule".to_owned(),
+    ]);
+    assert!(!evidence.contains("second_rule") && !evidence.contains("nested_rule"));
+    let mut evidence = Evidence::default();
+    let mut stop = NativeStop::default();
+    assert!(!stop.nested(&mut evidence, |_| {}));
+    assert_eq!(stop.at(), None);
+    assert!(stop.nested(&mut evidence, |e| e.failure("nested_rule")));
+    stop.refuse(&mut evidence, "later_rule", None);
+    assert_eq!(stop.at(), Some("nested_rule"));
+    assert!(evidence.contains("nested_rule") && !evidence.contains("later_rule"));
+    assert_eq!(evidence.reason_lines().len(), 2, "{:#?}", evidence.reason_lines());
 }

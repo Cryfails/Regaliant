@@ -632,12 +632,14 @@ impl DepthLayout {
         rdna::consume_decision!(P, evaluation, "image.depth.rebind.depth.consume", result)
     }
 
-    pub(super) fn observe_rebind<D: ImageDiagnostics>(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence, _diagnostics: &D) {
+    /// The rebind in the native order (`target_rebind_layout`: the stencil plane, then the depth plane, stopping at the first refusal);
+    /// a refusal after the stop is a research line (`NativeStop`).
+    pub(super) fn observe_rebind(self, next: Self, stop: &mut super::super::issue::allwhy::NativeStop, evidence: &mut super::super::issue::allwhy::Evidence) {
         let stencil = self.check_stencil_rebind(&mut Evaluation::<SealOff>::off(), next);
         let depth = self.check_depth_rebind(&mut Evaluation::<SealOff>::off(), next);
         for check in [stencil, depth] {
             if let Err(name) = check {
-                evidence.failure(name);
+                stop.refuse(evidence, name, None);
             }
         }
     }
@@ -827,7 +829,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(Some(s))
     }
 
-    pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>, evidence: &mut super::super::issue::allwhy::Evidence) {
+    pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>,
+        stop: &mut super::super::issue::allwhy::NativeStop, evidence: &mut super::super::issue::allwhy::Evidence) {
         let base = Tsharp::decode(words).base;
         let visit = |part, outcome, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_PLANE, part, outcome, Some(base), reason));
         let Some((which, owner)) = self.texture_plane_owner(&mut Evaluation::<SealOff>::off(), base) else {
@@ -837,15 +840,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(e) = self.active.surfaces.get(&owner) else {
             visit(1, Outcome::Exact(false), Some(which.layout_error()));
             visit(5, Outcome::Unresolved("held_depth_image"), None);
-            evidence.failure(which.layout_error());
+            stop.refuse(evidence, which.layout_error(), None);
             evidence.unevaluated("texture_plane_view:held_image");
             return;
         };
+        // The native order (`preflight_texture_planes`): the plain-plane compression conflict, the descriptor, then the plane's range and
+        // the stencil read, stopping at the first refusal. After the stop the later checks are research lines and their survey row is
+        // `earlier_texture_plane_predicate_refused` (`NativeStop`).
         let conflict = plain_stencil_conflict(which, e, words);
         visit(2, Outcome::Exact(!conflict), conflict.then_some(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
         if conflict {
-            evidence.failure(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
-            evidence.detail(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE, format!("stencil={base:#x} owner={owner:#x}"));
+            stop.refuse(evidence, name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE, Some(format!("stencil={base:#x} owner={owner:#x}")));
         }
         let Some(s) = spec else {
             visit(5, Outcome::Unresolved("valid_texture_descriptor"), None);
@@ -856,20 +861,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             DsPlane::Depth if self.facts(base).is_some_and(|f| reads_depth_plane(&f, s)) => {
                 let check = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write));
                 if let Err(why) = check {
-                    evidence.failure(why);
+                    stop.refuse(evidence, why, None);
                 }
             }
             DsPlane::Stencil => match e.check_texture_plane(which, s, write) {
                 Err(why) => {
                     visit(5, Outcome::Unresolved("proved_stencil_plane_view"), None);
-                    evidence.failure(why);
+                    stop.refuse(evidence, why, None);
                     evidence.unevaluated("texture_stencil_read:proved_plane_view");
                 }
                 Ok(()) => {
                     let check = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers));
-                    visit(5, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
+                    if stop.at().is_none() {
+                        visit(5, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
+                    } else {
+                        visit(5, Outcome::Unresolved("earlier_texture_plane_predicate_refused"), check.as_ref().err().copied());
+                    }
                     if let Err(why) = check {
-                        evidence.failure(why);
+                        stop.refuse(evidence, why, None);
                     }
                 }
             },

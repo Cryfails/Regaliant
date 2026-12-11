@@ -120,14 +120,15 @@ pub(super) fn check(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], dept
     Ok(())
 }
 
-fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evidence) {
+/// The rows in `check`'s order; the first refused row is the native stop unless an earlier rule made it, every later one a research
+/// line (`NativeStop`).
+fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, stop: &mut super::NativeStop, evidence: &mut super::Evidence) {
     for row in rows {
         let addr = row.addr + row.stride * slot;
         if !regs.proven_addr(addr) {
             evidence.unevaluated(row.refusal);
         } else if !row.admit(&mut rdna::seal::Evaluation::off(), ctx(regs, addr)) {
-            evidence.failure(row.refusal);
-            evidence.detail(row.refusal, format!("{addr:#x}"));
+            stop.refuse(evidence, row.refusal, Some(format!("{addr:#x}")));
         }
     }
 }
@@ -194,19 +195,19 @@ pub(super) fn what_if_depth(regs: &Regs, visit: &mut Visit<'_>) {
     what_if_rows(regs, HTILE, 0, htile, "depth_target_bound&&TILE_SURFACE_ENABLE=1", visit);
 }
 
-pub(super) fn observe_slot(regs: &Regs, slot: u32, evidence: &mut super::Evidence) {
-    observe_rows(regs, SLOT, slot, evidence);
+pub(super) fn observe_slot(regs: &Regs, slot: u32, stop: &mut super::NativeStop, evidence: &mut super::Evidence) {
+    observe_rows(regs, SLOT, slot, stop, evidence);
     if ctx(regs, 0x28c70 + 0x3c * slot) & (1 << 28) != 0 {
-        observe_rows(regs, SLOT_DCC, slot, evidence);
+        observe_rows(regs, SLOT_DCC, slot, stop, evidence);
     }
 }
 
-pub(super) fn observe(regs: &Regs, _colors: &[Option<ColorTarget>; MAX_COLOR], depth: Option<&DepthTarget>, evidence: &mut super::Evidence) {
+pub(super) fn observe(regs: &Regs, _colors: &[Option<ColorTarget>; MAX_COLOR], depth: Option<&DepthTarget>, stop: &mut super::NativeStop, evidence: &mut super::Evidence) {
     if let Some(d) = depth {
-        observe_rows(regs, DEPTH, 0, evidence);
-        if d.has_depth { observe_rows(regs, Z_PLANE, 0, evidence); }
-        if d.has_stencil { observe_rows(regs, S_PLANE, 0, evidence); }
-        if ctx(regs, 0x28040) & (1 << 29) != 0 { observe_rows(regs, HTILE, 0, evidence); }
+        observe_rows(regs, DEPTH, 0, stop, evidence);
+        if d.has_depth { observe_rows(regs, Z_PLANE, 0, stop, evidence); }
+        if d.has_stencil { observe_rows(regs, S_PLANE, 0, stop, evidence); }
+        if ctx(regs, 0x28040) & (1 << 29) != 0 { observe_rows(regs, HTILE, 0, stop, evidence); }
     }
 }
 

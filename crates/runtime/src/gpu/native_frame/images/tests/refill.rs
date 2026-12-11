@@ -254,8 +254,10 @@ fn allwhy_refill_observes_compression_and_format_without_changing_the_plan() {
     assert!(!before.is_empty());
     let mut evidence = Evidence::default();
     s.observe_refill_view(&arena, BASE, (1, 1), (0, 1), false, &mut evidence);
+    // The plan's native stop is the failing rule; the format rule after it is a research line (fixm4tgt).
     assert!(evidence.contains(name::IMAGE_GUEST_BYTES_COMPRESSED));
-    assert!(evidence.contains(name::IMAGE_GUEST_FORMAT));
+    assert!(!evidence.contains(name::IMAGE_GUEST_FORMAT));
+    assert!(evidence.reason_lines().iter().any(|line| line.starts_with(&format!("research {}: ", name::IMAGE_GUEST_FORMAT))), "{:#?}", evidence.reason_lines());
     assert_eq!(plan(&s, &arena, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap_err(), name::IMAGE_GUEST_BYTES_COMPRESSED);
     assert_eq!(marked(&s, BASE), before);
     let mut unused = Evidence::default();
@@ -1824,8 +1826,9 @@ fn a_compression_flag_set_by_a_use_lasts_and_marks_a_surface_whose_start_was_pro
 }
 
 /// A multi-fail refill: the surface is compressed (DCC) and its colour format's texel size differs from the layout's, and its cells are
-/// owed over a layer the image wrote last. Production stops at its first refusal (compression); the run-all report still names every
-/// failing rule, the later rules marked research, and every rule past the stop that needs inputs the plan never read is named not evaluated.
+/// owed over a layer the image wrote last. Production stops at its first refusal (compression), the only failing rule; the run-all report
+/// still names every later failing rule as a research line (never a failing rule), and every rule past the stop that needs inputs the
+/// plan never read is named not evaluated.
 #[test]
 fn fixm3b4b_refill_reasons_keep_every_failing_rule() {
     use crate::gpu::native_frame::issue::allwhy::Evidence;
@@ -1840,17 +1843,18 @@ fn fixm3b4b_refill_reasons_keep_every_failing_rule() {
     let mut evidence = Evidence::default();
     s.observe_refill_view(&arena, BASE, (1, 1), (0, 1), false, &mut evidence);
     let lines = evidence.reason_lines();
-    // The report before the stop became native (captured from the keep-going plan at a2da8cfc): the same two failing rules. Its guest
-    // sync detail came from a layer sync production never reaches after the compression stop; that sync is now named not evaluated.
-    let before = ["image_guest_bytes_compressed", "image_guest_format_unserved"];
+    // The report before the stop became native (captured from the keep-going plan at a2da8cfc) named the same two rules: the stop is
+    // the one failing rule, the other is a research line. Its guest sync detail came from a layer sync production never reaches after
+    // the compression stop; that sync is now named not evaluated.
     let failing: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("failure ")).map(|l| l.split(' ').next().unwrap()).collect();
-    assert_eq!(failing, before, "{lines:#?}");
+    assert_eq!(failing, ["image_guest_bytes_compressed"], "{lines:#?}");
+    assert!(!evidence.contains(name::IMAGE_GUEST_FORMAT));
     assert_eq!(lines, [
         "failure image_guest_bytes_compressed {}".to_string(),
-        "failure image_guest_format_unserved {\"research: after native stop at refill:guest_compression\"}".to_string(),
         "unevaluated refill:cell_route: not evaluated: after native stop at refill:guest_compression".to_string(),
         "unevaluated refill:device_detile: not evaluated: after native stop at refill:guest_compression".to_string(),
         "unevaluated refill:layer_sync: not evaluated: after native stop at refill:guest_compression".to_string(),
+        "research image_guest_format_unserved: after native stop at refill:guest_compression".to_string(),
     ]);
     // The plan itself (live and strict) stops at the same first refusal, and the observation changed nothing.
     assert_eq!(plan(&s, &arena, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap_err(), name::IMAGE_GUEST_BYTES_COMPRESSED);

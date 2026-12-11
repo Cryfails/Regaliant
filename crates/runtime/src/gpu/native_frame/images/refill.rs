@@ -1073,16 +1073,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// Research, run-all only: after the plan's native stop, each later rule's own predicate (the production `take_*` functions, seal off)
-    /// over the inputs the plan had read: the held entry, its layout and the transfer offer. A failing rule is reported by its name with the
-    /// detail "research: after native stop at <rule>"; a rule whose input exists only past the stop (a cell's arena bytes and so its route,
+    /// over the inputs the plan had read: the held entry, its layout and the transfer offer. A failing rule is a research line (`Evidence::research`,
+    /// "<rule name>: after native stop at <rule>"), never a failing rule of the command; a rule whose input exists only past the stop (a cell's arena bytes and so its route,
     /// the device offer that route asks, a layer's sync) is reported "not evaluated: after native stop at <rule>", never guessed. No device
     /// work, no receipts, no witnesses, no effect on the plan. Cost: once per refused run-all refill view, a few comparisons per owed cell.
     fn refill_research(&self, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, stop: Stop, evidence: &mut Evidence) {
         let off = || Evaluation::<SealOff>::off();
+        // A research line only: never a failing rule of the command, never a root, never sealed (`Evidence::research`).
         let research = |evidence: &mut Evidence, name: &'static str, cell: Option<(u32, u32)>| {
-            evidence.failure(name);
             let at = cell.map_or_else(String::new, |(level, layer)| format!("mip:{level}:layer:{layer} "));
-            evidence.detail(name, format!("research: {at}after native stop at {}", stop.rule));
+            evidence.research(format!("{name}: {at}after native stop at {}", stop.rule));
         };
         let unevaluated = |evidence: &mut Evidence, rule: &str| evidence.unevaluated(format!("{rule}: not evaluated: after native stop at {}", stop.rule));
         let index = |rule: &str| RULES.iter().position(|r| *r == rule).expect("refill rule");

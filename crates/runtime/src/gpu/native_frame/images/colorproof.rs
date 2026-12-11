@@ -399,6 +399,85 @@ mod tests {
         assert!(!meet(open(0x300), open(0x301)));
     }
 
+    /// The failing rules and the research lines of a run-all decode of slot 1.
+    fn observe_slot1(r: &Regs) -> (Result<TargetSpec, &'static str>, Vec<String>, Vec<String>) {
+        let mut evidence = crate::gpu::native_frame::issue::allwhy::Evidence::default();
+        let result = observe_target_spec(r, Some(1), &mut evidence);
+        let lines = evidence.reason_lines();
+        let failures = lines.iter().filter(|l| l.starts_with("failure ")).cloned().collect();
+        let research = lines.iter().filter(|l| l.starts_with("research ")).cloned().collect();
+        (result, failures, research)
+    }
+
+    /// fixm4tgt: the colour proof stops where strict stops. The run-all decode's result is strict's (`color_target_spec`), its one failing
+    /// rule is that stop, and every plane rule after it is a research line only: a stop inside the colour proof (the colour base off its
+    /// swizzle block, then a DCC with no base), a stop before it (ENDIAN, then DCC over the colour plane), an overlap stop alone, and the
+    /// game's layout (must change nothing: no failing rule, no research line).
+    #[test]
+    fn fixm4tgt_colour_proof_stops_where_strict_stops_and_later_planes_are_research() {
+        let len = colour_len();
+        // The stop inside the colour proof.
+        let mut r = slot_regs(1, 27, COLOUR | 0x100, 0);
+        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28));
+        assert_eq!(color_target_spec(&r, 1), Err(TARGET_BASE_UNPROVEN_COLOUR));
+        let (result, failures, research) = observe_slot1(&r);
+        assert_eq!(result, Err(TARGET_BASE_UNPROVEN_COLOUR));
+        assert_eq!(failures.len(), 1, "{failures:#?}");
+        assert!(failures[0].starts_with(&format!("failure {TARGET_BASE_UNPROVEN_COLOUR} ")), "{failures:#?}");
+        assert_eq!(research, [format!("research {TARGET_BASE_UNPROVEN_DCC}: color slot 1: DCC base: after native stop at {TARGET_BASE_UNPROVEN_COLOUR}")]);
+        // The stop before it: ENDIAN, then the DCC over the colour plane.
+        let mut r = slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000);
+        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28) | 1);
+        assert_eq!(color_target_spec(&r, 1), Err(name::TARGET_ENDIAN));
+        let (result, failures, research) = observe_slot1(&r);
+        assert_eq!(result, Err(name::TARGET_ENDIAN));
+        assert_eq!(failures.len(), 1, "{failures:#?}");
+        assert!(failures[0].starts_with(&format!("failure {} ", name::TARGET_ENDIAN)), "{failures:#?}");
+        assert_eq!(research, [format!("research target_ranges_overlap:colour+dcc: color slot 1: overlapping color target planes: after native stop at {}",
+            name::TARGET_ENDIAN)]);
+        // The overlap as the stop: one failing rule, nothing after it.
+        let r = slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000);
+        assert_eq!(color_target_spec(&r, 1), Err("target_ranges_overlap:colour+dcc"));
+        let (result, failures, research) = observe_slot1(&r);
+        assert_eq!(result, Err("target_ranges_overlap:colour+dcc"));
+        assert_eq!(failures.len(), 1, "{failures:#?}");
+        assert!(research.is_empty(), "{research:#?}");
+        // Must change nothing: the game's layout.
+        let r = slot_regs(1, 27, COLOUR, DCC);
+        let (result, failures, research) = observe_slot1(&r);
+        assert_eq!(result, color_target_spec(&r, 1));
+        assert!(result.is_ok() && failures.is_empty() && research.is_empty(), "{failures:#?} {research:#?}");
+    }
+
+    /// fixm4tgt: the what-if survey seals nothing past the native stop. With ENDIAN refused (proved words), the ENDIAN row is the exact
+    /// refusal and every later field and plane row of the slot is `earlier_target_predicate_refused`; with ENDIAN clean the same rows
+    /// keep their exact outcomes (must change nothing).
+    #[test]
+    fn fixm4tgt_survey_rows_after_the_native_stop_are_unresolved() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::test_checks;
+        let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 0, seq: 1, packet: 0 };
+        let len = colour_len();
+        let after = Outcome::Unresolved("earlier_target_predicate_refused");
+        let mut r = slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000);
+        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28) | 1);
+        let mut scope = Scope::default();
+        what_if_target_spec(&r, Some(1), &mut Visit { at, scope: &mut scope });
+        let endian = test_checks(&scope, at, "draw.color.endian");
+        assert!(endian.iter().any(|(part, outcome, _)| *part == 1 && *outcome == Outcome::Exact(false)), "{endian:?}");
+        for id in ["draw.color.view_mip", "draw.color.max_mip", "draw.color.slice_order", "draw.color.sample_fragment_match",
+            "draw.color.multisample_metadata", "target_ranges_overlap:colour+dcc"] {
+            let rows = test_checks(&scope, at, id);
+            assert!(!rows.is_empty() && rows.iter().all(|(_, outcome, _)| *outcome == after), "{id}: {rows:?}");
+        }
+        let r = slot_regs(1, 27, COLOUR, DCC);
+        let mut scope = Scope::default();
+        what_if_target_spec(&r, Some(1), &mut Visit { at, scope: &mut scope });
+        for id in ["draw.color.endian", "draw.color.sample_fragment_match", "target_ranges_overlap:colour+dcc"] {
+            let rows = test_checks(&scope, at, id);
+            assert!(!rows.is_empty() && rows.iter().all(|(_, outcome, _)| *outcome == Outcome::Exact(true)), "{id}: {rows:?}");
+        }
+    }
+
     /// The game's own layouts change nothing: the colour planes of every slot the registers of the game name, DCC on or off, every slot
     /// index, the answer of an unchanged target again, and a changed target after it.
     #[test]

@@ -1305,7 +1305,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 evidence.unevaluated("draw_state:target_decode");
                 evidence.unevaluated("draw_attachment_load:target_decode");
                 if regs_proved {
-                    targets::observe_bound_image_specs(regs, sel, evidence);
+                    // fixm4tgt: the decode refused, so native binds no slot; each slot's description is research after that stop.
+                    let mut stop = allwhy::NativeStop::after(evidence, name);
+                    stop.nested(evidence, |evidence| targets::observe_bound_image_specs(regs, sel, evidence));
                 } else {
                     evidence.unevaluated("draw_target_bindings:register_proof");
                 }

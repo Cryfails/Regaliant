@@ -169,11 +169,18 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
                     "draw.color.sample_fragment_match",
                     samples == fragments,
                 );
-                assert_verdict(
-                    &scope,
-                    "draw.color.multisample_metadata",
-                    fragments == 0 || flags == 0,
-                );
+                // fixm4tgt: the metadata rule follows the sample match in the native decode; after a refused match it is never reached,
+                // so its row is the research pass's `earlier_target_predicate_refused`, never a verdict.
+                if samples == fragments {
+                    assert_verdict(
+                        &scope,
+                        "draw.color.multisample_metadata",
+                        fragments == 0 || flags == 0,
+                    );
+                } else {
+                    assert!(test_checks(&scope, AT, "draw.color.multisample_metadata").iter()
+                        .all(|(_, outcome, _)| *outcome == Outcome::Unresolved("earlier_target_predicate_refused")));
+                }
             }
         }
     }

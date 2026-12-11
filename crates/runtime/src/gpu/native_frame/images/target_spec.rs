@@ -1,7 +1,7 @@
 use super::*;
 use ash::vk::Handle as _;
 use super::predicate::ImagePredicate;
-use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage};
+use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, NativeStop};
 use super::super::issue::allwhy::what_if::{Outcome, Scope, wifdraw::{self, Domain, DrawRule, REGISTERS, Visit}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Provenance, RowKey};
 
@@ -228,17 +228,30 @@ fn admit_target_field<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.target.field.admission", supported)
 }
 
+/// The checks of one target decode. `OBSERVE = false` is live and strict: the first refusal is the `Err`. `OBSERVE = true` (run-all
+/// evidence and the what-if survey) makes the same decision: `first` is the native stop, the decode's result, and the only check
+/// sealed (`record_what_if_inner` with its partition) or credited (`Evidence::failure`) as refused. Every check after it is the
+/// research pass's: its own predicate on the same command-time words, reported as a diagnostic line only (`Evidence::research`), and in
+/// the survey as `earlier_target_predicate_refused` (or, when the stop's operand was not proved, under the assumption that the earlier
+/// predicate passes), never sealed, never a witness, never a failing rule of the command.
 #[derive(Default)]
 struct TargetChecks<'a, const OBSERVE: bool> {
     evidence: Option<&'a mut Evidence>,
     shadow: Option<(&'a Regs, super::compute::At, &'a mut Scope)>,
     first: Option<&'static str>,
+    /// The survey's stop had no proved operand (its row is a domain, not this command's refusal): later rows keep their outcome under
+    /// the assumption that the earlier predicate passes.
+    stop_assumed: bool,
     slot: Option<u32>,
 }
 
 impl<'a> TargetChecks<'a, true> {
     fn what_if(regs: &'a Regs, slot: Option<u32>, visit: &'a mut Visit<'_>) -> Self {
-        Self { evidence: None, shadow: Some((regs, visit.at, &mut *visit.scope)), first: None, slot }
+        Self { evidence: None, shadow: Some((regs, visit.at, &mut *visit.scope)), first: None, stop_assumed: false, slot }
+    }
+
+    fn observe(evidence: &'a mut Evidence, slot: Option<u32>) -> Self {
+        Self { evidence: Some(evidence), shadow: None, first: None, stop_assumed: false, slot }
     }
 }
 
@@ -252,33 +265,70 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
     #[track_caller]
     #[inline(always)]
     fn require(&mut self, passed: bool, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
-        if OBSERVE { self.record_what_if_inner(passed, name, field, self.first.is_none()); }
-        if passed {
-            return Ok(true);
-        }
         if !OBSERVE {
-            return Err(name);
+            return if passed { Ok(true) } else { Err(name) };
         }
-        // The first refusal is where the native decode stops (`Err` above, same order). Every later field is the research pass's:
-        // its own predicate on the same command-time register words, labelled, no witness (`prior_pass` gates them), no effect on
-        // the result, which stays the first refusal.
-        let research = self.first.is_some();
-        let stop = *self.first.get_or_insert(name);
-        if let Some(evidence) = &mut self.evidence {
-            evidence.failure(name);
-            evidence.detail(name, match self.slot {
-                Some(slot) => format!("color slot {slot}: {field}"),
-                None => format!("depth target: {field}"),
-            });
-            if research {
-                evidence.detail(name, format!("research: {field}: after native stop at {stop}"));
+        // The native decision: up to and including the first refusal, exactly strict's order (`Err` above).
+        let Some(stop) = self.first else {
+            self.record_what_if_inner(passed, name, field, true);
+            if !passed {
+                self.first = Some(name);
+                self.stop_assumed = self.shadow.as_ref().is_some_and(|(regs, _, _)| {
+                    target_requirement(regs, self.slot, field, false).is_some_and(|(_, outcome, _)| !matches!(outcome, Outcome::Exact(_)))
+                });
+                let place = self.place(field);
+                if let Some(evidence) = &mut self.evidence {
+                    evidence.failure(name);
+                    evidence.detail(name, place);
+                }
+            }
+            return Ok(passed);
+        };
+        // The research pass after the native stop: a diagnostic line, nothing sealed or credited, no effect on the result.
+        self.record_after_stop(passed, name, field);
+        if !passed {
+            let place = self.place(field);
+            if let Some(evidence) = &mut self.evidence {
+                evidence.research(format!("{name}: {place}: after native stop at {stop}"));
             }
         }
-        Ok(false)
+        Ok(passed)
     }
 
+    fn place(&self, field: &str) -> String {
+        match self.slot {
+            Some(slot) => format!("color slot {slot}: {field}"),
+            None => format!("depth target: {field}"),
+        }
+    }
+
+    /// The survey row of a check after the native stop: `earlier_target_predicate_refused` (the operand of the stop was proved, so this
+    /// command never reaches the check), or its own outcome under the assumption that the earlier predicate passes when the stop was a
+    /// domain. Never a partition (no seal events), never `Exact` on its own.
+    fn record_after_stop(&mut self, passed: bool, name: &'static str, field: &'static str) {
+        let assumed = self.stop_assumed;
+        if let Some((regs, at, scope)) = &mut self.shadow
+            && let Some((id, outcome, operand)) = target_requirement(regs, self.slot, field, passed)
+        {
+            let mut visit = Visit { at: *at, scope };
+            let rule = DrawRule::new(id, name, REGISTERS);
+            let part = self.slot.unwrap_or(8) as u8;
+            if assumed {
+                visit.assuming("earlier_target_predicate_passes", |visit| visit.check(rule, part, outcome, operand));
+            } else {
+                visit.check(rule, part, Outcome::Unresolved("earlier_target_predicate_refused"), operand);
+            }
+        }
+    }
+
+    /// A survey row recorded without the decode (CB_COLOR_INFO not proved): a domain, never a partition; after a stop the decode made
+    /// in between it is the research pass's row (`record_after_stop`).
     fn record_what_if(&mut self, passed: bool, name: &'static str, field: &'static str) {
-        self.record_what_if_inner(passed, name, field, false);
+        if self.first.is_some() {
+            self.record_after_stop(passed, name, field);
+        } else {
+            self.record_what_if_inner(passed, name, field, false);
+        }
     }
 
     #[track_caller]
@@ -897,7 +947,7 @@ pub struct DepthClearJob {
 }
 
 pub(in crate::gpu::native_frame) fn observe_target_spec(regs: &Regs, slot: Option<u32>, evidence: &mut Evidence) -> Result<TargetSpec, &'static str> {
-    let mut checks = TargetChecks::<true> { evidence: Some(evidence), shadow: None, first: None, slot };
+    let mut checks = TargetChecks::observe(evidence, slot);
     let result = match slot {
         Some(slot) => color_target_spec_checked(regs, slot, &mut checks),
         None => depth_target_spec_checked(regs, &mut checks),
@@ -1491,7 +1541,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Ok(t) = enter_target_descendants::<true>(description, part, shadow.as_deref_mut(), true) else { return; };
         let layers = (t.slice, t.slice_count.max(1));
         let held = self.held_target::<true>(t.base, part, shadow.as_deref_mut());
-        self.observe_refill_view_with(arena, t.base, (0, 0), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part)));
+        // The bind in the native order (`finish_depth_bind`, `finish_color_bind`, `materialize_target`): the depth layout, the held depth
+        // image's rebind and bound planes, the import layout and plane imports, the growth, the creation, then the target's refill. The
+        // first refusal is the native stop (`NativeStop`); a later step is the research pass's: its refusals are research lines and its
+        // survey rows are never sealed (`path_proved`).
+        let mut stop = NativeStop::default();
         if slot.is_none() {
             let stencil = target_stencil_backing::<true>(regs, &t, shadow.as_deref_mut(), true);
             let meta = t.compressed.then(|| htile_bind(regs, &t));
@@ -1500,34 +1554,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(layout) => {
                     let mut path_proved = true;
                     let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
-                    if let Some(e) = held.filter(|e| e.made == Made::Depth) {
+                    let held_depth = held.filter(|e| e.made == Made::Depth);
+                    if let Some(e) = held_depth {
                         if let Some(visit) = &mut shadow {
                             path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit), &NoDiag::default()).is_ok();
                         }
                         match e.depth_layout {
-                            Some(held) => held.observe_rebind(layout, evidence, &self.contents.ledger.diagnostics),
-                            None => evidence.failure(name::TARGET_DEPTH_LAYOUT_CHANGED),
+                            Some(held) => held.observe_rebind(layout, &mut stop, evidence),
+                            None => stop.refuse(evidence, name::TARGET_DEPTH_LAYOUT_CHANGED, None),
                         }
+                        path_proved &= stop.at().is_none();
                         for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
                             let visit = if path_proved { shadow.as_deref_mut() } else { None };
                             let bound = target_bound_plane::<true>(e, plane, t.base, visit);
                             if let Err(n) = bound {
                                 path_proved = false;
-                                evidence.failure(n);
+                                stop.refuse(evidence, n, None);
                             }
-                        }
-                        let remake = e.samples > 1 && !e.locations && locations == Some(true);
-                        let missing_locations = e.samples > 1 && !e.locations && locations.is_none();
-                        if e.layers < t.layers || remake {
-                            let visit = if path_proved && layout.resized(layers).is_ok() { shadow.as_deref_mut() } else { None };
-                            let growth = self.target_growth::<true>(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true), visit, true);
-                            if let Err(n) = growth {
-                                evidence.failure(n);
-                            }
-                        } else if let Some(visit) = &mut shadow {
-                            let outcome = if missing_locations { Outcome::Unresolved("depth_sample_location_choice_absent") }
-                                else { Outcome::NotApplicable("held_depth_has_required_shape") };
-                            visit.check(GROW, part, outcome, Some(t.base));
                         }
                     } else if let Some(visit) = &mut shadow {
                         visit.check(REBIND, part, Outcome::NotApplicable("no_held_depth_incarnation"), Some(t.base));
@@ -1537,16 +1580,34 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     match resized {
                         Ok(layout) => {
                             let visit = if path_proved { shadow.as_deref_mut() } else { None };
-                            self.observe_preflight_imports(&t, layout, evidence, visit);
+                            if stop.nested(evidence, |evidence| self.observe_preflight_imports(&t, layout, evidence, visit)) {
+                                path_proved = false;
+                            }
                         }
                         Err(n) => {
-                            evidence.failure(n);
+                            path_proved = false;
+                            stop.refuse(evidence, n, None);
                             evidence.unevaluated("depth_target:import_layout_extent");
+                        }
+                    }
+                    if let Some(e) = held_depth {
+                        let remake = e.samples > 1 && !e.locations && locations == Some(true);
+                        let missing_locations = e.samples > 1 && !e.locations && locations.is_none();
+                        if e.layers < t.layers || remake {
+                            let visit = if path_proved && layout.resized(layers).is_ok() { shadow.as_deref_mut() } else { None };
+                            let growth = self.target_growth::<true>(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true), visit, true);
+                            if let Err(n) = growth {
+                                stop.refuse(evidence, n, None);
+                            }
+                        } else if let Some(visit) = &mut shadow {
+                            let outcome = if missing_locations { Outcome::Unresolved("depth_sample_location_choice_absent") }
+                                else { Outcome::NotApplicable("held_depth_has_required_shape") };
+                            visit.check(GROW, part, outcome, Some(t.base));
                         }
                     }
                 }
                 Err(name) => {
-                    evidence.failure(name);
+                    stop.refuse(evidence, name, None);
                     evidence.unevaluated("depth_target:plane_import_and_rebind");
                 }
             }
@@ -1555,22 +1616,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let work = super::super::issue::allwhy::ImageWork::Target(slot);
             let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
             if let Some(visit) = &mut shadow {
-                what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
+                if stop.at().is_none() {
+                    what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
+                } else {
+                    visit.check(create::TARGET_EXTENT, part, Outcome::Unresolved("earlier_target_predicate_refused"), Some(t.base));
+                }
             }
             if slot.is_some() || t.samples == 1 || locations.is_some() {
                 let wants_twin = D::WHAT_IF && self.srgb_views.srgb_family.contains(&t.base);
-                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), wants_twin, work, evidence);
+                stop.nested(evidence, |evidence| self.observe_create_request(&req, t.samples, locations.unwrap_or(false), wants_twin, work, evidence));
             } else {
                 evidence.unevaluated("depth_target_create:sample_locations");
             }
             evidence.image_pending(work, ImageCheck::TargetMemoryBind);
             evidence.image_pending(work, ImageCheck::TargetInitialContents);
             if let Some(visit) = &mut shadow {
-                visit.check(CREATE, part, Outcome::Unresolved("native_image_allocation_or_bind_result_not_attempted"), Some(t.base));
+                let why = if stop.at().is_none() { "native_image_allocation_or_bind_result_not_attempted" } else { "earlier_target_predicate_refused" };
+                visit.check(CREATE, part, Outcome::Unresolved(why), Some(t.base));
             }
         } else if let Some(visit) = &mut shadow {
             visit.check(CREATE, part, Outcome::NotApplicable("held_incarnation_available_at_preflight"), Some(t.base));
         }
+        // The target's refill is the bind's last step (`target_refill` after `target_with_clear`).
+        stop.nested(evidence, |evidence| self.observe_refill_view_with(arena, t.base, (0, 0), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part))));
     }
 
 }

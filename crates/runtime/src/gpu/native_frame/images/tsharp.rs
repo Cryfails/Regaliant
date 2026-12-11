@@ -955,36 +955,28 @@ fn mip_geometry_invalid(levels: u32, longest: u32) -> bool {
     levels > 32 - longest.leading_zeros()
 }
 
-pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<TextureSpec> {
-    for (field, bits) in unread_fields(words) {
-        evidence.failure(name::TEXTURE_WORDS);
-        evidence.detail(name::TEXTURE_WORDS, format!("{field}={bits:#x}"));
+/// The texture decode as run-all observes it, in the native order (`decide_texture_spec`: unread bits, base, type, multisample storage,
+/// the multisample fields, the view forms, the volume mode, the format, the volume format, DST_SEL, the mips, the linear pitch). The
+/// first refusal is the native stop and the only failing rule; a later rule's refusal is a research line (`NativeStop`). A format
+/// the device offer cannot answer yet (`observe_resolve` Ok(None)) is unevaluated, not a stop: the rules after it stay findings.
+pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, stop: &mut super::super::issue::allwhy::NativeStop,
+    evidence: &mut super::super::issue::allwhy::Evidence) -> Option<TextureSpec> {
+    // One predicate over every unread field (`unread_bits_clear`): each set field is a detail of the one refusal.
+    let mut unread = unread_fields(words).into_iter();
+    if let Some((field, bits)) = unread.next() {
+        stop.refuse(evidence, name::TEXTURE_WORDS, Some(format!("{field}={bits:#x}")));
+        for (field, bits) in unread {
+            evidence.detail(name::TEXTURE_WORDS, format!("{field}={bits:#x}"));
+        }
     }
     let t = Tsharp::decode(words);
     if t.base == 0 {
-        evidence.failure(name::TEXTURE_BASE);
+        stop.refuse(evidence, name::TEXTURE_BASE, None);
     }
-    if swizzle_of(t.dst_sel).is_none() {
-        evidence.failure(name::TEXTURE_DST_SEL);
-    }
-    if let Err(name) = linearpitch::linear_pitch(&t) {
-        evidence.failure(name);
-    }
-    let format = match vkformat::observe_resolve(t.format) {
-        Ok(Some(format)) => Some(format),
-        Ok(None) => {
-            evidence.unevaluated("texture_format:device_offer");
-            None
-        }
-        Err(name) => {
-            evidence.failure(name);
-            None
-        }
-    };
     let dim = match texture_dim(&t) {
         Ok(dim) => dim,
         Err(name) => {
-            evidence.failure(name);
+            stop.refuse(evidence, name, None);
             for check in ["texture_view_shape", "texture_msaa", "texture_mips", "texture_layout"] {
                 evidence.unevaluated(format!("{check}:image_dimension"));
             }
@@ -994,26 +986,42 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evi
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
     if msaa {
         if storage {
-            evidence.failure(name::TEXTURE_MSAA_STORE);
+            stop.refuse(evidence, name::TEXTURE_MSAA_STORE, None);
         }
-        super::msaaimg::observe_tsharp_sample_fields(t.base_level, t.last_level, t.max_mip, evidence);
-    } else {
+        super::msaaimg::observe_tsharp_sample_fields(t.base_level, t.last_level, t.max_mip, stop, evidence);
+    }
+    if dim == Dim::D2 && uses.array_form && uses.plain_form {
+        stop.refuse(evidence, name::IMAGE_VIEW_FORMS_DIFFER, None);
+    }
+    if dim == Dim::D3 && !super::detile::volume_mode(t.sw_mode) {
+        stop.refuse(evidence, name::TEXTURE_3D_MODE, None);
+    }
+    let format = match vkformat::observe_resolve(t.format) {
+        Ok(Some(format)) => Some(format),
+        Ok(None) => {
+            evidence.unevaluated("texture_format:device_offer");
+            None
+        }
+        Err(name) => {
+            stop.refuse(evidence, name, None);
+            None
+        }
+    };
+    if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
+        stop.refuse(evidence, name::TEXTURE_3D_MIPS, None);
+    }
+    if swizzle_of(t.dst_sel).is_none() {
+        stop.refuse(evidence, name::TEXTURE_DST_SEL, None);
+    }
+    if !msaa {
         let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
         let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
         if mip_range_invalid(&t, levels, longest, storage) {
-            evidence.failure(name::TEXTURE_MIPS);
+            stop.refuse(evidence, name::TEXTURE_MIPS, None);
         }
     }
-    if dim == Dim::D2 && uses.array_form && uses.plain_form {
-        evidence.failure(name::IMAGE_VIEW_FORMS_DIFFER);
-    }
-    if dim == Dim::D3 {
-        if !super::detile::volume_mode(t.sw_mode) {
-            evidence.failure(name::TEXTURE_3D_MODE);
-        }
-        if super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
-            evidence.failure(name::TEXTURE_3D_MIPS);
-        }
+    if let Err(name) = linearpitch::linear_pitch(&t) {
+        stop.refuse(evidence, name, None);
     }
     let Some(format) = format else {
         evidence.unevaluated("texture_bind:mapped_device_format");
@@ -1562,9 +1570,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<vk::ImageView, &'static str> {
         use super::super::issue::allwhy::ImageResult;
         if D::ENABLED {
-            Self::view_in_with::<true, P, Q>(evaluation, device, e, base, key, |stage, why, image| {
+            Self::view_in_with::<true, P, Q>(evaluation, device, e, base, key, |stage, result, image| {
                 diagnostics.record(|out| {
-                    out.image_finding(stage, Some(view_region(base, image, key)), ImageResult::Failed(why));
+                    out.image_finding(stage, Some(view_region(base, image, key)), result);
                 });
             })
         } else {
@@ -1578,8 +1586,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn view_in_with<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
-        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>, e: &mut Entry, base: u64, key: ViewKey, mut failure: impl FnMut(super::super::issue::allwhy::ImageStage, &'static str, vk::Image)) -> Result<vk::ImageView, &'static str> {
-        use super::super::issue::allwhy::ImageStage;
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>, e: &mut Entry, base: u64, key: ViewKey, mut finding: impl FnMut(super::super::issue::allwhy::ImageStage, super::super::issue::allwhy::ImageResult, vk::Image)) -> Result<vk::ImageView, &'static str> {
+        use super::super::issue::allwhy::{ImageResult, ImageStage};
         if let Some(&v) = e.views.get(&key) {
             return rdna::decide!(P, evaluation, "draw.target.view_creation.cached", Ok(v));
         }
@@ -1590,15 +1598,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let format = vk::Format::from_raw(key.format);
         if cube_invalid {
             if OBSERVE {
-                failure(ImageStage::ViewCube, name::IMAGE_CUBE_UNSUPPORTED, e.image);
+                finding(ImageStage::ViewCube, ImageResult::Failed(name::IMAGE_CUBE_UNSUPPORTED), e.image);
                 // Research after the native stop: the format rule's own predicate on the same key and image (pure; no
-                // device work and no effect on the result, which is the cube refusal).
-                if !view_format_declared(e, &key, format) { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
+                // device work and no effect on the result, which is the cube refusal), a research line only.
+                if !view_format_declared(e, &key, format) {
+                    finding(ImageStage::ViewFormat, ImageResult::Research { name: name::IMAGE_FORMAT_USAGE, after: name::IMAGE_CUBE_UNSUPPORTED }, e.image);
+                }
             }
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
         if !view_format_declared(e, &key, format) {
-            if OBSERVE { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
+            if OBSERVE { finding(ImageStage::ViewFormat, ImageResult::Failed(name::IMAGE_FORMAT_USAGE), e.image); }
             return Err(name::IMAGE_FORMAT_USAGE);
         }
         let comps = vk::ComponentMapping { r: vk::ComponentSwizzle::from_raw(key.comps[0]), g: vk::ComponentSwizzle::from_raw(key.comps[1]), b: vk::ComponentSwizzle::from_raw(key.comps[2]), a: vk::ComponentSwizzle::from_raw(key.comps[3]) };
@@ -1642,7 +1652,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             Err(why) => {
                 crate::warn!("native images: vkCreateImageView {key:?}: {why}");
-                if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
+                if OBSERVE { finding(ImageStage::CreateView, ImageResult::Failed(name::IMAGE_CREATE), e.image); }
                 rdna::decide!(P, evaluation, "draw.target.view_creation.failed", Err(name::IMAGE_CREATE))
             }
         }
@@ -1992,13 +2002,21 @@ fn allwhy_visits_unread_texture_bits_and_invalid_address_independently() {
     let words = [0, 0, 1 << 30, 0, 0, 0, 0, 0];
     assert_eq!(texture_spec_view(&words, false, ImageUses::default(), false).unwrap_err(), name::TEXTURE_WORDS);
     let mut evidence = super::super::issue::allwhy::Evidence::default();
-    assert!(observe_spec(&words, ImageUses::default(), false, &mut evidence).is_none());
+    let stop = &mut super::super::issue::allwhy::NativeStop::default();
+    assert!(observe_spec(&words, ImageUses::default(), false, stop, &mut evidence).is_none());
+    // The native decode stops at the unread bits; the base and the type are the research pass's lines, not failing rules.
+    assert_eq!(stop.at(), Some(name::TEXTURE_WORDS));
     assert!(evidence.contains(name::TEXTURE_WORDS));
-    assert!(evidence.contains(name::TEXTURE_BASE));
-    assert!(evidence.contains(name::TEXTURE_TYPE));
+    assert!(!evidence.contains(name::TEXTURE_BASE));
+    assert!(!evidence.contains(name::TEXTURE_TYPE));
+    let lines = evidence.reason_lines();
+    for later in [name::TEXTURE_BASE, name::TEXTURE_TYPE] {
+        let research = format!("research {later}: after native stop at {}", name::TEXTURE_WORDS);
+        assert!(lines.contains(&research), "{lines:#?}");
+    }
     let mut only_type = super::super::issue::allwhy::Evidence::default();
     let words = [4096, 0, 0, 0, 0, 0, 0, 0];
-    observe_spec(&words, ImageUses::default(), false, &mut only_type);
+    observe_spec(&words, ImageUses::default(), false, &mut Default::default(), &mut only_type);
     assert!(!only_type.contains(name::TEXTURE_WORDS));
     assert!(!only_type.contains(name::TEXTURE_BASE));
 }

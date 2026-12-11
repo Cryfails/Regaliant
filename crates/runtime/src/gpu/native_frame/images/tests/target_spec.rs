@@ -21,9 +21,14 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     let selection = targets::ColorSelect { write_masks: 0xFF, col_format: 0x11, mrt_mask: 3 };
     targets::observe_bound_image_specs(&regs, selection, &mut evidence);
     assert_eq!(color_target_spec(&regs, 0), Err(name::TARGET_ENDIAN));
+    // Slot 0 stops at ENDIAN as strict does; its later EQAA field is a research line, not a failing rule (fixm4tgt).
     assert!(evidence.contains(name::TARGET_ENDIAN));
-    assert!(evidence.contains(name::TARGET_MSAA_EQAA));
+    assert!(!evidence.contains(name::TARGET_MSAA_EQAA));
     assert!(!evidence.contains(name::TARGET_MSAA_METADATA));
+    let research = format!("research {}: color slot 0: CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS: after native stop at {}",
+        name::TARGET_MSAA_EQAA, name::TARGET_ENDIAN);
+    assert!(evidence.reason_lines().contains(&research), "{:#?}", evidence.reason_lines());
+    // The sibling slot is its own decision: unchanged.
     assert_eq!(observe_target_spec(&regs, Some(1), &mut Evidence::default()), Ok(sibling));
 
     // DB_Z_INFO selects an unadmitted depth/stencil format independently of
@@ -34,13 +39,20 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     let mut depth = Evidence::default();
     assert_eq!(depth_target_spec(&regs), Err(name::TARGET_ZS_FORMAT));
     assert_eq!(observe_target_spec(&regs, None, &mut depth), Err(name::TARGET_ZS_FORMAT));
+    // The depth decode stops at the format; the view and the base are research lines after it.
     assert!(depth.contains(name::TARGET_ZS_FORMAT));
-    assert!(depth.contains(name::TARGET_VIEW));
-    assert!(depth.contains(DEPTH_BASE_UNPROVEN));
+    assert!(!depth.contains(name::TARGET_VIEW));
+    assert!(!depth.contains(DEPTH_BASE_UNPROVEN));
+    let lines = depth.reason_lines();
+    for later in [name::TARGET_VIEW, DEPTH_BASE_UNPROVEN] {
+        assert!(lines.iter().any(|l| l.starts_with(&format!("research {later}: depth target: "))
+            && l.ends_with(&format!("after native stop at {}", name::TARGET_ZS_FORMAT))), "{later}: {lines:#?}");
+    }
 }
 
-/// The native decode stops at its first refused field; the run-all report keeps every later failing field, each labelled research
-/// after that stop, and the first is not labelled. A clean decode has no research line (must change nothing).
+/// The native decode stops at its first refused field; the run-all report keeps every later failing field as a research line after
+/// that stop (fixm4tgt: never a failing rule), and the stop is the one failing rule. A clean decode has no research line (must change
+/// nothing).
 #[test]
 fn fixm3b4b_target_decode_labels_findings_after_the_native_stop() {
     use crate::gpu::native_frame::issue::allwhy::Evidence;
@@ -58,9 +70,82 @@ fn fixm3b4b_target_decode_labels_findings_after_the_native_stop() {
     assert_eq!(color_target_spec(&regs, 0), Err(name::TARGET_ENDIAN));
     assert_eq!(observe_target_spec(&regs, Some(0), &mut evidence), Err(name::TARGET_ENDIAN));
     let lines = evidence.reason_lines();
-    let line = |name: &str| lines.iter().find(|line| line.starts_with(&format!("failure {name} "))).cloned().unwrap_or_default();
-    assert!(!line(name::TARGET_ENDIAN).contains("research"), "{lines:#?}");
-    assert!(line(name::TARGET_MSAA_EQAA).contains(&format!("after native stop at {}", name::TARGET_ENDIAN)), "{lines:#?}");
+    let failures: Vec<_> = lines.iter().filter(|line| line.starts_with("failure ")).collect();
+    assert_eq!(failures.len(), 1, "{lines:#?}");
+    assert!(failures[0].starts_with(&format!("failure {} ", name::TARGET_ENDIAN)) && !failures[0].contains("research"), "{lines:#?}");
+    assert!(lines.iter().any(|line| line.starts_with(&format!("research {}: ", name::TARGET_MSAA_EQAA))
+        && line.ends_with(&format!("after native stop at {}", name::TARGET_ENDIAN))), "{lines:#?}");
+}
+
+/// fixm4tgt: every early refusal of the target decode (colour ENDIAN, colour format, colour view, colour EQAA, depth format, depth view)
+/// gives the run-all decode strict's result and exactly one failing rule, that stop; every other line past it is research or not
+/// evaluated. A clean colour and a clean depth decode are strict's spec with no failing rule and no research (must change nothing).
+#[test]
+fn fixm4tgt_target_decode_seals_only_the_native_stop() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let clean_color = || {
+        let mut regs = Regs::new();
+        set(&mut regs, 0x28808, 1 << 4);
+        set(&mut regs, 0x28C60, 0x100);
+        set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8));
+        set(&mut regs, 0x28EC0, 63 << 14 | 63);
+        regs
+    };
+    let check = |regs: &Regs, slot: Option<u32>| {
+        let strict = match slot { Some(slot) => color_target_spec(regs, slot), None => depth_target_spec(regs) };
+        let mut evidence = Evidence::default();
+        let observed = observe_target_spec(regs, slot, &mut evidence);
+        assert_eq!(observed, strict);
+        let lines = evidence.reason_lines();
+        let failures: Vec<_> = lines.iter().filter(|line| line.starts_with("failure ")).collect();
+        match strict {
+            Ok(_) => assert!(failures.is_empty() && !lines.iter().any(|line| line.starts_with("research ")), "{lines:#?}"),
+            Err(stop) => {
+                assert_eq!(failures.len(), 1, "{lines:#?}");
+                assert!(failures[0].starts_with(&format!("failure {stop} ")), "{lines:#?}");
+                for line in lines.iter().filter(|line| line.starts_with("research ")) {
+                    assert!(line.ends_with(&format!("after native stop at {stop}")), "{line}");
+                }
+            }
+        }
+        strict
+    };
+    assert!(check(&clean_color(), Some(0)).is_ok());
+    // ENDIAN, with EQAA and the metadata rule broken after it.
+    let mut regs = clean_color();
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1 | (1 << 13));
+    set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
+    assert_eq!(check(&regs, Some(0)), Err(name::TARGET_ENDIAN));
+    // The format (SRGB 8-bit, refused by the table) with a reversed view after it.
+    let mut regs = clean_color();
+    set(&mut regs, color_info_addr(0), (1 << 2) | (6 << 8));
+    set(&mut regs, 0x28C6C, 3);
+    assert!(check(&regs, Some(0)).is_err());
+    // The view (MIP_LEVEL) with EQAA after it.
+    let mut regs = clean_color();
+    set(&mut regs, 0x28C6C, 1 << 26);
+    set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
+    assert_eq!(check(&regs, Some(0)), Err(name::TARGET_VIEW));
+    // EQAA alone.
+    let mut regs = clean_color();
+    set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
+    assert_eq!(check(&regs, Some(0)), Err(name::TARGET_MSAA_EQAA));
+    // Depth: the format, then the view and the bases.
+    let mut regs = Regs::new();
+    set(&mut regs, 0x28040, 1 | (2 << 16));
+    set(&mut regs, 0x28044, 1);
+    set(&mut regs, 0x28008, (1 << 26) | 3);
+    assert_eq!(check(&regs, None), Err(name::TARGET_ZS_FORMAT));
+    // Depth: the view (MIPID) first.
+    let mut regs = Regs::new();
+    set(&mut regs, 0x28040, 3 | (27 << 4));
+    set(&mut regs, 0x28048, 0x100);
+    set(&mut regs, 0x2801C, 63 | (63 << 16));
+    set(&mut regs, 0x28008, 1 << 26);
+    assert_eq!(check(&regs, None), Err(name::TARGET_VIEW));
+    // Depth must change nothing: the same target with a clean view.
+    set(&mut regs, 0x28008, 0);
+    assert_eq!(check(&regs, None), depth_target_spec(&regs));
 }
 
 #[test]

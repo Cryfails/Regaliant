@@ -71,7 +71,10 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
             store.observe_refill_view(&arena, A, (0, 0), (0, 1), false, evidence);
             store.observe_image_writes(at.cmd(), false, evidence, None);
             assert!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED));
-            assert!(evidence.contains(name::IMAGE_FORMAT_USAGE));
+            // fixm4tgt: the cube refusal is the view's native stop; the format's usage rule after it is research only.
+            assert!(!evidence.contains(name::IMAGE_FORMAT_USAGE));
+            assert!(evidence.reason_lines().iter().any(|line| line.starts_with(&format!("research {}: ", name::IMAGE_FORMAT_USAGE))
+                && line.ends_with(&format!("after native stop at {}", name::IMAGE_CUBE_UNSUPPORTED))));
             frame.finish(at, opcode, Verdict::Skip(name::IMAGE_CUBE_UNSUPPORTED), Some(name::IMAGE_CUBE_UNSUPPORTED.into()), false, false);
         }
         let what_if = <D::WhatIf as crate::gpu::native_frame::issue::allwhy::what_if::Policy>::ENABLED;

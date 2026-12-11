@@ -64,10 +64,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refill_for_views(io, &bindless_views())
     }
 
+    /// The slot refills in the native order (`refill_for_views`: each view's plane check, then its plan, stopping at the first refusal).
+    /// The first refusal is the native stop; a later view's refusals are research lines (`NativeStop`).
     pub(in crate::gpu::native_frame::images) fn observe_slot_refills(&self, arena: &dyn Arena, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
         if self.refills.refill.is_idle() {
             return;
         }
+        let mut stop = crate::gpu::native_frame::issue::allwhy::NativeStop::default();
         let mut seen = HashSet::new();
         for v in bindless_views() {
             if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
@@ -77,12 +80,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(Some(_)) => continue,
                 Ok(None) => {
                     let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
-                    self.observe_refill_view(arena, v.base, (v.levels.0, hi), v.layers, false, evidence);
+                    stop.nested(evidence, |evidence| self.observe_refill_view(arena, v.base, (v.levels.0, hi), v.layers, false, evidence));
                 }
-                Err(name) => {
-                    evidence.failure(name);
-                    evidence.detail(name, format!("refill_slot:{:#x}", v.base));
-                }
+                Err(name) => stop.refuse(evidence, name, Some(format!("refill_slot:{:#x}", v.base))),
             }
         }
     }

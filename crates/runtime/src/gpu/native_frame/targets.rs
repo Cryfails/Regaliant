@@ -1420,7 +1420,7 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
     Ok((t, facts))
 }
 
-use super::issue::allwhy::Evidence;
+use super::issue::allwhy::{Evidence, NativeStop};
 use super::issue::allwhy::what_if::{Outcome as DrawOutcome, wifdraw::{self, DecisionForm, DrawRule, REGISTERS, Visit as DrawVisit, decide}};
 
 const POPS_SAMPLES: DrawRule = DrawRule::new("draw.pops.overlap_samples", refusal::POPS_OVERLAP_SAMPLES_RESERVED, "AMD gfx103 DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER and OVERLAP_SAMPLE_COUNT");
@@ -1826,12 +1826,26 @@ pub(super) fn observe_bound_image_specs(regs: &Regs, select: ColorSelect, eviden
 }
 
 /// Called with the geometry register proof. A rejected slot leaves the others' inputs intact.
+///
+/// The decode in the native order (`decode_with`): the rasterizer's sample count, the colour mode and every written slot (`colors_of`:
+/// format, slot fields, view), the slot alias, the depth attachment (`depth_of`), the draw fields, the reserved bits (slots, then the
+/// depth rows) and the raster samples (`msaa::decide`). The first refusal is the native stop and the only failing rule; every refusal
+/// after it is a research line (`NativeStop`). A slot's or the depth target's other description rules are the bind's
+/// (`observe_bound_image_specs`), not this decode's.
 pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: &Modes, evidence: &mut Evidence) {
-    let log2 = super::msaa::log2_samples(regs).map_err(|name| evidence.failure(name)).ok();
+    let mut stop = NativeStop::default();
+    let log2 = match super::msaa::log2_samples(regs) {
+        Ok(log2) => Some(log2),
+        Err(name) => {
+            stop.refuse(evidence, name, None);
+            None
+        }
+    };
     let mut colors = [None; MAX_COLOR];
+    let mut written = Vec::new();
     let mode = cb_mode(regs);
     if !geometry_mode_supported(mode) {
-        evidence.failure(refusal::CB_MODE_UNSUPPORTED);
+        stop.refuse(evidence, refusal::CB_MODE_UNSUPPORTED, None);
     }
     if let Some(sel) = select.filter(|_| mode == 1) {
         for (i, color) in colors.iter_mut().enumerate() {
@@ -1839,80 +1853,82 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
             if sel.mask(i) == 0 || (ctx(regs, super::images::color_info_addr(slot)) >> 2) & 31 == 0 {
                 continue;
             }
-            observe_color_slot(regs, slot, log2, true, evidence);
+            observe_color_slot(regs, slot, log2, &mut stop, evidence);
+            written.push(slot);
             *color = log2.and_then(|samples| color_slot(regs, slot, samples).ok().flatten());
         }
     } else if select.is_none() && mode == 1 {
         evidence.unevaluated("color_slots:pixel_exports");
     }
     if colors_alias(&colors) {
-        evidence.failure(refusal::COLOR_SLOTS_ALIAS);
+        stop.refuse(evidence, refusal::COLOR_SLOTS_ALIAS, None);
     }
     let facts = ds_facts_of(regs);
     let depth = match depth_of(regs, modes) {
         Ok((depth, _)) => depth,
         Err(name) => {
-            evidence.failure(name);
+            stop.refuse(evidence, name, None);
             evidence.unevaluated("depth_attachment:target_view");
             None
         }
     };
-    if depth.is_some() {
-        if let Err(name) = super::images::depth_target_spec(regs) {
-            evidence.failure(name);
-        }
-    }
     let _ = draw_fields_into(regs, &colors, &facts, log2, |name| {
-        evidence.failure(name);
+        stop.refuse(evidence, name, None);
         Ok(())
     });
-    reserved_bits::observe(regs, &colors, depth.as_ref(), evidence);
+    for &slot in &written {
+        reserved_bits::observe_slot(regs, slot, &mut stop, evidence);
+    }
+    reserved_bits::observe(regs, &colors, depth.as_ref(), &mut stop, evidence);
     if let Some(log2) = log2 {
         let zinfo = ctx(regs, 0x28040);
-        super::msaa::observe(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 }, evidence);
+        super::msaa::observe(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 }, &mut stop, evidence);
     } else {
         evidence.unevaluated("raster_samples:sample_count");
     }
 }
 
-fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, geometry: bool, evidence: &mut Evidence) {
+/// One written colour slot in the native order (`color_slot`): the format, the slot fields (`slot_fields_into`, which stops at its first
+/// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
+fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
     if tables::color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
-        evidence.failure(refusal::COLOR_FORMAT_UNMAPPED);
+        stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
-        evidence.failure(name);
-        evidence.detail(name, format!("color_slot:{slot}"));
+        stop.refuse(evidence, name, Some(format!("color_slot:{slot}")));
         Ok(())
     });
     if log2.is_none() {
         evidence.unevaluated(format!("color_slot_samples:{slot}:raster_samples"));
     }
-    if geometry { reserved_bits::observe_slot(regs, slot, evidence); }
-    if let Err(name) = super::images::color_target_spec(regs, slot) {
-        evidence.failure(name);
+    let (a2, a3) = (ctx(regs, 0x28EC0 + 4 * slot), ctx(regs, 0x28EE0 + 4 * slot));
+    if let Err(why) = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * slot), a2, a3) {
+        stop.refuse(evidence, super::images::color_target_spec(regs, slot).err().unwrap_or(why), None);
     }
 }
 
+/// A CB RESOLVE in the native order (`decode_resolve`): the sample match, the supported count, the two slots, then the pair's form.
 pub(super) fn observe_resolve(regs: &Regs, evidence: &mut Evidence) {
+    let mut stop = NativeStop::default();
     let a0 = ctx(regs, 0x28c74);
     let ns = (a0 >> 12) & 7;
     let nf = (a0 >> 15) & 3;
     if ns != nf {
-        evidence.failure(refusal::TARGET_EQAA_UNMODELED);
+        stop.refuse(evidence, refusal::TARGET_EQAA_UNMODELED, None);
     }
     if !(1..=3).contains(&nf) {
-        evidence.failure(super::msaa::refusal::RESOLVE_FORM);
+        stop.refuse(evidence, super::msaa::refusal::RESOLVE_FORM, None);
     }
     for (slot, samples) in [(0, (1..=3).contains(&nf).then_some(nf)), (1, Some(0))] {
         if (ctx(regs, super::images::color_info_addr(slot)) >> 2) & 31 != 0 {
-            observe_color_slot(regs, slot, samples, false, evidence);
+            observe_color_slot(regs, slot, samples, &mut stop, evidence);
         } else {
-            evidence.failure(super::msaa::refusal::RESOLVE_FORM);
+            stop.refuse(evidence, super::msaa::refusal::RESOLVE_FORM, None);
         }
     }
     if let Err(name) = decode_resolve(regs) {
-        evidence.failure(name);
+        stop.refuse(evidence, name, None);
     }
 }
 
@@ -2501,6 +2517,33 @@ mod tests {
 
     fn sel(r: &Regs) -> ColorSelect {
         ColorSelect::of(r, 1)
+    }
+
+    /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
+    /// post-depth coverage field, after the slot's field) is a research line. A clean slot is strict's decode with no failing rule and no research.
+    #[test]
+    fn fixm4tgt_geometry_observe_seals_only_the_native_stop() {
+        use crate::gpu::native_frame::issue::allwhy::Evidence;
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let modes = crate::gpu::offer_modes::current();
+        let mut r = Regs::new();
+        color0(&mut r);
+        assert!(decode(&r, sel(&r)).is_ok());
+        let mut clean = Evidence::default();
+        observe_geometry(&r, Some(sel(&r)), &modes, &mut clean);
+        assert!(!clean.has_failure());
+        assert!(!clean.reason_lines().iter().any(|line| line.starts_with("research ")), "{:#?}", clean.reason_lines());
+        set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (1 << 7));
+        set(&mut r, 0x2880C, 1 << 23);
+        assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_LINEAR_GENERAL_UNMODELED));
+        let mut evidence = Evidence::default();
+        observe_geometry(&r, Some(sel(&r)), &modes, &mut evidence);
+        let lines = evidence.reason_lines();
+        assert!(evidence.contains(refusal::TARGET_LINEAR_GENERAL_UNMODELED));
+        assert!(!evidence.contains(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED));
+        assert_eq!(lines.iter().filter(|line| line.starts_with("failure ")).count(), 1, "{lines:#?}");
+        let research = format!("research {}: after native stop at {}", refusal::POST_DEPTH_COVERAGE_UNSUPPORTED, refusal::TARGET_LINEAR_GENERAL_UNMODELED);
+        assert!(lines.contains(&research), "{lines:#?}");
     }
 
     #[test]

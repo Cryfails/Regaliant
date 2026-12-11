@@ -617,14 +617,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.observe_guest_sync_with::<false>(arena, r, evidence);
     }
 
-    /// Records every reason the guest sync of `r` is refused for; returns the first (the one `guest_sync_refusal_of` names, the
-    /// layers first), so a caller that stops where the native sync stops can.
+    /// The guest sync decision of `r` as the native path makes it, and the reasons after it as research lines. The native stop is the
+    /// first refusal in the order of the decision this observer stands for: the refill's layer sync (`REFILL`, `decide_sync_requirement`
+    /// over `guest_sync_refusal_of`) asks the layers first, then the auxiliary buffers, then the save holes; a reader's sync before it
+    /// reads (`sync_to_arena_of` over `guest_sync_predicate`) asks the auxiliary buffers and the save holes first, then the layers. Only
+    /// that stop is a failing rule (`Evidence::failure`); every other refusal the walk finds is a research line (`Evidence::research`,
+    /// "after native stop at <stop>"), never a failing rule, a root or a sealed outcome. Returns the stop. Cost: run-all only, the walk
+    /// it already made plus one small vector of the refused layers.
     pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<&'static str> {
         use super::super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
         if r.len == 0 {
             return None;
         }
-        let mut refused = None;
+        let mut refused_layers: Vec<(&'static str, String)> = Vec::new();
         let end = r.base.saturating_add(r.len);
         for base in self.over(r.base, end) {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
@@ -641,19 +646,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     evidence.unevaluated("image_guest_sync:msaa_copy_pipeline");
                 }
                 if let Verdict::Refuse(name) = answer {
-                    refused = refused.or(Some(name));
-                    evidence.failure(name);
-                    evidence.detail(name, format!("guest_sync:{base:#x}:layer:{layer}"));
+                    refused_layers.push((name, format!("guest_sync:{base:#x}:layer:{layer}")));
                 }
             }
         }
-        let auxiliary = self.auxiliary_meeting(r);
+        let auxiliary = self.auxiliary_meeting(r).map(|(_, why)| why);
         let uncovered = self.uncovered_hole(arena, r);
-        for why in [auxiliary.map(|(_, why)| why), uncovered].into_iter().flatten() {
-            refused = refused.or(Some(why));
-            evidence.failure(why);
+        let range = [auxiliary, uncovered].into_iter().flatten().map(|why| (why, None));
+        let layers = refused_layers.into_iter().map(|(why, at)| (why, Some(at)));
+        let ordered: Vec<(&'static str, Option<String>)> = if REFILL { layers.chain(range).collect() } else { range.chain(layers).collect() };
+        let mut stop = None;
+        for (why, at) in ordered {
+            match stop {
+                None => {
+                    stop = Some(why);
+                    evidence.failure(why);
+                    if let Some(at) = at {
+                        evidence.detail(why, at);
+                    }
+                }
+                Some(native) => evidence.research(format!("{why}: {}: after native stop at {native}", at.as_deref().unwrap_or("guest_sync range"))),
+            }
         }
-        refused
+        stop
     }
 
     /// See [`ImageStore::sync_to_arena`].

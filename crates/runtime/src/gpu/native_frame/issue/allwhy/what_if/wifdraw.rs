@@ -490,13 +490,14 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
     use std::fmt::Write;
     for (event, evaluation, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifdraw") {
         let (file, line, column) = event.site();
-        let start = file.find("crates/").or_else(|| file.find("crates\\")).unwrap_or(0);
+        let crate_path = file.find("crates/").or_else(|| file.find("crates\\"))
+            .map(|index| &file[index..]).unwrap_or("<crate path unavailable>");
         let _ = writeln!(text,
             "sealed_draw={} owner={:?} part={:?} prerequisite={:?} scenario={} class={} kind={:?} command={} version={} generation={} offer={} specialization={} evaluation={} predicate={} branch={} outcome={:?} consumer={} site={}:{}:{}",
             input.row.check, input.row.owner, input.row.part, input.row.prerequisite, input.scenario, input.class,
             input.provenance.kind(), input.occurrence.command, input.occurrence.version, input.occurrence.generation,
             input.device_offer, input.specialization, evaluation, event.predicate(), event.branch(), event.outcome(),
-            event.consumption(), &file[start..], line, column);
+            event.consumption(), crate_path, line, column);
     }
 }
 
@@ -508,6 +509,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_fixed_draw_state_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_geometry_state_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_raster_assembly_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_depth_and_draw_state_inputs_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
@@ -520,6 +522,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_completed_depth_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_attachment_cell_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_target_format_fixture());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_color_clear_deferral_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_texture_view_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_reserved_bit_fixtures());
     batches.push(crate::gpu::native_frame::targets::seal_pops_fixtures());
@@ -1018,6 +1021,26 @@ impl Visit<'_> {
             "draw.program.pixel_tests_declaration" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::stored_tests_match_check", check: "draw.program.pixel_tests_declaration", part: "predicate part", prerequisite: "bound pixel and memory-write fact" },
                 "known_state", "actual native decoded draw state or bound pixel program",
+            ),
+            "draw.state.assembly" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::assembly", check: "draw.state.assembly", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "assembly", "actual decoded target aspects, primitive form and raster registers",
+            ),
+            "draw.state.stencil" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::stencil", check: "draw.state.stencil", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "stencil_faces", "actual decoded target aspects, primitive form and raster registers",
+            ),
+            "draw.state.raster_registers" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::raster_registers_ms", check: "draw.state.raster_registers", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "raster_registers", "actual decoded target aspects, primitive form and raster registers",
+            ),
+            "draw.target.color_clear_deferred" => (
+                RowKey { family: "wifdraw", owner: "images/target_spec.rs::bind_color_with", check: "draw.target.color_clear_deferred",
+                    part: "color slot or depth plane", prerequisite: "applicable target bind descendant" },
+                input_class?, "actual full bound target extent, tracked metadata fill layers and ordered refill debt",
             ),
             _ => return None,
         };

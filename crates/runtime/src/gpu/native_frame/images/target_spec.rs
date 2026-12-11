@@ -1346,14 +1346,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         return Err(why);
                     }
                     let full = (0, 0, target.width, target.height);
-                    let defer = begin.is_some_and(|(area, count)| area == full && clear.layers == (target.slice, count))
-                        && !self.refill_view_owed(target.base, (0, 0), clear.layers);
+                    let refill_owed = || self.refill_view_owed(target.base, (0, 0), clear.layers);
                     const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
-                    if ImagePredicate::legacy_branch::<WHAT_IF>(DEFER.id(), defer, "defer_into_rendering", "record_transfer_clear", |marker| {
-                        if let Some(visit) = &mut shadow {
-                            visit.image_selector(DEFER, slot as u8, Some(target.base), "full_area_clear_without_refill", marker);
-                        }
+                    let defer = if WHAT_IF && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation(DEFER.id(), 0, COLOR_CLEAR_SLOTS.get(slot as usize).copied())
                     }) {
+                        admit_color_clear_deferral(&mut evaluation, begin, full, target.slice, clear.layers, refill_owed)
+                    } else {
+                        admit_color_clear_deferral(&mut rdna::seal::Evaluation::off(), begin, full, target.slice, clear.layers, refill_owed)
+                    };
+                    if WHAT_IF && let Some(visit) = &mut shadow {
+                        visit.check(DEFER, slot as u8, Outcome::Selector {
+                            taken: defer, route: "full_area_clear_without_refill",
+                        }, Some(target.base));
+                    }
+                    if defer {
                         deferred = Some(clear);
                     } else {
                         let e = &self.active.surfaces[&target.base];
@@ -1627,6 +1634,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 type CompletedDepthBind = (Surface, Option<DepthClearJob>);
+
+const COLOR_CLEAR_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+
+#[inline]
+fn color_clear_deferral_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, begin: Option<(CoverRect, u32)>,
+    full: CoverRect, slice: u32, layers: (u32, u32), refill_owed: impl FnOnce() -> bool,
+) -> bool {
+    if !begin.is_some_and(|(area, count)| area == full && layers == (slice, count)) {
+        return rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.transfer_area", false);
+    }
+    if refill_owed() {
+        rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.transfer_refill", false)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.deferred", true)
+    }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame::images) fn admit_color_clear_deferral<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, begin: Option<(CoverRect, u32)>,
+    full: CoverRect, slice: u32, layers: (u32, u32), refill_owed: impl FnOnce() -> bool,
+) -> bool {
+    let deferred = color_clear_deferral_predicate(evaluation, begin, full, slice, layers, refill_owed);
+    rdna::consume_decision!(P, evaluation, "draw.target.color_clear_deferred.consume", deferred)
+}
 
 #[inline]
 fn depth_refill_admission<P: rdna::seal::EvaluationPolicy>(

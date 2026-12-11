@@ -1860,7 +1860,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     } else {
         ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))
     }?;
-    state_predicate::assembly::<false>(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines).value?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
+    {
+        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+    } else {
+        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+    }?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
@@ -1878,14 +1884,26 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     } else {
         ds::shader_control(ctx(regs, 0x2880C))
     }?;
-    state_predicate::raster_registers_ms::<false>(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1).value?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.raster_registers", 0, None))
+    {
+        ds::admit_raster_registers_ms(&mut evaluation, regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+    } else {
+        ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+    }?;
     let dctl = ctx(regs, 0x28800);
     let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
-    let stencil = state_predicate::stencil::<false>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test).value?;
+    let stencil = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.stencil", 0, None))
+    {
+        ds::admit_stencil(&mut evaluation, stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)
+    } else {
+        ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)
+    }?;
     let (bias_on, bias, _, bias_unit) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bias", 0, None))
     {

@@ -348,15 +348,40 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
 /// compare function (STENCILFUNC_BF, bits 20..22), operations (DB_STENCIL_CONTROL bits 12..23) and DB_STENCILREFMASK_BF. A
 /// draw that does not test stencil has no stencil state to read: the default words.
 pub fn stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> Result<[StencilWords; 2], &'static str> {
+    admit_stencil(&mut rdna::seal::Evaluation::off(), dctl, sctl, refm, refm_bf, s_test, z_test)
+}
+
+#[inline]
+pub(super) fn admit_stencil<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool,
+) -> Result<[StencilWords; 2], &'static str> {
+    let result = stencil_predicate(evaluation, dctl, sctl, refm, refm_bf, s_test, z_test);
+    rdna::consume_decision!(P, evaluation, "draw.state.stencil.consume", result)
+}
+
+#[inline]
+fn stencil_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool,
+) -> Result<[StencilWords; 2], &'static str> {
     if !s_test {
-        return Ok([StencilWords::default(); 2]);
+        return rdna::decide!(P, evaluation, "draw.state.stencil.disabled", Ok([StencilWords::default(); 2]));
     }
     // The depth test can reject a fragment when it is on and not ALWAYS (ZFUNC bits 4..6), or the depth bounds test is on
     // (bit 3).
     let depth_can_fail = (z_test && (dctl >> 4) & 7 != 7) || dctl & (1 << 3) != 0;
-    let front = face(sctl & 0xFFF, dctl >> 8, refm, depth_can_fail)?;
-    let back = if dctl & (1 << 7) != 0 { face((sctl >> 12) & 0xFFF, dctl >> 20, refm_bf, depth_can_fail)? } else { front };
-    Ok([front, back])
+    let front = match face(sctl & 0xFFF, dctl >> 8, refm, depth_can_fail) {
+        Ok(state) => state,
+        Err(name) => return rdna::decide!(P, evaluation, "draw.state.stencil.front_refused", Err(name)),
+    };
+    let back = if dctl & (1 << 7) != 0 {
+        match face((sctl >> 12) & 0xFFF, dctl >> 20, refm_bf, depth_can_fail) {
+            Ok(state) => state,
+            Err(name) => return rdna::decide!(P, evaluation, "draw.state.stencil.back_refused", Err(name)),
+        }
+    } else {
+        front
+    };
+    rdna::decide!(P, evaluation, "draw.state.stencil.admitted", Ok([front, back]))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1120,22 +1145,37 @@ fn line_width_predicate<P: rdna::seal::EvaluationPolicy>(
 /// * PA_SC_CLIPRECT_RULE (0x2820C) CLIP_RULE (bits 0..15) other than 0xFFFF: the clip rectangles (0x28210..) then clip, and
 ///   no Vulkan state does that (0xFFFF passes a pixel whichever rectangles it is in).
 pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool) -> Result<(), &'static str> {
-    assembly_checks(mode, window_offset, vs_out, strmout, cliprect_rule, lines, Err)
+    admit_assembly(&mut rdna::seal::Evaluation::off(), mode, window_offset, vs_out, strmout, cliprect_rule, lines)
 }
 
-pub(super) fn assembly_checks(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+pub(super) fn assembly_checks(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool, refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    assembly_predicate(&mut rdna::seal::Evaluation::off(), mode, window_offset, vs_out, strmout, cliprect_rule, lines, refuse)
+}
+
+#[inline]
+pub(super) fn admit_assembly<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool,
+) -> Result<(), &'static str> {
+    let result = assembly_predicate(evaluation, mode, window_offset, vs_out, strmout, cliprect_rule, lines, Err);
+    rdna::consume_decision!(P, evaluation, "draw.state.assembly.consume", result)
+}
+
+#[inline]
+fn assembly_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     use refusal as r;
-    if strmout != 0 {
-        refuse(r::STREAMOUT)?;
+    if strmout != 0 && let Err(reason) = refuse(r::STREAMOUT) {
+        return rdna::decide!(P, evaluation, "draw.state.assembly.streamout", Err(reason));
     }
-    if cliprect_rule & 0xFFFF != 0xFFFF {
-        refuse(r::CLIPRECT_RULE)?;
+    if cliprect_rule & 0xFFFF != 0xFFFF && let Err(reason) = refuse(r::CLIPRECT_RULE) {
+        return rdna::decide!(P, evaluation, "draw.state.assembly.cliprect", Err(reason));
     }
-    if mode & (1 << 20) != 0 {
-        refuse(r::PERSP_CORR_OFF)?;
+    if mode & (1 << 20) != 0 && let Err(reason) = refuse(r::PERSP_CORR_OFF) {
+        return rdna::decide!(P, evaluation, "draw.state.assembly.perspective", Err(reason));
     }
-    if mode & (1 << 16) != 0 && window_offset != 0 {
-        refuse(r::WINDOW_OFFSET)?;
+    if mode & (1 << 16) != 0 && window_offset != 0 && let Err(reason) = refuse(r::WINDOW_OFFSET) {
+        return rdna::decide!(P, evaluation, "draw.state.assembly.window_offset", Err(reason));
     }
     let named = [
         (1 << 20, r::VS_OUT_KILL),
@@ -1143,9 +1183,11 @@ pub(super) fn assembly_checks(mode: u32, window_offset: u32, vs_out: u32, strmou
         (if lines { 1 << 27 } else { 0 }, r::VS_OUT_LINE_WIDTH),
     ];
     for (mask, name) in named {
-        if vs_out & mask != 0 { refuse(name)?; }
+        if vs_out & mask != 0 && let Err(reason) = refuse(name) {
+            return rdna::decide!(P, evaluation, "draw.state.assembly.vertex_output", Err(reason));
+        }
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "draw.state.assembly.admitted", Ok(()))
 }
 
 /// The vertex stage's edge flag output (PA_CL_VS_OUT_CNTL bit 17, USE_VTX_EDGE_FLAG): the edge flag marks the edges the line and point
@@ -1959,6 +2001,21 @@ pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'
 /// PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE (bit 16, row ctx-0718) are the multisample state's own, decided there (`msaa::refusal::MSAA_DISABLED`,
 /// `PS_ITER_INCONSISTENT`), so they are left out here; a one-sample draw holds both clear as it always did. Same cost: the skip is one `and`.
 pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> Result<(), &'static str> {
+    admit_raster_registers_ms(&mut rdna::seal::Evaluation::off(), regs, lines, points, msaa)
+}
+
+#[inline]
+pub(super) fn admit_raster_registers_ms<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, lines: bool, points: bool, msaa: bool,
+) -> Result<(), &'static str> {
+    let result = raster_registers_ms_predicate(evaluation, regs, lines, points, msaa);
+    rdna::consume_decision!(P, evaluation, "draw.state.raster_registers.consume", result)
+}
+
+#[inline]
+fn raster_registers_ms_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, lines: bool, points: bool, msaa: bool,
+) -> Result<(), &'static str> {
     for c in checks() {
         let read = match c.when {
             Need::Always => true,
@@ -1969,12 +2026,17 @@ pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -
             let word = ctx(regs, c.addr);
             let skip = raster_skip(msaa, c.addr);
             if (word ^ c.want) & c.mask & !skip != 0 {
-                return Err(first_bad(c.addr, c.when, word, skip));
+                return rdna::decide!(P, evaluation, "draw.state.raster_registers.register", Err(first_bad(c.addr, c.when, word, skip)));
             }
         }
     }
-    window_offset(regs)?;
-    guard_band(regs)
+    if let Err(name) = window_offset(regs) {
+        return rdna::decide!(P, evaluation, "draw.state.raster_registers.window_offset", Err(name));
+    }
+    match guard_band(regs) {
+        Ok(()) => rdna::decide!(P, evaluation, "draw.state.raster_registers.admitted", Ok(())),
+        Err(name) => rdna::decide!(P, evaluation, "draw.state.raster_registers.guard_band", Err(name)),
+    }
 }
 
 fn raster_skip(msaa: bool, address: u32) -> u32 {

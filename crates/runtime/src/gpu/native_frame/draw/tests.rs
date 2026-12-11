@@ -7962,3 +7962,42 @@ pub(in crate::gpu::native_frame) fn seal_depth_and_draw_state_inputs_fixture() -
     }
     scope.take_sealed()
 }
+
+pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+
+    for (mode, window, out, stream, clips, lines, accepted) in [
+        (0, 0, 0, 0, 0xffff, false, true),
+        (0, 0, 0, 1, 0xffff, false, false),
+        (0, 0, 0, 0, 0xfffe, false, false),
+        (1 << 20, 0, 0, 0, 0xffff, false, false),
+        (1 << 16, 1, 0, 0, 0xffff, false, false),
+        (0, 0, 1 << 20, 0, 0xffff, false, false),
+        (0, 0, 1 << 28, 0, 0xffff, false, false),
+        (0, 0, 1 << 27, 0, 0xffff, true, false),
+        (0, 0, 1 << 27, 0, 0xffff, false, true),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.assembly", 0, None).unwrap();
+        assert_eq!(ds::admit_assembly(&mut evaluation, mode, window, out, stream, clips, lines).is_ok(), accepted);
+    }
+
+    for (dctl, sctl, test, accepted) in [(0, 0, false, true), (0, 0, true, true),
+        (0, 13, true, false), (1 << 7, 13 << 12, true, false), (0, 13 << 12, true, true)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.stencil", 0, None).unwrap();
+        assert_eq!(ds::admit_stencil(&mut evaluation, dctl, sctl, 0x55ff_0000, 0x55ff_0000, test, false).is_ok(), accepted);
+    }
+
+    let regs = regs_with(0x10d0980000);
+    for (field, bits, accepted) in [(0x28A48, targets::ctx(&regs, 0x28A48) | 1, false),
+        (0x28200, 1, false), (0x28BE8, f32::NAN.to_bits(), false),
+        (0x28BE8, 3.0f32.to_bits(), true)] {
+        let mut candidate = regs.clone();
+        set(&mut candidate, field, bits);
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.raster_registers", 0, None).unwrap();
+        assert_eq!(ds::admit_raster_registers_ms(&mut evaluation, &candidate, false, false, false).is_ok(), accepted, "{field:#x}");
+    }
+    scope.take_sealed()
+}

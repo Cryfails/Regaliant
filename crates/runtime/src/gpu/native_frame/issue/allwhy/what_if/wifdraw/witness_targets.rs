@@ -477,6 +477,32 @@ pub(in crate::gpu::native_frame) fn seal_target_format_fixture() -> rdna::seal::
     scope.take_sealed()
 }
 
+pub(in crate::gpu::native_frame) fn seal_color_clear_deferral_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::target_spec::admit_color_clear_deferral;
+
+    let mut scope = Scope::seal_fixture();
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    let regs = color_regs();
+    let target = color_target_spec(&regs, 0).unwrap();
+    for class in ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"] {
+        let mut rig = Rig::new();
+        rig.0.surf_insert(COLOR, color_entry(target));
+        for (begin, expected) in [
+            (None, false), (Some(((0, 0, SIDE - 1, SIDE), 1)), false),
+            (Some((FULL, 2)), false), (Some((FULL, 1)), true),
+        ] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.target.color_clear_deferred", 0, Some(class)).unwrap();
+            assert_eq!(admit_color_clear_deferral(&mut evaluation, begin, FULL, 0, (0, 1),
+                || rig.0.refill_view_owed(COLOR, (0, 0), (0, 1))), expected);
+        }
+        rig.0.refill_mark(GuestRange { base: COLOR, len: 1 });
+        let mut evaluation = visit.exact_guard_evaluation("draw.target.color_clear_deferred", 0, Some(class)).unwrap();
+        assert!(!admit_color_clear_deferral(&mut evaluation, Some((FULL, 1)), FULL, 0, (0, 1),
+            || rig.0.refill_view_owed(COLOR, (0, 0), (0, 1))));
+    }
+    scope.take_sealed()
+}
+
 pub(in crate::gpu::native_frame) fn seal_texture_view_fixture() -> rdna::seal::WitnessBatch {
     let mut rig = Rig::new();
     let color = color_target_spec(&color_regs(), 0).unwrap();

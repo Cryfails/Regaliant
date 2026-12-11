@@ -633,11 +633,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         let words = draw_packet_words(c.opcode);
         visit.check(OPCODE, 0, Outcome::Exact(draw_opcode_supported(c.opcode)), Some(u64::from(c.opcode)));
-        let instances = instance_count_proof::<true>(c);
-        let value = instances.result.is_ok().then_some(u64::from(c.num_instances));
-        let _ = capture_decision(Some(visit), 0, value, instances);
+        let instances = instance_count_proof::<false>(c).result;
+        visit.result(COUNT_PROOF, 0, &instances, instances.as_ref().ok().map(|_| u64::from(c.num_instances)));
         if words == 0 {
             return;
+        }
+        if instances.is_err() {
+            missing_count_delivery(visit);
         }
         let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
         targets::what_if_pops(c.regs, mode, || self.dev.pixel_interlock(), visit);
@@ -750,9 +752,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let word = |i| c.payload.get(i).copied();
         what_if_sgpr(visit, word(1), false);
         what_if_sgpr(visit, word(2), true);
-        let base_proof = indirect_base_proof::<true>(c);
-        let operand = base_proof.result.as_ref().ok().copied();
-        let base = if let Ok(base) = capture_decision(Some(visit), 0, operand, base_proof) {
+        let base_proof = indirect_base_proof::<false>(c).result;
+        let operand = base_proof.as_ref().ok().copied();
+        visit.result(INDIRECT_BASE, 0, &base_proof, operand);
+        let base = if let Ok(base) = base_proof {
             if let Some(offset) = word(0) {
                 production(Some(visit), INDIRECT_ADD, 0, Some(u64::from(offset)), indirect_start_check::<true>(base, offset))
             } else {
@@ -764,6 +767,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 None
             }
         } else {
+            missing_set_base_delivery(visit);
             visit.check(INDIRECT_ADD, 0, Outcome::Unresolved("set_base_value_absent"), None);
             None
         };
@@ -1578,6 +1582,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             let decision = pixel_storage_admission::<true>(c.regs, tgt, program.ps_early_tests, ps);
                             if decision.value.is_err() || ps.is_some() {
                                 let _ = production(shadow.as_deref_mut(), PIXEL_STORAGE, part, None, decision);
+                            } else if io.writes_memory.is_none() && c.regs.proven_addr(targets::DB_SHADER_CONTROL) && c.regs.proven_addr(0x28800)
+                                && let Some(visit) = &mut shadow
+                            {
+                                let pass_bits = pixel_storage_partition(visit, c.regs, tgt, program.ps_early_tests, crate::gpu::offer_modes::current().early_and_late);
+                                visit.check(PIXEL_STORAGE, part, Outcome::Finite { encodings: 2, pass_bits }, None);
                             }
                             let _ = pixel_storage_checks(c.regs, tgt, program.ps_early_tests, ps, |name| {
                                 evidence.failure(name);
@@ -1915,6 +1924,9 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
         capture_mask(&mut visit, INDIRECT_FLAGS, part as u8, None, mask, None);
     }
     assert_eq!(geometry_mode_partition(&mut visit), 3);
+    assert_eq!(index_type_partition(&mut visit), 3);
+    missing_count_delivery(&mut visit);
+    missing_set_base_delivery(&mut visit);
     for width in [2, 4] {
         alignment_partition(&mut visit, INDEX_BASE_ALIGN, 0, width);
         alignment_partition(&mut visit, RANGE_ALIGN, 0, width);
@@ -2116,6 +2128,23 @@ pub(super) fn depth_writer_partition(visit: &mut DrawVisit<'_>, base: u64, plane
     }
 }
 
+pub(super) fn pixel_storage_partition(
+    visit: &mut DrawVisit<'_>, regs: &Regs, tgt: &Targets, early: bool, offered: bool,
+) -> u64 {
+    let shader = targets::ctx(regs, targets::DB_SHADER_CONTROL);
+    let mut pass = 0;
+    for (writes, class) in [(false, "no_memory_write"), (true, "memory_write")] {
+        let order = Some(targets::ps_order(shader, writes, offered));
+        let result = if let Some(mut evaluation) = visit.varied_draw_evaluation("draw.program.pixel_storage_order", class, u64::from(offered)) {
+            admit_pixel_storage(&mut evaluation, regs, tgt, early, order)
+        } else {
+            pixel_storage_admission::<false>(regs, tgt, early, order).value
+        };
+        pass |= u64::from(result.is_ok()) << u32::from(writes);
+    }
+    pass
+}
+
 pub(super) fn pixel_test_partition(visit: &mut DrawVisit<'_>, program: &GraphicsProgram, shader: u32, early_and_late: bool) -> u64 {
     let mut bits = 0;
     for (writes, class) in [(false, "no_memory_write"), (true, "memory_write")] {
@@ -2127,6 +2156,27 @@ pub(super) fn pixel_test_partition(visit: &mut DrawVisit<'_>, program: &Graphics
         bits |= u64::from(matches) << u32::from(writes);
     }
     bits
+}
+
+fn missing_count_delivery(visit: &mut DrawVisit<'_>) {
+    // NUM_INSTANCES delivery, by the packet or seed, is the only condition
+    // this predicate asks for. Its result does not synthesize a draw count.
+    for delivered in [false, true] {
+        if let Some(mut evaluation) = visit.draw_delivery_evaluation("draw.instances.proof") {
+            let _ = admit_instance_count(&mut evaluation, delivered);
+        }
+    }
+}
+
+fn missing_set_base_delivery(visit: &mut DrawVisit<'_>) {
+    // SET_BASE accepts an aligned address. Its delivery decision is
+    // invariant over that value, so one aligned address witnesses presence.
+    // The premise never supplies this representative to the address consumer.
+    for base in [None, Some(crate::mem::GUEST_BASE)] {
+        if let Some(mut evaluation) = visit.draw_delivery_evaluation("draw.indirect.set_base") {
+            let _ = admit_indirect_base(&mut evaluation, base);
+        }
+    }
 }
 
 fn geometry_mode_partition(visit: &mut DrawVisit<'_>) -> u64 {

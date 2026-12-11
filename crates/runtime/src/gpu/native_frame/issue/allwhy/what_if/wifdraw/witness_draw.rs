@@ -216,7 +216,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
         let scope = target_scope(|visit| {
             assert_eq!(resolve_route::<true>(mode, Some(visit)), mode == 3);
         });
-        expect(&scope, AT, "draw.color_route", 0, mode == 3);
+        expect_report(&scope, AT, "draw.color_route", 0, mode == 3);
         record(&scope);
     }
     // VGT_INDEX_TYPE is a two-bit field. Vulkan Primitive Restart requires
@@ -226,7 +226,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
         let scope = target_scope(|visit| {
             assert_eq!(index_type_predicate::<true>(encoding, Some(visit)).is_ok(), encoding < 2);
         });
-        expect(&scope, AT, "draw.index.type", 0, encoding < 2);
+        expect_report(&scope, AT, "draw.index.type", 0, encoding < 2);
         record(&scope);
     }
     for width in [2, 4] {

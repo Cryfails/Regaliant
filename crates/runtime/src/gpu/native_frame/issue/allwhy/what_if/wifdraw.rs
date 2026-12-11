@@ -180,6 +180,10 @@ impl WriterRead {
     }
 }
 
+const TEXTURE_VIEW_ROW: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "draw.rs::texture_writer_contents", check: "draw.writer.texture_view",
+    part: "reader", prerequisite: "sampled, storage and table-entry view contents",
+};
 pub(crate) const TEXTURE_WRITER_VIEW: DrawRule = DrawRule::new(
     "draw.writer.texture_view", "-", "ImageStore::unproven_contents_why / unproven_contents; ordered image ledger",
 );
@@ -511,6 +515,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_geometry_state_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_raster_assembly_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_depth_and_draw_state_inputs_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_storage_and_instance_table_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
     batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
@@ -795,6 +800,25 @@ impl Visit<'_> {
         }, 0, "native_target_selection")
     }
 
+    pub(crate) fn draw_delivery_evaluation(&mut self, check: &str) -> Option<Evaluation<'_, On>> {
+        let (row, missing) = match check {
+            "draw.instances.proof" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::instance_count_proof", check: "draw.instances.proof", part: "predicate part",
+                    prerequisite: "admitted draw opcode and count delivery" },
+                "NUM_INSTANCES packet or seed",
+            ),
+            "draw.indirect.set_base" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_indirect => draw.rs::indirect_base_proof", check: "draw.indirect.set_base", part: "predicate part",
+                    prerequisite: "indirect SET_BASE delivery" },
+                "SET_BASE delivery to the graphics queue",
+            ),
+            _ => return None,
+        };
+        self.evaluation(row, "missing_delivery", "command_state", Provenance::Premise {
+            missing, preserved: "actual draw opcode, queue and command occurrence",
+        }, 0, "draw_packet_delivery")
+    }
+
     pub(crate) fn packet_range_evaluation(&mut self, check: &str, class: &'static str) -> Option<Evaluation<'_, On>> {
         self.varied_draw_evaluation(check, class, 0)
     }
@@ -838,6 +862,15 @@ impl Visit<'_> {
             "draw.program.pixel_tests_declaration" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::stored_tests_match_check", check: "draw.program.pixel_tests_declaration", part: "predicate part", prerequisite: "bound pixel and memory-write fact" },
                 "both shader memory-write values with known DB_SHADER_CONTROL and device offer",
+            ),
+            "draw.index.type" => (
+                RowKey { family: "wifdraw", owner: "draw.rs::what_if_geometry", check: "draw.index.type", part: "0",
+                    prerequisite: "indexed geometry" },
+                "all four VGT_INDEX_TYPE.MODE encodings after index selection",
+            ),
+            "draw.program.pixel_storage_order" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::pixel_storage_admission", check: "draw.program.pixel_storage_order", part: "predicate part", prerequisite: "pixel writes a storage image" },
+                "both memory-write states partition the missing pixel-stage order",
             ),
             _ => return None,
         };
@@ -1042,6 +1075,14 @@ impl Visit<'_> {
                     part: "color slot or depth plane", prerequisite: "applicable target bind descendant" },
                 input_class?, "actual full bound target extent, tracked metadata fill layers and ordered refill debt",
             ),
+            "draw.stage.instance_table" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stages => draw.rs::instance_id_table_admission", check: "draw.stage.instance_table", part: "occurrence", prerequisite: "index2 instance table" },
+                "instance_table", "actual vertex stage form, private instance table and device offer",
+            ),
+            "draw.program.pixel_storage_order" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::pixel_storage_admission", check: "draw.program.pixel_storage_order", part: "predicate part", prerequisite: "pixel writes a storage image" },
+                "storage_state", "actual bound pixel storage writes and depth or stencil comparisons",
+            ),
             _ => return None,
         };
         self.evaluation(row, "native_guard", class, Provenance::Exact { facts }, offer, "native_draw_guard")
@@ -1076,12 +1117,22 @@ impl Visit<'_> {
     }
 
     pub(crate) fn texture_view_evaluation(&mut self, reader: u8) -> Option<Evaluation<'_, On>> {
-        let row = RowKey { family: "wifdraw", owner: "draw.rs::texture_writer_contents",
-            check: "draw.writer.texture_view", part: "reader", prerequisite: "sampled, storage and table-entry view contents" };
         let class = ["sampled", "storage", "table_entry"].get(reader as usize)?;
-        self.evaluation(row, "held_view", class, Provenance::Exact {
+        self.evaluation(TEXTURE_VIEW_ROW, "held_view", class, Provenance::Exact {
             facts: "actual held view, reachable levels and layers, and ordered native image contents",
         }, 0, "draw_texture_view")
+    }
+
+    pub(crate) fn report_table_view_after_missing_writer(&mut self, missing: Option<&'static str>) {
+        const PROOF: &str = "missing_writer_destination_leaves_table_memory_readable";
+        let pass = missing.is_none();
+        self.scope.draw_shadows.estimate(rdna::seal::Estimate {
+            row: TEXTURE_VIEW_ROW,
+            outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+            premises: PROOF,
+        });
+        self.named(TEXTURE_WRITER_VIEW, 2, Outcome::Assumed { pass, proof: PROOF }, None,
+            missing.unwrap_or("table_view_contents_proved"));
     }
 
     pub(crate) fn ordered_writer_state_evaluation(&mut self, rule: DrawRule, part: u8) -> Option<Evaluation<'_, On>> {

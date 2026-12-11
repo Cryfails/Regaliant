@@ -8001,3 +8001,33 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
     }
     scope.take_sealed()
 }
+
+pub(in crate::gpu::native_frame) fn seal_storage_and_instance_table_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for (invalid, table, offered, accepted) in [
+        (true, 4096, true, false), (false, 4097, true, false),
+        (false, 4096, false, false), (false, 4096, true, true),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.instance_table", 0, None).unwrap();
+        assert_eq!(admit_instance_table(&mut evaluation, invalid, table, || Capabilities {
+            draw_indirect_first_instance: offered, ..Default::default()
+        }).is_ok(), accepted);
+    }
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for rejects in [false, true] {
+        let mut regs = regs_with_depth(0x10d0980000, if rejects { 2 | (1 << 4) } else { 2 | (7 << 4) }, false);
+        let (tgt, _) = targets::decode(&regs, ColorSelect::of(&regs, 1)).unwrap();
+        assert_eq!(targets::tests_can_reject(targets::ctx(&regs, 0x28800), &tgt).any(), rejects);
+        set(&mut regs, targets::DB_SHADER_CONTROL, 0);
+        assert_eq!(survey::pixel_storage_partition(&mut visit, &regs, &tgt, false, false), if rejects { 2 } else { 3 });
+        for (early, order, accepted) in [(true, Some(targets::PsOrder::Late), false),
+            (false, Some(targets::PsOrder::Unseen), !rejects), (false, Some(targets::PsOrder::Late), true)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.program.pixel_storage_order", 0, None).unwrap();
+            assert_eq!(admit_pixel_storage(&mut evaluation, &regs, &tgt, early, order).is_ok(), accepted);
+        }
+    }
+    scope.take_sealed()
+}

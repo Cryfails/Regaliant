@@ -28,14 +28,14 @@ pub enum NativeEmissionMode {
 /// Evidence produced with the same operands and predicate as the native rule.
 /// Its private field keeps the report consumer from constructing evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NativeEmission(NativeEmissionMode, [Option<&'static str>; 2]);
+pub struct NativeEmission(NativeEmissionMode, [Option<&'static str>; 3]);
 
 impl NativeEmission {
     pub fn mode(self) -> NativeEmissionMode {
         self.0
     }
 
-    pub fn prerequisites(self) -> [Option<&'static str>; 2] {
+    pub fn prerequisites(self) -> [Option<&'static str>; 3] {
         self.1
     }
 }
@@ -140,7 +140,7 @@ impl Proof {
                     proof: self.assumption,
                     advisory: self.advisory,
                 },
-                [None; 2],
+                [None; 3],
             )),
         });
         value.ok_or(self.site.refusal)
@@ -794,7 +794,7 @@ impl Field {
                     actual_pass: pass,
                     domain,
                 },
-                [None; 2],
+                [None; 3],
             )),
         });
     }
@@ -1423,6 +1423,17 @@ pub fn emission(
             },
             &mut observed,
         );
+    } else if !observed.iter().any(|row| row.site == &APPEND_STAGE.site)
+        && (spec.stage == Stage::Compute || translate::has_append(code))
+    {
+        // A successful ordinary translation can still have an append that
+        // would fail the optional subgroup lowering's proof.
+        append_proofs(code, spec.stage, spec.wave64, spec.cs_local_size, |row| {
+            observed.push(shadow::conditional(
+                row,
+                "subgroup append lowering is selected",
+            ));
+        });
     }
     observed.into_iter().for_each(&mut visit);
     result

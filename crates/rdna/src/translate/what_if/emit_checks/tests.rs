@@ -678,6 +678,24 @@ fn append_fixtures(found: &mut Witnesses) {
     spec.lockstep_off = true;
     let code = decode(&by_index);
     compare_translation(&code, &plan(&code, &spec), &spec, false, found);
+    let mut append_visited = false;
+    let result = emission(
+        &code,
+        &plan(&code, &spec),
+        &spec,
+        SgFrame::Exact32,
+        32,
+        false,
+        |row| {
+            if let Verdict::NativeEmission(proof) = row.verdict {
+                append_visited |= row.site == &APPEND_STAGE.site
+                    && proof
+                        .prerequisites()
+                        .contains(&Some("subgroup append lowering is selected"));
+            }
+        },
+    );
+    assert!(result.is_ok() && append_visited);
 }
 
 #[test]

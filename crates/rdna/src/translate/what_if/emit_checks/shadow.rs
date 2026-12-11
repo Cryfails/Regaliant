@@ -197,10 +197,14 @@ fn inspect(code: &[Inst], inputs: &EmissionInputs<'_>, visit: impl FnMut(Visit))
             None
         }
     };
-    if !spec.is_some_and(|s| s.sg_appends) && translate::has_append(body) {
+    if !spec.is_some_and(|s| s.sg_appends && translate::uses_structured_body(body, s))
+        && translate::has_append(body)
+    {
         match (inputs.wave64, inputs.local) {
             (Some(wave64), Some(local)) => {
-                append_proofs(body, inputs.stage, wave64, local, |row| hook.visit(row))
+                append_proofs(body, inputs.stage, wave64, local, |row| {
+                    hook.visit(conditional(row, "subgroup append lowering is selected"));
+                });
             }
             _ if inputs.stage != Stage::Compute => {
                 APPEND_STAGE.accepts(0, false, &mut hook);

@@ -1521,6 +1521,12 @@ unsafe fn own_swapchain_info(o: &Own, fg: bool) -> Result<(vk::SwapchainCreateIn
             own_present_mode().filter(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
         };
         let readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        // (A colour attachment too, which every surface offers: DLSS-G makes views of the
+        // swapchain's images, and a view needs a use beyond transfers.)
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | (caps.supported_usage_flags & vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        if readable {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
         let sci = vk::SwapchainCreateInfoKHR::default()
             .surface(o.surface)
             .min_image_count(count)
@@ -1528,7 +1534,7 @@ unsafe fn own_swapchain_info(o: &Own, fg: bool) -> Result<(vk::SwapchainCreateIn
             .image_color_space(fmt.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST })
+            .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)

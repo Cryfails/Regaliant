@@ -206,6 +206,12 @@ pub fn stage_for(ex: &mut Exec, f: u64, view: &DlssView, depth: Img, motion: Img
         return None;
     };
     let size = view.render;
+    if depth.width < size.0 || depth.height < size.1 || motion.width < size.0 || motion.height < size.1 {
+        // (The copies would read past the images' edges, which lost the device: the callers
+        // leave such frames out, `upscale::covers`.)
+        super::framegen::inputs_note(format!("FSR frame generation's inputs smaller than the {}x{} render (depth {}x{}, vectors {}x{}): not staged", size.0, size.1, depth.width, depth.height, motion.width, motion.height));
+        return None;
+    }
     {
         let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         if v.len() >= 16 {

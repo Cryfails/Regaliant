@@ -998,6 +998,13 @@ fn fg_view(render: (u32, u32), jitter: (f32, f32), reset: bool, cam: Option<crat
 /// Frame generation's inputs of a frame whose picture the title's TAA makes (no upscaler runs):
 /// the motion vectors' finite copy made by the motion kernel in a hook of its own, then the
 /// frame's constants and its depth and copy tagged there (`framegen::tag_frame`).
+/// Whether image `i` covers `size` (the upscalers and frame generation read depth and vectors
+/// by pixel: the menu's character view runs the title's TAA with a 640x360 depth under a
+/// 2560x1440 colour, which the title's TAA reads by fraction).
+fn covers(i: &Img, size: (u32, u32)) -> bool {
+    i.width >= size.0 && i.height >= size.1
+}
+
 fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let say = |e: String| {
@@ -1010,6 +1017,12 @@ fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
         return;
     };
     let render = (t.color.1.width, t.color.1.height);
+    if !covers(&t.depth.1, render) || !covers(&t.motion.1, render) {
+        // (Its copies and tags would read past the depth's edge: in run 20261211-072234 the
+        // staging's copy of a menu's frame lost the device.)
+        super::framegen::inputs_note(format!("a frame whose depth ({}x{}) or vectors ({}x{}) do not cover its {}x{} colour: no inputs", t.depth.1.width, t.depth.1.height, t.motion.1.width, t.motion.1.height, render.0, render.1));
+        return;
+    }
     let j = crate::jitter::for_flip(flip);
     let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
     let cam = j.and_then(|j| j.cam).or(up.last_cam);
@@ -1412,6 +1425,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         Ok(false) => Some("DLSS waits for a frame presented through Streamline".to_string()),
         Ok(true) if (c.width, c.height) != (o.width, o.height) => Some(format!("its colour at {}x{} and its output at {}x{}", c.width, c.height, o.width, o.height)),
         Ok(true) if !up.scene_view(o.width, o.height, flip) => Some(format!("at {}x{} not the scene's view ({:?}; the render size {:?})", o.width, o.height, up.view, crate::dispmode::render_size())),
+        Ok(true) if !covers(&t.depth.1, (c.width, c.height)) || !covers(&t.motion.1, (c.width, c.height)) => Some(format!("its depth at {}x{} and its vectors at {}x{} under its colour at {}x{}", t.depth.1.width, t.depth.1.height, t.motion.1.width, t.motion.1.height, c.width, c.height)),
         Ok(true) => Some(String::new()),
     };
     if why.as_ref().is_none_or(|w| !w.is_empty()) {

@@ -155,7 +155,6 @@ fn packets_and_ranges(record: Record<'_>) {
             (base, 2, 3, 4),
             (base + 1, 0, 3, 3),
             (u64::MAX - 3, 2, 1, 3),
-            (crate::mem::GUEST_END, 0, 1, 1),
             (base + 0x8000, 0, 1, 1),
         ] {
             r.index_base = address;
@@ -166,6 +165,24 @@ fn packets_and_ranges(record: Record<'_>) {
                 &[max, offset, count, 0],
                 record,
             );
+        }
+    }
+    // The host mapping limit is below the draw predicate's 48-bit limit.
+    // An end equal to the limit passes. A base at it or an end above it fails.
+    let limit = super::super::super::ranges::GUEST_END;
+    for (encoding, width) in [(0, 2), (1, 4)] {
+        regs.set(Space::Uc, 0x243, encoding);
+        for (address, count, pass) in [
+            (limit - width, 1, true),
+            (limit - width, 2, false),
+            (limit, 1, false),
+        ] {
+            r.index_base = address;
+            prefix(&mut r, &regs, op::DRAW_INDEX_OFFSET_2, &[count, 0, count, 0], &mut |scope| {
+                assert_eq!(test_checks(scope, AT, "draw.range.shape"),
+                    [(0, Outcome::Exact(pass), Some(u64::from(count) * width))]);
+                record(scope);
+            });
         }
     }
     regs.set(Space::Uc, 0x243, 0);
@@ -655,8 +672,22 @@ fn stage_resources(record: Record<'_>) {
     buffer.address_mode = true;
     run(&mut r, &buffer, record, "vertex");
 
-    // A valid binding declaration pointing at a resource of the wrong class is a
-    // concrete descriptor refusal even if other stage resources are still sound.
+    // Each native buffer item form reaches the descriptor predicate with real
+    // backing and with a resource of the wrong descriptor class.
+    for kind in [BindingKind::Buffer(0), BindingKind::Address(0), BindingKind::TexelBuffer(0)] {
+        for (resource, pass) in [(vsharp(base, 16), true), (tsharp(0x1234), false)] {
+            let mut stage = io(0x21, vec![bind(0, kind)], vec![resource]);
+            stage.addressing.on = matches!(kind, BindingKind::Address(_));
+            for (part, name) in [(0, "vertex"), (1, "pixel")] {
+                run(&mut r, &stage, &mut |scope| {
+                    assert_eq!(test_checks(scope, AT, "draw.stage.buffer_descriptor"),
+                        [(part, Outcome::Exact(pass), Some(0))]);
+                    record(scope);
+                }, name);
+            }
+        }
+    }
+
     let missing = io(
         0x21,
         vec![

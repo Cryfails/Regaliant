@@ -1799,7 +1799,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
     for (i, slot) in t.colors.iter().enumerate() {
         let Some(slot) = slot else { continue };
         let control = ctx(regs, 0x28780 + 4 * i as u32);
-        let enable = control & (1 << 30) != 0;
+        let enable = !blend_disabled(control);
         let mut blend = state.colors[i];
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
@@ -1838,7 +1838,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         }
         state.colors[i] = blend;
     }
-    if rop_slots.0 && rop_slots.1 {
+    if !logic_slots_compatible(rop_slots) {
         return Err(ds::refusal::LOGIC_OP_SLOTS);
     }
     if count > 0 {
@@ -2031,7 +2031,17 @@ impl StageIo {
     }
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
+    #[inline]
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        self.buffer_decision::<false>(res).result
+    }
+
+    #[inline]
+    fn buffer_decision<const OBSERVE: bool>(&self, res: usize) -> DrawDecision<(GuestRange, u32, u32)> {
+        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, self.resolve_buffer(res))
+    }
+
+    fn resolve_buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
         // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
         // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
@@ -3088,23 +3098,87 @@ const fn record_bytes(indexed: bool) -> u64 {
     if indexed { 20 } else { 16 }
 }
 
+// The decision retains which gate selected the branch and its original refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrawGate {
+    InstanceCount,
+    IndirectBase,
+    RangeShape,
+    RangePlacement,
+    BufferDescriptor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrawBranch {
+    Accepted(DrawGate),
+    Refused(DrawGate, &'static str),
+}
+
+struct DrawDecision<T> {
+    result: Result<T, &'static str>,
+    branch: Option<DrawBranch>,
+}
+
+impl<T> DrawDecision<T> {
+    #[inline]
+    fn new<const OBSERVE: bool>(gate: DrawGate, result: Result<T, &'static str>) -> Self {
+        let branch = if OBSERVE {
+            Some(match &result {
+                Ok(_) => DrawBranch::Accepted(gate),
+                Err(reason) => DrawBranch::Refused(gate, reason),
+            })
+        } else {
+            None
+        };
+        Self { result, branch }
+    }
+}
+
+#[inline]
+fn instance_count_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<()> {
+    let result = if c.num_instances_set { Ok(()) } else { Err(refusal::NUM_INSTANCES_UNSET) };
+    DrawDecision::new::<OBSERVE>(DrawGate::InstanceCount, result)
+}
+
+#[inline]
+fn indirect_base_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<u64> {
+    let result = if c.bases_unknown & 1 == 0 { Ok(c.draw_indirect_base) } else { Err(refusal::SET_BASE_UNKNOWN) };
+    DrawDecision::new::<OBSERVE>(DrawGate::IndirectBase, result)
+}
+
+#[inline]
+fn draw_range_shape<const OBSERVE: bool>(range: GuestRange) -> DrawDecision<GuestRange> {
+    DrawDecision::new::<OBSERVE>(DrawGate::RangeShape, super::ranges::guest_range(range.base, range.len))
+}
+
+#[inline]
+fn draw_range_placement<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, range: GuestRange) -> DrawDecision<BufRef> {
+    DrawDecision::new::<OBSERVE>(DrawGate::RangePlacement, arena.locate(range))
+}
+
+fn range_offset_aligned(offset: u64, align: u64) -> bool {
+    offset % align == 0
+}
+
+fn place_save_hole(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> Option<&str> {
+    let kind = arena.save_hole(range)?;
+    super::guest::rewrote_pages(arena, &[], sub, range).is_none().then_some(kind)
+}
+
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
 fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
-    super::ranges::guest_range(range.base, range.len)?;
+    draw_range_shape::<false>(range).result?;
     let arena = cx.io.arena;
-    let buf = arena.locate(range)?;
-    if let Some(kind) = arena.save_hole(range) {
-        // Pages the CPU rewrote between reads, each with the version this submission sees in the save, are put on the
-        // device before the draw (`swap_pages`); any other hole stays the draw's refusal.
-        if super::guest::rewrote_pages(arena, &[], sub, range).is_none() {
-            // `--run-all`: the range's bytes are whatever the arena holds, and the draw is tainted by the save's own hole.
-            if !cx.unrun.run_all() {
-                return Err(save_kind_name(kind));
-            }
-            cx.unrun.taint_note(save_kind_name(kind), range.base, &[]);
+    let buf = draw_range_placement::<false>(arena, range).result?;
+    // Rewritten pages with a saved version are put on the device before the draw.
+    if let Some(kind) = place_save_hole(arena, sub, range) {
+        // Run-all reads what the arena holds and taints the draw.
+        if !cx.unrun.run_all() {
+            return Err(save_kind_name(kind));
         }
+        cx.unrun.taint_note(save_kind_name(kind), range.base, &[]);
     }
-    if buf.offset % align != 0 {
+    if !range_offset_aligned(buf.offset, align) {
         return Err(misaligned);
     }
     Ok(Place { range, buf })
@@ -3260,6 +3334,46 @@ fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
 }
 
 #[inline]
+fn framebuffer_fits((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> bool {
+    w <= max_w && h <= max_h
+}
+
+fn stored_pixel_stage_matches(program: &GraphicsProgram, pair: &StagePair) -> bool {
+    program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some())
+}
+
+fn resolver_jobs_fit(jobs: usize) -> bool {
+    jobs <= resolve::MAX_JOBS
+}
+
+fn resolver_ring_present(ring: u64) -> bool {
+    ring != 0
+}
+
+fn stored_tests_match(program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool) -> bool {
+    program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late)
+}
+
+fn stored_pops_match(program: &GraphicsProgram, pops: targets::PopsForm) -> bool {
+    program.ps_pops_interlock == (pops == targets::PopsForm::Interlock)
+}
+
+fn storage_stage_supported(stage: GfxStage) -> bool {
+    stage != GfxStage::Vertex
+}
+
+fn blend_disabled(control: u32) -> bool {
+    control & (1 << 30) == 0
+}
+
+fn logic_slots_compatible((enabled, disabled): (bool, bool)) -> bool {
+    !(enabled && disabled)
+}
+
+fn depth_plane_load_proved(no_holes: bool, covers: impl FnOnce() -> bool) -> bool {
+    no_holes || covers()
+}
+
 fn resolver_jobs(pair: &StagePair, issue: &Issue) -> Result<usize, &'static str> {
     Ok(pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
         + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. })))
@@ -3273,6 +3387,45 @@ fn clamp_range_fits(range_free: bool, clamp: Option<[u32; 2]>) -> bool {
 #[inline]
 fn index_end_fits(max: u32, offset: u32, count: u32) -> bool {
     u64::from(offset) + u64::from(count) <= u64::from(max)
+}
+
+fn draw_opcode_supported(opcode: u32) -> bool {
+    draw_packet_words(opcode) != 0
+}
+
+fn draw_payload_complete(c: &CommandCtx<'_>) -> bool {
+    c.payload.len() >= draw_packet_words(c.opcode)
+}
+
+fn zero_draw_count(count: u32) -> bool {
+    count == 0
+}
+
+fn index_start(base: u64, offset: u32, width: u64) -> Option<u64> {
+    base.checked_add(u64::from(offset) * width)
+}
+
+fn indirect_start(base: u64, offset: u32) -> Option<u64> {
+    base.checked_add(u64::from(offset))
+}
+
+const INDIRECT_DRAW_INDEX_LOC: u32 = 0xffff;
+const INDIRECT_START_INDEX_ENABLE: u32 = 1 << 28;
+const INDIRECT_DRAW_INDEX_ENABLE: u32 = 1 << 31;
+const INDIRECT_USE_VGPRS: u32 = 1 << 27;
+const INDIRECT_COUNT_ALIGNMENT: u32 = 3;
+
+fn clear_packet_bits(word: u32, mask: u32) -> bool {
+    word & mask == 0
+}
+
+fn indirect_count_fits(count: u32, device_limit: u32) -> bool {
+    count <= device_limit.max(1)
+}
+
+#[inline]
+fn indirect_first_instance_offered(caps: Capabilities) -> bool {
+    caps.draw_indirect_first_instance
 }
 
 fn indirect_start_loc(word: u32) -> bool {
@@ -3954,33 +4107,42 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
     }
 
+    #[inline]
     fn check_index_range(&self, arena: &dyn super::issue::seam::Arena, index: Place) -> Result<(), Skip> {
-        if self.dev.sized_index_binding() || arena.buffer_ends_at(index.range, index.buf) {
+        self.index_binding_proof(arena, Some(index)).expect("index is placed")
+    }
+
+    #[inline]
+    fn index_binding_proof(&self, arena: &dyn super::issue::seam::Arena, index: Option<Place>) -> Option<Result<(), Skip>> {
+        if self.dev.sized_index_binding() {
+            return Some(Ok(()));
+        }
+        let index = index?;
+        Some(if arena.buffer_ends_at(index.range, index.buf) {
             Ok(())
         } else {
             Err(Skip::of("index_buffer_exact_binding_unavailable"))
-        }
+        })
     }
-
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let Some(&[max_size, offset, count, initiator]) = c.payload.get(..draw_packet_words(c.opcode)) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
-        if c.index_base % width != 0 {
+        if !range_offset_aligned(c.index_base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
         if !index_end_fits(max_size, offset, count) {
             return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
         }
-        if count == 0 {
+        if zero_draw_count(count) {
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
-        let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
+        let base = index_start(c.index_base, offset, width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
@@ -3994,17 +4156,17 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
     fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..draw_packet_words(c.opcode)) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
-        if base % width != 0 {
+        if !range_offset_aligned(base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
         if !index_end_fits(max_size, 0, count) {
             return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
         }
-        if count == 0 {
+        if zero_draw_count(count) {
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
@@ -4026,7 +4188,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let regs = c.regs;
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
-        if c.payload.len() < draw_packet_words(c.opcode) {
+        if !draw_payload_complete(c) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         let p = |i: usize| c.payload[i];
@@ -4036,28 +4198,26 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
         // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
         // is: `check_indirect`).
-        if p(1) != 0 || !indirect_start_loc(p(2)) {
+        if !clear_packet_bits(p(1), u32::MAX) || !indirect_start_loc(p(2)) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
-        if c.bases_unknown & 1 != 0 {
-            return Err(Skip::of(refusal::SET_BASE_UNKNOWN));
-        }
+        let indirect_base = indirect_base_proof::<false>(c).result?;
         let record = record_bytes(indexed);
         let caps = self.dev.caps();
         let mut count_addr = None;
         let (count, stride) = if multi {
             let flags = p(3);
             // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
-            if flags & 0xFFFF != 0 || (indexed && flags & (1 << 28) != 0) {
+            if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_LOC) || (indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE)) {
                 return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
             }
-            if !indexed && flags & (1 << 28) != 0 {
+            if !indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE) {
                 return Err(Skip::of(refusal::MULTI_RESERVED_BITS));
             }
-            if flags & (1 << 31) != 0 {
+            if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_ENABLE) {
                 return Err(Skip::of(refusal::MULTI_DRAW_INDEX));
             }
-            if flags & (1 << 27) != 0 {
+            if !clear_packet_bits(flags, INDIRECT_USE_VGPRS) {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
             let (mut count, stride) = (p(4), p(7));
@@ -4066,15 +4226,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 if !self.dev.has_draw_indirect_count() {
                     return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
                 }
-                if p(5) & 3 != 0 {
+                if !clear_packet_bits(p(5), INDIRECT_COUNT_ALIGNMENT) {
                     return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
                 }
                 count_addr = Some(u64::from(p(5)) | u64::from(p(6)) << 32);
             }
-            if count == 0 {
+            if zero_draw_count(count) {
                 return Ok(None);
             }
-            if count > caps.max_indirect_count.max(1) {
+            if !indirect_count_fits(count, caps.max_indirect_count) {
                 // `--run-all` (stand-in `count_clamped`): the count is cut to the device's limit (`maxDrawIndirectCount`).
                 if !cx.unrun.run_all() {
                     return Err(Skip::of(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
@@ -4090,20 +4250,20 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             (1, record as u32)
         };
         // Records may carry a start instance (the GPU wrote them: unread): Vulkan allows that only with the feature.
-        if !caps.draw_indirect_first_instance {
+        if !indirect_first_instance_offered(caps) {
             return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
         }
         let mut width = 0;
         let mut ty = vk::IndexType::UINT16;
         if indexed {
             (ty, width) = index_type_of(regs)?;
-            if c.index_base % width != 0 {
+            if !range_offset_aligned(c.index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
             restart_index_ok(regs, width)?;
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
-        let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
+        let args_base = indirect_start(indirect_base, p(0)).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
         let args_range = GuestRange { base: args_base, len: args_len };
         self.serve_images(cx, args_range)?;
@@ -4116,7 +4276,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             None => None,
         };
         let index = if indexed {
-            if c.index_count == 0 {
+            if zero_draw_count(c.index_count) {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
@@ -4200,7 +4360,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.result(survey::DRAW_START, 0, &start, None);
         }
         start?;
-        if draw_packet_words(c.opcode) == 0 {
+        if !draw_opcode_supported(c.opcode) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if c.predicated {
@@ -4209,9 +4369,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
         // register is read as 0 for a value the game never gave.
         let proof = super::regs::regvalid::draw(c.regs, c.opcode)?;
-        if !c.num_instances_set {
-            return Err(Skip::of(refusal::NUM_INSTANCES_UNSET));
-        }
+        instance_count_proof::<false>(c).result?;
         // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
         if proof.is_resolve() {
             targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?;
@@ -4227,10 +4385,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             .resolve(|| self.dev.pixel_interlock())?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
-                let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                if !draw_payload_complete(c) {
+                    return Err(refusal::DRAW_OPCODE_UNSUPPORTED.into());
+                }
+                let vertices = c.payload[0];
                 // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
-                vgt::initiator(c.payload.get(1).copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?, 2)?;
-                (vertices != 0).then_some(Issue::Auto(vertices))
+                vgt::initiator(c.payload[1], 2)?;
+                (!zero_draw_count(vertices)).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
             op::DRAW_INDEX_2 => self.plan_index2(c, cx)?,
@@ -4493,10 +4654,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
             refusal(refusal::MULTI_INSTANCED_IDS_BASE_FORM)?;
         }
-        if table % 4 != 0 {
+        if !range_offset_aligned(table, 4) {
             refusal(refusal::MULTI_INSTANCED_IDS_MISALIGNED)?;
         }
-        if !self.dev.caps().draw_indirect_first_instance {
+        if !indirect_first_instance_offered(self.dev.caps()) {
             refusal(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE)?;
         }
         Ok(())
@@ -4737,7 +4898,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
         // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
-        if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+        if tgt.attachless.is_some_and(|(w, h)| !framebuffer_fits((w, h), self.dev.max_framebuffer())) {
             return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
         }
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
@@ -4788,15 +4949,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if let Some(back) = &back {
             back.validate(caps, shaders)?;
         }
-        if program.pixel.is_some() != (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+        if !stored_pixel_stage_matches(program, pair) {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
         let job_count = resolver_jobs(pair, issue)?;
-        if job_count > resolve::MAX_JOBS {
+        if !resolver_jobs_fit(job_count) {
             return Err(resolve::refusal::TOO_MANY);
         }
-        if job_count != 0 && cx.ring == 0 {
+        if job_count != 0 && !resolver_ring_present(cx.ring) {
             return Err(resolve::refusal::NO_RING);
         }
         // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
@@ -4821,11 +4982,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 let early_and_late = crate::gpu::offer_modes::current().early_and_late;
                 let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
                 let shader = targets::ctx(regs, 0x2880C);
-                if program.ps_tests_declare != targets::tests_declare_of(shader, p.writes_memory == Some(true), early_and_late) {
+                if !stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late) {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 let interlock = pops == targets::PopsForm::Interlock;
-                if program.ps_pops_interlock != interlock {
+                if !stored_pops_match(program, pops) {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
@@ -4865,7 +5026,9 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
             pixel_storage_checks(regs, tgt, program.ps_early_tests, Some(order), Err)?;
         }
-        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
+        if !storage_stage_supported(GfxStage::Vertex)
+            && (v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex))
+        {
             return Err(refusal::STORAGE_IMAGE_VERTEX);
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
@@ -6000,7 +6163,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
                 let names = reads::plane_names(all, stencil);
-                if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
+                if depth_plane_load_proved(names.is_empty(), || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r))) {
                     continue;
                 }
                 refused = true;
@@ -6143,7 +6306,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                             if io.is_read(res) {
                                 self.serve_images(cx, r)?;
                             }
-                            cx.io.arena.locate(r)?
+                            draw_range_placement::<false>(cx.io.arena, r).result?
                         };
                         g.buffers.push(((r.base, r.len), placed));
                     }

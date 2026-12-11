@@ -4,7 +4,7 @@
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::{issue::seam::{BookRef, UnrunBook}, regs::regvalid::RegisterDelivery};
 use rdna::kernels::{DrawArgField, DrawArgWitness};
-use crate::gpu::native_frame::draw::{survey::SurveyPredicate, vgt::{OutputPrimitiveCheck, VgtFieldCheck}};
+use crate::gpu::native_frame::draw::{DrawBranch, survey::SurveyPredicate, vgt::{OutputPrimitiveCheck, VgtFieldCheck}};
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
@@ -151,13 +151,16 @@ impl Domain {
         format!("mode=OVER-VALUES outcome={result} {relation} coverage=exact_partition reason={reason}")
     }
 
+    // The resolver always accepts count zero. In the remaining class, the
+    // wide sum is monotonic in both operands, so its extrema bound the whole
+    // remaining u32 domain. Only concrete inputs count as audit witnesses.
     fn fails_for_all(self) -> bool {
         matches!(self, Self::IndexEnd { max: Some(max), offset, count }
             if u64::from(offset.unwrap_or(0)) + u64::from(count.unwrap_or(0)) > u64::from(max))
             || matches!(self, Self::IndexEnd { max: None, offset: Some(offset), count: Some(count) }
                 if u64::from(offset) + u64::from(count) > u64::from(u32::MAX))
             || matches!(self, Self::IndirectIndexEnd { limit, first, count: Some(count) }
-                if count != 0 && u64::from(first.unwrap_or(0)) + u64::from(count) > u64::from(limit))
+                if !rdna::kernels::draw_arg_index_end(first.unwrap_or(0), count, limit).passed())
             || matches!(self, Self::PlaneBase { lo: Some(lo), low_mask, .. } if lo & low_mask != 0)
             || matches!(self, Self::PlaneBase { lo: Some(0), hi: Some(0), .. })
             || matches!(self, Self::TableIndex { entries: 0 } | Self::IndirectSelection { max: Some(0) } | Self::EnumSubset { pass: 0, .. })
@@ -168,7 +171,7 @@ impl Domain {
         matches!(self, Self::IndexEnd { max, offset, count }
             if u64::from(offset.unwrap_or(u32::MAX)) + u64::from(count.unwrap_or(u32::MAX)) <= u64::from(max.unwrap_or(0)))
             || matches!(self, Self::IndirectIndexEnd { limit, first, count }
-                if count == Some(0) || u64::from(first.unwrap_or(u32::MAX)) + u64::from(count.unwrap_or(u32::MAX)) <= u64::from(limit))
+                if rdna::kernels::draw_arg_index_end(first.unwrap_or(u32::MAX), count.unwrap_or(u32::MAX), limit).passed())
             || matches!(self, Self::PlaneBase { lo, hi, low_mask }
                 if lo.map_or(low_mask == 0, |lo| lo & low_mask == 0) && (lo.unwrap_or(0) != 0 || hi.unwrap_or(0) != 0))
             || matches!(self, Self::EnumSubset { feasible, pass } if feasible == pass)
@@ -202,18 +205,19 @@ impl RecordSet {
 
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
-    use super::{DrawArgField, DrawArgWitness, DrawRule, OutputPrimitiveCheck, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
+    use super::{DrawArgField, DrawArgWitness, DrawBranch, DrawRule, OutputPrimitiveCheck, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
     use crate::gpu::offer::ImageExtentCheck;
 
     #[derive(Clone, Copy, Debug)]
     pub(in super::super) struct NativePredicate {
         rule: &'static str,
         passed: bool,
+        branch: Option<DrawBranch>,
     }
 
     impl NativePredicate {
         pub(super) fn register(check: RegisterDelivery) -> Self {
-            Self { rule: check.id(), passed: check.passed() }
+            Self { rule: check.id(), passed: check.passed(), branch: None }
         }
 
         pub(super) fn argument(check: DrawArgWitness) -> Self {
@@ -222,7 +226,7 @@ mod native {
                 DrawArgField::Instance => "draw.indirect.record_instance_word",
                 DrawArgField::IndexEnd => "draw.indirect.record_index_end",
             };
-            Self { rule, passed: check.passed() }
+            Self { rule, passed: check.passed(), branch: None }
         }
 
         pub(super) fn vgt(check: VgtFieldCheck) -> Self {
@@ -231,27 +235,31 @@ mod native {
                 Rule::DrawInitiator => "draw.initiator.field",
                 _ => unreachable!("not a VGT field rule"),
             };
-            Self { rule, passed: check.passed() }
+            Self { rule, passed: check.passed(), branch: None }
         }
 
         pub(super) fn survey(check: SurveyPredicate) -> Self {
-            Self { rule: check.rule().id, passed: check.passed() }
+            Self { rule: check.rule().id, passed: check.passed(), branch: check.branch() }
         }
 
         pub(super) fn output_primitive(check: OutputPrimitiveCheck) -> Self {
-            Self { rule: "draw.vgt.output_primitive", passed: check.passed() }
+            Self { rule: "draw.vgt.output_primitive", passed: check.passed(), branch: None }
         }
 
         pub(super) fn writer(rule: DrawRule, book: &super::Unrun, range: super::GuestRange) -> Self {
-            Self { rule: rule.id, passed: !book.covers(range) }
+            Self { rule: rule.id, passed: !book.covers(range), branch: None }
         }
 
         pub(super) fn target_extent(check: ImageExtentCheck) -> Self {
-            Self { rule: "draw.target.creation_extent_offer", passed: check.passed() }
+            Self { rule: "draw.target.creation_extent_offer", passed: check.passed(), branch: None }
         }
 
         pub(super) fn id(self) -> &'static str { self.rule }
-        pub(super) fn passed(self) -> bool { self.passed }
+        pub(super) fn passed(self) -> bool {
+            self.branch.map_or(self.passed, |branch| matches!(branch, DrawBranch::Accepted(_)))
+        }
+        #[cfg(test)]
+        pub(super) fn branch(self) -> Option<DrawBranch> { self.branch }
 
         pub(super) fn agrees(self, rule: DrawRule) -> bool {
             self.rule == rule.id
@@ -532,6 +540,7 @@ mod tests {
 
     impl Witnesses {
         fn observe(&mut self, scope: &Scope) {
+            use crate::gpu::native_frame::draw::DrawGate;
             for check in scope.checks.values().flatten() {
                 let Some(native) = check.native else { continue };
                 let (id, _, _) = check.rule.metadata(&scope.draw_rules);
@@ -540,11 +549,30 @@ mod tests {
                     _ => continue, // only concrete inputs establish both sides of a rule
                 };
                 assert_eq!((id, pass), (native.id(), native.passed()));
+                let gate = match id {
+                    "draw.instances.proof" => Some(DrawGate::InstanceCount),
+                    "draw.indirect.set_base" => Some(DrawGate::IndirectBase),
+                    "draw.range.shape" => Some(DrawGate::RangeShape),
+                    "draw.range.placement" => Some(DrawGate::RangePlacement),
+                    "draw.stage.buffer_descriptor" => Some(DrawGate::BufferDescriptor),
+                    _ => None,
+                };
+                if let Some(gate) = gate {
+                    // A partition or an encoding visit cannot stand in for the native branch.
+                    let expected = if pass {
+                        DrawBranch::Accepted(gate)
+                    } else {
+                        DrawBranch::Refused(gate, check.reason.expect("native refusal name"))
+                    };
+                    if native.branch() != Some(expected) {
+                        continue;
+                    }
+                }
                 *self.0.entry((id, check.part)).or_default() |= if pass { 1 } else { 2 };
             }
         }
 
-        fn missing(&self, catalogue: &str) -> Vec<String> {
+        fn missing(&self, catalogue: &str, include: impl Fn(&str) -> bool) -> Vec<String> {
             let mut errors = Vec::new();
             for (i, line) in catalogue.lines().enumerate().skip(1) {
                 let row = i + 1;
@@ -553,6 +581,7 @@ mod tests {
                     errors.push(format!("{row}: invalid catalogue row"));
                     continue;
                 };
+                if !include(owner) { continue; }
                 match *status {
                     "census only" => continue,
                     "residual" if !id.is_empty() && !rationale.is_empty() && !authority.is_empty() => continue,
@@ -588,7 +617,25 @@ mod tests {
         draw::tests::what_if_indirect_witnesses(&mut collect);
         images::what_if_target_extent_witnesses(&mut collect);
         draw::tests::witness_survey::collect(&mut collect);
-        let missing = witnesses.missing(CATALOGUE);
+        let share = std::env::var("WIFDRAW_SHARE");
+        let survey_only = match share.as_deref() {
+            Ok("survey") => true,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => panic!("WIFDRAW_SHARE must be unset or survey"),
+        };
+        let survey_owner = |owner: &str| matches!(owner.split("::").next(), Some("draw/survey.rs" | "draw/vgt.rs"));
+        let missing = witnesses.missing(CATALOGUE, |owner| !survey_only || survey_owner(owner));
+        use std::io::Write;
+        let mut log = std::io::stderr().lock();
+        if survey_only {
+            writeln!(log, "survey: {} catalogue witness gaps", missing.len()).unwrap();
+            for gap in &missing {
+                writeln!(log, "{gap}").unwrap();
+            }
+            drop(log);
+            assert!(missing.is_empty(), "survey catalogue audit failed");
+            return;
+        }
         let mut shares = std::collections::BTreeMap::<_, Vec<_>>::new();
         for gap in missing {
             let owner = gap.split_whitespace().nth(1).unwrap_or("");
@@ -600,8 +647,6 @@ mod tests {
             };
             shares.entry(share).or_default().push(gap);
         }
-        use std::io::Write;
-        let mut log = std::io::stderr().lock();
         for share in ["wifdraw4a", "wifdraw4b", "wifdraw4c", "unassigned"] {
             let gaps = shares.get(share).map_or(&[][..], Vec::as_slice);
             writeln!(log, "{share}: {} catalogue witness gaps", gaps.len()).unwrap();
@@ -622,13 +667,15 @@ mod tests {
         let mut visit = Visit { at, scope: &mut scope };
         visit.check(rule, 0, Outcome::Exact(true), Some(0));
         visit.check(rule, 0, Outcome::Exact(false), Some(1));
+        visit.check(rule, 0, Outcome::MaskEqual { mask: u32::MAX, expected: 0 }, None);
+        visit.check(rule, 0, Outcome::Assumed { pass: true, proof: "partition_only" }, None);
         for taken in [true, false] {
             visit.check(rule, 0, Outcome::Selector { taken, route: "scripted" }, None);
         }
         let mut witnesses = Witnesses::default();
         witnesses.observe(&scope);
         let row = "header\nfixture\tdraw.indirect.record_vertex_word\tindexed\tobserved\tAMD PAL\t0\tvisit";
-        let errors = witnesses.missing(row);
+        let errors = witnesses.missing(row, |_| true);
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("missing evaluation mode"));
         assert!(errors[1].contains("missing native pass and fail witness"));

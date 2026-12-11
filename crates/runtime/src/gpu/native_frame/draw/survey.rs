@@ -12,12 +12,13 @@ use crate::gpu::native_frame::issue::seam::{Reason, Reasons};
 // A proof is attached while running the survey's native evaluator. A report-only
 // outcome has no way to create this token.
 mod native {
-    use super::DrawRule;
+    use super::{DrawBranch, DrawGate, DrawRule};
 
     #[derive(Clone, Copy)]
     pub(in crate::gpu::native_frame) struct SurveyPredicate {
         rule: DrawRule,
         passed: bool,
+        branch: Option<DrawBranch>,
     }
 
     impl SurveyPredicate {
@@ -25,12 +26,29 @@ mod native {
             rule: DrawRule, predicate: impl FnOnce() -> T, passed: impl FnOnce(&T) -> bool,
         ) -> (T, Self) {
             let result = predicate();
-            let proof = Self { rule, passed: passed(&result) };
+            let proof = Self { rule, passed: passed(&result), branch: None };
             (result, proof)
         }
 
+        pub(super) fn from_branch(branch: DrawBranch) -> Self {
+            let (gate, passed) = match branch {
+                DrawBranch::Accepted(gate) => (gate, true),
+                DrawBranch::Refused(gate, _) => (gate, false),
+            };
+            let rule = match gate {
+                DrawGate::InstanceCount => super::COUNT_PROOF,
+                DrawGate::IndirectBase => super::INDIRECT_BASE,
+                DrawGate::RangeShape => super::RANGE_SHAPE,
+                DrawGate::RangePlacement => super::RANGE_PLACED,
+                DrawGate::BufferDescriptor => super::STAGE_BUFFER,
+            };
+            Self { rule, passed, branch: Some(branch) }
+        }
+
+        pub(in crate::gpu::native_frame) fn branch(self) -> Option<DrawBranch> { self.branch }
+
         pub(super) fn item_descendants(self, rule: DrawRule) -> Self {
-            Self { rule, passed: self.passed }
+            Self { rule, passed: self.passed, branch: None }
         }
 
         pub(in crate::gpu::native_frame) fn rule(self) -> DrawRule { self.rule }
@@ -50,6 +68,16 @@ fn capture<T>(
     result
 }
 
+fn capture_decision<T>(
+    visit: Option<&mut DrawVisit<'_>>, part: u8, value: Option<u64>, decision: DrawDecision<T>,
+) -> Result<T, &'static str> {
+    if let Some(visit) = visit {
+        let reason = decision.result.as_ref().err().copied();
+        visit.survey(SurveyPredicate::from_branch(decision.branch.expect("draw decision was observed")), part, value, reason, None);
+    }
+    decision.result
+}
+
 fn capture_flag(
     visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, value: Option<u64>,
     reason: Option<&'static str>, predicate: impl FnOnce() -> bool,
@@ -63,7 +91,7 @@ fn capture_mask(
     reason: Option<&'static str>,
 ) {
     if let Some(word) = word {
-        capture_flag(visit, rule, part, Some(u64::from(word)), reason, || word & mask == 0);
+        capture_flag(visit, rule, part, Some(u64::from(word)), reason, || clear_packet_bits(word, mask));
     } else {
         let outcome = Outcome::MaskEqual { mask, expected: 0 };
         if let Some(reason) = reason {
@@ -103,9 +131,8 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn survey_into(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
         let regs = c.regs;
         let replay = cx.unrun.is_replay();
-        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
-        if !direct && !indirect {
+        if !draw_opcode_supported(c.opcode) {
             out.push(Reason::own(refusal::DRAW_OPCODE_UNSUPPORTED));
             return;
         }
@@ -113,7 +140,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             out.push(Reason::own(refusal::DRAW_PREDICATED));
         }
         let shader = targets::ctx(regs, 0x2880C);
-        let fixed_resolve = (targets::ctx(regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE;
+        let fixed_resolve = targets::cb_mode(regs) == targets::CB_MODE_RESOLVE;
         let pops = targets::pops_request(shader).and_then(|request| {
             if fixed_resolve { Ok(targets::PopsForm::Off) } else { request.resolve(|| self.dev.pixel_interlock()) }
         });
@@ -134,7 +161,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         match c.opcode {
             op::DRAW_INDEX_AUTO => match c.payload.first() {
                 None => out.push(Reason::own(refusal::DRAW_OPCODE_UNSUPPORTED)),
-                Some(0) => return,
+                Some(&count) if zero_draw_count(count) => return,
                 Some(&v) => issue = Some(Issue::Auto(v)),
             },
             op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2(c, cx) } else { self.plan_offset(c, cx) } {
@@ -259,7 +286,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
         if let Some((tgt, _)) = &decoded {
             // The render area of a draw with no attachment against the device's limits (the draw's own check, `draw_checked`).
-            if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+            if tgt.attachless.is_some_and(|(w, h)| !framebuffer_fits((w, h), self.dev.max_framebuffer())) {
                 out.push(Reason::own(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
             }
         }
@@ -303,11 +330,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     }
                 }
                 if let (Some(p), false) = (pair.pixel.as_ref(), no_stage) {
-                    if program.ps_tests_declare != targets::tests_declare_of(targets::ctx(regs, 0x2880C), p.writes_memory == Some(true), early_and_late) {
+                    if !stored_tests_match(program, targets::ctx(regs, 0x2880C), p.writes_memory == Some(true), early_and_late) {
                         out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                     }
                     if let Ok(form) = pops {
-                        if program.ps_pops_interlock != (form == targets::PopsForm::Interlock) {
+                        if !stored_pops_match(program, form) {
                             out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                         }
                         if let Err(name) = targets::pops_delivery(regs, program.pops_delivery_mask) {
@@ -606,8 +633,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     pub(super) fn what_if_prefix(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, visit: &mut DrawVisit<'_>) {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         let words = draw_packet_words(c.opcode);
-        capture_flag(visit, OPCODE, 0, Some(u64::from(c.opcode)), None, || words != 0);
-        capture_flag(visit, COUNT_PROOF, 0, c.num_instances_set.then_some(u64::from(c.num_instances)), None, || c.num_instances_set);
+        capture_flag(visit, OPCODE, 0, Some(u64::from(c.opcode)), None, || draw_opcode_supported(c.opcode));
+        let instances = instance_count_proof::<true>(c);
+        let value = instances.result.is_ok().then_some(u64::from(c.num_instances));
+        let _ = capture_decision(Some(visit), 0, value, instances);
         if words == 0 {
             return;
         }
@@ -616,12 +645,12 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let geometry = |visit: &mut DrawVisit<'_>| {
             // The target decoder's own check rejects unknown mode encodings after the VGT gate.
             if let Some(mode) = mode {
-                capture_flag(visit, CB_GEOMETRY_MODE, 0, Some(u64::from(mode)), None, || mode <= 1);
+                capture_flag(visit, CB_GEOMETRY_MODE, 0, Some(u64::from(mode)), None, || targets::geometry_mode_supported(mode));
             } else {
                 visit.check(CB_GEOMETRY_MODE, 0,
-                    wifdraw::field_subset(0xff & !(1 << targets::CB_MODE_RESOLVE), |mode| mode <= 1), None);
+                    wifdraw::field_subset(0xff & !(1 << targets::CB_MODE_RESOLVE), targets::geometry_mode_supported), None);
             }
-            capture_flag(visit, PAYLOAD, 0, Some(c.payload.len() as u64), None, || c.payload.len() >= words);
+            capture_flag(visit, PAYLOAD, 0, Some(c.payload.len() as u64), None, || draw_payload_complete(c));
             let packet = |i| c.payload.get(i).copied();
             let index = |base, offset, count, visit: &mut DrawVisit<'_>| self.what_if_index_range(c, cx, base, offset, count, visit);
             match c.opcode {
@@ -654,7 +683,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn what_if_index_range(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, base: Option<u64>, offset: Option<u32>, count: Option<u32>, visit: &mut DrawVisit<'_>) {
         let for_width = |width: u64, visit: &mut DrawVisit<'_>| {
             if let Some(base) = base {
-                capture_flag(visit, INDEX_BASE_ALIGN, 0, Some(base), None, || base % width == 0);
+                capture_flag(visit, INDEX_BASE_ALIGN, 0, Some(base), None, || range_offset_aligned(base, width));
             } else {
                 visit.check(INDEX_BASE_ALIGN, 0, Outcome::MaskEqual { mask: width as u32 - 1, expected: 0 }, None);
             }
@@ -667,23 +696,16 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 return;
             };
             let (start, proof) = SurveyPredicate::evaluate(INDEX_BASE_ADD,
-                || base.checked_add(u64::from(offset) * width), Option::is_some);
+                || index_start(base, offset, width), Option::is_some);
             visit.survey(proof, 0, start, None, None);
             if let Some((base, count)) = start.zip(count) {
                 let range = GuestRange { base, len: u64::from(count) * width };
                 let placed = what_if_range(c, cx, 0, range, width, refusal::INDEX_BASE_MISALIGNED, refusal::INDEX_UNRUN_WRITER, visit);
-                if let Some(buf) = placed {
-                    let _ = capture(Some(visit), INDEX_BINDING, 0, None, || {
-                        self.check_index_range(cx.io.arena, Place { range, buf }).map_err(|skip| skip.name)
-                    });
+                let verdict = self.index_binding_proof(cx.io.arena, placed.map(|buf| Place { range, buf }));
+                if let Some(verdict) = verdict {
+                    let _ = capture(Some(visit), INDEX_BINDING, 0, None, || verdict.map_err(|skip| skip.name));
                 } else {
-                    let (sized, proof) = SurveyPredicate::evaluate(INDEX_BINDING,
-                        || self.dev.sized_index_binding(), |sized| *sized);
-                    if sized {
-                        visit.survey(proof, 0, None, None, None);
-                    } else {
-                        visit.check(INDEX_BINDING, 0, Outcome::Unresolved("index_backing_unplaced"), None);
-                    }
+                    visit.check(INDEX_BINDING, 0, Outcome::Unresolved("index_backing_unplaced"), None);
                 }
             } else {
                 visit.check(RANGE_SHAPE, 0, Outcome::Unresolved("index_range_extent_absent"), start);
@@ -709,16 +731,16 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         } else {
             visit.check(INDIRECT_SGPR, 1, Outcome::DrawDomain(Domain::ZeroOrRange { first: GS_USER_DATA, last: GS_USER_DATA + 31 }), None);
         }
-        let (base_known, proof) = SurveyPredicate::evaluate(INDIRECT_BASE, || c.bases_unknown & 1 == 0, |known| *known);
-        visit.survey(proof, 0, base_known.then_some(c.draw_indirect_base), None, None);
-        let base = if base_known {
+        let base_proof = indirect_base_proof::<true>(c);
+        let operand = base_proof.result.as_ref().ok().copied();
+        let base = if let Ok(base) = capture_decision(Some(visit), 0, operand, base_proof) {
             if let Some(offset) = word(0) {
                 let (base, proof) = SurveyPredicate::evaluate(INDIRECT_ADD,
-                    || c.draw_indirect_base.checked_add(u64::from(offset)), Option::is_some);
+                    || indirect_start(base, offset), Option::is_some);
                 visit.survey(proof, 0, Some(u64::from(offset)), None, None);
                 base
             } else {
-                let room = u64::MAX - c.draw_indirect_base;
+                let room = u64::MAX - base;
                 visit.check(INDIRECT_ADD, 0, Outcome::Interval { pass_through: room.min(u64::from(u32::MAX)) as u32 }, None);
                 None
             }
@@ -730,15 +752,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let record = record_bytes(indexed);
         let (count, stride) = if multi {
             let flags = word(3);
-            for (part, (mask, reason)) in [(0xffff, refusal::INDIRECT_SGPR_LOCS),
-                (1 << 28, if indexed { refusal::INDIRECT_SGPR_LOCS } else { refusal::MULTI_RESERVED_BITS }),
-                (1 << 31, refusal::MULTI_DRAW_INDEX), (1 << 27, refusal::MULTI_USE_VGPRS)].into_iter().enumerate() {
+            for (part, (mask, reason)) in [(INDIRECT_DRAW_INDEX_LOC, refusal::INDIRECT_SGPR_LOCS),
+                (INDIRECT_START_INDEX_ENABLE, if indexed { refusal::INDIRECT_SGPR_LOCS } else { refusal::MULTI_RESERVED_BITS }),
+                (INDIRECT_DRAW_INDEX_ENABLE, refusal::MULTI_DRAW_INDEX), (INDIRECT_USE_VGPRS, refusal::MULTI_USE_VGPRS)].into_iter().enumerate() {
                 capture_mask(visit, INDIRECT_FLAGS, part as u8, flags, mask, Some(reason));
             }
             let count = word(4);
             let count_use = |visit: &mut DrawVisit<'_>| {
                 capture_flag(visit, INDIRECT_COUNT_OFFER, 0, None, None, || self.dev.has_draw_indirect_count());
-                capture_mask(visit, INDIRECT_COUNT_ALIGN, 0, word(5), 3, None);
+                capture_mask(visit, INDIRECT_COUNT_ALIGN, 0, word(5), INDIRECT_COUNT_ALIGNMENT, None);
                 if count == Some(0) {
                     visit.check(RANGE_SHAPE, 1, Outcome::NotApplicable("zero_draw_count"), None);
                 } else if let Some((lo, hi)) = word(5).zip(word(6)) {
@@ -756,7 +778,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             what_if_zero(visit, count);
             let limit = caps.max_indirect_count.max(1);
             if let Some(count) = count {
-                capture_flag(visit, INDIRECT_COUNT, 0, Some(u64::from(count)), None, || count <= limit);
+                capture_flag(visit, INDIRECT_COUNT, 0, Some(u64::from(count)), None, || indirect_count_fits(count, caps.max_indirect_count));
             } else {
                 visit.check(INDIRECT_COUNT, 0, Outcome::Interval { pass_through: limit }, None);
             }
@@ -782,7 +804,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.check(INDIRECT_RECORDS, 0, Outcome::NotApplicable("zero_draw_count"), None);
             return;
         }
-        capture_flag(visit, INDIRECT_INSTANCE, 0, None, None, || caps.draw_indirect_first_instance);
+        capture_flag(visit, INDIRECT_INSTANCE, 0, None, None, || indirect_first_instance_offered(caps));
         if let Some((base, (count, stride))) = base.zip(count.zip(stride)) {
             let range = GuestRange { base, len: u64::from(count - 1) * u64::from(stride) + record };
             what_if_range(c, cx, 2, range, 4, refusal::INDIRECT_ARGS_MISALIGNED, refusal::INDIRECT_ARGS_UNRUN_WRITER, visit);
@@ -790,7 +812,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.check(RANGE_SHAPE, 2, Outcome::Unresolved("indirect_record_base_count_or_stride_absent"), base);
         }
         if indexed {
-            capture_flag(visit, INDEX_EMPTY, 0, Some(u64::from(c.index_count)), None, || c.index_count != 0);
+            capture_flag(visit, INDEX_EMPTY, 0, Some(u64::from(c.index_count)), None, || !zero_draw_count(c.index_count));
             self.what_if_index_range(c, cx, Some(c.index_base), Some(0), Some(c.index_count), visit);
         }
         // The packet count bounds the array even when the execution-time count word is missing.
@@ -854,8 +876,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 
     pub(super) fn observe_prefix(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) -> bool {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
-        if !matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT
-            | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+        if !draw_opcode_supported(c.opcode) {
             evidence.failure(refusal::DRAW_OPCODE_UNSUPPORTED);
             return false;
         }
@@ -864,9 +885,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
         let regs = c.regs;
         super::super::regs::regvalid::observe_draw(regs, c.opcode, evidence);
-        if !c.num_instances_set {
-            evidence.failure(refusal::NUM_INSTANCES_UNSET);
-        }
+        observe_result(instance_count_proof::<false>(c).result, evidence);
         let mode = regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(regs));
         let resolve = mode.map(|m| m == targets::CB_MODE_RESOLVE);
         if regs.proven_addr(targets::DB_SHADER_CONTROL) {
@@ -926,31 +945,31 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
             }
         };
-        let index = |base: u64, offset: u64, count: u64, width: u64, name, evidence: &mut allwhy::Evidence| {
-            if base % width != 0 {
+        let index = |base: u64, offset: u32, count: u32, width: u64, name, evidence: &mut allwhy::Evidence| {
+            if !range_offset_aligned(base, width) {
                 evidence.failure(refusal::INDEX_BASE_MISALIGNED);
             }
             observe_restart(regs, width, evidence);
-            if let Some(base) = base.checked_add(offset * width) {
-                observe_range(cx, sub, GuestRange { base, len: count * width }, width, refusal::INDEX_BASE_MISALIGNED, name, evidence);
+            if let Some(base) = index_start(base, offset, width) {
+                observe_range(cx, sub, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, name, evidence);
             } else {
                 evidence.failure(hole::ARENA_GAP);
             }
         };
         match c.opcode {
-            op::DRAW_INDEX_AUTO => c.payload.first().is_none_or(|&count| count != 0),
+            op::DRAW_INDEX_AUTO => c.payload.first().is_none_or(|&count| !zero_draw_count(count)),
             op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 => {
                 let in_packet = c.opcode == op::DRAW_INDEX_2;
                 let width = index_width(evidence);
-                let count = c.payload.get(initiator - 1).copied().map(u64::from);
-                let offset = if in_packet { Some(0) } else { c.payload.get(1).copied().map(u64::from) };
+                let count = c.payload.get(initiator - 1).copied();
+                let offset = if in_packet { Some(0) } else { c.payload.get(1).copied() };
                 let base = if in_packet {
                     c.payload.get(1).zip(c.payload.get(2)).map(|(&lo, &hi)| u64::from(lo) | u64::from(hi) << 32)
                 } else {
                     Some(c.index_base)
                 };
                 if let Some(((count, offset), max)) = count.zip(offset).zip(c.payload.first()) {
-                    if count + offset > u64::from(*max) {
+                    if !index_end_fits(*max, offset, count) {
                         evidence.failure(refusal::INDEX_PAST_MAX_SIZE);
                     }
                 } else {
@@ -958,7 +977,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 if count == Some(0) {
                     if let Some((base, width)) = base.zip(width) {
-                        if base % width != 0 { evidence.failure(refusal::INDEX_BASE_MISALIGNED); }
+                        if !range_offset_aligned(base, width) { evidence.failure(refusal::INDEX_BASE_MISALIGNED); }
                     }
                     return false;
                 }
@@ -970,14 +989,14 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 true
             }
             _ => {
-                if c.payload.get(1).is_some_and(|&v| v != 0)
-                    || c.payload.get(2).is_some_and(|v| *v != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(v))
+                if c.payload.get(1).is_some_and(|&v| !clear_packet_bits(v, u32::MAX))
+                    || c.payload.get(2).is_some_and(|&v| !indirect_start_loc(v))
                 {
                     evidence.failure(refusal::INDIRECT_SGPR_LOCS);
                 }
-                let base = if c.bases_unknown & 1 == 0 {
+                let base = if let Ok(base) = indirect_base_proof::<false>(c).result {
                     c.payload.first().and_then(|&offset| {
-                        match c.draw_indirect_base.checked_add(u64::from(offset)) {
+                        match indirect_start(base, offset) {
                             Some(base) => Some(base),
                             None => { evidence.failure(hole::ARENA_GAP); None }
                         }
@@ -990,21 +1009,21 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 let caps = self.dev.caps();
                 let shape = if multi {
                     if let Some(&flags) = c.payload.get(3) {
-                        if flags & 0xffff != 0 || (indexed && flags & (1 << 28) != 0) {
+                        if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_LOC) || (indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE)) {
                             evidence.failure(refusal::INDIRECT_SGPR_LOCS);
                         }
-                        if !indexed && flags & (1 << 28) != 0 { evidence.failure(refusal::MULTI_RESERVED_BITS); }
-                        if flags & (1 << 31) != 0 { evidence.failure(refusal::MULTI_DRAW_INDEX); }
-                        if flags & (1 << 27) != 0 { evidence.failure(refusal::MULTI_USE_VGPRS); }
+                        if !indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE) { evidence.failure(refusal::MULTI_RESERVED_BITS); }
+                        if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_ENABLE) { evidence.failure(refusal::MULTI_DRAW_INDEX); }
+                        if !clear_packet_bits(flags, INDIRECT_USE_VGPRS) { evidence.failure(refusal::MULTI_USE_VGPRS); }
                         if flags & (1 << 30) != 0 {
                             if !self.dev.has_draw_indirect_count() {
                                 evidence.failure(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE);
                             }
-                            if c.payload.get(5).is_some_and(|v| v & 3 != 0) {
+                            if c.payload.get(5).is_some_and(|&v| !clear_packet_bits(v, INDIRECT_COUNT_ALIGNMENT)) {
                                 evidence.failure(refusal::INDIRECT_ARGS_MISALIGNED);
                             }
                             if let Some((&lo, &hi)) = c.payload.get(5).zip(c.payload.get(6)) {
-                                if c.payload.get(4).is_some_and(|&count| count != 0) {
+                                if c.payload.get(4).is_some_and(|&count| !zero_draw_count(count)) {
                                     let base = u64::from(lo) | u64::from(hi) << 32;
                                     observe_range(cx, sub, GuestRange { base, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, refusal::INDIRECT_ARGS_UNRUN_WRITER, evidence);
                                 }
@@ -1017,10 +1036,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                         return false;
                     }
                     c.payload.get(4).copied().zip(c.payload.get(7).copied()).map(|(count, stride)| {
-                        if count > caps.max_indirect_count.max(1) {
+                        if !indirect_count_fits(count, caps.max_indirect_count) {
                             evidence.failure(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE);
                         }
-                        if count > 1 && (stride % 4 != 0 || u64::from(stride) < record) {
+                        if count > 1 && !indirect_stride_ok(stride, record) {
                             evidence.failure(refusal::MULTI_STRIDE);
                         }
                         (count, if count > 1 { stride } else { record as u32 })
@@ -1028,7 +1047,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 } else {
                     Some((1, record as u32))
                 };
-                if !caps.draw_indirect_first_instance {
+                if !indirect_first_instance_offered(caps) {
                     evidence.failure(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE);
                 }
                 if let Some((base, (count, stride))) = base.zip(shape) {
@@ -1038,10 +1057,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     evidence.unevaluated("draw_indirect_arguments:packet_or_base");
                 }
                 if indexed {
-                    if c.index_count == 0 {
+                    if zero_draw_count(c.index_count) {
                         evidence.failure(refusal::BUFFER_EMPTY);
                     } else if let Some(width) = index_width(evidence) {
-                        index(c.index_base, 0, u64::from(c.index_count), width, refusal::INDEX_UNRUN_WRITER, evidence);
+                        index(c.index_base, 0, c.index_count, width, refusal::INDEX_UNRUN_WRITER, evidence);
                     } else {
                         evidence.unevaluated("draw_indirect_index_range:index_type");
                     }
@@ -1313,7 +1332,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         for item in items {
             match item {
                 Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
-                    let descriptor = capture(shadow.as_deref_mut(), STAGE_BUFFER, part, Some(res as u64), || io.buffer(res));
+                    let descriptor = capture_decision(shadow.as_deref_mut(), part, Some(res as u64), io.buffer_decision::<true>(res));
                     match descriptor {
                     Ok((r, ..)) if r.len != 0 => {
                         if io.is_read(res) {
@@ -1331,7 +1350,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                                 }
                             }
                         }
-                        let located = capture(shadow.as_deref_mut(), RANGE_PLACED, part + 3, Some(r.base), || cx.io.arena.locate(r));
+                        let located = capture_decision(shadow.as_deref_mut(), part + 3, Some(r.base), draw_range_placement::<true>(cx.io.arena, r));
                         observe_result(located, evidence);
                         if io.is_read(res) {
                             if let Some(visit) = &mut shadow && let Some(book) = cx.unrun.book() {
@@ -1365,7 +1384,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     let write = matches!(item, Item::StorageImage { .. });
                     if let Some(visit) = &mut shadow {
                         if write {
-                            capture_flag(visit, STAGE_STORAGE_STAGE, part, Some(res as u64), None, || stage != "vertex");
+                            capture_flag(visit, STAGE_STORAGE_STAGE, part, Some(res as u64), None, || storage_stage_supported(if stage == "vertex" { GfxStage::Vertex } else { GfxStage::Pixel }));
                         } else {
                             visit.check(STAGE_STORAGE_STAGE, part, Outcome::NotApplicable("sampled_image"), Some(res as u64));
                         }
@@ -1441,7 +1460,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let stage_unproved = |io: &StageIo| io.reads.iter().any(|&(base, len)| {
             let range = GuestRange { base, len };
-            cx.unrun.covers(range) || super::super::guest::unversioned_save_hole(cx.io.arena, sub, range).is_some()
+            cx.unrun.covers(range) || place_save_hole(cx.io.arena, sub, range).is_some()
         });
         if cx.unrun.tainted_now() || stage_unproved(&pair.vertex) || pair.pixel.as_ref().is_some_and(stage_unproved) {
             if let Some(visit) = &mut shadow { visit.check(STAGE_BIND, 0, Outcome::Unresolved("strict_bound_program_inputs_unproved"), None); }
@@ -1453,7 +1472,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             back.observe_validation(self.dev.caps(), shaders, |name| evidence.failure(name));
         }
         let (same_stage, proof) = SurveyPredicate::evaluate(STAGE_BIND,
-            || program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()), |same| *same);
+            || stored_pixel_stage_matches(program, pair), |same| *same);
         if let Some(visit) = &mut shadow { visit.survey(proof, 2, None, None, None); }
         if !same_stage {
             evidence.failure(refusal::STORE_BINDINGS_DIFFER);
@@ -1461,15 +1480,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         match resolver_jobs(pair, issue) {
             Ok(jobs) => {
                 if let Some(visit) = &mut shadow {
-                    capture_flag(visit, DRAW_RESOLVE_JOBS, 0, Some(jobs as u64), None, || jobs <= resolve::MAX_JOBS);
+                    capture_flag(visit, DRAW_RESOLVE_JOBS, 0, Some(jobs as u64), None, || resolver_jobs_fit(jobs));
                     if jobs == 0 {
                         visit.check(DRAW_RESOLVE_RING, 0, Outcome::NotApplicable("no_resolver_jobs"), None);
                     } else {
-                        capture_flag(visit, DRAW_RESOLVE_RING, 0, None, None, || cx.ring != 0);
+                        capture_flag(visit, DRAW_RESOLVE_RING, 0, None, None, || resolver_ring_present(cx.ring));
                     }
                 }
-                if jobs > resolve::MAX_JOBS { evidence.failure(resolve::refusal::TOO_MANY); }
-                if jobs != 0 && cx.ring == 0 { evidence.failure(resolve::refusal::NO_RING); }
+                if !resolver_jobs_fit(jobs) { evidence.failure(resolve::refusal::TOO_MANY); }
+                if jobs != 0 && !resolver_ring_present(cx.ring) { evidence.failure(resolve::refusal::NO_RING); }
             }
             Err(name) => {
                 if let Some(visit) = &mut shadow {
@@ -1503,7 +1522,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     let binding = capture(shadow.as_deref_mut(), STAGE_BIND, part, None, || check_program(program, kind, &items));
                     observe_result(binding, evidence);
                     if items.iter().any(|item| matches!(item, Item::StorageImage { .. })) || stores_gpu_image(io) {
-                        if kind == GfxStage::Vertex {
+                        if !storage_stage_supported(kind) {
                             evidence.failure(refusal::STORAGE_IMAGE_VERTEX);
                         } else {
                             let (reasons, proof) = SurveyPredicate::evaluate(PIXEL_STORAGE, || {
@@ -1539,7 +1558,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             let modes = crate::gpu::offer_modes::current();
             if let Some(writes) = p.writes_memory {
                 let (compatible, proof) = SurveyPredicate::evaluate(PIXEL_TESTS,
-                    || program.ps_tests_declare == targets::tests_declare_of(shader, writes, modes.early_and_late), |ok| *ok);
+                    || stored_tests_match(program, shader, writes, modes.early_and_late), |ok| *ok);
                 if let Some(visit) = &mut shadow { visit.survey(proof, 1, None, None, None); }
                 if !compatible {
                     evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
@@ -1549,7 +1568,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 evidence.unevaluated("pixel_test_order:shader_memory_writes");
             }
             let (same_pops, proof) = SurveyPredicate::evaluate(PIXEL_POPS,
-                || program.ps_pops_interlock == (pops == targets::PopsForm::Interlock), |same| *same);
+                || stored_pops_match(program, pops), |same| *same);
             if let Some(visit) = &mut shadow { visit.survey(proof, 1, None, None, None); }
             if !same_pops {
                 evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
@@ -1661,7 +1680,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             let cover = rect.map(|rect| self.wrote.covers(surface.base, plane, reads::view_word(regs, plane, 0), rect));
             if names.is_empty() || cover.is_some() {
                 capture_flag(visit, DEPTH_LOAD, part, Some(surface.base), None,
-                    || names.is_empty() || cover == Some(true));
+                    || depth_plane_load_proved(names.is_empty(), || cover == Some(true)));
             } else {
                 visit.check(DEPTH_LOAD, part, Outcome::Unresolved("depth_read_rectangle_unavailable"), Some(surface.base));
             }
@@ -1760,7 +1779,7 @@ pub(super) fn what_if_table_selection(
 
 fn what_if_zero(visit: &mut DrawVisit<'_>, count: Option<u32>) {
     if let Some(count) = count {
-        capture_selector(visit, ZERO_WORK, 0, Some(u64::from(count)), "zero_work", || count == 0);
+        capture_selector(visit, ZERO_WORK, 0, Some(u64::from(count)), "zero_work", || zero_draw_count(count));
     } else {
         visit.check(ZERO_WORK, 0, Outcome::ZeroDepends, None);
     }
@@ -1865,7 +1884,15 @@ fn visit_argument_zero(visit: &mut DrawVisit<'_>, rule: DrawRule, word: Argument
     if let Some(word) = word.exact {
         visit.argument_check(rule, u64::from(word), predicate(word), false);
     } else {
-        visit.check(rule, 0, wifdraw::mask(None, u32::MAX, 0), None);
+        // The resolver tests only word != 0 with require_zero fixed here.
+        // Zero and all nonzero u32s are the two exhaustive equivalence classes.
+        // Evaluate both through the resolver predicate; these carry no witness.
+        let outcome = match (predicate(0).passed(), predicate(1).passed()) {
+            (true, false) => wifdraw::mask(None, u32::MAX, 0),
+            (same, other) if same == other => Outcome::Exact(same),
+            _ => Outcome::Unresolved("indirect_zero_word_partition_changed"),
+        };
+        visit.check(rule, 0, outcome, None);
         if let Some(word) = word.tainted {
             visit.argument_check(rule, u64::from(word), predicate(word), true);
         }
@@ -1876,23 +1903,22 @@ fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, 
     // Index binding: VUID-vkCmdBindIndexBuffer-offset-08783 requires the sum of the offset and the
     // backing address to be "a multiple of the size of the type indicated by indexType".
     // Indirect arguments: VUID-vkCmdDrawIndirect-offset-02710, "offset must be a multiple of 4".
-    let shape = capture(Some(visit), RANGE_SHAPE, part, Some(range.len),
-        || super::super::ranges::guest_range(range.base, range.len));
+    let shape = capture_decision(Some(visit), part, Some(range.len), draw_range_shape::<true>(range));
     if shape.is_err() {
         for rule in [RANGE_PLACED, RANGE_ALIGN, RANGE_VERSION, RANGE_WRITER] {
             visit.check(rule, part, Outcome::NotApplicable("range_outside_guest_address_space"), None);
         }
         return None;
     }
-    let placed = capture(Some(visit), RANGE_PLACED, part, Some(range.base), || cx.io.arena.locate(range));
+    let placed = capture_decision(Some(visit), part, Some(range.base), draw_range_placement::<true>(cx.io.arena, range));
     if let Ok(buf) = &placed {
-        capture_flag(visit, RANGE_ALIGN, part, Some(buf.offset), Some(alignment), || buf.offset % align == 0);
+        capture_flag(visit, RANGE_ALIGN, part, Some(buf.offset), Some(alignment), || range_offset_aligned(buf.offset, align));
     } else {
         visit.named(RANGE_ALIGN, part, Outcome::MaskEqual { mask: align as u32 - 1, expected: 0 }, None, alignment);
     }
     let sub = cx.io.arena.submission(c.queue, c.submit);
     let _ = capture(Some(visit), RANGE_VERSION, part, Some(range.base), || {
-        super::super::guest::unversioned_save_hole(cx.io.arena, sub, range).map_or(Ok(()), |kind| Err(save_kind_name(kind)))
+        place_save_hole(cx.io.arena, sub, range).map_or(Ok(()), |kind| Err(save_kind_name(kind)))
     });
     let book = cx.unrun.book();
     if let Some(book) = book {
@@ -1923,16 +1949,20 @@ fn observe_writers(cx: &Ctx<'_>, range: GuestRange, name: &'static str, evidence
 }
 
 fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, alignment: &'static str, writer_reason: &'static str, evidence: &mut allwhy::Evidence) {
+    if let Err(name) = draw_range_shape::<false>(range).result {
+        evidence.failure(name);
+        return;
+    }
     cx.images.observe_guest_sync_range(cx.io.arena, range, evidence);
-    match cx.io.arena.locate(range) {
-        Ok(buf) if buf.offset % align != 0 => evidence.failure(alignment),
+    match draw_range_placement::<false>(cx.io.arena, range).result {
+        Ok(buf) if !range_offset_aligned(buf.offset, align) => evidence.failure(alignment),
         Ok(_) => {}
         Err(name) => {
             evidence.failure(name);
             evidence.unevaluated(format!("{alignment}:arena_offset"));
         }
     }
-    if let Some(kind) = super::super::guest::unversioned_save_hole(cx.io.arena, sub, range) {
+    if let Some(kind) = place_save_hole(cx.io.arena, sub, range) {
         evidence.failure(save_kind_name(kind));
     }
     if cx.unrun.covers(range) {
@@ -1953,10 +1983,6 @@ fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: Im
     }
     if let Some(visit) = shadow { cx.images.what_if_read_view(t.base, lo, hi, layers, visit); }
     cx.images.observe_image_reads(t.base, lo, hi, layers, evidence);
-}
-
-fn framebuffer_fits((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> bool {
-    w <= max_w && h <= max_h
 }
 
 fn state_rule(id: &'static str) -> DrawRule {
@@ -2171,7 +2197,7 @@ pub(super) fn observe_draw_state(
     for (i, slot) in t.colors.iter().enumerate() {
         let Some(slot) = slot else { continue };
         let control = ctx(regs, 0x28780 + 4 * i as u32);
-        let blend = control & (1 << 30) != 0;
+        let blend = !blend_disabled(control);
         if blend && !super::super::targetstate::slot_bypasses_blend(ctx(regs, 0x28c70 + 0x3c * i as u32)) {
             let equation = capture(shadow.as_deref_mut(), state_rule("draw.state.blend_equation"), i as u8, None,
                 || tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED));
@@ -2207,8 +2233,8 @@ pub(super) fn observe_draw_state(
     }
     if let Some(visit) = &mut shadow {
         capture_flag(visit, state_rule("draw.state.logic_mixed_slots"), 0, None,
-            Some(ds::refusal::LOGIC_OP_SLOTS), || !(rop_slots.0 && rop_slots.1));
+            Some(ds::refusal::LOGIC_OP_SLOTS), || logic_slots_compatible(rop_slots));
     }
-    if rop_slots.0 && rop_slots.1 { evidence.failure(ds::refusal::LOGIC_OP_SLOTS); }
+    if !logic_slots_compatible(rop_slots) { evidence.failure(ds::refusal::LOGIC_OP_SLOTS); }
     observe_result(logic, evidence);
 }

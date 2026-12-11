@@ -792,12 +792,16 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf, mode })
 }
 
+pub(super) fn geometry_mode_supported(mode: u32) -> bool {
+    mode <= 1
+}
+
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
 /// written.
 fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
     let mut out = [None; MAX_COLOR];
     let cb_mode = cb_mode(regs);
-    if cb_mode > 1 {
+    if !geometry_mode_supported(cb_mode) {
         return Err(refusal::CB_MODE_UNSUPPORTED);
     }
     if cb_mode == 0 {
@@ -1241,7 +1245,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
     let log2 = super::msaa::log2_samples(regs).map_err(|name| evidence.failure(name)).ok();
     let mut colors = [None; MAX_COLOR];
     let mode = cb_mode(regs);
-    if mode > 1 {
+    if !geometry_mode_supported(mode) {
         evidence.failure(refusal::CB_MODE_UNSUPPORTED);
     }
     if let Some(sel) = select.filter(|_| mode == 1) {

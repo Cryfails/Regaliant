@@ -1065,6 +1065,57 @@ impl<'a> Env<'a> {
         Ok(Vsharp::decode(words))
     }
 
+    /// The direct IDXEN expression has coefficient STRIDE on its varying
+    /// thread axis. An unknown high descriptor word also leaves the base
+    /// unresolved, but the 48-bit base plus the largest u32 index times a
+    /// 14-bit stride and the literal offset still fits u64 for every encoding.
+    /// No incomplete descriptor is substituted into the proof.
+    fn observe_missing_store_stride<const WHAT_IF: bool>(
+        &self, req: Req, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF>,
+    ) {
+        let Req::Buf { vs, off, inner, idx: true, .. } = req else { return };
+        if self.user_word::<true>(vs) == Err(why::USER_SHORT)
+            || self.user_word::<true>(vs + 1) != Err(why::USER_ABSENT) {
+            return;
+        }
+        let nodes = &self.shape.nodes;
+        let Nd::Add64(product, byte_offset) = nodes[off as usize] else { return };
+        let Nd::Mul64(lane, stride) = nodes[product as usize] else { return };
+        let Nd::Tid(axis) = nodes[lane as usize] else { return };
+        if nodes[stride as usize] != Nd::VStride(vs)
+            || byte_offset != inner
+            || !matches!(nodes[inner as usize], Nd::Const(n) if n < 1 << 12)
+            || axis >= self.tid_comps
+            || ext[axis as usize] <= 1 {
+            return;
+        }
+        let partition = CopyPartition::indexed_stride_coefficient(store_coefficient);
+        trace.copy_predicate(Check::CopyStoreCoeff, u64::from(axis), 0,
+            Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
+    }
+
+    /// With the base, stride, flags and layout known, the record count is
+    /// the only missing operand of the first-store extent check.
+    fn observe_missing_store_extent<const WHAT_IF: bool>(
+        &self, vs: u16, address: u64, typed: bool, dwords: u8, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+    ) {
+        let (Ok(lo), Ok(hi), Err(why::USER_ABSENT), Ok(format)) = (
+            self.user_word::<true>(vs), self.user_word::<true>(vs + 1),
+            self.user_word::<true>(vs + 2), self.user_word::<true>(vs + 3),
+        ) else { return };
+        let mut v = Vsharp::decode(&[lo, hi, 0, format]);
+        let Some(offset) = address.checked_sub(v.base) else { return };
+        if buffer_flags(&v, typed, dwords).is_err() {
+            return;
+        }
+        let partition = CopyPartition::first_passing_count(|records| {
+            v.num_records = records;
+            first_store_in_extent(offset, 4 * u64::from(dwords), v.extent())
+        });
+        trace.copy_predicate(Check::CopyStoreExtent, index, 0,
+            Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
+    }
+
     fn dep(&self, id: Id) -> bool {
         self.shape.dep[id as usize]
     }
@@ -1508,12 +1559,15 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     for (index, s) in shape.stores.iter().enumerate() {
         let mut probe = || -> Result<Shaped, &'static str> {
             let lowered = env.lower(s.addr, trace);
-            let a = trace.copy_capture(Check::CopyStoreAddress, index as u64, 0, lowered)?;
+            if WHAT_IF && lowered == Err(why::USER_ABSENT) {
+                env.observe_missing_store_stride(s.req, ext, trace);
+            }
+            let a = copy_decision(trace, Check::CopyStoreAddress, index as u64, 0, "store_address_lowered", lowered)?;
             let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
             let span = sp.iv(a, trace);
-            trace.copy_capture(Check::CopyStoreSpan, index as u64, 0, span)?;
+            copy_decision(trace, Check::CopyStoreSpan, index as u64, 0, "store_address_span", span)?;
             let address = affine::<WHAT_IF>(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
-            let (terms, konst) = trace.copy_capture(Check::CopyStoreAffine, index as u64, 0, address)?;
+            let (terms, konst) = copy_decision(trace, Check::CopyStoreAffine, index as u64, 0, "store_address_affine", address)?;
             Ok(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() })
         };
         match probe() {
@@ -1533,8 +1587,8 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     for leaf in 0..6usize {
         if ext[leaf] > 1 {
             let c = first.terms[leaf];
-            let aligned = if c > 0 && c % 4 == 0 { Ok(()) } else { Err(why::STORE_LAYOUT) };
-            trace.copy_capture(Check::CopyStoreCoeff, leaf as u64, 0, aligned)?;
+            let aligned = store_coefficient(c).then_some(()).ok_or(why::STORE_LAYOUT);
+            copy_decision(trace, Check::CopyStoreCoeff, leaf as u64, 0, "store_dword_coefficient", aligned)?;
             digits.push(Digit { leaf: leaf as u8, coeff: c as u64, extent: ext[leaf] });
         }
     }
@@ -1558,23 +1612,31 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     }
     // The dwords of one element are tiled exactly by the stores' dwords.
     let dmin = shaped.iter().map(|s| s.base).min().unwrap_or(0);
-    // This diagnostic may reach valid operands from a dispatch whose native
-    // proof never ran. Cap its temporary tiling table before allocation.
-    if WHAT_IF && elem > 4 * shape.stores.iter().map(|s| s.data.len() as u64).sum::<u64>() {
-        return Err("copy_observation_budget");
-    }
-    let mut owner: Vec<Option<(usize, usize)>> = vec![None; (elem / 4) as usize];
+    let slots = elem / 4;
+    // A very large stride can imply an enormous, necessarily incomplete
+    // tile. Replay checks its actual writes with at most one entry per dword.
+    let sparse = WHAT_IF && slots > shape.stores.iter().map(|s| s.data.len() as u64).sum();
+    let mut sparse_owner = WHAT_IF.then(HashMap::new);
+    let mut owner: Vec<Option<(usize, usize)>> = if sparse { Vec::new() } else { vec![None; slots as usize] };
     for (si, s) in shaped.iter().enumerate() {
         for k in 0..s.data.len() {
             let pos = s.base + 4 * k as u64 - dmin;
-            let vacant = owner.get_mut((pos / 4) as usize)
-                .filter(|slot| pos % 4 == 0 && slot.is_none())
-                .ok_or(why::STORES_GAP);
+            let slot = if sparse {
+                (pos / 4 < slots).then(|| sparse_owner.as_mut().unwrap().entry(pos / 4).or_insert(None))
+            } else {
+                owner.get_mut((pos / 4) as usize)
+            };
+            let vacant = slot.filter(|slot| pos % 4 == 0 && slot.is_none()).ok_or(why::STORES_GAP);
             *copy_partition(trace, Check::CopyStoreTile, (si as u64) << 32 | k as u64, 0,
-                CopyPartition::Tile(elem / 4), vacant)? = Some((si, k));
+                CopyPartition::Tile(slots), vacant)? = Some((si, k));
         }
     }
-    store_tiles_complete(&owner, trace)?;
+    if sparse {
+        // Each visit wrote a distinct valid slot; the map cannot cover the tile.
+        store_tile_completion(false, trace)?;
+    } else {
+        store_tiles_complete(&owner, trace)?;
+    }
     // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
     // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
@@ -1607,7 +1669,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
         let lane = env.lower(lane, trace);
         let lane = trace.copy_capture(Check::CopyGuardLane, index, 0, lane)?;
         let rank = if is_rank(&env.low, lane, trace) { Ok(()) } else { Err(why::GUARD_RANK) };
-        trace.copy_capture(Check::CopyGuardRank, index, 0, rank)?;
+        copy_decision(trace, Check::CopyGuardRank, index, 0, "guard_uses_store_lane_rank", rank)?;
         let bound = env.uni(bound, trace);
         let bound = trace.copy_capture(Check::CopyGuardBound, index, 0, bound)?;
         let bound = trace.copy_capture(Check::CopyGuardBoundEnd, index, 0, bound.checked_add(u64::from(inclusive)).ok_or(why::WRAP))?;
@@ -1616,17 +1678,22 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     for (index, s) in shaped.iter().enumerate() {
         let index = index as u64;
         if let Req::Buf { vs, dwords, typed, inner, idx, .. } = s.req {
-            let v = trace.copy_capture(Check::CopyStoreDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
-            trace.copy_capture(Check::CopyStoreDescFlags, index, 0, buffer_flags(&v, typed, dwords))?;
+            let descriptor = env.user_v::<WHAT_IF>(vs);
+            if WHAT_IF && matches!(descriptor, Err(why::USER_ABSENT)) {
+                env.observe_missing_store_extent(vs, s.base, typed, dwords, index, trace);
+            }
+            let v = copy_decision(trace, Check::CopyStoreDesc, index, 0, "store_descriptor_read", descriptor)?;
+            let flags = buffer_flags_with(&v, typed, dwords, Check::CopyStoreDescFlags, index, trace);
+            trace.copy_capture(Check::CopyStoreDescFlags, index, 0, flags)?;
             // The store of rank `r` writes in range when its last byte is inside the descriptor's extent, and (a record-strided access)
             // its offset in the record fits the stride.
             let (_, konst) = (0, s.base);
             let reach = konst.saturating_sub(v.base);
             let base = if konst >= v.base { Ok(()) } else { Err(why::STORE_RANGE) };
-            trace.copy_capture(Check::CopyStoreBase, index, 0, base)?;
+            copy_decision(trace, Check::CopyStoreBase, index, 0, "store_at_or_above_base", base)?;
             let ext_bytes = v.extent();
             let last_dw = 4 * u64::from(dwords);
-            let starts_in_extent = reach + last_dw <= ext_bytes;
+            let starts_in_extent = first_store_in_extent(reach, last_dw, ext_bytes);
             if WHAT_IF {
                 trace.copy_predicate(Check::CopyStoreExtent, index, 0,
                     Outcome::Selector { taken: starts_in_extent, route: "first_store_in_descriptor" }, None);
@@ -1636,14 +1703,19 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
             } else {
                 elements = elements.min((ext_bytes - reach - last_dw) / elem + 1);
             }
-            if v.stride != 0 && (idx || v.oob_select == 0) {
+            let checks_stride = v.stride != 0 && (idx || v.oob_select == 0);
+            if WHAT_IF {
+                trace.copy_predicate(Check::CopyStoreStride, index, 3,
+                    Outcome::Selector { taken: checks_stride, route: "store_checks_record_stride" }, None);
+            }
+            if checks_stride {
                 let inner = env.lower(inner, trace);
-                let inner = trace.copy_capture(Check::CopyStoreStride, index, 0, inner)?;
+                let inner = copy_decision(trace, Check::CopyStoreStride, index, 0, "store_record_offset_lowered", inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
                 let span = sp.iv(inner, trace);
-                let (_, hi) = trace.copy_capture(Check::CopyStoreStride, index, 1, span)?;
+                let (_, hi) = copy_decision(trace, Check::CopyStoreStride, index, 1, "store_record_offset_span", span)?;
                 let inside = if hi + u128::from(last_dw) <= u128::from(v.stride) { Ok(()) } else { Err(why::STORE_RANGE) };
-                trace.copy_capture(Check::CopyStoreStride, index, 2, inside)?;
+                copy_decision(trace, Check::CopyStoreStride, index, 2, "store_fits_record_stride", inside)?;
             } else if WHAT_IF {
                 trace.copy_predicate(Check::CopyStoreStride, index, 0,
                     super::issue::allwhy::what_if::Outcome::NotApplicable("descriptor_does_not_check_record_stride"), None);
@@ -1757,15 +1829,50 @@ fn copy_partition<const WHAT_IF: bool, T>(
         trace.copy_predicate(rule, index, part, Outcome::WifComp(Domain::CopyProof(partition)),
             result.as_ref().err().copied());
     }
+    if WHAT_IF && let Some(route) = partition.decision_route() {
+        return copy_decision(trace, rule, index, part, route, result);
+    }
     trace.copy_capture(rule, index, part, result)
+}
+
+/// Rule and part identify the predicate even when replay qualifies its
+/// verdict as assumed or tainted. The selector names the actual decision.
+#[inline(always)]
+fn copy_decision<const WHAT_IF: bool, T>(
+    trace: &mut Trace<'_, WHAT_IF>, rule: Check, index: u64, part: u8, route: &'static str,
+    result: Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    if WHAT_IF {
+        let reason = result.as_ref().err().copied();
+        if matches!(reason, Some(why::USER_ABSENT | why::CONSTANT_UNREAD | "copy_observation_budget")) {
+            return trace.copy_capture(rule, index, part, result);
+        }
+        trace.copy_predicate(rule, index, part, Outcome::Selector { taken: result.is_ok(), route }, reason);
+    }
+    result
+}
+
+#[inline(always)]
+fn store_coefficient(coefficient: i128) -> bool {
+    coefficient > 0 && coefficient % 4 == 0
+}
+
+#[inline(always)]
+fn first_store_in_extent(offset: u64, bytes: u64, extent: u64) -> bool {
+    offset + bytes <= extent
 }
 
 #[inline(always)]
 fn store_tiles_complete<const WHAT_IF: bool>(
     owner: &[Option<(usize, usize)>], trace: &mut Trace<'_, WHAT_IF>,
 ) -> Result<(), &'static str> {
-    let complete = if owner.iter().all(Option::is_some) { Ok(()) } else { Err(why::STORES_GAP) };
-    trace.copy_capture(Check::CopyStoreHoles, 0, 0, complete)
+    store_tile_completion(owner.iter().all(Option::is_some), trace)
+}
+
+#[inline(always)]
+fn store_tile_completion<const WHAT_IF: bool>(complete: bool, trace: &mut Trace<'_, WHAT_IF>) -> Result<(), &'static str> {
+    let result = complete.then_some(()).ok_or(why::STORES_GAP);
+    copy_decision(trace, Check::CopyStoreHoles, 0, 0, "store_tile_complete", result)
 }
 
 #[inline(always)]
@@ -1792,9 +1899,18 @@ fn source_nonempty<const WHAT_IF: bool>(
 
 /// What a typed or raw buffer access needs of its descriptor to be the plain linear access the proof models.
 fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str> {
-    if v.add_tid || v.raw[1] >> 30 != 0 {
-        return Err(why::ADDRESSING);
-    }
+    buffer_flags_with(v, typed, dwords, Check::CopyStoreDescFlags, 0,
+        &mut Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 }))
+}
+
+#[inline(always)]
+fn buffer_flags_with<const WHAT_IF: bool>(
+    v: &Vsharp, typed: bool, dwords: u8, check: Check, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<(), &'static str> {
+    // RDNA2 ISA Tables 33 and 37: ADD_TID and the two swizzle bits
+    // are distinct from the 14-bit linear byte stride.
+    let linear = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
+    copy_decision(trace, check, index, 1, "plain_buffer_addressing", linear)?;
     if typed {
         let n = u32::from(dwords);
         // 32-bit integer components convert to themselves (RDNA2 ISA, typed buffer loads and stores); a float is not proven to keep
@@ -1807,9 +1923,8 @@ fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str>
         if (0..n).any(|k| (v.dst_sel >> (3 * k)) & 7 != 4 + k as u16) {
             return Err(why::SWIZZLE);
         }
-        if v.stride != 4 * n {
-            return Err(why::STRIDE);
-        }
+        let stride = (v.stride == 4 * n).then_some(()).ok_or(why::STRIDE);
+        copy_decision(trace, check, index, 2, "typed_buffer_fills_stride", stride)?;
     }
     Ok(())
 }
@@ -1992,8 +2107,12 @@ mod tests {
                     assert_eq!(observed.source_of(real.dst.base + offset), real.source_of(real.dst.base + offset));
                 }
             }
-            assert!(trace.has_outcome(Check::CopyOverlap, Outcome::Exact(expected)));
-            assert!(trace.has_outcome(Check::CopyGuardRank, Outcome::Exact(true)));
+            assert!(trace.has_outcome(Check::CopyOverlap, Outcome::Selector {
+                taken: expected, route: "store_source_disjoint",
+            }));
+            assert!(trace.has_outcome(Check::CopyGuardRank, Outcome::Selector {
+                taken: true, route: "guard_uses_store_lane_rank",
+            }));
         }
     }
 

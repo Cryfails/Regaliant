@@ -95,7 +95,8 @@ fn audit_descriptor_variants() -> BTreeSet<&'static str> {
             }
             match expected {
                 DescriptorOutcome::Pass => matches!(sample.outcome, Outcome::Exact(true) | Outcome::Selector { taken: true, .. }),
-                DescriptorOutcome::Refused(reason) => sample.outcome == Outcome::Exact(false) && sample.reason == Some(reason),
+                DescriptorOutcome::Refused(reason) => matches!(sample.outcome, Outcome::Exact(false) | Outcome::Selector { taken: false, .. })
+                    && sample.reason == Some(reason),
                 DescriptorOutcome::OutOfExtent => sample.outcome == Outcome::Selector { taken: false, route: "first_store_in_descriptor" },
                 DescriptorOutcome::UncheckedStride => sample.outcome == Outcome::NotApplicable("descriptor_does_not_check_record_stride"),
             }
@@ -121,10 +122,88 @@ fn audit_descriptor_variants() -> BTreeSet<&'static str> {
         }).collect()
 }
 
+fn has_indexed_store_branch(
+    scope: &Scope, check: Check, part: u8, route: &'static str, taken: bool, reason: Option<&'static str>,
+) -> bool {
+    scope.checks.values().flatten().any(|sample| {
+        sample.native_copy_predicate && sample.rule == check.rule() && sample.part == part
+            && sample.outcome == (Outcome::Selector { route, taken }) && sample.reason == reason
+    })
+}
+
+#[test]
+fn indexed_store_audit_rejects_unmarked_partitions_and_other_branches() {
+    use copyproof::CopyPartition;
+    let mut scope = Scope::default();
+    let check = Check::CopyStoreStep;
+    let route = "store_dense_step";
+    scope.check(AT, check.rule(), 0, Outcome::Selector { route, taken: true }, None);
+    assert!(!has_indexed_store_branch(&scope, check, 0, route, true, None));
+
+    let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+    trace.copy_predicate(check, 0, 0, Outcome::WifComp(Domain::CopyProof(CopyPartition::Coefficient(4))), None);
+    trace.copy_predicate(check, 0, 0, Outcome::Exact(true), None);
+    trace.copy_predicate(check, 0, 1, Outcome::Selector { route: "store_step_extent_fits", taken: false }, Some(copyproof::why::WRAP));
+    assert!(!has_indexed_store_branch(&scope, check, 0, route, true, None));
+    assert!(!has_indexed_store_branch(&scope, check, 0, route, false, Some(copyproof::why::WRAP)));
+}
+
+fn audit_indexed_store_layout() -> BTreeSet<&'static str> {
+    use Check::*;
+    let mut reached = BTreeSet::new();
+    copyproof::copy_witnesses::indexed_store_variants(|scope, check, part, route, taken, reason, case| {
+        assert!(has_indexed_store_branch(scope, check, part, route, taken, reason),
+            "{case:?}: {} part {part} did not take {route}={taken} ({reason:?})", check.rule().metadata().0);
+        reached.insert((check, part, route, taken));
+    });
+    // Both outcomes must be from the same production predicate, including
+    // the two distinct uses of the descriptor flags and record stride rows.
+    let paired = [
+        (CopyStoreAddress, 0, "store_address_lowered"),
+        (CopyStoreSpan, 0, "store_address_span"),
+        (CopyStoreAffine, 0, "store_address_affine"),
+        (CopyStoreAgree, 0, "store_terms_agree"),
+        (CopyStoreCoeff, 0, "store_dword_coefficient"),
+        (CopyStoreStep, 0, "store_dense_step"),
+        (CopyStoreTile, 0, "store_tile_slot_available"),
+        (CopyStoreHoles, 0, "store_tile_complete"),
+        (CopyGuardRank, 0, "guard_uses_store_lane_rank"),
+        (CopyStoreDescFlags, 1, "plain_buffer_addressing"),
+        (CopyStoreDescFlags, 2, "typed_buffer_fills_stride"),
+        (CopyStoreExtent, 0, "first_store_in_descriptor"),
+        (CopyStoreStride, 2, "store_fits_record_stride"),
+        (CopyStoreStride, 3, "store_checks_record_stride"),
+        (CopyElements, 0, "store_prefix_nonempty"),
+        (CopyLimit, 0, "store_prefix_within_forward_limit"),
+        (CopyOverlap, 0, "store_source_disjoint"),
+    ];
+    for (check, part, route) in paired {
+        assert!(reached.contains(&(check, part, route, true)) && reached.contains(&(check, part, route, false)),
+            "{} part {part} lacks a decisive pair for {route}", check.rule().metadata().0);
+    }
+    // Decoded indexed stores have a 48-bit base, u32 index, 14-bit
+    // stride and u32 offset, so the step extent fits u64 when the store's
+    // span proved. The decoded address already lowered and bounded the
+    // same inner offset. Known descriptors share their base with the
+    // address and cannot be placed below it by an unsigned offset.
+    // Their malformed/general input fail paths retain the catalogue audit.
+    for (check, part, route) in [
+        (CopyStoreStep, 1, "store_step_extent_fits"),
+        (CopyStoreDesc, 0, "store_descriptor_read"),
+        (CopyStoreBase, 0, "store_at_or_above_base"),
+        (CopyStoreStride, 0, "store_record_offset_lowered"),
+        (CopyStoreStride, 1, "store_record_offset_span"),
+    ] {
+        assert!(reached.contains(&(check, part, route, true)), "{route}: no indexed execution");
+    }
+    reached.into_iter().map(|(check, _, _, _)| check.rule().metadata().0).collect()
+}
+
 #[test]
 fn catalogue_requires_witnesses_or_named_residuals() {
     let witnesses = fixtures();
     let mut descriptor_rows = audit_descriptor_variants();
+    let mut indexed_rows = audit_indexed_store_layout();
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
     let (mut witnessed, mut residual, mut live, mut parallel_unproved) = (0, 0, 0, 0);
@@ -159,6 +238,7 @@ fn catalogue_requires_witnesses_or_named_residuals() {
                 if row.detail == COPY_FIXTURE {
                     assert!(copy_lane_owner(row.owner), "{} belongs to another piece", row.id);
                     descriptor_rows.remove(row.id);
+                    indexed_rows.remove(row.id);
                     copy_count += 1;
                 }
                 let Some(samples) = witnesses.0.get(row.id) else {
@@ -185,6 +265,7 @@ fn catalogue_requires_witnesses_or_named_residuals() {
         missing.push(format!("{id}: fixture rule absent from catalogue"));
     }
     assert!(descriptor_rows.is_empty(), "descriptor rules missing from native copy catalogue: {descriptor_rows:?}");
+    assert!(indexed_rows.is_empty(), "indexed store rules missing from native copy catalogue: {indexed_rows:?}");
     assert!(missing.is_empty(), "wifcomp audit missing:\n{}", missing.join("\n"));
     assert_eq!(copy_count, 49, "every copy lane row must have a native predicate fixture");
     println!("wifcomp audit: {} rules, {witnessed} paired, {residual} residual, {live} live-only, {parallel_unproved} parallel rows still unproved", seen.len());

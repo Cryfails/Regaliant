@@ -4,7 +4,7 @@
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::{issue::seam::{BookRef, UnrunBook}, regs::regvalid::RegisterDelivery};
 use rdna::kernels::{DrawArgField, DrawArgWitness};
-use crate::gpu::native_frame::draw::{DrawBranch, survey::SurveyPredicate, vgt::{OutputPrimitiveCheck, VgtFieldCheck}};
+use crate::gpu::native_frame::draw::{DrawBranch, DrawGate, ProductionCheck, survey::SurveyPredicate, vgt::VgtFieldCheck};
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
@@ -95,6 +95,8 @@ pub(crate) enum Domain {
     /// A u32 image-table byte offset divided by the 32-byte descriptor size.
     TableIndex { entries: u32 },
     ResolveImages,
+    /// Initial depth/stencil contents have a hole and the writer's cover is absent.
+    DepthWriterCover,
     /// An unknown nonempty write may be anywhere the guest memory map permits.
     WriterOverlap { read: Option<(u64, u64)> },
 }
@@ -134,6 +136,7 @@ impl Domain {
                 (outcome, format!("domain=table_slot:0..={max} pass=slot<{entries} fail=slot>={entries}"))
             }
             Self::ResolveImages => ("DEPENDS", "domain=native_image_identity pass=distinct fail=same_image".to_owned()),
+            Self::DepthWriterCover => ("DEPENDS", "domain=producer_cover:bool pass=overwrites_same_plane_layers_and_rectangle fail=uncovered_read".to_owned()),
             Self::WriterOverlap { read } => {
                 let (lo, hi) = (crate::mem::GUEST_BASE, crate::mem::GUEST_END);
                 let outcome = if self.passes_for_all() { "PASSES-FOR-ALL" } else if self.fails_for_all() { "FAILS-FOR-ALL" } else { "DEPENDS" };
@@ -203,30 +206,64 @@ impl RecordSet {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProductionClasses {
+    gate: DrawGate,
+    pass: bool,
+    fail: bool,
+}
+
+impl ProductionClasses {
+    fn collect(branches: impl IntoIterator<Item = DrawBranch>) -> Option<Self> {
+        let mut classes = None;
+        for branch in branches {
+            let (gate, pass) = match branch {
+                DrawBranch::Accepted(gate) => (gate, true),
+                DrawBranch::Refused(gate, _) => (gate, false),
+            };
+            let classes = classes.get_or_insert(Self { gate, pass: false, fail: false });
+            if classes.gate != gate {
+                return None;
+            }
+            classes.pass |= pass;
+            classes.fail |= !pass;
+        }
+        classes
+    }
+}
+
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
-    use super::{DrawArgField, DrawArgWitness, DrawBranch, DrawRule, OutputPrimitiveCheck, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
+    use super::{DrawArgField, DrawArgWitness, DrawBranch, DrawRule, ProductionClasses, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
     use crate::gpu::offer::ImageExtentCheck;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Proof {
+        Branch(DrawBranch),
+        Partition(ProductionClasses),
+        Legacy(bool),
+    }
 
     #[derive(Clone, Copy, Debug)]
     pub(in super::super) struct NativePredicate {
         rule: &'static str,
-        passed: bool,
-        branch: Option<DrawBranch>,
+        proof: Proof,
     }
 
     impl NativePredicate {
         pub(super) fn register(check: RegisterDelivery) -> Self {
-            Self { rule: check.id(), passed: check.passed(), branch: None }
+            Self { rule: check.id(), proof: Proof::Legacy(check.passed()) }
         }
 
         pub(super) fn argument(check: DrawArgWitness) -> Self {
-            let rule = match check.field() {
-                DrawArgField::Vertex => "draw.indirect.record_vertex_word",
-                DrawArgField::Instance => "draw.indirect.record_instance_word",
-                DrawArgField::IndexEnd => "draw.indirect.record_index_end",
+            use crate::gpu::native_frame::draw::{DrawGate, refusal};
+            let (rule, predicate, reason) = match check.field() {
+                DrawArgField::Vertex => ("draw.indirect.record_vertex_word", "rdna/kernels.rs::draw_arg_zero", refusal::INDIRECT_BASE_VERTEX),
+                DrawArgField::Instance => ("draw.indirect.record_instance_word", "rdna/kernels.rs::draw_arg_zero", refusal::INDIRECT_START_INSTANCE),
+                DrawArgField::IndexEnd => ("draw.indirect.record_index_end", "rdna/kernels.rs::draw_arg_index", refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER),
             };
-            Self { rule, passed: check.passed(), branch: None }
+            let gate = DrawGate::Production(predicate);
+            Self::from_branch(rule, if check.passed() { DrawBranch::Accepted(gate) } else { DrawBranch::Refused(gate, reason) })
         }
 
         pub(super) fn vgt(check: VgtFieldCheck) -> Self {
@@ -235,31 +272,41 @@ mod native {
                 Rule::DrawInitiator => "draw.initiator.field",
                 _ => unreachable!("not a VGT field rule"),
             };
-            Self { rule, passed: check.passed(), branch: None }
+            Self::from_branch(rule, check.branch())
         }
 
         pub(super) fn survey(check: SurveyPredicate) -> Self {
-            Self { rule: check.rule().id, passed: check.passed(), branch: check.branch() }
+            Self::from_branch(check.rule().id, check.branch())
         }
 
-        pub(super) fn output_primitive(check: OutputPrimitiveCheck) -> Self {
-            Self { rule: "draw.vgt.output_primitive", passed: check.passed(), branch: None }
+        pub(super) fn from_branch(rule: &'static str, branch: DrawBranch) -> Self {
+            Self { rule, proof: Proof::Branch(branch) }
         }
 
-        pub(super) fn writer(rule: DrawRule, book: &super::Unrun, range: super::GuestRange) -> Self {
-            Self { rule: rule.id, passed: !book.covers(range), branch: None }
+        pub(super) fn partition(rule: DrawRule, classes: ProductionClasses) -> Self {
+            Self { rule: rule.id, proof: Proof::Partition(classes) }
+        }
+
+        #[cfg(test)]
+        pub(super) fn classes(self) -> Option<ProductionClasses> {
+            if let Proof::Partition(classes) = self.proof { Some(classes) } else { None }
         }
 
         pub(super) fn target_extent(check: ImageExtentCheck) -> Self {
-            Self { rule: "draw.target.creation_extent_offer", passed: check.passed(), branch: None }
+            Self { rule: "draw.target.creation_extent_offer", proof: Proof::Legacy(check.passed()) }
         }
 
         pub(super) fn id(self) -> &'static str { self.rule }
         pub(super) fn passed(self) -> bool {
-            self.branch.map_or(self.passed, |branch| matches!(branch, DrawBranch::Accepted(_)))
+            match self.proof {
+                Proof::Legacy(pass) => pass,
+                Proof::Branch(branch) => matches!(branch, DrawBranch::Accepted(_)),
+                Proof::Partition(classes) => classes.pass,
+            }
         }
-        #[cfg(test)]
-        pub(super) fn branch(self) -> Option<DrawBranch> { self.branch }
+        pub(super) fn branch(self) -> Option<DrawBranch> {
+            if let Proof::Branch(branch) = self.proof { Some(branch) } else { None }
+        }
 
         pub(super) fn agrees(self, rule: DrawRule) -> bool {
             self.rule == rule.id
@@ -347,10 +394,10 @@ impl Visit<'_> {
     }
 
     pub(in crate::gpu::native_frame) fn output_primitive(
-        &mut self, rule: DrawRule, output: u32, check: OutputPrimitiveCheck,
+        &mut self, rule: DrawRule, output: u32, check: ProductionCheck<bool>,
     ) {
         self.marked(rule, 0, Some(u64::from(output)), rule.reason,
-            NativePredicate::output_primitive(check), None);
+            NativePredicate::from_branch(rule.id, check.branch.expect("VGT output was observed")), None);
     }
 
     pub(crate) fn target_extent(&mut self, rule: DrawRule, part: u8, value: Option<u64>, check: crate::gpu::offer::ImageExtentCheck) {
@@ -380,6 +427,58 @@ impl Visit<'_> {
         });
     }
 
+    pub(in crate::gpu::native_frame) fn production_partition(
+        &mut self, rule: DrawRule, part: u8, outcome: Outcome, value: Option<u64>,
+        branches: impl IntoIterator<Item = DrawBranch>,
+    ) {
+        let Some(classes) = ProductionClasses::collect(branches) else {
+            self.check(rule, part, Outcome::Unresolved("production_partition_branches_unavailable"), value);
+            return;
+        };
+        let id = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+        self.scope.checks.entry(self.at).or_default().push(Check {
+            rule: id, part, records: None, native: Some(NativePredicate::partition(rule, classes)),
+            outcome, value, reason: Some(rule.reason), guard: Default::default(), blockers: Vec::new(),
+        });
+    }
+
+    pub(crate) fn argument_partition(
+        &mut self, rule: DrawRule, outcome: Outcome, checks: impl IntoIterator<Item = DrawArgWitness>,
+    ) {
+        let branches = checks.into_iter().map(|check| {
+            let proof = NativePredicate::argument(check);
+            assert!(proof.agrees(rule));
+            proof.branch().expect("argument predicate returned a branch")
+        });
+        self.production_partition(rule, 0, outcome, None, branches);
+    }
+
+    pub(crate) fn vgt_partition(&mut self, yes: VgtFieldCheck, no: VgtFieldCheck, outcome: Outcome) {
+        assert_eq!((yes.rule(), yes.part()), (no.rule(), no.part()));
+        let classes = ProductionClasses::collect([yes.branch(), no.branch()]).expect("same VGT predicate");
+        let rule = yes.rule();
+        let (id, reason, source) = rule.metadata(&self.scope.draw_rules);
+        self.scope.checks.entry(self.at).or_default().push(Check {
+            rule, part: yes.part(), records: None, native: Some(NativePredicate::partition(DrawRule::new(id, reason, source), classes)),
+            outcome, value: None, reason: Some(yes.reason()), guard: Default::default(), blockers: Vec::new(),
+        });
+    }
+
+    pub(in crate::gpu::native_frame) fn table_index_partition(
+        &mut self, rule: DrawRule, part: u8, res: u64, entries: u32, reason: &'static str,
+        below: Option<DrawBranch>, at_or_above: DrawBranch,
+    ) {
+        use crate::gpu::native_frame::draw::DrawGate::ImageTableIndex;
+        if below != (entries != 0).then_some(DrawBranch::Accepted(ImageTableIndex))
+            || at_or_above != DrawBranch::Refused(ImageTableIndex, reason)
+        {
+            self.named(rule, part, Outcome::Unresolved("image_table_bounds_partition_changed"), Some(res), reason);
+            return;
+        }
+        self.production_partition(rule, part, Outcome::DrawDomain(Domain::TableIndex { entries }),
+            Some(res), below.into_iter().chain([at_or_above]));
+    }
+
     pub(crate) fn guarded(&mut self, guard: &'static str, visit: impl FnOnce(&mut Visit<'_>)) {
         self.scope.guarded(self.at, guard, |scope| visit(&mut Visit { at: self.at, scope }));
     }
@@ -389,10 +488,9 @@ impl Visit<'_> {
         evaluate(self);
         if let Some(checks) = self.scope.checks.get_mut(&self.at) {
             for check in &mut checks[start..] {
-                if let Outcome::Exact(pass) = check.outcome {
+                if let Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } = check.outcome {
                     check.outcome = Outcome::DrawTainted { pass, evidence };
                 }
-                check.native = None;
             }
         }
     }
@@ -402,10 +500,9 @@ impl Visit<'_> {
         self.guarded(proof, evaluate);
         if let Some(checks) = self.scope.checks.get_mut(&self.at) {
             for check in &mut checks[start..] {
-                if let Outcome::Exact(pass) = check.outcome {
+                if let Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } = check.outcome {
                     check.outcome = Outcome::Assumed { pass, proof };
                 }
-                check.native = None;
             }
         }
     }
@@ -425,7 +522,8 @@ impl Visit<'_> {
             self.check(rule, part, Outcome::NotApplicable("no_replay_writer_book"), None);
             return;
         };
-        let native = NativePredicate::writer(rule, book, range);
+        let proof = book.writer_coverage::<true>(range);
+        let native = NativePredicate::from_branch(rule.id, proof.branch.expect("writer coverage was observed"));
         let covered = !native.passed();
         let mut blockers = Vec::new();
         if covered {
@@ -444,18 +542,37 @@ impl Visit<'_> {
                 blockers.push(Blocker { source: "writer_log_incomplete", writer: None, base: range.base, len: range.len, epoch });
             }
         }
-        let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
-        let checks = self.scope.checks.entry(self.at).or_default();
         let symbolic_only = book.unknown > 0 && !book.covers_known(range);
         if symbolic_only {
             let read = (range.base, range.base.saturating_add(range.len));
-            checks.push(Check {
-                rule, part, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }),
-                value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers: blockers.clone(),
+            // The writer interval is nonempty and lies within the guest
+            // domain. Use one byte inside the read for the overlap class,
+            // and one outside for the disjoint class, when each exists.
+            // Known intervals are disjoint here; their presence cannot
+            // change this query. Multiple unknown writers fail iff any meets
+            // the read, so assigning each to the same class covers both edges.
+            let lo = crate::mem::GUEST_BASE;
+            let hi = crate::mem::GUEST_END;
+            let overlap = (read.0.max(lo) < read.1.min(hi)).then(|| read.0.max(lo));
+            let disjoint = if read.0 >= read.1 || lo < read.0 || lo >= read.1 {
+                Some(lo)
+            } else {
+                (read.1 < hi).then_some(read.1)
+            };
+            let classes = disjoint.into_iter().chain(overlap).map(|base| {
+                let mut shadow = Unrun::default();
+                shadow.note(GuestRange { base, len: 1 });
+                shadow.writer_coverage::<true>(range).branch.expect("writer coverage was observed")
             });
+            self.production_partition(rule, part, Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }), Some(range.base), classes);
+            self.scope.checks.get_mut(&self.at).unwrap().last_mut().unwrap().blockers = blockers.clone();
         }
-        checks.push(Check {
-            rule, part, records: None, native: (!symbolic_only).then_some(native), outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
+        let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+        self.scope.checks.entry(self.at).or_default().push(Check {
+            rule, part, records: None, native: Some(native),
+            outcome: if symbolic_only { Outcome::DrawTainted { pass: !covered, evidence: "unbounded_writer_in_conservative_book" } }
+                else { Outcome::Exact(!covered) },
+            value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
         });
     }
 }
@@ -535,40 +652,131 @@ mod tests {
 
     const CATALOGUE: &str = include_str!("../catalogue/wifdraw.tsv");
 
+    use std::collections::BTreeMap;
+
+    fn survey_owner(owner: &str) -> bool {
+        matches!(owner.split("::").next(), Some("draw/survey.rs" | "draw/vgt.rs"))
+    }
+
     #[derive(Default)]
-    struct Witnesses(std::collections::BTreeMap<(&'static str, u8), u8>);
+    struct Witnesses {
+        pairs: BTreeMap<(&'static str, u8), [Option<String>; 2]>,
+        predicates: BTreeMap<&'static str, &'static str>,
+        invalid: BTreeMap<(&'static str, &'static str), String>,
+        scopes: usize,
+    }
+
+    fn checked_branch(
+        check: &Check, rule: &'static str, predicate: &str,
+    ) -> Result<Option<bool>, &'static str> {
+        use Outcome::*;
+        if matches!(check.outcome, NotApplicable(_) | Unresolved(_)) {
+            return Ok(None);
+        }
+        let native = check.native.ok_or("missing decisive production marker")?;
+        if native.id() != rule {
+            return Err("marker is tied to a different rule");
+        }
+        if let Some(classes) = native.classes() {
+            if DrawBranch::Accepted(classes.gate).predicate() != predicate {
+                return Err("partition uses the wrong production predicate");
+            }
+            let outcomes = match check.outcome {
+                MaskEqual { mask, .. } => (true, mask != 0),
+                Interval { pass_through } => (true, pass_through != u32::MAX),
+                Finite { encodings, pass_bits } => {
+                    let all = u64::MAX >> (64 - u32::from(encodings));
+                    (pass_bits != 0, pass_bits != all)
+                }
+                DrawDomain(domain) => (!domain.fails_for_all(), !domain.passes_for_all()),
+                ZeroDepends => (true, true),
+                _ => return Err("partition cannot certify a concrete outcome"),
+            };
+            if outcomes != (classes.pass, classes.fail) {
+                return Err("production branches do not cover the reported outcomes");
+            }
+            return Ok(None);
+        }
+        let branch = native.branch().ok_or("encoding visit lacks a deciding branch")?;
+        if branch.predicate() != predicate {
+            return Err("marker is tied to the wrong production predicate");
+        }
+        let (pass, concrete) = match check.outcome {
+            Exact(pass) | Selector { taken: pass, .. } => (pass, true),
+            Assumed { pass, .. } | DrawTainted { pass, .. } => (pass, false),
+            _ => return Err("symbolic outcome lacks a production partition"),
+        };
+        if pass != matches!(branch, DrawBranch::Accepted(_)) {
+            return Err("claimed outcome differs from the production branch");
+        }
+        Ok(concrete.then_some(pass))
+    }
 
     impl Witnesses {
-        fn observe(&mut self, scope: &Scope) {
-            use crate::gpu::native_frame::draw::DrawGate;
-            for check in scope.checks.values().flatten() {
-                let Some(native) = check.native else { continue };
-                let (id, _, _) = check.rule.metadata(&scope.draw_rules);
-                let pass = match check.outcome {
-                    Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => pass,
-                    _ => continue, // only concrete inputs establish both sides of a rule
-                };
-                assert_eq!((id, pass), (native.id(), native.passed()));
-                let gate = match id {
-                    "draw.instances.proof" => Some(DrawGate::InstanceCount),
-                    "draw.indirect.set_base" => Some(DrawGate::IndirectBase),
-                    "draw.range.shape" => Some(DrawGate::RangeShape),
-                    "draw.range.placement" => Some(DrawGate::RangePlacement),
-                    "draw.stage.buffer_descriptor" => Some(DrawGate::BufferDescriptor),
-                    _ => None,
-                };
-                if let Some(gate) = gate {
-                    // A partition or an encoding visit cannot stand in for the native branch.
-                    let expected = if pass {
-                        DrawBranch::Accepted(gate)
-                    } else {
-                        DrawBranch::Refused(gate, check.reason.expect("native refusal name"))
-                    };
-                    if native.branch() != Some(expected) {
-                        continue;
+        fn for_survey() -> Self {
+            let mut book = Self::default();
+            for line in CATALOGUE.lines().skip(1) {
+                let mut columns = line.split('\t');
+                let owner = columns.next().unwrap();
+                let id = columns.next().unwrap();
+                if survey_owner(owner) && columns.last() == Some("visit") {
+                    let (_, predicate) = owner.split_once(" => ").expect("survey rule needs a production predicate");
+                    if let Some(previous) = book.predicates.insert(id, predicate) {
+                        assert_eq!(previous, predicate, "{id}");
                     }
                 }
-                *self.0.entry((id, check.part)).or_default() |= if pass { 1 } else { 2 };
+            }
+            book
+        }
+
+        fn observe(&mut self, scope: &Scope) {
+            self.scopes += 1;
+            for (at, checks) in &scope.checks {
+                for (ordinal, check) in checks.iter().enumerate() {
+                    let id = check.rule.metadata(&scope.draw_rules).0;
+                    let witness = || format!("w{}:q{}:s{}:seq{}:p{:#x}:{}", self.scopes, at.queue, at.submit, at.seq, at.packet, ordinal);
+                    if let Some(predicate) = self.predicates.get(id) {
+                        match checked_branch(check, id, predicate) {
+                            Ok(Some(pass)) => {
+                                self.pairs.entry((id, check.part)).or_default()[usize::from(!pass)].get_or_insert_with(witness);
+                            }
+                            Ok(None) => {}
+                            Err(problem) => {
+                                self.invalid.entry((id, problem)).or_insert_with(witness);
+                            }
+                        }
+                    } else if let Some(native) = check.native
+                        && let Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } = check.outcome
+                        && native.classes().is_none()
+                    {
+                        assert_eq!((id, pass), (native.id(), native.passed()));
+                        self.pairs.entry((id, check.part)).or_default()[usize::from(!pass)].get_or_insert_with(witness);
+                    }
+                }
+            }
+        }
+
+        fn witnesses(&self, id: &str, part: &str) -> [Option<&str>; 2] {
+            let numeric_part = part.parse::<u8>().ok();
+            let mut found = [None, None];
+            for ((name, part), pair) in &self.pairs {
+                if *name != id || numeric_part.is_some_and(|want| want != *part) { continue; }
+                for (slot, witness) in found.iter_mut().zip(pair) {
+                    if slot.is_none() { *slot = witness.as_deref(); }
+                }
+            }
+            found
+        }
+
+        fn print_survey(&self, log: &mut impl std::io::Write) {
+            writeln!(log, "rule [part] -> production predicate -> pass witness -> fail witness -> primary authority").unwrap();
+            for line in CATALOGUE.lines().skip(1) {
+                let cols: Vec<_> = line.split('\t').collect();
+                let [owner, id, _, _, authority, part, "visit"] = cols.as_slice() else { continue };
+                if !survey_owner(owner) { continue; }
+                let [pass, fail] = self.witnesses(id, part);
+                writeln!(log, "{id} [{part}] -> {} -> {} -> {} -> {authority}",
+                    self.predicates[id], pass.unwrap_or("MISSING"), fail.unwrap_or("MISSING")).unwrap();
             }
         }
 
@@ -595,12 +803,22 @@ mod tests {
                         continue;
                     }
                 }
-                let numeric_part = part.parse::<u8>().ok();
-                let pass = self.0.iter().filter(|((found, p), _)| *found == *id && numeric_part.is_none_or(|want| want == *p))
-                    .fold(0, |bits, (_, supported)| bits | supported);
-                if pass != 3 {
-                    let needs = ["pass and fail", "fail", "pass"][pass as usize];
+                let [pass, fail] = self.witnesses(id, part);
+                if pass.is_none() || fail.is_none() {
+                    let needs = match (pass, fail) {
+                        (None, None) => "pass and fail",
+                        (None, Some(_)) => "pass",
+                        (Some(_), None) => "fail",
+                        (Some(_), Some(_)) => unreachable!(),
+                    };
                     errors.push(format!("{row}: {owner} {id} [{part}] missing native {needs} witness"));
+                }
+                if survey_owner(owner) {
+                    for ((rule, issue), witness) in &self.invalid {
+                        if *rule == *id {
+                            errors.push(format!("{row}: {owner} {id} [{part}] {issue} at {witness}"));
+                        }
+                    }
                 }
             }
             errors
@@ -610,7 +828,7 @@ mod tests {
     #[test]
     fn draw_catalogue_requires_native_pass_and_fail_witnesses() {
         use crate::gpu::native_frame::{draw, regs::regvalid};
-        let mut witnesses = Witnesses::default();
+        let mut witnesses = Witnesses::for_survey();
         let mut collect = |scope: &Scope| witnesses.observe(scope);
         regvalid::what_if_register_witnesses(&mut collect);
         draw::vgt::what_if_vgt_witnesses(&mut collect);
@@ -623,11 +841,11 @@ mod tests {
             Err(std::env::VarError::NotPresent) => false,
             _ => panic!("WIFDRAW_SHARE must be unset or survey"),
         };
-        let survey_owner = |owner: &str| matches!(owner.split("::").next(), Some("draw/survey.rs" | "draw/vgt.rs"));
         let missing = witnesses.missing(CATALOGUE, |owner| !survey_only || survey_owner(owner));
         use std::io::Write;
         let mut log = std::io::stderr().lock();
         if survey_only {
+            witnesses.print_survey(&mut log);
             writeln!(log, "survey: {} catalogue witness gaps", missing.len()).unwrap();
             for gap in &missing {
                 writeln!(log, "{gap}").unwrap();
@@ -679,6 +897,30 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("missing evaluation mode"));
         assert!(errors[1].contains("missing native pass and fail witness"));
+    }
+
+    #[test]
+    fn survey_audit_rejects_absent_wrong_and_partition_only_markers() {
+        use crate::gpu::native_frame::draw::DrawGate;
+        let rule = DrawRule::new("draw.stage.empty_buffer", "buffer_empty", "Vulkan nullDescriptor");
+        let expected = DrawGate::EmptyBuffer;
+        let encoding_only = DrawGate::Production("test::encoding_only");
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 3 };
+        let mut scope = Scope::default();
+        let mut visit = Visit { at, scope: &mut scope };
+        visit.check(rule, 0, Outcome::Exact(true), None);
+        visit.production_partition(rule, 0, Outcome::ZeroDepends, None,
+            [DrawBranch::Accepted(expected), DrawBranch::Refused(expected, "buffer_empty")]);
+        let checks = &mut scope.checks.get_mut(&at).unwrap();
+        let predicate = DrawBranch::Accepted(expected).predicate();
+        assert_eq!(checked_branch(&checks[0], rule.id, predicate), Err("missing decisive production marker"));
+        assert_eq!(checked_branch(&checks[1], rule.id, predicate), Ok(None));
+        checks[0].native = Some(NativePredicate::from_branch(rule.id, DrawBranch::Accepted(encoding_only)));
+        assert_eq!(checked_branch(&checks[0], rule.id, predicate), Err("marker is tied to the wrong production predicate"));
+        checks[0].native = Some(NativePredicate::from_branch(rule.id, DrawBranch::Refused(expected, "buffer_empty")));
+        assert_eq!(checked_branch(&checks[0], rule.id, predicate), Err("claimed outcome differs from the production branch"));
+        checks[0].outcome = Outcome::Exact(false);
+        assert_eq!(checked_branch(&checks[0], rule.id, predicate), Ok(Some(false)));
     }
 
     #[test]

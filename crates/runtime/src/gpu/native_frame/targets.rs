@@ -541,15 +541,24 @@ pub(in crate::gpu) const PA_SC_SHADER_CONTROL: u32 = 0x28C40;
 
 /// Check the particular draw's producer, including whether the register was written.
 pub(in crate::gpu) fn pops_delivery(regs: &Regs, required: u32) -> Result<(), &'static str> {
-    if required == 0 {
-        return Ok(());
-    }
-    // An unknown producer word cannot establish delivery of a required input.
-    if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
-        return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
-    }
-    let control = ctx(regs, PA_SC_SHADER_CONTROL);
-    rdna::translate::pops::check_delivery(required, control)
+    pops_delivery_check::<false>(regs, required).value
+}
+
+#[inline]
+pub(super) fn pops_delivery_check<const OBSERVE: bool>(regs: &Regs, required: u32) -> super::draw::ProductionCheck<Result<(), &'static str>> {
+    let result = (|| -> Result<(), &'static str> {
+        if required == 0 {
+            return Ok(());
+        }
+        // An unknown producer word cannot establish delivery of a required input.
+        if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
+            return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
+        }
+        let control = ctx(regs, PA_SC_SHADER_CONTROL);
+        rdna::translate::pops::check_delivery(required, control)
+    })();
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pops_delivery_check", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
 /// DEPTH_BEFORE_SHADER (bit 12) with Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE or STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): the console forces
@@ -589,24 +598,44 @@ pub(in crate::gpu) struct PsDraw {
 /// MASK_EXPORT_ENABLE 8) or the draw's alpha to mask is on (DB_ALPHA_TO_MASK bit 0). Vulkan defines a pipeline with no fragment shader (Fragment
 /// Operations: the fragment shader stage is optional), which is the draw this gives. A few bit tests per draw with a pixel stage.
 pub(in crate::gpu) fn ps_no_consumer(shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool) -> bool {
-    if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
-        return false;
-    }
-    let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
-    !((facts.z_write || facts.s_write) && changes_write)
+    !pixel_invocation_check::<false>(shader, alpha_to_mask, facts, color_written).value
+}
+
+#[inline]
+pub(super) fn pixel_invocation_check<const OBSERVE: bool>(
+    shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool,
+) -> super::draw::ProductionCheck<bool> {
+    let invoked = if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
+        true
+    } else {
+        let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
+        (facts.z_write || facts.s_write) && changes_write
+    };
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pixel_invocation_check", invoked, |invoked| {
+        if *invoked { Ok(()) } else { Err("pixel_stage_not_invoked") }
+    })
 }
 
 /// The pixel stage of a draw (`PsDraw`): `writes_memory` is `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name,
 /// nothing of it runs, unless the draw has no stage anyway), `early_and_late` the device's offer. The draw's two inputs beyond the program's own
 /// word are DB_ALPHA_TO_MASK and the decoded targets.
 pub(in crate::gpu) fn ps_draw_of(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> Result<PsDraw, &'static str> {
-    let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
-    if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
-        return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
-    }
-    let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
-    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
-    Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
+    ps_draw_of_check::<false>(regs, facts, t, writes_memory, early_and_late).value
+}
+
+#[inline]
+pub(super) fn ps_draw_of_check<const OBSERVE: bool>(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> super::draw::ProductionCheck<Result<PsDraw, &'static str>> {
+    let result = (|| -> Result<PsDraw, &'static str> {
+        let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
+        if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
+            return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
+        }
+        let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
+        let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
+        Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
+    })();
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::ps_draw_of_check", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
 /// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers
@@ -793,7 +822,15 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
 }
 
 pub(super) fn geometry_mode_supported(mode: u32) -> bool {
-    mode <= 1
+    geometry_mode_check::<false>(mode).value
+}
+
+#[inline]
+pub(super) fn geometry_mode_check<const OBSERVE: bool>(mode: u32) -> super::draw::ProductionCheck<bool> {
+    let supported = mode <= 1;
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::geometry_mode_check", supported, |supported| {
+        if *supported { Ok(()) } else { Err(refusal::CB_MODE_UNSUPPORTED) }
+    })
 }
 
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is

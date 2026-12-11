@@ -6681,11 +6681,13 @@ mod tests {
             "observe_image_reads",
             "what_if_read_view",
             "what_if_carried_cover",
+            "survey_sampler_branch",
             "take_prt_reads",
             "note_prt_resolver_reads",
             "prt_picture_key",
             "prt_picture_slot",
             "prt_picture_facts",
+            "guest_sync_branch",
         ]);
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {

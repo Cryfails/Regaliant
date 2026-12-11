@@ -4040,6 +4040,48 @@ pub fn draw_arg_index_end(first: u32, count: u32, limit: u32) -> DrawArgWitness 
     DrawArgWitness { field: DrawArgField::IndexEnd, pass: !decision.failed }
 }
 
+// Keep the CPU replay evaluator and the SPIR-V resolver on the same count
+// clamp and loop-entry comparison. Both operations use unsigned dwords.
+#[inline]
+fn select_draw_argument_count<T, E>(word: T, count: T, unsigned_min: impl FnOnce(T, T) -> Result<T, E>) -> Result<T, E> {
+    unsigned_min(word, count)
+}
+
+#[inline]
+fn draw_argument_ordinal_selected<T, F, E>(ordinal: T, count: T, unsigned_less: impl FnOnce(T, T) -> Result<F, E>) -> Result<F, E> {
+    unsigned_less(ordinal, count)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SelectedDrawArguments {
+    count: u32,
+    entered: bool,
+}
+
+impl SelectedDrawArguments {
+    pub fn count(self) -> u32 { self.count }
+    pub fn entered(self) -> bool { self.entered }
+}
+
+pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArguments {
+    use std::convert::Infallible;
+    let count = word.map_or(count, |word| select_draw_argument_count(word, count, |a, b| Ok::<_, Infallible>(a.min(b))).unwrap());
+    let entered = draw_argument_ordinal_selected(0, count, |a, b| Ok::<_, Infallible>(a < b)).unwrap();
+    SelectedDrawArguments { count, entered }
+}
+
+#[test]
+fn draw_argument_selection_retains_each_count_boundary() {
+    for count in [0, 1, 20, u32::MAX] {
+        for runtime in [None, Some(0), Some(1), Some(19), Some(20), Some(21), Some(u32::MAX)] {
+            let selected = selected_draw_arguments(count, runtime);
+            let want = runtime.map_or(count, |word| word.min(count));
+            assert_eq!(selected.count(), want);
+            assert_eq!(selected.entered(), want != 0);
+        }
+    }
+}
+
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
 /// by writing a record that draws or launches nothing, a record Vulkan would not accept or the game's packet says nothing for:
 /// * a draw: `instanceCount` 0 for a record whose vertex word or first instance word is nonzero where the packet's location for
@@ -4068,8 +4110,10 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
         let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
         let ca = k.join(cl, ch)?;
         let word = k.ld(ca)?;
-        let less = k.b.u_less_than(k.bool_, None, word, count)?;
-        let n = k.b.select(k.u32t, None, less, word, count)?;
+        let n = select_draw_argument_count(word, count, |word, count| {
+            let less = k.b.u_less_than(k.bool_, None, word, count)?;
+            k.b.select(k.u32t, None, less, word, count)
+        })?;
         k.put32(an_v, n)?;
         let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
         let da = k.join(dl, dh)?;
@@ -4093,7 +4137,7 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
     k.while_(
         |k| {
             let (i, n) = (k.get32(ai_v)?, k.get32(an_v)?);
-            k.b.u_less_than(k.bool_, None, i, n)
+            draw_argument_ordinal_selected(i, n, |i, n| k.b.u_less_than(k.bool_, None, i, n))
         },
         |k| {
             let i = k.get32(ai_v)?;

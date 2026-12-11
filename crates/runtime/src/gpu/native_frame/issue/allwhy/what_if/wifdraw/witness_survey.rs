@@ -2,7 +2,7 @@
 //! Every case supplies data to the same producer used by WhatIf replay.
 
 use super::*;
-use allwhy::what_if::{Outcome, Scope, wifdraw::test_checks};
+use allwhy::what_if::{Outcome, Scope, wifdraw::{self, test_checks}};
 
 const AT: At = At {
     queue: 0,
@@ -244,6 +244,11 @@ fn indirect(record: Record<'_>) {
         r.arena.inner.bytes[0x2000..0x2004].fill(0);
         prefix(&mut r, &regs, op::DRAW_INDEX_INDIRECT_MULTI, &good, record);
         r.arena.inner.bytes[0x2000..0x2004].copy_from_slice(&3u32.to_le_bytes());
+        // When a writer's count is absent, the selected loop has the
+        // zero and nonzero classes. Cover them without reading a guessed count.
+        r.arena.inner.save_holes.push((GuestRange { base: count_at, len: 4 }, "cpu_rewrote_between_reads".into()));
+        prefix(&mut r, &regs, op::DRAW_INDEX_INDIRECT_MULTI, &good, record);
+        r.arena.inner.save_holes.clear();
         r.arena.inner.save_holes.push((
             GuestRange {
                 base: base + 20 + 12,
@@ -667,7 +672,18 @@ fn stage_resources(record: Record<'_>) {
     );
     for offered in [true, false] {
         r.null_descriptor.set(offered);
-        run(&mut r, &empty, record, "vertex");
+        run(&mut r, &empty, &mut |scope| {
+            assert_eq!(test_checks(scope, AT, "draw.stage.empty_buffer"),
+                [(0, Outcome::Exact(offered), Some(0))]);
+            record(scope);
+        }, "vertex");
+        let mut address = io(0x21, vec![bind(0, BindingKind::Address(0))], vec![vsharp(base, 0)]);
+        address.addressing.on = true;
+        run(&mut r, &address, &mut |scope| {
+            assert_eq!(test_checks(scope, AT, "draw.stage.empty_buffer"),
+                [(0, Outcome::NotApplicable("address_item"), Some(0))]);
+            record(scope);
+        }, "vertex");
     }
     buffer.address_mode = true;
     run(&mut r, &buffer, record, "vertex");
@@ -720,6 +736,13 @@ fn stage_resources(record: Record<'_>) {
     for offset in [0, 31, 32, 63, 64, 95, 96, 97, 0x656f_b0ad, u32::MAX] {
         visit_scope(record, |visit| {
             survey::what_if_table_selection(visit, 1, 0, entries, Some(offset))
+        });
+    }
+    for entries in [0, 1, tr::IMAGE_TABLE_LEN as usize, tr::IMAGE_TABLE_MAX as usize] {
+        visit_scope(record, |visit| {
+            survey::what_if_table_selection(visit, 1, 0, entries, None);
+            assert_eq!(test_checks(visit.scope, AT, "draw.stage.image_table_selection"),
+                [(1, Outcome::DrawDomain(wifdraw::Domain::TableIndex { entries: entries as u32 }), Some(0))]);
         });
     }
     for (nonuniform_sampled, update_after_bind_sampled, max_sampled) in [
@@ -933,15 +956,12 @@ fn attachments(record: Record<'_>) {
         samples: 4,
         mode: vk::ResolveModeFlags::AVERAGE,
     };
-    for limits in [
-        (source.width, source.height),
-        (source.width - 1, source.height),
-        (source.width, source.height - 1),
-    ] {
-        visit_scope(record, |visit| {
-            survey::what_if_resolve_render_area(&pair, limits, None, visit)
-        });
-    }
+    visit_scope(record, |visit| {
+        survey::what_if_resolve_render_area(&pair, None, visit);
+        assert_eq!(test_checks(visit.scope, AT, "draw.resolve.recording_extent"),
+            [(0, Outcome::Unresolved("resolve_framebuffer_extent_production_check_absent"),
+              Some((u64::from(source.width) << 32) | u64::from(source.height)))]);
+    });
 }
 
 pub(in crate::gpu::native_frame) fn collect(record: Record<'_>) {

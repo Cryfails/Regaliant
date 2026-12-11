@@ -1930,6 +1930,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.guest_sync_refusal_of(arena, r)
     }
 
+    fn guest_sync_branch(&self, arena: &dyn Arena, r: GuestRange) -> Option<super::draw::DrawBranch> {
+        Some(NativeImages::guest_sync_branch(self, arena, r))
+    }
+
     fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
         self.sync_to_arena_of(io, r)
     }
@@ -2293,6 +2297,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {
         self.survey_sampler_compare(ssharp, false, uses)
+    }
+
+    fn survey_sampler_branch(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<super::draw::DrawBranch> {
+        Some(Self::sampler_spec_check::<true>(ssharp, compare, uses, ctx().limits).branch.expect("sampler decode was observed"))
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {

@@ -435,6 +435,9 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
+        self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
+    }
     fn survey_sampler_compare(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
         use crate::gpu::native_pass::rres_sampler;
         match self.sampler_caps {

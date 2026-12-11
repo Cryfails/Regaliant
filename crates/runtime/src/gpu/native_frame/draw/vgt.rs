@@ -89,19 +89,27 @@ mod predicate {
         rule: super::super::allwhy::what_if::Rule,
         part: u8,
         reason: &'static str,
-        pass: bool,
+        branch: super::super::DrawBranch,
     }
 
     impl VgtFieldCheck {
         pub(in crate::gpu::native_frame) fn rule(self) -> super::super::allwhy::what_if::Rule { self.rule }
         pub(in crate::gpu::native_frame) fn part(self) -> u8 { self.part }
         pub(in crate::gpu::native_frame) fn reason(self) -> &'static str { self.reason }
-        pub(in crate::gpu::native_frame) fn passed(self) -> bool { self.pass }
+        pub(in crate::gpu::native_frame) fn branch(self) -> super::super::DrawBranch { self.branch }
     }
 
     #[inline]
     pub(super) fn changed(word: u32, mask: u32, expected: u32) -> u32 {
-        (word ^ expected) & mask
+        changed_bits::<false>(word, mask, expected).value
+    }
+
+    #[inline]
+    fn changed_bits<const OBSERVE: bool>(word: u32, mask: u32, expected: u32) -> super::super::ProductionCheck<u32> {
+        let bits = (word ^ expected) & mask;
+        super::super::ProductionCheck::new::<OBSERVE>("draw/vgt.rs::predicate::changed_bits", bits, |bits| {
+            if *bits == 0 { Ok(()) } else { Err("register_field_differs") }
+        })
     }
 
     #[derive(Clone, Copy)]
@@ -113,15 +121,23 @@ mod predicate {
 
     #[inline]
     pub(super) fn output_primitive(output: u32, class: u32) -> OutputPrimitiveCheck {
-        OutputPrimitiveCheck(changed(output, 0x3f, class) == 0)
+        OutputPrimitiveCheck(output_primitive_check::<false>(output, class).value)
+    }
+
+    pub(super) fn output_primitive_check<const OBSERVE: bool>(output: u32, class: u32) -> super::super::ProductionCheck<bool> {
+        let matches = changed(output, 0x3f, class) == 0;
+        super::super::ProductionCheck::new::<OBSERVE>("draw/vgt.rs::predicate::output_primitive_check", matches, |matches| {
+            if *matches { Ok(()) } else { Err(super::OUT_PRIM_DIFFERS) }
+        })
     }
 
     pub(super) fn check(rule: super::super::allwhy::what_if::Rule, part: u8, reason: &'static str, word: u32, mask: u32, expected: u32) -> VgtFieldCheck {
-        VgtFieldCheck { rule, part, reason, pass: changed(word, mask, expected) == 0 }
+        let check = changed_bits::<true>(word, mask, expected);
+        VgtFieldCheck { rule, part, reason, branch: check.branch.expect("VGT field was observed") }
     }
 }
 
-pub(in crate::gpu::native_frame) use predicate::{OutputPrimitiveCheck, VgtFieldCheck};
+pub(in crate::gpu::native_frame) use predicate::VgtFieldCheck;
 
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
 pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
@@ -156,9 +172,9 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
 #[inline]
 fn restart_bits(regs: &Regs, indexed: bool) -> u32 {
     if indexed {
-        ctx(regs, 0x28A94) & !1
+        predicate::changed(ctx(regs, 0x28A94), !1, 0)
     } else if regs.proven_addr(0x28A94) {
-        ctx(regs, 0x28A94) & 2
+        predicate::changed(ctx(regs, 0x28A94), 2, 0)
     } else {
         0
     }
@@ -285,7 +301,12 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
         if let Some(word) = word {
             Visit { at, scope: shadow }.vgt_field(predicate::check(rule, part, name, word, mask, expected), u64::from(word));
         } else {
-            shadow.named(at, rule, part, Outcome::MaskEqual { mask, expected }, None, Some(name));
+            // The live gate only reads (word ^ expected) & mask.
+            // Equality on those bits and any difference exhaust a u32.
+            let differing_bit = 1 << mask.trailing_zeros();
+            let yes = predicate::check(rule, part, name, expected, mask, expected);
+            let no = predicate::check(rule, part, name, expected ^ differing_bit, mask, expected);
+            Visit { at, scope: shadow }.vgt_partition(yes, no, Outcome::MaskEqual { mask, expected });
         }
     };
     let source = if indexed { 0 } else { 2 };
@@ -318,9 +339,12 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
     let record = |shadow: &mut super::allwhy::what_if::Scope, class| {
         let mut visit = Visit { at, scope: shadow };
         if let Some(output) = output {
-            visit.output_primitive(rule, output, predicate::output_primitive(output, class));
+            visit.output_primitive(rule, output, predicate::output_primitive_check::<true>(output, class));
         } else {
-            visit.check(rule, 0, field(None, 64, |n| predicate::output_primitive(n, class).passed()), None);
+            // Enumerate all six-bit OUTPRIM_TYPE encodings under the active primitive class.
+            let checks = std::array::from_fn::<_, 64, _>(|n| predicate::output_primitive_check::<true>(n as u32, class));
+            let outcome = field(None, 64, |n| checks[n as usize].value);
+            visit.production_partition(rule, 0, outcome, None, checks.into_iter().filter_map(|check| check.branch));
         }
     };
     match word(0x30908).map(|word| word & 0x3f) {

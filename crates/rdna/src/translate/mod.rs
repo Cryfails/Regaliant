@@ -1307,10 +1307,39 @@ impl<T: Copy> ImageTableIndex<T> {
     }
 }
 
-pub fn image_table_index_in_bounds(byte_offset: u32, entries: u32) -> bool {
+/// The two edges of the unsigned comparison consumed by the translated
+/// descriptor selection and its out-of-range refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageTableIndexBranch {
+    BelowCount,
+    AtOrAboveCount,
+}
+
+pub fn image_table_index_branch(byte_offset: u32, entries: u32) -> ImageTableIndexBranch {
     let index = ImageTableIndex::from_offset(byte_offset, |word, shift| Ok::<_, std::convert::Infallible>(word >> shift))
         .expect("a 32-byte descriptor shift is defined");
-    index.below(entries, |index, entries| index < entries)
+    if index.below(entries, |index, entries| index < entries) {
+        ImageTableIndexBranch::BelowCount
+    } else {
+        ImageTableIndexBranch::AtOrAboveCount
+    }
+}
+
+pub fn image_table_index_in_bounds(byte_offset: u32, entries: u32) -> bool {
+    image_table_index_branch(byte_offset, entries) == ImageTableIndexBranch::BelowCount
+}
+
+#[test]
+fn image_table_index_branch_decides_every_descriptor_byte_at_the_edge() {
+    use ImageTableIndexBranch::{AtOrAboveCount, BelowCount};
+    for count in [0, 1, IMAGE_TABLE_LEN, IMAGE_TABLE_MAX] {
+        let boundary = count * 32;
+        for offset in boundary.saturating_sub(32)..boundary + 32 {
+            assert_eq!(image_table_index_branch(offset, count),
+                if offset < boundary { BelowCount } else { AtOrAboveCount });
+        }
+        assert_eq!(image_table_index_branch(u32::MAX, count), AtOrAboveCount);
+    }
 }
 
 /// Views bound for a storage image whose program selects mip levels

@@ -850,8 +850,16 @@ impl Unrun {
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
     /// arguments, a shader's buffer).
     pub fn covers(&self, r: GuestRange) -> bool {
+        self.writer_coverage::<false>(r).value
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame) fn writer_coverage<const OBSERVE: bool>(&self, r: GuestRange) -> super::super::draw::ProductionCheck<bool> {
         let end = r.base.saturating_add(r.len);
-        self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end)
+        let covered = self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end);
+        super::super::draw::ProductionCheck::new::<OBSERVE>("issue/seam.rs::Unrun::writer_coverage", covered, |covered| {
+            if *covered { Err("unrun_writer") } else { Ok(()) }
+        })
     }
 
     /// [`Unrun::covers`] without the unknown writers: the ranges and images noted so far.
@@ -1987,6 +1995,10 @@ pub trait ImageStore {
         let _ = (ssharp, uses);
         None
     }
+    /// Replay-only sampler state decision from the actual decoder.
+    fn survey_sampler_branch(&self, _ssharp: &[u32; 4], _compare: bool, _uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<super::super::draw::DrawBranch> {
+        None
+    }
     /// [`ImageStore::survey_sampler`] for the depth-compare variant when `compare`.
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
         if compare { Some("compare_sampler_unsupported") } else { self.survey_sampler(ssharp, uses) }
@@ -2170,6 +2182,10 @@ pub trait ImageStore {
     /// `r` (or none does). Nothing is recorded. None by default.
     fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
         let _ = (arena, r);
+        None
+    }
+    /// Replay-only branch from the same preflight the image copy executes.
+    fn guest_sync_branch(&self, _arena: &dyn Arena, _r: GuestRange) -> Option<super::super::draw::DrawBranch> {
         None
     }
     /// Puts the guest-layout bytes of every image whose newest copy is the image's and whose guest memory meets `r` into the arena's device

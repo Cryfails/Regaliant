@@ -123,10 +123,9 @@ pub(super) fn linear_pitch_fields(format: u16, width: u32, word4: u32) -> Result
 pub(super) fn what_if_pitch(format: u16, width: Option<u32>, word4: Option<u32>) -> super::super::issue::allwhy::what_if::Outcome {
     use super::super::issue::allwhy::what_if::Outcome as O;
     const MAX_WIDTH: u32 = 1 << 14;
-    let Ok((elem_log2, block)) = detile::format_elem(format) else {
+    let Some(divisor) = pitch_divisor(format) else {
         return O::NotApplicable("texture_format_has_no_linear_pitch");
     };
-    let divisor = (ALIGN_BYTES >> elem_log2) * if block { BLOCK_TEXELS } else { 1 };
     match (width, word4) {
         (Some(width), Some(word4)) => O::Exact(linear_pitch_fields(format, width, word4).is_ok()),
         (Some(width), None) => O::PrefixOrMultiple { max: MAX_WIDTH, prefix: (width - 1).max(1), divisor },
@@ -136,15 +135,38 @@ pub(super) fn what_if_pitch(format: u16, width: Option<u32>, word4: Option<u32>)
             O::UnsignedWindow { lo, hi: u64::from(MAX_WIDTH - 1), max: u64::from(MAX_WIDTH - 1) }
         }
         (None, None) => O::DescriptorDomain(super::super::issue::allwhy::what_if::DescriptorDomain::LinearPitch {
-            divisor: Some(divisor), width: None, pitch: None,
+            divisor: Some(divisor), widths: (1, MAX_WIDTH, 1), pitch: None,
         }),
     }
 }
 
-pub(super) fn what_if_unread_pitch_format(width: Option<u32>, word4: Option<u32>) -> super::super::issue::allwhy::what_if::Outcome {
+fn pitch_divisor(format: u16) -> Option<u32> {
+    let (elem_log2, block) = detile::format_elem(format).ok()?;
+    Some((ALIGN_BYTES >> elem_log2) * if block { BLOCK_TEXELS } else { 1 })
+}
+
+/// WIDTH spans words 1 and 2 (Table 45). A known word constrains the
+/// projection even when FORMAT or the other word is absent.
+pub(super) fn what_if_partial_pitch(format: Option<u16>, widths: (u32, u32, u32), word4: Option<u32>)
+    -> super::super::issue::allwhy::what_if::Outcome
+{
     use super::super::issue::allwhy::what_if::{DescriptorDomain, Outcome};
+    let divisor = if let Some(format) = format {
+        if widths.0 == widths.1 {
+            return what_if_pitch(format, Some(widths.0), word4);
+        }
+        if widths == (1, 16384, 1) {
+            return what_if_pitch(format, None, word4);
+        }
+        let Some(divisor) = pitch_divisor(format) else {
+            return Outcome::NotApplicable("texture_format_has_no_linear_pitch");
+        };
+        Some(divisor)
+    } else {
+        None
+    };
     Outcome::DescriptorDomain(DescriptorDomain::LinearPitch {
-        divisor: None, width, pitch: word4.map(|word| (word & (DEPTH_MASK | PITCH_MSB)) + 1),
+        divisor, widths, pitch: word4.map(|word| (word & (DEPTH_MASK | PITCH_MSB)) + 1),
     })
 }
 

@@ -175,7 +175,7 @@ pub(crate) enum DescriptorDomain {
     CubeLayers { ty: Option<u32> },
     MsaaSamples { max_mip: Option<u32> },
     MipRange { storage: bool, max_mip: Option<u32>, longest_lo: u32, longest_hi: u32 },
-    LinearPitch { divisor: Option<u32>, width: Option<u32>, pitch: Option<u32> },
+    LinearPitch { divisor: Option<u32>, widths: (u32, u32, u32), pitch: Option<u32> },
     SamplerLod { mip: Option<u32> },
     SamplerBias { perf_mod: Option<u8>, limit_256: u32 },
     TexelAlignment { element: u32, alignment: u64 },
@@ -185,9 +185,11 @@ impl DescriptorDomain {
     fn label(self) -> &'static str {
         match self {
             Self::MsaaSamples { max_mip: Some(mip) } if !(1..=3).contains(&mip) => "FAILS-FOR-ALL",
-            Self::LinearPitch { divisor, width, pitch } if width == Some(16384)
-                || pitch.is_some_and(|pitch| pitch == 1 || pitch % divisor.unwrap_or(256) == 0
-                    || width.is_some_and(|width| pitch < width)) => "PASSES-FOR-ALL",
+            Self::LinearPitch { divisor, widths: (min, _, _), pitch }
+                if min == 16384 || pitch.is_some_and(|pitch| pitch == 1 || pitch < min
+                    || pitch % divisor.unwrap_or(256) == 0) => "PASSES-FOR-ALL",
+            Self::LinearPitch { divisor: Some(_), widths: (_, max, _), pitch: Some(pitch) }
+                if pitch >= max => "FAILS-FOR-ALL",
             Self::TexelAlignment { element, alignment } if element == 1 || alignment == 1 => "PASSES-FOR-ALL",
             _ => "DEPENDS",
         }
@@ -219,10 +221,8 @@ impl std::fmt::Display for DescriptorDomain {
                 write!(f, " levels=MAX_MIP==0?LAST_LEVEL+1:MAX_MIP+1 last={} fail_if=last<BASE_LEVEL|last>=levels|longest<2^(levels-1)",
                     if storage { "BASE_LEVEL" } else { "LAST_LEVEL" })
             }
-            Self::LinearPitch { divisor, width, pitch } => {
-                f.write_str("domain=WIDTH:")?;
-                field_or_range(f, width, "1..=16384")?;
-                f.write_str(",PITCH:")?;
+            Self::LinearPitch { divisor, widths: (min, max, step), pitch } => {
+                write!(f, "domain=WIDTH:{min}..={max}/step{step},PITCH:")?;
                 field_or_range(f, pitch, "1..=16384")?;
                 if let Some(divisor) = divisor {
                     write!(f, " divisor={divisor}")?;

@@ -338,6 +338,25 @@ fn descriptor_catalogue_rejects_scripted_passes_and_inventory_gaps() {
 
 #[test]
 fn joint_descriptor_partitions_match_native_decoders() {
+    use super::super::super::{DescriptorDomain, template_for};
+    // The high width word proves width is one of 513 through 516. A
+    // 515-texel pitch passes only for width 516, where the next layout
+    // predicate handles the too-short pitch.
+    let mut words = texture_words(9, 56, 515, 4).map(Some);
+    words[1] = None;
+    words[4] = Some(514);
+    let mut scope = Scope::default();
+    images::observe_texture_fields(words, None, false, &Capture::new(AT, &mut scope, 11));
+    let pitch = scope.checks[&AT].iter().find(|check| check.rule == Rule::Range(super::R::ImagePitch)).unwrap();
+    assert_eq!(pitch.outcome, Outcome::DescriptorDomain(DescriptorDomain::LinearPitch {
+        divisor: None, widths: (513, 516, 1), pitch: Some(515),
+    }));
+    assert!(template_for(pitch.outcome, "-").contains("WIDTH:513..=516/step1"));
+    for width in 513..=516 {
+        let mut words = texture_words(9, 56, width, 4);
+        words[4] = 514;
+        assert_eq!(images::texture_spec(&words).is_ok(), width == 516);
+    }
     // V# Table 35 has two NUM_RECORDS classes and all four OOB_SELECT forms.
     for records in [0, 1, u32::MAX] {
         for select in 0..4 {

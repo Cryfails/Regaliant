@@ -675,18 +675,24 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
 
     observe_unread_fields(words, watch);
     viewcheck::observe(words, uses, storage, native, watch);
-    let width = words[1].zip(words[2]).map(|(lo, hi)| ((lo >> 30) | ((hi & 0xfff) << 2)) + 1);
+    let width_low = words[1].map(|word| word >> 30);
+    let width_high = words[2].map(|word| (word & 0xfff) << 2);
+    let width = width_low.zip(width_high).map(|(lo, hi)| (lo | hi) + 1);
+    let min_width = (width_low.unwrap_or(0) | width_high.unwrap_or(0)) + 1;
+    let max_width = (width_low.unwrap_or(3) | width_high.unwrap_or(0x3ffc)) + 1;
+    let step = if width_low.is_some() && width_high.is_none() { 4 } else { 1 };
     match (words[3].map(linearpitch::reads_pitch_msb_word), format, width, words[4]) {
         (Some(false), ..) => watch.predicate("linearpitch::linear_pitch_fields").record(R::ImagePitch, 0, O::NotApplicable("texture_has_no_linear_2d_pitch"), None, None),
         (Some(true), Some(format), Some(width), Some(word4)) =>
             watch.predicate("linearpitch::linear_pitch_fields").result(R::ImagePitch, &linearpitch::linear_pitch_fields(format, width, word4)),
-        (form, Some(format), width, word4) => {
-            watch.predicate("linearpitch::linear_pitch_fields").record(R::ImagePitch, 0, linearpitch::what_if_pitch(format, width, word4), Some(u64::from(format)),
-                Some(if form.is_none() { "when_type_is_2d_and_sw_mode_is_linear" } else { "texture_linear_pitch_domain" }));
-        }
-        (form, None, width, word4) => watch.predicate("linearpitch::linear_pitch_fields")
-            .record(R::ImagePitch, 0, linearpitch::what_if_unread_pitch_format(width, word4), None,
-                Some(if form.is_none() { "when_type_is_2d_and_sw_mode_is_linear" } else { "texture_linear_pitch_domain" })),
+        (form, format, _, word4) => watch.predicate("linearpitch::linear_pitch_fields").record(
+            R::ImagePitch, 0, linearpitch::what_if_partial_pitch(format, (min_width, max_width, step), word4),
+            format.map(u64::from), Some(if form.is_none() {
+                "when_type_is_2d_and_sw_mode_is_linear"
+            } else {
+                "texture_linear_pitch_domain"
+            }),
+        ),
     }
 
     let max_mip = words[5].map(|word| (word >> 4) & 15);
@@ -696,7 +702,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
         watch.predicate("msaaimg::samples_of_tsharp").record(R::ImageSamples, 0, outcome, max_mip.map(u64::from), Some(name::TEXTURE_MSAA_RANGE));
         image_forms(uses, true, watch);
         image_volume_fields(None, format, watch);
-        observe_unread_mips(max_mip, None, storage, width, words[2], layers, None, watch);
+        observe_unread_mips(max_mip, None, storage, (min_width, max_width), words[2], layers, None, watch);
         return;
     };
     let ty = word3 >> 28;
@@ -705,7 +711,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
     let samples = |max_mip| super::msaaimg::samples_of_tsharp(base_level, last_level, max_mip);
     match dim(ty) {
         None => {
-            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, width, words[2], layers, Some(false), watch);
+            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, (min_width, max_width), words[2], layers, Some(false), watch);
         }
         Some(Err(_)) => {
             for rule in [R::ImageMips, R::ImageSamples, R::ImageForms, R::ImageVolumeMode, R::ImageVolumeFormat, R::ImageSpec] {
@@ -722,7 +728,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
             }
         }
         Some(Ok(dim)) => {
-            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, width, words[2], layers, Some(dim == Dim::D3), watch);
+            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, (min_width, max_width), words[2], layers, Some(dim == Dim::D3), watch);
             if dim == Dim::D2 {
                 image_forms(uses, false, watch);
             }
@@ -783,7 +789,7 @@ fn image_volume_fields(mode: Option<u32>, format: Option<u16>, watch: impl super
 }
 
 fn observe_unread_mips(
-    max_mip: Option<u32>, base_last: Option<(u32, u32)>, storage: bool, width: Option<u32>, word2: Option<u32>,
+    max_mip: Option<u32>, base_last: Option<(u32, u32)>, storage: bool, widths: (u32, u32), word2: Option<u32>,
     layers: Option<(u32, u32)>, volume: Option<bool>,
     watch: impl super::super::issue::allwhy::what_if::wifrange::Watch,
 ) {
@@ -794,11 +800,11 @@ fn observe_unread_mips(
     // Those reserved bits have their own check. The longest usable side
     // ranges between the max of the known minima and known maxima.
     let depth = layers.map(|(depth, _)| depth);
-    let longest_lo = width.unwrap_or(1).max(height.unwrap_or(1)).max(match volume {
+    let longest_lo = widths.0.max(height.unwrap_or(1)).max(match volume {
         Some(true) => depth.unwrap_or(1),
         _ => 1,
     });
-    let longest_hi = width.unwrap_or(16384).max(height.unwrap_or(16384)).max(match volume {
+    let longest_hi = widths.1.max(height.unwrap_or(16384)).max(match volume {
         Some(false) => 1,
         _ => depth.unwrap_or(8192),
     });

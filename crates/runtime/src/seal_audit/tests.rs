@@ -377,9 +377,31 @@ fn all_five_catalogues_use_one_audit() {
         stagedecode::stage_register_seal_fixtures(),
     ];
     let live_only = reader::wiftrans4b1::live_only_reader_proofs();
+    let reader_domains = reader::fixtrreada::domain_proofs();
+    let owns_packet = reader::fixtrreada::owns;
+    let packet_entries: Vec<_> = catalogues.iter()
+        .find(|catalogue| catalogue.family == "wiftrans")
+        .unwrap()
+        .entries()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| owns_packet(entry.row))
+        .collect();
+    let packet_audit = verify(
+        rows.iter().copied().filter(|row| owns_packet(row.key)),
+        &packet_entries,
+        [&translation_runtime[1]],
+        AuditMode::UNIT,
+        &Proofs { domains: &reader_domains, ..Proofs::default() },
+    ).unwrap();
+    let packet_summary = packet_audit.report();
+    std::io::stdout().lock().write_all(
+        format!("Translation packet reader\n{packet_summary}").as_bytes(),
+    ).unwrap();
+    assert_eq!(packet_audit.gap_rows(), 0, "{packet_summary}");
     let audit = verify(rows, &entries, &translation_runtime, AuditMode::UNIT, &Proofs {
         live_only: &live_only,
-        domains: &reader::fixtrreada::domain_proofs(),
+        domains: &reader_domains,
         ..Proofs::default()
     }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.

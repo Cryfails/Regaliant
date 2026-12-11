@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, Item, Lit, LitStr, Macro, Meta, Stmt, Token, Type};
+use syn::{Attribute, BinOp, Expr, Item, Lit, LitStr, Macro, Meta, Pat, Stmt, Token, Type};
 
 use super::registry::{self, BranchBinding, ExpectedOutcome, SiteOwner};
 
@@ -208,7 +208,7 @@ impl<'a> Validator<'a> {
                     module,
                     module_dir,
                     blocked,
-                    tail: false,
+                    position: Position::Other,
                     function: String::new(),
                     implementation: None,
                     inline_depth: 0,
@@ -240,10 +240,26 @@ struct Scanner<'a, 'w> {
     module: String,
     module_dir: PathBuf,
     blocked: bool,
-    tail: bool,
+    position: Position,
     function: String,
     implementation: Option<String>,
     inline_depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Return,
+    Adopt,
+    Other,
+}
+
+impl Position {
+    fn operand(self) -> Self {
+        match self {
+            Self::Return | Self::Adopt => Self::Adopt,
+            Self::Other => Self::Other,
+        }
+    }
 }
 
 impl Scanner<'_, '_> {
@@ -264,25 +280,32 @@ impl Scanner<'_, '_> {
         self.blocked = previous;
     }
 
-    fn expression(&mut self, expression: &Expr, tail: bool) {
-        let previous = std::mem::replace(&mut self.tail, tail);
+    fn expression(&mut self, expression: &Expr, position: Position) {
+        let previous = std::mem::replace(&mut self.position, position);
         self.visit_expr(expression);
-        self.tail = previous;
+        self.position = previous;
     }
 
-    fn block(&mut self, block: &syn::Block, tail: bool) {
+    fn block(&mut self, block: &syn::Block, position: Position) {
         for (index, statement) in block.stmts.iter().enumerate() {
-            let tail = tail && index + 1 == block.stmts.len();
+            let tail = if index + 1 == block.stmts.len() {
+                position
+            } else {
+                Position::Other
+            };
             match statement {
-                Stmt::Expr(expression, semi) => self.expression(expression, tail && semi.is_none()),
+                Stmt::Expr(expression, semi) => self.expression(
+                    expression,
+                    if semi.is_none() { tail } else { Position::Other },
+                ),
                 // Syn represents a delimiter-braced tail macro as a statement.
-                Stmt::Macro(call) if tail && call.semi_token.is_none() => {
-                    self.scoped(guarded(&call.attrs), |s| s.at_macro(&call.mac, true));
+                Stmt::Macro(call) if call.semi_token.is_none() => {
+                    self.scoped(guarded(&call.attrs), |s| s.at_macro(&call.mac, tail));
                 }
                 _ => {
-                    let previous = std::mem::replace(&mut self.tail, false);
+                    let previous = std::mem::replace(&mut self.position, Position::Other);
                     self.visit_stmt(statement);
-                    self.tail = previous;
+                    self.position = previous;
                 }
             }
         }
@@ -309,12 +332,12 @@ impl Scanner<'_, '_> {
                 s.visit_attribute(attr);
             }
             s.visit_signature(sig);
-            s.block(block, true);
+            s.block(block, Position::Return);
         });
         self.function = previous;
     }
 
-    fn at_macro(&mut self, call: &Macro, tail: bool) {
+    fn at_macro(&mut self, call: &Macro, position: Position) {
         let name = call
             .path
             .segments
@@ -330,7 +353,11 @@ impl Scanner<'_, '_> {
                 );
                 return;
             }
-            if !tail {
+            // A producer must return the decisive value. A consumer may
+            // adopt it as an operand of the actual native operation.
+            if (name == "decide" && position != Position::Return)
+                || (name == "consume_decision" && position == Position::Other)
+            {
                 self.error(
                     call.span(),
                     "seal marker must return the adopted native value",
@@ -366,9 +393,9 @@ impl Scanner<'_, '_> {
                 }
             };
             self.visit_type(&arguments.policy);
-            self.expression(&arguments.handle, false);
+            self.expression(&arguments.handle, Position::Other);
             // A second registered site must have its own deciding arm or return.
-            self.scoped(true, |s| s.expression(&arguments.result, false));
+            self.scoped(true, |s| s.expression(&arguments.result, Position::Other));
             let start = call.path.span().start();
             let location = Location {
                 file: self.file.clone(),
@@ -642,7 +669,7 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
                 {
                     self.error(item.span(), "alternate seal macro definition");
                 }
-                self.scoped(guarded(&item.attrs), |s| s.at_macro(&item.mac, false));
+                self.scoped(guarded(&item.attrs), |s| s.at_macro(&item.mac, Position::Other));
             }
             Item::Struct(item) if item.ident == "DecisiveWitness" => {
                 if self.file != "crates/rdna/src/seal.rs"
@@ -686,46 +713,101 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
-        self.scoped(guarded(&local.attrs), |s| visit::visit_local(s, local));
+        self.scoped(guarded(&local.attrs), |s| {
+            for attr in &local.attrs {
+                s.visit_attribute(attr);
+            }
+            s.visit_pat(&local.pat);
+            if let Some(init) = &local.init {
+                let position = if matches!(local.pat, Pat::Wild(_)) {
+                    Position::Other
+                } else {
+                    Position::Adopt
+                };
+                s.expression(&init.expr, position);
+                if let Some((_, alternative)) = &init.diverge {
+                    s.expression(alternative, Position::Other);
+                }
+            }
+        });
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.block(block, false);
+        self.block(block, Position::Other);
     }
 
     fn visit_expr(&mut self, expression: &'ast Expr) {
-        let tail = std::mem::replace(&mut self.tail, false);
+        let position = std::mem::replace(&mut self.position, Position::Other);
         self.scoped(
             guarded(expression_attributes(expression)),
             |s| match expression {
-                Expr::Macro(call) => s.at_macro(&call.mac, tail),
-                Expr::Block(body) => s.block(&body.block, tail),
-                Expr::Unsafe(body) => s.block(&body.block, tail),
+                Expr::Macro(call) => s.at_macro(&call.mac, position),
+                Expr::Block(body) => s.block(&body.block, position),
+                Expr::Unsafe(body) => s.block(&body.block, position),
                 Expr::Return(exit) => {
                     if let Some(value) = &exit.expr {
-                        s.expression(value, true);
+                        s.expression(value, Position::Return);
                     }
                 }
                 Expr::If(arm) => {
-                    s.expression(&arm.cond, false);
-                    s.block(&arm.then_branch, tail);
+                    s.expression(&arm.cond, Position::Adopt);
+                    s.block(&arm.then_branch, position);
                     if let Some((_, alternative)) = &arm.else_branch {
-                        s.expression(alternative, tail);
+                        s.expression(alternative, position);
                     }
                 }
                 Expr::Match(branches) => {
-                    s.expression(&branches.expr, false);
+                    s.expression(&branches.expr, Position::Adopt);
                     for arm in &branches.arms {
                         s.scoped(guarded(&arm.attrs), |s| {
                             s.visit_pat(&arm.pat);
                             if let Some((_, guard)) = &arm.guard {
-                                s.expression(guard, false);
+                                s.expression(guard, Position::Adopt);
                             }
-                            s.expression(&arm.body, tail);
+                            s.expression(&arm.body, position);
                         });
                     }
                 }
-                Expr::Paren(value) => s.expression(&value.expr, tail),
+                Expr::Paren(value) => s.expression(&value.expr, position),
+                Expr::Let(value) => {
+                    s.visit_pat(&value.pat);
+                    s.expression(&value.expr, position.operand());
+                }
+                Expr::Assign(store) => {
+                    s.expression(&store.left, Position::Other);
+                    s.expression(&store.right, Position::Adopt);
+                }
+                Expr::Binary(operation) => {
+                    let operand = match operation.op {
+                        BinOp::AddAssign(_) | BinOp::SubAssign(_) | BinOp::MulAssign(_)
+                        | BinOp::DivAssign(_) | BinOp::RemAssign(_) | BinOp::BitXorAssign(_)
+                        | BinOp::BitAndAssign(_) | BinOp::BitOrAssign(_) | BinOp::ShlAssign(_)
+                        | BinOp::ShrAssign(_) => Position::Adopt,
+                        _ => position.operand(),
+                    };
+                    s.expression(&operation.left, operand);
+                    s.expression(&operation.right, operand);
+                }
+                Expr::Unary(operation) => s.expression(&operation.expr, position.operand()),
+                Expr::Field(field) => s.expression(&field.base, position.operand()),
+                Expr::MethodCall(call) => {
+                    if bridge(&call.method.to_string()) {
+                        s.error(call.method.span(), "direct seal adapter access");
+                    }
+                    s.expression(&call.receiver, Position::Adopt);
+                    if let Some(turbofish) = &call.turbofish {
+                        s.visit_angle_bracketed_generic_arguments(turbofish);
+                    }
+                    for argument in &call.args {
+                        s.expression(argument, Position::Adopt);
+                    }
+                }
+                Expr::Call(call) => {
+                    s.expression(&call.func, Position::Other);
+                    for argument in &call.args {
+                        s.expression(argument, Position::Adopt);
+                    }
+                }
                 Expr::Closure(_) | Expr::Async(_) | Expr::Const(_) => {
                     s.scoped(true, |s| visit::visit_expr(s, expression))
                 }
@@ -751,11 +833,11 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
                 _ => visit::visit_expr(s, expression),
             },
         );
-        self.tail = tail;
+        self.position = position;
     }
 
     fn visit_macro(&mut self, call: &'ast Macro) {
-        self.at_macro(call, false);
+        self.at_macro(call, Position::Other);
     }
 
     fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
@@ -1204,6 +1286,18 @@ mod tests {
         let discarded = GOOD
             .replace("crate::decide!", "let _ = crate::decide!")
             .replace("\"checked\", true)", "\"checked\", true); true");
+        rejected(
+            PATH,
+            &discarded,
+            binding(),
+            "must return the adopted native value",
+        );
+    }
+
+    #[test]
+    fn rejects_a_discarded_consumer() {
+        let call = r#"crate::consume_decision!(P, handle, "native.consume", value)"#;
+        let discarded = GOOD.replace(call, &format!("let _ = {call}; value"));
         rejected(
             PATH,
             &discarded,

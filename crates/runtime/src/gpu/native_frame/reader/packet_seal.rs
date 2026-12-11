@@ -1,7 +1,7 @@
 //! Sealed outcomes of the packet reader's native guards.
 
 use super::{At, Flow, Reader, ReplayDiagnostics, WhatIfOutcome, WhatIfPolicy, sites};
-use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Off, On, Provenance, RowKey};
+use rdna::seal::{Estimate, Evaluation, EvaluationPolicy, Input, Occurrence, Off, On, Outcome, PartitionVisit, Provenance, RowKey, Run, WitnessBatch};
 
 const NESTED: &str = "crates/runtime/src/gpu/native_frame/reader.rs::nested";
 const PACKET: &str = "crates/runtime/src/gpu/native_frame/reader.rs::packet";
@@ -42,96 +42,89 @@ pub(super) trait Decision {
     }
 }
 
+/// The lock that owns the replay batch must be released before adopting
+/// a decision. A packet can call back into the scheduler or enter a child
+/// buffer. Flush the parent's committed decisions before either nested walk.
+pub(super) trait PacketPolicy: EvaluationPolicy {
+    fn flush<D: ReplayDiagnostics>(
+        reader: &mut Reader<D>,
+        batch: &mut Self::Batch,
+        run: Option<Run>,
+    );
+}
+
+impl PacketPolicy for Off {
+    #[inline(always)]
+    fn flush<D: ReplayDiagnostics>(_: &mut Reader<D>, _: &mut (), _: Option<Run>) {}
+}
+
+impl PacketPolicy for On {
+    fn flush<D: ReplayDiagnostics>(
+        reader: &mut Reader<D>,
+        pending: &mut WitnessBatch,
+        run: Option<Run>,
+    ) {
+        if let Some(hook) = &mut reader.hook {
+            hook.with_what_if_packet_decisions(&mut |batch, current_run| {
+                if Some(current_run) == run {
+                    batch.append_scratch(pending);
+                }
+            });
+        }
+    }
+}
+
 #[inline(always)]
-fn adopt_packet_decision<P: EvaluationPolicy, G: Decision>(
-    evaluation: &mut Evaluation<'_, P>,
+pub(super) fn evaluate<P: EvaluationPolicy, G: Decision>(
+    batch: &mut P::Batch,
+    run: Option<Run>,
+    at: impl FnOnce() -> At,
     operand: G::Operand,
-) -> G::Output {
-    let result = G::decide(evaluation, operand);
-    rdna::consume_decision!(
-        P,
-        evaluation,
-        "translation.reader.packet.guard.consume",
-        result
-    )
+) -> (Evaluation<'_, P>, G::Output) {
+    let mut evaluation = Evaluation::<P>::begin(batch, || {
+        let at = at();
+        let (scenario, class, provenance) = G::input_shape(&operand);
+        Input {
+            row: G::ROW,
+            scenario,
+            class,
+            occurrence: Occurrence {
+                command: at.cmd(),
+                version: at.submit,
+                generation: at.packet,
+            },
+            run: run.expect("packet diagnostic run"),
+            provenance,
+            device_offer: 0,
+            specialization: "native PM4 packet reader",
+        }
+    });
+    let result = G::decide(&mut evaluation, operand);
+    (evaluation, result)
 }
 
 impl<D: ReplayDiagnostics> Reader<D> {
-    #[inline(always)]
-    pub(super) fn packet_decision<G: Decision>(
-        &mut self,
-        at: u64,
-        operand: G::Operand,
-    ) -> G::Output {
-        if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            return self.observe_packet_decision::<G>(self.reader_at(at), operand);
+    #[inline(never)]
+    pub(super) fn begin_packet_witnesses(&mut self) -> Option<(Run, WitnessBatch)> {
+        let mut pending = None;
+        if let Some(hook) = &mut self.hook {
+            hook.with_what_if_packet_decisions(&mut |batch, run| {
+                pending = Some((run, batch.take_scratch()));
+            });
         }
-        adopt_packet_decision::<Off, G>(&mut Evaluation::off(), operand)
-    }
-
-    #[inline(always)]
-    pub(super) fn packet_decision_at<G: Decision>(
-        &mut self,
-        at: At,
-        operand: G::Operand,
-    ) -> G::Output {
-        if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            return self.observe_packet_decision::<G>(at, operand);
-        }
-        adopt_packet_decision::<Off, G>(&mut Evaluation::off(), operand)
+        pending
     }
 
     #[inline(never)]
-    fn observe_packet_decision<G: Decision>(&mut self, at: At, operand: G::Operand) -> G::Output {
-        let mut pending = Some(operand);
-        let mut result = None;
+    pub(super) fn finish_packet_witnesses(&mut self, run: Run, scratch: WitnessBatch) {
+        let mut scratch = Some(scratch);
         if let Some(hook) = &mut self.hook {
-            hook.with_what_if_packet_decisions(&mut |batch, run| {
-                let operand = pending.take().expect("one packet decision");
-                let mut evaluation = Evaluation::<On>::begin(batch, || {
-                    let (scenario, class, provenance) = G::input_shape(&operand);
-                    Input {
-                        row: G::ROW,
-                        scenario,
-                        class,
-                        occurrence: Occurrence {
-                            command: at.cmd(),
-                            version: at.submit,
-                            generation: at.packet,
-                        },
-                        run,
-                        provenance,
-                        device_offer: 0,
-                        specialization: "native PM4 packet reader",
-                    }
-                });
-                result = Some(adopt_packet_decision::<On, G>(&mut evaluation, operand));
+            hook.with_what_if_packet_decisions(&mut |batch, current_run| {
+                if current_run == run {
+                    batch.return_scratch(scratch.take().expect("one packet witness batch"));
+                }
             });
         }
-        if let Some(operand) = pending {
-            return adopt_packet_decision::<Off, G>(&mut Evaluation::off(), operand);
-        }
-        result.expect("packet decision consumed")
-    }
-
-    #[inline(always)]
-    pub(super) fn packet_check<G: Decision<Output = bool>>(
-        &mut self,
-        at: u64,
-        site: sites::Site,
-        operand: G::Operand,
-        value: u64,
-        reason: &'static str,
-    ) -> bool {
-        let pass = self.packet_decision::<G>(at, operand);
-        self.reader_source(
-            self.reader_at(at),
-            site,
-            WhatIfOutcome::Exact(pass),
-            Some(value),
-            reason,
-        );
-        pass
     }
 
     #[inline(always)]
@@ -143,107 +136,65 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     #[inline(never)]
     fn report_cond_read_premise(&mut self, at: u64, address: u64) {
-        let allowed = self.packet_decision::<CondVisible>(at, CondProof::Supplied);
-        self.what_if_reader(
-            at,
-            super::TranslationCheck::Site(sites::COND_VISIBLE),
-            WhatIfOutcome::Assumed {
-                pass: allowed,
-                proof: COND_READ_PROOF,
-            },
-            Some(address),
-            "-",
-        );
-        if allowed {
-            let stop = self.packet_decision::<CondProofStop>(at, CondProof::Supplied);
-            self.what_if_reader(
-                at,
-                super::TranslationCheck::Site(sites::COND_PROOF_STOP),
-                WhatIfOutcome::Assumed {
-                    pass: stop.is_some(),
-                    proof: COND_READ_PROOF,
-                },
-                Some(address),
-                "-",
-            );
+        let mut off = Evaluation::off();
+        let visible = CondVisible::decide(&mut off, true);
+        let visibility = Estimate {
+            row: CondVisible::ROW,
+            outcome: if visible { Outcome::Pass } else { Outcome::Fail },
+            premises: COND_READ_PROOF,
+        };
+        self.report_cond_estimate(at, address, sites::COND_VISIBLE, visibility);
+        if visible {
+            let stop = CondProofStop::decide(&mut off, visible);
+            let continuation = Estimate {
+                row: CondProofStop::ROW,
+                outcome: if stop.is_some() { Outcome::Pass } else { Outcome::Fail },
+                premises: COND_READ_PROOF,
+            };
+            self.report_cond_estimate(at, address, sites::COND_PROOF_STOP, continuation);
             if stop.is_none() {
-                self.report_cond_word_domain(at);
+                self.report_cond_word_domain(at, &mut off);
             }
         }
     }
 
-    #[inline(never)]
-    fn report_cond_word_domain(&mut self, at: u64) {
-        let zero = self.packet_decision::<CondWord>(at, CondWordInput::Representative(0));
-        let nonzero = self.packet_decision::<CondWord>(at, CondWordInput::Representative(1));
-        let outcome = match (zero, nonzero) {
+    fn report_cond_estimate(&mut self, at: u64, address: u64, site: sites::Site, estimate: Estimate) {
+        debug_assert_eq!(site.id, estimate.row.check);
+        self.what_if_reader(
+            at,
+            super::TranslationCheck::Site(site),
+            WhatIfOutcome::Assumed {
+                pass: estimate.outcome == Outcome::Pass,
+                proof: estimate.premises,
+            },
+            Some(address),
+            "-",
+        );
+    }
+
+    fn report_cond_word_domain(&mut self, at: u64, off: &mut Evaluation<'_, Off>) {
+        // PAL PM4_PFP_COND_EXEC supplies a word address. At that address the
+        // reader tests equality to zero, so {0} and 1..=u32::MAX cover every
+        // word, with the same reader result throughout each class.
+        let [zero, nonzero] = [0, 1].map(|word| {
+            let visit = PartitionVisit {
+                row: CondWord::ROW,
+                class: cond_word_class(word),
+                kind: "COND_EXEC word if the read is proved",
+            };
+            (visit, CondWord::decide(off, word))
+        });
+        let outcome = match (zero.1, nonzero.1) {
             (true, false) => WhatIfOutcome::MaskEqual {
                 mask: u32::MAX,
                 expected: 0,
             },
             (false, true) => WhatIfOutcome::Unresolved("cond_exec_nonzero_selector"),
-            _ => WhatIfOutcome::Exact(zero),
+            _ => WhatIfOutcome::Exact(zero.1),
         };
-        self.what_if_reader(
-            at,
-            super::TranslationCheck::Site(sites::COND_WORD),
-            outcome,
-            None,
-            "-",
-        );
-    }
-
-    #[inline(always)]
-    pub(super) fn packet_short_draw(&mut self, at: u64, opcode: u32) -> bool {
-        let pass = self.packet_decision::<ShortDraw>(at, opcode);
-        self.reader_source(
-            self.reader_at(at),
-            sites::PACKET_SHORT_DRAW,
-            WhatIfOutcome::Policy { pass },
-            Some(u64::from(opcode)),
-            "shared_minimum_never_excludes_draw_or_dispatch",
-        );
-        pass
-    }
-
-    #[inline(always)]
-    pub(super) fn packet_policy<G: Decision<Operand = bool, Output = bool>>(
-        &mut self,
-        at: u64,
-        site: sites::Site,
-        enabled: bool,
-        value: u64,
-        domain: &'static str,
-    ) -> bool {
-        let pass = self.packet_decision::<G>(at, enabled);
-        self.reader_source(
-            self.reader_at(at),
-            site,
-            WhatIfOutcome::Policy { pass },
-            Some(value),
-            domain,
-        );
-        pass
-    }
-
-    #[inline(always)]
-    pub(super) fn packet_selector<G: Decision<Output = bool>>(
-        &mut self,
-        at: u64,
-        site: sites::Site,
-        operand: G::Operand,
-        value: u64,
-        route: &'static str,
-    ) -> bool {
-        let taken = self.packet_decision::<G>(at, operand);
-        self.reader_source(
-            self.reader_at(at),
-            site,
-            WhatIfOutcome::Selector { taken, route },
-            Some(value),
-            "-",
-        );
-        taken
+        debug_assert_eq!(zero.0.row.check, sites::COND_WORD.id);
+        debug_assert_eq!((zero.0.class, nonzero.0.class), ("zero", "nonzero"));
+        self.what_if_reader(at, super::TranslationCheck::Site(sites::COND_WORD), outcome, None, "-");
     }
 }
 
@@ -1714,68 +1665,36 @@ impl Decision for CondRead {
 
 /// COND_EXEC reads one u32. All nonzero words advance the native walk; zero
 /// alone uses exec_count. Mapping and proof are established before this input.
-pub(super) enum CondWordInput {
-    Observed(u32),
-    Representative(u32),
-}
-
-impl CondWordInput {
-    #[inline(always)]
-    fn word(&self) -> u32 {
-        match *self {
-            Self::Observed(word) | Self::Representative(word) => word,
-        }
-    }
+fn cond_word_class(word: u32) -> &'static str {
+    if word == 0 { "zero" } else { "nonzero" }
 }
 
 pub(super) struct CondWord;
 impl Decision for CondWord {
-    type Operand = CondWordInput;
+    type Operand = u32;
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.5e1b69cf6803.1", OPERANDS);
     const FACTS: &'static str = "mapped and proved COND_EXEC dword";
 
-    fn input_shape(input: &CondWordInput) -> (&'static str, &'static str, Provenance) {
-        let class = if input.word() == 0 { "zero" } else { "nonzero" };
-        let (scenario, preserved) = match input {
-            CondWordInput::Observed(_) => {
-                ("cond_word", "command dwords, host address and read proof")
-            }
-            CondWordInput::Representative(_) => (
-                "cond_word_if_readable",
-                "command dwords and address; real predicate bytes remain unresolved",
-            ),
-        };
+    fn input_shape(&word: &u32) -> (&'static str, &'static str, Provenance) {
+        let class = cond_word_class(word);
         (
-            scenario,
+            "cond_word",
             class,
             Provenance::Varied {
                 domain: "every u32 value of the COND_EXEC predicate word",
                 representative: class,
-                preserved,
+                preserved: "command dwords, host address and read proof",
             },
         )
     }
 
     #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        input: CondWordInput,
-    ) -> bool {
-        if input.word() == 0 {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_word.zero",
-                true
-            )
+    fn decide<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32) -> bool {
+        if word == 0 {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_word.zero", true)
         } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_word.nonzero",
-                false
-            )
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_word.nonzero", false)
         }
     }
 }
@@ -1818,7 +1737,7 @@ impl Decision for ShortDraw {
 pub(super) struct NestedEmptyReturn;
 impl Decision for NestedEmptyReturn {
     type Operand = ();
-    type Output = ();
+    type Output = bool;
     const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.1", REACHED);
     const FACTS: &'static str = "INDIRECT_BUFFER or AGC BRANCH empty nested target";
 
@@ -1831,7 +1750,7 @@ impl Decision for NestedEmptyReturn {
             P,
             evaluation,
             "translation.reader.packet.nested_empty_return.taken",
-            ()
+            false
         )
     }
 }
@@ -1839,7 +1758,7 @@ impl Decision for NestedEmptyReturn {
 pub(super) struct NestedDepthReturn;
 impl Decision for NestedDepthReturn {
     type Operand = ();
-    type Output = ();
+    type Output = bool;
     const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.2", REACHED);
     const FACTS: &'static str = "native nested-buffer depth refusal";
 
@@ -1852,7 +1771,7 @@ impl Decision for NestedDepthReturn {
             P,
             evaluation,
             "translation.reader.packet.nested_depth_return.taken",
-            ()
+            false
         )
     }
 }
@@ -2071,92 +1990,39 @@ impl Decision for CondMappedRead {
 const COND_READ_PROOF: &str = "cond_exec_word_cpu_read_proved";
 const SHORT_HOOK_PROOF: &str = "replay_queue_installs_reader_hook";
 
-pub(super) enum CondProof {
-    Observed(bool),
-    Supplied,
-}
-
-impl CondProof {
-    #[inline(always)]
-    fn available(&self) -> bool {
-        match *self {
-            Self::Observed(result) => result,
-            Self::Supplied => true,
-        }
-    }
-
-    fn evidence(&self) -> (&'static str, &'static str, Provenance) {
-        match self {
-            Self::Observed(_) => (
-                "recorded_packet",
-                "command_inputs",
-                Provenance::Exact {
-                    facts: "native host result for the mapped predicate address",
-                },
-            ),
-            Self::Supplied => (
-                "cond_read_proof_supplied",
-                "mapped_address",
-                Provenance::Premise {
-                    missing: COND_READ_PROOF,
-                    preserved: "mapped address, COND_EXEC layout and exec_count; predicate bytes unresolved",
-                },
-            ),
-        }
-    }
-}
-
 pub(super) struct CondVisible;
 impl Decision for CondVisible {
-    type Operand = CondProof;
+    type Operand = bool;
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.9e0703000fcb.1", OPERANDS);
-    const FACTS: &'static str = "native COND_EXEC operand visibility";
-
-    fn input_shape(input: &CondProof) -> (&'static str, &'static str, Provenance) {
-        input.evidence()
-    }
+    const FACTS: &'static str = "native host result for the mapped COND_EXEC word";
 
     #[inline(always)]
-    fn decide<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, input: CondProof) -> bool {
-        if input.available() {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_visible.readable",
-                true
-            )
+    fn decide<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, visible: bool) -> bool {
+        if visible {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.readable", true)
         } else {
-            false
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.unproved", false)
         }
     }
 }
 
 pub(super) struct CondProofStop;
 impl Decision for CondProofStop {
-    type Operand = CondProof;
+    type Operand = bool;
     type Output = Option<Flow>;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.7dc54e1c2b6b.1", REACHED);
     const FACTS: &'static str = "native COND_EXEC operand visibility used at stop decision";
 
-    fn input_shape(input: &CondProof) -> (&'static str, &'static str, Provenance) {
-        input.evidence()
-    }
-
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        input: CondProof,
+        visible: bool,
     ) -> Option<Flow> {
-        if input.available() {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_proof_stop.continue",
-                None
-            )
+        if visible {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_proof_stop.continue", None)
         } else {
-            Some(Flow::Stop)
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_proof_stop.stop", Some(Flow::Stop))
         }
     }
 }

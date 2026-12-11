@@ -184,6 +184,8 @@ pub struct WitnessBatch {
     next: u64,
     evaluations: Vec<CommittedEvaluation>,
     events: Vec<DecisiveWitness>,
+    scratch_evaluations: Vec<CommittedEvaluation>,
+    scratch_events: Vec<DecisiveWitness>,
 }
 
 impl WitnessBatch {
@@ -192,6 +194,47 @@ impl WitnessBatch {
             let evaluation = &self.evaluations[event.evaluation];
             (event, evaluation.sequence, &evaluation.input)
         })
+    }
+
+    /// Lend empty storage to a producer that must run without holding the
+    /// collector lock. Its evaluations retain the inputs supplied at entry.
+    pub fn take_scratch(&mut self) -> Self {
+        Self {
+            evaluations: std::mem::take(&mut self.scratch_evaluations),
+            events: std::mem::take(&mut self.scratch_events),
+            ..Self::default()
+        }
+    }
+
+    /// Publish committed local evaluations in order. The mutable borrow of
+    /// the scratch batch guarantees no evaluation is still pending.
+    pub fn append_scratch(&mut self, scratch: &mut Self) {
+        let sequence = self.next;
+        self.next = sequence
+            .checked_add(std::mem::take(&mut scratch.next))
+            .expect("seal evaluation sequence exhausted");
+        let evaluation_base = self.evaluations.len();
+        let event_base = self.events.len();
+        self.evaluations.extend(scratch.evaluations.drain(..).map(|mut record| {
+            record.sequence += sequence;
+            record.events = record.events.start + event_base..record.events.end + event_base;
+            record
+        }));
+        self.events.extend(scratch.events.drain(..).map(|mut event| {
+            event.evaluation += evaluation_base;
+            event.origin = event.origin.map(|origin| origin + sequence);
+            event
+        }));
+    }
+
+    pub fn return_scratch(&mut self, mut scratch: Self) {
+        self.append_scratch(&mut scratch);
+        if scratch.evaluations.capacity() > self.scratch_evaluations.capacity() {
+            self.scratch_evaluations = scratch.evaluations;
+        }
+        if scratch.events.capacity() > self.scratch_events.capacity() {
+            self.scratch_events = scratch.events;
+        }
     }
 }
 

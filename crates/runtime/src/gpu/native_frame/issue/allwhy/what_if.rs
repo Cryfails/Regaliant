@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod wifrange;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -90,6 +91,7 @@ pub(crate) enum Rule {
     FillZero,
     FillAlignment,
     CpRecord,
+    Range(wifrange::RangeRule),
 }
 
 impl Rule {
@@ -127,6 +129,7 @@ impl Rule {
             Self::FillZero => ("cp.fill.zero", "-", "VUID-vkCmdFillBuffer-size-00026; issue.VkRecorder::cp_fill"),
             Self::FillAlignment => ("cp.fill.alignment", CP_UNALIGNED, "VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028"),
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
+            Self::Range(rule) => rule.metadata(),
         }
     }
 }
@@ -140,6 +143,11 @@ pub(crate) enum Outcome {
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
+    /// A closed passing interval inside a source-defined unsigned domain.
+    UnsignedWindow { lo: u64, hi: u64, max: u64 },
+    U32EdgeWindows { low_end: u32, high_start: u32 },
+    /// A nontrivial exact partition of a joint encoded domain.
+    Relation { domain: &'static str, passes_if: &'static str },
     /// All encoded values in a small field, with one pass bit per value.
     Finite { encodings: u8, pass_bits: u64 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
@@ -167,6 +175,7 @@ struct Check {
     value: Option<u64>,
     reason: Option<&'static str>,
     guard: Option<&'static str>,
+    site: Option<wifrange::Site>,
     blockers: Vec<Blocker>,
 }
 
@@ -249,7 +258,7 @@ impl Scope {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
                         rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass },
-                        value: Some(u64::from(word)), reason: None, guard: None,
+                        value: Some(u64::from(word)), reason: None, guard: None, site: None,
                         blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
@@ -299,7 +308,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: None, blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: None, site: None, blockers: Vec::new() });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -352,12 +361,12 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: None, blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: None, site: None, blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: None, blockers: Vec::new(),
+                value: start.map(u64::from), reason: None, guard: None, site: None, blockers: Vec::new(),
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -369,7 +378,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: None, blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: None, site: None, blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -396,7 +405,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: None, blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: None, site: None, blockers: sources });
         }
     }
 
@@ -466,6 +475,11 @@ impl Scope {
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
+                }
+                if let Some(site) = check.site {
+                    if !site.stage.is_empty() { let _ = write!(text, " stage={}", site.stage); }
+                    if let Some(resource) = site.resource { let _ = write!(text, " slot={resource}"); }
+                    if let Some(row) = site.row { let _ = write!(text, " row={row}"); }
                 }
                 if let Some(guard) = check.guard {
                     let _ = write!(text, " applicability={guard}");
@@ -591,6 +605,15 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let result = if min > pass_through { "FAILS-FOR-ALL" } else if max <= pass_through { "PASSES-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={result} domain=u32&(mask={known_mask:#x},value={known_value:#x}) pass_if=word<={pass_through} min={min} max={max} coverage=encoded_domain reason={reason}")
         }
+        Outcome::UnsignedWindow { lo, hi, max } => {
+            let hi = hi.min(max);
+            let result = if lo > hi { "FAILS-FOR-ALL" } else if lo == 0 && hi == max { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=0..={max} pass_if={lo}<=value<={hi} fail_if=value<{lo}|value>{hi} coverage=exact_partition reason={reason}")
+        }
+        Outcome::U32EdgeWindows { low_end, high_start } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=0..={low_end}|{high_start}..=4294967295 fail={}..={} coverage=exact_partition reason={reason}", low_end + 1, high_start - 1),
+        Outcome::Relation { domain, passes_if } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain={domain:?} pass_if={passes_if:?} fail_if=NOT({passes_if:?}) coverage=exact_partition reason={reason}"),
         Outcome::Finite { encodings, pass_bits } => {
             let all = bit_set(encodings);
             let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == all { "PASSES-FOR-ALL" } else { "DEPENDS" };
@@ -617,6 +640,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Interval { pass_through } if pass_through != u32::MAX => Some(4),
         Outcome::MaskedInterval { pass_through, known_mask, known_value } if known_value | !known_mask > pass_through =>
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
+        Outcome::UnsignedWindow { lo, hi, max } if lo > hi.min(max) => Some(if conditional { 2 } else { 1 }),
+        Outcome::UnsignedWindow { lo, hi, max } if lo != 0 || hi < max => Some(4),
+        Outcome::U32EdgeWindows { .. } | Outcome::Relation { .. } => Some(4),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),

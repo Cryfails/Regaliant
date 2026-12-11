@@ -2799,7 +2799,7 @@ mod seam_consumer {
         let user = [entries as u32, (entries >> 32) as u32];
         let stale = crate::gpu::native_frame::issue::arena::RangeSet::default();
         let usable = |t: &Rig| -> Vec<bool> {
-            let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+            let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
             let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan);
             let source = table_source(&guest, &plan, 1, &bindings, &user, 0, &mut ()).unwrap();
             match read_table(&guest, source, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
@@ -3219,7 +3219,7 @@ mod seam_consumer {
             }
             let user = [TABLE as u32, (TABLE >> 32) as u32, resource_bytes, 3 << 28];
             let stale = Default::default();
-            let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+            let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
             let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(plan);
             let source = table_source(&guest, plan, table, &bindings, &user, 0, &mut counts);
             let Some(n) = expected else {
@@ -3252,7 +3252,7 @@ mod seam_consumer {
         let user = vsharp(TABLE, 256);
         let mut stale = Default::default();
         super::super::issue::arena::RangeSet::add(&mut stale, TABLE + 8, TABLE + 16);
-        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
         for bounded in [false, true] {
             let code = rdna::decode_program(&table_pointer_through_vsharp_program(bounded)).unwrap();
             let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
@@ -3290,7 +3290,7 @@ mod seam_consumer {
         let addr = TABLE + 64;
         put(&mut arena.bytes, TABLE + 8, &[addr as u32, (addr >> 32) as u32]);
         let stale = Default::default();
-        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
         let user = |oob: u32, alias, len| {
             let mut target = vsharp(TABLE + 32, len);
             target[3] = oob << 28;
@@ -3327,6 +3327,42 @@ mod seam_consumer {
     }
 
     #[test]
+    fn wifrange_table_visits_later_words_and_rows_after_a_strict_refusal() {
+        use allwhy::what_if::wifrange::{Capture, Watch};
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+        let hole = GuestRange { base: TABLE + 24, len: 4 };
+        let arena = memory(vec![(hole, "cpu_write_during_frame".into())]);
+        let stale = Default::default();
+        let plain = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
+        let code = table_program();
+        let mut words = vec![(code[1] & !((0x7f << 16) | 0xff)) | (16 << 16) | 4];
+        words.extend_from_slice(&code[2..]);
+        words[1] += (11 - 3) << 18;
+        words[2] = 16 << 25;
+        let code = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
+        let index = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::ImageTable).unwrap();
+        let user = [TABLE as u32, (TABLE >> 32) as u32, 64, 2 << 28];
+        let bindings = super::super::ranges::RecordedBindings::new(&plan);
+        let table = || table_source(&plain, &plan, index, &bindings, &user, 0, &mut ()).unwrap();
+        let Err(strict) = read_table(&plain, table(), true) else { panic!("unproved table dword should refuse") };
+        assert_eq!(strict.verdict, refusal::DESC_NOT_PROVEN);
+        let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+        let mut frame = CollectWithWhatIf::start(&totals, 0);
+        {
+            let capture = Capture::new(at(), CollectWithWhatIf::what_if(&mut frame), 1);
+            (&capture).stage("compute");
+            let shadow = super::super::guest::GuestReader::<true, _> {
+                arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: &capture,
+            };
+            let Err(observed) = read_table(&shadow, table(), true) else { panic!("shadow keeps the first refusal") };
+            assert_eq!((observed.verdict, observed.addr), (strict.verdict, strict.addr));
+        }
+        let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+        assert!(report.lines().any(|line| line.starts_with("check=table.read.word part=7 ") && line.ends_with("stage=compute row=1")), "{report}");
+    }
+
+    #[test]
     fn a_table_through_a_v_sharp_uses_the_scalar_record_count_and_stride() {
         // Direct S_BUFFER_LOAD_DWORDX8 through s[0:3]. s4 is dynamically
         // aligned in s16 without changing either resource's words.
@@ -3341,7 +3377,7 @@ mod seam_consumer {
         let table = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::ImageTable).unwrap();
         let arena = memory(vec![]);
         let stale = Default::default();
-        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
         let mut counts = TableExtentCounts::default();
         for oob in 0..4 {
             for (stride, records) in [(0, 2048), (32, 64), (16, 128)] {
@@ -3978,20 +4014,27 @@ mod seam_consumer {
                 let packet = DispatchPacket { predicated: writer && self.cascade, ..direct_packet([1, 1, 1], 0) };
                 let program = if writer { hash_of(&WRITER) } else { hash_of(&READER) };
                 let at = At { queue: if writer { 0 } else { 1 }, seq, packet: MEM + 4 * seq, ..at() };
+                let regs = regs_for(code, table);
                 t.unrun.cmd = at.cmd();
                 let start = t.holes.0.len();
                 let verdict = if D::ENABLED {
+                    use allwhy::what_if::{Policy, wifrange::Capture};
+                    if <D::WhatIf as Policy>::ENABLED {
+                        let capture = Capture::new(at, D::what_if(&mut frame), seq);
+                        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+                        t.c.what_if_binding_ranges(&at, &packet, program, &regs, &mut cx, &capture);
+                    }
                     let frame = D::collecting(&mut frame);
                     frame.update_writes(&t.unrun.log);
                     let evidence = frame.start(at, opcode);
                     let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
-                    let v = t.c.dispatch_observed(&at, &packet, program, &regs_for(code, table), &mut cx, evidence);
+                    let v = t.c.dispatch_observed(&at, &packet, program, &regs, &mut cx, evidence);
                     let newly_named = &t.holes.0[start..];
                     evidence.actual_holes(at, newly_named);
                     frame.finish(at, opcode, v, first_hole(newly_named, at, v), t.unrun.taint.is_tainted(at.cmd()), false);
                     v
                 } else {
-                    t.dispatch_at(&at, &packet, program, &regs_for(code, table))
+                    t.dispatch_at(&at, &packet, program, &regs)
                 };
                 tally.note_taint(verdict, t.unrun.taint.is_tainted(at.cmd()));
                 verdicts.push(verdict);
@@ -4001,6 +4044,10 @@ mod seam_consumer {
             }
             let report = D::finish(frame, &mut totals);
             assert_eq!(report.is_some(), D::ENABLED);
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                let report = report.as_deref().unwrap();
+                assert!(report.contains("rule=descriptor.vsharp.type"), "{report}");
+            }
             if let Some(report) = report.filter(|_| self.cascade) {
                 assert!(report.contains(&format!("strict:{:?}", refusal::STORE_MISS)), "{report}");
                 assert!(report.contains(&format!("root:{:?}", refusal::PREDICATION_UNPROVEN)), "{report}");

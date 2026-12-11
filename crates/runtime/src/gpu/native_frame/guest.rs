@@ -5,6 +5,7 @@
 use super::compute::{GuestRange, Verdict, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
+use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
 use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
 use crate::gpu::desc::Vsharp;
 use rdna::analysis::{Prov, Ptr};
@@ -13,8 +14,20 @@ use rdna::analysis::{Prov, Ptr};
 /// defines Num_records in units of stride, or bytes at stride zero. Scalar loads ignore the low two
 /// address bits and do not support a swizzled layout. This is the resource's declared span.
 pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
+    scalar_vsharp_range_with(v, ())
+}
+
+pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result<GuestRange, Why> {
+    let swizzled = || super::fmtbuf::swizzled(v);
+    if W::ENABLED {
+        super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
+        watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
+        let range = super::ranges::scalar_span(v);
+        watch.exact(R::ScalarSpan, true, Some(range.len));
+        super::ranges::observe_guest_range(Some(range.base), Some(range.len), watch);
+    }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    if super::fmtbuf::swizzled(v) {
+    if swizzled() {
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
     let range = super::ranges::scalar_span(v);
@@ -97,12 +110,22 @@ pub(super) fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
     rdna::kernels::pointer_decode(value).ok_or_else(|| Why::at(refusal::POINTER_HIGH_BITS, value))
 }
 
+pub(super) fn pointer_upper_outcome(high: Option<u32>) -> Outcome {
+    use rdna::kernels::{POINTER_ADDR_BITS, POINTER_CANONICAL_HIGH};
+    // Only the high dword can supply bits 63:47. The strict decoder's two
+    // accepted forms therefore give two inclusive intervals over the high word.
+    high.map_or(Outcome::U32EdgeWindows {
+        low_end: (1 << (POINTER_ADDR_BITS - 32)) - 1,
+        high_start: ((POINTER_CANONICAL_HIGH << 1 | 1) << (POINTER_ADDR_BITS - 33)) as u32,
+    }, |word| Outcome::Exact(pointer_form(u64::from(word) << 32).is_ok()))
+}
+
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
 /// the frame wrote is the device's, not the CPU's: `word` refuses it by name and reads nothing, and a descriptor or scalar
 /// load that stands on one is followed on the device (`chain`, `resolve.rs`).
 pub(super) type Guest<'a> = GuestReader<'a, false>;
 
-pub(super) struct GuestReader<'a, const OBSERVE: bool> {
+pub(super) struct GuestReader<'a, const OBSERVE: bool, W: Watch = ()> {
     pub(super) arena: &'a dyn Arena,
     /// What dispatches wrote this frame (the CPU view has not been given it).
     pub(super) stale: &'a RangeSet,
@@ -121,6 +144,7 @@ pub(super) struct GuestReader<'a, const OBSERVE: bool> {
     /// stands and noted here (address, the name it would have been refused by) instead of being refused. A word a
     /// shader of the frame wrote is still not read (`desc_gpu_written_load`): the device resolves it.
     pub(super) lax: Option<&'a std::cell::RefCell<Vec<(u64, &'static str)>>>,
+    pub(super) watch: W,
 }
 
 /// A 32-bit value as the CPU knows it, or the chain of pointers the device follows to it from the first word a shader wrote.
@@ -258,12 +282,26 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
     at >= r.base + r.len
 }
 
-impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
-    fn pointer(value: u64) -> Result<u64, Why> {
-        if OBSERVE {
+impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
+    fn pointer(&self, value: u64) -> Result<u64, Why> {
+        let result = if OBSERVE {
             pointer_form(value).map(|(address, _)| address)
         } else {
             pointer_address(value)
+        };
+        if W::ENABLED {
+            self.watch.exact(R::PointerForm, result.is_ok(), Some(value));
+        }
+        result
+    }
+
+    #[inline(always)]
+    pub(super) fn word_result(&self, rule: R, part: u8, result: &Result<u32, Why>) {
+        if W::ENABLED {
+            match result {
+                Ok(value) => self.watch.record(rule, part, Outcome::Exact(true), Some(u64::from(*value)), None),
+                Err(why) => self.watch.record(rule, part, Outcome::Exact(false), why.addr, Some(why.verdict)),
+            }
         }
     }
 
@@ -286,7 +324,11 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     /// A word a skipped command may have written is not the save's (and not a copy's destination, whose source it may have changed).
     fn unrun_check(&self, addr: u64) -> Result<(), Why> {
         let r = GuestRange { base: addr, len: 4 };
-        if self.log.is_none() && self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
+        let blocked = self.log.is_none() && self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) });
+        if W::ENABLED {
+            self.watch.writer(blocked, r, self.unrun, self.blanket);
+        }
+        if blocked {
             match self.lax {
                 Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
                 None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
@@ -296,7 +338,9 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     }
 
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
-        self.word_via(addr, 0)
+        let result = self.word_via(addr, 0);
+        self.word_result(R::GuestWord, 0, &result);
+        result
     }
 
     /// `word`, through at most `FORWARD_DEPTH` copies: a copy of a copy is the word its first source holds.
@@ -304,20 +348,44 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
         let r = GuestRange { base: addr, len: 4 };
         // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there, unless a proven
         // copy made it from memory the walk holds (`copyproof.rs`): then it is the word the copy read.
-        if self.gpu_written_raw(addr, 4) {
+        let device = self.gpu_written_raw(addr, 4);
+        if W::ENABLED {
+            self.watch.route(R::GuestDevice, device, "device_written");
+        }
+        if device {
             let source = if depth < FORWARD_DEPTH { self.arena.forward_source(addr) } else { None };
+            if W::ENABLED {
+                self.watch.exact(R::GuestCopyDepth, depth < FORWARD_DEPTH, Some(u64::from(depth)));
+                self.watch.exact(R::GuestCopySource, source.is_some(), Some(addr));
+            }
             let Some(source) = source else { return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr)) };
             self.unrun_check(addr)?;
             self.note_read(r);
             return self.word_via(source, depth + 1);
         }
-        self.unrun_check(addr)?;
+        let writer = self.unrun_check(addr);
+        if W::ENABLED && writer.is_err() {
+            // The skipped writer can change the bytes. Only test whether the
+            // existing save supplies contents under the explicit condition
+            // that none of the tracked writers changes this dword.
+            let proved = self.arena.save_hole(r).is_none_or(|kind| rewrote_version(self.arena, self.sub, r, kind).is_some());
+            self.watch.assumed_contents(proved, addr);
+        }
+        writer?;
         let mut version = None;
-        if let Some(kind) = self.arena.save_hole(r) {
+        let hole = self.arena.save_hole(r);
+        if W::ENABLED {
+            self.watch.route(R::GuestSave, hole.is_some(), "saved_word_has_proof_hole");
+        }
+        if let Some(kind) = hole {
             // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
             // that version's when no other hole names it (the kind is checked besides this one: any other one stays
             // a refusal) and the save holds a version of the page for this submission.
             version = rewrote_version(self.arena, self.sub, r, kind);
+            if W::ENABLED {
+                self.watch.exact(R::GuestVersion, version.is_some(), self.sub.map(u64::from));
+                self.watch.exact(R::GuestContents, version.is_some(), Some(addr));
+            }
             if version.is_none() {
                 match self.lax {
                     Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
@@ -325,11 +393,18 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
                 }
             }
         }
+        if W::ENABLED && hole.is_none() {
+            self.watch.exact(R::GuestContents, true, Some(addr));
+        }
         let value = match version {
             Some(w) => w,
             None => {
                 let mut b = [0u8; 4];
-                match self.arena.read(r, &mut b) {
+                let read = self.arena.read(r, &mut b);
+                if W::ENABLED {
+                    self.watch.result(R::GuestRead, &read);
+                }
+                match read {
                     Ok(()) => {}
                     // `--run-all` (stand-in): a word in no saved block (an arena gap: the save holds no byte there) reads as zero,
                     // noted by the hole's name.
@@ -363,21 +438,33 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     /// `s_addc_u32` on the pair, is defined on every bit). To read or fetch through it, use [`Guest::ptr_addr`].
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
         match p {
-            Ptr::User(i) => match (user.get(*i as usize), user.get(*i as usize + 1)) {
-                (Some(&lo), Some(&hi)) => Ok(lo as u64 | (hi as u64) << 32),
-                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
-            },
+            Ptr::User(i) => {
+                let (lo, hi) = (self.user_word(user, *i as usize), self.user_word(user, *i as usize + 1));
+                if W::ENABLED {
+                    self.watch.exact(R::PointerLo, lo.is_some(), Some(u64::from(*i)));
+                    self.watch.exact(R::PointerHi, hi.is_some(), Some(u64::from(*i) + 1));
+                }
+                match (lo, hi) {
+                    (Some(lo), Some(hi)) => Ok(lo as u64 | (hi as u64) << 32),
+                    _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+                }
+            }
             Ptr::Mem(inner, off) => {
                 let at = self.ptr_addr(inner, user, code_base)? + *off as u64;
-                Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
+                self.word_pair(at, false)
             }
             Ptr::Buffer(vsharp, off) => {
                 let range = self.scalar_binding(vsharp, user, code_base)?;
-                let at = Self::pointer_slot(range, *off)?;
-                Ok(u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32)
+                let at = self.pointer_slot(range, *off)?;
+                self.word_pair(at, false)
             }
             Ptr::Pc(o) => Ok(code_base + *o),
         }
+    }
+
+    #[inline(always)]
+    fn user_word(&self, user: &[u32], index: usize) -> Option<u32> {
+        if self.watch.user_proven(index) { user.get(index).copied() } else { None }
     }
 
     /// The address a pointer names, for a read or a fetch through it (a scalar load, a descriptor word in memory, a table's
@@ -387,18 +474,46 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     /// bits (amdgpu's 48-bit sign-extended VA, `pointer_address`); a pair with any other bit of them set (the stride and swizzle fields of a
     /// V# lie in them) is refused by name and never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
     pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
-        Self::pointer(self.ptr(p, user, code_base)?)
+        let raw = self.ptr(p, user, code_base);
+        if W::ENABLED && raw.is_err() {
+            if let Ptr::User(index) = p {
+                let high = self.user_word(user, *index as usize + 1);
+                self.watch.record(R::PointerForm, 0, pointer_upper_outcome(high), high.map(u64::from), None);
+            } else {
+                self.watch.unknown(R::PointerForm, "pointer_value_unproved");
+            }
+        }
+        self.pointer(raw?)
+    }
+
+    fn word_pair(&self, at: u64, address: bool) -> Result<u64, Why> {
+        // Read both addresses in the diagnostic instance. The canonical
+        // instance preserves the original low-word-first short circuit.
+        let low = self.word(at);
+        if W::ENABLED {
+            let high = self.word(at + 4);
+            self.word_result(R::PointerLo, 0, &low);
+            self.word_result(R::PointerHi, 1, &high);
+            if address && (low.is_err() || high.is_err()) {
+                let high_word = high.as_ref().ok().copied();
+                self.watch.record(R::PointerForm, 0, pointer_upper_outcome(high_word), high_word.map(u64::from), None);
+            }
+            return Ok(u64::from(low?) | u64::from(high?) << 32);
+        }
+        Ok(u64::from(low?) | u64::from(self.word(at + 4)?) << 32)
     }
 
     pub(super) fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
-        match p {
-            Prov::User(i) => user.get(*i as usize).copied().ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
+        let result = (|| match p {
+            Prov::User(i) => self.user_word(user, *i as usize).ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
             Prov::Const(c) => Ok(*c),
             Prov::Mem(ptr, off) => self.word(self.ptr_addr(ptr, user, code_base)? + *off as u64),
             Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
-        }
+        })();
+        self.word_result(R::ProvWord, 0, &result);
+        result
     }
 
     /// `ptr`, or the chain the device follows to it when a pointer on the way is a word a shader of the frame wrote. The known
@@ -409,10 +524,14 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
             Ptr::Mem(inner, off) => match self.chain_ptr(inner, user, code_base)? {
                 Addr::Known(a) => {
                     let at = a + *off as u64;
-                    if self.gpu_written(at, 8) {
+                    let device = self.gpu_written(at, 8);
+                    if W::ENABLED {
+                        self.watch.route(R::PointerDevice, device, "device_written_pair");
+                    }
+                    if device {
                         return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
                     }
-                    Self::pointer(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32).map(Addr::Known)
+                    self.pointer(self.word_pair(at, true)?).map(Addr::Known)
                 }
                 Addr::Gpu(mut c) => {
                     c.ops.push(Op::Deref64(*off));
@@ -428,27 +547,45 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
 
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
-        scalar_vsharp_range(&self.binding_vsharp(words, user, code_base)?)
+        scalar_vsharp_range_with(&self.binding_vsharp(words, user, code_base)?, self.watch)
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
-        for (word, prov) in raw.iter_mut().zip(words) {
-            match self.chain_prov(prov, user, code_base)? {
-                Val::Known(value) => *word = value,
-                Val::Gpu(chain) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
+        let mut first = None;
+        for (i, (word, prov)) in raw.iter_mut().zip(words).enumerate() {
+            let result = self.chain_prov(prov, user, code_base).and_then(|value| match value {
+                Val::Known(value) => Ok(value),
+                Val::Gpu(chain) => Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
+            });
+            self.word_result(R::VsharpWord, i as u8, &result);
+            match result {
+                Ok(value) => *word = value,
+                Err(why) if !W::ENABLED => return Err(why),
+                Err(why) => { first.get_or_insert(why); }
             }
         }
+        if let Some(why) = first {
+            return Err(why);
+        }
         let v = Vsharp::decode(&raw);
-        if before != self.lax.map(|l| l.borrow().len()) {
+        let untouched = before == self.lax.map(|l| l.borrow().len());
+        if W::ENABLED {
+            self.watch.exact(R::VsharpUntainted, untouched, Some(v.base));
+        }
+        if !untouched {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
         }
         Ok(v)
     }
 
-    fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
+    fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
         let at = range.base + u64::from(off);
+        if W::ENABLED {
+            self.watch.exact(R::PointerAligned, off & 3 == 0, Some(u64::from(off)));
+            self.watch.exact(R::PointerFits, u64::from(off) + 8 <= range.len, Some(range.len));
+        }
         if off & 3 != 0 || u64::from(off) + 8 > range.len {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
         }
@@ -456,11 +593,18 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     }
 
     pub(super) fn pointer_in_binding(&self, range: GuestRange, off: u32) -> Result<Addr, Why> {
-        let at = Self::pointer_slot(range, off)?;
-        if self.gpu_written(at, 8) {
+        let at = self.pointer_slot(range, off)?;
+        let device = self.gpu_written(at, 8);
+        if W::ENABLED {
+            self.watch.route(R::PointerDevice, device, "device_written_slot");
+        }
+        if device {
             Ok(Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] }))
         } else {
-            let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
+            let raw = self.word_pair(at, true)?;
+            if W::ENABLED {
+                return self.pointer(raw).map(Addr::Known);
+            }
             Ok(Addr::Known(pointer_address(raw)?))
         }
     }
@@ -468,7 +612,11 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image
     /// table's entries, read by the CPU where it holds them and by the device where it does not.
     pub(super) fn word_src(&self, addr: u64) -> Result<Src, Why> {
-        if self.gpu_written(addr, 4) {
+        let device = self.gpu_written(addr, 4);
+        if W::ENABLED {
+            self.watch.route(R::GuestDevice, device, "device_word_chain");
+        }
+        if device {
             return Ok(Src::Chain(Chain { base: addr, ops: vec![Op::Deref32(0)] }));
         }
         self.word(addr).map(Src::Known)
@@ -478,22 +626,35 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
     /// the address (known, or the chain the device follows to the pointer) and the bias to add to it: the words are the
     /// halves of `ptr + bias`, or the dword pair stored at `off` from `ptr`, or both known. Any other form is not resolved.
     pub(super) fn pair_addr(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32), Why> {
-        match d {
+        let result = (|| match d {
             [Prov::PtrLo(p0, b0), Prov::PtrHi(p1, b1)] if p0 == p1 && b0 == b1 => Ok((self.chain_ptr(p0, user, code_base)?, *b0)),
             [Prov::Mem(p0, o0), Prov::Mem(p1, o1)] if p0 == p1 && *o1 == o0.wrapping_add(4) => {
                 Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
             }
-            [lo, hi] => match (self.chain_prov(lo, user, code_base)?, self.chain_prov(hi, user, code_base)?) {
-                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(Self::pointer(u64::from(l) | u64::from(h) << 32)?), 0)),
-                _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
-            },
+            [lo, hi] => {
+                let l = self.chain_prov(lo, user, code_base);
+                let (l, h) = if W::ENABLED {
+                    let h = self.chain_prov(hi, user, code_base);
+                    (l?, h?)
+                } else {
+                    (l?, self.chain_prov(hi, user, code_base)?)
+                };
+                match (l, h) {
+                    (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(self.pointer(u64::from(l) | u64::from(h) << 32)?), 0)),
+                    _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+                }
+            }
             _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
+        })();
+        if W::ENABLED {
+            self.watch.exact(R::PointerPair, d.len() == 2, Some(d.len() as u64));
         }
+        result
     }
 
     /// `prov`, or the chain the device follows to the value (see `chain_ptr`).
     pub(super) fn chain_prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<Val, Why> {
-        match p {
+        let result = (|| match p {
             Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..) => self.prov(p, user, code_base).map(Val::Known),
             Prov::Mem(ptr, off) => match self.chain_ptr(ptr, user, code_base)? {
                 Addr::Known(a) => {
@@ -522,7 +683,15 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
                     Val::Gpu(c)
                 }
             }),
+        })();
+        if W::ENABLED && !matches!(p, Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..)) {
+            match &result {
+                Ok(Val::Known(word)) => self.watch.exact(R::ProvWord, true, Some(u64::from(*word))),
+                Ok(Val::Gpu(chain)) => self.watch.record(R::ProvWord, 0, Outcome::Unresolved("device_word_unobserved"), Some(chain.base), None),
+                Err(why) => self.watch.record(R::ProvAddress, 0, Outcome::Unresolved(why.verdict), why.addr, None),
+            }
         }
+        result
     }
 }
 
@@ -553,7 +722,7 @@ mod tests {
     }
 
     fn guest<'a>(arena: &'a dyn Arena, stale: &'a RangeSet) -> Guest<'a> {
-        Guest { arena, stale, unrun: None, blanket: false, log: None, sub: None, lax: None }
+        Guest { arena, stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () }
     }
 
     /// The words of a V# (base `base`, stride `stride`, `hi` the word 1 bits 31:30: CACHE_SWIZZLE and SWIZZLE_ENABLE).

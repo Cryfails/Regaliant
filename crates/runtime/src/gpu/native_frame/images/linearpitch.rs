@@ -70,7 +70,11 @@ pub mod name {
 
 /// Whether w4 bit 13 of these T# words is PITCH_MSB: a linear (w3 bits 24:20 = 0) 2D (w3 bits 31:28 = 9) T#.
 pub(super) fn reads_pitch_msb(words: &[u32; 8]) -> bool {
-    (words[3] >> 20) & 0x1f == 0 && words[3] >> 28 == 9
+    reads_pitch_msb_word(words[3])
+}
+
+pub(super) fn reads_pitch_msb_word(word3: u32) -> bool {
+    (word3 >> 20) & 0x1f == 0 && word3 >> 28 == 9
 }
 
 /// The row pitch in elements of a linear 2D T# (see the module text), or None where this rule gives none (not a linear 2D T#, or a

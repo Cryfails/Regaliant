@@ -869,14 +869,15 @@ pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &
 }
 
 /// The device's facts for `table_gate_of`, read once.
+static TABLE_FACTS: OnceLock<TableFacts> = OnceLock::new();
+
 fn table_facts() -> TableFacts {
     // A unit test with no device (the gate itself is tested over every value by `table_gate_of`).
     #[cfg(test)]
     if crate::gpu::vk::try_ctx().is_none() {
         return TableFacts { nonuniform_sampled: true, update_after_bind_sampled: true, max_sampled: u32::MAX, max_samplers: u32::MAX };
     }
-    static FACTS: OnceLock<TableFacts> = OnceLock::new();
-    *FACTS.get_or_init(|| {
+    *TABLE_FACTS.get_or_init(|| {
         let c = ctx();
         let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
         {
@@ -890,6 +891,14 @@ fn table_facts() -> TableFacts {
             max_samplers: p12.max_descriptor_set_update_after_bind_samplers,
         }
     })
+}
+
+pub(super) fn observe_table_gate(entries: u64) -> Option<Result<(), &'static str>> {
+    #[cfg(test)]
+    if crate::gpu::vk::try_ctx().is_none() {
+        return Some(table_gate_of(&table_facts(), entries, 0));
+    }
+    TABLE_FACTS.get().map(|offer| table_gate_of(offer, entries, 0))
 }
 
 /// The gate of a command that has an image table of `entries` sampled images, by the device's own facts. Once per command; it reads

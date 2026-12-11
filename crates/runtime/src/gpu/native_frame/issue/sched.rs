@@ -952,7 +952,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
                 super::super::draw::what_if_packet(at, c, D::what_if(&mut w.allwhy));
             }
-            let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
+            let verdict = w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
+                    draw.what_if_binding_ranges(&at, c, cx, &capture);
+                }
+                draw.draw_observed(&at, c, cx, &mut evidence)
+            });
             let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);
@@ -1061,6 +1067,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                     *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
                     dispatch.what_if_group_limits(), D::what_if(collected),
                 );
+                let capture = super::allwhy::what_if::wifrange::Capture::new(*at, D::what_if(collected), cx.io.rec.write_epoch());
+                dispatch.what_if_binding_ranges(at, d, program, regs, cx, &capture);
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.
@@ -1153,6 +1161,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
 }
 
 fn finish_early_dispatch<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, at: At, why: &'static str, missing: &str) {
+    if <D::WhatIf as WhatIfPolicy>::ENABLED {
+        use super::allwhy::what_if::{Outcome, Rule, wifrange::RangeRule};
+        D::what_if(&mut w.allwhy).check(at, Rule::Range(RangeRule::ResourcePlan), 0, Outcome::Unresolved(why), None);
+    }
     let observed = D::collecting(&mut w.allwhy);
     let opcode = observed.opcode(at).unwrap_or(op::DISPATCH_DIRECT);
     observed.start(at, opcode).unevaluated(missing);

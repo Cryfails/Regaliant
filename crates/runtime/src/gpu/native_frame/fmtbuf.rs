@@ -580,6 +580,55 @@ pub fn v_sharp_fields(v: &crate::gpu::desc::Vsharp) -> Result<(), &'static str> 
     }
 }
 
+pub(super) fn observe_vsharp_fields(word: Option<u32>, watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
+    use crate::gpu::desc::{V_TYPE_NOT_BUFFER, V_UNMAPPED_WORD3, V_WORDS_UNMAPPED, Vsharp};
+    // RDNA2 ISA Table 37: TYPE is bits 127:126 and must be zero for a buffer.
+    // The reserved bit mask is shared with Vsharp::unmapped_field.
+    let ty = word.map_or(Outcome::Finite { encodings: 4, pass_bits: 1 }, |word| {
+        Outcome::Exact(Vsharp::type_of_word(word) == 0)
+    });
+    watch.record(R::BufferType, 0, ty, word.map(|w| u64::from(w >> 30)), Some(V_TYPE_NOT_BUFFER));
+    let bits = word.map_or(Outcome::MaskEqual { mask: V_UNMAPPED_WORD3, expected: 0 }, |word| Outcome::Exact(word & V_UNMAPPED_WORD3 == 0));
+    watch.record(R::BufferBits, 0, bits, word.map(|w| u64::from(w & V_UNMAPPED_WORD3)), Some(V_WORDS_UNMAPPED));
+}
+
+pub(super) fn observe_vsharp_format(word: Option<u32>, watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
+    // RDNA2 ISA Tables 37 and 47. Format is seven bits in V#, independent
+    // of the shader's component mask and the Vulkan format feature offer.
+    let mapped = |format| vulkan(format).is_some() && super::images::format_table::guest(format).is_some();
+    if let Some(word) = word {
+        let format = ((word >> 12) & 0x7f) as u16;
+        watch.record(R::BufferFormat, 0, Outcome::Exact(mapped(format)), Some(format.into()), Some(refusal::FORMAT_UNSUPPORTED));
+    } else {
+        for base in [0u16, 64] {
+            let pass_bits = (0..64).filter(|&i| mapped(base + i)).fold(0, |bits, i| bits | (1 << i));
+            // Operand is the base of the encoded-domain block.
+            watch.record(R::BufferFormat, (base / 64) as u8, Outcome::Finite { encodings: 64, pass_bits }, Some(base.into()), Some(refusal::FORMAT_UNSUPPORTED));
+        }
+    }
+}
+
+pub(super) fn observe_vsharp_oob(records: Option<u32>, word: Option<u32>, watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
+    use crate::gpu::desc::Vsharp;
+    // RDNA2 ISA Table 35: OOB_SELECT 1/2 permit unbounded offsets once
+    // NUM_RECORDS is nonzero. This describes the V# itself. A particular
+    // shader may still supply an independent finite range.
+    let select = word.map(|w| ((w >> 28) & 3) as u8);
+    let outcome = match (records, select) {
+        (Some(count), Some(sel)) => Outcome::Exact(Vsharp::isa_byte_extent_bounded(count, sel)),
+        (Some(count), None) => Outcome::Finite { encodings: 4,
+            pass_bits: (0..4).filter(|&sel| Vsharp::isa_byte_extent_bounded(count, sel)).fold(0, |bits, sel| bits | (1 << sel)),
+        },
+        (_, Some(0 | 3)) => Outcome::Exact(true),
+        (None, Some(_)) => Outcome::Interval { pass_through: 0 },
+        (None, None) => Outcome::Relation { domain: "NUM_RECORDS in u32, OOB_SELECT in 0..=3", passes_if: "NUM_RECORDS=0 or OOB_SELECT in {0,3}" },
+    };
+    watch.record(R::BufferOob, 0, outcome, select.map(u64::from), None);
+}
+
 /// How a V#'s texel accesses reach memory (`texel_view`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexelBind {

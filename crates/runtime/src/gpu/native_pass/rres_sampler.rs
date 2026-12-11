@@ -587,10 +587,7 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     census_note(s, &rule_notes(s, caps, uses));
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if name == "disable_cube_wrap" && caps.non_seamless {
-                continue;
-            }
-            if name == "force_degamma" && uses.degamma_view {
+            if permits_flag(name, caps.non_seamless, uses.degamma_view) {
                 continue;
             }
             if word & mask != 0 {
@@ -599,31 +596,14 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
         }
     }
     let addr = |lo: u32, axis: &'static str| -> Result<Addr, SamplerRefusal> {
-        match field(s[0], lo, 3) {
-            0 => Ok(Addr::Repeat),
-            1 => Ok(Addr::Mirror),
-            2 => Ok(Addr::ClampEdge),
-            3 if caps.mirror_once => Ok(Addr::MirrorOnce),
-            6 => Ok(Addr::ClampBorder),
-            _ => refuse(ADDR_MODE, axis),
-        }
+        address_mode(field(s[0], lo, 3), caps.mirror_once).ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
     };
     let addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
-    let border = match field(s[3], 30, 2) {
-        0 => Border::TransparentBlack,
-        1 => Border::OpaqueBlack,
-        2 => Border::OpaqueWhite,
-        _ => return refuse(BORDER_TABLE, "border_color_type"),
-    };
-    let mip = match field(s[2], 26, 2) {
-        0 => Mip::None,
-        1 => Mip::Point,
-        2 => Mip::Linear,
-        _ => return refuse(BITS_UNMAPPED, "mip_filter"),
-    };
+    let Some(border) = border_mode(border_type(s)) else { return refuse(BORDER_TABLE, "border_color_type") };
+    let Some(mip) = mip_mode(field(s[2], 26, 2)) else { return refuse(BITS_UNMAPPED, "mip_filter") };
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     let ratio = field(s[0], 9, 3);
-    if ratio > 4 {
+    if !ratio_valid(ratio) {
         return refuse(BITS_UNMAPPED, "max_aniso_ratio");
     }
     // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 is `aniso_rule`: it never refuses (a named, counted rule).
@@ -635,18 +615,126 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
         (_, Some(k)) => lod_bias_sec_scaled(sec, k),
         (_, None) => return refuse(BITS_UNMAPPED, "lod_bias_sec"),
     };
-    let lod_bias = (((field(s[2], 0, 14) << 18) as i32) >> 18) + sec_bias;
-    if (lod_bias as f32 / 256.0).abs() > caps.max_lod_bias {
+    let lod_bias = primary_bias(s[2]) + sec_bias;
+    if bias_exceeds_offer(lod_bias, caps.max_lod_bias) {
         return refuse(BITS_UNMAPPED, "lod_bias");
     }
     let (min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
-    if mip != Mip::None && max_lod < min_lod {
+    if !lod_order_valid(mip, min_lod, max_lod) {
         return refuse(BITS_UNMAPPED, "max_lod_below_min");
     }
     Ok(SamplerSpec {
         addr, mag_linear: mag & 1 != 0, min_linear: min & 1 != 0, mip, aniso, lod_bias, min_lod, max_lod, border,
         compare, compare_func: field(s[0], 12, 3) as u8, non_seamless_cube: caps.non_seamless && field(s[0], 28, 1) == 1,
     })
+}
+
+fn permits_flag(name: &str, non_seamless: bool, degamma_view: bool) -> bool {
+    (name == "disable_cube_wrap" && non_seamless) || (name == "force_degamma" && degamma_view)
+}
+
+fn address_mode(value: u32, mirror_once: bool) -> Option<Addr> {
+    match value {
+        0 => Some(Addr::Repeat),
+        1 => Some(Addr::Mirror),
+        2 => Some(Addr::ClampEdge),
+        3 if mirror_once => Some(Addr::MirrorOnce),
+        6 => Some(Addr::ClampBorder),
+        _ => None,
+    }
+}
+
+fn border_mode(value: u32) -> Option<Border> {
+    match value {
+        0 => Some(Border::TransparentBlack),
+        1 => Some(Border::OpaqueBlack),
+        2 => Some(Border::OpaqueWhite),
+        _ => None,
+    }
+}
+
+fn mip_mode(value: u32) -> Option<Mip> {
+    match value {
+        0 => Some(Mip::None),
+        1 => Some(Mip::Point),
+        2 => Some(Mip::Linear),
+        _ => None,
+    }
+}
+
+fn ratio_valid(ratio: u32) -> bool { ratio <= 4 }
+
+fn primary_bias(word: u32) -> i32 { ((field(word, 0, 14) << 18) as i32) >> 18 }
+
+fn bias_exceeds_offer(bias: i32, offer: f32) -> bool { (bias as f32 / 256.0).abs() > offer }
+
+fn lod_order_valid(mip: Mip, min: u32, max: u32) -> bool { mip == Mip::None || max >= min }
+
+pub(in crate::gpu) fn observe_native_fields(
+    words: [Option<u32>; 4], uses: Option<SampleUses>,
+    watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
+    // RDNA2 ISA Table 46: CLAMP_X/Y/Z are 3 bits, MAX_ANISO_RATIO is 3,
+    // MIP_FILTER and BORDER_COLOR_TYPE are 2. Vary only the read field.
+    fn encodings(value: Option<u32>, n: u8, accepts: impl Fn(u32) -> bool) -> O {
+        value.map_or_else(|| O::Finite { encodings: n, pass_bits: (0..u32::from(n)).filter(|&v| accepts(v)).fold(0, |bits, v| bits | (1 << v)) },
+            |v| O::Exact(accepts(v)))
+    }
+    let device = crate::gpu::vk::try_ctx();
+    for axis in 0..3 {
+        let clamp = words[0].map(|w| field(w, 3 * axis, 3));
+        let outcome = match device {
+            Some(_) => encodings(clamp, 8, |v| address_mode(v, crate::gpu::vk::mirror_clamp()).is_some()),
+            None => match clamp {
+                Some(v) if v != 3 => O::Exact(address_mode(v, false).is_some()),
+                _ => O::Unresolved("sampler_mirror_clamp_offer_unobserved"),
+            },
+        };
+        watch.record(R::SamplerAddress, axis as u8, outcome, clamp.map(u64::from), Some(ADDR_MODE));
+    }
+    let ratio = words[0].map(|w| field(w, 9, 3));
+    let mip = words[2].map(|w| field(w, 26, 2));
+    let border = words[3].map(|w| field(w, 30, 2));
+    watch.record(R::SamplerRatio, 0, encodings(ratio, 8, ratio_valid), ratio.map(u64::from), Some(BITS_UNMAPPED));
+    watch.record(R::SamplerMip, 0, encodings(mip, 4, |v| mip_mode(v).is_some()), mip.map(u64::from), Some(BITS_UNMAPPED));
+    watch.record(R::SamplerBorder, 0, encodings(border, 4, |v| border_mode(v).is_some()), border.map(u64::from), Some(BORDER_TABLE));
+    for (word, entries) in words.into_iter().zip(UNMAPPED) {
+        for &(mask, name) in entries {
+            let non_seamless = device.map(|_| crate::gpu::vk::non_seamless_cube());
+            let degamma = uses.map(|u| u.degamma_view);
+            let outcome = if word.is_some_and(|word| word & mask == 0) {
+                O::Exact(true)
+            } else if (name == "disable_cube_wrap" && non_seamless.is_none()) || (name == "force_degamma" && degamma.is_none()) {
+                O::Unresolved("sampler_flag_applicability_unproved")
+            } else if permits_flag(name, non_seamless.unwrap_or(false), degamma.unwrap_or(false)) {
+                O::NotApplicable("sampler_flag_has_native_equivalent")
+            } else {
+                word.map_or(O::MaskEqual { mask, expected: 0 }, |_| O::Exact(false))
+            };
+            watch.record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
+        }
+    }
+    match (words[2], device) {
+        (Some(word), Some(device)) => {
+            let sec = ((field(word, 14, 6) << 26) as i32) >> 26;
+            let perf_mod = uses.and_then(|u| u.perf_mod);
+            let extra = if sec == 0 { Some(0) } else { perf_mod.map(|m| lod_bias_sec_scaled(sec, m)) };
+            if let Some(extra) = extra {
+                watch.exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, device.limits.max_sampler_lod_bias), Some(u64::from(word & 0xfffff)));
+            } else {
+                watch.unknown(R::SamplerBias, "sampler_secondary_bias_requires_texture_perf_mod");
+            }
+        }
+        _ => watch.unknown(R::SamplerBias, "sampler_bias_field_or_offer_unproved"),
+    }
+    let lod = match (words[1], mip) {
+        (_, Some(0)) => O::NotApplicable("mip_filter_none"),
+        (Some(word), Some(mip)) => mip_mode(mip).map_or(O::NotApplicable("mip_filter_reserved"), |m| O::Exact(lod_order_valid(m, field(word, 0, 12), field(word, 12, 12)))),
+        _ => O::Unresolved("joint_sampler_mip_and_lod_fields_unproved"),
+    };
+    watch.record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
+    watch.unknown(R::SamplerPair, "sampler_pair_needs_actual_texture_uses");
 }
 
 /// The LOD interval (1/256) the Vulkan sampler of `spec` clamps level selection to (`create_info`'s `minLod` and `maxLod`): the S#

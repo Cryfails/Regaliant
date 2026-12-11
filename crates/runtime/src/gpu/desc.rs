@@ -105,8 +105,10 @@ impl Vsharp {
     /// field in 128-bit V# resource"; Mesa `SQ_BUF_RSRC_WORD3` "must be 0". A nonzero value is the upper half of an image type (a T#)
     /// and no source gives a V# that value a meaning, see `unmapped_field`.
     pub fn descriptor_type(&self) -> u32 {
-        self.raw[3] >> 30
+        Self::type_of_word(self.raw[3])
     }
+
+    pub(crate) fn type_of_word(word: u32) -> u32 { word >> 30 }
 
     /// The first field of the V# that is not a buffer's or that no source defines: its refusal name (a `buffer_*` name of
     /// `native_frame::fmtbuf::refusal`), None for a V# whose every nonzero bit is a listed field. Two rules, both from the ISA's own
@@ -153,13 +155,11 @@ impl Vsharp {
     /// out of range for every access under every select (0 and 1: index >= 0; 2: the check itself; 3: offset + payload > 0).
     /// The resolver kernel (`rdna::kernels::desc_resolve`) and `resolve::buffer_record` are the same rule.
     pub fn isa_bytes(&self) -> Option<u64> {
-        if self.num_records == 0 {
-            return Some(0);
-        }
-        if self.oob_select == 1 || self.oob_select == 2 {
-            return None;
-        }
-        Some(self.extent())
+        Self::isa_byte_extent_bounded(self.num_records, self.oob_select).then(|| self.extent())
+    }
+
+    pub(crate) fn isa_byte_extent_bounded(records: u32, select: u8) -> bool {
+        records == 0 || !matches!(select, 1 | 2)
     }
 
     /// Whether the V# does not check the byte offset of an access although it holds records: RDNA2 ISA 8.1, Table 35, OOB_SELECT 1

@@ -2379,6 +2379,10 @@ pub trait DrawConsumer {
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
     }
+    fn what_if_binding_ranges(&self, _at: &At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, capture: &super::allwhy::what_if::wifrange::Capture<'_>) {
+        use super::allwhy::what_if::wifrange::{RangeRule, Watch};
+        capture.unknown(RangeRule::ResourcePlan, "draw_binding_visitor_unavailable");
+    }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]
     fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
@@ -2403,6 +2407,10 @@ pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)
+    }
+    fn what_if_binding_ranges(&mut self, _at: &At, _d: &DispatchPacket, _program: u64, _regs: &Regs, _cx: &mut Ctx<'_>, capture: &super::allwhy::what_if::wifrange::Capture<'_>) {
+        use super::allwhy::what_if::wifrange::{RangeRule, Watch};
+        capture.unknown(RangeRule::ResourcePlan, "dispatch_binding_visitor_unavailable");
     }
     /// A dispatch the reader's book skipped before this consumer (its program is not identified, or its packet is
     /// short): `addr` is the program's address, `why` the book's name. The consumer notes what it may have written;

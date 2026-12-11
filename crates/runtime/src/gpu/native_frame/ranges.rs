@@ -1,5 +1,6 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
 use super::compute::GuestRange;
 use super::draw::refusal;
 use super::guest::{Addr, GuestReader, Why};
@@ -11,10 +12,29 @@ use std::collections::HashMap;
 pub(super) const GUEST_END: u64 = 1 << 48;
 
 pub(super) fn guest_range(base: u64, len: u64) -> Result<GuestRange, &'static str> {
-    if base >= GUEST_END || len > GUEST_END - base {
+    if !guest_base_fits(base) || !guest_length_fits(base, len) {
         return Err("buffer_range_out_of_address_space");
     }
     Ok(GuestRange { base, len })
+}
+
+fn guest_base_fits(base: u64) -> bool { base < GUEST_END }
+
+fn guest_length_fits(base: u64, len: u64) -> bool { len <= GUEST_END - base }
+
+pub(super) fn observe_guest_range(base: Option<u64>, len: Option<u64>, watch: impl Watch) {
+    use RangeOutcome as O;
+    let base_result = base.map_or(O::UnsignedWindow { lo: 0, hi: GUEST_END - 1, max: u64::MAX }, |b| O::Exact(guest_base_fits(b)));
+    watch.record(R::GuestAddress, 0, base_result, base, None);
+    let length_result = match (base, len) {
+        (Some(base), _) if !guest_base_fits(base) => O::NotApplicable("invalid_guest_base"),
+        (Some(base), Some(len)) => O::Exact(guest_length_fits(base, len)),
+        (Some(base), None) => O::UnsignedWindow { lo: 0, hi: GUEST_END - base, max: u64::MAX },
+        (None, Some(len)) if len > GUEST_END => O::UnsignedWindow { lo: 1, hi: 0, max: GUEST_END - 1 },
+        (None, Some(len)) => O::UnsignedWindow { lo: 0, hi: (GUEST_END - len).min(GUEST_END - 1), max: GUEST_END - 1 },
+        (None, None) => O::Relation { domain: "base in 0..=2^48-1, len in u64", passes_if: "len <= 2^48 - base" },
+    };
+    watch.record(R::GuestLength, 0, length_result, len, None);
 }
 
 /// RDNA2 ISA §7.2.1 and Table 37: SMEM does not use vector OOB_SELECT.
@@ -72,16 +92,20 @@ impl<'a> RecordedBindings<'a> {
     }
 
     pub(super) fn pointer<const OBSERVE: bool>(
-        &self, guest: &GuestReader<'_, OBSERVE>, prov: &'a [Prov], user: &[u32], code_base: u64,
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
     ) -> Result<(Addr, u32), Why> {
-        if let Some((words, offset, bias)) = Self::source(prov) {
+        let source = Self::source(prov);
+        guest.watch.route(R::SourcePair, source.is_some(), "matching_buffer_provenance");
+        if let Some((words, offset, bias)) = source {
             let mut pointers = self.pointers.borrow_mut();
             let addr = pointers.entry((words, offset)).or_insert_with(|| {
                 let before = guest.lax.map(|l| l.borrow().len());
                 let range = self.sources.borrow_mut().entry(words)
                     .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone()?;
                 let addr = guest.pointer_in_binding(range, offset)?;
-                if before != guest.lax.map(|l| l.borrow().len()) {
+                let untouched = before == guest.lax.map(|l| l.borrow().len());
+                guest.watch.exact(R::SourceProof, untouched, Some(range.base));
+                if !untouched {
                     return Err(Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset)));
                 }
                 Ok(addr)
@@ -91,25 +115,37 @@ impl<'a> RecordedBindings<'a> {
         guest.pair_addr(prov, user, code_base)
     }
 
-    fn record_targets<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE>, user: &[u32], code_base: u64) -> Vec<(RecordedBuffer, u64)> {
+    fn record_targets<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE, impl Watch>, user: &[u32], code_base: u64) -> Vec<(RecordedBuffer, u64)> {
         // A substituted word cannot declare a view. Guest still records attempted reads for stage memo invalidation.
         let guest = GuestReader { lax: None, ..*guest };
         let mut targets = Vec::new();
         for (slot, res) in self.plan.resources.iter().enumerate() {
-            if !matches!(res.kind, ResKind::Buffer | ResKind::ImageTable) {
+            let compatible = matches!(res.kind, ResKind::Buffer | ResKind::ImageTable);
+            guest.watch.route(R::TargetKind, compatible, "buffer_or_table_declaration");
+            if !compatible {
                 continue;
             }
-            let Ok(words) = <&[Prov; 4]>::try_from(res.dwords.as_slice()) else { continue };
-            let Ok(v) = guest.binding_vsharp(words, user, code_base) else { continue };
+            let words = <&[Prov; 4]>::try_from(res.dwords.as_slice());
+            guest.watch.route(R::TargetWords, words.is_ok(), "vsharp_word_count");
+            let Ok(words) = words else { continue };
+            let binding = guest.binding_vsharp(words, user, code_base);
+            guest.watch.exact(R::TargetDecoded, binding.is_ok(), None);
+            let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if res.scalar || res.kind == ResKind::ImageTable {
-                super::guest::scalar_vsharp_range(&v).ok()
-            } else if !super::fmtbuf::swizzled(&v) && super::fmtbuf::v_sharp_fields(&v).is_ok() {
+                super::guest::scalar_vsharp_range_with(&v, guest.watch).ok()
+            } else if {
+                let linear = !super::fmtbuf::swizzled(&v);
+                guest.watch.route(R::TargetLinear, linear, "declared_linear_range");
+                linear && super::fmtbuf::v_sharp_fields(&v).is_ok()
+            } {
                 v.isa_bytes().and_then(|len| guest_range(v.base, len).ok())
             } else {
                 None
             };
-            if let Some(range) = range.filter(|r| r.len != 0) {
+            let range = range.filter(|r| r.len != 0);
+            guest.watch.route(R::TargetNonempty, range.is_some(), "nonempty_declared_range");
+            if let Some(range) = range {
                 targets.push((RecordedBuffer { slot, range }, 0));
             }
         }
@@ -124,59 +160,89 @@ impl<'a> RecordedBindings<'a> {
 
     /// One independent binding must own the target address. An aliased
     /// address with different active declarations needs a shader proof.
-    pub(super) fn target<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE>, prov: &[Prov], user: &[u32], code_base: u64, base: u64) -> Option<RecordedBuffer> {
+    pub(super) fn target<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &[Prov], user: &[u32], code_base: u64, base: u64) -> Option<RecordedBuffer> {
         let targets = self.targets.get_or_init(|| self.record_targets(guest, user, code_base));
         let through = targets.partition_point(|(view, _)| view.range.base <= base);
         let mut target: Option<RecordedBuffer> = None;
+        let watch = guest.watch;
+        let mut ambiguous = false;
         for &(view, prefix_end) in targets[..through].iter().rev() {
+            watch.route(R::TargetPrefix, base < prefix_end, "remaining_span_can_intersect");
             if base >= prefix_end {
                 break;
             }
             let words = self.plan.resources[view.slot].dwords.as_slice();
-            if base >= view.range.base + view.range.len || prov.iter().any(|half| match half {
+            let intersects = base < view.range.base + view.range.len;
+            let independent = || !prov.iter().any(|half| match half {
                 Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
                 _ => false,
-            }) {
+            });
+            watch.route(R::TargetMembership, intersects, "span_contains_address");
+            if watch.enabled() {
+                watch.route(R::TargetIndependent, independent(), "not_the_pointer_source");
+            }
+            if !intersects || !independent() {
                 continue;
             }
             if let Some(prior) = target {
-                if prior.range != view.range || self.plan.resources[prior.slot].dwords != words {
-                    return None;
+                let same = prior.range == view.range && self.plan.resources[prior.slot].dwords == words;
+                watch.exact(R::TargetIdentity, same, Some(view.slot as u64));
+                if !same {
+                    if !watch.enabled() { return None; }
+                    ambiguous = true;
                 }
             }
             // The same provenance and span can appear in multiple uses (for example, scalar and vector).
-            if target.is_none_or(|prior| view.slot < prior.slot) {
+            let earlier = target.is_none_or(|prior| view.slot < prior.slot);
+            watch.route(R::TargetSelected, earlier, "earliest_equivalent_declaration");
+            if earlier {
                 target = Some(view);
             }
         }
-        target
+        if ambiguous { None } else { target }
     }
 
     pub(super) fn global_range<const OBSERVE: bool>(
-        &self, guest: &GuestReader<'_, OBSERVE>, res: &'a Resource, user: &[u32], code_base: u64, table_bytes: Option<Option<u64>>,
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32], code_base: u64, table_bytes: Option<Option<u64>>,
     ) -> Result<(u64, Option<u64>), Why> {
-        if table_bytes == Some(Some(0)) {
+        let watch = guest.watch;
+        let empty = table_bytes == Some(Some(0));
+        watch.route(R::GlobalEmptyTable, empty, "empty_backing");
+        if empty {
             return Ok((0, Some(0)));
         }
         let before = guest.lax.map(|l| l.borrow().len());
         let (addr, bias) = self.pointer(guest, &res.dwords, user, code_base)?;
+        watch.exact(R::GlobalPointer, matches!(addr, Addr::Known(_)), None);
         let addr = match addr {
             Addr::Known(addr) => addr,
             Addr::Gpu(chain) => return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base)),
         };
-        let base = addr.checked_add(u64::from(bias)).filter(|&base| base < GUEST_END)
-            .ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
-        let base = if res.scalar || table_bytes.is_some() { base & !3 } else { base };
+        let base = addr.checked_add(u64::from(bias)).filter(|&base| guest_base_fits(base));
+        watch.exact(R::GlobalBias, base.is_some(), Some(u64::from(bias)));
+        let base = base.ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
+        let align = res.scalar || table_bytes.is_some();
+        watch.route(R::GlobalAligned, align, "scalar_or_table");
+        let base = if align { base & !3 } else { base };
+        watch.route(R::GlobalTable, table_bytes.is_some(), "folded_table_span");
         if let Some(bytes) = table_bytes {
             return Ok((base, bytes));
         }
         let proof = super::compute::global_extent(res);
-        let declared = if before == guest.lax.map(|l| l.borrow().len()) {
-            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining(base))
+        let untouched = before == guest.lax.map(|l| l.borrow().len());
+        watch.exact(R::GlobalProof, untouched, Some(base));
+        let declared = if untouched {
+            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| {
+                let remaining = view.remaining(base);
+                watch.exact(R::TargetRemaining, remaining.is_some(), remaining);
+                remaining
+            })
         } else {
             None
         };
-        if proof.zip(declared).is_some_and(|(reach, len)| reach > len) {
+        let exceeds = proof.zip(declared).is_some_and(|(reach, len)| reach > len);
+        watch.exact(R::GlobalExtent, !exceeds, proof);
+        if exceeds {
             return Err(Why::at("buffer_access_outside_binding", base));
         }
         Ok((base, proof.or(declared)))
@@ -210,25 +276,43 @@ impl TableBackings {
     }
 
     pub(super) fn include(&mut self, backing: usize, bias: u32, entries: u64) {
-        if entries == 0 {
+        self.include_with(backing, bias, entries, ());
+    }
+
+    pub(super) fn include_with(&mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch) {
+        let empty = entries == 0;
+        watch.route(R::BackingEmpty, empty, "empty_table");
+        if empty {
             return;
         }
         let view = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
         let end = entries.saturating_mul(32).saturating_add(u64::from(bias));
         view.table_end = view.table_end.max(end);
         let bytes = u32::try_from(end).ok();
+        watch.route(R::BackingByteWidth, bytes.is_some(), "bounded_fold_width");
         view.reach = match (view.reach, bytes) {
             (BackingReach::Unknown, _) | (_, None) => BackingReach::Unknown,
             (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
             (_, Some(end)) => BackingReach::End(end),
         };
+        watch.route(R::BackingReach, !matches!(view.reach, BackingReach::Unknown), "bounded_siblings");
     }
 
     pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer) {
-        let Some(origin) = base.checked_sub(table_bias) else { return };
-        if let Some(remaining) = view.remaining(origin) {
+        self.declare_with(backing, base, table_bias, view, ());
+    }
+
+    pub(super) fn declare_with(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer, watch: impl Watch) {
+        let origin = base.checked_sub(table_bias);
+        watch.route(R::BackingOrigin, origin.is_some(), "origin_does_not_underflow");
+        let Some(origin) = origin else { return };
+        let remaining = view.remaining(origin);
+        watch.route(R::BackingMembership, remaining.is_some(), "origin_in_view");
+        if let Some(remaining) = remaining {
             let backing = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-            if backing.declared.is_some_and(|prior| prior != (view, remaining)) {
+            let same = backing.declared.is_none_or(|prior| prior == (view, remaining));
+            watch.exact(R::BackingDeclare, same, Some(remaining));
+            if !same {
                 backing.conflicting = true;
             }
             backing.declared = Some((view, remaining));
@@ -237,18 +321,40 @@ impl TableBackings {
 
     /// Outer None means no table uses this backing.
     pub(super) fn bytes(&self, resource: usize) -> Result<Option<Option<u64>>, &'static str> {
-        let Some(view) = self.views.get(resource).copied().flatten() else { return Ok(None) };
+        self.bytes_with(resource, ())
+    }
+
+    pub(super) fn bytes_with(&self, resource: usize, watch: impl Watch) -> Result<Option<Option<u64>>, &'static str> {
+        let view = self.views.get(resource).copied().flatten();
+        watch.route(R::BackingPresent, view.is_some(), "table_sibling_backing");
+        let Some(view) = view else { return Ok(None) };
+        let table_fits = || view.declared.is_none_or(|(_, len)| view.table_end <= len);
+        let reach_fits = |bytes| view.declared.is_none_or(|(_, len)| bytes <= len);
+        if watch.enabled() {
+            watch.exact(R::BackingConflict, !view.conflicting, Some(resource as u64));
+            if view.conflicting {
+                watch.unknown(R::BackingTableFits, "ambiguous_backing_declaration");
+                watch.unknown(R::BackingReachFits, "ambiguous_backing_declaration");
+            } else {
+                watch.exact(R::BackingTableFits, table_fits(), Some(view.table_end));
+                if let BackingReach::End(bytes) = view.reach {
+                    watch.exact(R::BackingReachFits, reach_fits(u64::from(bytes)), Some(u64::from(bytes)));
+                } else {
+                    watch.record(R::BackingReachFits, 0, RangeOutcome::NotApplicable("no_finite_sibling_reach"), None, None);
+                }
+            }
+        }
         if view.conflicting {
             return Err("buffer_binding_ambiguous");
         }
-        if view.declared.is_some_and(|(_, len)| view.table_end > len) {
+        if !table_fits() {
             return Err("buffer_access_outside_binding");
         }
         let bytes = match view.reach {
             BackingReach::Empty => Some(0),
             BackingReach::End(bytes) => {
                 let bytes = u64::from(bytes);
-                if view.declared.is_some_and(|(_, len)| bytes > len) {
+                if !reach_fits(bytes) {
                     return Err("buffer_access_outside_binding");
                 }
                 Some(bytes)
@@ -266,15 +372,42 @@ pub(super) fn require_bytes(size: Option<u64>, kind: rdna::analysis::ResKind) ->
     })
 }
 
+pub(super) fn observe_required_bytes(size: Option<u64>, kind: ResKind, watch: impl Watch) {
+    if watch.enabled() {
+        watch.result(R::RequiredBytes, &require_bytes(size, kind));
+    }
+}
+
 /// Vulkan VUID-VkDescriptorBufferInfo-offset-00340 and range-00342: the
 /// range must fit within the buffer after offset. 00341 requires a positive
 /// range. The shader's logical length stays separate from the aligned prefix.
 /// VUID-VkWriteDescriptorSet-descriptorType-00333 adds maxStorageBufferRange.
 pub(super) fn storage_window(offset: u64, len: u64, align: u64, max: u64) -> Result<(u64, u64, u32), &'static str> {
+    storage_window_with(offset, len, align, max, ())
+}
+
+pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) -> Result<(u64, u64, u32), &'static str> {
     let aligned = offset & !(align - 1);
     let bias = offset - aligned;
-    let range = bias.checked_add(len).ok_or("buffer_over_device_range")?;
-    let bias = u32::try_from(bias).map_err(|_| "buffer_over_device_range")?;
+    let range = bias.checked_add(len);
+    let narrow_bias = u32::try_from(bias);
+    if watch.enabled() {
+        // VkDescriptorBufferInfo: "range must be greater than 0" (00341).
+        // VkWriteDescriptorSet: "range member ... must be less than or equal
+        // to maxStorageBufferRange" (00333). The aligned prefix is included.
+        watch.exact(R::StorageSum, range.is_some(), Some(bias));
+        watch.exact(R::StorageBias, narrow_bias.is_ok(), Some(bias));
+        if let Some(range) = range {
+            watch.exact(R::StoragePositive, range != 0, Some(range));
+            watch.exact(R::StorageLimit, range <= max, Some(max));
+        } else {
+            watch.unknown(R::StoragePositive, "storage_prefix_sum_overflow");
+            watch.unknown(R::StorageLimit, "storage_prefix_sum_overflow");
+        }
+        watch.exact(R::StorageEnd, offset.checked_add(len).is_some(), Some(offset));
+    }
+    let range = range.ok_or("buffer_over_device_range")?;
+    let bias = narrow_bias.map_err(|_| "buffer_over_device_range")?;
     if range == 0 || range > max || offset.checked_add(len).is_none() {
         return Err("buffer_over_device_range");
     }

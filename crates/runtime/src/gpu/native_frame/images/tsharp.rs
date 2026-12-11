@@ -110,6 +110,47 @@ fn unread_fields(words: &[u32; 8]) -> impl Iterator<Item = (&'static str, u32)> 
     })
 }
 
+fn observe_unread_fields(words: [Option<u32>; 8], watch: impl super::super::issue::allwhy::what_if::wifrange::Watch) {
+    use super::super::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
+    let compressed = words[6].map(|w| w & DCC_ENABLE != 0);
+    let reads_pitch = words[3].map(linearpitch::reads_pitch_msb_word);
+    let mut part = 0;
+    for (index, fields) in UNMAPPED.iter().enumerate() {
+        for &(mask, _) in *fields {
+            // Some sites read different fields of the same word in these
+            // forms. Preserve the selector before projecting the mask.
+            let (definite, possible) = match index {
+                4 if mask & linearpitch::PITCH_MSB != 0 => match reads_pitch {
+                    Some(true) => (mask & !linearpitch::PITCH_MSB, mask & !linearpitch::PITCH_MSB),
+                    Some(false) => (mask, mask),
+                    None => (mask & !linearpitch::PITCH_MSB, mask),
+                },
+                6 => match compressed {
+                    Some(true) => (mask & 0x7fff, mask & 0x7fff),
+                    Some(false) => (mask, mask),
+                    None => (mask & 0x7fff, mask & !DCC_ENABLE),
+                },
+                7 => match compressed {
+                    Some(true) => (0, 0),
+                    Some(false) => (mask, mask),
+                    None => (0, mask),
+                },
+                _ => (mask, mask),
+            };
+            let value = words[index];
+            let outcome = match value {
+                _ if possible == 0 => O::NotApplicable("word_used_by_descriptor_form"),
+                Some(w) if w & definite != 0 => O::Exact(false),
+                Some(w) if w & possible == 0 => O::Exact(true),
+                None if possible == definite => O::MaskEqual { mask: definite, expected: 0 },
+                _ => O::Unresolved("joint_texture_form_and_unread_mask_unproved"),
+            };
+            watch.record(R::ImageBits, part, outcome, value.map(|w| u64::from(w & possible)), Some(name::TEXTURE_WORDS));
+            part += 1;
+        }
+    }
+}
+
 /// T# word 6 bit 19, `Meta Pipe Aligned` (RDNA2 ISA Table 45, bit 211): the metadata keeps pipe alignment.
 pub const DCC_PIPE_ALIGNED: u32 = 1 << 19;
 
@@ -513,16 +554,123 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
 }
 
 fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
-    Ok(match t.ty {
+    texture_dim_of(t.ty, t.depth, t.base_array)
+}
+
+fn texture_dim_of(ty: u32, depth: u32, base_array: u32) -> Result<Dim, &'static str> {
+    Ok(match ty {
         9 => Dim::D2,
         13 => Dim::D2Array,
-        11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
-        11 if t.depth.saturating_sub(t.base_array) % 6 == 0 && t.depth > t.base_array => Dim::CubeArray,
+        11 if depth.saturating_sub(base_array) == 6 => Dim::Cube,
+        11 if depth.saturating_sub(base_array) % 6 == 0 && depth > base_array => Dim::CubeArray,
         10 => Dim::D3,
         14 => Dim::D2Msaa,
         15 => Dim::D2MsaaArray,
         _ => return Err(name::TEXTURE_TYPE),
     })
+}
+
+pub(in crate::gpu::native_frame) fn observe_texture_fields(
+    words: [Option<u32>; 8], uses: Option<ImageUses>, storage: bool,
+    watch: impl super::super::issue::allwhy::what_if::wifrange::Watch,
+) {
+    use super::super::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
+    // RDNA2 ISA Table 45. TYPE is word 3[31:28]. For cube views its
+    // native shape also reads depth and base array from word 4.
+    let type_field = words[3].map(|w| w >> 28);
+    let layers = words[4].map(|w| ((w & 0x1fff) + 1, (w >> 16) & 0x1fff));
+    let dim = |ty| {
+        if ty == 11 { layers.map(|(depth, base)| texture_dim_of(ty, depth, base)) }
+        else { Some(texture_dim_of(ty, 0, 0)) }
+    };
+    let type_outcome = match type_field {
+        Some(ty) => dim(ty).map_or(O::Relation {
+            domain: "TYPE=11, depth in 1..=8192, base_array in 0..=8191",
+            passes_if: "depth > base_array and (depth - base_array) % 6 == 0",
+        }, |result| O::Exact(result.is_ok())),
+        None if layers.is_some() => {
+            let pass_bits = (0..16).filter(|&ty| dim(ty).is_some_and(|d| d.is_ok())).fold(0, |bits, ty| bits | (1 << ty));
+            O::Finite { encodings: 16, pass_bits }
+        }
+        None => O::Relation {
+            domain: "TYPE in 0..=15, depth in 1..=8192, base_array in 0..=8191",
+            passes_if: "TYPE in {9,10,13,14,15} or (TYPE=11 and depth > base_array and (depth - base_array) % 6 == 0)",
+        },
+    };
+    watch.record(R::ImageType, 0, type_outcome, type_field.map(u64::from), Some(name::TEXTURE_TYPE));
+    watch.texture_components(words[3].map(|w| (w & 0xfff) as u16));
+
+    // BASE_ADDRESS is 40 encoded bits in 256-byte units (Table 45).
+    // The native binding refuses zero. A known nonzero half proves it.
+    let low = words[0];
+    let high = words[1].map(|word| word & 0xff);
+    let base = low.zip(high).map(|(lo, hi)| (u64::from(lo) | u64::from(hi) << 32) << 8);
+    let base_result = match (low, high) {
+        (Some(0), Some(0)) => O::Exact(false),
+        (Some(lo), _) if lo != 0 => O::Exact(true),
+        (_, Some(hi)) if hi != 0 => O::Exact(true),
+        (None, Some(0)) => O::UnsignedWindow { lo: 1, hi: u32::MAX.into(), max: u32::MAX.into() },
+        (Some(0), None) => O::UnsignedWindow { lo: 1, hi: 255, max: 255 },
+        _ => O::UnsignedWindow { lo: 1, hi: (1 << 40) - 1, max: (1 << 40) - 1 },
+    };
+    watch.record(R::ImageBase, 0, base_result, base, Some(name::TEXTURE_BASE));
+
+    let format = words[1].map(|w| ((w >> 20) & 0x1ff) as u16);
+    if let Some(format) = format {
+        watch.exact(R::ImageFormatEncoding, vkformat::preferred(format).is_ok(), Some(u64::from(format)));
+    } else {
+        static ENCODINGS: std::sync::OnceLock<[u64; 8]> = std::sync::OnceLock::new();
+        let blocks = ENCODINGS.get_or_init(|| std::array::from_fn(|block| {
+            (0..64u16).filter(|&i| vkformat::preferred(64 * block as u16 + i).is_ok()).fold(0, |mask, i| mask | (1 << i))
+        }));
+        for (block, &pass_bits) in blocks.iter().enumerate() {
+            // The operand is the base of this 64-encoding block.
+            watch.record(R::ImageFormatEncoding, block as u8, O::Finite { encodings: 64, pass_bits }, Some((64 * block) as u64), None);
+        }
+    }
+    match format.map(vkformat::observe_resolve) {
+        Some(Ok(Some(_))) => watch.exact(R::ImageFormat, true, format.map(u64::from)),
+        Some(Err(name)) => watch.record(R::ImageFormat, 0, O::Exact(false), format.map(u64::from), Some(name)),
+        Some(Ok(None)) => watch.unknown(R::ImageFormat, "image_format_offer_unobserved"),
+        None => watch.unknown(R::ImageFormat, "image_format_and_device_offer_unproved"),
+    }
+
+    observe_unread_fields(words, watch);
+    let [Some(w0), Some(w1), Some(w2), Some(w3), Some(w4), Some(w5), Some(w6), Some(w7)] = words else {
+        for rule in [R::ImagePitch, R::ImageMips, R::ImageSamples, R::ImageSpec] {
+            watch.unknown(rule, "texture_words_unproved");
+        }
+        return;
+    };
+    let raw = [w0, w1, w2, w3, w4, w5, w6, w7];
+    let t = Tsharp::decode(&raw);
+    watch.result(R::ImagePitch, &linearpitch::linear_pitch(&t));
+    let Ok(dim) = texture_dim(&t) else {
+        for rule in [R::ImageMips, R::ImageSamples, R::ImageForms, R::ImageVolumeMode, R::ImageVolumeFormat, R::ImageSpec] {
+            watch.record(rule, 0, O::NotApplicable("texture_type_refused"), None, None);
+        }
+        return;
+    };
+    if matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray) {
+        watch.exact(R::ImageMsaaStorage, !storage, None);
+        watch.result(R::ImageSamples, &super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip));
+    } else {
+        let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
+        let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+        watch.exact(R::ImageMips, !mip_range_invalid(&t, levels, longest, storage), Some(u64::from(levels)));
+    }
+    if let Some(uses) = uses {
+        watch.exact(R::ImageForms, !(dim == Dim::D2 && uses.array_form && uses.plain_form), None);
+    } else if dim == Dim::D2 {
+        watch.unknown(R::ImageForms, "texture_use_pair_unproved");
+    }
+    if dim == Dim::D3 {
+        watch.exact(R::ImageVolumeMode, super::detile::volume_mode(t.sw_mode), Some(u64::from(t.sw_mode)));
+        let blocks = super::detile::format_elem(t.format).is_ok_and(|(_, block)| block);
+        watch.exact(R::ImageVolumeFormat, !blocks, Some(u64::from(t.format)));
+    }
+    // Device layout and view creation depend on the exact image incarnation.
+    watch.unknown(R::ImageSpec, "native_image_layout_and_view_outside_descriptor_fields");
 }
 
 fn mip_range_invalid(t: &Tsharp, levels: u32, longest: u32, storage: bool) -> bool {

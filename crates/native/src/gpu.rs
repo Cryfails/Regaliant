@@ -122,6 +122,9 @@ pub struct Gpu {
     pub swapchain_d: Option<ash::khr::swapchain::Device>,
     /// VK_EXT_hdr_metadata where the device offers it: an HDR10 swapchain's mastering metadata.
     pub hdr_md: Option<ash::ext::hdr_metadata::Device>,
+    /// VK_EXT_full_screen_exclusive where the device offers it: exclusive fullscreen held by the
+    /// presenter for the PC setting Fullscreen, disallowed otherwise.
+    pub fse: Option<ash::ext::full_screen_exclusive::Device>,
     /// An upscaler SDK's additions to the instance and the device (`Extras`): whether they were
     /// made (the present functions above then its proxies) and what happened to them.
     pub extras_on: bool,
@@ -1926,6 +1929,11 @@ impl Gpu {
         if want_surface && inst_has(ash::ext::swapchain_colorspace::NAME) {
             iexts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
         }
+        // (Exclusive fullscreen's surface queries, which VK_EXT_full_screen_exclusive needs.)
+        let want_caps2 = want_surface && inst_has(ash::khr::get_surface_capabilities2::NAME);
+        if want_caps2 {
+            iexts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
         // (The device's address bindings reported to the book through a messenger, `addrbook`.)
         let want_book = crate::addrbook::on() && inst_has(ash::ext::debug_utils::NAME);
         // (The validation layer, `validation`: its settings through VK_EXT_layer_settings, which
@@ -2243,6 +2251,12 @@ impl Gpu {
         let want_hdr_md = want_swapchain && has_ext(ash::ext::hdr_metadata::NAME);
         if want_hdr_md {
             ext_names.push(ash::ext::hdr_metadata::NAME.as_ptr());
+        }
+        // (Exclusive fullscreen held by the presenter's swapchain for the PC setting Fullscreen,
+        // and never taken by the driver on its own for a window, where the device offers it.)
+        let want_fse = want_swapchain && want_caps2 && has_ext(ash::ext::full_screen_exclusive::NAME);
+        if want_fse {
+            ext_names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
         }
         let memory_budget = has_ext(ash::ext::memory_budget::NAME);
         if memory_budget {
@@ -2647,7 +2661,7 @@ impl Gpu {
         let fg_queues = fg_at.map(|a| a.map(|(f, i)| (f, i, unsafe { device.get_device_queue(f, i) })));
         // (The window's surface and the swapchain's functions: an upscaler SDK's proxies of them
         // where it took the device (its hooks of the presents), else the loader's.)
-        let (surface_i, win32_i, swapchain_d, hdr_md) = match extras.filter(|_| extras_on) {
+        let (surface_i, win32_i, swapchain_d, hdr_md, fse) = match extras.filter(|_| extras_on) {
             Some(x) => {
                 let (gipa, gdpa) = x.proxies;
                 let ih = instance.handle();
@@ -2655,9 +2669,9 @@ impl Gpu {
                 // vkGetDeviceProcAddr for that name, its vkGetInstanceProcAddr for the rest.
                 let sl_entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
                 let sl_inst = unsafe { ash::Instance::load_with(|name| if name == c"vkGetDeviceProcAddr" { gdpa as *const std::ffi::c_void } else { std::mem::transmute::<vk::PFN_vkVoidFunction, *const std::ffi::c_void>(gipa(ih, name.as_ptr())) }, ih) };
-                (want_surface.then(|| ash::khr::surface::Instance::new(&sl_entry, &sl_inst)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&sl_entry, &sl_inst)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&sl_inst, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&sl_inst, &device)))
+                (want_surface.then(|| ash::khr::surface::Instance::new(&sl_entry, &sl_inst)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&sl_entry, &sl_inst)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&sl_inst, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&sl_inst, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&sl_inst, &device)))
             }
-            None => (want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&instance, &device))),
+            None => (want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&instance, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &device))),
         };
         // SAFETY: the SDK's vkGetDeviceProcAddr with this device; the name's function's type.
         let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });
@@ -2704,7 +2718,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its

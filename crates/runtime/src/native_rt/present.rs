@@ -517,7 +517,115 @@ struct Own {
     hdr: bool,
     want_hdr: bool,
     hdr_md: Option<ash::ext::hdr_metadata::Device>,
+    /// Exclusive fullscreen (the PC setting Fullscreen, `own_exclusive_target`): its functions
+    /// where the device offers them, the monitor the swapchain was made for (`asked`) and the
+    /// one it holds.
+    fse: Option<ash::ext::full_screen_exclusive::Device>,
+    exclusive_asked: Option<isize>,
+    exclusive: Option<isize>,
+    /// Presents and acquires the driver refused in a row (`own_refused`), since when, the
+    /// recoveries tried and when the next may be.
+    failing: u32,
+    fail_since: Option<Instant>,
+    recoveries: u32,
+    next_try: Option<Instant>,
 }
+
+/// Exclusive fullscreen given up for the session: its recoveries did not bring the frames back
+/// (`own_refused`); the window shows them borderless.
+static EXCLUSIVE_GIVEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exclusive fullscreen the presenter's swapchain should hold: the window's wish (the PC
+/// setting Fullscreen, not while the window is in the background), unless given up, the device
+/// lacks it, or another's swapchain shows the frames: AMD's (made without it) or Streamline's for
+/// DLSS-G (its handle Streamline's own). Those show the window borderless in the same mode.
+fn own_exclusive_target(o: &Own) -> Option<isize> {
+    if EXCLUSIVE_GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) || o.fse.is_none() || o.ffx.is_some() || super::framegen::loaded() {
+        return None;
+    }
+    crate::gpu::vk::window::exclusive_wanted()
+}
+
+/// Refused presents and acquires in a row before a recovery, the longest wait between two, the
+/// recoveries in exclusive fullscreen before it is given up, and how long the driver may refuse
+/// every frame before the game ends with a message.
+const REFUSED_FRAMES: u32 = 3;
+const RECOVERY_MAX_GAP: Duration = Duration::from_secs(30);
+const EXCLUSIVE_TRIES: u32 = 3;
+const REFUSED_FOR_GOOD: Duration = Duration::from_secs(120);
+
+/// A present or acquire refused with `e` (not the swapchain's own OUT_OF_DATE or exclusive
+/// fullscreen's loss): players' issue #1 with main, an RTX 4090 whose presents in exclusive
+/// fullscreen with HDR said the device was lost for 24 s while the GPU worked on, the frames back
+/// only once the game left exclusive fullscreen and took it again. After `REFUSED_FRAMES` in a row
+/// the swapchain is made again (exclusive fullscreen released first and taken anew where it held
+/// it), then again at 2, 4, 8, 16 and 30 s while the refusals go on; after `EXCLUSIVE_TRIES` in
+/// exclusive fullscreen the session goes on borderless. A device really lost ends the executor's
+/// work, which says so and ends the game; refusals alone for `REFUSED_FOR_GOOD` end it too.
+fn own_refused(o: &mut Own, what: &str, e: vk::Result) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    o.failing += 1;
+    let now = Instant::now();
+    let since = *o.fail_since.get_or_insert(now);
+    if o.failing <= 3 || o.failing % 300 == 0 {
+        crate::error!("native present: {what}: {e} ({} in a row)", o.failing);
+    }
+    if now.duration_since(since) >= REFUSED_FOR_GOOD {
+        crate::fatal_exit(crate::EXIT_DEVICE_LOST, &format!("the graphics driver has taken none of the game's frames for {} s ({e})", REFUSED_FOR_GOOD.as_secs()));
+    }
+    if o.failing < REFUSED_FRAMES || o.next_try.is_some_and(|t| now < t) {
+        return;
+    }
+    if o.exclusive.is_some() && o.recoveries >= EXCLUSIVE_TRIES {
+        EXCLUSIVE_GIVEN_UP.store(true, Relaxed);
+        crate::warn!("native present: the driver still takes no frames after exclusive fullscreen was given up and taken again {} times: borderless for this session", o.recoveries);
+    } else if let (Some(f), Some(_)) = (o.fse.as_ref(), o.exclusive) {
+        // (Given up here so the new swapchain takes it anew.)
+        // SAFETY: the presenter's own swapchain, which holds it.
+        let r = unsafe { f.release_full_screen_exclusive_mode(o.swapchain) };
+        crate::warn!("native present: the driver takes no frames ({e}, {} in a row): exclusive fullscreen given up and taken again with a new swapchain (try {}{})", o.failing, o.recoveries + 1, r.err().map(|e| format!("; its release: {e}")).unwrap_or_default());
+    } else {
+        crate::warn!("native present: the driver takes no frames ({e}, {} in a row): a new swapchain (try {})", o.failing, o.recoveries + 1);
+    }
+    o.recoveries += 1;
+    o.next_try = Some(now + Duration::from_secs(1u64 << o.recoveries.min(5)).min(RECOVERY_MAX_GAP));
+    SIM_CURED.store(true, Relaxed);
+    crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+}
+
+/// A frame shown: the refusals, if any, are over.
+fn own_shown(o: &mut Own) {
+    if o.failing > 0 {
+        crate::info!("native present: frames shown again after {} refused ({} recoveries)", o.failing, o.recoveries);
+        o.failing = 0;
+        o.fail_since = None;
+        o.next_try = None;
+    }
+}
+
+/// `DS_SIM_PRESENT_LOST=<frame>[:<count>]` (a test of issue #1's frozen picture): from that
+/// presenter frame the presents report the device lost (made all the same), until a recovery
+/// (no count) or for `count` frames whatever is done.
+fn own_sim_lost(frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SIM: OnceLock<Option<(u64, u32)>> = OnceLock::new();
+    let Some((from, count)) = *SIM.get_or_init(|| {
+        let v = std::env::var("DS_SIM_PRESENT_LOST").ok()?;
+        let (f, n) = v.trim().split_once(':').unwrap_or((v.trim(), "0"));
+        Some((f.parse().ok()?, n.parse().ok()?))
+    }) else {
+        return false;
+    };
+    if frame < from {
+        return false;
+    }
+    if count == 0 {
+        return !SIM_CURED.load(Relaxed);
+    }
+    SIM_COUNT.fetch_add(1, Relaxed) < count
+}
+static SIM_CURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SIM_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The window's surface offers an HDR10 format (ST 2084, 10 bits a channel): set at each
 /// swapchain's making. The title is told the output is HDR only then (`hdr10_offered`,
@@ -1636,6 +1744,13 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             hdr: false,
             want_hdr: false,
             hdr_md: gpu.hdr_md.clone(),
+            fse: gpu.fse.clone(),
+            exclusive_asked: None,
+            exclusive: None,
+            failing: 0,
+            fail_since: None,
+            recoveries: 0,
+            next_try: None,
         };
         let r = (|| -> Result<(), String> {
             if !o.surface_i.get_physical_device_surface_support(o.pdev, gpu.family, o.surface).unwrap_or(false) {
@@ -1660,6 +1775,7 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
         }
         below_base(&o, gpu.family);
         *OWN_CONSUMED.lock() = Some(OwnConsumed(device, o.consumed));
+        crate::info!("native present: exclusive fullscreen {}, HDR10 {} (its metadata {})", if o.fse.is_some() { "offered" } else { "not offered (Fullscreen shown borderless)" }, if HDR10_OK.load(std::sync::atomic::Ordering::Relaxed) { "offered" } else { "not offered" }, if o.hdr_md.is_some() { "offered" } else { "not offered" });
         crate::info!("native present: its own presenter on the executor's device, {} slots of {width}x{height} {format:?} pictures (main's device not made){}", o.slots.len(), if shared { "; on the executor's queue, under its lock (the graphics family has one queue, or DS_NATIVE_PRESENT_SHARED=1), each picture once its copy is done" } else { "" });
         *g = Some(o);
     }
@@ -1779,7 +1895,21 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
     unsafe {
         let (sci, fmt, readable) = own_swapchain_info(o, super::framegen::loaded())?;
         let old = o.swapchain;
-        let sci = sci.old_swapchain(old);
+        // (Exclusive fullscreen held for the PC setting Fullscreen, never taken by the driver on
+        // its own for a window or borderless fullscreen: a driver may change a display's mode for
+        // a window that covers it, main's design.)
+        let target = own_exclusive_target(o);
+        let mut fse_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if target.is_some() { vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED } else { vk::FullScreenExclusiveEXT::DISALLOWED });
+        let mut fse_win = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(target.unwrap_or(0) as vk::HMONITOR);
+        let mut sci: vk::SwapchainCreateInfoKHR<'_> = sci.old_swapchain(old);
+        if o.fse.is_some() {
+            sci = sci.push_next(&mut fse_info);
+            if target.is_some() {
+                sci = sci.push_next(&mut fse_win);
+            }
+        }
+        o.exclusive_asked = target;
+        o.exclusive = None;
         let sc = o.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
         if sc == vk::SwapchainKHR::null() {
             // (Said successful with no swapchain: seen through Streamline's function while AMD's
@@ -1824,7 +1954,13 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
         for _ in 0..o.images.len() {
             o.done.push(o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
         }
-        crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {:?})", o.extent.width, o.extent.height, fmt.format, fmt.color_space, o.images.len(), sci.present_mode);
+        if let (Some(f), Some(mon)) = (o.fse.as_ref(), target) {
+            match f.acquire_full_screen_exclusive_mode(sc) {
+                Ok(()) => o.exclusive = Some(mon),
+                Err(e) => crate::warn!("native present: exclusive fullscreen not acquired ({e}): shown borderless"),
+            }
+        }
+        crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {:?}{})", o.extent.width, o.extent.height, fmt.format, fmt.color_space, o.images.len(), sci.present_mode, if o.exclusive.is_some() { ", exclusive fullscreen" } else { "" });
     }
     Ok(())
 }
@@ -2642,7 +2778,13 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         if hdr_change {
             crate::info!("native present: the title's pictures are {}: the swapchain made again", if o.want_hdr { "HDR10" } else { "SDR" });
         }
-        if resized || hdr_change {
+        // (Exclusive fullscreen wanted or given back: the window's mode, its monitor, the window
+        // in the background or back.)
+        let fse_change = o.ffx.is_none() && o.swapchain != vk::SwapchainKHR::null() && own_exclusive_target(o) != o.exclusive_asked;
+        if fse_change {
+            crate::info!("native present: exclusive fullscreen {}: the swapchain made again", if own_exclusive_target(o).is_some() { "wanted" } else { "given back" });
+        }
+        if resized || hdr_change || fse_change {
             // (With FSR frame generation on, AMD's swapchain and context made again.)
             let ffx = o.ffx.is_some();
             let r = if ffx { own_ffx_remake(o) } else { own_swapchain(o) };
@@ -2712,16 +2854,12 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 i
             }
             Ok((i, _)) => i,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
                 window::RESIZED.store(true, SeqCst);
                 return Some(p);
             }
             Err(e) => {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, Relaxed) < 8 {
-                    crate::error!("native present: acquire: {e}");
-                }
-                own_lost(e);
+                own_refused(o, "acquire", e);
                 return Some(p);
             }
         };
@@ -2868,32 +3006,27 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 o.swapchain_d.queue_present(o.queue, &pi)
             }
         };
+        // (`DS_SIM_PRESENT_LOST`: a present made all the same, said refused.)
+        let r = if r.is_ok() && own_sim_lost(o.frame as u64) { Err(vk::Result::ERROR_DEVICE_LOST) } else { r };
         super::framegen::after_present(p.flip);
         let us = |d: std::time::Duration| d.as_micros().min(u32::MAX as u128) as u32;
         own_times([us(t_fence), us(t_acquire), us(t_recorded), us(t_present.elapsed())]);
         super::framegen::state_note(p.flip);
         own_ffx_note(o, p.flip);
         match r {
-            Ok(false) => super::upscale::note_present(),
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Ok(false) => {
                 super::upscale::note_present();
+                own_shown(o);
+            }
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                super::upscale::note_present();
+                if r.is_ok() {
+                    own_shown(o);
+                }
                 window::RESIZED.store(true, SeqCst);
             }
-            Err(e) => {
-                crate::error!("native present: present: {e}");
-                own_lost(e);
-            }
+            Err(e) => own_refused(o, "present", e),
         }
     }
     None
-}
-
-/// A device lost at the presenter's acquire or present: nothing else shows the game, so the
-/// player is told and the game ends (`fatal_exit`), as main's renderer does after its own
-/// recovery fails (players' issue #1 with main: a present alone failed with DEVICE_LOST and
-/// the picture froze for 24 s; NATIVE-HARDWARE.md 7).
-fn own_lost(e: vk::Result) {
-    if e == vk::Result::ERROR_DEVICE_LOST {
-        crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the native renderer's graphics device was lost while it showed a picture");
-    }
 }

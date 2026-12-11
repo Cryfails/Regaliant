@@ -589,19 +589,20 @@ fn stored_compute_spec(
 ) -> Result<Spec, StoredSpecError> {
     use compute::refusal::*;
     use StoredSpecError::{Absent, Refused};
-    if [compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2]
+    if [compute::REG_RSRC1, compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2]
         .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
     {
         return Err(Absent("compute_store_header_registers_unproved"));
     }
     let header = DispatchHeader::read(regs).map_err(Refused)?;
-    match store.what_if_compute_spec(id, &header, None) {
+    let rsrc1 = regs.get(Space::Sh, compute::REG_RSRC1);
+    match store.what_if_compute_spec(id, &header, rsrc1, None) {
         Ok(_) | Err(STORE_SPEC_AMBIGUOUS) => {}
         Err(STORE_MISS) => return Err(Absent("compute_store_specialization_record_absent")),
         Err(reason) => return Err(Refused(reason)),
     }
     let resources = descriptors()?;
-    let text = store.what_if_compute_spec(id, &header, Some(&resources))
+    let text = store.what_if_compute_spec(id, &header, rsrc1, Some(&resources))
         .map_err(|reason| match reason {
             STORE_RESOURCE_INPUTS_UNPROVED => Absent(reason),
             _ => Refused(reason),
@@ -2249,7 +2250,7 @@ mod tests {
     fn stored_compute_lod_uses_both_header_and_resources() {
         use compute::refusal::*;
         use crate::gpu::native_frame::issue::seam::{GraphicsKey, GraphicsProgram};
-        use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeIndex, lower_offered};
+        use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeIndex, ComputeProgram, lower_offered};
         use translate::{ImageDim, NumClass, ResSpec, lodfeed::LodOffer};
         use translate::what_if::{Verdict, pops_checks::LOD_OFFSET};
 
@@ -2264,12 +2265,9 @@ mod tests {
                 panic!("compute has no graphics key");
             }
             fn what_if_compute_spec(
-                &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+                &self, id: &ComputeId, header: &DispatchHeader, rsrc1: u32, resources: Option<&WhatIfComputeResources>,
             ) -> Result<&str, &'static str> {
-                let facts = match resources {
-                    None => self.0.facts_by_header(id, header),
-                    Some(resources) => self.0.facts_for_dispatch(id, header, resources),
-                }?;
+                let facts = self.0.facts_for_dispatch(id, header, rsrc1, resources)?;
                 Ok(&facts.spec)
             }
         }
@@ -2296,8 +2294,9 @@ mod tests {
             ResSpec::Image { dim: ImageDim::D2, class, depth: false },
             ResSpec::Buffer { format: 0, dst_sel: 0 },
         ];
-        let regs_for = |header: DispatchHeader| {
+        let regs_for = |header: DispatchHeader, rsrc1| {
             let mut regs = Regs::unwritten();
+            assert!(regs.set(Space::Sh, compute::REG_RSRC1, rsrc1));
             assert!(regs.set(Space::Sh, compute::REG_RSRC2, header.rsrc2));
             for (i, count) in header.local.into_iter().enumerate() {
                 assert!(regs.set(Space::Sh, compute::REG_NUM_THREAD_X + i as u32, count));
@@ -2309,7 +2308,7 @@ mod tests {
             needs_addresses,
             ..Default::default()
         };
-        let regs = regs_for(headers[0]);
+        let regs = regs_for(headers[0], 0);
         let at = At { queue: 0, submit: 0, packet: 0, seq: 0 };
         let offset = Check::Rdna(LOD_OFFSET);
         const ABSENT: &str = "compute_store_specialization_record_absent";
@@ -2336,23 +2335,45 @@ mod tests {
                     for class in classes {
                         let lowered = lower_offered(&capture, wave64, Some(&resources(class)), true, false, true, &offer).unwrap();
                         store.0.insert(&lowered.program, &lowered.resources).unwrap();
-                        expected.push((header, class, lowered.spirv));
+                        expected.push((header, 0, class, lowered));
                     }
                 }
+                // Same content, RSRC2, local size and descriptors as the first record.
+                // The VGPRS difference alone must select another stored translation.
+                let header = headers[0];
+                let capture = ComputeCapture::from_dispatch_registers(&words, 2, header.rsrc2, header.local).unwrap();
+                let variant = lower_offered(&capture, wave64, Some(&resources(NumClass::Float)), true, false, true, &offer).unwrap();
+                store.0.insert(&variant.program, &variant.resources).unwrap();
+                assert_ne!(variant.program.id(), expected[0].3.program.id());
+                expected.push((header, 2, NumClass::Float, variant));
+
+                // PRIORITY does not affect lowering. Two records can carry the same
+                // translation with different raw headers; retain both record IDs.
+                let priority = 1 << 10;
+                let capture = ComputeCapture::from_dispatch_registers(&words, priority, header.rsrc2, header.local).unwrap();
+                let equivalent = lower_offered(&capture, wave64, Some(&resources(NumClass::Float)), true, false, true, &offer).unwrap();
+                assert_ne!(equivalent.program.id(), expected[0].3.program.id());
+                assert_eq!(equivalent.spirv, expected[0].3.spirv);
+                store.0.insert(&equivalent.program, &equivalent.resources).unwrap();
                 // The old lookup stopped at the second error, before it read
                 // any resource facts for an id with more than one header.
                 assert_eq!(store.0.facts(&id).err(), Some(STORE_HEADER_AMBIGUOUS));
                 assert_eq!(store.0.facts_by_header(&id, &headers[0]).err(), Some(STORE_SPEC_AMBIGUOUS));
-                for missing in [compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2] {
-                    let mut unproved = regs_for(headers[0]);
+                for missing in [compute::REG_RSRC1, compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2] {
+                    let mut unproved = regs_for(headers[0], 0);
                     unproved.unprove_range(Space::Sh, missing, 1);
                     assert_eq!(stored_compute_spec(&store, &id, &unproved, || unreachable!()).err(),
                         Some(StoredSpecError::Absent("compute_store_header_registers_unproved")));
                 }
-                let wrong_header = regs_for(DispatchHeader { local: [1, 1, 64], ..headers[0] });
+                let wrong_header = regs_for(DispatchHeader { local: [1, 1, 64], ..headers[0] }, 0);
                 assert_eq!(stored_compute_spec(&store, &id, &wrong_header, || unreachable!()).err(),
                     Some(StoredSpecError::Refused(STORE_HEADER_UNMATCHED)));
-                let partial = regs_for(DispatchHeader { local: [1 << 16 | 64, 1, 1], ..headers[0] });
+                for rsrc1 in [1, 1 << 12, 1 << 21, 1 << 23, 1 << 26] {
+                    let wrong_rsrc1 = regs_for(headers[0], rsrc1);
+                    assert_eq!(stored_compute_spec(&store, &id, &wrong_rsrc1, || unreachable!()).err(),
+                        Some(StoredSpecError::Refused(STORE_HEADER_UNMATCHED)));
+                }
+                let partial = regs_for(DispatchHeader { local: [1 << 16 | 64, 1, 1], ..headers[0] }, 0);
                 assert_eq!(stored_compute_spec(&store, &id, &partial, || unreachable!()).err(),
                     Some(StoredSpecError::Refused(PARTIAL_GROUP)));
                 assert_eq!(stored_compute_spec(&store, &id, &regs, || Ok(specs_for(NumClass::Sint, false))).err(),
@@ -2369,17 +2390,26 @@ mod tests {
                 assert!(matches!(missing_resource.shader_test_rows(at, offset).next(),
                     Some((COMPUTE, Outcome::Unresolved(STORE_RESOURCE_INPUTS_UNPROVED), _))));
 
-                for (header, class, spirv) in expected {
-                    let regs = regs_for(header);
+                for (header, rsrc1, class, lowered) in expected {
+                    let regs = regs_for(header, rsrc1);
+                    let record_id = lowered.program.id();
+                    let encoded = lowered.program.encode().unwrap();
                     let spec = stored_compute_spec(&store, &id, &regs, || Ok(specs_for(class, false))).unwrap();
+                    let other_priority = regs_for(header, rsrc1 | priority);
+                    assert_eq!(stored_compute_spec(&store, &id, &other_priority, || Ok(specs_for(class, false))).unwrap(), spec);
+                    let facts = store.0.facts_for_dispatch(&id, &header, rsrc1, Some(&specs_for(class, false))).unwrap();
+                    assert_eq!(facts.program_id, record_id);
+                    assert_eq!(ComputeProgram::decode(&encoded).unwrap(), lowered.program);
+                    assert_eq!(lowered.program.encode().unwrap(), encoded);
                     assert_eq!(spec.cs_rsrc2, header.rsrc2);
                     assert_eq!(spec.cs_local_size, header.local);
+                    assert_eq!(spec.vgprs, Some(rdna::vgprs::Allocation::of_field(rsrc1, wave64)));
                     assert_eq!(spec.resources, resources(class));
                     assert_eq!(stored_compute_spec(&store, &id, &regs, || Ok(specs_for(class, true))).unwrap(), spec);
                     assert_eq!(spec.lod_stats, enabled);
                     assert!(spec.bindless && spec.addresses);
                     let normal = crate::gpu::shaders::translate_native_code_unkept(&words, hash, spec.clone()).unwrap();
-                    assert_eq!(crate::gpu::spirv_code::module_code_for_objects(&normal.out.spirv).as_ref(), spirv.as_slice());
+                    assert_eq!(crate::gpu::spirv_code::module_code_for_objects(&normal.out.spirv).as_ref(), lowered.spirv.as_slice());
                     let mut visits = Vec::new();
                     let replay = crate::gpu::shaders::observe_native_code_unkept(&words, hash, spec.clone(), |row| {
                         if row.site == LOD_OFFSET {

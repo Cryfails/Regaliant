@@ -185,8 +185,54 @@ fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole
         DecisionForm::Selector("color_load_diagnostic"))
 }
 
+#[inline]
+fn color_load_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, holes: &[Hole],
+) -> bool {
+    if holes.is_empty() {
+        rdna::decide!(P, evaluation, "draw.color_pass.load.covered", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_pass.load.uncovered", false)
+    }
+}
+
+#[inline]
+fn admit_color_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, holes: &[Hole],
+) -> bool {
+    let loaded = color_load_predicate(evaluation, holes);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.load.admission", loaded)
+}
+
+#[inline]
 fn color_load_proved<const REPORT: bool>(holes: &[Hole], part: u8, base: Option<u64>, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, LOAD, part, holes.is_empty(), base, None, DecisionForm::Exact)
+    let proved = admit_color_load(&mut rdna::seal::Evaluation::off(), holes);
+    if REPORT && let Some(visit) = visit {
+        visit.check(LOAD, part, Outcome::Exact(proved), base);
+    }
+    proved
+}
+
+fn what_if_missing_color_writer(holes: &[Hole], part: u8, base: u64, visit: &mut DrawVisit<'_>) {
+    // The writer output can cover every cell in the proved view, area and
+    // layers, or can leave at least one hole. LOAD only inspects emptiness.
+    // A pending store with known coverage is handled by the attachment ledger.
+    let mut probe = |holes: &[Hole], class| {
+        if let Some(mut evaluation) = visit.color_load_evaluation(part, class) {
+            admit_color_load(&mut evaluation, holes)
+        } else {
+            color_load_proved::<false>(holes, 0, None, None)
+        }
+    };
+    let covered = probe(&[], "all_cells_covered");
+    let uncovered = probe(&holes[..1], "uncovered_cell");
+    visit.check(LOAD, part, Outcome::Assumed {
+        pass: covered, proof: "ordered_store_covers_same_attachment_cells",
+    }, Some(base));
+    visit.guarded("ordered_store_output_for_same_attachment_cells", |visit| {
+        let pass_bits = u64::from(covered) | (u64::from(uncovered) << 1);
+        visit.check(LOAD, part, Outcome::Finite { encodings: 2, pass_bits }, Some(base));
+    });
 }
 
 fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &[Vec<Hole>], preferred: bool, visit: &mut DrawVisit<'_>) {
@@ -199,22 +245,8 @@ fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &
         };
         cx.images.what_if_color_attachment(&read.surface, read.layers, area, part, visit);
         let proved = color_load_proved::<true>(holes, part, Some(read.surface.base), Some(visit));
-        if !proved && holes.iter().all(|hole| matches!(hole.name.as_str(), super::hole::READ_BEFORE_WRITE | "color_attachment_store_pending")) {
-            // The view, area and layers are fixed. Any writer output either
-            // proves every uncovered cell or leaves at least one hole. The
-            // load predicate only inspects emptiness, so these representatives
-            // cover all writer outputs. The derived visits carry no branch mark.
-            use super::allwhy::what_if::wifdraw;
-            let evaluate = |uncovered| {
-                color_load_proved::<false>(if uncovered == 0 { &[] } else { &holes[..1] }, 0, None, None)
-            };
-            visit.check(LOAD, part, Outcome::Assumed {
-                pass: evaluate(0), proof: "ordered_store_covers_same_attachment_cells",
-            }, Some(read.surface.base));
-            let partition = wifdraw::field(None, 2, evaluate);
-            visit.guarded("ordered_store_output_for_same_attachment_cells", |visit| {
-                visit.check(LOAD, part, partition, Some(read.surface.base));
-            });
+        if !proved && holes.iter().all(|hole| hole.name == super::hole::READ_BEFORE_WRITE) {
+            what_if_missing_color_writer(holes, part, read.surface.base, visit);
         }
     }
 }
@@ -225,17 +257,68 @@ fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, 
         cx.unrun.taint_note(refusal::COLOR_LOAD_UNPROVEN, read.surface.base, &roots);
     }
     for h in holes {
-        let new = named.insert((h.addr, h.name.clone()));
-        let (visit, slot) = if OBSERVE {
-            shadow.as_mut().map_or((None, 0), |(visit, slot)| (Some(&mut **visit), *slot))
-        } else { (None, 0) };
-        if decide::<OBSERVE>(visit, HOLE_NAME, slot, new, Some(h.addr), None, DecisionForm::Selector("emit_attachment_hole")) {
+        let reported = if OBSERVE {
+            shadow.as_mut().map(|(visit, slot)| (&mut **visit, *slot))
+        } else { None };
+        let key = (h.addr, h.name.clone());
+        let new = if let Some((visit, slot)) = reported {
+            let new = if let Some(mut evaluation) = visit.color_hole_evaluation(slot) {
+                admit_hole_name(&mut evaluation, named, key)
+            } else {
+                admit_hole_name(&mut rdna::seal::Evaluation::off(), named, key)
+            };
+            visit.check(HOLE_NAME, slot, Outcome::Selector { taken: new, route: "emit_attachment_hole" }, Some(h.addr));
+            new
+        } else {
+            admit_hole_name(&mut rdna::seal::Evaluation::off(), named, key)
+        };
+        if new {
             if OBSERVE {
                 evidence.as_deref_mut().expect("run-all evidence").emitted_attachment(&h);
             }
             cx.io.holes.hole(h);
         }
     }
+}
+
+#[inline]
+fn first_hole_name<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    named: &mut BTreeSet<(u64, String)>, key: (u64, String),
+) -> bool {
+    if named.insert(key) {
+        rdna::decide!(P, evaluation, "draw.color_pass.hole.first", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_pass.hole.duplicate", false)
+    }
+}
+
+#[inline]
+fn admit_hole_name<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    named: &mut BTreeSet<(u64, String)>, key: (u64, String),
+) -> bool {
+    let first = first_hole_name(evaluation, named, key);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.hole.admission", first)
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::WitnessBatch {
+    use super::allwhy::what_if::Scope;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    let read = [Hole::new(super::hole::READ_BEFORE_WRITE, 0x4000)];
+    for part in 0..16 {
+        what_if_missing_color_writer(&read, part, read[0].addr, &mut visit);
+    }
+    for slot in 0..8 {
+        let mut named = BTreeSet::new();
+        for (addr, name, first) in [(0x4000, "coverage", true), (0x4000, "coverage", false),
+            (0x5000, "coverage", true), (0x4000, "refill", true)] {
+            let mut evaluation = visit.color_hole_evaluation(slot).unwrap();
+            assert_eq!(admit_hole_name(&mut evaluation, &mut named, (addr, name.to_owned())), first);
+        }
+    }
+    scope.take_sealed()
 }
 
 #[cfg(test)]

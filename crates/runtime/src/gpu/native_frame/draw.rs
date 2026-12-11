@@ -3712,11 +3712,7 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         if let Some(word) = sentinel {
             restart_index_predicate::<true>(word, width, Some(&mut Visit { at, scope: shadow }));
         } else {
-            let expected = restart_value(width);
-            // The only passing word is the width's all-ones sentinel. Any
-            // other word differs in at least one bit of the complete u32.
-            let domain = allwhy::what_if::wifdraw::partition_mask(u32::MAX, expected,
-                |word| restart_index_predicate::<false>(word, width, None));
+            let domain = missing_restart_word(&mut Visit { at, scope: shadow }, width);
             shadow.check(at, Rule::DrawRestartIndex, width as u8, domain, None);
         }
     };
@@ -3751,12 +3747,46 @@ fn restart_value(width: u64) -> u32 {
 
 #[inline]
 fn restart_index_predicate<const REPORT: bool>(word: u32, width: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let pass = word == restart_value(width);
+    let pass = admit_restart_word(&mut rdna::seal::Evaluation::off(), word, width);
     if REPORT && let Some(visit) = visit {
-        visit.branch_for(allwhy::what_if::Rule::DrawRestartIndex, width as u8, if pass { Edge::Pass } else { Edge::Fail },
-            Some(u64::from(word)), None, DecisionForm::Exact);
+        visit.scope.check(visit.at, allwhy::what_if::Rule::DrawRestartIndex, width as u8, allwhy::what_if::Outcome::Exact(pass), Some(u64::from(word)));
     }
     pass
+}
+
+#[inline]
+fn restart_word_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
+    if word == restart_value(width) {
+        rdna::decide!(P, evaluation, "draw.index.restart.matches", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.restart.differs", false)
+    }
+}
+
+#[inline]
+fn admit_restart_word<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
+    let matches = restart_word_predicate(evaluation, word, width);
+    rdna::consume_decision!(P, evaluation, "draw.index.restart.admission", matches)
+}
+
+fn missing_restart_word(visit: &mut DrawVisit<'_>, width: u64) -> allwhy::what_if::Outcome {
+    use allwhy::what_if::Outcome;
+    let expected = restart_value(width);
+    // This compares the complete word, not just a width-sized truncation.
+    let mut probe = |word, class| {
+        if let Some(mut evaluation) = visit.restart_word_evaluation(width, class) {
+            admit_restart_word(&mut evaluation, word, width)
+        } else {
+            restart_index_predicate::<false>(word, width, None)
+        }
+    };
+    let matches = probe(expected, "sentinel");
+    let differs = probe(expected ^ 1, "different_word");
+    if matches && !differs {
+        Outcome::MaskEqual { mask: u32::MAX, expected }
+    } else {
+        Outcome::Unresolved("restart_word_partition_disagrees_with_native_predicate")
+    }
 }
 
 fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
@@ -4014,10 +4044,25 @@ fn draw_opcode_supported(opcode: u32) -> bool {
 
 #[inline]
 fn draw_opcode_supported_check<const OBSERVE: bool>(opcode: u32) -> ProductionCheck<bool> {
-    let value = draw_packet_words(opcode) != 0;
+    let value = admit_opcode(&mut rdna::seal::Evaluation::off(), opcode);
     ProductionCheck::new::<OBSERVE>("draw.rs::draw_opcode_supported_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::DRAW_OPCODE_UNSUPPORTED) }
     })
+}
+
+#[inline]
+fn opcode_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32) -> bool {
+    if draw_packet_words(opcode) != 0 {
+        rdna::decide!(P, evaluation, "draw.packet.opcode.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.opcode.refused", false)
+    }
+}
+
+#[inline]
+fn admit_opcode<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32) -> bool {
+    let admitted = opcode_predicate(evaluation, opcode);
+    rdna::consume_decision!(P, evaluation, "draw.packet.opcode.admission", admitted)
 }
 
 fn draw_payload_complete(c: &CommandCtx<'_>) -> bool {
@@ -4121,10 +4166,25 @@ fn indirect_count_fits(count: u32, device_limit: u32) -> bool {
 
 #[inline]
 fn indirect_count_fits_check<const OBSERVE: bool>(count: u32, device_limit: u32) -> ProductionCheck<bool> {
-    let value = count <= device_limit.max(1);
+    let value = admit_indirect_capacity(&mut rdna::seal::Evaluation::off(), count, device_limit);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_count_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE) }
     })
+}
+
+#[inline]
+fn indirect_capacity_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32, device_limit: u32) -> bool {
+    if count <= device_limit.max(1) {
+        rdna::decide!(P, evaluation, "draw.packet.indirect_capacity.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.indirect_capacity.refused", false)
+    }
+}
+
+#[inline]
+fn admit_indirect_capacity<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32, device_limit: u32) -> bool {
+    let admitted = indirect_capacity_predicate(evaluation, count, device_limit);
+    rdna::consume_decision!(P, evaluation, "draw.packet.indirect_capacity.admission", admitted)
 }
 
 #[inline]
@@ -4350,12 +4410,63 @@ fn texture_writer_contents<const OBSERVE: bool>(
 fn texture_writer_taint<const OBSERVE: bool>(
     book: &UnrunBook<'_>, base: u64, part: u8, shadow: Option<&mut DrawVisit<'_>>,
 ) -> Option<Vec<u64>> {
-    let roots = book.image_taint_roots(base);
     if OBSERVE && let Some(visit) = shadow {
-        visit.branch(TEXTURE_WRITER_TAINT, part, writer_edge(roots.is_some()), Some(base),
-            roots.as_ref().map(|_| hole::READ_BEFORE_WRITE), DecisionForm::Exact);
+        let roots = if let Some(taint) = book.taint() {
+            if let Some(mut evaluation) = visit.ordered_writer_state_evaluation(TEXTURE_WRITER_TAINT, part) {
+                taint.admit_image_roots(&mut evaluation, base)
+            } else {
+                taint.image_roots(base)
+            }
+        } else { None };
+        visit.check(TEXTURE_WRITER_TAINT, part, allwhy::what_if::Outcome::Exact(roots.is_none()), Some(base));
+        return roots;
     }
-    roots
+    book.image_taint_roots(base)
+}
+
+#[inline]
+fn ordered_writer_state<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unrun: &UnrunBook<'_>,
+) -> bool {
+    if unrun.unknown() == 0 {
+        rdna::decide!(P, evaluation, "draw.writer.destinations.bounded", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.writer.destinations.unknown", false)
+    }
+}
+
+#[inline]
+fn admit_ordered_writers<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unrun: &UnrunBook<'_>,
+) -> bool {
+    let bounded = ordered_writer_state(evaluation, unrun);
+    rdna::consume_decision!(P, evaluation, "draw.writer.destinations.admission", bounded)
+}
+
+#[cfg(test)]
+pub(super) fn seal_ordered_writer_states_fixture() -> rdna::seal::WitnessBatch {
+    use allwhy::what_if::Scope;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    let mut ordered = Unrun::default();
+    let base = crate::mem::GUEST_BASE + 256;
+    for blocked in [false, true] {
+        if blocked {
+            ordered.raise("unknown_destination");
+            ordered.taint.image_note(base, taint::ALL, 8);
+            ordered.taint.image_note(base, taint::ALL, 7);
+        }
+        let book = UnrunBook::replay(&mut ordered);
+        for part in 0..2 {
+            let roots = texture_writer_taint::<true>(&book, base, part, Some(&mut visit));
+            assert_eq!(roots, blocked.then(|| vec![7, 8]));
+            assert!(texture_writer_taint::<true>(&book, base + 256, part, Some(&mut visit)).is_none());
+        }
+        let mut evaluation = visit.ordered_writer_state_evaluation(UNKNOWN_WRITER_READ, 0).unwrap();
+        assert_eq!(admit_ordered_writers(&mut evaluation, &book), !blocked);
+    }
+    scope.take_sealed()
 }
 
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
@@ -4388,7 +4499,18 @@ fn unrun_findings<const OBSERVE: bool>(
             }
         }};
     }
-    if !decide::<OBSERVE>(shadow.as_deref_mut(), UNKNOWN_WRITER_READ, 0, unrun.unknown() == 0, None, None, DecisionForm::Exact) {
+    let writers_bounded = if OBSERVE && let Some(visit) = &mut shadow {
+        let bounded = if let Some(mut evaluation) = visit.ordered_writer_state_evaluation(UNKNOWN_WRITER_READ, 0) {
+            admit_ordered_writers(&mut evaluation, unrun)
+        } else {
+            admit_ordered_writers(&mut rdna::seal::Evaluation::off(), unrun)
+        };
+        visit.check(UNKNOWN_WRITER_READ, 0, allwhy::what_if::Outcome::Exact(bounded), None);
+        bounded
+    } else {
+        admit_ordered_writers(&mut rdna::seal::Evaluation::off(), unrun)
+    };
+    if !writers_bounded {
         found!(refusal::UNRUN_WRITER_READ, 0, unrun.unknown_roots(), true);
     }
     if let Issue::Indexed { index, ids, .. } = issue {
@@ -5268,7 +5390,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Result<Drawn, Skip> {
         self.start_draw::<OBSERVE>(shadow.as_deref_mut())?;
-        if !draw_opcode_supported(c.opcode) {
+        let opcode_supported = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(DrawVisit::draw_opcode_evaluation) {
+            admit_opcode(&mut evaluation, c.opcode)
+        } else {
+            draw_opcode_supported(c.opcode)
+        };
+        if !opcode_supported {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if !draw_predication::<false>(c.predicated, None) {

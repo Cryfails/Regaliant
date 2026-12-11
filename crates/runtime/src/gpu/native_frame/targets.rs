@@ -165,9 +165,27 @@ impl ColorSelect {
         ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), col_format: ctx(regs, 0x28714), mrt_mask }
     }
 
+    #[inline]
+    fn select_slot<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, slot: usize) -> bool {
+        if self.mask(slot) != 0 {
+            rdna::decide!(P, evaluation, "draw.color.slot.selected", true)
+        } else {
+            rdna::decide!(P, evaluation, "draw.color.slot.unselected", false)
+        }
+    }
+
+    #[inline]
+    fn admit_slot<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, slot: usize) -> bool {
+        let selected = self.select_slot(evaluation, slot);
+        rdna::consume_decision!(P, evaluation, "draw.color.slot.admission", selected)
+    }
+
     fn selects<const REPORT: bool>(&self, slot: usize, visit: Option<&mut DrawVisit<'_>>) -> bool {
-        decide::<REPORT>(visit, COLOR_SLOT, slot as u8, self.mask(slot) != 0,
-            None, None, DecisionForm::Selector("selected_color_slot"))
+        let selected = self.admit_slot(&mut rdna::seal::Evaluation::off(), slot);
+        if REPORT && let Some(visit) = visit {
+            visit.check(COLOR_SLOT, slot as u8, DrawOutcome::Selector { taken: selected, route: "selected_color_slot" }, None);
+        }
+        selected
     }
 
     /// The channels slot `i` writes (4 bits), 0: the slot is not drawn to.
@@ -1410,9 +1428,21 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
                     let feasible = (0..8).filter(|&case| inputs.iter().enumerate().all(|(bit, input)|
                         input.is_none_or(|v| v == (case & (1 << bit) != 0))
                     )).fold(0u64, |bits, case| bits | (1 << case));
-                    let domain = wifdraw::field_subset(feasible, |case| ColorSelect {
-                        write_masks: case & 1, col_format: (case >> 1) & 1, mrt_mask: (case >> 2) & 1,
-                    }.selects::<false>(0, None));
+                    let mut pass = 0;
+                    for case in 0..8 {
+                        if feasible & (1 << case) == 0 { continue; }
+                        let candidate = ColorSelect {
+                            write_masks: (case & 1) << shift, col_format: ((case >> 1) & 1) << shift,
+                            mrt_mask: ((case >> 2) & 1) << slot,
+                        };
+                        let selected = if let Some(mut evaluation) = visit.attachment_selection_evaluation(COLOR_SLOT, slot as u8, case as u8) {
+                            candidate.admit_slot(&mut evaluation, slot as usize)
+                        } else {
+                            candidate.selects::<false>(slot as usize, None)
+                        };
+                        if selected { pass |= 1 << case; }
+                    }
+                    let domain = DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass });
                     let active = match domain {
                         DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { pass: 0, .. }) => Some(false),
                         DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass }) if pass == feasible => Some(true),
@@ -1455,14 +1485,29 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
             let feasible = (0..32).filter(|&case| inputs.iter().enumerate().all(|(bit, input)|
                 input.is_none_or(|v| v == (case & (1 << bit) != 0))
             )).fold(0u64, |bits, case| bits | (1 << case));
-            let domain = wifdraw::field_subset(feasible, |case| {
+            let mut pass = 0;
+            for case in 0..32 {
+                if feasible & (1 << case) == 0 { continue; }
                 let mut candidate = regs.clone();
                 let has_depth = case & 1 != 0;
-                candidate.write_by_addr(0x28040, u32::from(has_depth));
-                candidate.write_by_addr(0x28044, (case >> 1) & 1);
-                candidate.write_by_addr(0x28800, ((case >> 2) & 3) | ((case >> 1) & 8));
-                uses_depth_attachment::<false>(&candidate, has_depth, &ds_facts_of(&candidate), None)
-            });
+                if !regs.proven_addr(0x28040) {
+                    candidate.write_by_addr(0x28040, u32::from(has_depth));
+                }
+                if !regs.proven_addr(0x28044) {
+                    candidate.write_by_addr(0x28044, (case >> 1) & 1);
+                }
+                if !regs.proven_addr(0x28800) {
+                    candidate.write_by_addr(0x28800, ((case >> 2) & 3) | ((case >> 1) & 8));
+                }
+                let facts = ds_facts_of(&candidate);
+                let selected = if let Some(mut evaluation) = visit.attachment_selection_evaluation(DEPTH_SLOT, 8, case as u8) {
+                    admit_depth_usage(&mut evaluation, &candidate, has_depth, &facts)
+                } else {
+                    uses_depth_attachment::<false>(&candidate, has_depth, &facts, None)
+                };
+                if selected { pass |= 1 << case; }
+            }
+            let domain = DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass });
             visit.check(DEPTH_SLOT, 8, domain, None);
         }
         let describe = |visit: &mut DrawVisit<'_>| {
@@ -1615,9 +1660,43 @@ pub(in crate::gpu::native_frame) fn seal_resolve_forms_fixture() -> rdna::seal::
 
 #[inline]
 fn uses_depth_attachment<const REPORT: bool>(regs: &Regs, has_depth: bool, facts: &DsFacts, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let selected = admit_depth_usage(&mut rdna::seal::Evaluation::off(), regs, has_depth, facts);
+    if REPORT && let Some(visit) = visit {
+        visit.check(DEPTH_SLOT, 8, DrawOutcome::Selector { taken: selected, route: "depth_attachment_used" }, None);
+    }
+    selected
+}
+
+#[inline]
+fn depth_usage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, has_depth: bool, facts: &DsFacts,
+) -> bool {
     let bounds_only = has_depth && ctx(regs, 0x28800) & (1 << 3) != 0;
-    let selects = facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only;
-    decide::<REPORT>(visit, DEPTH_SLOT, 8, selects, None, None, DecisionForm::Selector("depth_attachment_used"))
+    if facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only {
+        rdna::decide!(P, evaluation, "draw.depth.slot.selected", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.depth.slot.unselected", false)
+    }
+}
+
+#[inline]
+fn admit_depth_usage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, has_depth: bool, facts: &DsFacts,
+) -> bool {
+    let selected = depth_usage(evaluation, regs, has_depth, facts);
+    rdna::consume_decision!(P, evaluation, "draw.depth.slot.admission", selected)
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_attachment_selection_fixture() -> rdna::seal::WitnessBatch {
+    use super::issue::allwhy::what_if::Scope;
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let modes = crate::gpu::offer_modes::current();
+    let mut regs = Regs::unwritten();
+    regs.write_by_addr(CB_COLOR_CONTROL, 1 << 4);
+    what_if_targets(&regs, crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO, None, &modes, &mut DrawVisit { at, scope: &mut scope });
+    scope.take_sealed()
 }
 
 /// Inspect just the bound descriptions when another part of draw-state decode refused.

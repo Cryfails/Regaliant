@@ -176,11 +176,26 @@ impl Taint {
 
     /// Whether anything tainted or refused wrote the surface, and the commands that did.
     pub fn image_roots(&self, base: u64) -> Option<Vec<u64>> {
-        let v = self.images.get(&base)?;
-        let mut roots: Vec<u64> = v.iter().map(|&(_, c)| c).collect();
+        self.admit_image_roots(&mut rdna::seal::Evaluation::off(), base)
+    }
+
+    fn image_roots_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64,
+    ) -> Option<Vec<u64>> {
+        let Some(writes) = self.images.get(&base) else {
+            return rdna::decide!(P, evaluation, "draw.writer.taint.clear", None);
+        };
+        let mut roots: Vec<u64> = writes.iter().map(|&(_, cmd)| cmd).collect();
         roots.sort_unstable();
         roots.dedup();
-        Some(roots)
+        rdna::decide!(P, evaluation, "draw.writer.taint.blocked", Some(roots))
+    }
+
+    pub(in crate::gpu::native_frame) fn admit_image_roots<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64,
+    ) -> Option<Vec<u64>> {
+        let roots = self.image_roots_predicate(evaluation, base);
+        rdna::consume_decision!(P, evaluation, "draw.writer.taint.admission", roots)
     }
 
     /// The pixels of a `w` x `h` surface at `base` that depend on tainted or refused work: 1 each, row after row.

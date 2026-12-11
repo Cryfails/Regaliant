@@ -490,6 +490,9 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
     batches.extend(writer_seal_fixtures());
+    batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
+    batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
+    batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
     batches.push(crate::gpu::native_frame::images::seal_target_fields_fixture());
     batches.push(crate::gpu::native_frame::draw::survey::seal_packet_partition_fixtures());
     batches.push(crate::gpu::native_frame::targets::seal_resolve_forms_fixture());
@@ -703,6 +706,7 @@ impl Visit<'_> {
             ("draw.indirect.multi_flags", 2) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; DRAW_INDEX_ENABLE", "2"),
             ("draw.indirect.multi_flags", 3) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; USE_VGPRS", "3"),
             ("draw.indirect.count_address_alignment", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "COUNT_INDIRECT_ENABLE", "predicate part"),
+            ("draw.indirect.max_draw_count", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::indirect_count_fits_check", "multi count and actual device limit", "predicate part"),
             ("draw.indirect.stride", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::indirect_stride_ok_check", "multi count greater than one", "predicate part"),
             _ => return None,
         };
@@ -722,6 +726,80 @@ impl Visit<'_> {
             domain: "target register field's supported and refused classes",
             representative: class, preserved: "bound plane and all known related register fields",
         }, 0, "target_description")
+    }
+
+    pub(crate) fn color_load_evaluation(&mut self, part: u8, class: &'static str) -> Option<Evaluation<'_, On>> {
+        const PARTS: [&str; 16] = ["needed_slot0", "needed_slot1", "needed_slot2", "needed_slot3",
+            "needed_slot4", "needed_slot5", "needed_slot6", "needed_slot7", "preferred_slot0", "preferred_slot1",
+            "preferred_slot2", "preferred_slot3", "preferred_slot4", "preferred_slot5", "preferred_slot6", "preferred_slot7"];
+        let row = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open", check: "draw.color_pass.load_contents",
+            part: "predicate part", prerequisite: "LOAD of bound slot and proved geometry" };
+        self.evaluation(row, *PARTS.get(part as usize)?, class, Provenance::Premise {
+            missing: "ordered writer coverage for the attachment cell", preserved: "bound view and all actual layers and render area",
+        }, 0, "color_pass_load")
+    }
+
+    pub(crate) fn color_hole_evaluation(&mut self, slot: u8) -> Option<Evaluation<'_, On>> {
+        const SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+        let row = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::name_holes", check: "draw.color_pass.hole_dedup",
+            part: "predicate part", prerequisite: "concrete attachment hole" };
+        self.evaluation(row, *SLOTS.get(slot as usize)?, "named_hole", Provenance::Exact {
+            facts: "concrete attachment hole address and reason in the draw's name set",
+        }, 0, "color_pass_hole")
+    }
+
+    pub(crate) fn attachment_selection_evaluation(&mut self, rule: DrawRule, slot: u8, case: u8) -> Option<Evaluation<'_, On>> {
+        const SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+        const CASES: [&str; 32] = [
+            "case0", "case1", "case2", "case3", "case4", "case5", "case6", "case7",
+            "case8", "case9", "case10", "case11", "case12", "case13", "case14", "case15",
+            "case16", "case17", "case18", "case19", "case20", "case21", "case22", "case23",
+            "case24", "case25", "case26", "case27", "case28", "case29", "case30", "case31",
+        ];
+        let (prerequisite, scenario, domain) = match rule.id() {
+            "draw.color.slot_selected" => ("raster colour mode, masks and pixel exports", *SLOTS.get(slot as usize)?,
+                "nonempty color mask, nonzero format, and pixel export"),
+            "draw.depth.attachment_selected" => ("selected depth/stencil aspect with reads or writes", "depth_stencil",
+                "presence of each plane, each test enable, and depth bounds"),
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner: "targets.rs::what_if_targets", check: rule.id(),
+            part: "predicate part", prerequisite };
+        let class = *CASES.get(case as usize)?;
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain, representative: class, preserved: "known input values and the applicable attachment slot",
+        }, 0, "native_target_selection")
+    }
+
+    pub(crate) fn draw_opcode_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
+        let row = RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_opcode_supported_check",
+            check: "draw.packet.opcode", part: "predicate part", prerequisite: "identified draw command" };
+        self.evaluation(row, "decoded_packet", "actual_opcode", Provenance::Exact {
+            facts: "opcode of the draw command entering native packet admission",
+        }, 0, "native_draw_packet")
+    }
+
+    pub(crate) fn restart_word_evaluation(&mut self, width: u64, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let row = RowKey { family: "wifdraw", owner: "draw.rs::restart_index_ok", check: "draw.index.restart",
+            part: "index width (2 or 4)", prerequisite: "indexed nonzero draw with restart and admitted primitive" };
+        let scenario = match width { 2 => "u16", 4 => "u32", _ => return None };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "the full restart register word, equal to or different from the fixed sentinel",
+            representative: class, preserved: "index width and admitted indexed restart route",
+        }, 0, "fixed_restart_index")
+    }
+
+    pub(crate) fn ordered_writer_state_evaluation(&mut self, rule: DrawRule, part: u8) -> Option<Evaluation<'_, On>> {
+        let (owner, prerequisite, part_key, class) = match (rule.id(), part) {
+            ("draw.writer.texture_taint", 0) => ("draw.rs::texture_writer_taint", "sampled and storage image-base taint roots", "reader", "sampled"),
+            ("draw.writer.texture_taint", 1) => ("draw.rs::texture_writer_taint", "sampled and storage image-base taint roots", "reader", "storage"),
+            ("draw.writer.unknown_read", 0) => ("draw.rs::unrun_findings", "draw-wide taint from a writer with an unknown destination", "0", "draw"),
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner, check: rule.id(), part: part_key, prerequisite };
+        self.evaluation(row, "ordered_writer_state", class, Provenance::Exact {
+            facts: "current command's ordered writer book",
+        }, 0, "draw_writer_state")
     }
 
     pub(crate) fn completed_depth_evaluation(&mut self) -> Option<Evaluation<'_, On>> {

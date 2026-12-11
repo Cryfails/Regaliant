@@ -62,7 +62,7 @@ fn expect(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
 
 fn expect_report(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
     assert!(test_checks(scope, at, id).iter().any(|(slot, outcome, _)| *slot == part && matches!(
-        outcome, Outcome::Exact(actual) | Outcome::DrawTainted { pass: actual, .. } if *actual == pass
+        outcome, Outcome::Exact(actual) | Outcome::DrawTainted { pass: actual, .. } | Outcome::Selector { taken: actual, .. } if *actual == pass
     )), "{id} part {part} expected outcome {pass}: {:?}", test_checks(scope, at, id));
     assert!(!test_native_outcomes(scope, at, id).iter().any(|(slot, _)| *slot == part), "{id} credited a report");
 }
@@ -235,7 +235,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
             let scope = target_scope(|visit| {
                 assert_eq!(restart_index_predicate::<true>(word, width, Some(visit)), word == sentinel);
             });
-            expect(&scope, AT, "draw.index.restart", width as u8, word == sentinel);
+            expect_report(&scope, AT, "draw.index.restart", width as u8, word == sentinel);
             record(&scope);
         }
         let mut regs = index_regs(u32::from(width == 4));
@@ -454,11 +454,11 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
         for part in 0..=7 {
             expect_report(&scope, AT, "draw.writer.buffer_read", part, !(image || memory || missing));
         }
-        expect(&scope, AT, "draw.writer.unknown_read", 0, !missing);
+        expect_report(&scope, AT, "draw.writer.unknown_read", 0, !missing);
         for part in 0..=1 {
             expect_report(&scope, AT, "draw.writer.texture_memory", part, !(memory || missing));
             expect(&scope, AT, "draw.writer.texture_view", part, !image);
-            expect(&scope, AT, "draw.writer.texture_taint", part, !image);
+            expect_report(&scope, AT, "draw.writer.texture_taint", part, !image);
         }
         if memory || missing {
             assert!(!test_native_outcomes(&scope, AT, "draw.writer.texture_view").iter().any(|(part, _)| *part == 2));
@@ -486,7 +486,7 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
             let scope = target_scope(|visit| {
                 targets::what_if_targets(&regs, op::DRAW_INDEX_AUTO, Some(select), &modes, visit)
             });
-            expect(&scope, AT, "draw.color.slot_selected", slot as u8, mrt != 0);
+            expect_report(&scope, AT, "draw.color.slot_selected", slot as u8, mrt != 0);
             record(&scope);
         }
         for field in fields {
@@ -502,7 +502,7 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
                         visit,
                     )
                 });
-                expect(
+                expect_report(
                     &scope,
                     AT,
                     "draw.color.slot_selected",
@@ -521,7 +521,7 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
             targets::what_if_targets(&regs, op::DRAW_INDEX_AUTO, Some(select), &modes, visit)
         });
         let selected = format != 0 || stencil;
-        expect(&scope, AT, "draw.depth.attachment_selected", 8, selected);
+        expect_report(&scope, AT, "draw.depth.attachment_selected", 8, selected);
         if selected {
             expect(&scope, AT, "draw.depth.attachment_form", 8, format != 2);
         }
@@ -878,10 +878,10 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
                     if diagnostic { ColorLoad::Diagnostic } else { ColorLoad::Load });
             });
             expect(&scope, AT, "draw.color_pass.preferred_area", 0, expect_area == AREA);
-            expect(&scope, AT, "draw.color_pass.load_contents", 8 + slot as u8, expect_area == AREA);
+            expect_report(&scope, AT, "draw.color_pass.load_contents", 8 + slot as u8, expect_area == AREA);
             expect(&scope, AT, "draw.color_pass.unknown_writer", 0, !unknown);
             expect(&scope, AT, "draw.color_pass.diagnostic_load", slot as u8, diagnostic);
-            if let Some(first) = dedup { expect(&scope, AT, "draw.color_pass.hole_dedup", slot as u8, first); }
+            if let Some(first) = dedup { expect_report(&scope, AT, "draw.color_pass.hole_dedup", slot as u8, first); }
             record(&scope);
         }
     }

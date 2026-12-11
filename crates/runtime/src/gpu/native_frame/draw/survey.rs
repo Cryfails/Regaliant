@@ -632,7 +632,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     pub(super) fn what_if_prefix(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, visit: &mut DrawVisit<'_>) {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         let words = draw_packet_words(c.opcode);
-        production(Some(visit), OPCODE, 0, Some(u64::from(c.opcode)), draw_opcode_supported_check::<true>(c.opcode));
+        visit.check(OPCODE, 0, Outcome::Exact(draw_opcode_supported(c.opcode)), Some(u64::from(c.opcode)));
         let instances = instance_count_proof::<true>(c);
         let value = instances.result.is_ok().then_some(u64::from(c.num_instances));
         let _ = capture_decision(Some(visit), 0, value, instances);
@@ -793,14 +793,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 None => visit.guarded("COUNT_INDIRECT_ENABLE=1", count_use),
             }
             what_if_zero(visit, count);
-            let limit = caps.max_indirect_count.max(1);
             if let Some(count) = count {
-                production(Some(visit), INDIRECT_COUNT, 0, Some(u64::from(count)), indirect_count_fits_check::<true>(count, caps.max_indirect_count));
+                visit.check(INDIRECT_COUNT, 0, Outcome::Exact(indirect_count_fits(count, caps.max_indirect_count)), Some(u64::from(count)));
             } else {
-                // The device limit is the sole boundary of this u32 check.
-                let cases = [Some(limit), limit.checked_add(1)].into_iter().flatten()
-                    .map(|count| indirect_count_fits_check::<true>(count, caps.max_indirect_count).branch.unwrap());
-                visit.production_partition(INDIRECT_COUNT, 0, Outcome::Interval { pass_through: limit }, None, cases);
+                let outcome = what_if_indirect_capacity(visit, caps.max_indirect_count);
+                visit.check(INDIRECT_COUNT, 0, outcome, None);
             }
             let stride = word(7);
             let stride_rule = |visit: &mut DrawVisit<'_>| {
@@ -1853,6 +1850,24 @@ fn what_if_sgpr(visit: &mut DrawVisit<'_>, loc: Option<u32>, instance: bool) {
     visit.check(INDIRECT_SGPR, part, outcome, None);
 }
 
+fn what_if_indirect_capacity(visit: &mut DrawVisit<'_>, max: u32) -> Outcome {
+    let limit = max.max(1);
+    let mut agrees = true;
+    // The reported device limit is the sole cutoff for a u32 packet count.
+    // A u32::MAX limit has no feasible above-limit class for that report.
+    for (count, class, fits) in [(Some(limit), "limit_or_less", true), (limit.checked_add(1), "above_limit", false)] {
+        let Some(count) = count else { continue };
+        let passed = if let Some(mut evaluation) = visit.packet_field_evaluation(INDIRECT_COUNT, 0, "offered_capacity", class) {
+            admit_indirect_capacity(&mut evaluation, count, max)
+        } else {
+            indirect_count_fits(count, max)
+        };
+        agrees &= passed == fits;
+    }
+    if agrees { Outcome::Interval { pass_through: limit } }
+    else { Outcome::Unresolved("indirect_device_capacity_partition_changed") }
+}
+
 fn what_if_stride(visit: &mut DrawVisit<'_>, record: u64) {
     let min = record as u32;
     let scenario = if record == 20 { "indexed_record" } else { "nonindexed_record" };
@@ -1874,6 +1889,15 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
     let mut scope = allwhy::what_if::Scope::seal_fixture();
     let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
     let mut visit = DrawVisit { at, scope: &mut scope };
+    for (opcode, supported) in [(op::DRAW_INDEX_AUTO, true), (op::DRAW_INDEX_2, true), (0, false)] {
+        let mut evaluation = visit.draw_opcode_evaluation().unwrap();
+        assert_eq!(admit_opcode(&mut evaluation, opcode), supported);
+    }
+    assert_eq!(what_if_indirect_capacity(&mut visit, 1), Outcome::Interval { pass_through: 1 });
+    assert_eq!(what_if_indirect_capacity(&mut visit, u32::MAX), Outcome::Interval { pass_through: u32::MAX });
+    for width in [2, 4] {
+        assert_eq!(missing_restart_word(&mut visit, width), Outcome::MaskEqual { mask: u32::MAX, expected: restart_value(width) });
+    }
     what_if_zero(&mut visit, None);
     what_if_sgpr(&mut visit, None, false);
     what_if_sgpr(&mut visit, None, true);

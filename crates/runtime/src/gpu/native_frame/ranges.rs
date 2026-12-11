@@ -161,6 +161,11 @@ pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
     // field independently increases base or length. The extrema detect
     // uniform classes; otherwise there is one count cut per base/stride.
     if !watch.enabled() { return; }
+    let linear = linear_field_outcome(words[1], words[3]);
+    watch.record(R::BufferScalar, 0, linear, None, None);
+    if !may_admit_descriptor(words[3]) || matches!(linear, RangeOutcome::Exact(false)) {
+        return;
+    }
     let min_base = (u64::from(words[1].unwrap_or(0) & 0xffff) << 32) | u64::from(words[0].unwrap_or(0) & !3);
     let max_base = (u64::from(words[1].unwrap_or(0xffff) & 0xffff) << 32) | u64::from(words[0].unwrap_or(u32::MAX) & !3);
     let stride = words[1].map(|word| (word >> 16) & 0x3fff);
@@ -181,7 +186,6 @@ pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
     watch.under_proof("descriptor_words_pass_type_reserved_and_scalar_linear_checks", || {
         partition(watch, R::ScalarSpan, SCALAR_SPAN, outcome, "span_is_monotone_in_independent_base_stride_and_record_count");
     });
-    watch.record(R::BufferScalar, 0, linear_field_outcome(words[1], words[3]), None, None);
 }
 
 const TARGET_LINEAR: &str = "declared_linear_range";
@@ -201,7 +205,7 @@ fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome 
             classes += 1;
         }
     }
-    if classes == 1 {
+    if bits == 0 || classes == 1 {
         RangeOutcome::Exact(bits != 0)
     } else {
         RangeOutcome::Finite { encodings: classes, pass_bits: bits }
@@ -209,7 +213,7 @@ fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome 
 }
 
 fn may_admit_descriptor(control: Option<u32>) -> bool {
-    control.is_none_or(|word| Vsharp::type_of_word(word) == 0 && word & crate::gpu::desc::V_UNMAPPED_WORD3 == 0)
+    control.is_none_or(|word| Vsharp::decode(&[0, 0, 0, word]).unmapped_field().is_none())
 }
 
 fn nonempty_declaration(range: Option<GuestRange>) -> bool {
@@ -217,7 +221,12 @@ fn nonempty_declaration(range: Option<GuestRange>) -> bool {
 }
 
 fn observe_target_descriptor(words: [Option<u32>; 4], scalar: bool, watch: impl Watch) {
-    watch.under_proof("descriptor_source_supplies_all_four_dwords", || {
+    if scalar && !may_admit_descriptor(words[3]) {
+        return;
+    }
+    let input = if scalar { "descriptor_words_are_available_and_admit_scalar_linear_check" }
+        else { "descriptor_source_supplies_all_four_dwords" };
+    watch.under_proof(input, || {
         let linear = linear_field_outcome(words[1], words[3]);
         partition(watch, R::TargetLinear, TARGET_LINEAR, linear, "four_swizzle_and_add_tid_bit_pairs_cover_every_word_encoding");
         if matches!(linear, RangeOutcome::Exact(false)) || !may_admit_descriptor(words[3]) {

@@ -333,4 +333,16 @@ fn wifrange_partial_vector_partition_evaluates_every_feasible_select_and_count_c
             }
         }
     }
+
+    // A known swizzle or ADD_TID bit excludes the linear branch even
+    // when the other word is missing. A known invalid type does so too.
+    for words in [
+        [None, Some(1 << 31), None, None],
+        [None, None, None, Some(1 << 23)],
+        [None, None, None, Some(1 << 30)],
+    ] {
+        let mut scope = Scope::default();
+        ranges::observe_partial_vector_range(&res, words, &Capture::new(at, &mut scope, 0));
+        assert!(!scope.checks.contains_key(&at));
+    }
 }

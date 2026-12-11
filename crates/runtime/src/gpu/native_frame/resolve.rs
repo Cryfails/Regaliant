@@ -71,6 +71,32 @@ const BUFFER_BYTES: u64 = 128 << 20;
 /// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
 
+/// Flagged replay runs the same jobs in order, with exclusive space for all
+/// their records. Only an intermediate chunk needs an extra submit. The last
+/// one is drained by the command's existing picture fence (or the frame fence).
+pub(super) fn record_picture_batches(
+    rec: &mut dyn super::issue::seam::Recorder,
+    limit: usize,
+    jobs: &[Job],
+    epoch: u64,
+    mut record: impl FnMut(vk::CommandBuffer, &[Job], Stamp, u64) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let mut chunks = jobs.chunks(limit).peekable();
+    while let Some(chunk) = chunks.next() {
+        let ring = rec.begin_picture_resolve()?;
+        let cb = rec.cmd();
+        let stamp = Stamp { recording: rec.recording(), start: epoch, now: rec.write_epoch() };
+        if let Err(reason) = record(cb, chunk, stamp, ring) {
+            rec.wait_picture_resolve()?;
+            return Err(reason);
+        }
+        if chunks.peek().is_some() {
+            rec.wait_picture_resolve()?;
+        }
+    }
+    Ok(())
+}
+
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
 /// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
 /// (the pair around each dispatch, and the write-after-read barrier before an update of the run table or the key table).
@@ -917,6 +943,9 @@ pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
     let (log_len, unknown) = (book.log_len(), book.unknown());
     let mut images = HashMap::new();
     if jobs.iter().any(|j| j.kind == Kind::Image) {
+        // Only saved replay calls note_proofs. The optional picture tool reads
+        // the USE_IMAGE rows the resolver already writes for these jobs.
+        cx.images.note_prt_resolver_reads();
         if let Some(t) = super::bindless::existing() {
             // One answer for each distinct view of a surface (many slots look at the same levels).
             let mut seen: HashMap<(u64, (u32, u32), (u32, u32)), Option<(&'static str, u32)>> = HashMap::new();

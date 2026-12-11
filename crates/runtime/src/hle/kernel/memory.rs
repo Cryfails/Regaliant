@@ -500,6 +500,8 @@ mod tests {
     /// Real committed host memory under a direct mapping of `pages` pages at `base` (physical `PHYS`, one block of type 3) and a
     /// flexible mapping of 2 pages after it; a block of type 2 follows the direct one in physical memory.
     fn setup(base: u64, pages: u64) -> (u64, u64) {
+        // These bodies run in separate processes and can hit process-time diagnostics.
+        super::super::time::init_fixture_once(4_000_000_000);
         let size = (pages + 2) * PAGE;
         assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
         let vma = |start: u64, size: u64, kind: VmaKind, phys: u64, name: &str| Vma { start, size, kind, prot: RW, phys, mtype: 0, name: name.into(), slots: 0, off: 0, born: 0 };

@@ -813,6 +813,8 @@ pub struct NativeImages {
     stand: standin::State,
     /// The sparse residency state (`images/sparse/make.rs`): what the device offers, the binder and page pool, the records of the sparse images.
     sparse: sparse::make::State,
+    /// Pending statically resolved reads for the current saved-replay command.
+    prt_reads: Option<Box<std::cell::RefCell<super::prtpics::Reads>>>,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
     /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
     surf_epoch: u64,
@@ -1136,7 +1138,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, depth_moves: Default::default(), last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
+        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, depth_moves: Default::default(), last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), prt_reads: None, cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
     }
 
 
@@ -1466,6 +1468,11 @@ impl ImageStore for NativeImages {
         if self.ledger.log_on && !write {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
+            // Includes compute image tables, whose successful entries resolve
+            // here without going through the direct-texture log_read call.
+            if let Some(reads) = &self.prt_reads {
+                reads.borrow_mut().bases.insert(s.base);
+            }
         }
         if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
@@ -1920,6 +1927,9 @@ impl ImageStore for NativeImages {
         if !self.ledger.log_on {
             return;
         }
+        if let Some(reads) = &self.prt_reads {
+            reads.borrow_mut().bases.insert(base);
+        }
         let c = if self.ledger.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.ledger.cmd) };
         let mut m = self.ledger.read_fields.borrow_mut();
         let v = m.entry(self.canon(base)).or_default();
@@ -1971,6 +1981,28 @@ impl ImageStore for NativeImages {
             refused_writer: any_layer(&self.ledger.refused, base),
             guest_range: e.range,
         })
+    }
+
+    fn take_prt_reads(&mut self) -> super::prtpics::Reads {
+        self.prt_reads.as_mut().map_or_else(Default::default, |r| std::mem::take(r.get_mut()))
+    }
+
+    fn note_prt_resolver_reads(&mut self) {
+        if let Some(reads) = &mut self.prt_reads {
+            reads.get_mut().resolver = true;
+        }
+    }
+
+    fn prt_picture_key(&self, arena: &dyn Arena, base: u64) -> Option<super::prtpics::ImageKey> {
+        self.picture_key(arena, base)
+    }
+
+    fn prt_picture_slot(&self, arena: &dyn Arena, view: bindless::ViewInfo) -> Option<super::prtpics::ImageKey> {
+        self.picture_slot(arena, view)
+    }
+
+    fn prt_picture_facts(&self, key: super::prtpics::ImageKey) -> Option<super::prtpics::Facts> {
+        self.picture_facts(key)
     }
 
     fn command_reads(&self) -> BTreeMap<u64, BTreeSet<u64>> {

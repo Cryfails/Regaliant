@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--prt-pictures] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -81,6 +81,8 @@ pub struct ReplayArgs {
     /// `--compare-gimg`: after each frame's final submit, the images of the save's `gimg-<i>.bin` are compared with the native images
     /// and the table is written (`gimgcmp.rs`). Test side only.
     pub compare_gimg: bool,
+    /// Capture sampled PRT image previews in replay, in the session output folder.
+    pub prt_pictures: bool,
     /// `--gpu-time`: each submission of a frame is stamped with timestamp queries and the replay prints `gpu_time` lines (`issue/gputime.rs`).
     /// Test side only; off by default (then no query pool is made and nothing is recorded).
     pub gpu_time: bool,
@@ -95,6 +97,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut run_all, mut lax_input, mut lax_store, mut lax_keys) = (false, false, None, None);
     let mut dump = Vec::new();
     let mut compare_gimg = false;
+    let mut prt_pictures = false;
     let mut gpu_time = false;
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
@@ -117,6 +120,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--lax-store" => lax_store = Some(PathBuf::from(value("a folder")?)),
             "--lax-keys" => lax_keys = Some(value("a save name")?),
             "--compare-gimg" => compare_gimg = true,
+            "--prt-pictures" => prt_pictures = true,
             "--gpu-time" => gpu_time = true,
             "--dump-image" => dump.push(super::dump::DumpWhat::parse(&value("display or a hex guest base")?).map_err(|e| format!("{e}. {USAGE_REPLAY}"))?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
@@ -148,10 +152,13 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if compare_gimg && (census || store_input.is_some()) {
         return Err(format!("--compare-gimg goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
+    if prt_pictures && (census || store_input.is_some()) {
+        return Err(format!("--prt-pictures requires native image recording. {USAGE_REPLAY}"));
+    }
     if gpu_time && (census || store_input.is_some()) {
         return Err(format!("--gpu-time goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, lax_keys, dump, compare_gimg, gpu_time })
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, lax_keys, dump, compare_gimg, prt_pictures, gpu_time })
 }
 
 /// What one run of a frame made.
@@ -372,6 +379,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();
         }
+        if a.prt_pictures {
+            images.enable_prt_pictures();
+        }
         consumers.images = Box::new(images);
         let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared(registry.clone()) } else { super::draw::DrawLane::live(registry.clone()) }.map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(a.run_all);
@@ -394,6 +404,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     }
     if a.compare_gimg {
         session.set_compare(super::gimgcmp::ComparePlan { out: a.out.clone() });
+    }
+    if a.prt_pictures {
+        session.set_prt_pictures(a.out.clone());
     }
     if a.gpu_time {
         session.set_gpu_time().map_err(|e| format!("--gpu-time: {e}"))?;
@@ -825,7 +838,7 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, gpu_time: false });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, prt_pictures: false, gpu_time: false });
         let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
         assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
         assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());

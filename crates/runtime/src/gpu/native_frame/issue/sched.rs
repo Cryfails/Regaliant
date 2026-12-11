@@ -238,6 +238,7 @@ pub struct World {
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
     pub rec: VkRecorder,
+    pub prt_pictures: Option<super::super::prtpics::FramePictures>,
     pub holes: HoleBook,
     pub draws: Tally,
     pub dispatches: Tally,
@@ -290,7 +291,7 @@ pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, prt_pictures: None, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -314,6 +315,55 @@ impl World {
             }
         }
         result
+    }
+
+    fn prt_reads(&mut self, at: At, dispatch: bool, verdict: &Verdict, tainted: bool) {
+        use super::super::prtpics::ReferenceTiming;
+        let Some(mut pictures) = self.prt_pictures.take() else { return };
+        let reads = self.images.take_prt_reads();
+        if reads.resolver && *verdict != Verdict::Done {
+            self.close_draw();
+            if let Err(reason) = self.rec.submit_wait() {
+                pictures.coverage_issue(at, reason);
+            }
+        }
+        if *verdict == Verdict::Done {
+            let mut keys: BTreeMap<_, _> = reads.bases.into_iter()
+                .filter_map(|base| self.images.prt_picture_key(&self.arena, base).map(|key| (key, false)))
+                .collect();
+            if reads.resolver {
+                self.close_draw();
+                match self.rec.submit_wait() {
+                    Ok(()) => {
+                        for view in pictures.resolved_views(at, &mut self.rec) {
+                            if let Some(key) = self.images.prt_picture_slot(&self.arena, view) {
+                                keys.insert(key, true);
+                            }
+                        }
+                    }
+                    Err(reason) => pictures.coverage_issue(at, reason),
+                }
+            }
+            for (key, resolved) in keys {
+                if pictures.note_read(key, at, dispatch, tainted, resolved) {
+                    self.close_draw();
+                    if let Some(facts) = self.images.prt_picture_facts(key) {
+                        let image_timing = if facts.image_written {
+                            ReferenceTiming::BeforeWrite
+                        } else if facts.write_unproven {
+                            ReferenceTiming::Unproven
+                        } else {
+                            ReferenceTiming::FrameStart
+                        };
+                        let timing = facts.backing_ranges.iter()
+                            .map(|&(base, bytes)| self.rec.picture_range_timing(base, bytes))
+                            .chain([image_timing]).max().unwrap_or(image_timing);
+                        pictures.capture(key, facts, timing, &mut self.rec);
+                    }
+                }
+            }
+        }
+        self.prt_pictures = Some(pictures);
     }
 
     /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
@@ -368,7 +418,10 @@ impl World {
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
     pub fn holes_after_fence(&mut self) {
-        let (found, uses) = self.rec.ring().after_fence();
+        let (mut found, mut uses) = self.rec.ring().after_fence();
+        if let Some(ring) = self.rec.picture_descriptors() {
+            ring.take_diagnostics(&mut found, &mut uses);
+        }
         // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
@@ -664,6 +717,7 @@ impl CommandHook for Hook {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
+        w.prt_reads(at, false, &v, tainted);
         w.draws.note_taint(v, tainted);
     }
 }
@@ -710,6 +764,7 @@ impl DispatchSink for DispatchAdapter {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
         }
+        w.prt_reads(*at, true, &v, tainted);
         w.dispatches.note_taint(v, tainted);
         v
     }

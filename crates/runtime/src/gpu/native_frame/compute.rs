@@ -3826,7 +3826,7 @@ impl SeamCompute {
             }
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
-        let cb = cx.io.rec.cmd();
+        let mut cb = cx.io.rec.cmd();
         if let Some(n) = cx.io.rec.failed() {
             return Err(Why::new(n));
         }
@@ -3836,8 +3836,15 @@ impl SeamCompute {
         }
         if let Some(runs) = &runs {
             let uses = cx.unrun.records_uses();
-            let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            if let Some(limit) = uses.then(|| cx.io.rec.picture_resolve_jobs()).flatten() {
+                super::resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, ring| {
+                    self.gpu.resolve(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, true)
+                }).map_err(Why::new)?;
+                cb = cx.io.rec.cmd();
+            } else {
+                let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+                self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            }
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
             if uses {

@@ -505,6 +505,7 @@ pub struct VkRecorder {
     recording_epoch: u64,
     /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
     ring: Ring,
+    picture_descriptors: Option<super::super::prtpics::descriptor::Ring>,
     /// The ring has not been reset for the frame being recorded.
     ring_reset: bool,
     /// What the recorder owes after a read or a write through an address no range names, and the write epoch (`Unbounded`).
@@ -567,7 +568,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: None, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -636,10 +637,40 @@ impl VkRecorder {
         &self.ring
     }
 
+    pub(in crate::gpu::native_frame) fn enable_picture_descriptors(&mut self) -> Result<(), String> {
+        // A device without buffer addresses already refuses GPU-resolved
+        // descriptors by name. Its directly known PRT reads can still be pictured.
+        if self.ring.address() == 0 {
+            return Ok(());
+        }
+        if let Some(ring) = &mut self.picture_descriptors {
+            ring.clear_frame();
+        } else {
+            self.picture_descriptors = Some(super::super::prtpics::descriptor::Ring::new()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn set_test_picture_descriptors(
+        &mut self,
+        ring: super::super::prtpics::descriptor::Ring,
+    ) {
+        self.picture_descriptors = Some(ring);
+    }
+
+    pub(in crate::gpu::native_frame) fn picture_descriptors(&mut self) -> Option<&mut super::super::prtpics::descriptor::Ring> {
+        self.picture_descriptors.as_mut()
+    }
+
     /// The guest ranges written since the last call (and forgets them).
     pub fn take_dirty(&mut self) -> RangeSet {
         self.all_dirty = false;
         std::mem::take(&mut self.dirty)
+    }
+
+    pub(super) fn picture_range_timing(&self, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+        picture_range_timing(&self.dirty, self.all_dirty, base, bytes)
     }
 
     fn begin(&mut self) {
@@ -756,6 +787,9 @@ impl VkRecorder {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
+            }
+            if let Some(ring) = &mut self.picture_descriptors {
+                ring.drain_after_fence();
             }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
@@ -921,6 +955,15 @@ fn note_write(runs: &[(vk::Buffer, u64, u64)], b: &BufRef, u: Use, dirty: &mut R
     }
 }
 
+fn picture_range_timing(dirty: &RangeSet, unbounded: bool, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+    use super::super::prtpics::ReferenceTiming;
+    match (dirty.overlaps(base, base.saturating_add(bytes)), unbounded) {
+        (false, _) => ReferenceTiming::FrameStart,
+        (true, false) => ReferenceTiming::BeforeWrite,
+        (true, true) => ReferenceTiming::Unproven,
+    }
+}
+
 /// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
 const CP_UNALIGNED: &str = "cp_unaligned";
 
@@ -989,6 +1032,18 @@ impl Recorder for VkRecorder {
     fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer {
         self.recording_epoch = self.recording_epoch.wrapping_add(1);
         self.cmd()
+    }
+
+    fn picture_resolve_jobs(&self) -> Option<usize> {
+        self.picture_descriptors.as_ref().map(|ring| ring.job_limit())
+    }
+
+    fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
+        self.picture_descriptors.as_mut().expect("enabled picture resolver").begin_batch()
+    }
+
+    fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
+        self.submit_wait()
     }
 
     fn write_epoch(&self) -> u64 {
@@ -1406,6 +1461,18 @@ mod tests {
         let (_, d) = image_step(None, Use::Depth { write: true }, C);
         let (s, _) = image_step(Some(d), Use::Depth { write: false }, C);
         assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
+    }
+
+    #[test]
+    fn saved_picture_timing_distinguishes_proven_writes_possible_writes_and_disjoint_ranges() {
+        use super::super::super::prtpics::ReferenceTiming;
+        let mut dirty = RangeSet::default();
+        dirty.add(10, 20);
+        for (unbounded, expected) in [(false, ReferenceTiming::BeforeWrite), (true, ReferenceTiming::Unproven)] {
+            assert!(picture_range_timing(&dirty, unbounded, 5, 6) == expected);
+            assert!(picture_range_timing(&dirty, unbounded, 5, 5) == ReferenceTiming::FrameStart);
+            assert!(picture_range_timing(&dirty, unbounded, 20, 5) == ReferenceTiming::FrameStart);
+        }
     }
 
     #[test]

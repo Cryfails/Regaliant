@@ -33,6 +33,7 @@ pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
 pub mod dump;
+mod prtpics;
 pub mod gimgcmp;
 pub mod compute;
 pub mod effects;

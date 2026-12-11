@@ -475,6 +475,17 @@ pub trait Recorder {
     fn write_epoch(&self) -> u64 {
         0
     }
+    /// The resolver's job budget for the optional replay picture batch.
+    fn picture_resolve_jobs(&self) -> Option<usize> {
+        None
+    }
+    /// Starts a picture resolver batch in the buffer recycled after the last fence.
+    fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
+        unreachable!("only the picture recorder supplies a job budget")
+    }
+    fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
+        unreachable!("only the picture recorder supplies a job budget")
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);
@@ -1834,6 +1845,26 @@ pub trait ImageStore {
     }
     /// Replay test tool (`--compare-gimg`): the images (by guest base) each command read through a texture this frame, by command
     /// key. Empty by default and when the writer log is off.
+    // Only the saved replay scheduler calls these methods.
+    fn take_prt_reads(&mut self) -> super::super::prtpics::Reads {
+        super::super::prtpics::Reads::default()
+    }
+
+    fn note_prt_resolver_reads(&mut self) {
+    }
+
+    fn prt_picture_key(&self, _arena: &dyn Arena, _base: u64) -> Option<super::super::prtpics::ImageKey> {
+        None
+    }
+
+    fn prt_picture_slot(&self, _arena: &dyn Arena, _view: super::super::bindless::ViewInfo) -> Option<super::super::prtpics::ImageKey> {
+        None
+    }
+
+    fn prt_picture_facts(&self, _key: super::super::prtpics::ImageKey) -> Option<super::super::prtpics::Facts> {
+        None
+    }
+
     fn command_reads(&self) -> std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> {
         std::collections::BTreeMap::new()
     }

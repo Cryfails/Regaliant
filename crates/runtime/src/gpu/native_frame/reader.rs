@@ -3292,6 +3292,9 @@ fn header_only_nop(header: u32) -> bool {
     (header >> 16) & 0x3fff == 0x3fff
 }
 
+mod seal_boundaries;
+pub(crate) use seal_boundaries::replay_live_only_proofs;
+
 #[cfg(test)]
 pub(crate) mod wiftrans4b1;
 

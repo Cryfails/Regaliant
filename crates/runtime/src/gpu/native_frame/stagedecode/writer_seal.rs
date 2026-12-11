@@ -96,7 +96,61 @@ pub(super) fn report(
     let Some(run) = scope.shader_checks.seal_run() else {
         return Some(stage_report(&mut Evaluation::off(), &view, ranges));
     };
+    if matches!(run, rdna::seal::Run::Replay { .. }) {
+        report_writer_candidates(scope, &view, at, row, ranges);
+    }
     Some(observe(On::seal_batch(scope), run, at, row, &view, ranges))
+}
+
+fn report_writer_candidates(
+    scope: &mut Scope, view: &StageWriterView, at: At, row: RowKey<'static>, ranges: &[GuestRange],
+) {
+    use super::super::issue::allwhy::writer_log::{Attribution, ReadVersion, Resource};
+    for range in ranges {
+        let Some(end) = range.base.checked_add(range.len) else { continue };
+        let result = view.visit_attribution(range.base..end, ReadVersion::Ordered(Resource::Buffer), |piece| {
+            if let Attribution::Candidates { base, later } = piece.result {
+                scope.replay_finding(at, Some(row), "ordered_replay_writer", "writer_ambiguous",
+                    format_args!("frame={} bytes={:#x}..{:#x} base={base:?} later={later:?}",
+                        view.frame(), piece.bytes.start, piece.bytes.end));
+            }
+        });
+        if let Err(reason) = result {
+            scope.replay_finding(at, Some(row), "ordered_replay_writer", reason.reason(),
+                format_args!("frame={} bytes={:#x}..{end:#x}", view.frame(), range.base));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fixm2c_report_names_the_actual_ambiguous_writer_interval() {
+    use super::super::issue::{allwhy::{CollectWithWhatIf, ReplayDiagnostics, writer_log::{
+        ExecutedWrite, Extent, Predication, Resource, Strength, WriterOwner,
+    }}, seam::Unrun};
+    let mut totals = Default::default();
+    let mut frame = CollectWithWhatIf::start(&totals, 2);
+    let write = |frame: &mut _, bytes, seq, strength| {
+        let frame = CollectWithWhatIf::collecting(frame);
+        let at = At { queue: 1, submit: 3, seq, packet: 0x1000 };
+        let reservation = frame.reserve_writer(&Unrun::default(), Extent::Exact(bytes), ExecutedWrite {
+            owner: Some(WriterOwner { at, opcode: 0 }), strength, resource: Resource::Buffer,
+            predication: Predication::Unconditional, origin: None,
+        }, false);
+        assert!(reservation.is_some());
+        frame.finish_writer(reservation, true);
+    };
+    write(&mut frame, 8..24, 1, Strength::Definite);
+    write(&mut frame, 12..16, 2, Strength::May);
+    let view = CollectWithWhatIf::collecting(&mut frame).writer_read_view(&Unrun::default(), None);
+    let scope = CollectWithWhatIf::what_if(&mut frame);
+    let at = At { queue: 1, submit: 3, seq: 3, packet: 0x1010 };
+    report_writer_candidates(scope, &view, at, PROGRAM, &[GuestRange { base: 8, len: 16 }]);
+    let output = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+    let gaps: Vec<_> = output.lines().filter(|line| line.starts_with("seal_runtime_gap=writer_ambiguous")).collect();
+    assert_eq!(gaps.len(), 1);
+    assert!(gaps[0].contains("stage.program.bytes"));
+    assert!(gaps[0].contains("bytes=0xc..0x10") && gaps[0].contains("seq=3"));
 }
 
 fn observe(

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
 pub(crate) mod catalogues;
+pub(crate) mod replay;
 pub(crate) mod translation_replay;
 #[cfg(test)]
 mod tests;
@@ -266,6 +267,18 @@ struct Count {
     gaps: usize,
 }
 
+impl Count {
+    fn add(&mut self, other: &Self) {
+        self.rows += other.rows;
+        self.witnessed += other.witnessed;
+        self.one_sided += other.one_sided;
+        self.residual += other.residual;
+        self.live_only += other.live_only;
+        self.retired += other.retired;
+        self.gaps += other.gaps;
+    }
+}
+
 pub(crate) struct Audit {
     families: BTreeMap<String, Count>,
     gaps: Vec<String>,
@@ -296,13 +309,7 @@ impl Audit {
         let mut total = Count::default();
         for (family, count) in &self.families {
             append_count(&mut report, family, count);
-            total.rows += count.rows;
-            total.witnessed += count.witnessed;
-            total.one_sided += count.one_sided;
-            total.residual += count.residual;
-            total.live_only += count.live_only;
-            total.retired += count.retired;
-            total.gaps += count.gaps;
+            total.add(count);
         }
         append_count(&mut report, "TOTAL", &total);
         writeln!(

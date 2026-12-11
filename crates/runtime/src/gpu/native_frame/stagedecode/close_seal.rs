@@ -284,7 +284,6 @@ pub(super) fn census_class<C: Census>() -> &'static str {
     if C::ENABLED { "with_census" } else { "without_census" }
 }
 
-#[cfg(test)]
 pub(crate) fn census_domain_proof() -> crate::seal_audit::DomainProof<'static> {
     use super::super::{images::NoDiag, issue::allwhy::ReplayCensus};
     use crate::seal_audit::{Direction, DomainProof};

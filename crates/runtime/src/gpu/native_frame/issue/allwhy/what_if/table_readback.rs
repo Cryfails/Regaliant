@@ -322,15 +322,40 @@ impl Probe {
                 record_texture(scope, ticket.at, ticket.epoch, publication, &record, slot,
                     request.resource, request.table_entry, fixture, writer.clone());
             }
-            let Ok(seal) = ticket.selection else { continue };
             for region in ticket.lookups {
                 let lookup = region.lookup;
+                let row = super::wifrange::replay_row("compute.rs::read_table", "table.select.index_domain");
+                let seal = match ticket.selection {
+                    Ok(seal) => seal,
+                    Err(source) => {
+                        if !fixture {
+                            scope.replay_finding(ticket.at, Some(row), "fenced_shader_lookup", "lookup_marker_missing",
+                                format_args!("table={} epoch={} slab={} offset={} cause={source:?}",
+                                    lookup.table, ticket.epoch, ticket.slab, ticket.offset + u64::from(region.offset)));
+                        }
+                        continue;
+                    }
+                };
+                let mut reached = false;
                 for entry in 0..=lookup.entries {
                     let [mask, payload] = region.mark(words, entry);
                     if mask == 0 { continue; }
-                    FencedSelection { seal, mask }.record(
+                    reached = true;
+                    let valid = FencedSelection { seal, mask }.record(
                         scope, ticket.at, ticket.epoch, &region, entry, payload, fixture,
                     );
+                    if !fixture && !valid {
+                        scope.replay_finding(ticket.at, Some(row), "fenced_shader_lookup", "lookup_marker_invalid",
+                            format_args!("table={} epoch={} entry={entry} mask={mask:#x} payload={payload}",
+                                lookup.table, ticket.epoch));
+                    }
+                }
+                if !fixture && !reached {
+                    // This capture does not establish that the shader reached
+                    // the lookup site. An untouched cell cannot prove a loss.
+                    scope.replay_finding(ticket.at, Some(row), "fenced_shader_lookup", "lookup_reach_unproved",
+                        format_args!("table={} epoch={} slab={} offset={}",
+                            lookup.table, ticket.epoch, ticket.slab, ticket.offset + u64::from(region.offset)));
                 }
             }
         }
@@ -382,7 +407,7 @@ impl FencedSelection {
     }
     fn record(
         &self, scope: &mut Scope, at: At, epoch: u64, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
-    ) {
+    ) -> bool {
         use super::wifrange::replay_row;
         let lookup = region.lookup;
         let [extent, selection] = region.partitions;
@@ -395,9 +420,9 @@ impl FencedSelection {
             || outside == inside || outside != (entry == lookup.entries)
             || (outside && (payload as usize) < lookup.entries)
         {
-            return;
+            return false;
         }
-        let Some((capture, device_offer)) = scope.range_replay_identity() else { return };
+        let Some((capture, device_offer)) = scope.range_replay_identity() else { return false };
         let occurrence = Occurrence { command: at.cmd(), version: epoch, generation: 0 };
         let index = if inside { entry as u32 } else { payload };
         let run = if fixture { Run::Fixture } else { Run::Replay { capture } };
@@ -431,6 +456,7 @@ impl FencedSelection {
                 if outside { adopt(TABLE_PROBE_OUTSIDE_BIT, "outside"); }
             }
         }
+        true
     }
 }
 

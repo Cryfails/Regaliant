@@ -41,7 +41,7 @@ pub(super) const CONTENTS_ROW: RowKey<'static> = RowKey { family: "wifdraw", own
 pub(super) const CONTENTS_T_SCENARIO: &str = "ordered_target_contents";
 pub(super) const CONTENTS_T_CLASS: &str = "held_target_cells";
 /// A pending metadata clear gives the target's first contents: no producer is asked.
-pub(super) const CONTENTS_CLEAR_PENDING: &str = "target_contents_clear_pending";
+pub(in crate::gpu::native_frame) const CONTENTS_CLEAR_PENDING: &str = "target_contents_clear_pending";
 const BIND_DESCENDANTS: DrawRule = DrawRule::new("draw.target.bind_descendants", "-", TARGET_VK);
 const BIND_DESCENDANTS_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: TARGET_BIND_OWNER,
     check: "draw.target.bind_descendants", part: "route/occurrence",
@@ -2560,7 +2560,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             planes.push(("color", e.aspect));
         }
         planes.into_iter().map(|(name, aspect)| {
-            let mut cells = Vec::with_capacity(end.saturating_sub(first) as usize);
+            let mut cells: Vec<(std::ops::Range<u64>, ReadVersion)> = Vec::with_capacity(end.saturating_sub(first) as usize);
             for layer in first..end {
                 let span = if aspect == vk::ImageAspectFlags::STENCIL {
                     e.depth_layout.and_then(|d| d.stencil).and_then(|p| p.layer_range(layer))
@@ -2575,7 +2575,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     break;
                 };
                 let version = super::writer_spans::resource(e.image, aspect, 0, layer, Home::Resident);
-                cells.push((start..stop, ReadVersion::Ordered(version)));
+                // The layout gives one span for every layer (the fallback, a plane with no per-layer range): one question for
+                // that span, not one per layer, which could never read as one contiguous operand
+                // (`attach_t::attachment_writer`). `writer_spans::resident` publishes such a plane's whole span under each
+                // written layer's own resource, so the question is asked under the last bound layer's: a write of an earlier
+                // layer lies before it (the later write covers the same span), a later write of any other layer's resource
+                // over the span is not visible there and is a later candidate, the named `writer_ambiguous`. Per-layer spans
+                // (the layout's `layer_range`, a depth cell) differ, so each layer keeps its own question.
+                match cells.last_mut() {
+                    Some(last) if last.0 == (start..stop) => *last = (start..stop, ReadVersion::Ordered(version)),
+                    _ => cells.push((start..stop, ReadVersion::Ordered(version))),
+                }
             }
             (name, cells)
         }).collect()
@@ -2618,6 +2628,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());
             let clear = meta.as_ref().or(colour_clear.as_ref());
             let writer = visit.scope.attachment_writers.as_ref().map(|view| self.target_contents_writer(&t, clear, view));
+            if let Some(Err(refusal)) = writer {
+                // A refused plane is a named line of the draw's report (never dropped); the decision runs on its exact input.
+                visit.report_plane_refusal(part, t.base, refusal);
+            }
             let (scenario, class, provenance, generation) = match writer {
                 Some(Ok(writer)) => (CONTENTS_T_SCENARIO, CONTENTS_T_CLASS, writer.provenance, writer.generation),
                 _ => ("target_materialization", target_slot(part),

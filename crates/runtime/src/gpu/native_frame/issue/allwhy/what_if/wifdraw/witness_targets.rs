@@ -6,6 +6,8 @@ use super::*;
 pub(crate) mod fixdrawsb;
 #[path = "witness_fixm4gapb.rs"]
 mod fixm4gapb;
+#[path = "witness_fixm4gapc.rs"]
+mod fixm4gapc;
 use crate::gpu::native_frame::{
     compute::At,
     issue::allwhy::{

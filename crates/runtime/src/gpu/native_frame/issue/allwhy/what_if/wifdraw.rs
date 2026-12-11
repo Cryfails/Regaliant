@@ -515,6 +515,17 @@ pub(crate) fn test_named_refusals(scope: &Scope, at: At, name: &str) -> usize {
         .filter(|check| check.reason == Some(name) && matches!(check.outcome, Outcome::Unresolved(n) if n == name)).count()
 }
 
+/// The first-contents plane lines of the command (`draw.target.initial_contents` named with a plane in its source): the
+/// rule's source, reason, outcome, part and value.
+#[cfg(test)]
+pub(crate) fn test_plane_lines(scope: &Scope, at: At) -> Vec<(&'static str, &'static str, Outcome, u8, Option<u64>)> {
+    scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
+        let (id, reason, source) = check.rule.metadata_with_draw(&scope.draw_rules);
+        (id == "draw.target.initial_contents" && source.starts_with("first contents of "))
+            .then(|| (source, reason, check.outcome, check.part, check.value))
+    }).collect()
+}
+
 pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut String) {
     use std::fmt::Write;
     for (event, evaluation, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifdraw") {

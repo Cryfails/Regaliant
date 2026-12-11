@@ -13,12 +13,12 @@ use rdna::seal::Provenance;
 
 type Cells = Vec<(std::ops::Range<u64>, ReadVersion)>;
 
-fn range_of(r: &std::ops::Range<u64>) -> GuestRange {
+pub(super) fn range_of(r: &std::ops::Range<u64>) -> GuestRange {
     GuestRange { base: r.start, len: r.end - r.start }
 }
 
 /// A recorder holding the given commands, in order, each publishing its writes. A command's `seq` is its position.
-fn recorder(commands: &[&[(GuestRange, Resource, Strength)]]) -> WriterRecorder {
+pub(super) fn recorder(commands: &[&[(GuestRange, Resource, Strength)]]) -> WriterRecorder {
     let mut frame = CollectWithWhatIf::start(&Default::default(), 0);
     let mut recorder = WriterRecorder::default();
     let unrun = Unrun::default();
@@ -35,11 +35,11 @@ fn recorder(commands: &[&[(GuestRange, Resource, Strength)]]) -> WriterRecorder 
 }
 use crate::gpu::native_frame::compute::At as AT_AT;
 
-fn view(recorder: &WriterRecorder) -> WriterView {
+pub(super) fn view(recorder: &WriterRecorder) -> WriterView {
     recorder.0.read_view(&Unrun::default()).expect("active WhatIf index")
 }
 
-fn fixture(stencil: bool, htile: bool) -> (Rig, TargetSpec, Regs) {
+pub(super) fn fixture(stencil: bool, htile: bool) -> (Rig, TargetSpec, Regs) {
     let regs = depth_regs(stencil, htile);
     let t = depth_target_spec(&regs).unwrap();
     let mut rig = Rig::new();
@@ -48,7 +48,7 @@ fn fixture(stencil: bool, htile: bool) -> (Rig, TargetSpec, Regs) {
 }
 
 /// The cells the production rule must give: the depth plane by the LOAD cell rule, the stencil plane by its layer range.
-fn expected(rig: &Rig, t: &TargetSpec, aspect: vk::ImageAspectFlags, layer: u32) -> (std::ops::Range<u64>, ReadVersion) {
+pub(super) fn expected(rig: &Rig, t: &TargetSpec, aspect: vk::ImageAspectFlags, layer: u32) -> (std::ops::Range<u64>, ReadVersion) {
     let e = rig.0.active.surfaces.get(&t.base).unwrap();
     let (start, stop) = if aspect == vk::ImageAspectFlags::STENCIL {
         let r = e.depth_layout.unwrap().stencil.unwrap().layer_range(layer).unwrap();
@@ -59,7 +59,7 @@ fn expected(rig: &Rig, t: &TargetSpec, aspect: vk::ImageAspectFlags, layer: u32)
     (start..stop, ReadVersion::Ordered(resource(e.image, aspect, 0, layer, Home::Resident)))
 }
 
-fn write_of(cell: &(std::ops::Range<u64>, ReadVersion), strength: Strength) -> (GuestRange, Resource, Strength) {
+pub(super) fn write_of(cell: &(std::ops::Range<u64>, ReadVersion), strength: Strength) -> (GuestRange, Resource, Strength) {
     let ReadVersion::Ordered(res) = cell.1 else { panic!("ordered cell") };
     (range_of(&cell.0), res, strength)
 }

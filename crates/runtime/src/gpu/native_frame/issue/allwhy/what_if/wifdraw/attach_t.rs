@@ -157,6 +157,25 @@ impl super::Visit<'_> {
     }
 }
 
+/// The report line of a refused first-contents plane (fixm4gapc): the rule is `draw.target.initial_contents` with the
+/// refusal as its reason and the plane in its source text, the outcome `Unresolved(reason)` at the target's slot, the value
+/// the target's base. A pending metadata clear (`CONTENTS_CLEAR_PENDING`) asks no producer: it is a decided no-question, reported as
+/// such (`Exact(true)`), not as a refusal. The refusal makes no T witness; the decision runs on its exact input.
+impl super::Visit<'_> {
+    pub(in crate::gpu::native_frame) fn report_plane_refusal(&mut self, part: u8, base: u64, refusal: PlaneRefusal) {
+        let source = match refusal.plane {
+            "color" => "first contents of the colour plane: the executed-write log's producer of the bound cells",
+            "depth" => "first contents of the depth plane: the executed-write log's producer of the bound cells",
+            "stencil" => "first contents of the stencil plane: the executed-write log's producer of the bound cells",
+            _ => "first contents of a target with no plane asked: a pending metadata clear gives them",
+        };
+        let rule = super::DrawRule::new("draw.target.initial_contents", refusal.reason, source);
+        let clear = refusal.reason == crate::gpu::native_frame::images::CONTENTS_CLEAR_PENDING;
+        let outcome = if clear { super::Outcome::Exact(true) } else { super::Outcome::Unresolved(refusal.reason) };
+        self.named(rule, part, outcome, Some(base), refusal.reason);
+    }
+}
+
 pub(in crate::gpu::native_frame) const ATTACHMENT_SCENARIO: &str = "ordered_attachment_writer";
 pub(in crate::gpu::native_frame) const ATTACHMENT_CLASS: &str = "attachment_cells";
 
@@ -195,6 +214,38 @@ pub(in crate::gpu::native_frame) fn attachment_writer(
     })
 }
 
+/// One plane's cells (one per bound layer span) as one operand when one command produced them all (fixm4gapc). Like
+/// `attachment_writer` (the cells are contiguous, each has a known producer), but a command publishes each layer's write
+/// separately (`writer_spans::resident` pushes one write per layer), so the layers of one command's write are distinct log
+/// positions: the producer is the command (the same owner in the same frame), and the operand's version is the last of
+/// its positions. A layer last written by another command is `writer_multiple_versions`. A plane with one cell gives
+/// exactly `attachment_writer`'s answer. Cost: one attribution query per cell, as `attachment_writer`.
+fn layers_writer(view: &WriterView, cells: &[(Range<u64>, ReadVersion)]) -> Result<AttachmentWriter, &'static str> {
+    let mut held: Option<(WriterOwner, WriteVersion, u64, Range<u64>)> = None;
+    for (bytes, read) in cells {
+        let (owner, version, read_position) = image_writer(view, bytes.clone(), *read)?;
+        match &mut held {
+            None => held = Some((owner, version, read_position, bytes.clone())),
+            Some((known, at, _, span)) => {
+                if *known != owner || at.frame != version.frame || span.end != bytes.start {
+                    return Err("writer_multiple_versions");
+                }
+                at.position = at.position.max(version.position);
+                span.end = bytes.end;
+            }
+        }
+    }
+    let (owner, version, read_position, bytes) = held.ok_or("writer_unrecorded")?;
+    Ok(AttachmentWriter {
+        provenance: Provenance::OrderedImageWriter {
+            writer: Occurrence { command: owner.at.cmd(), version: version.position, generation: version.frame },
+            bytes,
+            read_position,
+        },
+        generation: version.frame,
+    })
+}
+
 /// The plane a producer question was asked for and the named refusal that plane gave (fixm4gapb). `plane` is "color",
 /// "depth" or "stencil", or "-" for a refusal that belongs to no plane (a pending metadata clear).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +254,7 @@ pub(in crate::gpu::native_frame) struct PlaneRefusal {
     pub reason: &'static str,
 }
 
-/// One producer question per bound plane (each plane's own cells, `attachment_writer`), answered as one operand when
+/// One producer question per bound plane (each plane's own cells, `layers_writer`), answered as one operand when
 /// every plane's known producer is the same command at the same read position (its operand version is the last of the
 /// planes' write positions). A plane whose question is refused (or is given no
 /// cell) refuses the operand under that plane's name; planes with different producers refuse it as
@@ -215,7 +266,7 @@ pub(in crate::gpu::native_frame) fn planes_writer(
 ) -> Result<AttachmentWriter, PlaneRefusal> {
     let mut held: Option<AttachmentWriter> = None;
     for &(plane, ref cells) in planes {
-        let writer = attachment_writer(view, cells).map_err(|reason| PlaneRefusal { plane, reason })?;
+        let writer = layers_writer(view, cells).map_err(|reason| PlaneRefusal { plane, reason })?;
         let Provenance::OrderedImageWriter { writer: producer, bytes, read_position } = &writer.provenance else {
             return Err(PlaneRefusal { plane, reason: "writer_unrecorded" });
         };

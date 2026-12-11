@@ -37,7 +37,7 @@ fn layer_span(d: &Dense, layer: u32) -> (u64, u64) {
 
 #[test]
 fn each_fallback_name_routes_here_and_no_other_name_does() {
-    let seven = [
+    let fallbacks = [
         "prt_device_not_strict",
         "prt_sparse_unsupported",
         "prt_sparse_no_queue",
@@ -45,9 +45,10 @@ fn each_fallback_name_routes_here_and_no_other_name_does() {
         "prt_sparse_single_miptail",
         "prt_bind_granularity",
         "prt_page_pool_full",
+        "prt_replay_map_order_unproven",
     ];
-    assert_eq!(dense::FALLBACKS, seven);
-    for n in seven {
+    assert_eq!(dense::FALLBACKS, fallbacks);
+    for n in fallbacks {
         assert_eq!(dense::route_of(Some(n)), Route::Dense(n), "{n}");
         assert!(dense::route_of(Some(n)).is_dense());
     }

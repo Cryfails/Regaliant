@@ -5133,7 +5133,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                         });
                         match bound_as {
-                            Ok(surface) => entries.push((k, t.raw, surface)),
+                            Ok(surface) => {
+                                if ALL_WHY && run_all && res.read && cx.images.replay_map_order_unproven(surface.base, Some(surface.image)) {
+                                    taints.push((super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, surface.base, Vec::new()));
+                                }
+                                entries.push((k, t.raw, surface));
+                            }
                             Err(name) => failed.push((k, name.to_string(), t.base)),
                         }
                     }
@@ -6713,6 +6718,9 @@ fn take_image(
             unrun_read.get_or_insert((name, t.base, Some(level), Some(view)));
         }
         if run_all {
+            if images.replay_map_order_unproven(surface.base, Some(surface.image)) {
+                taints.push((super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, surface.base, Vec::new()));
+            }
             if let Some((name, _, refused)) = images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(w)) {
                 taints.push((name, t.base, if refused { roots(t.base, bytes) } else { Vec::new() }));
             }

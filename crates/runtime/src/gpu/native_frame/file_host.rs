@@ -122,7 +122,7 @@ fn parse_hex(s: &str) -> Option<u64> {
 }
 
 impl Meta {
-    fn sparse_map_evidence(&self, frames: &[usize]) -> SparseMapEvidence {
+    pub(super) fn sparse_map_evidence(&self, frames: &[usize]) -> SparseMapEvidence {
         use crate::mem::MapOperation;
         let mut ranges = super::issue::arena::RangeSet::default();
         let mut host_writes = super::issue::arena::RangeSet::default();

@@ -1,7 +1,7 @@
 //! Route C of the partially-resident textures (DRAFT-B, piece prtb6dense): the dense image the named fallbacks send an image to.
 //!
 //! An image whose span holds non-resident bytes (the arena's `non_resident` spans: memory not mapped inside a PRT aperture) is made as
-//! sparse (route B, prtb2make) where the device offers it; where it does not, one of the seven fallback names ([`FALLBACKS`]) sends it here.
+//! sparse (route B, prtb2make) where the device offers it; where it does not, one of the fallback names ([`FALLBACKS`]) sends it here.
 //! Here it is the dense image of today (`placer.bind_on`, memory for the whole reserved span), with every non-resident span uploaded as zero
 //! bytes (`Arena::read_texture` already gives zero bytes under a span) and the fallback name noted once per image (`fill_lines`). The read of
 //! it is not refused (owner G391, 12-10: no stop for want of a console; the value is the one a strict device gives, zero bytes decoded).
@@ -51,9 +51,9 @@ use super::{MapEvent, SparseOffer};
 use std::ops::Range;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
-/// The seven names that send an image to route C, each a census name of DRAFT-B. `prt_replay_map_change` and `prt_change_log_overflow` are
+/// Names that send an image to route C, including saved replay's map-order fallback. `prt_replay_map_change` and `prt_change_log_overflow` are
 /// notes of sparse images, not fallbacks, and `prt_nonresident_device_value` is the count of a read; none of them sends an image here.
-pub const FALLBACKS: [&str; 7] = [
+pub const FALLBACKS: [&str; 8] = [
     name::PRT_DEVICE_NOT_STRICT,
     name::PRT_SPARSE_UNSUPPORTED,
     name::PRT_SPARSE_NO_QUEUE,
@@ -61,7 +61,14 @@ pub const FALLBACKS: [&str; 7] = [
     name::PRT_SPARSE_SINGLE_MIPTAIL,
     name::PRT_BIND_GRANULARITY,
     name::PRT_PAGE_POOL_FULL,
+    name::PRT_REPLAY_MAP_ORDER_UNPROVEN,
 ];
+
+impl Entry {
+    pub(in crate::gpu::native_frame::images) fn replay_map_order_unproven(&self) -> bool {
+        self.dense.as_ref().is_some_and(|dense| dense.fallback == name::PRT_REPLAY_MAP_ORDER_UNPROVEN)
+    }
+}
 
 /// Where an image goes: today's path, or route C under the fallback name that sent it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

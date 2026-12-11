@@ -1251,6 +1251,9 @@ pub fn note_proofs<const ALL_WHY: bool>(cx: &mut Ctx<'_>, at: &At, jobs: &[Job],
                         let mut evidence = command.expect("run-all evidence").related();
                         let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
                         cx.images.observe_image_reads(v.base, v.levels.0, hi, v.layers, &mut evidence);
+                        if cx.images.replay_map_order_unproven(v.base, None) {
+                            evidence.replay_map_order_taint();
+                        }
                         std::sync::Arc::new(evidence)
                     });
                     observed.as_mut().expect("run-all evidence").insert((slot.binding, slot.index), std::sync::Arc::clone(evidence));

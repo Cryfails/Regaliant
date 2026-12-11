@@ -107,8 +107,10 @@ impl ReplayBind {
 
 impl BindSink for ReplayBind {
     fn queue_bind(&self, op: ImageBindOp) -> Result<u64, &'static str> {
+        // Only initial and lifetime binds can reach a sparse replay image.
+        // Reject any later map bind here before starting or using the spine.
         if op.ordered {
-            return Err("prt_replay_map_order_unproven");
+            return Err(crate::gpu::native_frame::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN);
         }
         Spine::queue_bind(self.spine()?, vec![op]).map_err(|stop| stop.0)
     }
@@ -394,6 +396,15 @@ pub(super) mod tests {
             assert_eq!(before, make::Verdict::Plain);
             assert!(!sparse.pending.waiting());
         }
+    }
+
+    #[test]
+    fn fixrsparse2_replay_bind_never_queues_an_unordered_map_change() {
+        let bind = ReplayBind::default();
+        assert_eq!(bind.queue_bind(ImageBindOp { ordered: true, ..Default::default() }),
+            Err(name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
+        assert!(bind.0.get().is_none());
+        assert_eq!(bind.wait_after(0), Ok(None));
     }
 
     #[test]

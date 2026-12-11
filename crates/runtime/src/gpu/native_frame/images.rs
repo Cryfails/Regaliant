@@ -262,6 +262,8 @@ pub mod name {
     pub const PRT_LAYOUT_UNAVAILABLE: &str = "prt_layout_unavailable";
     /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
     pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
+    /// Saved map changes cannot be ordered against this image's submissions.
+    pub const PRT_REPLAY_MAP_ORDER_UNPROVEN: &str = "prt_replay_map_order_unproven";
     /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.
     pub const PRT_CHANGE_LOG_OVERFLOW: &str = "prt_change_log_overflow";
     /// the device has no buffer device addresses or the kernel's pipeline could not be made,
@@ -2246,6 +2248,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn observed_attachment_refused(&self, base: u64, layer: u32) -> bool {
         self.contents.ledger.refused.contains(&(self.canon(base), 0, layer))
+    }
+
+    fn replay_map_order_unproven(&self, base: u64, image: Option<vk::Image>) -> bool {
+        D::SAVED_REPLAY && self.active.surfaces.get(&self.canon(base)).is_some_and(|entry|
+            image.is_none_or(|image| entry.image == image) && entry.replay_map_order_unproven())
     }
 
     fn observe_attachment_history(&self, surface: &Surface, layer: u32, rect: CoverRect, evidence: &mut super::issue::allwhy::Evidence) {

@@ -1992,6 +1992,8 @@ pub trait ImageStore {
     }
 
     fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
+    /// Run-all only. A read of this held image used the saved replay's dense fallback.
+    fn replay_map_order_unproven(&self, _base: u64, _image: Option<vk::Image>) -> bool { false }
     fn what_if_color_attachment(&self, _surface: &Surface, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
     fn what_if_clear_claims(&self, _color: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
 

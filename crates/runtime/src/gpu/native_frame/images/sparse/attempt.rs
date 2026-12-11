@@ -50,6 +50,7 @@ use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::{DsPlane, ImageDiagnostics, Io, NativeImages, Plan, ctx, is_compressed, name};
+use crate::gpu::native_frame::issue::seam::Arena;
 use ash::vk;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
@@ -306,12 +307,40 @@ const SPARSE_UNITS_ROW: RowKey<'static> = RowKey {
 const SPARSE_HOST_ROW: RowKey<'static> = RowKey {
     check: "image.sparse.host", part: "0", prerequisite: "sparse selected", ..SPARSE_CREATE_ROW
 };
+const REPLAY_MAP_ORDER_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.replay_map_order", prerequisite: "saved replay selected sparse creation", ..SPARSE_HOST_ROW
+};
 const SPARSE_STENCIL_ROW: RowKey<'static> = RowKey {
     check: "image.sparse.stencil_geometry", prerequisite: "Vulkan stencil aspect requires guest stencil layout", ..SPARSE_HOST_ROW
 };
 const SPARSE_CARRY_ROW: RowKey<'static> = RowKey {
     check: "image.sparse.carry_units", prerequisite: "prior sparse image at same identity", ..SPARSE_HOST_ROW
 };
+
+#[inline(always)]
+fn decide_replay_map_order<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, whole: GuestRange, depth: bool,
+    stencil: Option<GuestRange>, metadata: impl FnOnce() -> Option<GuestRange>,
+) -> Result<(), &'static str> {
+    // NFSAVE4 records map generations and submission ordinals on separate clocks.
+    // A touching change cannot be ordered against the submission using any of these planes.
+    if arena.unordered_sparse_map(whole, depth)
+        || stencil.is_some_and(|range| arena.unordered_sparse_map(range, true))
+        || metadata().is_some_and(|range| arena.unordered_sparse_map(range, true))
+    {
+        return rdna::decide!(P, evaluation, "image.sparse.map_order.dense", Err(name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
+    }
+    rdna::decide!(P, evaluation, "image.sparse.map_order.sparse", Ok(()))
+}
+
+#[inline(always)]
+fn take_replay_map_order<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, whole: GuestRange, depth: bool,
+    stencil: Option<GuestRange>, metadata: impl FnOnce() -> Option<GuestRange>,
+) -> Result<(), &'static str> {
+    let order = decide_replay_map_order(evaluation, arena, whole, depth, stencil, metadata);
+    rdna::consume_decision!(P, evaluation, "image.sparse.map_order.consume", order)
+}
 
 #[inline(always)]
 fn decide_sparse_host<P: EvaluationPolicy>(
@@ -429,6 +458,9 @@ fn register_sparse_depth<P: EvaluationPolicy>(
 #[cfg(test)]
 #[path = "attempt/fiximgc_witnesses.rs"]
 pub(crate) mod fiximgc_witnesses;
+#[cfg(test)]
+#[path = "attempt/fixrsparse2_tests.rs"]
+pub(crate) mod fixrsparse2_tests;
 
 /// The creation rule (pure). `slice`: the layout's `slice_size`, None when the layout is unavailable. `has_spans`: the span holds a non-resident byte
 /// now (asked only for a layout with bytes). `region`: whether the image's span meets a PRT aperture (asked only when the answer decides: no byte is
@@ -573,11 +605,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             make::Verdict::Dense(n) => return self.sparse_dense(n),
             make::Verdict::Plain => return Made::Plain,
         }
-        if D::SAVED_REPLAY && (io.arena.unordered_sparse_map(whole, copy_aspect != vk::ImageAspectFlags::COLOR)
-            || stencil_whole.is_some_and(|range| io.arena.unordered_sparse_map(range, true))
-            || p.depth_layout.and_then(|depth| depth.htile_range()).is_some_and(|range| io.arena.unordered_sparse_map(range, true)))
+        if let Some(dense) = self.replay_map_fallback(io.arena, whole, copy_aspect != vk::ImageAspectFlags::COLOR,
+            stencil_whole, || p.depth_layout.and_then(|depth| depth.htile_range()))
         {
-            return Made::Refused("prt_replay_map_order_unproven");
+            return dense;
         }
         let host = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_HOST_ROW,
             SPARSE_HOST_ROW.prerequisite, |evaluation| take_sparse_host(evaluation, &self.sparse),
@@ -750,6 +781,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, stencil: guest.map(Box::new), units, mask: mask.clone(), view: p.view });
         Made::Sparse(SparseMade { image, id, mask })
+    }
+
+    #[inline(always)]
+    fn replay_map_fallback(
+        &mut self, arena: &dyn Arena, whole: GuestRange, depth: bool, stencil: Option<GuestRange>,
+        metadata: impl Fn() -> Option<GuestRange>,
+    ) -> Option<Made> {
+        if !D::SAVED_REPLAY {
+            return None;
+        }
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation;
+        let order = with_image_evaluation(&self.contents.ledger.diagnostics, REPLAY_MAP_ORDER_ROW,
+            REPLAY_MAP_ORDER_ROW.prerequisite,
+            |evaluation| take_replay_map_order(evaluation, arena, whole, depth, stencil, &metadata),
+            || take_replay_map_order(&mut Evaluation::<Off>::off(), arena, whole, depth, stencil, &metadata));
+        order.err().map(|why| self.sparse_dense(why))
     }
 
     /// The named dense route of an image with non-resident bytes: counted once for the image.

@@ -384,6 +384,7 @@ fn all_five_catalogues_use_one_audit() {
     let (image_ring_forwarded, image_ring_parsed) = ring_witnesses::forwarding_batch();
     use crate::gpu::native_frame::images::sparse::fiximgc_attempt_witnesses as attempt_witnesses;
     let image_attempt = attempt_witnesses::attempt_batch();
+    let image_replay_map_order = crate::gpu::native_frame::images::sparse::attempt::fixrsparse2_tests::map_order_batch();
     let image_sparse_device = attempt_witnesses::sparse_device_batch();
     use crate::gpu::native_frame::images::fiximgc_alias_witnesses;
     let (image_alias, image_alias_pending) = fiximgc_alias_witnesses::alias_batch();
@@ -400,7 +401,7 @@ fn all_five_catalogues_use_one_audit() {
     let domains: Vec<_> = fiximgc_alias_witnesses::PROOFS.iter().chain(fiximgc_ledger_witnesses::PROOFS).chain(ring_witnesses::PROOFS).chain(attempt_witnesses::HOST_PROOFS).chain(attempt_witnesses::CACHE_PROOFS).chain(dense_witnesses::PROOFS).chain(crate::gpu::native_frame::images::sparse::remap::tests::QUEUE_PROOFS)
         .map(|proof| DomainProof { ..*proof }).collect();
     let proofs = Proofs { domains: &domains, live_only: fiximgc_live_only::PROOFS, ..Proofs::default() };
-    let image_batches = [&image_maps, &image_remap_layout, &image_pending_maps, &image_dense, &image_map_queues, &image_feed, &image_ring, &image_ring_forwarded, &image_ring_parsed, &image_attempt, &image_sparse_device, &image_alias, &image_alias_pending, &image_picture_drain];
+    let image_batches = [&image_maps, &image_remap_layout, &image_pending_maps, &image_dense, &image_map_queues, &image_feed, &image_ring, &image_ring_forwarded, &image_ring_parsed, &image_attempt, &image_replay_map_order, &image_sparse_device, &image_alias, &image_alias_pending, &image_picture_drain];
     let audit = verify(rows, &entries, image_batches.into_iter().chain(&image_map_phases).chain(&image_resolver).chain(&image_pictures).chain(&image_picture_entries).chain(&image_ledger),
         AuditMode::Unit { expected: &image_expected }, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.

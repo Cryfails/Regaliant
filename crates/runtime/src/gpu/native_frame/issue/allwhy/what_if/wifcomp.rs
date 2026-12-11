@@ -505,7 +505,10 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         };
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
-            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: (!matches!(v.rule, Check::FillShape | Check::FillProgEnd | Check::FillProgOpcode
+                | Check::FillProgModifiers | Check::FillProgLinear | Check::FillProgStores | Check::FillProgForm
+                | Check::FillProgIndex | Check::FillProgData | Check::FillProgDesc)).then_some(v.native),
+            rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
             guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: v.native_copy_predicate,
             #[cfg(test)]
             native_predicate: false,
@@ -686,11 +689,14 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
                 crate::gpu::native_frame::fillproof::observe_partial_fill(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
-                        trace.native_receipt(rule, outcome, name, predicate);
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, _| {
+                        let outcome = trace.classify(outcome);
+                        if let Some(scope) = &mut trace.scope {
+                            scope.named(trace.at, rule.rule(), 0, outcome, None, Some(name));
+                        }
                     });
-                for (rule, domain, name, predicate) in crate::gpu::native_frame::fillproof::fill_group_domains(shape) {
-                    trace.native_receipt(rule, Outcome::WifComp(domain), name, predicate);
+                for (rule, domain, _, _) in crate::gpu::native_frame::fillproof::fill_group_domains(shape) {
+                    trace.note(rule, Outcome::WifComp(domain));
                 }
                 trace.note(Check::FillLaunch, Outcome::Unresolved("fill_register_values_unproved"));
             });
@@ -703,9 +709,13 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     ) {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
-                let result = crate::gpu::native_frame::fillproof::dispatch_fill_native(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
-                        trace.native_receipt(rule, outcome, name, predicate);
+                use crate::gpu::native_frame::fillproof;
+                let result = fillproof::dispatch_fill_native(
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, _| {
+                        let outcome = trace.classify(outcome);
+                        if let Some(scope) = &mut trace.scope {
+                            scope.named(trace.at, rule.rule(), 0, outcome, None, Some(name));
+                        }
                     });
                 trace.result(Check::FillLaunch, &result);
             });
@@ -1176,7 +1186,7 @@ mod witnesses;
 #[path = "wifcomp_cp_witnesses.rs"]
 mod cp_witnesses;
 
-fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
+pub(crate) fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
     use crate::seal_audit::LiveOnlyProof;
     use rdna::seal::registry::SiteOwner;
 
@@ -1228,6 +1238,11 @@ pub(crate) fn seal_fixture_batches() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna
 }
 
 #[cfg(test)]
+pub(crate) fn base_domain_proof() -> crate::seal_audit::DomainProof<'static> {
+    crate::gpu::native_frame::effects::dma_source_encoding_proof()
+}
+
+#[cfg(test)]
 #[test]
 fn wifcomp_seal_audit() {
     use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
@@ -1236,9 +1251,11 @@ fn wifcomp_seal_audit() {
     let rows = catalogue.catalogue_rows().unwrap();
     let entries = catalogue.entries().unwrap();
     let live_only = live_only_proofs(&rows);
-    let domains = [crate::gpu::native_frame::effects::dma_source_encoding_proof()];
+    use crate::gpu::native_frame::issue::sched::fixcompc_fixtures;
+    let domains = [base_domain_proof(), fixcompc_fixtures::fill_word_proof()];
     let (batches, expected) = seal_fixture_batches();
-    let audit = verify(rows.iter().copied(), &entries, &batches, AuditMode::Unit { expected: &expected },
+    let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures());
+    let audit = verify(rows.iter().copied(), &entries, batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
     let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)
         .chain(live_only.iter().map(|proof| proof.row)).collect();

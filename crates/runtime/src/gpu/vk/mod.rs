@@ -2690,7 +2690,10 @@ impl Ctx {
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let create = || self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer"));
+            #[cfg(test)]
+            let create = || test_failure::take(test_failure::Call::DeviceBuffer(usage)).map_or_else(create, Err);
+            let buf = create().map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             // (The buffer destroyed when its memory fails: a refused allocation retried by every
             // batch had left one buffer behind each time.)

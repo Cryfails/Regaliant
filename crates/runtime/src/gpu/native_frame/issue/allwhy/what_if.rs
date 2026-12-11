@@ -71,6 +71,7 @@ impl Policy for On {
         probes.finish(state.fenced, &mut state);
         state.canonical(frame);
         state.finish_shader_probes();
+        state.report_fixcompc_seal(frame.frame, text);
         state.report(frame.frame, text, totals);
     }
     fn text(totals: &Summary, text: &mut String) {
@@ -422,6 +423,9 @@ pub(crate) struct Scope {
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
+    fixcompc_capture: Option<u64>,
+    fixcompc_offer: u64,
+    fixcompc_completion: Option<(u64, At)>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -494,6 +498,59 @@ impl Scope {
 
     pub(crate) fn tail(&mut self, at: At, end: Option<u128>, cause: &'static str) {
         self.tails.insert((at, end, cause));
+    }
+
+    pub(in crate::gpu::native_frame) fn start_fixcompc_capture(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CAPTURE: AtomicU64 = AtomicU64::new(1);
+        self.fixcompc_capture = Some(CAPTURE.fetch_add(1, Ordering::Relaxed));
+        self.fixcompc_offer = crate::gpu::native_frame::fixcompc::device_offer();
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::issue) fn prepare_fixcompc_fixture_offer(&mut self) {
+        self.fixcompc_offer = crate::gpu::native_frame::fixcompc::device_offer();
+    }
+
+    pub(in crate::gpu::native_frame) fn fixcompc_trace(
+        &mut self, at: Option<At>,
+    ) -> crate::gpu::native_frame::fixcompc::Trace<'_, On> {
+        let run = self.fixcompc_run();
+        crate::gpu::native_frame::fixcompc::Trace::new(&mut self.sealed, run, at, self.fixcompc_offer)
+    }
+
+    fn fixcompc_run(&self) -> rdna::seal::Run {
+        self.fixcompc_capture.map_or(rdna::seal::Run::Fixture, |capture| rdna::seal::Run::Replay { capture })
+    }
+
+    fn report_fixcompc_seal(&self, frame: usize, text: &mut String) {
+        let Some(capture) = self.fixcompc_capture else { return };
+        let mut groups = BTreeMap::new();
+        for (witness, _, input) in self.sealed.events() {
+            if input.run == (rdna::seal::Run::Replay { capture })
+                && crate::gpu::native_frame::fixcompc::owns(input.row)
+            {
+                *groups.entry((input.row.check, witness.branch(), input.provenance.kind().code())).or_insert(0usize) += 1;
+            }
+        }
+        for ((row, branch, kind), count) in groups {
+            let _ = writeln!(text, "seal frame={frame} row={row} branch={branch} kind={kind} count={count}");
+        }
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn fixcompc_note_cp(&mut self, recording: u64, at: At) {
+        if self.fixcompc_completion.is_none_or(|(previous, _)| recording != previous) {
+            self.fixcompc_completion = Some((recording, at));
+        }
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn fixcompc_pending_cp(&mut self, recording: u64) -> Option<At> {
+        self.fixcompc_completion.take().and_then(|(epoch, at)| (epoch == recording).then_some(at))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::issue) fn take_fixcompc_fixture_events(&mut self) -> rdna::seal::WitnessBatch {
+        std::mem::take(&mut self.sealed)
     }
 
     /// Defer completion to the same native fence the recorded operation uses.

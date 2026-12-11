@@ -512,6 +512,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 }
             };
             let mut unseen = 0u8;
+            let mut invalid_pointer = 0u8;
             for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 let word = guest.prov(p, &user, code_base);
                 if trace.scope().is_some() {
@@ -520,6 +521,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         unseen |= 1 << k;
                     }
                     if registers_known {
+                        if word.as_ref().is_err_and(|err| err.verdict == refusal::POINTER_HIGH_BITS) {
+                            invalid_pointer |= 1 << k;
+                        }
                         trace.native_result(ShadowCheck::DescriptorWord, resource, k as u8, &word.as_ref().map_err(|err| err.verdict));
                     } else {
                         trace.indexed(ShadowCheck::DescriptorWord, resource, k as u8, ShadowOutcome::Unresolved("descriptor_register_words_unproved"), None);
@@ -540,12 +544,27 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     let matches = buffer_spec_of_form(res.formatted) == slot.spec;
                     trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::WifComp(ShadowDomain::BufferSpec(matches)), Some(refusal::SPEC_DIFFERS));
                 }
-                if only_buffer_records_unseen(unseen, res) {
+                if invalid_pointer & 0b1110 != 0 {
+                    trace.indexed(ShadowCheck::BufferRange, resource, 0,
+                        ShadowOutcome::NotApplicable("descriptor_source_pointer_encoding_refused"), None);
+                } else if only_buffer_records_unseen(unseen, res) {
                     let domain = buffer_record_domain(&Vsharp::decode(&w), res, addressed, wave64);
                     trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
                 } else {
-                    trace.native(ShadowCheck::BufferRange, resource, 0,
-                        joint_buffer_range(&w, unseen, res, addressed, wave64), None);
+                    let partition = joint_buffer_range(&w, unseen, res, |ptr| {
+                        pointer_words(&guest, regs, &user, code_base, ptr)
+                    }, |v| super::buffer_range(v, res, addressed, wave64).is_ok());
+                    match partition {
+                        Ok(domain) => trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None),
+                        Err(reason) => {
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved(reason), None);
+                            if let Some(evidence) = evidence.as_deref_mut() {
+                                for (word, source) in res.dwords.iter().enumerate().filter(|(i, _)| unseen & (1 << i) != 0) {
+                                    evidence.unevaluated(format!("buffer:{i}:V#_dword_{word}:{reason}:needs_{source:?}"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if WHAT_IF && !matches!(res.kind, ResKind::ImageTable | ResKind::Global) {
@@ -591,9 +610,23 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     } else {
                         let range = recorded.global_range(&guest, res, &user, code_base, table_bytes);
                         descriptor_known = trace.scope().is_none() || res.dwords.iter().all(|p| prov_registers_proved(p, regs));
-                        if descriptor_known {
-                            trace.native_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
-                        } else {
+                        if WHAT_IF && descriptor_known {
+                            let missing = range.as_ref().err().and_then(|err| match err.verdict {
+                                refusal::DESC_GPU_GLOBAL_POINTER => Some("global_range_needs_command_entry_pointer_pair"),
+                                refusal::DESC_NOT_PROVEN | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ
+                                | crate::gpu::native_frame::issue::seam::hole::ARENA_GAP =>
+                                    Some("global_range_needs_command_entry_pointer_dword"),
+                                _ => None,
+                            });
+                            if let Some(reason) = missing {
+                                trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved(reason), None);
+                                if let (Some(evidence), Err(err)) = (evidence.as_deref_mut(), &range) {
+                                    evidence.unevaluated(format!("global:{i}:range:{reason}:source={:?}:address={:#x?}", res.dwords, err.addr));
+                                }
+                            } else {
+                                trace.native_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
+                            }
+                        } else if WHAT_IF {
                             trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("global_range_register_words_unproved"), None);
                         }
                         match range {
@@ -781,10 +814,48 @@ fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -
         && [0, 1, 3].into_iter().all(|i| resource.dwords[i] != resource.dwords[2])
 }
 
-#[derive(Clone, Copy, Default)]
+/// Read each command-entry pointer dword independently. A missing half must
+/// not hide the half replay still holds (RDNA2 ISA §7.2.1, S_LOAD_DWORDX2
+/// and S_BUFFER_LOAD_DWORDX2). GuestReader applies the normal save version,
+/// forwarded-copy and unrun-writer rules to both reads.
+fn pointer_words<const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
+    ptr: &rdna::analysis::Ptr,
+) -> [Option<u32>; 2] {
+    use rdna::analysis::Ptr;
+    if let Ptr::User(index) = ptr {
+        return std::array::from_fn(|half| {
+            let index = usize::from(*index) + half;
+            user.get(index).copied().filter(|_| regs.proven_addr(sh_address(REG_USER_DATA + index as u32)))
+        });
+    }
+    if !ptr_registers_proved(ptr, regs) {
+        return [None; 2];
+    }
+    let slot = match ptr {
+        Ptr::Pc(_) => return guest.ptr(ptr, user, code_base).ok().map_or([None; 2], |raw| {
+            [Some(raw as u32), Some((raw >> 32) as u32)]
+        }),
+        Ptr::Mem(parent, offset) => guest.ptr_addr(parent, user, code_base).ok().map(|base| base + u64::from(*offset)),
+        Ptr::Buffer(words, offset) => guest.scalar_binding(words, user, code_base).ok()
+            .and_then(|range| super::super::guest::GuestReader::<OBSERVE>::pointer_slot(range, *offset).ok()),
+        Ptr::User(_) => unreachable!(),
+    };
+    std::array::from_fn(|half| slot.and_then(|slot| guest.word(slot + half as u64 * 4).ok()))
+}
+
+#[derive(Clone, Copy)]
 struct HeldBits {
     mask: u32,
     bits: u32,
+    low: u32,
+    high: u32,
+}
+
+impl Default for HeldBits {
+    fn default() -> Self {
+        Self { mask: 0, bits: 0, low: 0, high: u32::MAX }
+    }
 }
 
 impl HeldBits {
@@ -796,41 +867,157 @@ impl HeldBits {
         self.bits |= bits & mask;
         Some(())
     }
+
+    /// Smallest word at or above the bound that satisfies the fixed bits.
+    fn ceiling(mask: u32, bits: u32, lower: u32) -> Option<u32> {
+        let candidate = (lower & !mask) | bits;
+        if candidate == lower {
+            return Some(lower);
+        }
+        // A smaller candidate must raise the lowest free zero above the
+        // first fixed difference. A larger one already has its lowest pivot.
+        let differing = 1 << (31 - (candidate ^ lower).leading_zeros());
+        let pivot = if candidate > lower {
+            differing
+        } else {
+            let free_zero = !(lower | mask | (differing - 1) | differing);
+            if free_zero == 0 {
+                return None;
+            }
+            1 << free_zero.trailing_zeros()
+        };
+        Some(((candidate | pivot) & !(pivot - 1)) | (bits & (pivot - 1)))
+    }
+
+    fn first(self, minimum: u32) -> Option<u32> {
+        Self::ceiling(self.mask, self.bits, self.low.max(minimum)).filter(|&word| word <= self.high)
+    }
+
+    fn last(self) -> Option<u32> {
+        Self::ceiling(self.mask, !self.bits & self.mask, !self.high).map(|word| !word).filter(|&word| word >= self.low)
+    }
 }
 
-/// Partition raw V# words, preserving every held word and shared source.
-/// RDNA2 ISA 8.1.5 and Table 37 give these fields. The range producer does
-/// not read the base (placement has its own predicate). Base bits can still
-/// constrain the stride or count when their source is shared.
+/// Partition raw V# words, preserving held words, source equality, and
+/// low-dword carry from a common pointer expression. RDNA2 ISA §8.1.5
+/// and Table 37 define the range inputs. Word 0 only matters when it
+/// constrains a source also used by words 1..3.
 fn joint_buffer_range(
-    words: &[u32; 8], unseen: u8, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
-) -> ShadowOutcome {
+    words: &[u32; 8], unseen: u8, res: &rdna::analysis::Resource,
+    mut read_pointer: impl FnMut(&rdna::analysis::Ptr) -> [Option<u32>; 2],
+    mut accepts: impl FnMut(&Vsharp) -> bool,
+) -> Result<ShadowDomain, &'static str> {
     use rdna::analysis::{Prov, Ptr};
-    if res.dwords.len() != 4 {
-        return ShadowOutcome::Unresolved("buffer_descriptor_word_count_unproved");
-    }
-    let same_source = |a: &Prov, b: &Prov| {
-        a == b && matches!(a, Prov::Const(_) | Prov::User(_) | Prov::Mem(Ptr::User(_) | Ptr::Pc(_), _))
-    };
+    let dwords = <&[Prov; 4]>::try_from(res.dwords.as_slice()).map_err(|_| "buffer_descriptor_word_count_unproved")?;
     let sources: [u8; 4] = std::array::from_fn(|i| {
-        (0..i).find(|&j| same_source(&res.dwords[i], &res.dwords[j])).unwrap_or(i) as u8
+        (0..i).find(|&j| dwords[i] == dwords[j] && !matches!(dwords[i], Prov::Unknown | Prov::Table(..)))
+            .unwrap_or(i) as u8
     });
-    // Unknown means the analysis has no source, not that two unknowns are
-    // equal. A pointer-expression result has extra arithmetic constraints
-    // that the whole-word equality model cannot recover.
-    if res.dwords.iter().enumerate().any(|(i, p)| unseen & (1 << i) != 0
-        && matches!(p, Prov::PtrLo(..) | Prov::PtrHi(..) | Prov::Table(..) | Prov::Mem(Ptr::Mem(..) | Ptr::Buffer(..), _)))
-    {
-        return ShadowOutcome::Unresolved("buffer_descriptor_source_relation_unproved");
-    }
     let mut held = [HeldBits::default(); 4];
     for (i, &source) in sources.iter().enumerate() {
         if unseen & (1 << i) == 0 && held[source as usize].hold(u32::MAX, words[i]).is_none() {
-            return ShadowOutcome::Unresolved("buffer_descriptor_source_versions_disagree");
+            return Err("buffer_descriptor_source_versions_disagree");
         }
     }
-    let (pass, fail) = joint_range_outcomes(held, sources, |v| super::buffer_range(v, res, addressed, wave64).is_ok());
-    ShadowOutcome::WifComp(ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail })
+
+    let mut derived = None;
+    let mut memory = None;
+    for i in 1..4 {
+        if held[sources[i] as usize].mask == u32::MAX {
+            continue;
+        }
+        match &dwords[i] {
+            Prov::PtrLo(ptr, bias) | Prov::PtrHi(ptr, bias) => {
+                if derived.is_some_and(|other| other != (ptr, *bias)) {
+                    return Err("buffer_descriptor_needs_pointer_pairs_or_distinct_bias_correlation");
+                }
+                derived = Some((ptr, *bias));
+            }
+            Prov::Mem(ptr, offset) => {
+                // Separate dword loads through the same base can vary
+                // independently only when their byte intervals do not overlap.
+                for (j, word) in dwords.iter().enumerate() {
+                    if let Prov::Mem(other, other_offset) = word {
+                        if (j != 0 || unseen & 1 == 0) && (ptr != other
+                            || (offset != other_offset && offset.abs_diff(*other_offset) < 4))
+                        {
+                            return Err("buffer_descriptor_needs_scalar_load_bytes_or_alias_proof");
+                        }
+                    }
+                }
+                memory = Some(ptr);
+            }
+            Prov::Table(..) => return Err("buffer_descriptor_needs_selected_table_dword"),
+            _ => {}
+        }
+    }
+
+    let mut partitions = [None, None];
+    if let Some((ptr, bias)) = derived {
+        if memory.is_some() || dwords.iter().any(|word| match word {
+            Prov::Mem(..) => true,
+            Prov::User(index) => matches!(ptr, Ptr::User(first) if *index == *first || first.checked_add(1) == Some(*index)),
+            Prov::PtrLo(other, other_bias) | Prov::PtrHi(other, other_bias) => other == ptr && *other_bias != bias,
+            _ => false,
+        }) {
+            return Err("buffer_descriptor_needs_pointer_pairs_or_source_alias_proof");
+        }
+        let [raw_lo, raw_hi] = read_pointer(ptr);
+        // For fixed bias B and unknown raw low L, L+B either gives a low
+        // result in B..=MAX without carry or in 0..B-1 with carry. Every
+        // low result in its interval is attainable. The high result is the
+        // raw high plus that carry modulo 2^32 (S_ADD_U32/S_ADDC_U32).
+        // When neither raw half is held, the addition is a bijection and
+        // the two output halves can vary independently.
+        let carry_partitions = match (raw_lo, raw_hi) {
+            (Some(lo), hi) => {
+                let (lo, carry) = lo.overflowing_add(bias);
+                [Some((lo, lo, hi.map(|hi| hi.wrapping_add(u32::from(carry))))), None]
+            }
+            (None, Some(hi)) => [
+                Some((bias, u32::MAX, Some(hi))),
+                bias.checked_sub(1).map(|last| (0, last, Some(hi.wrapping_add(1)))),
+            ],
+            (None, None) => [Some((0, u32::MAX, None)), None],
+        };
+        for (class, operands) in carry_partitions.into_iter().enumerate() {
+            let Some((low, high, hi)) = operands else { continue };
+            let mut fields = held;
+            let feasible = dwords.iter().zip(sources).all(|(word, source)| {
+                let field = &mut fields[source as usize];
+                match word {
+                    Prov::PtrLo(root, b) if root == ptr && *b == bias => {
+                        field.low = low;
+                        field.high = high;
+                        field.first(0).is_some()
+                    }
+                    Prov::PtrHi(root, b) if root == ptr && *b == bias => {
+                        hi.is_none_or(|hi| field.hold(u32::MAX, hi).is_some())
+                    }
+                    _ => true,
+                }
+            });
+            if feasible {
+                partitions[class] = Some(fields);
+            }
+        }
+    } else {
+        partitions[0] = Some(held);
+    }
+
+    let (mut pass, mut fail) = (false, false);
+    for partition in partitions.into_iter().flatten() {
+        let (can_pass, can_fail) = joint_range_outcomes(partition, sources, &mut accepts);
+        pass |= can_pass;
+        fail |= can_fail;
+        if pass && fail {
+            break;
+        }
+    }
+    if !pass && !fail {
+        return Err("buffer_descriptor_source_versions_disagree");
+    }
+    Ok(ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail })
 }
 
 fn joint_range_outcomes(
@@ -846,12 +1033,14 @@ fn joint_range_outcomes(
     let [_, w1, w2, w3] = sources.map(usize::from);
     let (mut pass, mut fail) = (false, false);
     let mut probe = |field: [HeldBits; 4], count: u32| {
-        let mut words = sources.map(|i| field[i as usize].bits);
-        for (i, source) in sources.into_iter().enumerate() {
-            if usize::from(source) == w2 {
-                words[i] = count;
-            }
+        let mut first = [0; 4];
+        for i in 0..4 {
+            if usize::from(sources[i]) != i { continue; }
+            let Some(min) = field[i].first(0) else { return false };
+            first[i] = min;
         }
+        first[w2] = count;
+        let words = sources.map(|source| first[source as usize]);
         if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
         pass && fail
     };
@@ -862,7 +1051,10 @@ fn joint_range_outcomes(
     let mut prior = 0;
     for bit in (0..32).map(|i| 1 << i).filter(|bit| bad & bit != 0) {
         let mut field = held;
-        if field[w3].hold(prior | bit, bit).is_some() && probe(field, field[w2].bits) {
+        if field[w3].hold(prior | bit, bit).is_some()
+            && let Some(count) = field[w2].first(0)
+            && probe(field, count)
+        {
             return (true, true);
         }
         prior |= bit;
@@ -897,13 +1089,17 @@ fn joint_range_outcomes(
                         if field[w1].hold(mask, stride << 16).is_none() {
                             continue;
                         }
-                        let HeldBits { mask, bits } = field[w2];
-                        if probe(field, bits) { return (true, true); }
-                        let free = !mask;
-                        if bits == 0 && free != 0 && probe(field, 1 << free.trailing_zeros()) {
-                            return (true, true);
+                        let count = field[w2];
+                        let Some(first) = count.first(0) else { continue };
+                        if probe(field, first) { return (true, true); }
+                        if let Some(last) = count.last().filter(|&last| last != first) {
+                            if first == 0 && let Some(nonzero) = count.first(1).filter(|&n| n != last)
+                                && probe(field, nonzero)
+                            {
+                                return (true, true);
+                            }
+                            if probe(field, last) { return (true, true); }
                         }
-                        if free != 0 && probe(field, bits | free) { return (true, true); }
                     }
                 }
             }
@@ -914,17 +1110,43 @@ fn joint_range_outcomes(
 
 #[cfg(test)]
 #[test]
+fn pointer_partition_masked_interval_extremes_match_enumeration() {
+    for mask in 0..32 {
+        for bits in (0..32).filter(|bits| bits & !mask == 0) {
+            for low in 0..32 {
+                for high in low..32 {
+                    let held = HeldBits { mask: mask | !31, bits, low, high };
+                    let feasible = || (low..=high).filter(|word| word & held.mask == bits);
+                    assert_eq!(held.first(0), feasible().next());
+                    assert_eq!(held.first(1), feasible().find(|&word| word != 0));
+                    assert_eq!(held.last(), feasible().next_back());
+                }
+            }
+        }
+    }
+    let at_carry = HeldBits { mask: 1, bits: 1, low: u32::MAX - 3, high: u32::MAX };
+    assert_eq!(at_carry.first(0), Some(u32::MAX - 2));
+    assert_eq!(at_carry.last(), Some(u32::MAX));
+}
+
+#[cfg(test)]
+#[test]
 fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
     use rdna::analysis::{Prov, ResKind, Resource};
     let res = Resource { kind: ResKind::Buffer, dwords: (0..4).map(Prov::User).collect(),
         written: false, read: true, formatted: false, atomic: false, table: None, extent: None,
         proven_extent: Some(4), proven_index: 0, proven_voffset: 4, proven_soffset: 0, scalar: false };
+    let ptr = rdna::analysis::Ptr::Mem(Box::new(rdna::analysis::Ptr::User(0)), 8);
+    let two_biases = Resource { dwords: vec![Prov::Const(0), Prov::Const(0),
+        Prov::PtrLo(ptr.clone(), 4), Prov::PtrHi(ptr, 8)], ..res.clone() };
+    assert_eq!(joint_buffer_range(&[0; 8], 12, &two_biases, |_| [None; 2], |_| panic!("unproved correlation")),
+        Err("buffer_descriptor_needs_pointer_pairs_or_distinct_bias_correlation"));
     let accepts = |v: &Vsharp| super::buffer_range(v, &res, true, false).is_ok();
     // When a swizzled stride word also supplies NUM_RECORDS, the
     // SWIZZLE_ENABLE bit is a lower bound on the raw count. An independent
     // count of one would trigger a refusal, but cannot occur in that case.
-    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000 };
-    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28 };
+    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000, ..HeldBits::default() };
+    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28, ..HeldBits::default() };
     let held = [HeldBits::default(), sw, HeldBits::default(), select3];
     assert_eq!(joint_range_outcomes(held, [0, 1, 1, 3], accepts), (true, false));
     assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, true));
@@ -948,9 +1170,9 @@ fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
                                 expected.1 |= !result;
                             }
                         }
-                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX },
-                            HeldBits { mask: !(3 << 16), bits: base }, HeldBits { mask: !7, bits: 0 },
-                            HeldBits { mask: u32::MAX, bits: word3 }];
+                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX, ..HeldBits::default() },
+                            HeldBits { mask: !(3 << 16), bits: base, ..HeldBits::default() }, HeldBits { mask: !7, bits: 0, ..HeldBits::default() },
+                            HeldBits { mask: u32::MAX, bits: word3, ..HeldBits::default() }];
                         assert_eq!(joint_range_outcomes(fields, [0, 1, 2, 3], accepts), expected);
                     }
                 }

@@ -447,7 +447,7 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
         Ok(v)
     }
 
-    fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
+    pub(super) fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
         let at = range.base + u64::from(off);
         if off & 3 != 0 || u64::from(off) + 8 > range.len {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));

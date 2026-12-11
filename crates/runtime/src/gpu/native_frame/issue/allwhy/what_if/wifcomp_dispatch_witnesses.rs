@@ -11,6 +11,7 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     recording_witnesses(&mut visit);
     store_witnesses(&mut visit);
     resource_witnesses(&mut visit);
+    pointer_range_witnesses(&mut visit);
     sgpr_block_witnesses(&mut visit);
     table_witnesses(&mut visit);
     sampler_view_witnesses(&mut visit);
@@ -336,6 +337,101 @@ fn observe_resources(t: &mut Rig, plan: &Plan, regs: &Regs, slots: Option<&Compu
     }
     visit(&exact);
     visit(&assumed);
+}
+
+fn record_pointer_low_write(t: &mut Rig, addr: u64) {
+    writer_over(t, addr, 4);
+    let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+    assert_eq!(verdict, Verdict::Done);
+}
+
+fn pointer_range_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let regs = regs_for(READER_AT, ARGS);
+    for (ptr, addr) in [
+        (Ptr::Mem(Box::new(Ptr::User(0)), 0), ARGS),
+        (Ptr::Buffer(Box::new(vsharp(ARGS, 16).map(Prov::Const)), 4), ARGS + 4),
+    ] {
+        let mut t = rig(vec![]);
+        let bias = 4;
+        let halves = [Prov::PtrLo(ptr.clone(), bias), Prov::PtrHi(ptr, bias)];
+        let descriptor = resource(ResKind::Buffer, [Prov::Const(0), Prov::Const(0),
+            halves[0].clone(), halves[1].clone()].into());
+        let plan = Plan { resources: vec![descriptor], ..Default::default() };
+        let branch = |pass| Outcome::Selector { taken: pass,
+            route: if pass { "buffer_range_accepted" } else { "buffer_range_refused" } };
+
+        // Hold the same high dword while exercising both carry classes
+        // through the actual guest read and V# check. Only the low dword changes.
+        let hi = (3 << 28) - 1;
+        for (lo, pass) in [(0, false), (u32::MAX - 4, false), (u32::MAX - 3, true), (u32::MAX, true)] {
+            put(&mut t.arena.bytes, addr, &[lo, hi]);
+            let mut exact = false;
+            observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+                exact |= scope.native_outcomes(Check::BufferRange.rule(), 0).any(|outcome| outcome == branch(pass));
+                visit(scope);
+            });
+            assert!(exact, "saved dwords must reach the deciding V# branch for low={lo:#x}");
+        }
+
+        // If the saved low dword is stale or the writer was skipped, the
+        // partition may still read the held high dword. High = 3<<28-1
+        // straddles the V# format guard, while high = 1<<30 cannot reach
+        // a good word 3 on either side. The saved low dword is poison here.
+        for (writer_ran, hi, pass) in [(true, hi, true), (false, hi, true), (true, 1 << 30, false)] {
+            let mut partial = rig(vec![]);
+            put(&mut partial.arena.bytes, addr, &[u32::MAX, hi]);
+            if writer_ran {
+                record_pointer_low_write(&mut partial, addr);
+            } else {
+                partial.unrun.note(GuestRange { base: addr, len: 4 });
+            }
+            observe_resources(&mut partial, &plan, &regs, None, &mut |scope| {
+                assert!(scope.native_outcomes(Check::BufferRange.rule(), 0).any(|outcome|
+                    matches!(outcome, Outcome::WifComp(Domain::BufferJointRange {
+                        known: 3, sources: [0, 0, 2, 3], pass: actual, fail: true,
+                    }) if actual == pass)));
+                assert!(!scope.native_outcomes(Check::BufferRange.rule(), 0)
+                    .any(|outcome| matches!(outcome, Outcome::Selector { .. })));
+                visit(scope);
+            });
+        }
+
+        let mut global = resource(ResKind::Global, halves.into());
+        global.proven_extent = Some(4);
+        let plan = Plan { resources: vec![global], ..Default::default() };
+        let end = MEM + t.arena.bytes.len() as u64;
+        // Bias makes each saved pointer resolve inside, outside or across
+        // the real backing. With the same four-byte reach, an unaligned
+        // base inside it still reaches the mapped branch.
+        for (base, mapped) in [(BUFFER, true), (BUFFER + 1, true), (end - 4, true),
+            (end - 3, false), (end, false), (MEM - 1, false)]
+        {
+            let raw = base - u64::from(bias);
+            put(&mut t.arena.bytes, addr, &[raw as u32, (raw >> 32) as u32]);
+            let mut exact = false;
+            let route = if mapped { "global_pointer_mapped" } else { "global_pointer_unmapped" };
+            let expected = Outcome::Selector { taken: mapped, route };
+            observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+                exact |= scope.native_outcomes(Check::BufferPlace.rule(), 1).any(|outcome| outcome == expected);
+                visit(scope);
+            });
+            assert!(exact, "{base:#x} must reach the {route} branch of Arena::locate");
+        }
+        // Neither a malformed pair nor missing command-entry bytes ever
+        // reach Arena::locate. In particular, an encoding failure is not
+        // evidence for the unmapped branch.
+        put(&mut t.arena.bytes, addr, &[0, 1 << 16]);
+        observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+            assert!(scope.native_outcomes(Check::BufferPlace.rule(), 1).next().is_none());
+            visit(scope);
+        });
+        put(&mut t.arena.bytes, addr, &[BUFFER as u32, (BUFFER >> 32) as u32]);
+        record_pointer_low_write(&mut t, addr);
+        observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+            assert!(scope.native_outcomes(Check::BufferPlace.rule(), 1).next().is_none());
+            visit(scope);
+        });
+    }
 }
 
 fn resource_witnesses(visit: &mut impl FnMut(&Scope)) {

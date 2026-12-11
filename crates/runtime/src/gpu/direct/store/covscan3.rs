@@ -213,6 +213,10 @@ pub(super) fn form_tags(insts: &[Inst]) -> BTreeSet<String> {
                 if ins.exp_en() != 0 {
                     t.insert("exp:en_nonzero".into());
                 }
+                // The programs that use the rule `export_enable_empty_color_no_write` (the one test: `rdna::translate::export_writes_nothing`).
+                if rdna::translate::export_writes_nothing(ins) {
+                    t.insert("exp:en_zero_no_write".into());
+                }
                 if (13..=15).contains(&tgt) {
                     t.insert("exp:target_pos1_to_pos3".into());
                 }
@@ -618,6 +622,20 @@ mod tests {
         assert!(t.contains("global_vgpr64_address:saddr_null") && t.contains("global_vgpr64_address:saddr_exec_hi"));
         let t = form_tags(&[base]);
         assert!(!t.contains("global_vgpr64_address") && t.contains("global_sgpr_base"));
+    }
+
+    /// `export_enable_empty_color_no_write`: a program with an export of no enabled channel to MRT0-7 or MRTZ carries the tag
+    /// `exp:en_zero_no_write` (the programs that use the rule); a real export, NULL and POS0 with EN=0 do not.
+    #[test]
+    fn a_no_write_export_is_tagged_and_the_other_exports_are_not() {
+        let tags = |target: u32, en: u32| form_tags(&rdna::decode_native_program(&[0xf800_0000 | 1 << 11 | target << 4 | en, 0, 0xbf81_0000]).unwrap());
+        for target in 0..=8 {
+            assert!(tags(target, 0).contains("exp:en_zero_no_write"), "target {target}");
+            assert!(!tags(target, 0xf).contains("exp:en_zero_no_write"), "target {target}");
+        }
+        for target in [9, 12, 20, 32] {
+            assert!(!tags(target, 0).contains("exp:en_zero_no_write"), "target {target}");
+        }
     }
 
     #[test]

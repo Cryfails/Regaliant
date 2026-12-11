@@ -2801,6 +2801,7 @@
 1	native_frame/drawstate.rs	<module>	name	DEPTH_BIAS_FLOAT_ON_UNORM="depth_bias_float_word_on_unorm"
 1	native_frame/drawstate.rs	<module>	name	DEPTH_BIAS_FORMAT="depth_bias_format_reserved_bits"
 1	native_frame/drawstate.rs	<module>	name	DEPTH_BOUNDS_RANGE="depth_bounds_outside_unit"
+1	native_frame/drawstate.rs	<module>	name	EXPORT_NO_WRITE="export_enable_empty_color_no_write"
 1	native_frame/drawstate.rs	<module>	name	GUARD_BAND="guard_band_below_viewport"
 1	native_frame/drawstate.rs	<module>	name	LINE_MODE_COMBINED="line_state_diamond_with_perpendicular_endcap"
 1	native_frame/drawstate.rs	<module>	name	LINE_WIDTH_ZERO="line_width_zero"

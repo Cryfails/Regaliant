@@ -1100,6 +1100,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         lod_forms: std::sync::Arc::from([]),
         table_layouts: Default::default(),
         mrtz_alpha: false,
+        export_no_write: false,
     }
 }
 

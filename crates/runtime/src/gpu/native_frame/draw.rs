@@ -400,6 +400,9 @@ pub struct StageIo {
     /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): the draw counts `mrtz_alpha_ignored`
     /// (no depth-block field of this hardware reads it, `gfx103.json` `DB_SHADER_CONTROL`).
     pub mrtz_alpha: bool,
+    /// The program has an export with no enabled channel to a colour target or MRTZ (`rdna::translate::exports_no_write`): the strict
+    /// translation lowers it as a no-write export and the draw counts `export_enable_empty_color_no_write`.
+    pub export_no_write: bool,
 }
 
 /// What the stage's own code says of the instance id (`StageIo::fetch`): whether it names the instance-id VGPR, made on the first ask and
@@ -520,6 +523,7 @@ impl StageIo {
             lod_forms: std::sync::Arc::from([]),
             table_layouts: Default::default(),
             mrtz_alpha: false,
+            export_no_write: false,
         }
     }
 
@@ -631,6 +635,7 @@ impl StageIo {
             },
             table_layouts: Default::default(),
             mrtz_alpha: tr::mrtz_alpha(insts),
+            export_no_write: false,
         }
     }
 }
@@ -7472,6 +7477,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // export is dropped (`rdna::translate::mrtz_alpha`); counted, not refused.
                 if pair.pixel.as_ref().is_some_and(|p| p.mrtz_alpha) {
                     notes.push(super::drawstate::refusal::MRTZ_ALPHA_IGNORED);
+                }
+                // The pixel stage has an export with no enabled channel to a colour target or MRTZ: the translation writes nothing for it
+                // (`export_enable_empty_color_no_write`); counted, not refused, so the audit and the all-reasons output name the programs.
+                if pair.pixel.as_ref().is_some_and(|p| p.export_no_write) {
+                    notes.push(super::drawstate::refusal::EXPORT_NO_WRITE);
                 }
                 // A register the console's layout (gfx103) does not have holds a value: counted, not refused (`drawstate::gfx10_only_register`).
                 if let Some(name) = super::drawstate::gfx10_only_register(regs) {

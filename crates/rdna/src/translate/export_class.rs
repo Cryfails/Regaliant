@@ -772,7 +772,9 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
     for b in 0..nb {
         let Some(mut st) = entry[b].clone() else { continue };
         for ins in &code[cfg.starts[b]..cfg.end(b)] {
-            if ins.enc == Enc::Exp && ins.exp_target() < 8 {
+            // An export `export_enable_empty_color_no_write` makes a no-write export (`super::export_writes_nothing`, the one test every export
+            // classifier uses) names no component: it gives its slot no class, and a slot only such exports name is not exported.
+            if ins.enc == Enc::Exp && ins.exp_target() < 8 && !super::export_writes_nothing(ins) {
                 let t = ins.exp_target() as usize;
                 let mut c = out[t].unwrap_or(ALL);
                 for k in 0..4 {
@@ -1115,6 +1117,44 @@ mod tests {
         assert_eq!(slot_mrt_class(I), super::super::MRT_INTS);
         assert_eq!(slot_mrt_class(F | U), super::super::MRT_FLOAT_UINT);
         assert_eq!(slot_mrt_class(ALL), super::super::MRT_SPLIT);
+    }
+
+    /// `export_enable_empty_color_no_write`: an export with no enabled channel names no component, so it gives its slot no class and no
+    /// cause (the slot is not exported), and it never meets a real export's class; a real export is unchanged.
+    #[test]
+    fn a_no_write_export_gives_its_slot_no_class_and_meets_nothing() {
+        let mul = name_of("v_mul_f32", Enc::Vop2);
+        let cvt = name_of("v_cvt_u32_f32", Enc::Vop1);
+        let float = vop2(mul, 1, 256, 2);
+        let cvt_u = 0x7E00_0000u32 | 2 << 17 | (cvt as u32) << 9 | 256;
+        let real_f = exp(0, 0b0001, [1, 0, 0, 0]);
+        let real_u = exp(1, 0b0001, [2, 0, 0, 0]);
+        let off0 = exp(0, 0, [9, 9, 9, 9]);
+        let off1 = exp(1, 0, [9, 9, 9, 9]);
+        let off7 = exp(7, 0, [9, 9, 9, 9]);
+        let causes = |code: &[Inst]| {
+            let mut c = Vec::new();
+            let classes = slot_classes_causes(code, &mut |slot, why| c.push((slot, why)));
+            (classes, c)
+        };
+        // A slot only no-write exports name: no class and no cause (it used to say ALL, "constant_zero_only").
+        let (classes, c) = causes(&program(&[&[float], &off0, &off7, &[END]]));
+        assert_eq!(classes, [None; 8]);
+        assert!(c.is_empty(), "{c:?}");
+        // Before or after a real export to the same slot: the real export's class, as without the no-write export.
+        for words in [program(&[&[float], &real_f, &off0, &[END]]), program(&[&[float], &off0, &real_f, &[END]])] {
+            assert_eq!(slot_classes(&words)[0], Some(F));
+        }
+        // Another slot is untouched; a real export to a slot that no-write exports share keeps its class.
+        let (classes, c) = causes(&program(&[&[float], &[cvt_u], &real_f, &real_u, &off1, &off7, &[END]]));
+        assert_eq!((classes[0], classes[1], classes[7]), (Some(F), Some(U), None));
+        assert!(c.is_empty(), "{c:?}");
+        // The same program without the no-write exports gives the same classes.
+        let bare = slot_classes(&program(&[&[float], &[cvt_u], &real_f, &real_u, &[END]]));
+        assert_eq!(slot_classes(&program(&[&[float], &[cvt_u], &real_f, &real_u, &off1, &off7, &[END]])), bare);
+        // A real export that says nothing still says ALL: the rule changes nothing for it.
+        let unknown = exp(2, 0b0001, [200, 0, 0, 0]);
+        assert_eq!(slot_classes(&program(&[&unknown, &[END]]))[2], Some(ALL));
     }
 
     /// The components of a render target share its type: a slot of one float component and components that say nothing (an

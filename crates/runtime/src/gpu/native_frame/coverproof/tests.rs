@@ -515,6 +515,30 @@ fn covpairs_color_export_and_write_masks_have_to_cover_every_format_channel() {
     assert!(prove_pixel(&complete[..complete.len() - 1]).is_err(), "the export must have a complete instruction walk");
 }
 
+/// `export_enable_empty_color_no_write`: an export with no enabled channel stores nothing to its slot, so it neither proves coverage of
+/// the slot nor takes away what an earlier real export proved; a real export is unchanged.
+#[test]
+fn covpairs_a_no_write_export_leaves_the_value_an_earlier_export_proved() {
+    let with = |en: u32, packed: bool| {
+        let mut export = exp(0, [0; 4]);
+        export[0] = (export[0] & !0xF) | en | (u32::from(packed) << 10);
+        export
+    };
+    for packed in [false, true] {
+        let (full, col) = if packed { (15, 4) } else { (15, 9) };
+        let real = prove_pixel(&insts(&[with(full, packed), vec![ENDPGM]])).unwrap();
+        assert!(real.covers_color(0, col, 15, 15));
+        // A no-write export after the real one (and before it) leaves the proof as it was.
+        let after = prove_pixel(&insts(&[with(full, packed), with(0, packed), vec![ENDPGM]])).unwrap();
+        let before = prove_pixel(&insts(&[with(0, packed), with(full, packed), vec![ENDPGM]])).unwrap();
+        assert_eq!(after, real, "COMPR={packed}");
+        assert_eq!(before, real, "COMPR={packed}");
+        // Alone it proves nothing.
+        let alone = prove_pixel(&insts(&[with(0, packed), vec![ENDPGM]])).unwrap();
+        assert!((0..16u8).all(|c| !alone.covers_color(0, c, 15, 1)), "COMPR={packed}");
+    }
+}
+
 #[test]
 fn covpairs_every_raster_sample_must_be_enabled() {
     let vs = quad();

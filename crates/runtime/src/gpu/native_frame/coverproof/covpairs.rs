@@ -14,7 +14,8 @@ pub struct Pixel {
 #[cfg(test)]
 impl Pixel {
     pub(super) fn export(&mut self, i: &Inst) {
-        if i.enc != Enc::Exp || i.exp_target() >= 8 {
+        // A no-write export (`export_enable_empty_color_no_write`) stores nothing to its slot: the value an earlier export left there stays.
+        if i.enc != Enc::Exp || i.exp_target() >= 8 || rdna::translate::export_writes_nothing(i) {
             return;
         }
         let slot = i.exp_target() as usize;

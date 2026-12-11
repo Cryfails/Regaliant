@@ -1141,6 +1141,9 @@ pub struct Code {
     pub writes_memory: bool,
     /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): a draw counts `mrtz_alpha_ignored`.
     pub mrtz_alpha: bool,
+    /// The program has an export with no enabled channel to a colour target or MRTZ (`rdna::translate::exports_no_write`): a draw counts
+    /// `export_enable_empty_color_no_write`.
+    pub export_no_write: bool,
 }
 
 /// What the plan of a program is asked for besides the plan.
@@ -1365,6 +1368,7 @@ impl NativeStage {
         io.table_layouts = self.table_layouts.clone();
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
         io.mrtz_alpha = self.code.mrtz_alpha;
+        io.export_no_write = self.code.export_no_write;
         if self.tr.spec.stage == StageKind::Fragment {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }
@@ -2517,7 +2521,8 @@ impl<C: Census> NativeStages<C> {
         let insts = decode(&words).map_err(|error| error.native_refusal().unwrap_or(cs_refusal::PGM_UNDECODABLE))?;
         let writes_memory = translate::writes_memory(&insts);
         let mrtz_alpha = translate::mrtz_alpha(&insts);
-        Ok(Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha }))
+        let export_no_write = translate::exports_no_write(&insts);
+        Ok(Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha, export_no_write }))
     }
 
     /// The words of an unregistered program: up to and including its first s_endpgm instruction, when no branch
@@ -4473,6 +4478,25 @@ mod tests {
         for kind in kinds {
             assert!(!lod_stats_under(&all, true, &reads_no_texel, kind), "image_get_lod {kind:?}");
         }
+    }
+
+    /// `export_enable_empty_color_no_write`: the program's decode records whether it has an export with no enabled channel to a colour target
+    /// or MRTZ (the census a draw counts), and the draw's census name is the translator's rule name. A real export, NULL and no export
+    /// record false.
+    #[test]
+    fn the_decode_records_the_programs_with_a_no_write_export() {
+        assert_eq!(super::super::drawstate::refusal::EXPORT_NO_WRITE, rdna::translate::EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE);
+        let export = |target: u32, en: u32| 0xf800_0000 | 1 << 11 | target << 4 | en;
+        let decode = |words: &[u32]| NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), content_hash(words)).unwrap();
+        for target in 0..=8 {
+            let code = decode(&[export(target, 0), 0, END_PGM]);
+            assert!(code.export_no_write, "target {target}");
+            assert!(!code.mrtz_alpha);
+            assert!(!decode(&[export(target, 0xf), 0, END_PGM]).export_no_write, "target {target}");
+        }
+        assert!(!decode(&[export(9, 0), 0, END_PGM]).export_no_write);
+        assert!(!decode(&[END_PGM]).export_no_write);
+        assert!(decode(&[export(0xf, 0xf), 0, export(2, 0), 0, END_PGM]).export_no_write);
     }
 
     /// Row fl3lodcs3 (the store tool and the stage decode agree): `DeviceFacts` carries no LOD offer, and no LOD decision of the decode reads the

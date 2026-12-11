@@ -914,16 +914,29 @@ pub(super) fn build_program(
 /// (`SPI_SHADER_EX_FORMAT`, AMD's register description: ZERO 0, 32_R 1, 32_GR 2, 32_AR 3, FP16_ABGR 4, UNORM16_ABGR 5,
 /// SNORM16_ABGR 6, UINT16_ABGR 7, SINT16_ABGR 8, 32_ABGR 9) carries: 32-bit formats are written with COMPR 0, the channels the name
 /// lists (R, GR, AR, ABGR); the compressed stencil and sample mask of `translate::mem::mrtz` are the UINT16_ABGR format (Mesa
-/// `ac_export_mrt_z`). Any other pairing is not one the translation defines.
+/// `ac_export_mrt_z`). Any other pairing is not one the translation defines. An export with no enabled channel (`en == 0`) reads no
+/// channel and is written for no format: every Z format value, 0 to 15 (the field is 4 bits), COMPR 0 or 1, admits it, as the
+/// strict translation lowers it as a no-write export before any format is read (`export_enable_empty_color_no_write`,
+/// `translate::mem::export`). Cost: one compare per MRTZ export at store build time; nothing per draw.
 pub(super) fn z_format_admits(format: u8, compr: bool, en: u32) -> bool {
+    if en == 0 {
+        return true;
+    }
     match (compr, format) {
         (false, 1) => en & !0x1 == 0,
         (false, 2) => en & !0x3 == 0,
         (false, 3) => en & !0x9 == 0,
         (false, 9) => en & !0xF == 0,
         (true, 7) => true,
-        _ => en == 0,
+        _ => false,
     }
+}
+
+/// Whether the Z format of the pixel shader's header carries what one MRTZ export reads: a no-write export (`export_writes_nothing`,
+/// the one test every export classifier uses) reads nothing and takes the no-write path for every format; any other export is
+/// checked by its COMPR and EN against the format (`z_format_admits`).
+fn z_export_admits(format: u8, ins: &rdna::Inst) -> bool {
+    rdna::translate::export_writes_nothing(ins) || z_format_admits(format, ins.exp_compr(), ins.exp_en())
 }
 
 /// A canonical program's translation, layout and module made again from its own specs: the push layout, the flags and bindings the
@@ -981,7 +994,7 @@ pub(super) fn relayout_with(
     let mut z_format_differs = false;
     if let Some(ps) = canon.ps.as_ref() {
         if let (Some(inputs), Ok(insts)) = (recorded_pixel_inputs(&ps.header), rdna::decode_native_program(&ps.code)) {
-            z_format_differs = insts.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && !z_format_admits(inputs.depth_export_format, i.exp_compr(), i.exp_en()));
+            z_format_differs = insts.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && !z_export_admits(inputs.depth_export_format, i));
         }
     }
     // Every distinct warning of the two stages is in the name (as many as three, each without its numbers).
@@ -1032,6 +1045,42 @@ mod tests {
         assert!(z_format_admits(9, false, 0xF));
         assert!(z_format_admits(7, true, 0xF) && !z_format_admits(7, false, 0x3));
         assert!(z_format_admits(0, false, 0) && !z_format_admits(0, false, 0x1));
+    }
+
+    /// An MRTZ export (target 8) with the given COMPR and EN, as the decoder reads it.
+    fn mrtz_export(compr: bool, en: u32) -> rdna::Inst {
+        rdna::decode_native_program(&[0xf800_0000 | 1 << 11 | u32::from(compr) << 10 | 8 << 4 | en, 0, 0xbf81_0000]).unwrap().remove(0)
+    }
+
+    /// `export_enable_empty_color_no_write` against the Z format: an export with no enabled channel is admitted by every value of the 4-bit
+    /// SPI_SHADER_Z_FORMAT field (0 to 15) with COMPR 0 and 1 (it reads no channel and takes the no-write path), the other pairings are
+    /// the ones `z_format_admits_the_channels_it_carries` lists, and the admitted set of an export with channels is unchanged.
+    #[test]
+    fn every_z_format_admits_a_no_write_export_and_the_others_keep_their_channels() {
+        for format in 0..16u8 {
+            for compr in [false, true] {
+                assert!(z_format_admits(format, compr, 0), "format {format} COMPR={compr}");
+                assert!(z_export_admits(format, &mrtz_export(compr, 0)), "format {format} COMPR={compr}");
+                assert!(rdna::translate::export_writes_nothing(&mrtz_export(compr, 0)));
+                for en in 1..16u32 {
+                    // What was admitted before the rule: the channels of the 32-bit formats, and any EN of the packed 16-bit unsigned format.
+                    let before = match (compr, format) {
+                        (false, 1) => en & !0x1 == 0,
+                        (false, 2) => en & !0x3 == 0,
+                        (false, 3) => en & !0x9 == 0,
+                        (false, 9) => en & !0xF == 0,
+                        (true, 7) => true,
+                        _ => false,
+                    };
+                    assert_eq!(z_format_admits(format, compr, en), before, "format {format} COMPR={compr} EN={en:#x}");
+                    assert_eq!(z_export_admits(format, &mrtz_export(compr, en)), before, "format {format} COMPR={compr} EN={en:#x}");
+                }
+            }
+        }
+        // Only an export with no enabled channel to a colour target or MRTZ is a no-write export: the NULL target and POS0 are not.
+        let on = |target: u32| rdna::decode_native_program(&[0xf800_0000 | target << 4, 0, 0xbf81_0000]).unwrap().remove(0);
+        assert!((0..=8).all(|t| rdna::translate::export_writes_nothing(&on(t))));
+        assert!([9, 12, 20, 32].iter().all(|&t| !rdna::translate::export_writes_nothing(&on(t))));
     }
 
     fn bundle(entries: &[(u32, &[u8], &[u8])]) -> Vec<u8> {

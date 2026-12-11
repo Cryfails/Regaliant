@@ -321,9 +321,38 @@ fn own_flip(ring: i32) -> u64 {
     flip + if ahead == 0 { 8 } else { ahead as u64 }
 }
 
-/// Diagnosis hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's
-/// number, edx the display buffer, rbx the caller's submit object).
+/// The last frame submitted: the title's number for it and the walk's flip that ends it (the
+/// executor's numbering, frame generation's and Reflex's frame number: the title's number plus
+/// a constant, 1 in play, `framegen::walk_less_title`).
+static LAST_WALK: Mutex<Option<(u32, u64)>> = Mutex::new(None);
+
+/// The walk's flip that will end the frame being stepped (0: not known yet): the title's ring of
+/// eight frame packets says how far it is ahead of the last frame submitted.
+fn walk_flip_of_step(ring: i32) -> u64 {
+    let Some((frame, flip)) = *LAST_WALK.lock() else { return 0 };
+    if !(0..8).contains(&ring) {
+        return 0;
+    }
+    let ahead = (ring as u32).wrapping_sub(frame) & 7;
+    flip + if ahead == 0 { 8 } else { ahead as u64 }
+}
+
+/// Hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's number, edx
+/// the display buffer, rbx the caller's submit object): the frame's flip in the walk's numbering
+/// (`LAST_WALK`), and with `DS_PACE_PAIR=1` in videoout's (diagnosis).
 pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
+    {
+        let frame = unsafe { *regs.add(6) } as u32;
+        crate::native_rt::framegen::note_submit(frame);
+        let flip = crate::native_rt::framegen::walk_less_title().map(|k| u64::from(frame).wrapping_add(k));
+        *LAST_WALK.lock() = flip.map(|f| (frame, f));
+        if let Some(f) = flip {
+            crate::native_rt::framegen::diag(|| format!("the title's submit of its frame {frame}: the walk's flip {f}"));
+        }
+    }
+    if !pair_diag() && PAIR_LEFT.load(Relaxed) == 0 && crate::native_rt::framegen::AB_FG_DIAG.load(Relaxed) == 0 {
+        return;
+    }
     {
         let frame = unsafe { *regs.add(6) } as u32;
         let seq = SUBMITS.fetch_add(1, Relaxed) + 1;
@@ -337,6 +366,7 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
         }
         let k = SUBMIT_FLIP.load(Relaxed);
         *LAST_SUBMIT.lock() = (k != 0).then_some((frame, seq.wrapping_add(k)));
+        crate::native_rt::framegen::diag(|| format!("the title's submit {seq} of its frame {frame} ({frame:#x}); the walk at flip {}", crate::native_rt::exec::WALK_FLIP.load(Relaxed)));
     }
     if PAIR_LEFT.load(Relaxed) == 0 {
         return;
@@ -359,6 +389,17 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let app = unsafe { *regs.add(3) };
+    // (Frame generation's and Reflex's markers: the end of this frame's simulation, Reflex's
+    // sleep and the start of the next one's, numbered by the walk's flip that ends each.)
+    if crate::native_rt::framegen::markers_on() {
+        let base = BASE.load(Relaxed);
+        let render = if base != 0 { rdq(base + RENDER) } else { 0 };
+        let ring = if render != 0 { unsafe { ((render + 8) as *const i32).read_volatile() } } else { -1 };
+        let f = walk_flip_of_step(ring);
+        if f != 0 {
+            crate::native_rt::framegen::on_step(f);
+        }
+    }
     // (`DS_PACE_PAIR=1`: the flip that will show this frame, by the title's ring of frame
     // packets, whose index was just moved on for it.)
     let own_flip = if pair_diag() {

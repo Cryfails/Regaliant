@@ -4497,6 +4497,17 @@ static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) static SEND_BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The submissions handed to the walk's thread so far (0 where the title's own threads walk
+/// them), and the one it walks now (counted from 0): frame generation pairs each of the walk's
+/// flips with the title's submit of its frame by them (`framegen::note_submit`).
+pub fn handed() -> u64 {
+    ENQUEUED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn walking() -> u64 {
+    if walk_thread() { CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) } else { 0 }
+}
+
 /// Waits until every submission the title made before the call is walked (`walk_thread`), at most
 /// `limit`: false when not in time. A read of the title's GPU results waits for the submissions
 /// that write them, which the walk notes (`exec::alone_wait_writes`).

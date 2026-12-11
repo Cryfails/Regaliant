@@ -60,54 +60,8 @@ impl Lib {
     /// `with` is a function with the import's signature; the slot is changed by one aligned store
     /// (a call through it meanwhile takes the old address or the new).
     pub unsafe fn patch_import(&self, dll: &str, name: &str, with: usize) -> Result<usize, String> {
-        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
-        let base = self.h as *const u8;
-        // SAFETY: reads inside the loaded image's headers and import tables, whose offsets the
-        // image itself gives.
-        let rd32 = |o: usize| unsafe { (base.add(o) as *const u32).read_unaligned() } as usize;
-        let rd64 = |o: usize| unsafe { (base.add(o) as *const u64).read_unaligned() };
-        let cstr = |o: usize| unsafe { std::ffi::CStr::from_ptr(base.add(o) as *const std::ffi::c_char) };
-        let nt = rd32(0x3c);
-        if rd32(nt) != 0x4550 || rd32(nt + 24) & 0xffff != 0x20b {
-            return Err(format!("{} is not a 64-bit image", self.path.display()));
-        }
-        // (The optional header's data directory 1: the import descriptors.)
-        let mut d = rd32(nt + 24 + 112 + 8);
-        if d == 0 {
-            return Err(format!("{} has no import table", self.path.display()));
-        }
-        while rd32(d + 12) != 0 {
-            if cstr(rd32(d + 12)).to_string_lossy().eq_ignore_ascii_case(dll) {
-                let (names, slots) = (if rd32(d) != 0 { rd32(d) } else { rd32(d + 16) }, rd32(d + 16));
-                let mut i = 0;
-                loop {
-                    let e = rd64(names + 8 * i);
-                    if e == 0 {
-                        return Err(format!("{} imports no {name} from {dll}", self.path.display()));
-                    }
-                    // (By name: the hint's two bytes, then the name.)
-                    if e >> 63 == 0 && cstr((e & 0x7fff_ffff) as usize + 2).to_bytes() == name.as_bytes() {
-                        // SAFETY: the slot is the image's own, 8 bytes, made writable around the
-                        // store and given its protection back.
-                        unsafe {
-                            let slot = base.add(slots + 8 * i) as *mut usize;
-                            let mut prot: PAGE_PROTECTION_FLAGS = 0;
-                            if VirtualProtect(slot as *const std::ffi::c_void, 8, PAGE_READWRITE, &mut prot) == 0 {
-                                return Err(format!("{}'s import slot of {name} could not be made writable", self.path.display()));
-                            }
-                            let old = std::ptr::read_volatile(slot);
-                            std::ptr::write_volatile(slot, with);
-                            let mut was: PAGE_PROTECTION_FLAGS = 0;
-                            VirtualProtect(slot as *const std::ffi::c_void, 8, prot, &mut was);
-                            return Ok(old);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            d += 20;
-        }
-        Err(format!("{} imports nothing from {dll}", self.path.display()))
+        // SAFETY: the caller's promise; the module is loaded for the run.
+        unsafe { patch_module_import(self.h, &self.path, dll, name, with) }
     }
 
     /// The function `name` as the function pointer type `F` (the caller's declaration must be
@@ -123,6 +77,86 @@ impl Lib {
             None => Err(format!("{} has no {name}", self.path.display())),
         }
     }
+}
+
+/// The import of `name` from `dll` of the module `h` (loaded from `path`; the slot in its import
+/// address table) pointed at `with`: the address it held.
+///
+/// # Safety
+/// `h` is a loaded 64-bit module that stays loaded; `with` is a function with the import's
+/// signature; the slot is changed by one aligned store (a call through it meanwhile takes the old
+/// address or the new).
+pub unsafe fn patch_module_import(h: HMODULE, path: &Path, dll: &str, name: &str, with: usize) -> Result<usize, String> {
+    use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+    let base = h as *const u8;
+    // SAFETY: reads inside the loaded image's headers and import tables, whose offsets the
+    // image itself gives.
+    let rd32 = |o: usize| unsafe { (base.add(o) as *const u32).read_unaligned() } as usize;
+    let rd64 = |o: usize| unsafe { (base.add(o) as *const u64).read_unaligned() };
+    let cstr = |o: usize| unsafe { std::ffi::CStr::from_ptr(base.add(o) as *const std::ffi::c_char) };
+    let nt = rd32(0x3c);
+    if rd32(nt) != 0x4550 || rd32(nt + 24) & 0xffff != 0x20b {
+        return Err(format!("{} is not a 64-bit image", path.display()));
+    }
+    // (The optional header's data directory 1: the import descriptors.)
+    let mut d = rd32(nt + 24 + 112 + 8);
+    if d == 0 {
+        return Err(format!("{} has no import table", path.display()));
+    }
+    while rd32(d + 12) != 0 {
+        if cstr(rd32(d + 12)).to_string_lossy().eq_ignore_ascii_case(dll) {
+            let (names, slots) = (if rd32(d) != 0 { rd32(d) } else { rd32(d + 16) }, rd32(d + 16));
+            let mut i = 0;
+            loop {
+                let e = rd64(names + 8 * i);
+                if e == 0 {
+                    return Err(format!("{} imports no {name} from {dll}", path.display()));
+                }
+                // (By name: the hint's two bytes, then the name.)
+                if e >> 63 == 0 && cstr((e & 0x7fff_ffff) as usize + 2).to_bytes() == name.as_bytes() {
+                    // SAFETY: the slot is the image's own, 8 bytes, made writable around the
+                    // store and given its protection back.
+                    unsafe {
+                        let slot = base.add(slots + 8 * i) as *mut usize;
+                        let mut prot: PAGE_PROTECTION_FLAGS = 0;
+                        if VirtualProtect(slot as *const std::ffi::c_void, 8, PAGE_READWRITE, &mut prot) == 0 {
+                            return Err(format!("{}'s import slot of {name} could not be made writable", path.display()));
+                        }
+                        let old = std::ptr::read_volatile(slot);
+                        std::ptr::write_volatile(slot, with);
+                        let mut was: PAGE_PROTECTION_FLAGS = 0;
+                        VirtualProtect(slot as *const std::ffi::c_void, 8, prot, &mut was);
+                        return Ok(old);
+                    }
+                }
+                i += 1;
+            }
+        }
+        d += 20;
+    }
+    Err(format!("{} imports nothing from {dll}", path.display()))
+}
+
+/// The module `name` loaded in this process from `dir` (a library a vendor's library loaded from
+/// the upscalers folder): its handle, or why not.
+pub fn module_in(dir: &Path, name: &str) -> Result<HMODULE, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let w: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated wide name; the handle is not freed by this call.
+    let h = unsafe { GetModuleHandleW(w.as_ptr()) };
+    if h.is_null() {
+        return Err(format!("{name} is not loaded"));
+    }
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: the buffer's length in characters.
+    let n = unsafe { GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let at = PathBuf::from(String::from_utf16_lossy(&buf[..n.min(buf.len())]));
+    let want = dir.join(name);
+    let same = |a: &Path, b: &Path| a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"));
+    if !same(&at, &want) && !(at.canonicalize().ok().zip(want.canonicalize().ok()).is_some_and(|(a, b)| a == b)) {
+        return Err(format!("{name} is loaded from {}, not {}", at.display(), want.display()));
+    }
+    Ok(h)
 }
 
 /// The name of the signer of `path`'s Authenticode signature, once WinVerifyTrust finds the

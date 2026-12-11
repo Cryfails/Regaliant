@@ -1796,7 +1796,9 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "poke" => &super::upscale::AB_POKE,
         "pokeat" => &super::upscale::AB_POKE_AT,
         "pokesize" => &super::upscale::AB_POKE_N,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fg" => &super::framegen::AB_FG,
+        "fgdiag" => &super::framegen::AB_FG_DIAG,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -6672,7 +6674,7 @@ static EXEC_SLAB_FREE: AtomicU64 = AtomicU64::new(0);
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
 /// back the mirror's pages untouched for long (`Run::mirror_trim`). And the walk's flip now.
 static TOUCH: OnceLock<Vec<std::sync::atomic::AtomicU32>> = OnceLock::new();
-static WALK_FLIP: AtomicU64 = AtomicU64::new(0);
+pub static WALK_FLIP: AtomicU64 = AtomicU64::new(0);
 const TOUCH_SHIFT: u32 = 16;
 
 fn touch_map() -> &'static [std::sync::atomic::AtomicU32] {
@@ -12501,6 +12503,8 @@ impl Front {
                 }
             }
             self.ops.push(Op::Flip(buffer, tag));
+            super::framegen::note_walk_flip(self.flips);
+            super::framegen::diag(|| format!("the walk's flip {} of buffer {:?} with the title's argument {:?}", self.flips, args.map(|a| a.1), args.map(|a| a.2)));
             if alone() {
                 if let Some((h, i, arg)) = args {
                     let st = &super::shadow::FLIP_STAMPS;
@@ -17638,6 +17642,8 @@ impl Run {
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 self.k.want.flips = self.flips;
+                // (Reflex's markers: this frame's submissions end here, the next one's start.)
+                super::framegen::on_flip(self.flips);
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
                 self.lsnap = self.k.sync().stats.clone();
                 if AB_SLOW_FLIP.load(Ordering::Relaxed) == 1 {
@@ -18423,7 +18429,7 @@ impl Run {
                     if let Some(a) = buffer {
                         doing("a flip: the picture to the window");
                         let tq = Instant::now();
-                        self.k.sync().present_flip(a, tag, self.holds);
+                        self.k.sync().present_flip(a, tag, self.flips, self.holds);
                         tp[6] += tq.elapsed();
                         doing("a flip: after the picture");
                     }
@@ -19787,7 +19793,7 @@ impl Lister {
     /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
     /// handed to the window (`present`). Shared where it can be (the slots opened at the first
     /// picture, at its size and format), else read back through host memory.
-    fn present_flip(&mut self, a: u64, tag: u64, holds: u64) {
+    fn present_flip(&mut self, a: u64, tag: u64, flip: u64, holds: u64) {
         // (Every frame drawn: none before the fourth hold, the warm-up sync's check. The first
         // sync finds no executor images to fill, those it makes before the warm-up sync start
         // blank: until then the window shows the translated renderer's picture.)
@@ -19843,7 +19849,7 @@ impl Lister {
         }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Host(bgra) });
+                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra) });
             }
             return;
         }
@@ -19891,7 +19897,7 @@ impl Lister {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
                 if let Some((width, height, _)) = self.ex.share_desc() {
-                    super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v } });
+                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v } });
                 }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
@@ -21978,7 +21984,7 @@ impl Lister {
         // while it still logs.)
         let post = super::upscale::post_index(d.prog.hash).filter(|&pi| super::upscale::post_logging(pi)).map(|pi| (pi, d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest)));
         // (The title's TAA with an upscaler chosen: its constants' address, the exposure's.)
-        let taa_k = (super::upscale::active() && super::upscale::post_index(d.prog.hash) == Some(0)).then(|| {
+        let taa_k = (super::upscale::taa_hooked() && super::upscale::post_index(d.prog.hash) == Some(0)).then(|| {
             let k = super::upscale::taa_res()[4];
             d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest).into_iter().find(|r| r.0 == k).map(|r| r.1)
         });

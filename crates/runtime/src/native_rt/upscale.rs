@@ -216,6 +216,13 @@ pub fn active() -> bool {
     c != Choice::Off && !FAILED[c as usize].load(Relaxed) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed)) && (c != Choice::Xess || XESS_DEVICE.load(Relaxed))
 }
 
+/// Whether the executor stops after the title's TAA (`after_taa`): an upscaler runs in its
+/// place, or frame generation takes the frame's inputs there (the title's TAA keeps its own
+/// picture then).
+pub fn taa_hooked() -> bool {
+    active() || super::framegen::loaded()
+}
+
 // ---- XeSS (NATIVE-UPSCALERS.md "XeSS") ----
 
 /// XeSS's library, loaded before the executor's device where the upscalers' folder has it
@@ -762,6 +769,125 @@ fn input_views(dev: &ash::Device, e: &mut Eval, views: &mut Vec<vk::ImageView>, 
     Ok(())
 }
 
+/// Sampled views of frame generation's inputs (the depth's of its depth aspect, the motion
+/// vectors'), retired with the frame by the caller.
+fn fg_views(dev: &ash::Device, depth: Img, motion: Img) -> Result<(Img, Img), String> {
+    let view = |i: &Img, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView, String> {
+        let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+        let ci = vk::ImageViewCreateInfo::default().image(i.image).view_type(vk::ImageViewType::TYPE_2D).format(i.format).subresource_range(range).push_next(&mut usage);
+        // SAFETY: a view of a live image of the executor's, retired with the frame.
+        unsafe { dev.create_image_view(&ci, None) }.map_err(|err| format!("a view of an image frame generation reads ({:?}): {err}", i.format))
+    };
+    let mut d = depth;
+    let mut m = motion;
+    d.view = view(&depth, vk::ImageAspectFlags::DEPTH)?;
+    m.view = match view(&motion, vk::ImageAspectFlags::COLOR) {
+        Ok(v) => v,
+        Err(e) => {
+            // SAFETY: made above, used by nothing yet.
+            unsafe { dev.destroy_image_view(d.view, None) };
+            return Err(e);
+        }
+    };
+    Ok((d, m))
+}
+
+/// The view Streamline's constants take of this frame for frame generation: as DLSS's (the
+/// sample's offset the opposite of the image's shift), the title's vectors' scale.
+fn fg_view(render: (u32, u32), jitter: (f32, f32), reset: bool, cam: Option<crate::jitter::Cam>) -> ::native::upscale::dlss::View {
+    ::native::upscale::dlss::View {
+        render,
+        jitter: (-jitter.0, -jitter.1),
+        mv_scale: (-(render.0 as f32), -(render.1 as f32)),
+        near: cam.map_or(0.1, |c| c.near),
+        far: cam.map_or(3000.0, |c| c.far),
+        fov_y: cam.map_or(0.75, |c| c.fov_y),
+        reset,
+        camera: cam.map(|c| ::native::upscale::dlss::Camera { proj: c.proj, pos: c.pos, right: c.right, up: c.up, fwd: c.fwd }),
+    }
+}
+
+/// Frame generation's inputs of a frame whose picture the title's TAA makes (no upscaler runs):
+/// the motion vectors' finite copy made by the motion kernel in a hook of its own, then the
+/// frame's constants and its depth and copy tagged there (`framegen::tag_frame`).
+fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let say = |e: String| {
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            crate::warn!("native framegen: frame {} without its inputs: {e}", super::framegen::index_at_taa(flip));
+        }
+    };
+    let Some(mvv) = t.motion_view else {
+        say(format!("no storage view of the motion vectors ({:?})", t.motion.1.format));
+        return;
+    };
+    let render = (t.color.1.width, t.color.1.height);
+    let j = crate::jitter::for_flip(flip);
+    let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
+    let cam = j.and_then(|j| j.cam).or(up.last_cam);
+    let reset = match (cam, up.last_cam) {
+        (Some(c), Some(l)) => cut_of(&c, &l).is_some(),
+        _ => true,
+    };
+    up.last_cam = cam;
+    let view = fg_view(render, jitter, reset, cam);
+    let (ci, cv) = match up.motion_for(ex, (t.motion.1.width, t.motion.1.height)) {
+        Ok(x) => x,
+        Err(e) => return say(e),
+    };
+    let k = up.motion_k.as_mut().expect("made by motion_for");
+    let set = match k.set_once([mvv, cv, cv]) {
+        Ok(s) => s,
+        Err(e) => return say(e),
+    };
+    let (pipeline, layout, pool) = (k.pipeline, k.layout, k.pool());
+    let pc = [t.motion.1.width, t.motion.1.height, u32::from(AB_MV_CLEAN.load(Relaxed) != 0), 0, 0, 0, 0];
+    let device = ex.gpu.device.clone();
+    let (depth, motion) = match fg_views(&device, t.depth.1, ci) {
+        Ok(x) => x,
+        Err(e) => {
+            let d = device.clone();
+            ex.retire_fn(Box::new(move || Merge::free_sets(&d, pool, &[set])));
+            return say(e);
+        }
+    };
+    let f = super::framegen::index_at_taa(flip);
+    let dev = device.clone();
+    let r = ex.hook_tagged(TAG_FG, Box::new(move |cb| {
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
+        unsafe {
+            Merge::record_mask(&dev, cb, pipeline, layout, set, pc);
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        }
+        if let Err(e) = super::framegen::tag_frame(cb, f, &view, depth, motion) {
+            super::framegen::tag_failed(f, &e);
+        }
+        sl_messages();
+    }));
+    if let Err(e) = r {
+        say(format!("the hook could not be recorded: {e}"));
+    }
+    ex.retire_views(vec![depth.view, motion.view]);
+    ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
+}
+
+/// A cut between the camera `c` and the last one `l`: why (a jump of place, direction or field of
+/// view), None for none.
+fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
+    let d = ((c.pos[0] - l.pos[0]).powi(2) + (c.pos[1] - l.pos[1]).powi(2) + (c.pos[2] - l.pos[2]).powi(2)).sqrt();
+    let dot = c.fwd[0] * l.fwd[0] + c.fwd[1] * l.fwd[1] + c.fwd[2] * l.fwd[2];
+    if d > CUT_METRES {
+        Some(format!("the camera moved {d:.1} m"))
+    } else if dot < CUT_COS {
+        Some(format!("the camera turned {:.0} degrees", dot.clamp(-1.0, 1.0).acos().to_degrees()))
+    } else if (c.fov_y / l.fov_y - 1.0).abs() > 0.2 {
+        Some(format!("the field of view went from {:.1} to {:.1} degrees", l.fov_y.to_degrees(), c.fov_y.to_degrees()))
+    } else {
+        None
+    }
+}
+
 impl Up {
     fn new() -> Up {
         Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None }
@@ -1101,6 +1227,12 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             crate::info!("native upscaler: the title's TAA at flip {flip} left alone ({n} so far): {w}");
         }
         ex.retire_views(vec![taa_view]);
+        // (Frame generation's inputs all the same, the scene's: the title's TAA makes the
+        // picture.)
+        let (vw, vh, _) = up.view;
+        if super::framegen::loaded() && ((o.width, o.height) == (vw, vh) || (o.width, o.height) == crate::dispmode::render_size()) {
+            fg_alone(ex, up, flip, t);
+        }
         return;
     }
     let render = (c.width, c.height);
@@ -1155,17 +1287,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let cam = j.and_then(|j| j.cam).or(up.last_cam);
     let cut = match (cam, up.last_cam) {
         (Some(c), Some(l)) => {
-            let d = ((c.pos[0] - l.pos[0]).powi(2) + (c.pos[1] - l.pos[1]).powi(2) + (c.pos[2] - l.pos[2]).powi(2)).sqrt();
-            let dot = c.fwd[0] * l.fwd[0] + c.fwd[1] * l.fwd[1] + c.fwd[2] * l.fwd[2];
-            let why = if d > CUT_METRES {
-                Some(format!("the camera moved {d:.1} m"))
-            } else if dot < CUT_COS {
-                Some(format!("the camera turned {:.0} degrees", dot.clamp(-1.0, 1.0).acos().to_degrees()))
-            } else if (c.fov_y / l.fov_y - 1.0).abs() > 0.2 {
-                Some(format!("the field of view went from {:.1} to {:.1} degrees", l.fov_y.to_degrees(), c.fov_y.to_degrees()))
-            } else {
-                None
-            };
+            let why = cut_of(&c, &l);
             if why.is_some() {
                 up.cuts += 1;
             }
@@ -1373,6 +1495,22 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         what => poke_for(ex, what, eval.color, eval.depth, t.motion.1, eval.exposure, render, flip),
     };
     let poke_copy = poke.as_ref().map(|p| (p.0 .0.buffer, p.1, p.2, p.3));
+    // (Frame generation's inputs: the frame's depth and the motion vectors' finite copy, with
+    // sampled views retired with the frame, tagged after the evaluation in its hook.)
+    let fg = if super::framegen::loaded() {
+        match fg_views(&ex.gpu.device, t.depth.1, motion_img.unwrap_or(t.motion.1)) {
+            Ok((d, m)) => {
+                ex.retire_views(vec![d.view, m.view]);
+                Some((super::framegen::index_at_taa(flip), fg_view(render, jitter, reset, cam), d, m))
+            }
+            Err(e) => {
+                crate::warn!("native framegen: frame {} without its inputs: {e}", super::framegen::index_at_taa(flip));
+                None
+            }
+        }
+    } else {
+        None
+    };
     up.evals += 1;
     // (Frees this evaluation's sets and views where it ends before its hook.)
     let give_up = |ex: &mut Exec, views: Vec<vk::ImageView>| {
@@ -1638,7 +1776,9 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                             Ok(None) => Ok(()),
                             Err(e) => Err(e),
                         };
-                        let f = ::native::upscale::dlss::Frame { index: flip as u32, camera: *camera };
+                        // (The frame's number: the walk's flip that ends it, one after the flips
+                        // before its TAA: every call about a frame uses it, `framegen`.)
+                        let f = ::native::upscale::dlss::Frame { index: super::framegen::index_at_taa(flip), camera: *camera };
                         // (Its first evaluation of a viewport makes DLSS's feature, where NGX may
                         // start CUDA: inside CUDA's address window.)
                         r.and_then(|()| if d.evals == 0 { crate::mem::with_cuda_window("DLSS's first evaluation", || d.record(sl, cb, &deval, &f)) } else { d.record(sl, cb, &deval, &f) })
@@ -1648,6 +1788,12 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 _ => Err("no upscaler".into()),
             }
         };
+        if let Some((f, view, d, m)) = &fg {
+            // (After the motion kernel's copy: Streamline copies the inputs here.)
+            if let Err(e) = super::framegen::tag_frame(cb, *f, view, *d, *m) {
+                super::framegen::tag_failed(*f, &e);
+            }
+        }
         for m in ::native::upscale::fsr::take_messages() {
             crate::info!("native upscaler: FSR says {m}");
         }
@@ -1893,6 +2039,8 @@ pub const TAG_TILES: u64 = 0xa3;
 pub const TAG_COMPOSITE: u64 = 0xa4;
 pub const TAG_CONSTS_IN: u64 = 0xa5;
 pub const TAG_CONSTS_OUT: u64 = 0xa6;
+/// Frame generation's inputs where no upscaler runs (`fg_alone`).
+pub const TAG_FG: u64 = 0xa7;
 
 /// This frame's plan for its composite (`PLAN`), if one is waiting (`Run::draw` keeps the
 /// composite's own loads for its second draw only then).

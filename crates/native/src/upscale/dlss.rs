@@ -612,6 +612,16 @@ pub struct Sl {
     _shutdown: FnShutdown,
     /// The features `slInit` was asked to load.
     pub features: Vec<u32>,
+    /// Held from a frame token's taking to its last use (`frame_lock`).
+    frames: std::sync::Mutex<()>,
+}
+
+/// The window Streamline's common library is told has the focus (0: its own answer).
+static FOCUS_ANSWER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// sl.common.dll's GetForegroundWindow once `Sl::answer_focus` pointed it here.
+unsafe extern "system" fn sl_foreground_window() -> windows_sys::Win32::Foundation::HWND {
+    FOCUS_ANSWER.load(std::sync::atomic::Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND
 }
 
 // SAFETY: Streamline's functions are thread-safe by its guide; the module handle is process-wide.
@@ -651,6 +661,7 @@ impl Sl {
             set_feature_loaded: lib.sym("slSetFeatureLoaded")?,
             _shutdown: lib.sym("slShutdown")?,
             features: features.to_vec(),
+            frames: std::sync::Mutex::new(()),
             signer: lib.signer.clone(),
             path: path.clone(),
             _lib: lib,
@@ -725,14 +736,35 @@ impl Sl {
         check(&format!("slIsFeatureSupported({})", feature_name(feature)), unsafe { (self.supported)(feature, &a) })
     }
 
+    /// Streamline's common library told that `hwnd` has the focus whatever window has it: its
+    /// import of GetForegroundWindow pointed at native's answer. DLSS-G generates no frames for
+    /// a window without the focus ("window not focused" in its log), and test runs keep the
+    /// game's window behind the user's windows: for those runs only, so DLSS-G runs there as it
+    /// runs for a player whose window has the focus.
+    pub fn answer_focus(&self, hwnd: usize) -> Result<(), String> {
+        let dir = self.path.parent().ok_or("no upscalers folder")?;
+        let h = super::lib::module_in(dir, "sl.common.dll")?;
+        FOCUS_ANSWER.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: sl.common.dll stays loaded while Streamline runs (for the process); the
+        // answer has GetForegroundWindow's signature.
+        unsafe { super::lib::patch_module_import(h, &dir.join("sl.common.dll"), "USER32.dll", "GetForegroundWindow", sl_foreground_window as usize) }.map(|_| ())
+    }
+
     /// `feature` loaded or unloaded (DLSS-G: unloaded while it is off, so the swapchain made
     /// then is the window system's own; the guide's section 18).
     pub fn set_feature_loaded(&self, feature: u32, loaded: bool) -> Result<(), String> {
         check(&format!("slSetFeatureLoaded({}, {loaded})", feature_name(feature)), unsafe { (self.set_feature_loaded)(feature, loaded) })
     }
 
+    /// Held around a frame token's taking and its uses: Streamline's tokens are a ring of six,
+    /// the next one taken for another frame over the oldest, and the threads that speak of frames
+    /// (the step, the executor, the presenter) take them for different frames.
+    pub fn frame_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Streamline's frame token for `index` (the same token for the same index in a row; its
-    /// ring holds `MAX_FRAMES_IN_FLIGHT` of them).
+    /// ring holds `MAX_FRAMES_IN_FLIGHT` of them). Taken and used under `frame_lock`.
     pub fn token(&self, index: u32) -> Result<*mut c_void, String> {
         let mut token: *mut c_void = std::ptr::null_mut();
         check("slGetNewFrameToken", unsafe { (self.frame_token)(&mut token, &index) })?;
@@ -1093,6 +1125,7 @@ impl Dlss {
             return Err("DLSS evaluated before its options were given".into());
         }
         let viewport = self.vp();
+        let _frame = sl.frame_lock();
         let token = sl.token(f.index)?;
         let view = View {
             render: e.render,
@@ -1148,6 +1181,12 @@ impl Dlss {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Prev(Option<M4>);
 
+impl Prev {
+    pub const fn new() -> Prev {
+        Prev(None)
+    }
+}
+
 /// An image tagged for a viewport (`Sl::tag`): None for a null tag (the guide's rule while the
 /// inputs are not valid: loads, menus, videos), its buffer type, lifecycle and area (x, y,
 /// width, height; all zero: the whole image).
@@ -1168,6 +1207,7 @@ impl Sl {
     /// Streamline's constants for `viewport` at `frame` (once a frame for each viewport: the
     /// guide's rule).
     pub fn set_view(&self, frame: u32, viewport: u32, v: &View, prev: &mut Prev) -> Result<(), String> {
+        let _frame = self.frame_lock();
         let token = self.token(frame)?;
         let c = constants(v, &mut prev.0);
         let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
@@ -1177,6 +1217,7 @@ impl Sl {
     /// `tags` for `viewport` at `frame`, recorded into `cmd` where Streamline copies an image at
     /// once (`LIFE_ONLY_VALID_NOW`; a null command buffer where none is copied).
     pub fn tag(&self, frame: u32, viewport: u32, tags: &[Tag], cmd: vk::CommandBuffer) -> Result<(), String> {
+        let _frame = self.frame_lock();
         let token = self.token(frame)?;
         let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
         let mut res: Vec<Option<Resource>> = tags.iter().map(|t| t.img.as_ref().map(|i| resource(i, t.usage))).collect();
@@ -1296,13 +1337,19 @@ impl FrameGen {
     }
 
     /// Reflex's sleep at the start of `frame` (every frame, whatever its mode: the guide's rule).
+    /// (The token taken under the lock, the sleep outside it: Reflex's sleep reads no frame
+    /// from it, and the other threads' markers go on meanwhile.)
     pub fn sleep(&self, sl: &Sl, frame: u32) -> Result<(), String> {
-        let token = sl.token(frame)?;
+        let token = {
+            let _frame = sl.frame_lock();
+            sl.token(frame)?
+        };
         check("slReflexSleep", unsafe { (self.reflex_sleep)(token) })
     }
 
     /// PCL's marker `m` of `frame`.
     pub fn marker(&self, sl: &Sl, m: Marker, frame: u32) -> Result<(), String> {
+        let _frame = sl.frame_lock();
         let token = sl.token(frame)?;
         check("slPCLSetMarker", unsafe { (self.pcl_marker)(m as u32, token) })
     }

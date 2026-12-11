@@ -68,6 +68,9 @@ pub struct Picture {
     pub addr: u64,
     /// The tag of the title's flip it is of (`compare`; 0 while the comparison is off).
     pub tag: u64,
+    /// The walk's flip it is of (the executor's numbering: frame generation's and Reflex's
+    /// frame number).
+    pub flip: u64,
     pub width: u32,
     pub height: u32,
     pub px: Pixels,
@@ -971,7 +974,14 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
         }
         let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let modes = o.surface_i.get_physical_device_surface_present_modes(o.pdev, o.surface).unwrap_or_default();
-        let mode = own_present_mode().filter(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
+        let mode = if super::framegen::loaded() {
+            // (DLSS-G on Vulkan presents without vertical sync, its requirement
+            // `eVSyncOffRequired`: the compositor or the display's variable refresh keeps each
+            // picture whole.)
+            [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
+        } else {
+            own_present_mode().filter(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
+        };
         let old = o.swapchain;
         let sci = vk::SwapchainCreateInfoKHR::default()
             .surface(o.surface)
@@ -1008,6 +1018,27 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
         crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {mode:?})", extent.width, extent.height, fmt.format, fmt.color_space, o.images.len());
     }
     Ok(())
+}
+
+/// Frame generation turned on or off (NVIDIA's guide for it, section 18): the presenter's frames
+/// done, its swapchain destroyed, DLSS-G loaded or unloaded, the swapchain made again (made at
+/// all, whatever DLSS-G's answer).
+unsafe fn own_fg_switch(o: &mut Own, on: bool) -> Result<(), String> {
+    unsafe {
+        o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+        own_queue_idle(o);
+        if o.swapchain != vk::SwapchainKHR::null() {
+            o.swapchain_d.destroy_swapchain(o.swapchain, None);
+            o.swapchain = vk::SwapchainKHR::null();
+            o.images.clear();
+            for s in o.done.drain(..) {
+                o.device.destroy_semaphore(s, None);
+            }
+        }
+        let r = super::framegen::set_loaded(on);
+        own_swapchain(o)?;
+        r
+    }
 }
 
 fn own_barrier(d: &ash::Device, cmd: vk::CommandBuffer, img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
@@ -1136,6 +1167,17 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 return Some(p);
             }
         }
+        // (Frame generation turned on or off, NVIDIA's order for it: the presenter's frames done,
+        // its swapchain destroyed, DLSS-G loaded or unloaded, the swapchain made again, frame
+        // generation's own while it is loaded.)
+        if let Some(want) = super::framegen::switch_due() {
+            if let Err(e) = own_fg_switch(o, want) {
+                super::framegen::refused(want, &e);
+                if o.swapchain == vk::SwapchainKHR::null() {
+                    return Some(p);
+                }
+            }
+        }
         let f = o.frame % OWN_FRAMES;
         o.frame += 1;
         let d = o.device.clone();
@@ -1260,10 +1302,14 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let ws = [done];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&ws).swapchains(&scs).image_indices(&idxs);
         super::upscale::before_present();
+        super::framegen::options_for(p.flip, (o.extent.width, o.extent.height), o.format, o.images.len() as u32);
+        super::framegen::before_present(p.flip);
         let r = {
             let _q = o.shared.then(::native::gpu::queue_lock);
             o.swapchain_d.queue_present(o.queue, &pi)
         };
+        super::framegen::after_present(p.flip);
+        super::framegen::state_note(p.flip);
         match r {
             Ok(false) => super::upscale::note_present(),
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {

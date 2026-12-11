@@ -3298,7 +3298,19 @@ pub(super) mod seam_consumer {
         let mut t = make();
         t.ring = 0xA000_0000;
         t.unrun.run_all = true;
-        assert_eq!(t.dispatch(&d, p, &r), Verdict::Done, "{:?}", t.holes.0);
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+        let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+        let mut frame = CollectWithWhatIf::start(&totals, 0);
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+                &mut t.images, &t.store, &mut t.unrun);
+            cx.ring = t.ring;
+            assert_eq!(t.c.dispatch_what_if(&at(), &d, p, &r, &mut cx, &mut allwhy::Evidence::default(),
+                CollectWithWhatIf::what_if(&mut frame)), Verdict::Done, "{:?}", t.holes.0);
+        }
+        let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+        assert!(report.contains("stage=Compute provenance=substitute reason=image_table_empty"), "{report}");
+        assert!(!report.contains("origin=store:"), "{report}");
         assert!(t.images.textures.is_empty());
         assert_eq!(t.c.take_table_census().unwrap().rows().last(), Some(("image_table_extent_refused", 1)));
         let reasons = &t.unrun.taint.cmds[&at().cmd()];

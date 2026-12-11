@@ -2372,7 +2372,7 @@ pub trait ShaderStore: ComputeStore {
     }
 
     fn what_if_stopped_compute(
-        &self, _id: &ComputeId, _name: &'static str,
+        &self, _id: &ComputeId, _name: &'static str, _selector: &mut dyn FnMut() -> Option<u64>,
     ) -> Option<Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str>> {
         None
     }

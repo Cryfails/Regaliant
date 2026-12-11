@@ -750,6 +750,7 @@ fn translator_gate(switch: Option<&str>) -> Result<(), String> {
 
 fn check_sources(
     programs: &[(PairRow, Program)], mut report: impl FnMut(&str), mut refuse: impl FnMut(&str),
+    mut stop: impl FnMut(&Program, &str, &super::receipts::GraphicsBatch) -> Result<(), String>,
 ) -> Result<Vec<Sources>, String> {
     let mut same = 0;
     let mut differ = 0;
@@ -759,10 +760,14 @@ fn check_sources(
     let mut sources = Vec::with_capacity(programs.len());
     let mut max_rows = 0;
     for (row, program) in programs {
-        let checked = match Sources::check_for_store(program) {
+        let mut receipts = [None, None];
+        let checked = match Sources::check_for_store(program, &mut receipts) {
             Ok(checked) => checked,
             Err(reason) => {
                 refuse(&format!("A7 SOURCE_REFUSED prog={:016x} reason={reason}", row.id));
+                if let Err(error) = stop(program, &reason, &receipts) {
+                    refuse(&format!("A7 LOWERING_RECEIPT_REFUSED prog={:016x} reason={error}", row.id));
+                }
                 translation_error.get_or_insert(reason);
                 continue;
             }
@@ -932,7 +937,8 @@ pub(super) fn compile_with(
     recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
     id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
-    let sources = check_sources(programs, |line| out(line), |line| err(line))?;
+    let sources = check_sources(programs, |line| out(line), |line| err(line),
+        |program, name, receipts| folder.write_graphics_stop(id_of(program), name, receipts))?;
     if let Some(offer) = offer {
         for ((row, _), source) in programs.iter().zip(&sources) {
             for (stage, words) in [("vs", Some(source.vs.as_slice())), ("fs", source.fs.as_deref())] {
@@ -1313,7 +1319,8 @@ mod tests {
         };
         let mut reports = Vec::new();
         let mut refusals = Vec::new();
-        let result = check_sources(&[(row, program)], |s| reports.push(s.to_owned()), |s| refusals.push(s.to_owned()));
+        let result = check_sources(&[(row, program)], |s| reports.push(s.to_owned()), |s| refusals.push(s.to_owned()),
+            |_, _, _| Ok(()));
         (result.is_ok(), reports, refusals)
     }
 
@@ -2262,7 +2269,7 @@ mod tests {
         let canonical = coalesce(variants).unwrap();
         assert_eq!(canonical.len(), 1);
         assert!(matches!(canonical[0].1.store_ids.first(), Some(NativeTag::Id(_))));
-        assert_eq!(check_sources(&canonical, |_| {}, |_| {}).unwrap().len(), 1);
+        assert_eq!(check_sources(&canonical, |_| {}, |_| {}, |_, _, _| Ok(())).unwrap().len(), 1);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::*;
 pub(crate) const ABSENT: &str = "lowering_receipts_absent";
 pub(crate) const INVALID: &str = "lowering_receipts_invalid";
 pub(crate) const DIFFERENT: &str = "lowering_receipts_identity_differs";
+pub(crate) const SPECIALIZATION_UNPROVED: &str = "lowering_receipt_specialization_unproved";
 pub(crate) const LIMIT: usize = 16 * 1024 * 1024;
 const MAGIC: u64 = u64::from_le_bytes(*b"A7LOWR01");
 const HEADER: usize = 9 * 8;
@@ -153,14 +154,26 @@ pub(crate) fn encode_stop(
 }
 
 pub(crate) fn decode_stop(
-    bytes: &[u8], key: u64, program: u64, stage: translate::Stage, name: &'static str,
+    bytes: &[u8], key: u64, program: u64, stage: translate::Stage, name: Option<&'static str>,
 ) -> Result<Adopted, &'static str> {
-    let mut id = Identity::stopping(key, program, stage, name);
-    let words = bytes.get(4 * 8..6 * 8).ok_or(INVALID)?;
-    id.spec = u64::from_le_bytes(words[..8].try_into().unwrap());
-    id.module = u64::from_le_bytes(words[8..].try_into().unwrap());
+    let word = |index: usize| {
+        bytes.get(index * 8..(index + 1) * 8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap())).ok_or(INVALID)
+    };
+    let mut id = Identity::stopping(key, program, stage, name.unwrap_or_default());
+    id.spec = word(4)?;
+    id.module = word(5)?;
+    if name.is_none() {
+        // A flat or ambiguous lookup can only say that the program is
+        // unavailable. The original build's named stop still belongs to
+        // the matched artifact/selector and must have a stop envelope.
+        id.stop = word(7)?;
+        if id.stop == 0 {
+            return Err(DIFFERENT);
+        }
+    }
     let mut adopted = decode(bytes, id)?;
-    adopted.refusal = Some(name);
+    adopted.refusal = name;
     Ok(adopted)
 }
 

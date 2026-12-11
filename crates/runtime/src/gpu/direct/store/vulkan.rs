@@ -380,14 +380,18 @@ impl Sources {
     }
 
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
-        Self::check_with::<false>(program)
+        Self::check_with::<false>(program, &mut [None, None])
     }
 
-    pub(super) fn check_for_store(program: &Program) -> Result<CheckedSources, String> {
-        Self::check_with::<true>(program)
+    pub(super) fn check_for_store(
+        program: &Program, receipts: &mut super::receipts::GraphicsBatch,
+    ) -> Result<CheckedSources, String> {
+        Self::check_with::<true>(program, receipts)
     }
 
-    fn check_with<const RECEIPTS: bool>(program: &Program) -> Result<CheckedSources, String> {
+    fn check_with<const RECEIPTS: bool>(
+        program: &Program, receipts: &mut super::receipts::GraphicsBatch,
+    ) -> Result<CheckedSources, String> {
         let start = Instant::now();
         let cycles_before = super::timer::now_cycles();
         let translate = |p: &super::StageRecord, receipt: &mut Option<Adopted>| {
@@ -398,7 +402,6 @@ impl Sources {
                 shaders::translate_native_code_unkept(&p.code, p.code_hash, spec)
             }
         };
-        let mut receipts = [None, None];
         let vs = translate(&program.vs, &mut receipts[0])?;
         let fs = program.ps.as_ref().map(|p| translate(p, &mut receipts[1])).transpose()?;
         let (flags, sgpr_pc, bindings) = super::layout::layout(&vs, fs.as_ref(), program.push);
@@ -427,7 +430,7 @@ impl Sources {
                 vs: recipe::project(&vs, &program.vs, &bindings)?,
                 fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
             };
-            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts, receipts })
+            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts, receipts: std::mem::take(receipts) })
         })();
         Ok(CheckedSources { hashes_match, input_hashes_match, sources, translate_ns, translate_cycles })
     }

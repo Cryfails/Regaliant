@@ -1528,9 +1528,7 @@ impl ComputeShape {
     /// The native spec text of the shape: the frozen set with these resources (`native_spec`).
     fn spec_text(&self) -> Result<String, Refusal> {
         let regs = ComputeRegs::read(&self.capture.header)?;
-        let mut spec = native_spec(&regs, self.wave64, self.resources.clone());
-        spec.addresses = self.addresses;
-        Ok(spec.to_words())
+        Ok(shape_spec_words(&regs, self.wave64, self.resources.clone(), self.addresses))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -1580,6 +1578,20 @@ impl ComputeShape {
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
         lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses, true)
     }
+}
+
+fn shape_spec_words(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>, addresses: bool) -> String {
+    let mut spec = native_spec(regs, wave64, resources);
+    spec.addresses = addresses;
+    spec.to_words()
+}
+
+/// Shared by the offline builder and the replay stop consumer. Identifies
+/// the actual selection inputs before device lowering or padding retries.
+pub(in crate::gpu) fn receipt_selector(
+    regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>, addresses: bool,
+) -> u64 {
+    super::checksum(shape_spec_words(regs, wave64, resources, addresses).as_bytes())
 }
 
 /// The shapes of an input folder's `compute` directory, in file order, and how many shape files were skipped. A file that does not read is

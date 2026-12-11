@@ -408,7 +408,7 @@ struct Stop {
     at: At,
     stage: translate::Stage,
     name: &'static str,
-    origin: Option<Result<std::sync::Arc<Adopted>, &'static str>>,
+    origin: Result<std::sync::Arc<Adopted>, &'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -428,8 +428,7 @@ impl SelectedIdentity {
 
 struct Selection {
     at: At,
-    module: u64,
-    missing: Option<&'static str>,
+    result: Result<u64, &'static str>,
 }
 
 impl Selections {
@@ -440,25 +439,17 @@ impl Selections {
         for Stop { at, stage, name, origin } in &self.stops {
             let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={name}", at.cmd());
             match origin {
-                Some(Ok(adopted)) => report_at(adopted, Some(*at), text),
-                Some(Err(reason)) => {
+                Ok(adopted) => report_at(adopted, Some(*at), text),
+                Err(reason) => {
+                    if (*reason == stored::ABSENT || *stage != translate::Stage::Compute) && *name != stored::ABSENT {
+                        let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={}", at.cmd(), stored::ABSENT);
+                    }
                     let _ = writeln!(text, "shader_seal_gap command={} stage={stage:?} reason={reason}", at.cmd());
                 }
-                None => {}
             }
         }
         for (at, stage, reason) in &self.substitutes {
             let _ = writeln!(text, "shader_seal_substitute command={} stage={stage:?} provenance=substitute reason={reason}", at.cmd());
-        }
-        let mut failed: Vec<_> = self.attempts.iter()
-            .filter_map(|(identity, selection)| Some((selection.at, identity.stage(), selection.missing?)))
-            .collect();
-        failed.sort_by_key(|&(at, stage, _)| (at, stage as u8));
-        for (at, stage, reason) in failed {
-            if reason == stored::ABSENT {
-                let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={reason}", at.cmd());
-            }
-            let _ = writeln!(text, "shader_seal_gap command={} stage={stage:?} reason={reason}", at.cmd());
         }
         for &(at, origin, stage, module) in &self.reused {
             let _ = writeln!(text, "shader_seal_reuse command={} origin={} stage={stage:?} result={module:016x}",
@@ -475,7 +466,7 @@ pub(crate) fn bound_graphics(
     let form = (stage == GfxStage::Pixel && program.form.is_some()).then(|| std::ptr::from_ref(program) as usize);
     let identity = SelectedIdentity::Graphics(*key, stage_kind, shader, form);
     if substitute {
-        scope.translation_selections.substitutes.push((at, stage_kind, "draw_stand_in"));
+        substituted(scope, at, stage_kind, "draw_stand_in");
         return;
     }
     selected(scope, at, identity, || {
@@ -491,7 +482,7 @@ pub(crate) fn refused_form(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore,
     key: &crate::gpu::native_frame::forms::FormKey, name: &'static str,
 ) {
-    let origin = store.what_if_form_refusal(key).map(Ok);
+    let origin = store.what_if_form_refusal(key).ok_or(stored::ABSENT);
     scope.translation_selections.stops.push(Stop {
         at, stage: translate::Stage::Fragment, name, origin,
     });
@@ -502,7 +493,7 @@ pub(crate) fn admitted_compute(
     lookup: ComputeLookup<'_>, substitute: Option<&'static str>, shader: vk::ShaderEXT,
 ) {
     if let Some(reason) = substitute {
-        scope.translation_selections.substitutes.push((at, translate::Stage::Compute, reason));
+        substituted(scope, at, translate::Stage::Compute, reason);
         return;
     }
     let identity = SelectedIdentity::Compute(*id, shader);
@@ -511,18 +502,22 @@ pub(crate) fn admitted_compute(
     });
 }
 
-pub(crate) fn substituted(scope: &mut super::Scope, at: At, stage: translate::Stage, reason: &'static str) {
+fn substituted(scope: &mut super::Scope, at: At, stage: translate::Stage, reason: &'static str) {
     scope.translation_selections.substitutes.push((at, stage, reason));
+    scope.translation_selections.stops.push(Stop {
+        at, stage, name: stored::ABSENT, origin: Err(stored::ABSENT),
+    });
 }
 
 pub(crate) fn stopped_compute(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore, id: &ComputeId, name: &'static str,
     bound: Option<(ComputeLookup<'_>, vk::ShaderEXT)>,
+    mut selector: impl FnMut() -> Option<u64>,
 ) {
     let origin = if let Some((lookup, shader)) = bound {
-        Some(store.what_if_bound_compute(id, lookup, shader))
+        store.what_if_bound_compute(id, lookup, shader)
     } else {
-        store.what_if_stopped_compute(id, name)
+        store.what_if_stopped_compute(id, name, &mut selector).unwrap_or(Err(stored::ABSENT))
     };
     scope.translation_selections.stops.push(Stop { at, stage: translate::Stage::Compute, name, origin });
 }
@@ -531,17 +526,14 @@ pub(crate) fn stopped_graphics(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore, key: &GraphicsKey,
     name: &'static str, substitute: bool,
 ) {
-    if substitute {
-        substituted(scope, at, translate::Stage::Vertex, "draw_stand_in");
-        return;
-    }
-    if let Some(receipts) = store.what_if_stopped_graphics(key, name) {
-        for (stage, origin) in [translate::Stage::Vertex, translate::Stage::Fragment].into_iter().zip(receipts) {
-            if stage == translate::Stage::Vertex || key.pixel.is_some() {
-                // A pair can stop before its later stage ever lowers.
-                let origin = (origin.as_ref().err() != Some(&stored::ABSENT)).then_some(origin);
-                scope.translation_selections.stops.push(Stop { at, stage, name, origin });
+    let receipts = if substitute { None } else { store.what_if_stopped_graphics(key, name) };
+    let receipts = receipts.unwrap_or([Err(stored::ABSENT), Err(stored::ABSENT)]);
+    for (stage, origin) in [translate::Stage::Vertex, translate::Stage::Fragment].into_iter().zip(receipts) {
+        if stage == translate::Stage::Vertex || key.pixel.is_some() {
+            if substitute {
+                scope.translation_selections.substitutes.push((at, stage, "draw_stand_in"));
             }
+            scope.translation_selections.stops.push(Stop { at, stage, name, origin });
         }
     }
 }
@@ -554,21 +546,26 @@ fn selected(
     match scope.translation_selections.attempts.entry(identity) {
         Entry::Occupied(previous) => {
             let previous = previous.get();
-            if previous.missing.is_none() {
-                scope.translation_selections.reused.push((at, previous.at, identity.stage(), previous.module));
+            match previous.result {
+                Ok(module) => scope.translation_selections.reused.push((at, previous.at, identity.stage(), module)),
+                Err(name) => scope.translation_selections.stops.push(Stop {
+                    at, stage: identity.stage(), name, origin: Err(name),
+                }),
             }
         }
         Entry::Vacant(slot) => {
-            let result = check();
-            let (module, missing) = match result {
+            let result = match check() {
                 Ok(adopted) => {
                     let module = adopted.result;
                     scope.translation_selections.carried.push((at, adopted));
-                    (module, None)
+                    Ok(module)
                 }
-                Err(reason) => (0, Some(reason)),
+                Err(name) => {
+                    scope.translation_selections.stops.push(Stop { at, stage: identity.stage(), name, origin: Err(name) });
+                    Err(name)
+                }
             };
-            slot.insert(Selection { at, module, missing });
+            slot.insert(Selection { at, result });
         }
     }
 }
@@ -691,6 +688,10 @@ mod tests {
             }
         }
 
+        fn what_if_stopped_graphics(&self, key: &GraphicsKey, _: &'static str) -> Option<[Result<std::sync::Arc<Adopted>, &'static str>; 2]> {
+            (key.vertex == self.program).then(|| [self.lookup(), Err(stored::ABSENT)])
+        }
+
         fn what_if_bound_compute(&self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: vk::ShaderEXT) -> Result<std::sync::Arc<Adopted>, &'static str> {
             if matches!(lookup, ComputeLookup::Id) && id.cs.get() == self.program && shader == self.selected {
                 self.lookup()
@@ -779,10 +780,11 @@ mod tests {
         let mut scope = super::super::Scope::default();
         let bytes = store.receipt.take().unwrap();
         bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, shader, false);
+        bound_graphics(&mut scope, At { seq: 4, ..at() }, &store, &key, &graphics, GfxStage::Vertex, shader, false);
         assert!(scope.translation_selections.carried.is_empty());
         let mut report = String::new();
         scope.translation_selections.report(&mut report);
-        assert!(report.contains("refusal=lowering_receipts_absent"));
+        assert_eq!(report.matches("refusal=lowering_receipts_absent").count(), 2);
         assert!(!report.contains("sealed_check="));
 
         let id = store.identity;
@@ -797,6 +799,42 @@ mod tests {
         let mut corrupt = bytes;
         corrupt[1] ^= 1;
         assert_eq!(stored::decode(&corrupt, id).err(), Some(stored::INVALID));
+    }
+
+    #[test]
+    fn translation_seal_graphics_stop_reports_each_stage_without_a_carried_receipt() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let spec = common_spec_of(&DeviceFacts::default(), translate::Stage::Vertex);
+        let words = [0xf800_08cf, 0x0302_0100, 0xbf81_0000];
+        let store = ArtifactStore::native(&words, spec, vk::ShaderEXT::from_raw(1));
+        let key = GraphicsKey { vertex: store.program, pixel: Some(7), instance_slot: None, key: None, rt: None };
+        let refusal = "recipe_unavailable";
+        for (key, substitute, missing, carried) in [
+            (key, false, &["Fragment"][..], true),
+            (GraphicsKey { vertex: 0, ..key }, false, &["Vertex", "Fragment"][..], false),
+            (key, true, &["Vertex", "Fragment"][..], false),
+            (GraphicsKey { pixel: None, ..key }, false, &[][..], true),
+        ] {
+            let mut scope = super::super::Scope::default();
+            stopped_graphics(&mut scope, at(), &store, &key, refusal, substitute);
+            let mut report = String::new();
+            scope.translation_selections.report(&mut report);
+            assert_eq!(report.matches("refusal=lowering_receipts_absent").count(), missing.len(), "{report}");
+            for stage in missing {
+                assert!(report.contains(&format!("stage={stage} refusal=lowering_receipts_absent")), "{report}");
+            }
+            assert_eq!(report.contains("sealed_check="), carried, "{report}");
+            assert_eq!(report.contains("provenance=substitute"), substitute);
+            assert!(report.contains(refusal));
+        }
+
+        let mut scope = super::super::Scope::default();
+        let form = forms::FormKey { vertex: key.vertex, pixel: 7, instance_slot: None, shared: None,
+            rt: None, classes: 0, dual: false };
+        refused_form(&mut scope, at(), &store, &form, "form_refused");
+        let mut report = String::new();
+        scope.translation_selections.report(&mut report);
+        assert!(report.contains("stage=Fragment refusal=lowering_receipts_absent"), "{report}");
     }
 
     #[test]

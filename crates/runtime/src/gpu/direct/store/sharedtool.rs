@@ -306,7 +306,7 @@ fn compute_entries(
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
     let mut todo = Vec::new();
-    let mut stops = super::receipts::ComputeStops::new(name);
+    let mut stops = super::receipts::ComputeStops::new(Some(name));
     let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
     // (Shapes written under another words token are named, never read and never an error: the input made again has them under this one.)
     for _ in 0..old_token {
@@ -327,8 +327,8 @@ fn compute_entries(
                 // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`). A dyn_buffers variant
                 // that cannot be made names nothing here: the plain program's own name stands, and a dispatch that needs the
                 // variant is `store_miss_dyn`.
+                stops.note(&shape.capture, shape.wave64, &shape.resources, shape.addresses, &refusal.name, receipt.as_ref())?;
                 if !shape.addresses {
-                    stops.note(shape.capture.code_hash, shape.wave64, &refusal.name, receipt.as_ref())?;
                     list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
                 }
                 continue;
@@ -361,7 +361,7 @@ fn compute_entries(
             }
         }
     }
-    stops.publish(shared, list)
+    stops.publish_shared(shared)
 }
 
 /// One lowered compute program published into the shared root under its own id (a content id): written into a stage folder,

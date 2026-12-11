@@ -527,8 +527,10 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
-    fn what_if_stopped_compute(&self, id: &ComputeId, name: &'static str) -> Option<Result<Arc<Adopted>, &'static str>> {
-        (**self).what_if_stopped_compute(id, name)
+    fn what_if_stopped_compute(
+        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Result<Arc<Adopted>, &'static str>> {
+        (**self).what_if_stopped_compute(id, name, selector)
     }
 
     fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
@@ -587,19 +589,26 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
-    fn what_if_stopped_compute(&self, id: &ComputeId, name: &'static str) -> Option<Result<Arc<Adopted>, &'static str>> {
-        (self.compute_refused.get(&(id.cs.get(), id.spec.wave64)) == Some(&name)).then(|| {
-            self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files.read_compute_stop(id, name)
+    fn what_if_stopped_compute(
+        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Result<Arc<Adopted>, &'static str>> {
+        let named = self.compute_refused.get(&(id.cs.get(), id.spec.wave64)) == Some(&name);
+        (named || name == super::compute::refusal::STORE_MISS).then(|| {
+            let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
+            let selector = selector().ok_or(stored::SPECIALIZATION_UNPROVED)?;
+            files.read_compute_stop(id, selector, named.then_some(name))
         })
     }
 
     fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
         use rdna::translate::Stage;
-        let selected = self.select_graphics(key, |shared| {
-            self.store.what_if_stopped_key(shared.ok_or("store_miss")?, key, name)
+        let files = &self.translation_receipts.as_ref()?.files;
+        let selected = self.select_graphics(key, |shared| match shared {
+            Some(shared) => self.store.what_if_stopped_key(shared, key, name),
+            None => files.flat_graphics_id(key),
         }).ok()?;
         let read = |stage, program| {
-            self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files.read_graphics_stop(selected, stage, program, name)
+            files.read_graphics_stop(selected, stage, program, self.shared.then_some(name))
         };
         Some([
             read(Stage::Vertex, key.vertex),
@@ -628,7 +637,7 @@ impl ShaderStore for SavedStore {
             return Err("selected_graphics_specialization_invalid");
         }
         let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
-        files.read(id, program, expected, module, || spec.to_words().into())
+        files.read(id, program, expected, module, &spec.to_words())
     }
 
     fn what_if_bound_compute(
@@ -637,8 +646,7 @@ impl ShaderStore for SavedStore {
         let facts = self.compute.bound_facts(id, lookup, shader)
             .ok_or("selected_compute_artifact_unavailable")?;
         let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
-        files.read(facts.program_id, id.cs.get(), rdna::translate::Stage::Compute, facts.spirv_hash,
-            || facts.spec.as_str().into())
+        files.read(facts.program_id, id.cs.get(), rdna::translate::Stage::Compute, facts.spirv_hash, &facts.spec)
     }
 
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {

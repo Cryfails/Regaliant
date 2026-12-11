@@ -240,14 +240,19 @@ impl SharedRoot {
     /// Refusal receipts are add-only like refusal names. A second store build
     /// cannot replace or re-attest a receipt from an earlier one.
     pub(super) fn publish_refusal_receipt(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        // MoveFileExW needs a verbatim absolute path past MAX_PATH. The
+        // receipt's specialization suffix can make a normal store path that long.
+        let relative = path.strip_prefix(&self.dir).map_err(|error| error.to_string())?;
+        let dir = fs::canonicalize(&self.dir).map_err(|error| error.to_string())?;
+        let path = dir.join(relative);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = child(&self.dir, Path::new("tmp").join(format!("receipt-{}-{seq}", std::process::id())))?;
+        let temp = child(&dir, Path::new("tmp").join(format!("receipt-{}-{seq}", std::process::id())))?;
         fs::write(&temp, bytes).map_err(|error| error.to_string())?;
-        match move_new(&temp, path) {
+        match move_new(&temp, &path) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = fs::remove_file(&temp);
-                match read_limited(path, bytes.len()) {
+                match read_limited(&path, bytes.len()) {
                     Ok(existing) if existing == bytes => Ok(()),
                     Ok(_) => Err("lowering_receipt_conflict".into()),
                     Err(_) => Err(error.to_string()),

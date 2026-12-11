@@ -4274,6 +4274,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         replay_resource_specs(&guest, plan, &user[..count as usize], mask, program_address(regs))
     }
 
+    fn stopped_receipt_selector(&self, at: &At, id: &ComputeId, regs: &Regs, cx: &Ctx<'_>) -> Option<u64> {
+        use crate::gpu::native_pass::direct::store::compute::{ComputeRegs, receipt_selector};
+        if cx.unrun.tainted_now() || [REG_RSRC1, REG_RSRC2, REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2]
+            .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
+        {
+            return None;
+        }
+        let header = DispatchHeader::read(regs).ok()?;
+        let actual = ComputeRegs { rsrc1: regs.get(Space::Sh, REG_RSRC1), rsrc2: header.rsrc2, num_thread: header.local };
+        let resources = self.what_if_compute_specs(at, id.cs.get(), regs, cx).ok()?;
+        let specs = resources.specs.into_iter().collect::<Option<_>>()?;
+        Some(receipt_selector(&actual, id.spec.wave64, specs, resources.needs_addresses))
+    }
+
     fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
@@ -4316,7 +4330,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         macro_rules! stop_lookup {
             ($name:expr) => {
                 if WHAT_IF && let Some(scope) = trace.scope() {
-                    allwhy::what_if::translation_seal::stopped_compute(scope, *at, cx.shaders, &id, $name, None);
+                    allwhy::what_if::translation_seal::stopped_compute(
+                        scope, *at, cx.shaders, &id, $name, None,
+                        || self.stopped_receipt_selector(at, &id, regs, cx),
+                    );
                 }
             };
         }
@@ -4557,7 +4574,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     _ => ComputeLookup::Id,
                 };
                 allwhy::what_if::translation_seal::stopped_compute(
-                    scope, *at, cx.shaders, &id, name, Some((lookup, prog.object.shader)),
+                    scope, *at, cx.shaders, &id, name, Some((lookup, prog.object.shader)), || None,
                 );
             }
             Why::new(name)
@@ -5379,6 +5396,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
+        let empty_table_substitute = WHAT_IF && !empty_tables.is_empty();
         if run_all {
             for (_, stand_in) in empty_tables {
                 cx.unrun.taint_stand_in(stand_in);
@@ -5780,8 +5798,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             };
             let substitute = if probe_shader.is_some() && probe_ticket.is_some() {
                 Some("table_probe_shader")
+            } else if empty_table_substitute {
+                Some("image_table_empty")
             } else {
                 stand_in.as_ref().map(|(_, refusal)| *refusal)
+                    .or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"))
             };
             allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &id,
                 lookup, substitute, prog.object.shader);

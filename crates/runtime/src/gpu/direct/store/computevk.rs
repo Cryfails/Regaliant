@@ -482,22 +482,33 @@ fn reload_with_rows_timed(
 /// row per shape. A program two shapes share is built once.
 pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Path, store: &Path) -> Result<Vec<BuildRow>, String> {
     let shapes = compute::read_shapes(input)?;
+    build_shapes(folder, &shapes, |lowered, receipt| {
+        lowered.program.write(store).map_err(|e| Refusal::with(refusal::RECORD_WRITE, e))
+            .and_then(|()| make_binary(c, d, folder, lowered, receipt))
+    })
+}
+
+pub(super) fn build_shapes(
+    folder: &Folder, shapes: &[compute::ComputeShape],
+    mut make: impl FnMut(&Lowered, Option<&crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::Adopted>) -> Result<u128, Refusal>,
+) -> Result<Vec<BuildRow>, String> {
     let mut census = Census::default();
     let mut rows = Vec::with_capacity(shapes.len());
     let mut done: std::collections::HashMap<u64, Result<u128, Refusal>> = std::collections::HashMap::new();
-    for shape in &shapes {
+    let mut stops = super::receipts::ComputeStops::new(None);
+    for shape in shapes {
         let mut row = BuildRow { shape: shape.id(), cs: shape.capture.code_hash, wave64: shape.wave64, program: None, result: Ok(String::new()), create_us: 0 };
         let (lowered, receipt) = shape.lower_for_store();
         census.note(&lowered);
         row.result = match lowered {
-            Err(r) => Err(r),
+            Err(r) => {
+                stops.note(&shape.capture, shape.wave64, &shape.resources, shape.addresses, &r.name, receipt.as_ref())?;
+                Err(r)
+            }
             Ok(lowered) => {
                 let id = lowered.program.id();
                 row.program = Some(id);
-                let made = done.entry(id).or_insert_with(|| {
-                    lowered.program.write(store).map_err(|e| Refusal::with(refusal::RECORD_WRITE, e))
-                        .and_then(|()| make_binary(c, d, folder, &lowered, receipt.as_ref()))
-                }).clone();
+                let made = done.entry(id).or_insert_with(|| make(&lowered, receipt.as_ref())).clone();
                 match made {
                     Ok(us) => {
                         row.create_us = us;
@@ -509,6 +520,7 @@ pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Pa
         };
         rows.push(row);
     }
+    stops.publish_flat(folder)?;
     Ok(rows)
 }
 

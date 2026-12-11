@@ -1377,7 +1377,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         let mut refused: BTreeMap<String, u32> = BTreeMap::new();
         let mut todo = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
-        let mut stops = super::receipts::ComputeStops::new(SET_NAME);
+        let mut stops = super::receipts::ComputeStops::new(Some(SET_NAME));
         for (r, (l, receipt)) in records.iter().zip(lowered) {
             match l {
                 Ok(l) => {
@@ -1388,12 +1388,12 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
                 }
                 Err(refusal) => {
                     *refused.entry(refusal.name.clone()).or_default() += 1;
-                    stops.note(r.capture.code_hash, r.wave64, &refusal.name, receipt.as_ref())?;
+                    stops.note(&r.capture, r.wave64, &r.specs, false, &refusal.name, receipt.as_ref())?;
                     listed.refuse(r.capture.code_hash, r.wave64, &refusal.name);
                 }
             }
         }
-        stops.publish(&shared, &listed)?;
+        stops.publish_shared(&shared)?;
         let results = parallel(&todo, threads().min(compile_threads()), |(k, l, receipt)| super::sharedtool::publish_compute(c, d, &shared, *k, l, receipt.as_ref()));
         let (mut added, mut have, mut cerrors) = (0u32, 0u32, 0u32);
         for ((k, _, _), r) in todo.iter().zip(&results) {

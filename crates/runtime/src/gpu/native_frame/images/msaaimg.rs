@@ -22,6 +22,8 @@
 //! a sync back is one dispatch per layer and, per sample plane, one `tile_native` dispatch. Nothing runs per draw or per frame for a surface the frame
 //! does not read or write.
 
+#[cfg(test)]
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
@@ -54,7 +56,10 @@ pub(in crate::gpu::native_frame::images) fn count_flag(samples: u32) -> Option<v
 /// ? util_logbase2(samples) : levels - 1)` (`S_00A014_MAX_MIP` before gfx11, `S_00A004_MAX_MIP` from it). So MAX_MIP is the log2 and equals
 /// LAST_LEVEL (best evidence, G391); 0, the count and any other value stay `texture_msaa_range_unmodeled`. Any other field is the same refusal.
 pub fn samples_of_tsharp(base_level: u32, last_level: u32, max_mip: u32) -> Result<u32, &'static str> {
-    check_tsharp_sample_fields(base_level, last_level, max_mip, |_| Err(name::TEXTURE_MSAA_RANGE))?;
+    let fields = check_tsharp_sample_fields(base_level, last_level, max_mip, |_| Err(name::TEXTURE_MSAA_RANGE));
+    #[cfg(test)]
+    descriptor_branch!(ImageSamples, fields.is_ok());
+    fields?;
     Ok(1u32 << last_level)
 }
 

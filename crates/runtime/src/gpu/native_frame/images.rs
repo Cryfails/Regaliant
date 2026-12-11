@@ -76,7 +76,11 @@ use refill::refill_overwrite;
 #[cfg(test)]
 pub use refill_overwrite::covered_layers as covered_layers_of;
 use stagingretire::upload;
-use tsharp::{envelope, srgbpair};
+use tsharp::envelope;
+pub(in crate::gpu::native_frame) use tsharp::srgbpair;
+pub use srgbpair::HeldSrgbVisitor;
+#[cfg(test)]
+pub use srgbpair::HeldSrgbImage;
 
 use super::prtpics::policy::Policy as PicturePolicy;
 use super::dccextent;
@@ -1353,7 +1357,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             reasons.extend(tsharp::storage_view_refusal(&s, write));
         }
         if uses.degamma {
-            if uses.no_degamma || write {
+            if !tsharp::degamma_uses_allowed(uses, write) {
                 if !OBSERVE { return vec![name::TEXTURE_DEGAMMA_MIXED]; }
                 reasons.push(name::TEXTURE_DEGAMMA_MIXED);
             }
@@ -2126,6 +2130,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         r
     }
 
+    fn held_srgb_image(&self, base: u64, visit: &mut HeldSrgbVisitor<'_>) -> bool {
+        let Some((held, offers)) = self.held_srgb_image_at(base) else { return false };
+        visit(held, offers);
+        true
+    }
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         self.survey_texture_impl::<false>(tsharp, write, uses, None)
     }
@@ -2332,7 +2342,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             return None;
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
+        let caps = rres_sampler::native_caps(c);
         rres_sampler::decode_for(*ssharp, compare, caps, uses).err().map(rres_sampler::refusal_name)
     }
 

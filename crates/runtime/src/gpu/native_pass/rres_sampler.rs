@@ -22,7 +22,9 @@
 
 #![allow(dead_code)]
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -587,66 +589,299 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     census_note(s, &rule_notes(s, caps, uses));
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if name == "disable_cube_wrap" && caps.non_seamless {
-                continue;
-            }
-            if name == "force_degamma" && uses.degamma_view {
-                continue;
-            }
-            if word & mask != 0 {
+            if !sampler_flag_allowed(word & mask != 0, name, caps.non_seamless, uses.degamma_view) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
     }
     let addr = |lo: u32, axis: &'static str| -> Result<Addr, SamplerRefusal> {
-        match field(s[0], lo, 3) {
-            0 => Ok(Addr::Repeat),
-            1 => Ok(Addr::Mirror),
-            2 => Ok(Addr::ClampEdge),
-            3 if caps.mirror_once => Ok(Addr::MirrorOnce),
-            6 => Ok(Addr::ClampBorder),
-            _ => refuse(ADDR_MODE, axis),
-        }
+        let mode = address_mode(field(s[0], lo, 3), caps.mirror_once);
+        #[cfg(test)]
+        descriptor_branch!(SamplerAddress, mode.is_some());
+        mode.ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
     };
     let addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
-    let border = match field(s[3], 30, 2) {
-        0 => Border::TransparentBlack,
-        1 => Border::OpaqueBlack,
-        2 => Border::OpaqueWhite,
-        _ => return refuse(BORDER_TABLE, "border_color_type"),
-    };
-    let mip = match field(s[2], 26, 2) {
-        0 => Mip::None,
-        1 => Mip::Point,
-        2 => Mip::Linear,
-        _ => return refuse(BITS_UNMAPPED, "mip_filter"),
-    };
+    let border = border_mode(border_type(s));
+    #[cfg(test)]
+    descriptor_branch!(SamplerBorder, border.is_some());
+    let Some(border) = border else { return refuse(BORDER_TABLE, "border_color_type") };
+    let mip = mip_mode(field(s[2], 26, 2));
+    #[cfg(test)]
+    descriptor_branch!(SamplerMip, mip.is_some());
+    let Some(mip) = mip else { return refuse(BITS_UNMAPPED, "mip_filter") };
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     let ratio = field(s[0], 9, 3);
-    if ratio > 4 {
+    if !ratio_valid(ratio) {
         return refuse(BITS_UNMAPPED, "max_aniso_ratio");
     }
     // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 is `aniso_rule`: it never refuses (a named, counted rule).
     let aniso = aniso_rule(s, caps).0;
+    #[cfg(test)]
+    if ratio > 0 { descriptor_branch!(SamplerAnisoOffer, aniso != 0); }
     // The secondary bias: scaled by the perf_mod of the T#s the sampler is used with, which must be known (`SampleUses::perf_mod`).
     let sec = lod_bias_sec_raw(s);
-    let sec_bias = match (sec, uses.perf_mod) {
-        (0, _) => 0,
-        (_, Some(k)) => lod_bias_sec_scaled(sec, k),
-        (_, None) => return refuse(BITS_UNMAPPED, "lod_bias_sec"),
+    let sec_bias = secondary_bias(sec, uses.perf_mod);
+    #[cfg(test)]
+    descriptor_branch!(SamplerPair, sec_bias.is_some());
+    let Some(sec_bias) = sec_bias else {
+        return refuse(BITS_UNMAPPED, "lod_bias_sec");
     };
-    let lod_bias = (((field(s[2], 0, 14) << 18) as i32) >> 18) + sec_bias;
-    if (lod_bias as f32 / 256.0).abs() > caps.max_lod_bias {
+    let lod_bias = primary_bias(s[2]) + sec_bias;
+    if !descriptor_branch!(SamplerBias, !bias_exceeds_offer(lod_bias, caps.max_lod_bias)) {
         return refuse(BITS_UNMAPPED, "lod_bias");
     }
     let (min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
-    if mip != Mip::None && max_lod < min_lod {
+    if !descriptor_branch!(SamplerLod, lod_order_valid(mip, min_lod, max_lod)) {
         return refuse(BITS_UNMAPPED, "max_lod_below_min");
     }
     Ok(SamplerSpec {
         addr, mag_linear: mag & 1 != 0, min_linear: min & 1 != 0, mip, aniso, lod_bias, min_lod, max_lod, border,
         compare, compare_func: field(s[0], 12, 3) as u8, non_seamless_cube: caps.non_seamless && field(s[0], 28, 1) == 1,
     })
+}
+
+#[inline]
+fn sampler_flag_allowed(set: bool, name: &str, non_seamless: bool, degamma_view: bool) -> bool {
+    descriptor_branch!(SamplerBits, permits_flag(name, non_seamless, degamma_view) || !set)
+}
+
+fn permits_flag(name: &str, non_seamless: bool, degamma_view: bool) -> bool {
+    (name == "disable_cube_wrap" && non_seamless) || (name == "force_degamma" && degamma_view)
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn witness_unmapped_flags() {
+    for cube in [false, true] {
+        for degamma in [false, true] {
+            let caps = SamplerCaps { non_seamless: cube, mirror_once: true,
+                anisotropy: true, max_lod_bias: 16.0, max_anisotropy: 16.0 };
+            let uses = SampleUses { degamma_view: degamma, ..Default::default() };
+            for (index, fields) in UNMAPPED.into_iter().enumerate() {
+                for &(mask, name) in fields {
+                    // Table 46 fields have contiguous masks. The reserved
+                    // word-3 range is a zero/nonzero test because no value
+                    // of any reserved bit is accepted. Exercise its zero
+                    // case, each set bit and the maximum encoding.
+                    let values: Vec<u32> = if name == "s3_reserved" {
+                        std::iter::once(0)
+                            .chain((0..32).map(|shift| 1 << shift).filter(|bit| mask & bit != 0))
+                            .chain(std::iter::once(mask)).collect()
+                    } else {
+                        let shift = mask.trailing_zeros();
+                        (0..=mask >> shift).map(|value| value << shift).collect()
+                    };
+                    for value in values {
+                        let mut raw = [0; 4];
+                        raw[index] = value;
+                        let allowed = value == 0 || match name {
+                            "force_degamma" => degamma,
+                            "disable_cube_wrap" => cube,
+                            _ => false,
+                        };
+                        let result = decode_for(raw, false, caps, uses);
+                        assert_eq!(result.is_ok(), allowed, "{name} {value:#x}");
+                        if let Err(error) = result {
+                            assert_eq!((error.name, error.field), (BITS_UNMAPPED, name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn address_mode(value: u32, mirror_once: bool) -> Option<Addr> {
+    match value {
+        0 => Some(Addr::Repeat),
+        1 => Some(Addr::Mirror),
+        2 => Some(Addr::ClampEdge),
+        3 if mirror_once => Some(Addr::MirrorOnce),
+        6 => Some(Addr::ClampBorder),
+        _ => None,
+    }
+}
+
+fn border_mode(value: u32) -> Option<Border> {
+    match value {
+        0 => Some(Border::TransparentBlack),
+        1 => Some(Border::OpaqueBlack),
+        2 => Some(Border::OpaqueWhite),
+        _ => None,
+    }
+}
+
+fn mip_mode(value: u32) -> Option<Mip> {
+    match value {
+        0 => Some(Mip::None),
+        1 => Some(Mip::Point),
+        2 => Some(Mip::Linear),
+        _ => None,
+    }
+}
+
+fn ratio_valid(ratio: u32) -> bool { descriptor_branch!(SamplerRatio, ratio <= 4) }
+
+fn secondary_bias(sec: i32, perf_mod: Option<u8>) -> Option<i32> {
+    if sec == 0 { Some(0) } else { perf_mod.map(|k| lod_bias_sec_scaled(sec, k)) }
+}
+
+fn primary_bias(word: u32) -> i32 { ((field(word, 0, 14) << 18) as i32) >> 18 }
+
+fn bias_exceeds_offer(bias: i32, offer: f32) -> bool { (bias as f32 / 256.0).abs() > offer }
+
+fn lod_order_valid(mip: Mip, min: u32, max: u32) -> bool { mip == Mip::None || max >= min }
+
+pub(in crate::gpu) fn observe_native_fields(
+    words: [Option<u32>; 4], uses: Option<SampleUses>,
+    watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
+) {
+    observe_native_fields_with_caps(words, uses, crate::gpu::vk::try_ctx().map(native_caps), watch);
+}
+
+pub(in crate::gpu) fn native_caps(c: &crate::gpu::vk::Ctx) -> SamplerCaps {
+    SamplerCaps {
+        mirror_once: crate::gpu::vk::mirror_clamp(),
+        max_lod_bias: c.limits.max_sampler_lod_bias,
+        max_anisotropy: c.limits.max_sampler_anisotropy,
+        anisotropy: crate::gpu::vk::sampler_anisotropy(),
+        non_seamless: crate::gpu::vk::non_seamless_cube(),
+    }
+}
+
+pub(in crate::gpu) fn observe_native_fields_with_caps(
+    words: [Option<u32>; 4], uses: Option<SampleUses>, caps: Option<SamplerCaps>,
+    watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{DescriptorDomain as D, Outcome as O, wifrange::RangeRule as R};
+    // RDNA2 ISA Table 46: CLAMP_X/Y/Z are 3 bits, MAX_ANISO_RATIO is 3,
+    // MIP_FILTER and BORDER_COLOR_TYPE are 2. Vary only the read field.
+    fn encodings(value: Option<u32>, n: u8, accepts: impl Fn(u32) -> bool) -> O {
+        value.map_or_else(|| O::Finite { encodings: n, pass_bits: (0..u32::from(n)).filter(|&v| accepts(v)).fold(0, |bits, v| bits | (1 << v)) },
+            |v| O::Exact(accepts(v)))
+    }
+    for axis in 0..3 {
+        let clamp = words[0].map(|w| field(w, 3 * axis, 3));
+        let outcome = match caps {
+            Some(caps) => encodings(clamp, 8, |v| address_mode(v, caps.mirror_once).is_some()),
+            None => match clamp {
+                Some(v) if v != 3 => O::Exact(address_mode(v, false).is_some()),
+                _ => O::Unresolved("sampler_mirror_clamp_offer_unobserved"),
+            },
+        };
+        watch.predicate("rres_sampler::address_mode").record(R::SamplerAddress, axis as u8, outcome, clamp.map(u64::from), Some(ADDR_MODE));
+    }
+    let ratio = words[0].map(|w| field(w, 9, 3));
+    let mip = words[2].map(|w| field(w, 26, 2));
+    let border = words[3].map(|w| field(w, 30, 2));
+    watch.predicate("rres_sampler::ratio_valid").record(R::SamplerRatio, 0, encodings(ratio, 8, ratio_valid), ratio.map(u64::from), Some(BITS_UNMAPPED));
+    watch.predicate("rres_sampler::mip_mode").record(R::SamplerMip, 0, encodings(mip, 4, |v| mip_mode(v).is_some()), mip.map(u64::from), Some(BITS_UNMAPPED));
+    watch.predicate("rres_sampler::border_mode").record(R::SamplerBorder, 0, encodings(border, 4, |v| border_mode(v).is_some()), border.map(u64::from), Some(BORDER_TABLE));
+    for (word, entries) in words.into_iter().zip(UNMAPPED) {
+        for &(mask, name) in entries {
+            let non_seamless = caps.map(|caps| caps.non_seamless);
+            let degamma = uses.map(|u| u.degamma_view);
+            let outcome = if word.is_some_and(|word| word & mask == 0) {
+                O::Exact(true)
+            } else if (name == "disable_cube_wrap" && non_seamless.is_none()) || (name == "force_degamma" && degamma.is_none()) {
+                O::Unresolved("sampler_flag_applicability_unproved")
+            } else if sampler_flag_allowed(true, name, non_seamless.unwrap_or(false), degamma.unwrap_or(false)) {
+                O::NotApplicable("sampler_flag_has_native_equivalent")
+            } else {
+                word.map_or(O::MaskEqual { mask, expected: 0 }, |_| O::Exact(false))
+            };
+            watch.predicate("rres_sampler::sampler_flag_allowed").record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
+        }
+    }
+    // VUID-VkSamplerCreateInfo-mipLodBias-01069: the absolute value of
+    // mipLodBias "must be less than or equal to" maxSamplerLodBias.
+    // Table 46: the primary and secondary biases are signed 14- and 6-bit
+    // fields. The T# PERF_MOD from Table 45 takes eight values.
+    match (words[2], caps) {
+        (Some(word), Some(caps)) => {
+            let sec = ((field(word, 14, 6) << 26) as i32) >> 26;
+            let perf_mod = uses.and_then(|u| u.perf_mod);
+            let extra = secondary_bias(sec, perf_mod);
+            if let Some(extra) = extra {
+                watch.predicate("rres_sampler::bias_exceeds_offer").exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, caps.max_lod_bias), Some(u64::from(word & 0xfffff)));
+            } else {
+                let pass_bits = (0..8).filter(|&perf_mod| {
+                    !bias_exceeds_offer(primary_bias(word) + lod_bias_sec_scaled(sec, perf_mod), caps.max_lod_bias)
+                }).fold(0, |mask, perf_mod| mask | (1 << perf_mod));
+                watch.predicate("rres_sampler::bias_exceeds_offer").record(R::SamplerBias, 1, O::Finite { encodings: 8, pass_bits }, Some(u64::from(word & 0xfffff)),
+                    Some("sampler_secondary_bias_over_texture_perf_mod"));
+            }
+        }
+        (None, Some(caps)) => {
+            let perf_mod = uses.and_then(|u| u.perf_mod);
+            let min = -8192 + lod_bias_sec_scaled(-32, perf_mod.unwrap_or(7));
+            let limit = caps.max_lod_bias;
+            // The scaling is monotonic. The negative extreme has at least
+            // the positive extreme's magnitude. Bias zero always passes.
+            let outcome = if !bias_exceeds_offer(min, limit) {
+                O::Finite { encodings: 1, pass_bits: 1 }
+            } else {
+                O::DescriptorDomain(D::SamplerBias { perf_mod, limit_256: (limit * 256.0) as u32 })
+            };
+            watch.predicate("rres_sampler::bias_exceeds_offer").record(R::SamplerBias, 2, outcome, Some((limit * 256.0) as u64), Some("sampler_mip_lod_bias_device_limit"));
+            if let Some(perf_mod) = perf_mod {
+                watch.predicate("rres_sampler::secondary_bias").assumed(R::SamplerPair, 1, true, "sampler_secondary_bias_nonzero", Some(u64::from(perf_mod)), None);
+            }
+        }
+        (_, None) => watch.unknown(R::SamplerBias, "sampler_bias_device_offer_unproved"),
+    }
+    let lod = match (words[1], mip) {
+        (_, Some(0)) => O::NotApplicable("mip_filter_none"),
+        (Some(word), Some(mip)) => mip_mode(mip).map_or(O::NotApplicable("mip_filter_reserved"), |m| O::Exact(lod_order_valid(m, field(word, 0, 12), field(word, 12, 12)))),
+        (Some(word), None) => encodings(None, 4, |v| mip_mode(v).is_some_and(|mode| {
+            lod_order_valid(mode, field(word, 0, 12), field(word, 12, 12))
+        })),
+        (None, Some(3)) => O::NotApplicable("mip_filter_reserved"),
+        (None, _) => O::DescriptorDomain(D::SamplerLod { mip }),
+    };
+    watch.predicate("rres_sampler::lod_order_valid").record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
+    match (ratio, words[0], words[2], caps) {
+        (Some(0), _, _, _) => watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_anisotropy_disabled"), None, None),
+        (Some(ratio), _, _, _) if !ratio_valid(ratio) =>
+            watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_ratio_reserved"), None, None),
+        (Some(_), Some(w0), Some(w2), Some(caps)) => {
+            // VkSamplerCreateInfo-anisotropyEnable-01070 and
+            // VkSamplerCreateInfo-anisotropyEnable-01071.
+            let (effective, notes) = aniso_rule([w0, 0, w2, 0], caps);
+            let route = notes[1].or(notes[0]).unwrap_or("sampler_anisotropy_offered");
+            watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::Selector { taken: effective != 0, route }, Some(u64::from(effective)), None);
+        }
+        (ratio, _, filter, Some(caps)) => {
+            for r in ratio.map_or(1..5, |ratio| ratio..ratio + 1) {
+                let accepts = |min_filter| aniso_rule([r << 9, 0, min_filter << 22, 0], caps).0 != 0;
+                let outcome = encodings(filter.map(|word| field(word, 22, 2)), 4, accepts);
+                watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, r as u8, outcome, Some(u64::from(r)), None);
+            }
+        }
+        _ => watch.unknown(R::SamplerAnisoOffer, "sampler_anisotropy_device_offer_unproved"),
+    }
+    let sec = words[2].map(|word| lod_bias_sec_raw([0, 0, word, 0]));
+    match (sec, uses.and_then(|u| u.perf_mod)) {
+        (Some(0), _) => watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::NotApplicable("sampler_secondary_bias_disabled"), None, None),
+        (Some(sec), Some(perf_mod)) => watch.predicate("rres_sampler::secondary_bias").exact(R::SamplerPair,
+            secondary_bias(sec, Some(perf_mod)).is_some(), Some(u64::from(perf_mod))),
+        (Some(sec), None) => {
+            if uses.is_some() { watch.predicate("rres_sampler::secondary_bias").exact(R::SamplerPair, secondary_bias(sec, None).is_some(), None); }
+            watch.predicate("rres_sampler::secondary_bias").assumed(R::SamplerPair, 0, true, "the_paired_texture_proves_perf_mod", None, None);
+        }
+        (None, perf_mod) => {
+            // Pair applicability depends only on whether SECONDARY is 0.
+            let classes = (0..2).filter(|&sec| secondary_bias(sec, perf_mod).is_some())
+                .fold(0, |bits, sec| bits | (1 << sec));
+            watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: classes }, None,
+                Some("secondary_bias_zero_bit0_nonzero_bit1_with_current_perf_mod_proof"));
+            if perf_mod.is_none() {
+                watch.under_proof("the_paired_texture_proves_perf_mod", || {
+                    watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: 0b11 }, None,
+                        Some("secondary_bias_zero_bit0_nonzero_bit1"));
+                });
+            }
+        }
+    }
 }
 
 /// The LOD interval (1/256) the Vulkan sampler of `spec` clamps level selection to (`create_info`'s `minLod` and `maxLod`): the S#

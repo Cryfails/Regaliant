@@ -8,6 +8,8 @@
 //! headers, AMD's RDNA 2 instruction set manual, AMD-authored Mesa code). A field with no citation is refused by
 //! name (`stage_prepare_failed`, detail `ps_input_offset`), never read as a guess.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Addr, Guest, Val, Why};
@@ -1431,7 +1433,7 @@ struct Facts {
 }
 
 #[derive(Clone)]
-struct SgprBlock {
+pub(super) struct SgprBlock {
     words: Vec<u32>,
     loads: Vec<Job>,
 }
@@ -1974,16 +1976,72 @@ pub(super) fn store_form_bindless(spec: &Spec) -> bool {
 /// prove is 0 takes Vulkan's layer clamp (`translate::mem::slice_clamp`), and the draw views the T# as a 2D array of layerCount 1
 /// (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
 fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
-    if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+    let exact = f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim));
+    let promoted = !exact && translate::array_view_of_2d(*dim, f);
+    if !descriptor_branch!(ResourceSpec, exact || promoted) { return false; }
+    if exact {
         // A 2D T# the code also reads with the 2D-array DIM: the translation reads the one layer it is for the 2D-array instruction (its
         // slice is dropped, the clamp to the one layer).
         return true;
     }
-    if translate::array_view_of_2d(*dim, f) {
-        *dim = ImageDim::D2Array;
-        return true;
+    *dim = ImageDim::D2Array;
+    true
+}
+
+/// Sample an existing run-all word through the same lax reader. A zero
+/// synthesized for an arena gap is outside the sample. Device-written words
+/// that the reader leaves to the GPU use their typed encoded domains.
+fn stage_word_sample<'a, const OBSERVE: bool, W: Watch>(
+    guest: &super::guest::GuestReader<'a, OBSERVE, W>,
+    why: &Why,
+    read: impl FnOnce(&super::guest::GuestReader<'_, OBSERVE>) -> Result<u32, Why>,
+) -> Option<(u32, &'static str)> {
+    if !W::ENABLED || !guest.unrun.is_some_and(|book| book.run_all())
+        || !matches!(why.verdict, cs_refusal::DESC_NOT_PROVEN | cs_refusal::UNRUN_WRITER_READ)
+    {
+        return None;
     }
-    false
+    let lax = RefCell::default();
+    let shadow = super::guest::GuestReader {
+        arena: guest.arena, stale: guest.stale, unrun: guest.unrun, blanket: guest.blanket,
+        log: None, sub: guest.sub, lax: Some(&lax), watch: (),
+    };
+    let value = read(&shadow).ok()?;
+    let reads = lax.into_inner();
+    if reads.iter().any(|&(_, reason)| reason == super::issue::seam::hole::ARENA_GAP) {
+        return None;
+    }
+    reads.first().map(|&(_, reason)| (value, reason))
+}
+
+/// The stage translator distinguishes only six-or-fewer and more-than-six
+/// faces, and only for TYPE=11 (RDNA2 ISA Table 45; ImageDim::from_type).
+fn observe_resource_dim(w3: Option<u32>, w4: Option<u32>, facts: &translate::MimgFacts, watch: impl Watch) {
+    let watch = watch.predicate("stagedecode::dim_agrees");
+    let ty = w3.map(|w| w >> 28);
+    let depth = w4.map(|w| (w & 0x1fff) + 1);
+    let accepts = |ty, depth| ImageDim::from_type(ty, depth).is_some_and(|mut dim| dim_agrees(&mut dim, facts));
+    match (ty, depth) {
+        (Some(ty), depth) if ty != 11 || depth.is_some() => {
+            watch.exact(R::ResourceSpec, accepts(ty, depth.unwrap_or(1)), Some(ty.into()));
+        }
+        (Some(11), None) => {
+            let pass_bits = u64::from(accepts(11, 6)) | (u64::from(accepts(11, 7)) << 1);
+            watch.record(R::ResourceSpec, 0, RangeOutcome::Finite { encodings: 2, pass_bits }, None,
+                Some("cube_depth_1_to_6_bit0_7_to_8192_bit1"));
+        }
+        (None, depth) => {
+            let depths = depth.map_or([6, 7], |depth| [depth, depth]);
+            for (part, layers) in depths.into_iter().enumerate().take(if depth.is_some() { 1 } else { 2 }) {
+                let pass_bits = (0..16).filter(|&ty| accepts(ty, layers))
+                    .fold(0, |bits, ty| bits | (1 << ty));
+                watch.record(R::ResourceSpec, part as u8, RangeOutcome::Finite { encodings: 16, pass_bits },
+                    Some(u64::from(layers)), Some(if depth.is_some() { "descriptor_exact_depth" }
+                        else { ["depth_1_to_6", "depth_7_to_8192"][part] }));
+            }
+        }
+        _ => unreachable!("four-bit TYPE is partitioned by cube and all other encodings"),
+    }
 }
 
 /// `dim_agrees` and the named refusal of a pair it does not agree: `image_type_not_dim` (the pair is counted).
@@ -2193,7 +2251,7 @@ impl<C: Census> NativeStages<C> {
         // A registered program has the size its `sceAgcCreateShader` call gave (the compute lane's `hash_program`
         // takes it the same way). An address no registration names is read to its first s_endpgm, which is proven to
         // be the program's end only where no branch leaves that prefix (`closed_prefix`).
-        Ok(match lookup {
+        let result = (|| Ok(match lookup {
             Lookup::Registered { size, .. } => {
                 if size < 4 {
                     return Err(cs_refusal::PGM_UNREADABLE);
@@ -2209,7 +2267,10 @@ impl<C: Census> NativeStages<C> {
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
             Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
-        })
+        }))();
+        #[cfg(test)]
+        descriptor_branch!(ResourcePlan, result.is_ok());
+        result
     }
 
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
@@ -2548,9 +2609,9 @@ impl<C: Census> NativeStages<C> {
         self.lax_scratch.borrow_mut().clear();
         let mut table_extents = C::Tables::EMPTY;
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch: () };
             let mut stood = Vec::new();
-            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None)?;
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None, None)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
             // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
@@ -2585,9 +2646,10 @@ impl<C: Census> NativeStages<C> {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve<const OBSERVE: bool, S: TableCounter>(&self, guest: &super::guest::GuestReader<'_, OBSERVE>, planned: &Planned, user: &[u32], addr: u64,
-        table_extents: &mut S, stood: &mut Vec<StandIn>, mut observation: Option<(&str, &mut Evidence)>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve<const OBSERVE: bool, S: TableCounter>(&self, guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, planned: &Planned, user: &[u32], addr: u64,
+        table_extents: &mut S, stood: &mut Vec<StandIn>, mut observation: Option<(&str, &mut Evidence)>, image_observation: Option<(&dyn super::issue::seam::ImageStore, &[Vec<super::images::Fetch>])>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
+        let watch = guest.watch;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
@@ -2596,9 +2658,11 @@ impl<C: Census> NativeStages<C> {
         let mut table_sources = Vec::new();
         if !planned.table_images.is_empty() {
             for (i, _) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
+                watch.resource(i);
                 let source = match compute::table_source(guest, plan, i, &bindings, user, addr, table_extents) {
                     Ok(source) => Ok(Some(source)),
                     Err(e) if OBSERVE => {
+                        watch.unknown(R::TableProof, e.verdict);
                         let (stage, evidence) = observation.as_mut().expect("run-all evidence");
                         let error = refused(e);
                         stage_failure(error, format_args!("{stage}:table:{i}"), evidence);
@@ -2612,13 +2676,15 @@ impl<C: Census> NativeStages<C> {
                     Err(e) => return Err(refused(e)),
                 };
                 if let Ok(Some(source)) = &source {
-                    source.include_backing(&mut table_backings, plan, i);
+                    source.include_backing_with(&mut table_backings, plan, i, watch);
                 }
                 table_sources.push(source);
             }
         }
         let mut table_sources = table_sources.into_iter();
         for (i, res) in plan.resources.iter().enumerate() {
+            watch.resource(i);
+            watch.exact(R::ResourceSlot, true, Some(i as u64));
             let result = (|| -> Result<(), Refuse> {
                 if res.kind == ResKind::ImageTable {
                     // Read the same extent as a dispatch. A table a shader wrote is resolved on the device over that extent;
@@ -2650,20 +2716,43 @@ impl<C: Census> NativeStages<C> {
                     return Ok(());
                 }
                 if res.kind == ResKind::Global {
-                    let table_bytes = table_backings.bytes(i).map_err(failed)?;
+                    let table_bytes = table_backings.bytes_with(i, watch).map_err(failed)?;
                     let (base, extent) = bindings.global_range(guest, res, user, addr, table_bytes).map_err(refused)?;
+                    super::ranges::observe_required_bytes(extent, res.kind, watch);
+                    if watch.enabled() { super::ranges::observe_guest_range(Some(base), extent, watch); }
                     specs.push(ResSpec::Global);
                     resources.push(Resolved::Global(base, extent));
                     return Ok(());
                 }
                 let mut w = [0u32; 8];
+                let mut known = [None; 8];
+                let mut samples = [None; 8];
                 let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
                 let mut any_gpu = false;
                 let mut missing_word = false;
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
-                    let v = match guest.chain_prov(p, user, addr) {
+                    let resolved = guest.chain_prov(p, user, addr);
+                    #[cfg(test)]
+                    if !matches!(resolved, Ok(Val::Gpu(_))) {
+                        descriptor_branch!(ResourceWord, resolved.is_ok());
+                    }
+                    let v = match resolved {
                         Ok(value) => value,
                         Err(error) if OBSERVE => {
+                            let words = watch.predicate("GuestReader::chain_prov");
+                            words.record(R::ResourceWord, k as u8, RangeOutcome::Exact(false), error.addr, Some(error.verdict));
+                            words.unknown_payload(R::ResourceWord, k as u8, error.addr);
+                            if let Some((value, reason)) = stage_word_sample(guest, &error, |g| {
+                                match g.chain_prov(p, user, addr)? {
+                                    Val::Known(word) => Ok(word),
+                                    Val::Gpu(_) => Err(error.clone()),
+                                }
+                            }) {
+                                samples[k] = Some(value);
+                                watch.under_taint(reason, || {
+                                    words.record(R::ResourceWord, k as u8, RangeOutcome::Exact(true), Some(u64::from(value)), None);
+                                });
+                            }
                             let (stage, evidence) = observation.as_mut().expect("run-all evidence");
                             stage_failure(refused(error), format_args!("{stage}:resource:{i}:word:{k}"), evidence);
                             missing_word = true;
@@ -2672,10 +2761,100 @@ impl<C: Census> NativeStages<C> {
                         Err(error) => return Err(refused(error)),
                     };
                     match &v {
-                        Val::Known(word) => w[k] = *word,
-                        Val::Gpu(_) => any_gpu = true,
+                        Val::Known(word) => {
+                            w[k] = *word;
+                            if watch.enabled() {
+                                known[k] = Some(*word);
+                                watch.predicate("GuestReader::chain_prov")
+                                    .record(R::ResourceWord, k as u8, RangeOutcome::Exact(true), Some(u64::from(*word)), None);
+                            }
+                        }
+                        Val::Gpu(chain) => {
+                            any_gpu = true;
+                            if watch.enabled() {
+                                watch.predicate("GuestReader::chain_prov")
+                                    .unknown_payload(R::ResourceWord, k as u8, Some(chain.base));
+                            }
+                        }
                     }
                     words.push(v.src());
+                }
+                if watch.enabled() {
+                    match res.kind {
+                        ResKind::Buffer => {
+                            super::fmtbuf::observe_vsharp_fields(known[3], watch);
+                            if res.scalar {
+                                super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            } else {
+                                super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
+                            }
+                            let formatted = planned.formats & (1 << i.min(63)) != 0;
+                            if formatted { super::fmtbuf::observe_vsharp_format(known[3], watch); }
+                            if samples.iter().any(Option::is_some) {
+                                watch.under_taint("run_all_saved_descriptor_word_sample", || {
+                                    let words = std::array::from_fn(|k| known[k].or(samples[k]));
+                                    super::fmtbuf::observe_vsharp_fields(words[3], watch);
+                                    if res.scalar {
+                                        super::ranges::observe_scalar_span(words, watch);
+                                    } else {
+                                        super::fmtbuf::observe_vsharp_oob(words[2], words[3], watch);
+                                    }
+                                    if formatted { super::fmtbuf::observe_vsharp_format(words[3], watch); }
+                                });
+                            }
+                            if known[..4].iter().all(Option::is_some) {
+                                let v = Vsharp::decode(&w);
+                                if res.scalar {
+                                    let _ = super::guest::scalar_vsharp_range_with(&v, watch);
+                                } else if !super::fmtbuf::swizzled(&v) {
+                                    let extent = super::ranges::vector_access(res);
+                                    let size = super::ranges::linear_bytes(&v, extent);
+                                    watch.route(R::VectorReach, extent.is_some(), "finite_shader_access");
+                                    watch.exact(R::LinearReach, size.is_some(), size);
+                                    super::ranges::observe_required_bytes(size, res.kind, watch);
+                                    super::ranges::observe_guest_range(Some(v.base), size, watch);
+                                }
+                            }
+                        }
+                        ResKind::Image => {
+                            let facts = planned.images.iter().find(|(res, facts)| *res == i && !facts.dims.is_empty())
+                                .map(|(_, facts)| facts);
+                            if let Some(facts) = facts {
+                                observe_resource_dim(known[3], known[4], facts, watch);
+                            }
+                            let (store, fetches) = image_observation.unzip();
+                            let (degamma, no_degamma) = super::compute::dispatch_degamma(fetches.and_then(|fetches| fetches.get(i)), plan, |p| {
+                                match guest.chain_prov(p, user, addr) {
+                                    Ok(Val::Known(word)) => Some(word),
+                                    _ => None,
+                                }
+                            });
+                            let uses = facts.map(|facts| super::issue::seam::ImageUses {
+                                degamma, no_degamma,
+                                plain_form: facts.dims.contains(&1),
+                                array_form: facts.dims.contains(&5),
+                                ..Default::default()
+                            });
+                            super::images::observe_texture_fields_in(known, uses, res.written, store, watch);
+                            if samples.iter().any(Option::is_some) {
+                                let words = std::array::from_fn(|k| known[k].or(samples[k]));
+                                watch.under_taint("run_all_saved_descriptor_word_sample", || {
+                                    super::images::observe_texture_fields_in(words, uses, res.written, store, watch);
+                                });
+                            }
+                        },
+                        ResKind::Sampler => {
+                            let observe = |words: [Option<u32>; 8]| crate::gpu::native_pass::rres_sampler::observe_native_fields(
+                                [words[0], words[1], words[2], words[3]], None, watch);
+                            observe(known);
+                            if samples.iter().any(Option::is_some) {
+                                watch.under_taint("run_all_saved_descriptor_word_sample", || {
+                                    observe(std::array::from_fn(|k| known[k].or(samples[k])));
+                                });
+                            }
+                        },
+                        _ => {}
+                    }
                 }
                 if OBSERVE && missing_word {
                     let (stage, evidence) = observation.as_mut().expect("run-all evidence");
@@ -2814,32 +2993,92 @@ impl<C: Census> NativeStages<C> {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &Plan, user: &[u32], addr: u64,
+    pub(super) fn sgpr_block<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &Plan, user: &[u32], addr: u64,
         mut observation: Option<(&str, &mut Evidence)>) -> Result<SgprBlock, Refuse> {
+        let watch = guest.watch;
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         let mut loads = Vec::new();
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
         for (index, (load, out)) in plan.loads.iter().zip(translate::load_offsets(plan)).enumerate() {
+            watch.resource(index);
             let result = (|| -> Result<(), Refuse> {
-                let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                let source = guest.chain_ptr(&load.ptr, user, addr);
+                #[cfg(test)]
+                {
+                    descriptor_branch!(SgprSource, source.is_ok());
+                    if !matches!(source, Ok(Addr::Gpu(_))) {
+                        descriptor_branch!(SgprAddress, source.is_ok());
+                    }
+                }
+                if watch.enabled() {
+                    let proof = watch.predicate("GuestReader::chain_ptr");
+                    proof.assumed(R::SgprSource, 0, source.is_ok(), "the_stage_uses_this_scalar_load",
+                        source.as_ref().err().and_then(|why| why.addr), source.as_ref().err().map(|why| why.verdict));
+                }
+                if watch.enabled() && let Err(why) = &source {
+                    if why.verdict == cs_refusal::POINTER_HIGH_BITS {
+                        watch.predicate("GuestReader::ptr_addr")
+                            .record(R::SgprAddress, 2, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
+                    }
+                    super::ranges::observe_guest_range(None, Some(u64::from(load.offset) + 4 * u64::from(load.dwords)), watch);
+                }
+                let base = match source.map_err(refused)? {
                     Addr::Known(base) => base,
                     // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
                     // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
                     // data words zero.
                     Addr::Gpu(chain) => {
+                        watch.route(R::SgprDevice, true, "sgpr_load_pointer_chain");
+                        if watch.enabled() {
+                            super::ranges::observe_guest_range(None, Some(u64::from(load.offset) + 4 * u64::from(load.dwords)), watch);
+                            for word in 0..load.dwords {
+                                watch.predicate("NativeStages::sgpr_block").unknown_payload(R::SgprWord, word as u8, None);
+                            }
+                        }
                         loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
                         return Ok(());
                     }
                 };
-                let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
-                let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let start = base.checked_add(u64::from(load.offset));
+                let limit = start.and_then(|start| start.checked_add(4 * u64::from(load.dwords)));
+                if watch.enabled() {
+                    let watch = watch.predicate("NativeStages::sgpr_block::load_span");
+                    // pointer_decode supplies a 48-bit base. Both addends are bounded u32
+                    // fields, so neither checked u64 addition can overflow in that domain.
+                    watch.record(R::SgprAddress, 2, RangeOutcome::UnsignedWindow {
+                        lo: 0, hi: super::ranges::GUEST_END - 1, max: super::ranges::GUEST_END - 1,
+                    }, Some(base), None);
+                    watch.record(R::SgprAddress, 0, RangeOutcome::Exact(start.is_some()), start, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+                    watch.record(R::SgprAddress, 1, RangeOutcome::Exact(limit.is_some()), limit, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+                }
+                let base = start.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let limit = limit.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
                 let mut at = base;
                 while at < limit {
                     let start = at;
                     let dword = out + ((start - base) / 4) as u32;
-                    match guest.word(at) {
+                    let word = guest.word(at);
+                    #[cfg(test)]
+                    descriptor_branch!(SgprWord, word.is_ok());
+                    if watch.enabled() {
+                        let words = watch.predicate("GuestReader::word");
+                        let part = (dword - out) as u8;
+                        match &word {
+                            Ok(value) => words.record(R::SgprWord, part, RangeOutcome::Exact(true), Some((*value).into()), None),
+                            Err(why) => {
+                                words.record(R::SgprWord, part, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
+                                words.unknown_payload(R::SgprWord, part, why.addr);
+                                if let Some((value, reason)) = stage_word_sample(guest, why, |g| g.word(at)) {
+                                    watch.under_taint(reason, || {
+                                        words.record(R::SgprWord, part, RangeOutcome::Exact(true), Some(u64::from(value)), None);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    match word {
                         Ok(word) => {
                             data[dword as usize] = word;
                             at += 4;
@@ -2851,13 +3090,32 @@ impl<C: Census> NativeStages<C> {
                             }
                             let range = GuestRange { base: start, len: at - start };
                             // The draw checks this range's device address and skipped writers before issuing the copy.
-                            guest.arena.locate(range).map_err(failed)?;
+                            let placement = guest.arena.locate(range);
+                            #[cfg(test)]
+                            descriptor_branch!(SgprPlacement, placement.is_ok());
+                            watch.predicate("Arena::locate").assumed(R::SgprPlacement, 0, placement.is_ok(),
+                                "ordered_device_source_selected", Some(range.base), placement.as_ref().err().copied());
+                            if watch.enabled() {
+                                watch.route(R::SgprDevice, true, "sgpr_known_device_copy_span");
+                                for word in ((start - base) / 4 + 1)..((at - base) / 4) {
+                                    watch.predicate("NativeStages::sgpr_block")
+                                        .unknown_payload(R::SgprWord, word as u8, Some(base + 4 * word));
+                                }
+                                let hole = guest.arena.save_hole(range);
+                                #[cfg(test)]
+                                if placement.is_ok() { descriptor_branch!(SgprContents, hole.is_none()); }
+                                watch.predicate("Arena::save_hole").assumed(R::SgprContents, 0, hole.is_none(), "ordered_device_source_selected", Some(range.base), hole.map(not_proven_detail));
+                                if placement.is_err() || hole.is_some() { continue; }
+                            }
+                            placement.map_err(failed)?;
                             if let Some(kind) = guest.arena.save_hole(range) {
+                                if watch.enabled() { continue; }
                                 return Err(failed(not_proven_detail(kind)));
                             }
                             guest.note_read(range);
                             loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
                         }
+                        Err(_) if watch.enabled() => at += 4,
                         Err(why) => return Err(refused(why)),
                     }
                 }
@@ -3023,30 +3281,27 @@ impl<C: Census> NativeStages<C> {
     }
 }
 
-impl<C: Census> Stages for NativeStages<C> {
-    fn take_table_census(&mut self) -> Option<compute::TableExtentCounts> { self.table_census.take() }
-    fn take_census_rows(&mut self) -> CensusRows { C::take(&mut self.census) }
-
-    fn observe_registers(&self, regs: &Regs, evidence: &mut Evidence) {
-        observe_stage_registers(regs, self.device.barycentric, evidence);
-    }
-
-    fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {
+impl<C: Census> NativeStages<C> {
+    fn observe_unprepared_with(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence, watch: impl Watch) {
         use super::regs::Space;
         for (stage, pgm, rsrc, data, base) in [
             ("vertex", ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE),
             ("pixel", PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
         ] {
+            watch.stage(stage);
             let sh_proof = |reg| regs.proven(Space::Sh, reg);
             if !sh_proof(pgm) || !sh_proof(pgm + 1) {
+                watch.unknown(R::ResourcePlan, "stage_program_address_unproved");
                 evidence.unevaluated(format!("{stage}_stage_program:register_address"));
                 continue;
             }
             let addr = program_addr(sh(regs, pgm), sh(regs, pgm + 1));
             if stage == "pixel" && addr == 0 {
+                watch.record(R::ResourcePlan, 0, RangeOutcome::NotApplicable("pixel_stage_disabled"), None, None);
                 continue;
             }
             let Some((object, lookup)) = self.objects.inspect(addr) else {
+                watch.unknown(R::ResourcePlan, "stage_program_registration_unproved");
                 evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
                 continue;
             };
@@ -3063,6 +3318,8 @@ impl<C: Census> Stages for NativeStages<C> {
             }) {
                 Ok(code) => code,
                 Err(name) => {
+                    watch.predicate("NativeStages::program_words").assumed(R::ResourcePlan, 0, false,
+                        "prepared_stage_program_registration", Some(addr), Some(name));
                     stage_failure(failed(name), stage, evidence);
                     for check in ["shader_plan", "descriptor_words", "scalar_loads", "translation_key"] {
                         evidence.unevaluated(format!("{stage}_{check}:program"));
@@ -3079,14 +3336,19 @@ impl<C: Census> Stages for NativeStages<C> {
                 }
             }
             if !sh_proof(rsrc) {
+                watch.unknown(R::ResourcePlan, "stage_sgpr_count_unproved");
                 evidence.unevaluated(format!("{stage}_shader_plan:user_sgpr_count"));
                 continue;
             }
             let count = user_count(sh(regs, rsrc));
             let key = (code.hash, count, base);
-            let planned = match self.plans.get(&key).cloned().unwrap_or_else(|| Self::make_plan(&code, count, base)) {
+            let result = self.plans.get(&key).cloned().unwrap_or_else(|| Self::make_plan(&code, count, base));
+            watch.predicate("NativeStages::make_plan").assumed(R::ResourcePlan, 0, result.is_ok(),
+                "stage_program_and_user_sgpr_count_are_proven", Some(u64::from(count)), result.as_ref().err().copied());
+            let planned = match result {
                 Ok(planned) => planned,
                 Err(name) => {
+                    watch.unknown(R::ResourcePlan, name);
                     stage_failure(failed(name), stage, evidence);
                     evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:shader_plan"));
                     continue;
@@ -3095,16 +3357,54 @@ impl<C: Census> Stages for NativeStages<C> {
             if let Err(name) = planned.fmt.as_ref() {
                 stage_failure(failed(name), format_args!("{stage}:formatted_buffers"), evidence);
             }
-            if (data..data + u32::from(count)).any(|reg| !sh_proof(reg)) {
+            if watch.enabled() {
+                let mask = (0..u32::from(count)).filter(|&i| sh_proof(data + i)).fold(0, |mask, i| mask | (1 << i));
+                watch.user_mask(mask);
+            }
+            if !watch.enabled() && (data..data + u32::from(count)).any(|reg| !sh_proof(reg)) {
                 evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
                 continue;
             }
             let user = stage_user(regs, data, count);
-            let guest = super::guest::GuestReader::<true> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None };
-            let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some((stage, evidence)));
+            let guest = super::guest::GuestReader::<true, _> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch };
+            let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some((stage, evidence)), Some((mem.images, &super::images::fetches(&code.insts, &planned.plan))));
             let _ = Self::sgpr_block(&guest, &planned.plan, user, addr, Some((stage, evidence)));
             evidence.unevaluated(format!("{stage}_translation_key:prepared_stage_spec"));
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn descriptor_witness_regs(program: u64, user: &[u32]) -> Regs {
+    use super::regs::Space::Sh;
+    let mut regs = Regs::new();
+    for (reg, word) in [
+        (PS_PGM_LO, (program >> 8) as u32),
+        (PS_PGM_LO + 1, (program >> 40) as u32),
+        (PS_RSRC2, (user.len() as u32) << 1),
+    ] {
+        regs.set(Sh, reg, word);
+    }
+    for (i, &word) in user.iter().enumerate() {
+        regs.set(Sh, PS_USER_DATA + i as u32, word);
+    }
+    regs
+}
+
+impl<C: Census> Stages for NativeStages<C> {
+    fn take_table_census(&mut self) -> Option<compute::TableExtentCounts> { self.table_census.take() }
+    fn take_census_rows(&mut self) -> CensusRows { C::take(&mut self.census) }
+
+    fn observe_registers(&self, regs: &Regs, evidence: &mut Evidence) {
+        observe_stage_registers(regs, self.device.barycentric, evidence);
+    }
+
+    fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {
+        self.observe_unprepared_with(regs, mem, unrun, evidence, ());
+    }
+
+    fn observe_binding_ranges(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, capture: &super::issue::allwhy::what_if::wifrange::Capture<'_>) {
+        self.observe_unprepared_with(regs, mem, unrun, &mut Evidence::default(), capture);
     }
 
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {

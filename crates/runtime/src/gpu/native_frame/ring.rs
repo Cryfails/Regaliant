@@ -213,6 +213,7 @@ fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::
         use w::fence::{self as wf, Predicate};
         let origin = Some((queue, seq));
         match event {
+            HoleVisit::TableRefusal(refusal) => scope.table_refusal(queue, seq, refusal),
             HoleVisit::Kind { code, known } => scope.image_ring(origin.filter(|_| known), w::RING_KIND,
                 0, Outcome::Exact(known), Some(u64::from(code)), None),
             HoleVisit::TableEntry { index, count } => {
@@ -252,6 +253,21 @@ enum HoleVisit {
     TableEntry { index: u32, count: Option<u32> },
     TableMask(u64),
     Fold { key: u64, first: bool },
+    TableRefusal(TableRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableRefusal {
+    Index(u64),
+    Null(u32),
+}
+
+#[cfg(test)]
+pub(super) fn observe_table_ring_bytes(bytes: &[u8], visitor: impl FnMut(u32, u32, TableRefusal)) {
+    let mut visitor = visitor;
+    read_holes_with::<DiagnosticTableKey, true>(bytes, &[], |queue, seq, event| {
+        if let HoleVisit::TableRefusal(refusal) = event { visitor(queue, seq, refusal); }
+    });
 }
 
 fn read_holes_with<K: TableKey, const OBSERVE: bool>(
@@ -300,6 +316,7 @@ fn read_holes_with<K: TableKey, const OBSERVE: bool>(
                 let first = seen.insert(K::of(detail, seq, code, addr));
                 if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: addr, first }); }
                 if first {
+                    if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Index(addr))); }
                     let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
                     h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
                     out.push(h);
@@ -310,6 +327,7 @@ fn read_holes_with<K: TableKey, const OBSERVE: bool>(
                 let first = seen.insert(K::of(detail, seq, code, u64::from(entry)));
                 if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
                 if first {
+                    if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Null(entry))); }
                     out.push(table_entry(seq, detail, entry, note, &mut visit));
                 }
             }
@@ -321,6 +339,7 @@ fn read_holes_with<K: TableKey, const OBSERVE: bool>(
                     let first = seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry)));
                     if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
                     if first {
+                        if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Null(entry))); }
                         out.push(table_entry(seq, detail, entry, note, &mut visit));
                     }
                 }

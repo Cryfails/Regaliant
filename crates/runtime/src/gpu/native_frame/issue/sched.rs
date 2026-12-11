@@ -1250,7 +1250,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
             w.images.observe_image_command(at);
             let verdict = if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                w.with_ctx_and_diagnostics(|cx, draw, _, allwhy| draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(allwhy)))
+                w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
+                    let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
+                    draw.what_if_binding_ranges(&at, c, cx, &capture);
+                    draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected))
+                })
             } else {
                 w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence))
             };
@@ -1362,6 +1366,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                     *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
                     dispatch.what_if_group_limits(), D::what_if(collected),
                 );
+                let capture = super::allwhy::what_if::wifrange::Capture::new(*at, D::what_if(collected), cx.io.rec.write_epoch());
+                dispatch.what_if_binding_ranges(at, d, program, regs, cx, &capture);
+                if let Some(evidence) = evidence.as_mut() {
+                    evidence.observe_table_slots = true;
+                    evidence.want_table_probe = D::what_if(collected).table_probe_wanted();
+                }
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.
@@ -1397,6 +1407,15 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, *at, v);
             let mut evidence = evidence.expect("run-all evidence");
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let scope = D::what_if(&mut w.allwhy);
+                for (resource, outcome) in std::mem::take(&mut evidence.table_slot_domains) {
+                    scope.table_slot_domain(*at, resource, outcome);
+                }
+                if let Some(job) = evidence.table_probe.take() {
+                    scope.enqueue_table_probe(*at, job);
+                }
+            }
             w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence, Some(super::allwhy::CommandHoles { at: *at, start, holes }));
             let observed = D::collecting(&mut w.allwhy);
             observed.own_command_holes(start, &w.holes.0[start..]);
@@ -1458,6 +1477,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
 }
 
 fn finish_early_dispatch<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, at: At, why: &'static str, missing: &str) {
+    if <D::WhatIf as WhatIfPolicy>::ENABLED {
+        use super::allwhy::what_if::{Outcome, Rule, wifrange::RangeRule};
+        D::what_if(&mut w.allwhy).check(at, Rule::Range(RangeRule::ResourcePlan), 0, Outcome::Unresolved(why), None);
+    }
     let observed = D::collecting(&mut w.allwhy);
     let opcode = observed.opcode(at).unwrap_or(op::DISPATCH_DIRECT);
     observed.start(at, opcode).unevaluated(missing);

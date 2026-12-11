@@ -1418,7 +1418,7 @@ reg_field_no_effect:VGT_ENHANCE 2
         let blocks = VersionedBlocks::new(vec![("cpu_rewrote_between_reads".into(), page), ("gpu_image_contents".into(), 0x7100_0000)], vers, subs);
         let stale = RangeSet::default();
         let words = |sub: Option<u32>, at: u64| -> Result<Vec<u32>, &'static str> {
-            let g = Guest { arena: &blocks, stale: &stale, unrun: None, blanket: false, log: None, sub, lax: None };
+            let g = Guest { arena: &blocks, stale: &stale, unrun: None, blanket: false, log: None, sub, lax: None, watch: () };
             (0..4).map(|k| g.word(at + 4 * k).map_err(|w| w.verdict)).collect()
         };
         // The numbering: the command's own (queue, submission) gives its place among the START records; none for a submission the trace has not.

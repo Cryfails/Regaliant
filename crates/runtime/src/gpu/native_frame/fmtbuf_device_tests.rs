@@ -9,6 +9,8 @@
 //! data written the way `compute.rs` writes it (resource info, address block, bind block) and the bindless table's set bound.
 
 use super::fmtbuf::{self, Limits, TexelBind, IDENTITY, refusal};
+use super::issue::{arena::Written, barrier::VkRecorder, seam::Recorder};
+use super::prtpics::policy::{Off, Policy as PicturePolicy};
 use crate::gpu::desc::Vsharp;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::native_frame::bindless;
@@ -243,6 +245,10 @@ fn draw_vertices(c: &gvk::Ctx, r: &Run) {
 }
 
 fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
+    run_with_recorder::<Off>(c, r, vertex, None);
+}
+
+fn run_with_recorder<P: PicturePolicy>(c: &gvk::Ctx, r: &Run, vertex: bool, mut rec: Option<&mut VkRecorder<P>>) {
     let plan = &r.prog.plan;
     // The SGPR data: the user SGPRs (unused by the formatted access), the resources' info blocks, the address block, the bind block.
     let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
@@ -266,9 +272,10 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
     let sgpr = Buf::new(dwords * 4);
     sgpr.write(&d.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
     // The ring the translation may report holes in: zeroed memory (no lane of these programs names one).
-    let ring = Buf::new(1 << 16);
+    let private_ring = rec.is_none().then(|| Buf::new(1 << 16));
+    let ring = rec.as_ref().map_or_else(|| private_ring.as_ref().unwrap().addr, |rec| rec.ring().address());
     let mut push = [0u8; bindless::PUSH_BYTES as usize];
-    push[16..24].copy_from_slice(&ring.addr.to_le_bytes());
+    push[16..24].copy_from_slice(&ring.to_le_bytes());
     push[24..32].copy_from_slice(&sgpr.addr.to_le_bytes());
     let table = bindless::table().expect("table");
     unsafe {
@@ -306,9 +313,14 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
             let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
             c.device.work_compute_pipelines(vk::PipelineCache::null(), &[info], None, Site::Test).map_err(|(_, e)| e).expect("compute pipeline")[0]
         };
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
-        let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
-        c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+        let (cb, pool) = if let Some(rec) = &mut rec {
+            (rec.cmd(), None)
+        } else {
+            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
+            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+            c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+            (cb, Some(pool))
+        };
         let point = if vertex { vk::PipelineBindPoint::GRAPHICS } else { vk::PipelineBindPoint::COMPUTE };
         c.device.cmd_bind_pipeline(cb, point, pipe);
         c.device.cmd_bind_descriptor_sets(cb, point, layout, 0, &[table.set], &[]);
@@ -326,13 +338,17 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
         let from = if vertex { vk::PipelineStageFlags::VERTEX_SHADER } else { vk::PipelineStageFlags::COMPUTE_SHADER };
         c.device.cmd_pipeline_barrier(cb, from, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
-        c.device.end_command_buffer(cb).expect("end");
-        let cbs = [cb];
-        let queue = c.queue.lock();
-        c.device.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).expect("submit");
-        c.device.queue_wait_idle(*queue).expect("wait");
-        drop(queue);
-        c.device.destroy_command_pool(pool, None);
+        if let Some(rec) = &mut rec {
+            rec.submit_wait().expect("fenced draw or dispatch");
+        } else if let Some(pool) = pool {
+            c.device.end_command_buffer(cb).expect("end");
+            let cbs = [cb];
+            let queue = c.queue.lock();
+            c.device.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).expect("submit");
+            c.device.queue_wait_idle(*queue).expect("wait");
+            drop(queue);
+            c.device.destroy_command_pool(pool, None);
+        }
         c.device.destroy_pipeline(pipe, None);
         c.device.destroy_pipeline_layout(layout, None);
         c.device.destroy_shader_module(module, None);
@@ -592,6 +608,106 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
 /// A card with no texel buffer support of any format: every access is the raw route (what `fmtbuf` does when the view cannot serve it).
 fn no_view(_: vk::Format, _: vk::FormatFeatureFlags) -> bool {
     false
+}
+
+
+#[derive(Debug, PartialEq, Eq)]
+struct BindingParity {
+    legacy_report: String,
+    outputs: Vec<Vec<u8>>,
+    ring: Vec<u8>,
+    submits: usize,
+    picture_uses: usize,
+}
+
+fn binding_parity<D: super::issue::allwhy::ReplayDiagnostics, P: PicturePolicy>(c: &gvk::Ctx) -> BindingParity {
+    use super::compute::{At, Verdict};
+    use super::issue::allwhy::what_if::{Policy, wifrange::{Capture, Watch}};
+    use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, DRAW_INDEX_AUTO};
+    use rdna::translate::fmtplan::AttrFetch;
+
+    let mut rec = VkRecorder::<P>::with_pictures(Vec::new(), std::sync::Arc::new(Written::default())).unwrap();
+    rec.reset_picture_descriptors();
+    let mut totals = D::Totals::default();
+    let mut frame = D::start(&totals, 0);
+    let mut outputs = Vec::new();
+    for (seq, opcode, vertex) in [(1, DISPATCH_DIRECT, false), (2, DRAW_INDEX_AUTO, true)] {
+        let at = At { queue: 0, seq, submit: 1, packet: 0x1000 + 4 * seq };
+        let case = Case::new(60, 6, 3, 0, 6);
+        let v = case.vsharp();
+        let lim = Limits::GUARANTEED;
+        let prog = program_in(false, &case, vertex);
+        let (info, bind_word) = if vertex {
+            let attr = AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Any, comps: 4, instance: false, base: None, offset: case.offset, own_format: None };
+            let (layout, info) = fmtbuf::raw_attribute(&lim, &v, &[&attr], case.stride, case.range().unwrap(), case.base).unwrap();
+            ([info.bound, info.stride, info.count, info.index_scale], fmtbuf::bind_word_raw(None, info.swizzle, layout, false))
+        } else {
+            let chosen = choose(&case, false, &lim, &no_view).unwrap();
+            (chosen.info, chosen.bind_word)
+        };
+        if <D::WhatIf as Policy>::ENABLED {
+            let scope = D::what_if(&mut frame);
+            scope.packet(at, opcode, 0, 4, false);
+            let capture = Capture::new(at, scope, seq);
+            (&capture).stage(if vertex { "vertex" } else { "compute" });
+            (&capture).resource(prog.fmt);
+            fmtbuf::observe_vsharp_fields(Some(v.raw[3]), &capture);
+            fmtbuf::observe_vsharp_format(Some(v.raw[3]), &capture);
+            fmtbuf::observe_vsharp_oob(Some(v.num_records), Some(v.raw[3]), &capture);
+        }
+        let data = Buf::new(4096);
+        data.write(&pattern(4096, 73));
+        let plain = Buf::new(32 * 16);
+        plain.write(&[0xee; 32 * 16]);
+        run_with_recorder(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(),
+            plain: &plain, info, bind_word, soff: 0, kind: fmtbuf::swizzle_kind(&v) }, vertex, Some(&mut rec));
+        let bytes = plain.read();
+        assert_ne!(&bytes[..16], &[0xee; 16], "a shader wrote the output");
+        assert_ne!(&bytes[..16], &[0; 16], "the in-range access returned data");
+        assert_eq!(&bytes[5 * 16..6 * 16], &[0; 16], "the last element is clipped");
+        outputs.push(bytes);
+        D::collecting(&mut frame).finish(at, opcode, Verdict::Done, None, false, false);
+    }
+    if <D::WhatIf as Policy>::ENABLED {
+        D::what_if(&mut frame).fence();
+    }
+    let report = D::finish(frame, &mut totals).unwrap();
+    let legacy_report = if <D::WhatIf as Policy>::ENABLED {
+        let (legacy, shadow) = report.split_once("# WHATIF v1").expect("shadow report");
+        for stage in ["compute", "vertex"] {
+            assert!(shadow.lines().any(|line| line.starts_with("check=descriptor.vsharp.type ") && line.contains(stage)));
+        }
+        legacy.to_owned()
+    } else {
+        report
+    };
+    let picture_uses = rec.picture_descriptors().map_or(0, |ring| {
+        let (uses, overflow) = ring.uses_after_fence(&mut 0);
+        assert!(!overflow);
+        uses.len()
+    });
+    BindingParity { legacy_report, outputs, ring: rec.ring().bytes(), submits: rec.submits as usize, picture_uses }
+}
+
+#[test]
+fn wifrange_real_draw_and_dispatch_keep_native_bytes_across_four_what_if_cells() {
+    use super::images::{ImageAllWhyOnly, NoDiag};
+    use super::issue::allwhy::{Collect, CollectWithWhatIf, Collector, what_if};
+    use super::prtpics::policy::Record;
+
+    let _device = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    type Bare = Collector<NoDiag, ImageAllWhyOnly>;
+    type Shadow = Collector<NoDiag, ImageAllWhyOnly, what_if::On>;
+    let a = binding_parity::<Bare, Off>(c);
+    assert_eq!(a.submits, 2);
+    assert_eq!(a.picture_uses, 0);
+    assert_eq!(a, binding_parity::<Shadow, Off>(c));
+    let b = binding_parity::<Bare, Record>(c);
+    assert_eq!(b.picture_uses, 0);
+    assert_eq!(b, binding_parity::<Shadow, Record>(c));
+    assert_eq!(binding_parity::<Collect, Off>(c), binding_parity::<CollectWithWhatIf, Off>(c));
+    assert_eq!(binding_parity::<Collect, Record>(c), binding_parity::<CollectWithWhatIf, Record>(c));
 }
 
 /// The stride and the constant offset of an access in bytes (round 8): loads by byte position for every element size, at every byte of a

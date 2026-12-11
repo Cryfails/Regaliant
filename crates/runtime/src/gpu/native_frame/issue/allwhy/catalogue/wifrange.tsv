@@ -1,0 +1,152 @@
+owner_function	check_id	prerequisite	stand_in_kind	domain_authority
+ranges.rs::guest_range	range.address	Base is an unsigned guest address	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+ranges.rs::guest_range	range.length	Valid base or jointly quantified base and length	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+ranges.rs::scalar_span	range.scalar_span	Scalar V# base stride and NUM_RECORDS	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::vector_access	range.vector_reach	Program proof after excluding unbounded and scalar accesses	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::linear_bytes	range.linear_reach	OOB_SELECT and NUM_RECORDS or finite end/index proof	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::pointer	range.pointer.source_pair	Structurally matching pointer halves and buffer provenance	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::pointer	range.pointer.source_proof	Source span and pointer slot resolved without substitution	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+ranges.rs::RecordedBindings::record_targets	range.target.resource_kind	Buffer or table declaration	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::record_targets	range.target.word_count	Four-word V# form	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::record_targets	range.target.decoded	Current proven descriptor words	T	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::record_targets	range.target.linear	Scalar route or vector linear candidate	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::record_targets	range.target.nonempty	Checked decoded span	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::target	range.target.prefix	Candidate below address and search prefix may intersect	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::target	range.target.membership	Candidate base and extent	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::target	range.target.independent	Address belongs to a declaration independent of the source pointer slot	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::target	range.target.identity	Candidate aliases another complete declaration	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::target	range.target.earliest_slot	Earliest slot among identical declarations	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBuffer::remaining	range.target.remaining	Requested base and actual declaration	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::RecordedBindings::global_range	range.global.empty_table	Sibling table fold has zero reach	P	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+ranges.rs::RecordedBindings::global_range	range.global.pointer	Plan resolves to a known or deferred address	T	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+ranges.rs::RecordedBindings::global_range	range.global.bias	Known pointer plus byte bias stays in guest domain	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+ranges.rs::RecordedBindings::global_range	range.global.scalar_alignment	Scalar or table access aligns to dword	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+ranges.rs::RecordedBindings::global_range	range.global.table	Table fold present	P	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+ranges.rs::RecordedBindings::global_range	range.global.no_substitution	Pointer read supplied no substitute	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+ranges.rs::RecordedBindings::global_range	range.global.extent	Program reach and independent declaration, when both finite	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::include	range.backing.empty	Entry count zero is an empty contribution	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+ranges.rs::TableBackings::include	range.backing.byte_width	Bias plus scaled count fits the analysis width	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::include	range.backing.reach	Table and all sibling reach proofs	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::declare	range.backing.origin	Base minus bias does not underflow	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+ranges.rs::TableBackings::declare	range.backing.membership	Independent declared range contains origin	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::declare	range.backing.declarations_agree	Declaration agrees with the retained view	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::bytes	range.backing.present	Resource has table-backed siblings	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::bytes	range.backing.no_conflict	All declarations identify the same view	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::TableBackings::bytes	range.backing.table_fits	Maximum table end versus declared length	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+ranges.rs::TableBackings::bytes	range.backing.reach_fits	Finite sibling reach versus declared length	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::require_bytes	range.require_bytes	A proved finite span including the empty span	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+ranges.rs::storage_window	range.storage.prefix_sum	Bias plus logical length fits u64	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+ranges.rs::storage_window	range.storage.prefix_width	Aligned prefix fits shader width	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+ranges.rs::storage_window	range.storage.positive	Range including prefix is positive	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+ranges.rs::storage_window	range.storage.limit	Range including prefix is within offered limit	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+ranges.rs::storage_window	range.storage.end	Offset plus logical length does not wrap	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+guest.rs::GuestReader::unrun_check	guest.word.writer	Read not logged for deferred draw check and overlapping writer book evaluated	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.device	Stale or device-owned word selects forwarding or device chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.forward_depth	Device ownership invokes bounded forwarding	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.forward_source	A command-time forwarding edge exists	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.save_contents	The saved word has a proof hole and needs versioning	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.contents_proved	Versioned saved contents remain proved if skipped writers leave this word unchanged	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.save_version	Matching saved submission page with no independent kind	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_via	guest.word.arena_read	Current CPU view is authoritative and readable	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word	guest.word.value	Authoritative current word result or named refusal	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::ptr	guest.pointer.low_word	User or memory pointer low dword availability	T	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+guest.rs::GuestReader::ptr	guest.pointer.high_word	User or memory pointer high dword availability	T	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+guest.rs::GuestReader::ptr_addr	guest.pointer.address_form	Only high dword can change canonical address-form validity	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+guest.rs::GuestReader::pointer_slot	guest.pointer.slot_aligned	Offset within a scalar V# is dword aligned	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+guest.rs::GuestReader::pointer_slot	guest.pointer.slot_fits	Two pointer words fit within the declared scalar V# span	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+guest.rs::GuestReader::pair_addr	guest.pointer.pair_form	Resource provenance is a two-word pointer form	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+guest.rs::GuestReader::chain_ptr	guest.pointer.device	Command-time device ownership selects resolver chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::prov	guest.provenance.word	Word is constant register or proved memory provenance	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+guest.rs::GuestReader::chain_prov	guest.provenance.address	A pointer dependency is unavailable for the current word	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+guest.rs::GuestReader::binding_vsharp	guest.vsharp.word	All four real binding words or a named missing word	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::binding_vsharp	guest.vsharp.no_substitution	Resource declaration contains no substituted word	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+fmtbuf.rs::v_sharp_fields	descriptor.vsharp.type	RDNA2 V# TYPE must be zero	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+fmtbuf.rs::v_sharp_fields	descriptor.vsharp.unmapped_bits	Source-unlisted V# bits must be clear	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+guest.rs::scalar_vsharp_range	descriptor.vsharp.scalar_linear	Scalar access has no swizzled layout	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+compute.rs::buffer_range	descriptor.vsharp.swizzled_addressed	Swizzled V# requires the selected device-address path	P	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+compute.rs::buffer_range	descriptor.vsharp.byte_extent	Swizzled byte extent and shader reach	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+fmtbuf.rs::map_used	descriptor.vsharp.format	Encoded seven-bit V# format has a native map before device use	V	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+../desc.rs::Vsharp::isa_bytes	descriptor.vsharp.oob_extent	All OOB_SELECT values jointly with the record count, before a shader extent is used	V	AMD RDNA2 ISA §8.1.5 Tables 33 and 35
+compute.rs::prove_table_source	table.source.form	Two pointer halves or four V# words	P	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::prove_table_source	table.source.pointer	Source pointer plus bias fits guest address space	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+compute.rs::prove_table_source	table.source.written	Writable table is refused even if source proof is missing	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::prove_table_source	table.source.no_substitution	Source reads contain no substitution	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+compute.rs::prove_table_source	table.source.extent	Finite descriptor view or shader extent	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::prove_table_source	table.source.nonempty	Declared view and remaining span each contain a complete row	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::prove_table_source	table.source.grid	Program proves the table residue relative to the declared origin	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::prove_table_source	table.source.inside_binding	Shader byte reach is inside the independent remaining view	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::prove_table_source	table.source.capacity	Complete rows fit the translator's table limit	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::prove_table_source	table.source.proof	Named source proof means descriptor resource or shader extent	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::read_table	table.read.offer	Table count and immutable device offer	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.device	CPU-readable row versus device chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+compute.rs::read_table	table.read.chain_depth	Resolver operation budget after known prefix	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+compute.rs::read_table	table.read.chain_offset	Byte offset fits device resolver address field	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+compute.rs::read_table	table.read.word	Word read at the known current table row	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+compute.rs::read_table	table.read.row	All row words have known provenance	T	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.row_dimension	Current row dimension is legal and agrees with the first usable row	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.selected_slot	Every encoded table index and null/nonzero bound slot class	V	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+compute/survey.rs::binding_ranges_for_dispatch	binding.plan	Proven launch shader and register inputs allow the resource plan	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute/survey.rs::survey_resources	binding.resource.slot	Stored slot for the resource plan index	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute/survey.rs::survey_resources	binding.resource.word	Resource word read at its original position	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute/survey.rs::survey_resources	binding.resource.spec	Decoded resource spec agrees with the stored variant	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::SeamCompute::place	binding.resource.placement	Guest placement of a proved nonempty range	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+compute.rs::SeamCompute::place	binding.resource.storage_length	Fixed storage range lies within device limit	V	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+compute.rs::SeamCompute::place	binding.resource.shader_length	Nonempty buffer length fits shader representation	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::SeamCompute::place	binding.resource.null	Empty storage requires device null-descriptor support	P	VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.source	Load source has an address or an explicit resolver route	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.word	Individual SGPR word at its original load offset	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.unmapped_bits	Source-unread bits and guards such as DCC and linear pitch	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.base	Forty-bit base names nonzero storage	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.type	Four-bit T# type and joint cube slice geometry	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.format	Encoded T# format mapped with unchanged cached device offer	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.format_encoding	Which of the 512 format encodings have a native candidate	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.pitch	Layout-specific linear row pitch	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.samples	Mip fields interpreted as sample decision only for MSAA types	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.msaa_storage	Device write through a multisample view is refused	P	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.mips	Non-MSAA mip count and view range under native size limit	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.forms	One shared 2D binding can have incompatible use forms	P	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.volume_mode	Three dimensional layout mode is recognized	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.volume_format	Volume binding format is not block compressed	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.spec	Exact layout and view incarnation still required for device outcome	T	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.pair	Image use proves texture pairing and shared perf_mod	T	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.clamp	Address mode by axis under actual mirror clamp offer	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.border	Border color mode including table form	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.mip	Two-bit mode, including reserved form	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.anisotropy	All encoded anisotropy ratios	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.unmapped_bits	Unread flags with actual offered equivalents	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.lod_bias	Signed format and bias scaled by paired image under device limit	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.lod_range	Mip selector and inclusive LOD endpoints	V	AMD RDNA2 ISA §8.2 Table 46
+images/tsharp.rs::swizzle_of	texture.component_select	Each three-bit selector supplies a legal component	V	AMD RDNA2 ISA §8.2.6 Table 45; native component mapping
+guest.rs::GuestReader::ptr_addr	guest.pointer.high_word	Pointer pair keeps independent reads for each original word	T	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+guest.rs::GuestReader::pointer_in_binding	guest.pointer.device	Validated slot routes to CPU words or an ordered resolver chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::word_src	guest.word.device	Deferred resolver chain for a device-written table word	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+guest.rs::GuestReader::scalar_binding	guest.vsharp.word	Propagates a missing descriptor dword; later V# fields stay independent	T	AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37
+compute/survey.rs::observe_table_rows	table.source.proof	A missing source ends row traversal because the row extent is unknown	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+stagedecode.rs::NativeStages::resolve	binding.resource.word	Resource dword provenance can be CPU exact, missing, or deferred	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+stagedecode.rs::NativeStages::resolve	binding.resource.spec	Native image type has to satisfy the program uses	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+stagedecode.rs::NativeStages::observe_unprepared_with	binding.plan	Program registry and user SGPR-count proof create an applicable stage plan	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+bindless.rs::observe_texel_registration	binding.register.allocation	Cached view or available bindless slot under the held device, plus the runtime buffer-view result	V	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::observe_texel_registration	binding.register.kind	Store binding must identify the selected texel array and descriptor kind	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.address	Proven load base, byte offset and dword count	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+compute/survey.rs::observe_dispatch_sgpr	binding.sgpr.device	Known scalar load span or device pointer chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.device_contents	Known device copy span outside the save hole	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.device_placement	Known device copy span locates in the arena	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+fmtbuf.rs::texel_view_with_watch	binding.texel.element_limit	Aligned prefix and range fit maxTexelBufferElements	V	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+fmtbuf.rs::texel_view_with_watch	binding.texel.format_offer	Mapped Vulkan texel format supports its effective buffer usage	E	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+fmtbuf.rs::texel_view_with_watch	binding.texel.offset_alignment	Alignment is satisfied by a whole number of preceding elements	V	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+compute/survey.rs::observe_texel_binding	binding.texel.route	View, raw device-address fallback, or the existing refusal	E	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+../native_pass/rres_sampler.rs::observe_native_fields_with_caps	descriptor.ssharp.anisotropy_offer	Encoded ratio and min/mag selectors under the Vulkan offer	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
+ranges.rs::TableBackings::bytes	range.backing.extent_route	Each distinct finite, empty, declared or unproved extent route	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::TableSource::include_backing	table.backing.declared_view	A table extent can exist without a separate backing declaration	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::TableSource::include_backing	table.backing.residue_bias	Sibling bias plus the analyzed table residue fits u32	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+bindless.rs::record_table_gate	table.offer.sampled_limit	Image count may reach but not exceed the reported limit	V	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampled_nonuniform	The Vulkan feature is enabled	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampled_update_after_bind	The Vulkan feature is enabled	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampler_limit	Sampler count may reach but not exceed the reported limit	V	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+compute.rs::read_table	table.read.row_format	Format is mapped under the engine device report	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.row_spec	Complete row agrees with the store binding when known	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::read_table	table.read.row_usable	Current row inputs permit a candidate view in table order	T	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.select.index_domain	Translated unsigned selector shifted right by five and table extent	V	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+issue/allwhy/what_if.rs::Scope::fence	table.select.index_rejected	Queue and command matched to a fenced table bounds refusal	E	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+issue/allwhy/what_if.rs::Scope::fence	table.select.null_selected	Translated selected slot after the probe fence, or the bound table's slot domain	V	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+images/srgbpair.rs::held_view_format	descriptor.tsharp.srgb_pair	Held image format, view list and sparse state permit a compatible sampled view or dense remake	E	AMD RDNA2 ISA Tables 45-47; Vulkan Format Compatibility Classes and VkImageCreateInfo-pNext-06722

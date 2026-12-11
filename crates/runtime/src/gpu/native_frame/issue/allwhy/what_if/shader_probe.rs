@@ -6,7 +6,7 @@ use super::{At, Outcome, Scope, wifcomp::Check};
 use crate::gpu::vk::ctx;
 use ash::vk;
 use rdna::translate::{TABLE_PROBE_ENTRY_BYTES as ENTRY_BYTES, TABLE_PROBE_MAX_JOBS as MAX_JOBS,
-    TABLE_PROBE_NULL, TABLE_PROBE_OUTSIDE, TABLE_PROBE_SUCCESS};
+    TABLE_PROBE_NULL_BIT, TABLE_PROBE_OUTSIDE_BIT, TABLE_PROBE_SUCCESS};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -251,11 +251,11 @@ impl Observation {
                 scope.native(self.at, Check::TableSelection.rule(), 0,
                     Outcome::Selector { taken: true, route: "table_selected_binding" }, Some(u64::from(r[16])), None);
             }
-            if r[2] & TABLE_PROBE_NULL != 0 {
+            if r[2] & TABLE_PROBE_NULL_BIT != 0 {
                 scope.native(self.at, Check::TableSelection.rule(), 0,
                     Outcome::Selector { taken: false, route: "table_selected_null" }, Some(instance), None);
             }
-            if r[2] & TABLE_PROBE_OUTSIDE != 0 {
+            if r[2] & TABLE_PROBE_OUTSIDE_BIT != 0 {
                 scope.native(self.at, Check::TableSelection.rule(), 1,
                     Outcome::Selector { taken: false, route: "table_selected_outside_extent" }, Some(instance), None);
             }
@@ -401,9 +401,9 @@ pub(in crate::gpu::native_frame) mod tests {
         let mut expected = Vec::new();
         for (seq, source, index, selection, binding_result) in [
             (1, table_offset, 0, TABLE_PROBE_SUCCESS, slot),
-            (2, miss_offset, 0, TABLE_PROBE_NULL, 0),
-            (3, 512, 0, TABLE_PROBE_NULL, 0),
-            (4, table_offset, 1, TABLE_PROBE_OUTSIDE, slot),
+            (2, miss_offset, 0, TABLE_PROBE_NULL_BIT, 0),
+            (3, 512, 0, TABLE_PROBE_NULL_BIT, 0),
+            (4, table_offset, 1, TABLE_PROBE_OUTSIDE_BIT, slot),
         ] {
             let table_base = guest_base + source;
             rec.cp_write(BufRef { buffer: guest, offset: 0, len: 8 },

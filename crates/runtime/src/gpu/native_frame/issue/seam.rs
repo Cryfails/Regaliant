@@ -1989,6 +1989,10 @@ pub trait ImageStore {
 
     fn what_if_carried_cover(&self, _frame: &FrameStart, _scope: &mut super::allwhy::what_if::Scope) {}
 
+    /// Replay-only view of the current image incarnation at this base.
+    /// Replay reads the held image and its existing device offer under the same store borrow.
+    fn held_srgb_image(&self, _base: u64, _visit: &mut super::super::images::HeldSrgbVisitor<'_>) -> bool { false }
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         let _ = (tsharp, write, uses);
         Vec::new()
@@ -2431,6 +2435,10 @@ pub trait DrawConsumer {
     fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence, _scope: &mut super::allwhy::what_if::Scope) -> Verdict {
         self.draw_observed(at, c, cx, evidence)
     }
+    fn what_if_binding_ranges(&self, _at: &At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, capture: &super::allwhy::what_if::wifrange::Capture<'_>) {
+        use super::allwhy::what_if::wifrange::{RangeRule, Watch};
+        capture.unknown(RangeRule::ResourcePlan, "draw_binding_visitor_unavailable");
+    }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]
     fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
@@ -2458,6 +2466,10 @@ pub trait DispatchConsumer {
     }
     fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence, _shadow: &mut super::allwhy::what_if::Scope) -> Verdict {
         self.dispatch_observed(at, d, program, regs, cx, evidence)
+    }
+    fn what_if_binding_ranges(&mut self, _at: &At, _d: &DispatchPacket, _program: u64, _regs: &Regs, _cx: &mut Ctx<'_>, capture: &super::allwhy::what_if::wifrange::Capture<'_>) {
+        use super::allwhy::what_if::wifrange::{RangeRule, Watch};
+        capture.unknown(RangeRule::ResourcePlan, "dispatch_binding_visitor_unavailable");
     }
     /// A dispatch the reader's book skipped before this consumer (its program is not identified, or its packet is
     /// short): `addr` is the program's address, `why` the book's name. The consumer notes what it may have written;

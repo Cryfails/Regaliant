@@ -2943,6 +2943,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unproven_contents(base, lo, hi, layers)
     }
 
+    fn held_srgb_image(&self, base: u64, visit: &mut super::images::HeldSrgbVisitor<'_>) -> bool {
+        self.shared.lock_images().0.held_srgb_image(base, visit)
+    }
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         self.shared.lock_images().0.survey_texture(tsharp, write, uses)
     }

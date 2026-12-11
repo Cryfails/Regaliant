@@ -9,6 +9,7 @@ pub(crate) enum Call {
     HostBuffer(vk::BufferUsageFlags),
     AddressedBuffer(vk::BufferUsageFlags),
     DetilePipeline,
+    BufferView(vk::Format),
 }
 
 thread_local! {
@@ -40,7 +41,7 @@ pub(crate) fn take(call: Call) -> Option<vk::Result> {
         let index = armed.iter().position(|&next| next == call)?;
         armed.remove(index);
         // The Return Codes for vkAllocateMemory, vkCreateBuffer and
-        // vkCreateComputePipelines each include "VK_ERROR_OUT_OF_HOST_MEMORY".
+        // vkCreateComputePipelines and vkCreateBufferView each include "VK_ERROR_OUT_OF_HOST_MEMORY".
         Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
     })
 }

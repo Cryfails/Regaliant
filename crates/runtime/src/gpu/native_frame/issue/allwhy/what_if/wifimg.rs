@@ -239,7 +239,7 @@ impl Scope {
                 self.checks.entry(at).or_default().push(super::Check {
                     rule: super::Rule::Image(visit.rule), part: visit.part, outcome: visit.outcome,
                     value: visit.value, reason: visit.reason, guard: Default::default(), image_native: visit.native, blockers: Vec::new(),
-                    records: None, native: None, compute_native: None, native_copy_predicate: false,
+                    records: None, native: None, range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, native_copy_predicate: false,
                     #[cfg(test)]
                     native_predicate: false,
                 });

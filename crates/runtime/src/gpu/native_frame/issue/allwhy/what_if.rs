@@ -14,6 +14,7 @@ pub(in crate::gpu::native_frame) mod shader_probe;
 pub(crate) mod wifcomp;
 pub(crate) mod wifdraw;
 pub(crate) mod wifimg;
+pub(crate) mod wifrange;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -56,6 +57,8 @@ impl Policy for On {
 
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
+        let probes = std::mem::take(&mut state.table_probes);
+        probes.finish(state.fenced, &mut state);
         state.canonical(frame);
         state.report(frame.frame, text, totals);
     }
@@ -101,6 +104,7 @@ pub(crate) enum Rule {
     CpRecord,
     WifComp(wifcomp::Check),
     Image(wifimg::Rule),
+    Range(wifrange::RangeRule),
 }
 
 impl Rule {
@@ -148,6 +152,7 @@ impl Rule {
             Self::WifComp(check) => check.metadata(),
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
             Self::Image(rule) => (rule.id, rule.reason, rule.source),
+            Self::Range(rule) => rule.metadata(),
         }
     }
 }
@@ -160,9 +165,20 @@ pub(crate) enum Outcome {
     Tainted { pass: bool, source: &'static str },
     AssumedSelector { taken: bool, proof: &'static str, route: &'static str },
     ImageFenceTainted { pass: bool, specimen: &'static str },
+    TaintedPredicate { pass: bool, source: &'static str },
+    /// A value supplied by the existing lax replay route, with its original refusal.
+    TaintedWord(&'static str),
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
+    /// A closed passing interval inside a source-defined unsigned domain.
+    UnsignedWindow { lo: u64, hi: u64, max: u64 },
+    U32EdgeWindows { low_end: u32, high_start: u32 },
+    /// Unsigned domain with a passing prefix plus values with one residue.
+    PrefixOrMultiple { max: u32, prefix: u32, divisor: u32 },
+    /// A nontrivial exact partition of a joint encoded domain.
+    Relation { domain: &'static str, passes_if: &'static str },
+    DescriptorDomain(DescriptorDomain),
     /// All encoded values in a small field, with one pass bit per value.
     Finite { encodings: u8, pass_bits: u64 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
@@ -177,7 +193,98 @@ pub(crate) enum Outcome {
     ImageTainted { source: &'static str, pass: bool },
     ImageFenceDomain(wifimg::fence::Domain),
     NotApplicable(&'static str),
+    /// An external result that needs the actual operation.
+    Residual(&'static str),
+    RuntimeCall(&'static str),
     Unresolved(&'static str),
+}
+
+/// Exact partitions for coupled descriptor fields, under the operands that
+/// the command already proves. The owner computes singleton outcomes with
+/// the same predicate its native decoder uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DescriptorDomain {
+    BufferExtent,
+    CubeLayers { ty: Option<u32> },
+    MsaaSamples { max_mip: Option<u32> },
+    MipRange { storage: bool, max_mip: Option<u32>, longest_lo: u32, longest_hi: u32 },
+    LinearPitch { divisor: Option<u32>, widths: (u32, u32, u32), pitch: Option<u32> },
+    SamplerLod { mip: Option<u32> },
+    SamplerBias { perf_mod: Option<u8>, limit_256: u32 },
+    TexelAlignment { element: u32, alignment: u64 },
+}
+
+impl DescriptorDomain {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MsaaSamples { max_mip: Some(mip) } if !(1..=3).contains(&mip) => "FAILS-FOR-ALL",
+            Self::LinearPitch { divisor, widths: (min, _, _), pitch }
+                if min == 16384 || pitch.is_some_and(|pitch| pitch == 1 || pitch < min
+                    || pitch % divisor.unwrap_or(256) == 0) => "PASSES-FOR-ALL",
+            Self::LinearPitch { divisor: Some(_), widths: (_, max, _), pitch: Some(pitch) }
+                if pitch >= max => "FAILS-FOR-ALL",
+            Self::TexelAlignment { element, alignment } if element == 1 || alignment == 1 => "PASSES-FOR-ALL",
+            _ => "DEPENDS",
+        }
+    }
+}
+
+impl std::fmt::Display for DescriptorDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::BufferExtent => f.write_str("domain=NUM_RECORDS:u32,OOB_SELECT:0..=3 fail_if=NUM_RECORDS>0&OOB_SELECT_IN_1_2"),
+            Self::CubeLayers { ty } => {
+                write!(f, "domain=TYPE:{},DEPTH:1..=8192,BASE_ARRAY:0..=8191 ",
+                    if ty.is_some() { "11" } else { "0..=15" })?;
+                if ty.is_none() {
+                    f.write_str("fail_if=TYPE_NOT_IN_9_10_11_13_14_15|")?;
+                } else {
+                    f.write_str("fail_if=")?;
+                }
+                f.write_str("(TYPE=11&(DEPTH<=BASE_ARRAY|(DEPTH-BASE_ARRAY)%6!=0))")
+            }
+            Self::MsaaSamples { max_mip } => {
+                f.write_str("domain=TYPE:14..=15,BASE_LEVEL:0..=15,LAST_LEVEL:0..=15,MAX_MIP:")?;
+                field_or_range(f, max_mip, "0..=15")?;
+                f.write_str(" fail_if=BASE_LEVEL!=0|LAST_LEVEL_NOT_IN_1_2_3|MAX_MIP!=LAST_LEVEL")
+            }
+            Self::MipRange { storage, max_mip, longest_lo, longest_hi } => {
+                write!(f, "domain=BASE_LEVEL:0..=15,LAST_LEVEL:0..=15,longest:{longest_lo}..={longest_hi},MAX_MIP:")?;
+                field_or_range(f, max_mip, "0..=15")?;
+                write!(f, " levels=MAX_MIP==0?LAST_LEVEL+1:MAX_MIP+1 last={} fail_if=last<BASE_LEVEL|last>=levels|longest<2^(levels-1)",
+                    if storage { "BASE_LEVEL" } else { "LAST_LEVEL" })
+            }
+            Self::LinearPitch { divisor, widths: (min, max, step), pitch } => {
+                write!(f, "domain=WIDTH:{min}..={max}/step{step},PITCH:")?;
+                field_or_range(f, pitch, "1..=16384")?;
+                if let Some(divisor) = divisor {
+                    write!(f, " divisor={divisor}")?;
+                } else {
+                    f.write_str(",FORMAT:0..=511 divisor=(block?4:1)*(256/element_bytes_from_format_table)")?;
+                }
+                f.write_str(" fail_if=format_has_linear_pitch&PITCH!=1&PITCH>=WIDTH&PITCH%divisor!=0")
+            }
+            Self::SamplerLod { mip } => {
+                f.write_str("domain=MIN_LOD:0..=4095,MAX_LOD:0..=4095,MIP_FILTER:")?;
+                field_or_range(f, mip, "0..=2")?;
+                f.write_str(" fail_if=MIP_FILTER!=0&MAX_LOD<MIN_LOD")
+            }
+            Self::SamplerBias { perf_mod, limit_256 } => {
+                f.write_str("domain=PRIMARY:-8192..=8191,SECONDARY:-32..=31,PERF_MOD:")?;
+                field_or_range(f, perf_mod, "0..=7")?;
+                write!(f, " fail_if=abs(PRIMARY+round_half_away(SECONDARY*16*PERF_MOD/7))>{limit_256}")
+            }
+            Self::TexelAlignment { element, alignment } =>
+                write!(f, "domain=offset:u64 element={element} alignment={alignment} fail_if=no_k_in_0..={alignment}_with_k*element<=offset_and_(offset-k*element)%alignment=0"),
+        }
+    }
+}
+
+fn field_or_range(f: &mut std::fmt::Formatter<'_>, field: Option<impl std::fmt::Display>, domain: &str) -> std::fmt::Result {
+    match field {
+        Some(value) => write!(f, "{value}"),
+        None => f.write_str(domain),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -187,6 +294,19 @@ struct Blocker {
     base: u64,
     len: u64,
     epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativePredicate {
+    name: &'static str,
+    source: &'static std::panic::Location<'static>,
+}
+
+impl NativePredicate {
+    #[track_caller]
+    pub(crate) fn here(name: &'static str) -> Self {
+        Self { name, source: std::panic::Location::caller() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +320,10 @@ struct Check {
     native_copy_predicate: bool,
     value: Option<u64>,
     reason: Option<&'static str>,
+    range_guard: Option<&'static str>,
+    assumption: Option<&'static str>,
+    site: Option<wifrange::Site>,
+    range_native: Option<NativePredicate>,
     guard: wifdraw::GuardId,
     image_native: Option<wifimg::fence::NativePredicate>,
     blockers: Vec<Blocker>,
@@ -213,6 +337,7 @@ impl Check {
     ) -> Self {
         Self {
             rule, part, outcome, value, reason, blockers, guard: Default::default(),
+            range_guard: None, assumption: None, site: None, range_native: None,
             compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: true,
@@ -263,6 +388,9 @@ pub(crate) struct Scope {
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     image_visits: Vec<wifimg::Visit>,
     pub(in crate::gpu::native_frame) picture_what_if_cursor: usize,
+    table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
+    table_probes: wifrange::table_probe::Queue,
+    table_slots_observed: BTreeSet<(At, usize)>,
 }
 
 struct Snapshot {
@@ -307,6 +435,7 @@ impl Scope {
             self.cp_completion.push((at, visits.len()));
         }
         visits.push(Check {
+            range_guard: None, assumption: None, site: None, range_native: None,
             compute_native: None, image_native: None, native: None, records: None,
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
             reason: None, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
@@ -346,15 +475,115 @@ impl Scope {
         &mut self, at: At, route: wifcomp::Check, result: Result<(), &'static str>, predicate: wifcomp::NativePredicate,
     ) {
         self.cp_native_fence(result, predicate);
-        self.native(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)),
+        self.native_receipt(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)),
             None, result.err(), predicate);
     }
 
+    pub(in crate::gpu::native_frame) fn table_refusal(&mut self, queue: u32, seq: u32, refusal: crate::gpu::native_frame::ring::TableRefusal) {
+        self.table_refusals.entry((queue, u64::from(seq))).or_default().push(refusal);
+    }
+
+    pub(in crate::gpu::native_frame) fn table_probe_wanted(&self) -> bool {
+        self.table_probes.can_enqueue()
+    }
+
+    pub(in crate::gpu::native_frame) fn enqueue_table_probe(&mut self, at: At, result: Result<wifrange::table_probe::Job, &'static str>) {
+        if let Err(why) = result {
+            self.table_probe_unavailable(at, why);
+        }
+        self.table_probes.enqueue(at, result);
+    }
+
+    pub(in crate::gpu::native_frame) fn table_slot_domain(&mut self, at: At, resource: usize, outcome: Outcome) {
+        self.table_slots_observed.insert((at, resource));
+        self.checks.entry(at).or_default().push(Check {
+            rule: Rule::Range(wifrange::RangeRule::TableNullSelected), part: 2, outcome,
+            value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
+            site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None }),
+            range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+        });
+    }
+
+    fn table_probe_unavailable(&mut self, at: At, why: &'static str) {
+        self.events.insert(format!("table_slot_probe q{} #{} {why}", at.queue, at.seq));
+    }
+
+    fn table_probe_complete(&mut self, at: At, resource: usize) {
+        if let Some(checks) = self.checks.get_mut(&at) {
+            checks.retain(|check| !(check.rule == Rule::Range(wifrange::RangeRule::TableNullSelected)
+                && check.part == 2 && check.site.is_some_and(|site| site.stage == "compute" && site.resource == Some(resource))));
+        }
+    }
+
+    fn table_slot_fallbacks(&mut self) {
+        use wifrange::{RangeRule, selection::Domain};
+        for (&at, checks) in &mut self.checks {
+            let mut unresolved = BTreeMap::new();
+            for check in checks.iter() {
+                let Some(site) = check.site else { continue };
+                if check.rule != Rule::Range(RangeRule::TableSelection) || check.part != 0 {
+                    continue;
+                }
+                let Some(resource) = site.resource else { continue };
+                if site.stage == "compute" && self.table_slots_observed.contains(&(at, resource)) {
+                    continue;
+                }
+                let domain = unresolved.entry((site.stage, resource)).or_insert_with(Domain::default);
+                match check.outcome {
+                    Outcome::Finite { pass_bits: 0, .. } => domain.known(0),
+                    _ => domain.unproved(),
+                }
+            }
+            for ((stage, resource), domain) in unresolved {
+                checks.push(Check {
+                    rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
+                    value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
+                    site: Some(wifrange::Site { stage, resource: Some(resource), row: None }),
+                    range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                });
+            }
+        }
+    }
+
     pub(crate) fn fence(&mut self) {
+        use crate::gpu::native_frame::ring::TableRefusal;
         self.fenced = true;
         let mut shader_probe = std::mem::take(&mut self.shader_probe);
         shader_probe.after_fence(self);
         self.shader_probe = shader_probe;
+        self.table_slot_fallbacks();
+        if !self.table_refusals.is_empty() {
+            // The shader ring carries the queue and sequence but no producer
+            // PC or table binding. Record a command-level fact only.
+            let mut refusals = std::mem::take(&mut self.table_refusals);
+            for (&at, _) in &self.packets {
+                if let Some(entries) = refusals.remove(&(at.queue, at.seq)) {
+                    let checks = self.checks.entry(at).or_default();
+                    use wifrange::RangeRule::{TableIndexRejected, TableNullSelected};
+                    let mut visit = |rule, part, outcome, value| checks.push(Check {
+                        rule: Rule::Range(rule), part, outcome, value, reason: None,
+                        guard: Default::default(), range_guard: None, assumption: None, site: None,
+                        range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                    });
+                    for entry in entries {
+                        match entry {
+                            TableRefusal::Index(index) =>
+                                visit(TableIndexRejected, 0, Outcome::Exact(false), Some(index)),
+                            TableRefusal::Null(index) => {
+                                // table_entry emits the null event only under
+                                // in_range && entry == 0 && active.
+                                visit(TableNullSelected, 0, Outcome::Exact(false), Some(index.into()));
+                                visit(TableIndexRejected, 1, Outcome::Exact(true), Some(index.into()));
+                            }
+                        }
+                    }
+
+                }
+            }
+            for ((queue, seq), _) in refusals {
+                self.events.insert(format!("table_selection_packet_unattributed q{queue} #{seq}"));
+            }
+        }
         for snap in std::mem::take(&mut self.snapshots) {
             let Some(words) = self.transfer.as_ref().and_then(|b| b.words_after_fence(snap.slot)) else {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
@@ -426,8 +655,17 @@ impl Scope {
         self.named(at, rule, part, outcome, value, None);
     }
 
+    #[track_caller]
+    pub(crate) fn predicate_check(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome,
+        value: Option<u64>, predicate: &'static str,
+    ) {
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason: None,
+            guard: Default::default(), range_guard: None, assumption: None, site: None, range_native: Some(NativePredicate::here(predicate)), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new() });
+    }
+
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.checks.entry(at).or_default().push(Check {
+            range_guard: None, assumption: None, site: None, range_native: None,
             rule, part, outcome, value, reason, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
@@ -452,6 +690,7 @@ impl Scope {
         reason: Option<&'static str>, predicate: wifcomp::NativePredicate,
     ) {
         self.checks.entry(at).or_default().push(Check {
+            range_guard: None, assumption: None, site: None, range_native: None,
             image_native: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
@@ -526,6 +765,7 @@ impl Scope {
             Outcome::ZeroDepends
         };
         checks.push(Check {
+            range_guard: None, assumption: None, site: None, range_native: None,
             rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
@@ -578,6 +818,19 @@ impl Scope {
             for words in textures {
                 let selectors = std::array::from_fn(|channel| Some(((words[3] >> (3 * channel)) & 7) as u16));
                 crate::gpu::native_frame::images::what_if_components(self, row.at, selectors);
+            }
+            use crate::gpu::native_frame::bindless;
+            let registration = [
+                (bindless::KIND_UNSUPPORTED, wifrange::RangeRule::RegisterKind),
+                (bindless::BINDING_DIFFERS, wifrange::RangeRule::RegisterKind),
+                (bindless::ARRAY_FULL, wifrange::RangeRule::RegisterAllocation),
+                (bindless::KEY_TABLE_FULL, wifrange::RangeRule::RegisterAllocation),
+                (bindless::WRITE_FAILED, wifrange::RangeRule::RegisterAllocation),
+                (bindless::UNAVAILABLE, wifrange::RangeRule::RegisterAllocation),
+            ];
+            if let Some((reason, rule)) = registration.into_iter().find(|(name, _)| Some(*name) == row.first.as_deref()) {
+                // The canonical outcome gives the refusal, without a binding ID.
+                self.named(row.at, Rule::Range(rule), 0, Outcome::Exact(false), None, Some(reason));
             }
             self.canonical.insert(row.at, (row.verdict, row.first.clone()));
             let blocked = self.residual.entry(row.at).or_default();
@@ -635,10 +888,10 @@ impl Scope {
                 let (id, default_reason, _) = check.rule.metadata_with_draw(&self.draw_rules);
                 let reason = check.reason.unwrap_or(default_reason);
                 let executable = !check.records.is_some_and(wifdraw::RecordSet::not_selected);
-                if executable && reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default()) {
+                if executable && reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default() || check.range_guard.is_some() || check.assumption.is_some()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
-                if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
+                if matches!(check.outcome, Outcome::Residual(_) | Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
@@ -664,6 +917,20 @@ impl Scope {
                         if i != 0 { text.push_str("&&"); }
                         let _ = write!(text, "({guard})");
                     }
+                }
+                if let Some(site) = check.site {
+                    if !site.stage.is_empty() { let _ = write!(text, " stage={}", site.stage); }
+                    if let Some(resource) = site.resource { let _ = write!(text, " slot={resource}"); }
+                    if let Some(row) = site.row { let _ = write!(text, " row={row}"); }
+                }
+                if let Some(predicate) = check.range_native {
+                    let _ = write!(text, " predicate={} predicate_line={}", predicate.name, predicate.source.line());
+                }
+                if let Some(guard) = check.range_guard {
+                    let _ = write!(text, " applicability={guard}");
+                }
+                if let Some(assumption) = check.assumption {
+                    let _ = write!(text, " assumption={assumption}");
                 }
                 if !check.blockers.is_empty() {
                     text.push_str(" blockers=[");
@@ -691,6 +958,13 @@ impl Scope {
             open += 1;
         }
         wifcomp::catalogue_coverage(&self, text);
+        let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
+        let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
+        let count = wifrange::RangeRule::ALL.len() + 1;
+        let _ = writeln!(text, "range_coverage rules={count} visited={} unvisited={}", count - unvisited.len(), unvisited.len());
+        for rule in unvisited {
+            let _ = writeln!(text, "range_unvisited={rule}");
+        }
         for rule in used {
             let (id, _, source) = rule.metadata_with_draw(&self.draw_rules);
             let _ = writeln!(text, "rule={id} source={source:?}");
@@ -790,6 +1064,9 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Tainted { pass, source } => format!("mode=TAINTED source={source} outcome={} sample_only=true coverage=observed_sample reason={reason}", label(pass)),
         Outcome::AssumedSelector { taken, proof, route } => format!("mode=ASSUMED({proof}) selector={route} taken={taken}"),
         Outcome::ImageFenceTainted { pass, specimen } => format!("mode=ASSUMED({specimen}) outcome={} tainted=true sample_only=true reason={reason}", label(pass)),
+        Outcome::TaintedPredicate { pass, source } =>
+            format!("mode=TAINTED outcome={} sample_only=true source={source} reason={reason}", label(pass)),
+        Outcome::TaintedWord(source) => format!("mode=TAINTED outcome=PASS sample_only=true source={source} reason={reason}"),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -799,6 +1076,22 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let result = if min > pass_through { "FAILS-FOR-ALL" } else if max <= pass_through { "PASSES-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={result} domain=u32&(mask={known_mask:#x},value={known_value:#x}) pass_if=word<={pass_through} min={min} max={max} coverage=encoded_domain reason={reason}")
         }
+        Outcome::UnsignedWindow { lo, hi, max } => {
+            let hi = hi.min(max);
+            let result = if lo > hi { "FAILS-FOR-ALL" } else if lo == 0 && hi == max { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=0..={max} pass_if={lo}<=value<={hi} fail_if=value<{lo}|value>{hi} coverage=exact_partition reason={reason}")
+        }
+        Outcome::U32EdgeWindows { low_end, high_start } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=0..={low_end}|{high_start}..=4294967295 fail={}..={} coverage=exact_partition reason={reason}", low_end + 1, high_start - 1),
+        Outcome::PrefixOrMultiple { max, prefix, divisor } => {
+            let passed = prefix.min(max) + max / divisor - prefix.min(max) / divisor;
+            let result = if passed == max { "PASSES-FOR-ALL" } else if passed == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=1..={max} pass_if=value<={prefix}|value%{divisor}=0 fail_if=value>{prefix}&value%{divisor}!=0 coverage=exact_partition reason={reason}")
+        }
+        Outcome::Relation { domain, passes_if } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain={domain:?} pass_if={passes_if:?} fail_if=NOT({passes_if:?}) coverage=exact_partition reason={reason}"),
+        Outcome::DescriptorDomain(domain) =>
+            format!("mode=OVER-VALUES outcome={} {domain} coverage=exact_partition reason={reason}", domain.label()),
         Outcome::Finite { encodings, pass_bits } => {
             let all = bit_set(encodings);
             let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == all { "PASSES-FOR-ALL" } else { "DEPENDS" };
@@ -817,6 +1110,8 @@ fn template_for(result: Outcome, reason: &str) -> String {
 
         Outcome::ImageFenceDomain(domain) => domain.template(reason),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
+        Outcome::RuntimeCall(call) => format!("mode=RUNTIME outcome=AWAITING-CALL call={call} reason={reason}"),
+        Outcome::Residual(cause) => format!("mode=RESIDUAL outcome=UNOBSERVED coverage={cause} reason={reason}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
 }
@@ -834,6 +1129,16 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Interval { pass_through } if pass_through != u32::MAX => Some(4),
         Outcome::MaskedInterval { pass_through, known_mask, known_value } if known_value | !known_mask > pass_through =>
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
+        Outcome::UnsignedWindow { lo, hi, max } if lo > hi.min(max) => Some(if conditional { 2 } else { 1 }),
+        Outcome::UnsignedWindow { lo, hi, max } if lo != 0 || hi < max => Some(4),
+        Outcome::U32EdgeWindows { .. } | Outcome::Relation { .. } => Some(4),
+        Outcome::DescriptorDomain(domain) => match domain.label() {
+            "FAILS-FOR-ALL" => Some(if conditional { 2 } else { 1 }),
+            "DEPENDS" => Some(4),
+            _ => None,
+        },
+        Outcome::PrefixOrMultiple { max, prefix, divisor }
+            if max - prefix.min(max) != max / divisor - prefix.min(max) / divisor => Some(4),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
@@ -846,7 +1151,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::ImageFenceDomain(domain) if domain.depends() => Some(4),
         Outcome::ImageFenceDomain(domain) if domain.fails_for_all() => Some(2),
         Outcome::ImageFenceTainted { pass: false, .. } => Some(8),
-        Outcome::Unresolved(_) => Some(8),
+        Outcome::TaintedPredicate { pass: false, .. } | Outcome::RuntimeCall(_) | Outcome::Residual(_) | Outcome::Unresolved(_) => Some(8),
         _ => None,
     }
 }

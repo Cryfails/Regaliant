@@ -18,6 +18,7 @@
 //! registry (the game's own object registrations, in the HLE port) and the guest's memory through
 //! `Host`.
 
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
 use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 #[cfg(feature = "loop-watchdog")]
 use crate::gpu::native_frame::hostlife::vk_lost;
@@ -2071,8 +2072,28 @@ pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option
 }
 /// Size of a validated V# in the layout the selected translation implements.
 pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> Result<Option<u64>, &'static str> {
+    buffer_range_watched(v, res, addressed, wave64, ())
+}
+
+fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
+    let swizzled = || super::fmtbuf::swizzled(v);
+    if watch.enabled() {
+        if res.scalar {
+            watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
+        } else {
+            let extent = super::ranges::vector_access(res);
+            watch.route(R::VectorReach, extent.is_some(), "finite_shader_access");
+            let len = super::ranges::linear_bytes(v, extent);
+            if !swizzled() {
+                watch.exact(R::LinearReach, len.is_some(), len);
+            }
+        }
+        if swizzled() {
+            watch.exact(R::BufferAddressed, addressed, None);
+        }
+    }
     super::fmtbuf::v_sharp_fields(v)?;
-    if !super::fmtbuf::swizzled(v) {
+    if !swizzled() {
         return Ok(buffer_bytes(v, res));
     }
     if !addressed {
@@ -2081,7 +2102,9 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
     if res.scalar {
         return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
     }
-    super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 })
+    let result = super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 });
+    watch.result(R::BufferRange, &result);
+    result
 }
 
 fn buffer_range_with<const WHAT_IF: bool>(
@@ -2571,7 +2594,7 @@ pub(super) fn table_can_be_empty(reason: &'static str) -> bool {
 }
 
 pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
-    guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64, counts: &mut S,
 ) -> Result<TableSource<S::Proof>, Why> {
     let result = prove_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
@@ -2583,25 +2606,41 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
 
 impl<P> TableSource<P> {
     pub(super) fn include_backing(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize) {
+        self.include_backing_with(fold, plan, index, ());
+    }
+
+    pub(super) fn include_backing_with(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize, watch: impl Watch) {
         for &(_, backing, bias) in plan.table_backings.iter().filter(|row| row.0 == index) {
-            if let Some(delta) = bias.checked_add(self.residue) {
-                fold.include(backing, delta, self.entries);
+            let delta = bias.checked_add(self.residue);
+            if watch.enabled() {
+                watch.record(R::TableBackingBias, 0, RangeOutcome::Exact(delta.is_some()), Some(u64::from(bias)), None);
+            }
+            if let Some(delta) = delta {
+                fold.include_with(backing, delta, self.entries, watch);
+                watch.route(R::TableBackingView, self.resource.is_some(), "independent_backing_declaration");
                 if let Some(view) = self.resource {
-                    fold.declare(backing, self.base, u64::from(delta), view);
+                    fold.declare_with(backing, self.base, u64::from(delta), view, watch);
                 }
             } else {
-                fold.include(backing, bias, u64::MAX);
+                fold.include_with(backing, bias, u64::MAX, watch);
             }
         }
     }
 }
 
 fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
-    guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64,
 ) -> Result<TableSource<S::Proof>, Why> {
     let res = &plan.resources[index];
+    let watch = guest.watch;
     let ptr_form = res.dwords.len() == 2;
+    let grid = || res.table.and_then(|pc| plan.table_grids.get(&pc)).copied();
+    if watch.enabled() {
+        watch.exact(R::TableForm, matches!(res.dwords.len(), 2 | 4), Some(res.dwords.len() as u64));
+        watch.exact(R::TableWritten, !res.written, None);
+        watch.exact(R::TableGrid, grid().is_some(), grid().map(u64::from));
+    }
     let lax_before = guest.lax.map(|l| l.borrow().len());
     let (addr, bias, descriptor) = if ptr_form {
         let (addr, bias) = bindings.pointer(guest, &res.dwords, user, code_base)?;
@@ -2619,29 +2658,56 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         return Err(Why::new(refusal::IMAGE_TABLE_EXTENT));
     };
     let base = match &addr {
-        Addr::Known(a) => a.checked_add(bias).filter(|&base| base < super::ranges::GUEST_END).map(|base| base & !3)
-            .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, *a))?,
+        Addr::Known(a) => {
+            let base = a.checked_add(bias).filter(|&base| base < super::ranges::GUEST_END).map(|base| base & !3);
+            watch.exact(R::TablePointer, base.is_some(), Some(*a));
+            base.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, *a))?
+        }
         Addr::Gpu(c) => c.base,
     };
     if res.written {
         let name = if matches!(addr, Addr::Gpu(_)) { refusal::DESC_GPU_WRITTEN_TABLE_STORE } else { refusal::IMAGE_TABLE_WRITTEN };
         return Err(Why::at(name, base));
     }
-    if lax_before != guest.lax.map(|l| l.borrow().len()) {
+    let untouched = lax_before == guest.lax.map(|l| l.borrow().len());
+    watch.exact(R::TableUntainted, untouched, Some(base));
+    if !untouched {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
     let resource = (ptr_form && matches!(addr, Addr::Known(_)))
         .then(|| bindings.target(guest, &res.dwords, user, code_base, base)).flatten();
     let declared = descriptor.map(|r| r.len).or_else(|| resource.and_then(|r| r.remaining(base)));
     let shader = res.proven_extent.map(u64::from);
+    if watch.enabled() {
+        watch.exact(R::TableExtent, declared.is_some() || shader.is_some(), declared.or(shader));
+        let eligible = declared.is_none_or(|len| len >= 32);
+        if let Some(len) = declared {
+            watch.exact(R::TableNonempty, eligible, Some(len));
+        }
+        if let Some(residue) = grid() {
+            if let Some(len) = declared {
+                let rest = len.saturating_sub(u64::from(residue));
+                if ptr_form && let Some(reach) = shader {
+                    watch.exact(R::TableFits, reach <= rest, Some(reach));
+                }
+            }
+        }
+    }
     if declared.is_none() && shader.is_none() {
+        if watch.enabled() {
+            observe_table_source_domain(None, watch);
+        }
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
     if declared.is_some_and(|len| len < 32) {
         return Err(Why::at(refusal::IMAGE_TABLE_EMPTY, base));
     }
-    let residue = res.table.and_then(|pc| plan.table_grids.get(&pc)).copied()
-        .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_GRID, base))?;
+    let residue = grid().ok_or_else(|| {
+        if watch.enabled() {
+            observe_table_source_domain(None, watch);
+        }
+        Why::at(refusal::IMAGE_TABLE_GRID, base)
+    })?;
     let base = if matches!(addr, Addr::Known(_)) {
         base + u64::from(residue)
     } else {
@@ -2659,57 +2725,262 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         None => shader.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?,
     };
     if matches!(addr, Addr::Known(_)) {
+        if watch.enabled() {
+            super::ranges::observe_guest_range(Some(base), Some(bytes), watch);
+        }
         super::ranges::guest_range(base, bytes).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
-    let entries = table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?;
+    let entries = table_entries(ptr_form, false, Some(bytes));
+    if watch.enabled() {
+        observe_table_source_domain(Some(bytes / 32), watch);
+    }
+    let entries = entries.map_err(|name| Why::at(name, base))?;
     let proof = S::proof(|| match (declared, ptr_form) {
         (Some(_), false) => TableProof::Descriptor,
         (Some(_), true) => TableProof::Resource,
         (None, _) => TableProof::Shader,
     });
+    watch.exact(R::TableProof, true, Some(entries));
     Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource })
 }
 
-pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestReader<'_, OBSERVE>, source: TableSource<P>, strict: bool) -> Result<TableRead, Why> {
+fn table_chain_word(chain: &super::resolve::Chain, offset: u64, watch: impl Watch) -> Result<Src, Why> {
+    let depth = chain.ops.len() < rdna::kernels::RESOLVE_MAX_OPS;
+    watch.exact(R::TableChain, depth, Some(chain.ops.len() as u64));
+    if watch.enabled() {
+        watch.exact(R::TableOffset, u32::try_from(offset).is_ok(), Some(offset));
+    }
+    let refuse = || Why::at(super::resolve::refusal::REFUSED, chain.base);
+    if !depth {
+        return Err(refuse());
+    }
+    let mut chain = chain.clone();
+    chain.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(offset).map_err(|_| refuse())?));
+    Ok(Src::Chain(chain))
+}
+
+fn observe_table_source_domain(entry_count: Option<u64>, watch: impl Watch) {
+    // RDNA2 ISA Table 45: an image row is a 256-bit T#. table_entries
+    // floors the remaining byte count to whole 32-byte rows first.
+    let max = u64::from(tr::IMAGE_TABLE_MAX);
+    if let Some(entries) = entry_count {
+        watch.exact(R::TableNonempty, entries != 0, Some(entries));
+        watch.exact(R::TableCapacity, entries <= max, Some(entries));
+    } else {
+        watch.record(R::TableNonempty, 0, RangeOutcome::UnsignedWindow { lo: 32, hi: u64::MAX, max: u64::MAX }, None, None);
+        watch.record(R::TableCapacity, 0, RangeOutcome::UnsignedWindow { lo: 0, hi: 32 * (max + 1) - 1, max: u64::MAX }, None, None);
+    }
+}
+
+fn observe_table_row_shape(words: &[Option<u32>; 8], first: Option<ImageDim>, desired: Option<ResSpec>, watch: impl Watch) {
+    let ty = words[3].map(|word| word >> 28);
+    let layers = words[4].map(|word| (word & 0x1fff) + 1);
+    let format = words[1].map(|word| ((word >> 20) & 0x1ff) as u16);
+    // Table 45 TYPE, and the translator's only layer-dependent branch:
+    // ImageDim::from_type distinguishes cube from cube array at six faces.
+    // Choose exactly one domain per known field; number class is independent.
+    let shape = |ty, array| ImageDim::from_type(ty, if array { 7 } else { 6 });
+    let dim_pass = |ty, array| shape(ty, array).is_some_and(|dim| first.is_none_or(|first| dim == first));
+    let known_shape = ty.zip(layers.map(|layers| layers > 6).or_else(|| ty.filter(|ty| *ty != 11).map(|_| false)));
+    if let Some((ty, array)) = known_shape {
+        watch.exact(R::TableRowDim, dim_pass(ty, array), Some(u64::from(ty)));
+    } else {
+        for (part, array) in [(0, false), (1, true)] {
+            if layers.is_some_and(|layers| (layers > 6) != array) { continue; }
+            let (encodings, bits, value) = if let Some(ty) = ty {
+                (1, u64::from(dim_pass(ty, array)), Some(u64::from(ty)))
+            } else {
+                let bits = (0..16).filter(|&ty| dim_pass(ty, array)).fold(0, |mask, ty| mask | (1 << ty));
+                (16, bits, None)
+            };
+            watch.record(R::TableRowDim, part, RangeOutcome::Finite { encodings, pass_bits: bits }, value,
+                Some(if array { "depth_above_six" } else { "depth_at_most_six" }));
+        }
+    }
+    let Some(desired) = desired else {
+        watch.unknown(R::TableRowSpec, "table_store_slot_unproved");
+        return;
+    };
+    let class_match = |dim, format| image_num_class(format).is_ok_and(|class| {
+        spec_fits(desired, ResSpec::Image { dim, class, depth: false })
+    });
+    if let Some(((ty, array), format)) = known_shape.zip(format) {
+        let pass = shape(ty, array).is_some_and(|dim| class_match(dim, format));
+        watch.exact(R::TableRowSpec, pass, Some(u64::from(format)));
+        return;
+    }
+    // The compatibility guard is a conjunction of dimension and number
+    // class. Project each independently so a missing word does not multiply
+    // work or erase the known sibling.
+    let Some((have_dim, have_class)) = (match desired {
+        ResSpec::Image { dim, class, .. } => Some((dim, class)),
+        _ => None,
+    }) else {
+        watch.record(R::TableRowSpec, 0, RangeOutcome::Finite { encodings: 1, pass_bits: 0 }, None, None);
+        return;
+    };
+    for type_code in ty.map_or(0..16, |ty| ty..ty + 1) {
+        for (array, depth) in [(false, 6), (true, 7)] {
+            if (type_code != 11 && array) || (type_code == 11 && layers.is_some_and(|layers| (layers > 6) != array)) { continue; }
+            let dim = ImageDim::from_type(type_code, depth);
+            let pass = dim.is_some_and(|dim| dim == have_dim || (dim == ImageDim::Cube && have_dim == ImageDim::CubeArray));
+            let part = 1 + u8::from(array);
+            watch.record(R::TableRowSpec, part, RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(pass) },
+                Some(u64::from(type_code)), Some("table_spec_dimension"));
+        }
+    }
+    let class_pass = |class| have_class == NumClass::Any || have_class == class;
+    if let Some(format) = format {
+        watch.exact(R::TableRowSpec, image_num_class(format).is_ok_and(class_pass), Some(u64::from(format)));
+    } else {
+        static CLASSES: std::sync::OnceLock<[[u64; 8]; 4]> = std::sync::OnceLock::new();
+        let classes = CLASSES.get_or_init(|| {
+            let mut classes = [[0; 8]; 4];
+            for format in 0..512u16 {
+                if let Ok(class) = image_num_class(format) {
+                    let block = usize::from(format / 64);
+                    let bit = 1u64 << (format % 64);
+                    classes[class.code() as usize][block] |= bit;
+                    classes[3][block] |= bit;
+                }
+            }
+            classes
+        });
+        let class = if have_class == NumClass::Any { 3 } else { have_class.code() as usize };
+        for (block, pass_bits) in classes[class].into_iter().enumerate() {
+            watch.record(R::TableRowSpec, 3 + block as u8, RangeOutcome::Finite { encodings: 64, pass_bits },
+                Some((block * 64) as u64), Some("table_spec_numeric_class"));
+        }
+    }
+}
+
+fn observe_table_format_domain(watch: impl Watch) {
+    if let Some(blocks) = super::images::vkformat::what_if_format_blocks() {
+        for (block, pass_bits) in blocks.into_iter().enumerate() {
+            watch.record(R::TableRowFormat, block as u8, RangeOutcome::Finite { encodings: 64, pass_bits },
+                Some((64 * block) as u64), None);
+        }
+    } else {
+        watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved");
+    }
+}
+
+fn observe_device_table_format(word: Option<u32>, watch: impl Watch) {
+    let Some(format) = word.map(|w| ((w >> 20) & 0x1ff) as u16) else {
+        observe_table_format_domain(watch);
+        return;
+    };
+    match super::images::vkformat::what_if_resolve(format) {
+        Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(format))),
+        Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
+        Err(name) => watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(format)), Some(name)),
+    }
+}
+
+pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool) -> Result<TableRead, Why> {
+    read_table_with_spec(guest, source, strict, None)
+}
+
+fn read_table_with_spec<const OBSERVE: bool, P>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
+) -> Result<TableRead, Why> {
+    use super::issue::allwhy::what_if::wifrange::selection;
+    let watch = guest.watch;
     let TableSource { addr, bias, base, entries: n, .. } = source;
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
-    super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
+    let observed_gate = if watch.enabled() {
+        let gate = super::bindless::observe_table_gate(n, watch);
+        selection::index_domain(n, watch);
+        gate.and_then(Result::err)
+    } else {
+        super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
+        None
+    };
     let on_device = match &addr {
         Addr::Gpu(_) => true,
         Addr::Known(_) => guest.gpu_written(base, 32 * n),
     };
+    watch.route(R::TableDevice, on_device, "device_table_read");
     if on_device {
         let mut entries = Vec::with_capacity(n as usize);
+        let mut first_error = observed_gate.map(|name| Why::at(name, base));
         for k in 0..n {
+            watch.row(k);
             let mut words: Vec<Src> = Vec::with_capacity(8);
+            let mut known = [None; 8];
             for j in 0..8u64 {
                 let off = bias + 32 * k + 4 * j;
-                words.push(match &addr {
-                    Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j)?,
-                    Addr::Gpu(c) => {
-                        if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
-                            return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
+                let result = match &addr {
+                    Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j),
+                    Addr::Gpu(chain) => table_chain_word(chain, off, watch),
+                };
+                if watch.enabled() {
+                    let (outcome, value, reason) = match &result {
+                        Ok(Src::Known(word)) => {
+                            known[j as usize] = Some(*word);
+                            (RangeOutcome::Exact(true), Some(u64::from(*word)), None)
                         }
-                        let mut c = c.clone();
-                        c.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(off).map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
-                        Src::Chain(c)
-                    }
-                });
+                        Ok(Src::Chain(chain)) => {
+                            watch.unknown_payload(R::TableWord, j as u8, Some(chain.base));
+                            // Chain construction has succeeded. The payload is
+                            // available only to the ordered device reader.
+                            (RangeOutcome::Assumed { pass: true, proof: "device_resolver_reads_dword" }, Some(chain.base), None)
+                        }
+                        Err(why) => (RangeOutcome::Exact(false), why.addr, Some(why.verdict)),
+                    };
+                    watch.record(R::TableWord, j as u8, outcome, value, reason);
+                }
+                match result {
+                    Ok(word) => words.push(word),
+                    Err(why) if watch.enabled() => { first_error.get_or_insert(why); }
+                    Err(why) => return Err(why),
+                }
             }
-            entries.push(<[Src; 8]>::try_from(words).expect("eight words"));
+            if watch.enabled() {
+                super::images::observe_texture_fields_in(known, None, false, None, watch);
+                observe_table_row_shape(&known, None, spec, watch);
+                observe_device_table_format(known[1], watch);
+                watch.assumed(R::TableRow, 0, words.len() == 8, "device_resolver_reads_dwords", Some(k), None);
+                let null = known[0] == Some(0) && known[1].is_some_and(|w| w & 0xff == 0);
+                if null {
+                    watch.assumed(R::TableRowUsable, 0, false, "device_resolver_reads_dwords", Some(k), Some("image_table_entry"));
+                    selection::slot(k, selection::Slot::Null, watch);
+                } else {
+                    watch.unknown(R::TableRowUsable, "table_row_requires_ordered_words_or_joint_field_coverage");
+                    selection::slot(k, selection::Slot::Unknown, watch);
+                }
+            }
+            if let Ok(row) = <[Src; 8]>::try_from(words) {
+                entries.push(row);
+            }
+        }
+        if let Some(why) = first_error {
+            return Err(why);
         }
         return Ok(TableRead::Device(entries));
     }
     let mut entries = Vec::with_capacity(n as usize);
     let mut unread = Vec::new();
     let mut first: Option<ImageDim> = None;
+    let mut first_error = observed_gate.map(|name| Why::at(name, base));
     for k in 0..n {
+        watch.row(k);
         let a = base + 32 * k;
         let mut d = [0u32; 8];
+        let mut known = [None; 8];
         let mut why: Option<&'static str> = None;
         for (j, dw) in d.iter_mut().enumerate() {
-            match guest.word(a + 4 * j as u64) {
-                Ok(v) => *dw = v,
+            let result = guest.word(a + 4 * j as u64);
+            guest.word_result(R::TableWord, j as u8, &result);
+            match result {
+                Ok(v) => {
+                    *dw = v;
+                    if watch.enabled() { known[j] = Some(v); }
+                }
+                Err(e) if watch.enabled() => {
+                    why.get_or_insert(e.verdict);
+                    if strict || e.verdict == refusal::DESC_NOT_PROVEN { first_error.get_or_insert(e); }
+                }
                 Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
@@ -2719,17 +2990,57 @@ pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestRead
         }
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
+        if watch.enabled() {
+            super::images::observe_texture_fields_in(known, None, false, None, watch);
+            watch.exact(R::TableRow, why.is_none(), Some(k));
+            observe_table_row_shape(&known, first, spec, watch);
+        }
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
         // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
+        let observed_format = watch.enabled().then(|| known[1].map(|_| super::images::vkformat::what_if_resolve(t.format))).flatten();
+        if let Some(result) = &observed_format {
+            match result {
+                Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(t.format))),
+                Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
+                Err(name) => watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(t.format)), Some(name)),
+            }
+        } else if watch.enabled() {
+            observe_table_format_domain(watch);
+        }
         let usable = why.is_none() && t.base != 0 && (if OBSERVE {
-            match super::images::vkformat::observe_resolve(t.format) {
+            match observed_format.unwrap_or_else(|| super::images::vkformat::observe_resolve(t.format)) {
                 Ok(Some(_)) => true,
+                Ok(None) if watch.enabled() => {
+                    first_error.get_or_insert_with(|| Why::at("unknown:image_table_format:device_offer", a));
+                    false
+                }
                 Ok(None) => return Err(Why::at("unknown:image_table_format:device_offer", a)),
                 Err(_) => false,
             }
         } else {
             super::images::vkformat::resolve(t.format).is_ok()
         }) && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        if watch.enabled() {
+            let incomplete = why.is_some() || matches!(observed_format, Some(Ok(None)));
+            if incomplete {
+                watch.unknown(R::TableRowUsable, "table_row_inputs_unproved");
+            } else {
+                watch.exact(R::TableRowUsable, usable, Some(k));
+            }
+            let wrong_spec = why.is_none() && spec.is_some_and(|want| {
+                !image_spec(&t).is_ok_and(|have| spec_fits(want, have))
+            });
+            let slot = if wrong_spec {
+                selection::Slot::Null
+            } else if incomplete {
+                selection::Slot::Unknown
+            } else if usable {
+                selection::Slot::Candidate
+            } else {
+                selection::Slot::Null
+            };
+            selection::slot(k, slot, watch);
+        }
         if usable && first.is_none() {
             first = dim;
         }
@@ -2738,7 +3049,48 @@ pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestRead
         }
         entries.push(usable.then_some(t));
     }
+    if let Some(error) = first_error { return Err(error); }
     Ok(TableRead::Cpu(entries, unread))
+}
+
+#[cfg(test)]
+pub(super) fn witness_checks(watch: impl Watch) {
+    use rdna::analysis::{Plan, Prov, Resource};
+    use super::{issue::{allwhy::what_if::wifrange::witnesses::{Memory, WORDS}, arena::RangeSet}, ranges::RecordedBindings};
+    let regs = [WORDS as u32, 0, 96, 3 << 28];
+    let base = WORDS;
+    let mut memory = Memory::new();
+    memory.put(base, &[1, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+    memory.put(base + 32, &[2, 511 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+    memory.put(base + 64, &[3, 48 << 20, 0, 10 << 28, 0, 0, 0, 0]);
+    let stale = RangeSet::default();
+    let guest = super::guest::GuestReader::<true, _> { arena: &memory, stale: &stale, unrun: None, blanket: false,
+        log: None, sub: None, lax: None, watch };
+    let table = Resource { kind: ResKind::ImageTable, dwords: (0..4).map(Prov::User).collect(), scalar: true,
+        read: true, written: false, formatted: false, atomic: false, table: Some(16), extent: None,
+        proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0 };
+    for (use_grid, written, bytes) in [(true, false, 96), (false, false, 96), (true, true, 96), (true, false, 31), (true, false, u32::MAX)] {
+        let mut plan = Plan { resources: vec![Resource { written, ..table.clone() }], ..Default::default() };
+        if use_grid { plan.table_grids.insert(16, 0); }
+        let bindings = RecordedBindings::new(&plan);
+        let source = table_source(&guest, &plan, 0, &bindings, &[regs[0], regs[1], bytes, regs[3]], 0, &mut ());
+        assert_eq!(source.is_ok(), use_grid && !written && bytes == 96);
+        if let Ok(source) = source {
+            let spec = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+            let read = read_table_with_spec(&guest, source, true, Some(spec)).unwrap();
+            let TableRead::Cpu(entries, _) = read else { panic!("CPU table") };
+            assert_eq!(entries.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true, false, false]);
+        }
+    }
+    let mut stale = RangeSet::default();
+    stale.add(base + 28, base + 32);
+    let device = super::guest::GuestReader::<true, _> { stale: &stale, ..guest };
+    let table = TableSource { addr: Addr::Known(base), base, bias: 0, entries: 3, proof: (), resource: None, residue: 0 };
+    assert!(matches!(read_table(&device, table, false), Ok(TableRead::Device(_))));
+    for (ops, offset, pass) in [(0, 7, true), (0, u64::from(u32::MAX) + 1, false), (rdna::kernels::RESOLVE_MAX_OPS, 0, false)] {
+        let chain = super::resolve::Chain { base, ops: vec![super::resolve::Op::Deref32(0); ops] };
+        assert_eq!(table_chain_word(&chain, offset, watch).is_ok(), pass);
+    }
 }
 
 /// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
@@ -3189,15 +3541,35 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
-        self.place_with::<false>(arena, range, storage, None)
+        self.place_with::<false>(arena, range, storage, None, ())
     }
 
     fn place_with<const WHAT_IF: bool>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch,
     ) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
+        if watch.enabled() {
+            super::ranges::observe_guest_range(Some(base), Some(len), watch);
+            if len == 0 {
+                watch.exact(R::ResourceNull, !storage || self.gpu.null_storage(), Some(base));
+            } else {
+                let storage_fits = !storage || len <= self.gpu.max_range();
+                let shader_fits = u32::try_from(len).is_ok();
+                watch.exact(R::ResourceStorageLength, storage_fits, Some(len));
+                watch.exact(R::ResourceShaderLength, shader_fits, Some(len));
+                if !(storage_fits && shader_fits) && super::ranges::guest_range(base, len).is_ok() {
+                    watch.under_proof("resource_size_limits_allow_placement", || {
+                        let placed = arena.locate(range);
+                        watch.result(R::ResourcePlace, &placed);
+                        if storage && let Ok(buf) = placed {
+                            let _ = super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+                        }
+                    });
+                }
+            }
+        }
         super::ranges::guest_range(base, len).map_err(|name| Why::at(name, base))?;
         if len == 0 {
             if storage && !self.gpu.null_storage() {
@@ -3220,10 +3592,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             trace.native(ShadowCheck::BufferPlace, resource, 1, ShadowOutcome::Selector { taken, route },
                 located.as_ref().err().copied());
         }
+        watch.result(R::ResourcePlace, &located);
         let buf = located.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
-            super::ranges::storage_window(buf.offset, len, self.gpu.storage_align().max(4), max)
+            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, watch)
                 .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?
         } else {
             (buf.offset, len, 0)
@@ -3266,7 +3639,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let plan = &analysed.plan;
         let lax = allow_lax.then_some(&self.lax);
-        let guest = super::guest::GuestReader::<OBSERVE> { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
+        let guest = super::guest::GuestReader::<OBSERVE> { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax, watch: () };
         let bindings = super::ranges::RecordedBindings::new(plan);
         let mut addresses = false;
         let specs = plan.resources.iter().enumerate().map(|(i, res)| {
@@ -3572,7 +3945,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
-        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, watch: () };
 
         // Prove all table bounds before placing its bindings or recording the dispatch.
         let mut table_sources = Vec::new();
@@ -3822,7 +4195,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         Err(name) => return Err(Why::at(name, base)),
                     };
                     let placed = self.place_with::<WHAT_IF>(cx.io.arena, GuestRange { base, len }, !addressed,
-                        (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64)))?;
+                        (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64)), ())?;
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -4761,6 +5134,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         let clean = !cx.unrun.tainted_now() && !device_ranged;
+        if ALL_WHY {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            if evidence.observe_table_slots && bindless && clean && jobs.is_empty() {
+                use super::issue::allwhy::what_if::wifrange::{selection, table_probe};
+                for b in &bound {
+                    let Bound::Table { res, .. } = b else { continue };
+                    let layout = TableLayout::of(plan, &pairs, *res);
+                    let extent = TableExtent::read(&block, layout.bind);
+                    let row = layout.entries(extent);
+                    let mut domain = selection::Domain::default();
+                    for index in 0..extent.len {
+                        domain.known(block[row.at(index)]);
+                    }
+                    evidence.table_slot_domains.push((*res, domain.outcome()));
+                    if evidence.table_probe.is_some() { continue; }
+                    let Some(table_spec) = slots.res.iter().find(|slot| slot.res as usize == *res).map(|slot| slot.spec) else { continue };
+                    evidence.table_probe = Some(if !evidence.want_table_probe {
+                        Err("probe_table_frame_budget")
+                    } else if !whole_groups || !direct || (0..user_sgprs).any(|i| !regs.proven(Space::Sh, REG_USER_DATA + i)) {
+                        Err("probe_table_launch_or_sgprs_unproved")
+                    } else {
+                        table_probe::Job::capture(cx.io.arena, code_base, program, plan, [prog.rsrc1, prog.rsrc2],
+                            wave64, local, groups, &block, table_spec)
+                    });
+                }
+            }
+        }
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b {
                 let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
@@ -4827,7 +5227,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
         // the destination GPU-written.
         if let Ok(shape) = &analysed.copy {
-            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             // The first word the walk would not hold, with why: a refusal names it.
             let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
             let word = |a: u64| {
@@ -4896,7 +5296,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let mut stores: Vec<Store> = Vec::new();
         {
-            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             let bindings = super::ranges::RecordedBindings::new(plan);
             for res in plan.resources.iter().filter(|r| r.written) {
                 if res.kind == ResKind::Global {
@@ -5069,6 +5469,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
 
     fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, shadow: &mut ShadowScope) -> Verdict {
         self.dispatch_with::<true, true>(at, d, program, regs, cx, Some(evidence), Some(shadow))
+    }
+
+    fn what_if_binding_ranges(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, capture: &allwhy::what_if::wifrange::Capture<'_>) {
+        self.binding_ranges_for_dispatch(at, d, program, regs, cx, capture);
     }
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
@@ -5526,9 +5930,7 @@ impl CsGpu for VkGpu {
         let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
         // A texel buffer view has the usage of its buffer unless it names its own (VK_KHR_maintenance5), and the arena's buffers have
         // both texel usages: without maintenance5 the format must serve both (VUID-VkBufferViewCreateInfo-format-08779, see `bindless::texel`).
-        let both = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
-        let features = if !c.maintenance5 && features.intersects(both) { features | both } else { features };
-        p.buffer_features.contains(features)
+        p.buffer_features.contains(super::bindless::texel_features_for(c.maintenance5, features))
     }
 }
 
@@ -5601,7 +6003,7 @@ fn take_image(
 /// read, which leaves the sampler unresolved and the whole view).
 /// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of an image resource of the program, from its fetches and the S# words
 /// the dispatch reads (`images::degamma_of_fetches`; the words are known when every dword of the sampler resource is a proven value).
-fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
+pub(super) fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
     let Some(fetches) = fetches else { return (false, false) };
     super::images::degamma_of_fetches(fetches, |j| {
         let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;

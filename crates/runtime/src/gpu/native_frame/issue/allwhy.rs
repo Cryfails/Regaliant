@@ -433,6 +433,10 @@ pub(crate) struct Evidence {
     emitted_attachments: BTreeSet<Hole>,
     names: Option<Names>,
     writes: Option<Writes>,
+    pub(in crate::gpu::native_frame) observe_table_slots: bool,
+    pub(in crate::gpu::native_frame) want_table_probe: bool,
+    pub(in crate::gpu::native_frame) table_slot_domains: Vec<(usize, what_if::Outcome)>,
+    pub(in crate::gpu::native_frame) table_probe: Option<Result<what_if::wifrange::table_probe::Job, &'static str>>,
 }
 
 impl Evidence {

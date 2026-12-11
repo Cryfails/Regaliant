@@ -951,6 +951,10 @@ pub trait Stages {
 
     fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
     fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
+    fn observe_binding_ranges(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, capture: &allwhy::what_if::wifrange::Capture<'_>) {
+        use allwhy::what_if::wifrange::{RangeRule, Watch};
+        capture.unknown(RangeRule::ResourcePlan, "stage_binding_visitor_unavailable");
+    }
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
@@ -4614,7 +4618,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // Not `blanket`: an unknown writer would block every word, and the cause named here is the draw's own (the
             // unknown only grows within a frame, so every reader is gated while it is above zero anyway). Words a
             // skipped command may have written, or the GPU wrote, are refused by name.
-            let guest = super::guest::Guest { arena: cx.io.arena, stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let guest = super::guest::Guest { arena: cx.io.arena, stale: &Default::default(), unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             for s in &stores {
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
@@ -7624,6 +7628,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
         let mut visit = DrawVisit { at: *at, scope };
         self.what_if_prefix(c, cx, &mut visit);
         self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit))
+    }
+
+    fn what_if_binding_ranges(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, capture: &allwhy::what_if::wifrange::Capture<'_>) {
+        use allwhy::what_if::{Outcome, wifrange::{RangeRule, Watch}};
+        if c.regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
+            capture.record(RangeRule::ResourcePlan, 0, Outcome::NotApplicable("fixed_color_resolve"), None, None);
+            return;
+        }
+        if c.opcode == op::DRAW_INDEX_AUTO && c.payload.first() == Some(&0) {
+            capture.record(RangeRule::ResourcePlan, 0, Outcome::NotApplicable("draw_auto_zero_vertices"), None, None);
+            return;
+        }
+        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
+        capture.set_context("draw_reaches_geometry_stage_binding");
+        self.stages.observe_binding_ranges(c.regs, &mem, cx.unrun.book(), capture);
     }
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {

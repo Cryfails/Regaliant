@@ -70,7 +70,11 @@ pub mod name {
 
 /// Whether w4 bit 13 of these T# words is PITCH_MSB: a linear (w3 bits 24:20 = 0) 2D (w3 bits 31:28 = 9) T#.
 pub(super) fn reads_pitch_msb(words: &[u32; 8]) -> bool {
-    (words[3] >> 20) & 0x1f == 0 && words[3] >> 28 == 9
+    reads_pitch_msb_word(words[3])
+}
+
+pub(super) fn reads_pitch_msb_word(word3: u32) -> bool {
+    (word3 >> 20) & 0x1f == 0 && word3 >> 28 == 9
 }
 
 /// The row pitch in elements of a linear 2D T# (see the module text), or None where this rule gives none (not a linear 2D T#, or a
@@ -79,18 +83,22 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
     if t.sw_mode != 0 || t.ty != 9 {
         return Ok(None);
     }
-    let Ok((elem_log2, block)) = detile::format_elem(t.format) else {
+    linear_pitch_fields(t.format, t.width, t.raw[4])
+}
+
+pub(super) fn linear_pitch_fields(format: u16, width: u32, word4: u32) -> Result<Option<u32>, &'static str> {
+    let Ok((elem_log2, block)) = detile::format_elem(format) else {
         return Ok(None);
     };
-    let code = t.raw[4] & (DEPTH_MASK | PITCH_MSB);
+    let code = word4 & (DEPTH_MASK | PITCH_MSB);
     if block {
-        let blocks_wide = t.width.div_ceil(BLOCK_TEXELS);
+        let blocks_wide = width.div_ceil(BLOCK_TEXELS);
         if code == 0 {
             return Ok(Some(blocks_wide.next_multiple_of(ALIGN_BYTES >> elem_log2)));
         }
         let texels = code + 1;
         // Below the width: the layout names it (`detile_linear_pitch_short`; texels / 4 is then below the width in blocks).
-        if texels < t.width {
+        if texels < width {
             return Ok(Some(texels / BLOCK_TEXELS));
         }
         let blocks = texels / BLOCK_TEXELS;
@@ -100,14 +108,66 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
         return Ok(Some(blocks));
     }
     if code == 0 {
-        return Ok(Some(t.width.next_multiple_of(ALIGN_BYTES >> elem_log2)));
+        return Ok(Some(width.next_multiple_of(ALIGN_BYTES >> elem_log2)));
     }
     let pitch = code + 1;
     // Below the width: the layout names it (`detile_linear_pitch_short`).
-    if pitch >= t.width && (u64::from(pitch) << elem_log2) % u64::from(ALIGN_BYTES) != 0 {
+    if pitch >= width && (u64::from(pitch) << elem_log2) % u64::from(ALIGN_BYTES) != 0 {
         return Err(name::UNALIGNED);
     }
     Ok(Some(pitch))
+}
+
+/// The first pitch guard's exact partition. Ordinary layout checks a pitch
+/// below width separately. The field's zero code picks natural pitch.
+pub(super) fn what_if_pitch(format: u16, width: Option<u32>, word4: Option<u32>) -> super::super::issue::allwhy::what_if::Outcome {
+    use super::super::issue::allwhy::what_if::Outcome as O;
+    const MAX_WIDTH: u32 = 1 << 14;
+    let Some(divisor) = pitch_divisor(format) else {
+        return O::NotApplicable("texture_format_has_no_linear_pitch");
+    };
+    match (width, word4) {
+        (Some(width), Some(word4)) => O::Exact(linear_pitch_fields(format, width, word4).is_ok()),
+        (Some(width), None) => O::PrefixOrMultiple { max: MAX_WIDTH, prefix: (width - 1).max(1), divisor },
+        (None, Some(word4)) => {
+            let pitch = (word4 & (DEPTH_MASK | PITCH_MSB)) + 1;
+            let lo = if pitch == 1 || pitch % divisor == 0 { 0 } else { u64::from(pitch) };
+            O::UnsignedWindow { lo, hi: u64::from(MAX_WIDTH - 1), max: u64::from(MAX_WIDTH - 1) }
+        }
+        (None, None) => O::DescriptorDomain(super::super::issue::allwhy::what_if::DescriptorDomain::LinearPitch {
+            divisor: Some(divisor), widths: (1, MAX_WIDTH, 1), pitch: None,
+        }),
+    }
+}
+
+fn pitch_divisor(format: u16) -> Option<u32> {
+    let (elem_log2, block) = detile::format_elem(format).ok()?;
+    Some((ALIGN_BYTES >> elem_log2) * if block { BLOCK_TEXELS } else { 1 })
+}
+
+/// WIDTH spans words 1 and 2 (Table 45). A known word constrains the
+/// projection even when FORMAT or the other word is absent.
+pub(super) fn what_if_partial_pitch(format: Option<u16>, widths: (u32, u32, u32), word4: Option<u32>)
+    -> super::super::issue::allwhy::what_if::Outcome
+{
+    use super::super::issue::allwhy::what_if::{DescriptorDomain, Outcome};
+    let divisor = if let Some(format) = format {
+        if widths.0 == widths.1 {
+            return what_if_pitch(format, Some(widths.0), word4);
+        }
+        if widths == (1, 16384, 1) {
+            return what_if_pitch(format, None, word4);
+        }
+        let Some(divisor) = pitch_divisor(format) else {
+            return Outcome::NotApplicable("texture_format_has_no_linear_pitch");
+        };
+        Some(divisor)
+    } else {
+        None
+    };
+    Outcome::DescriptorDomain(DescriptorDomain::LinearPitch {
+        divisor, widths, pitch: word4.map(|word| (word & (DEPTH_MASK | PITCH_MSB)) + 1),
+    })
 }
 
 /// Whether this T# is a linear block-compressed 2D one that names a custom pitch (the census row `texture_linear_bc_pitch_texels`).

@@ -1,0 +1,482 @@
+//! Check the catalogue against observations from the owning predicates.
+//! Reading a name from the catalogue never registers an observation.
+
+use super::{At, Capture, Outcome, RangeRule as R, Rule, Scope, Watch};
+use crate::gpu::native_frame::{
+    bindless, compute, fmtbuf,
+    guest::GuestReader,
+    images::{self, vkformat},
+    issue::{
+        arena::RangeSet,
+        seam::{Arena, BufRef, ImageUses, hole},
+    },
+    ranges,
+};
+use crate::gpu::native_pass::rres_sampler;
+use ash::vk;
+use rdna::analysis::{Prov, Ptr, ResKind};
+use std::{cell::RefCell, collections::BTreeMap};
+
+#[path = "witness_descriptors.rs"] mod witness_descriptors;
+
+const AT: At = At {
+    queue: 3,
+    submit: 5,
+    packet: 0x100,
+    seq: 7,
+};
+pub(in crate::gpu::native_frame) const WORDS: u64 = 0x8000;
+
+pub(in crate::gpu::native_frame) struct Memory {
+    pub words: BTreeMap<u64, u32>,
+    pub holes: BTreeMap<u64, &'static str>,
+    pub forwarded: BTreeMap<u64, u64>,
+    pub resident: bool,
+}
+
+impl Memory {
+    pub fn new() -> Self {
+        Self {
+            words: BTreeMap::new(),
+            holes: BTreeMap::new(),
+            forwarded: BTreeMap::new(),
+            resident: true,
+        }
+    }
+
+    pub fn put(&mut self, base: u64, words: &[u32]) {
+        self.words.extend(
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, &word)| (base + 4 * i as u64, word)),
+        );
+    }
+}
+
+impl Arena for Memory {
+    fn locate(&self, range: compute::GuestRange) -> Result<BufRef, &'static str> {
+        self.resident
+            .then_some(BufRef {
+                buffer: vk::Buffer::null(),
+                offset: range.base,
+                len: range.len,
+            })
+            .ok_or(hole::ARENA_GAP)
+    }
+
+    fn read(&self, range: compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+            let word = self
+                .words
+                .get(&(range.base + 4 * i as u64))
+                .ok_or(hole::ARENA_GAP)?;
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn save_hole(&self, range: compute::GuestRange) -> Option<&str> {
+        self.holes
+            .range(range.base..range.base + range.len)
+            .next()
+            .map(|(_, &reason)| reason)
+    }
+    fn save_hole_besides(&self, range: compute::GuestRange, excluded: &str) -> Option<&str> {
+        self.holes
+            .range(range.base..range.base + range.len)
+            .map(|(_, &reason)| reason)
+            .find(|&reason| reason != excluded)
+    }
+
+    fn cpu_word(&self, submit: u32, addr: u64) -> Option<u32> {
+        (submit == 5)
+            .then(|| self.words.get(&addr).copied())
+            .flatten()
+    }
+
+    fn gpu_written(&self, range: compute::GuestRange) -> bool {
+        self.forwarded
+            .range(range.base..range.base + range.len)
+            .next()
+            .is_some()
+    }
+
+    fn forward_source(&self, addr: u64) -> Option<u64> {
+        self.forwarded.get(&addr).copied()
+    }
+}
+
+fn guest_checks(watch: impl Watch) {
+    let mut arena = Memory::new();
+    let mut stale = RangeSet::default();
+    arena.put(WORDS, &[0x1234, 0, 0, 0]);
+    arena.put(WORDS + 16, &[42, 77, 49, 1]);
+    arena.holes.insert(WORDS + 16, "cpu_rewrote_between_reads");
+    arena.holes.insert(WORDS + 20, "fixture_unproved");
+    for i in 1..=5 {
+        let at = WORDS + 0x100 + 4 * i;
+        arena.forwarded.insert(at, at - 4);
+    }
+    arena.forwarded.insert(WORDS + 0x100, WORDS);
+    stale.add(WORDS + 24, WORDS + 28);
+    let lax = RefCell::default();
+    let guest = GuestReader::<true, _> {
+        arena: &arena,
+        stale: &stale,
+        unrun: None,
+        blanket: false,
+        log: None,
+        sub: Some(5),
+        lax: None,
+        watch,
+    };
+    assert_eq!(guest.word(WORDS).unwrap(), 0x1234);
+    assert_eq!(guest.word(WORDS + 16).unwrap(), 42);
+    assert!(guest.word(WORDS + 20).is_err());
+    assert!(guest.word(WORDS + 0x200).is_err());
+    assert_eq!(guest.word(WORDS + 0x104).unwrap(), 0x1234);
+    assert!(guest.word(WORDS + 0x114).is_err());
+    assert!(guest.word(WORDS + 24).is_err());
+    let lax_guest = GuestReader {
+        lax: Some(&lax),
+        ..guest
+    };
+    assert_eq!(lax_guest.word(WORDS + 20).unwrap(), 77);
+    assert!(!lax.borrow().is_empty());
+    assert!(guest.ptr_addr(&Ptr::User(0), &[0x100, 0], 0).is_ok());
+    assert!(
+        guest
+            .ptr_addr(&Ptr::User(0), &[0x100, 0x1234_5678], 0)
+            .is_err()
+    );
+    assert!(guest.ptr_addr(&Ptr::User(0), &[0x100], 0).is_err());
+    let span = compute::GuestRange {
+        base: WORDS,
+        len: 32,
+    };
+    for (offset, valid) in [(0, true), (2, false), (24, true), (28, false)] {
+        assert_eq!(guest.pointer_in_binding(span, offset).is_ok(), valid);
+    }
+    assert!(guest.word_src(WORDS).is_ok());
+    assert!(guest.word_src(WORDS + 24).is_ok());
+    assert!(
+        guest
+            .pair_addr(&[Prov::User(0), Prov::User(1)], &[0x100, 0], 0)
+            .is_ok()
+    );
+    assert!(guest.pair_addr(&[Prov::User(0)], &[0x100], 0).is_err());
+    assert!(
+        guest
+            .chain_prov(&Prov::Mem(Ptr::Pc(WORDS), 0), &[], 0)
+            .is_ok()
+    );
+    assert!(
+        guest
+            .chain_prov(&Prov::Mem(Ptr::Pc(WORDS), 0x400), &[], 0)
+            .is_err()
+    );
+    let words = [Prov::User(0), Prov::User(1), Prov::User(2), Prov::User(3)];
+    for (user, valid) in [
+        ([0x100, 0, 32, 3 << 28], true),
+        ([0xffff_fff0, 0xffff, 32, 3 << 28], false),
+        ([0x100, 1 << 31, 32, 3 << 28], false),
+    ] {
+        assert_eq!(guest.scalar_binding(&words, &user, 0).is_ok(), valid);
+    }
+    assert!(guest.scalar_binding(&words, &[0], 0).is_err());
+}
+
+fn range_checks(watch: impl Watch) {
+    for (base, len) in [
+        (0, 0),
+        (ranges::GUEST_END - 1, 1),
+        (ranges::GUEST_END - 1, 2),
+        (ranges::GUEST_END, 0),
+    ] {
+        ranges::observe_guest_range(Some(base), Some(len), watch);
+    }
+    for kind in [ResKind::Global, ResKind::Buffer] {
+        for size in [None, Some(0), Some(17)] {
+            ranges::observe_required_bytes(size, kind, watch);
+        }
+    }
+    ranges::observe_guest_range(None, None, watch);
+    for (offset, len, align, cap) in [
+        (0, 0, 16, 16),
+        (9, 7, 16, 16),
+        (9, 8, 16, 16),
+        (u64::MAX - 1, 3, 16, u64::MAX),
+        (1 << 32, 5, 1 << 33, u64::MAX),
+        (3, u64::MAX, 16, u64::MAX),
+    ] {
+        assert_eq!(
+            ranges::storage_window_with(offset, len, align, cap, watch),
+            ranges::storage_window(offset, len, align, cap)
+        );
+    }
+}
+
+fn descriptor_checks(watch: impl Watch) {
+    for w3 in [0, 1 << 31, 1 << 25, 3 << 28, 127 << 12] {
+        fmtbuf::observe_vsharp_fields(Some(w3), watch);
+        fmtbuf::observe_vsharp_format(Some(w3), watch);
+        fmtbuf::observe_vsharp_oob(Some(13), Some(w3), watch);
+    }
+    fmtbuf::observe_vsharp_oob(Some(13), None, watch);
+    let format = vk::Format::A1B5G5R5_UNORM_PACK16_KHR;
+    for features in [
+        vk::FormatFeatureFlags::empty(),
+        vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ] {
+        vkformat::made_up_device(Some((
+            true,
+            std::collections::HashMap::from([(format, features)]),
+        )));
+        for (word, ty, fmt, width, extra, last, mip, storage, both_forms) in [
+            (1, 9, 134, 1, 0, 0, 0, false, false),
+            (0, 9, 511, 8, 1, 5, 0, false, true),
+            (1, 14, 56, 8, 0, 2, 2, true, false),
+            (1, 14, 56, 8, 0, 2, 0, false, false),
+            (1, 10, 169, 8, 0, 0, 0, false, false),
+            (1, 10, 56, 8, 0, 0, 0, false, false),
+            (1, 10, 56, 8, 0, 0, 0, false, false),
+            (1, 7, 56, 8, 0, 0, 0, false, false),
+        ] {
+            let w1 = (fmt << 20) | (((width - 1) & 3) << 30);
+            let w2 = (width - 1) >> 2;
+            let w3 = (ty << 28) | (last << 16) | if ty == 10 && fmt == 56 { 5 << 20 } else { 0 };
+            let uses = ImageUses {
+                plain_form: true,
+                array_form: both_forms,
+                ..Default::default()
+            };
+            images::observe_texture_fields(
+                [word, w1, w2, w3, extra, mip << 4, 0, 0].map(Some),
+                Some(uses),
+                storage,
+                watch,
+            );
+        }
+        images::observe_texture_fields([None; 8], None, false, watch);
+    }
+    vkformat::made_up_device(None);
+    for offer in [false, true] {
+        let caps = rres_sampler::SamplerCaps {
+            mirror_once: offer,
+            anisotropy: offer,
+            non_seamless: offer,
+            max_lod_bias: if offer { 16.0 } else { 0.0 },
+            max_anisotropy: if offer { 16.0 } else { 1.0 },
+        };
+        let uses = rres_sampler::SampleUses {
+            perf_mod: Some(2),
+            ..Default::default()
+        };
+        for raw in [
+            [3 | (2 << 9), 0, 32 | (2 << 22) | (1 << 26), 0],
+            [7 << 9, 4095, (1 << 28) | (2 << 26), 3 << 30],
+            [0, 0, 3 << 26, u32::MAX],
+        ] {
+            rres_sampler::observe_native_fields_with_caps(
+                raw.map(Some),
+                Some(uses),
+                Some(caps),
+                watch,
+            );
+        }
+        rres_sampler::observe_native_fields_with_caps([None; 4], None, Some(caps), watch);
+    }
+}
+
+fn table_checks(watch: impl Watch) {
+    for limit in [2, 3] {
+        let offer = bindless::TableFacts {
+            nonuniform_sampled: limit == 3,
+            update_after_bind_sampled: limit == 3,
+            max_sampled: limit,
+            max_samplers: limit,
+        };
+        assert_eq!(
+            bindless::record_table_gate(3, 3, Some(offer), watch),
+            Some(bindless::table_gate_of(&offer, 3, 3))
+        );
+    }
+    for storage in [false, true] {
+        let binding = if storage {
+            rdna::translate::bindless_storage_binding(
+                rdna::translate::BINDLESS_DIM_TEXEL,
+                rdna::translate::NumClass::Float,
+            )
+        } else {
+            rdna::translate::bindless_sampled_binding(
+                rdna::translate::BINDLESS_DIM_TEXEL,
+                rdna::translate::NumClass::Float,
+            )
+        };
+        let placed = Some(BufRef {
+            buffer: vk::Buffer::null(),
+            offset: 16,
+            len: 16,
+        });
+        for (binding, range) in [(Some(binding), 16), (Some(0), 17), (None, 0)] {
+            bindless::observe_texel_registration(binding, storage, range, 0, placed, watch);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Witness {
+    pass: bool,
+    fail: bool,
+    residual: Option<&'static str>,
+    exact: bool,
+    assumed: bool,
+    tainted: bool,
+    quantified: bool,
+}
+
+impl Witness {
+    fn mark(&mut self, outcome: Outcome, conditional: bool) {
+        self.assumed |= conditional;
+        match outcome {
+            Outcome::Exact(_) | Outcome::Selector { .. } => self.exact = true,
+            Outcome::Assumed { .. } => self.assumed = true,
+            Outcome::TaintedWord(_) | Outcome::Tainted { .. } | Outcome::TaintedPredicate { .. } => self.tainted = true,
+            Outcome::Interval { .. }
+            | Outcome::MaskedInterval { .. }
+            | Outcome::UnsignedWindow { .. }
+            | Outcome::U32EdgeWindows { .. }
+            | Outcome::PrefixOrMultiple { .. }
+            | Outcome::Relation { .. }
+            | Outcome::DescriptorDomain(_)
+            | Outcome::Finite { .. }
+            | Outcome::MaskEqual { .. }
+            | Outcome::ZeroDepends => self.quantified = true,
+            _ => {}
+        }
+        match outcome {
+            Outcome::Assumed { pass: true, .. }
+            | Outcome::Exact(true)
+            | Outcome::Selector { taken: true, .. }
+            | Outcome::TaintedWord(_)
+            | Outcome::Tainted { pass: true }
+            | Outcome::TaintedPredicate { pass: true, .. } => self.pass = true,
+            Outcome::Assumed { pass: false, .. }
+            | Outcome::Exact(false)
+            | Outcome::Selector { taken: false, .. }
+            | Outcome::Tainted { pass: false }
+            | Outcome::TaintedPredicate { pass: false, .. } => self.fail = true,
+            Outcome::Residual(reason) => self.residual = Some(reason),
+            // Symbolic coverage and absent/N/A evidence alone are not
+            // fixtures for either deterministic outcome.
+            _ => {}
+        }
+    }
+}
+
+fn coverage() -> BTreeMap<&'static str, Witness> {
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    guest_checks(&capture);
+    range_checks(&capture);
+    descriptor_checks(&capture);
+    table_checks(&capture);
+    ranges::witness_checks(&capture);
+    compute::witness_checks(&capture);
+    let mut registered = BTreeMap::<_, Witness>::new();
+    for check in scope.checks.values().flatten() {
+        registered
+            .entry(check.rule.metadata().0)
+            .or_default()
+            .mark(check.outcome, check.assumption.is_some());
+    }
+    registered
+}
+
+const CATALOGUE: &str = include_str!("../../catalogue/wifrange.tsv");
+
+fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (line, row) in catalogue.lines().enumerate().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [owner, id, _, mode, source] = fields.as_slice() else {
+            missing.push(format!("{} malformed catalogue row", line + 1));
+            continue;
+        };
+        if !matches!(*mode, "P" | "T" | "V" | "G" | "E") || source.is_empty() {
+            missing.push(format!("{} {id} {owner}: evaluation mode/source", line + 1));
+        }
+        let unavailable = Witness::default();
+        let witness = registered.get(id).unwrap_or(&unavailable);
+        // A residual names an input no replay producer gave the check. A
+        // missing fixture for a decidable branch never counts as a residual.
+        if matches!((*id, witness.residual),
+            ("binding.register.allocation", Some("hypothetical_texel_registration_has_no_vkCreateBufferView_status_or_bindless_slot_assignment"))
+            if witness.assumed && witness.pass && witness.fail)
+            || matches!((*id, witness.residual),
+                ("table.select.null_selected", Some("successful_invocation_table_slot_from_translated_shader_is_not_read_back"))
+                if witness.exact && witness.fail)
+        {
+            continue;
+        }
+        let evaluated = match *mode {
+            "E" | "G" => witness.exact,
+            "P" => witness.assumed,
+            "T" => witness.tainted || witness.quantified,
+            "V" => witness.quantified,
+            _ => false,
+        };
+        if !(evaluated && witness.pass && witness.fail) {
+            let proof = if evaluated {
+                ""
+            } else {
+                "evaluation mode unexercised; "
+            };
+            missing.push(format!(
+                "{} {id} {owner}: {proof}{}",
+                line + 1,
+                match (witness.pass, witness.fail) {
+                    (true, false) => "missing fail witness",
+                    (false, true) => "missing pass witness",
+                    (false, false) => "missing pass and fail witnesses",
+                    (true, true) => "pass and fail present",
+                }
+            ));
+        }
+    }
+    missing
+}
+
+#[test]
+fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
+    let registered = coverage();
+    let known = registered.get(R::GuestAddress.metadata().0).unwrap();
+    assert!(known.pass && known.fail);
+    let test = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA\nplace\tunknown\tp\tobserved\tISA";
+    let issues = missing(test, &registered);
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(issues.iter().all(|issue| issue.contains("unknown")));
+    let rows = CATALOGUE.lines().count() - 1;
+    eprintln!("catalogue coverage: {} of {rows} rows with the supplied witnesses",
+        rows - missing(CATALOGUE, &registered).len());
+}
+
+#[test]
+fn wifrange_every_catalogue_row_has_registered_witnesses() {
+    let registered = witness_descriptors::coverage();
+    let mut lines = CATALOGUE.lines();
+    let catalogue = std::iter::once(lines.next().unwrap())
+        .chain(lines.filter(|line| witness_descriptors::owns(line.split('\t').next().unwrap())))
+        .collect::<Vec<_>>().join("\n");
+    let missing = missing(&catalogue, &registered);
+    assert!(
+        missing.is_empty(),
+        "missing {} catalogue obligations:\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}

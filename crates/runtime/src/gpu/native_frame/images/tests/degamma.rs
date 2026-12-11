@@ -10,6 +10,7 @@
 //! view is asked for.
 
 use super::*;
+use srgbpair::{HeldView, PairBranch, held_view_format};
 use crate::gpu::native_frame::bindless::Purpose as KeyPurpose;
 use vk::Format as F;
 
@@ -67,22 +68,21 @@ fn texel_bytes_of(f: vk::Format) -> u32 {
 /// declared with the twin, is a named refusal.
 #[test]
 fn the_degamma_view_is_the_twin_the_image_was_made_with_or_a_named_refusal() {
+    let view = |requested, image, pair| {
+        held_view_format(requested, Some((image, pair)),
+            |_| Err((PairBranch::NoFormatList, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)), ())
+    };
     for (unorm, srgb) in PAIRS {
-        // Made with the pair: the sRGB twin.
-        assert_eq!(degamma_view_format(unorm, unorm, Some(srgb)), Ok(srgb), "{unorm:?}");
-        // Not made with it (no format list on the device, or a path with none): the named refusal, never the plain view.
-        assert_eq!(degamma_view_format(unorm, unorm, None), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT), "{unorm:?}");
-        // An image made as the sRGB format itself already is the twin of a UNORM T#.
-        assert_eq!(degamma_view_format(unorm, srgb, None), Ok(srgb), "{unorm:?}");
-        // Forcing sRGB on a format that already is sRGB changes nothing: its own view, whatever the image was declared with.
-        assert_eq!(degamma_view_format(srgb, srgb, None), Ok(srgb), "{srgb:?}");
-        assert_eq!(degamma_view_format(srgb, unorm, Some(srgb)), Ok(srgb), "{srgb:?}");
+        assert_eq!(view(unorm, unorm, Some(srgb)), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(unorm, unorm, None), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        assert_eq!(view(unorm, srgb, None), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(srgb, srgb, None), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(srgb, unorm, Some(srgb)), Ok(HeldView::Existing(srgb)));
     }
-    // A declared pair of another format is not this format's twin.
-    assert_eq!(degamma_view_format(F::R8_UNORM, F::R8_UNORM, Some(F::R8G8_SRGB)), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+    assert_eq!(view(F::R8_UNORM, F::R8_UNORM, Some(F::R8G8_SRGB)), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
     for f in NO_PAIR {
-        assert_eq!(degamma_view_format(f, f, None), Err(name::TEXTURE_DEGAMMA_NO_PAIR), "{f:?}");
-        assert_eq!(degamma_view_format(f, f, Some(F::R8G8B8A8_SRGB)), Err(name::TEXTURE_DEGAMMA_NO_PAIR), "{f:?}");
+        assert_eq!(view(f, f, None), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+        assert_eq!(view(f, f, Some(F::R8G8B8A8_SRGB)), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
     }
 }
 
@@ -193,22 +193,20 @@ fn the_survey_names_a_force_degamma_use_the_store_will_refuse() {
     assert!(store.survey_texture(&float, false, sample).is_empty());
 }
 
-/// An image is made again viewable as the twin only for a T# whose format has a twin that the image was not declared with (piece
-/// cgshdsampler3): every other case needs nothing (an sRGB T# format, a format with no twin, an image already declared with the twin, an
-/// image made as the sRGB format itself) and `degamma_view_format` then answers as before.
+/// A missing twin requires a remake of a linear image of the T#'s format.
 #[test]
 fn an_image_is_made_again_only_where_the_twin_is_missing() {
+    let usage = vk::ImageUsageFlags::SAMPLED;
     for (unorm, srgb) in PAIRS {
-        assert!(needs_srgb_pair(unorm, unorm, None), "{unorm:?}: a plain image of a format with a twin");
-        assert!(!needs_srgb_pair(unorm, unorm, Some(srgb)), "{unorm:?}: already declared with the twin");
-        assert!(!needs_srgb_pair(unorm, srgb, None), "{unorm:?}: the image is the sRGB format itself");
-        assert!(!needs_srgb_pair(srgb, srgb, None), "{srgb:?}: forcing sRGB on sRGB changes nothing");
-        assert!(!needs_srgb_pair(srgb, unorm, None), "{srgb:?}");
-        // A declared pair of another format is no pair of this one: the image is made again with the right one.
-        assert!(needs_srgb_pair(unorm, unorm, Some(F::R8G8B8A8_SRGB)) == (unorm != F::R8G8B8A8_UNORM), "{unorm:?}");
-    }
-    for f in NO_PAIR {
-        assert!(!needs_srgb_pair(f, f, None), "{f:?}: no twin, nothing to make (the refusal is `texture_force_degamma_no_srgb_pair`)");
+        let view = |requested, image, pair| held_view_format(requested, Some((image, pair)), |twin| {
+            assert_eq!(twin, srgb);
+            Ok(usage)
+        }, ());
+        assert_eq!(view(unorm, unorm, None), Ok(HeldView::Remake { format: srgb, usage }));
+        assert_eq!(view(unorm, unorm, Some(srgb)), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(unorm, srgb, None), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(srgb, srgb, None), Ok(HeldView::Existing(srgb)));
+        assert_eq!(view(srgb, unorm, None), Err(name::IMAGE_FORMAT_USAGE));
     }
 }
 

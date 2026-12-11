@@ -109,6 +109,17 @@ use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
+
+#[inline(always)]
+pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>, words: &[u32; 8], write: bool,
+    uses: ImageUses, watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Result<Surface, &'static str> {
+    if let Some(input) = watch.texture_operand(words, write) {
+        images.texture_used_range(io, words, write, uses, input)
+    } else {
+        images.texture_used(io, words, write, uses)
+    }
+}
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -1503,6 +1514,19 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.texture_used(io, tsharp, write, ImageUses::default())
     }
 
+    fn texture_used_range(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses,
+        input: rdna::seal::Input,
+    ) -> Result<Surface, &'static str> {
+        if D::WHAT_IF && let Some(replay) = self.contents.ledger.diagnostics.range_replay() {
+            replay.texture = Some(input);
+        }
+        let result = self.texture_used(io, tsharp, write, uses);
+        if D::WHAT_IF && let Some(replay) = self.contents.ledger.diagnostics.range_replay() {
+            replay.texture = None;
+        }
+        result
+    }
+
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
@@ -2289,8 +2313,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.contents.ledger.diagnostics.what_if_visits()
     }
 
+    fn begin_range_replay(&mut self, identity: Option<(u64, u64)>) {
+        self.contents.ledger.diagnostics.begin_range_replay(identity);
+    }
+
     fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
         self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
+        if let Some(recording) = self.contents.ledger.diagnostics.range_replay() {
+            scope.append_range_batch(std::mem::take(&mut recording.batch));
+        }
     }
 
     fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut issue::allwhy::Evidence, holes: Option<issue::allwhy::CommandHoles<'_>>) {

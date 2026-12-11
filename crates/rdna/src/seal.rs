@@ -41,6 +41,44 @@ pub enum Provenance {
     Exact {
         facts: &'static str,
     },
+    /// An exact value provided by the native command at this operand site.
+    CommandOperand {
+        facts: &'static str,
+        resource: Option<usize>,
+        element: Option<u64>,
+        operand: Option<usize>,
+    },
+    /// A selector supplied by an active invocation against this command's table.
+    /// A partition is attached when the probe reserved both legal input classes.
+    TableLookup {
+        resource: usize,
+        index: u32,
+        entries: u32,
+        slot: Option<u32>,
+        partition: Option<TablePartition>,
+    },
+    TextureDescriptor {
+        resource: usize,
+        element: Option<u64>,
+        words: [u32; 8],
+        storage: bool,
+    },
+    /// The command-time view of a device-resolved T#. Its producer
+    /// version exists only when the caller recorded that exact writer.
+    TextureBinding {
+        resource: usize,
+        element: Option<usize>,
+        address: Option<u64>,
+        binding: u32,
+        slot: u32,
+        view: u64,
+        image: u64,
+        declared_layout: i32,
+        actual_layout: i32,
+        publication: u64,
+        words: [u32; 8],
+        writer: Option<WriterInput>,
+    },
     Premise {
         missing: &'static str,
         preserved: &'static str,
@@ -57,13 +95,21 @@ pub enum Provenance {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TablePartition {
+    IndexExtent,
+    SelectedSlot,
+}
+
 impl Provenance {
     pub fn kind(&self) -> InputKind {
         match self {
-            Self::Exact { .. } => InputKind::Exact,
+            Self::Exact { .. } | Self::CommandOperand { .. } | Self::TextureDescriptor { .. }
+            | Self::TableLookup { partition: None, .. } => InputKind::Exact,
             Self::Premise { .. } => InputKind::Premise,
-            Self::Tainted(_) => InputKind::Tainted,
-            Self::Varied { .. } => InputKind::Varied,
+            Self::Tainted(_) | Self::TextureBinding { writer: Some(_), .. } => InputKind::Tainted,
+            Self::TextureBinding { writer: None, .. } => InputKind::Exact,
+            Self::Varied { .. } | Self::TableLookup { partition: Some(_), .. } => InputKind::Varied,
             Self::Device { .. } => InputKind::Device,
         }
     }
@@ -221,6 +267,19 @@ pub struct WitnessBatch {
 }
 
 impl WitnessBatch {
+    /// Keep the input request provisional while its native reader may
+    /// discover that an earlier writer made the bytes unproved.
+    pub fn while_proved<T>(&mut self, run: impl FnOnce(&mut Self) -> T, still_proved: impl FnOnce() -> bool) -> T {
+        let previous_evaluations = self.evaluations.len();
+        let previous_events = self.events.len();
+        let result = run(self);
+        if !still_proved() {
+            self.evaluations.truncate(previous_evaluations);
+            self.events.truncate(previous_events);
+        }
+        result
+    }
+
     pub fn events(&self) -> impl Iterator<Item = (&DecisiveWitness, u64, &Input)> {
         self.events.iter().flat_map(|event| {
             let evaluation = &self.evaluations[event.evaluation];
@@ -373,7 +432,52 @@ impl<'a, P: EvaluationPolicy> Evaluation<'a, P> {
     }
 }
 
-impl Evaluation<'_, On> {
+/// Rows attributed to one production consumption point, selected before
+/// entering it. The checked source branch determines which supplied row
+/// receives the adopted decision.
+pub type CommandRows = std::collections::BTreeMap<&'static str, RowKey<'static>>;
+
+/// The producer ran, but the binding has yet to adopt the return value.
+pub struct PendingDecision {
+    input: Input,
+    command_rows: Option<&'static CommandRows>,
+    events: Vec<DecisiveWitness>,
+    related: Vec<Input>,
+}
+
+impl<'a> Evaluation<'a, On> {
+    pub fn begin_command(batch: &'a mut WitnessBatch, input: Input, rows: &'static CommandRows) -> Self {
+        let mut evaluation = Self::begin(batch, || input);
+        evaluation.pending.command_rows = Some(rows);
+        evaluation
+    }
+
+    pub fn defer(mut self) -> PendingDecision {
+        let PendingInputs::Single { input, .. } =
+            std::mem::replace(&mut self.pending.inputs, PendingInputs::Consumed)
+        else {
+            panic!("only pending single evaluations can be deferred");
+        };
+        PendingDecision {
+            input,
+            command_rows: self.pending.command_rows,
+            events: self.pending.batch.events.split_off(self.pending.first),
+            related: std::mem::take(&mut self.pending.related),
+        }
+    }
+
+    pub fn resume(batch: &'a mut WitnessBatch, pending: PendingDecision) -> Self {
+        let mut evaluation = Self::begin(batch, || pending.input);
+        evaluation.pending.command_rows = pending.command_rows;
+        evaluation.pending.related = pending.related;
+        let index = evaluation.pending.batch.evaluations.len();
+        evaluation.pending.batch.events.extend(pending.events.into_iter().map(|mut event| {
+            event.evaluation = index;
+            event
+        }));
+        evaluation
+    }
+
     /// Bind other catalogue obligations of this same native operation before it
     /// runs. Each describes the same operands at the same command occurrence.
     pub fn with_related_inputs(mut self, related: Vec<Input>) -> Self {
@@ -409,7 +513,7 @@ impl Evaluation<'_, On> {
             predicate, input, sequence: batch.next_sequence(),
         }).collect();
         Evaluation {
-            pending: Pending { batch, first, inputs: PendingInputs::Routed(inputs), related: Vec::new() },
+            pending: Pending { batch, first, inputs: PendingInputs::Routed(inputs), related: Vec::new(), command_rows: None },
         }
     }
 
@@ -419,6 +523,9 @@ impl Evaluation<'_, On> {
     /// the device offer, part, and specialization.
     pub fn reuse_cached(&mut self, origin: u64) -> bool {
         let pending = &mut self.pending;
+        if pending.command_rows.is_some() {
+            return false;
+        }
         let PendingInputs::Single { input, .. } = &pending.inputs else {
             return false;
         };
@@ -475,6 +582,7 @@ pub struct Pending<'a> {
     first: usize,
     inputs: PendingInputs,
     related: Vec<Input>,
+    command_rows: Option<&'static CommandRows>,
 }
 
 enum PendingInputs {
@@ -515,7 +623,7 @@ impl EvaluationPolicy for On {
         let input = input();
         let sequence = batch.next_sequence();
         let first = batch.events.len();
-        Pending { batch, first, inputs: PendingInputs::Single { sequence, input }, related: Vec::new() }
+        Pending { batch, first, inputs: PendingInputs::Single { sequence, input }, related: Vec::new(), command_rows: None }
     }
 }
 
@@ -543,6 +651,35 @@ impl private::Sealed for On {
         );
         match std::mem::replace(&mut pending.inputs, PendingInputs::Consumed) {
             PendingInputs::Single { sequence, input } => {
+                if let Some(rows) = pending.command_rows {
+                    let first = pending.first;
+                    assert!(pending.related.is_empty(), "command rows and related rows are separate scopes");
+                    let mut write = first;
+                    for read in first..batch.events.len() {
+                        let event = &batch.events[read];
+                        let Some(&row) = rows.get(event.branch()) else {
+                            continue;
+                        };
+                        let sequence = if write == first {
+                            sequence
+                        } else {
+                            batch.next_sequence()
+                        };
+                        let mut operand = input.clone();
+                        operand.row = row;
+                        batch.events.swap(write, read);
+                        batch.events[write].evaluation = batch.evaluations.len();
+                        batch.evaluations.push(CommittedEvaluation {
+                            sequence,
+                            input: operand,
+                            related: Vec::new(),
+                            events: write..write + 1,
+                        });
+                        write += 1;
+                    }
+                    batch.events.truncate(write);
+                    return;
+                }
                 if pending.first < batch.events.len() {
                     batch.evaluations.push(CommittedEvaluation {
                         sequence, input, related: std::mem::take(&mut pending.related),
@@ -569,6 +706,58 @@ impl private::Sealed for On {
                 assert_eq!(first, batch.events.len(), "unscoped seal input");
             }
             PendingInputs::Consumed => panic!("seal evaluation consumed twice"),
+        }
+    }
+}
+
+/// The checked marker sites carried by the ephemeral table shader. Merely
+/// translating the shader produces no decisive witness.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TableProbeSeal {
+    markers: [Option<&'static Branch>; 4],
+}
+
+pub(crate) struct TableProbeEmission;
+
+impl EvaluationPolicy for TableProbeEmission {
+    const SEALED_EVALUATION: bool = true;
+    type Batch = TableProbeSeal;
+    type Pending<'a> = &'a mut TableProbeSeal;
+
+    fn begin(batch: &mut TableProbeSeal, _: impl FnOnce() -> Input) -> Self::Pending<'_> {
+        batch
+    }
+}
+
+impl private::Sealed for TableProbeEmission {
+    fn stage(markers: &mut &mut TableProbeSeal, branch: &'static Branch) {
+        let slot = markers.markers.iter_mut().find(|slot| slot.is_none())
+            .expect("four registered table probe outcomes");
+        *slot = Some(branch);
+    }
+
+    fn commit(_: &mut &mut TableProbeSeal, _: usize, _: private::Key) {
+        unreachable!("table shader translation does not consume a device result")
+    }
+}
+
+/// # Safety
+/// The mask must be read from the private command slot after its successful
+/// fence, with the exact probe shader that wrote to the slot. The compiler
+/// source check limits this bridge to the table probe's native consumer.
+#[doc(hidden)]
+pub unsafe fn stage_table_probe_readback(
+    schema: &TableProbeSeal,
+    evaluation: &mut Evaluation<'_, On>,
+    mask: u32,
+    predicate: &str,
+) {
+    if mask & !0xf != 0 {
+        return;
+    }
+    for (bit, branch) in schema.markers.iter().enumerate() {
+        if mask & (1 << bit) != 0 && let Some(branch) = branch && branch.predicate == predicate {
+            <On as private::Sealed>::stage(&mut evaluation.pending, branch);
         }
     }
 }

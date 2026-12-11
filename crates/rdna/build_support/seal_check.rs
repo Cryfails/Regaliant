@@ -132,7 +132,7 @@ fn marker(name: &str) -> bool {
 }
 
 fn bridge(name: &str) -> bool {
-    name.starts_with("__seal_")
+    name.starts_with("__seal_") || name == "stage_table_probe_readback"
 }
 
 fn prohibited_file(file: &str) -> bool {
@@ -899,7 +899,11 @@ impl<'ast> Visit<'ast> for Scanner<'_, '_> {
     }
 
     fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
-        if bridge(&segment.ident.to_string()) {
+        let authorized_readback = segment.ident == "stage_table_probe_readback"
+            && self.file == "crates/runtime/src/gpu/native_frame/compute.rs"
+            && self.function == "adopt_table_probe"
+            && !self.blocked;
+        if bridge(&segment.ident.to_string()) && !authorized_readback {
             self.error(segment.span(), "direct seal adapter access");
         }
         visit::visit_path_segment(self, segment);

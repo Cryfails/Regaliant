@@ -152,7 +152,27 @@ struct Evidence<'a> {
 
 fn provenance_valid(input: &Input) -> bool {
     match &input.provenance {
-        Provenance::Exact { facts } => !facts.is_empty(),
+        Provenance::Exact { facts } | Provenance::CommandOperand { facts, .. } => !facts.is_empty(),
+        Provenance::TextureDescriptor { .. } => true,
+        Provenance::TableLookup { index, entries, slot, partition, .. } => {
+            use rdna::seal::TablePartition;
+            // RDNA2 Table 45 gives each T# eight dwords. The translation
+            // shifts the unsigned byte offset by five and its own count
+            // guards the slot load before a zero/nonzero slot is used.
+            *index <= u32::MAX >> 5 && *entries <= rdna::translate::IMAGE_TABLE_MAX
+                && slot.is_some() == (index < entries)
+                && match partition {
+                    Some(TablePartition::SelectedSlot) => slot.is_some_and(|slot| input.class == if slot == 0 { "null" } else { "bound" }),
+                    Some(TablePartition::IndexExtent) | None => input.class == if index < entries { "inside" } else { "outside" },
+                }
+        }
+        Provenance::TextureBinding { address, slot, view, image, publication, writer, .. } => {
+            *slot != 0 && *view != 0 && *image != 0 && *publication != 0 && writer.as_ref().is_none_or(|writer| {
+                *address == Some(writer.bytes.start) && writer.bytes.end.checked_sub(writer.bytes.start) == Some(32)
+                    && writer.run == input.run
+                    && writer.writer.command < input.occurrence.command
+            })
+        }
         Provenance::Premise { missing, preserved } => !missing.is_empty() && !preserved.is_empty(),
         Provenance::Tainted(WriterInput {
             writer, bytes, run, ..

@@ -3918,21 +3918,49 @@ impl K {
 /// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
-    build_desc_resolve::<false, false, false>().expect("descriptor resolver kernel")
+    build_desc_resolve::<false, false, false>(None).expect("descriptor resolver kernel")
 }
 
 /// Replay-only output. The extra address is in the host-written batch header.
 pub const RESOLVE_PICTURE_HEADER_DWORDS: u32 = 6;
 
 pub fn desc_resolve_pictures() -> Vec<u32> {
-    build_desc_resolve::<true, false, false>().expect("descriptor resolver picture kernel")
+    build_desc_resolve::<true, false, false>(None).expect("descriptor resolver picture kernel")
 }
 
 /// Replay-only resolver. Job words 14:15 point to that job's private
 /// observation record, or contain zero for an unobserved job.
-pub fn desc_resolve_table_probe<const PICTURES: bool>() -> Vec<u32> {
-    build_desc_resolve::<PICTURES, true, false>().expect("descriptor resolver table probe kernel")
+pub fn desc_resolve_table_probe<const PICTURES: bool>() -> (Vec<u32>, crate::seal::TableProbeSeal) {
+    use crate::seal::{Evaluation, TableProbeEmission};
+    let mut schema = crate::seal::TableProbeSeal::default();
+    let mut evaluation = Evaluation::<TableProbeEmission>::begin(&mut schema,
+        || unreachable!("resolver probe translation takes no replay input"));
+    let bits = [
+        accepted_texture_marker(&mut evaluation),
+        mismatched_texture_marker(&mut evaluation),
+        wrong_layout_texture_marker(&mut evaluation),
+    ];
+    assert_eq!(bits, [1, 2, 4]);
+    let code = build_desc_resolve::<PICTURES, true, false>(Some(bits)).expect("descriptor resolver table probe kernel");
+    (code, schema)
 }
+
+pub const TEXTURE_PROBE_ACCEPTED: u32 = 1;
+pub const TEXTURE_PROBE_MISMATCHED: u32 = 2;
+pub const TEXTURE_PROBE_WRONG_LAYOUT: u32 = 4;
+
+fn accepted_texture_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.texture_spec.bound", TEXTURE_PROBE_ACCEPTED)
+}
+
+fn mismatched_texture_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.texture_spec.mismatched", TEXTURE_PROBE_MISMATCHED)
+}
+
+fn wrong_layout_texture_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.texture_spec.wrong_layout", TEXTURE_PROBE_WRONG_LAYOUT)
+}
+
 
 // Vulkan VkDrawIndexedIndirectCommand and AMD PAL DrawIndexedIndirectArgs.
 // Generate the production SPIR-V and evaluate the CPU replay mirror from the same rules.
@@ -4147,7 +4175,7 @@ fn draw_argument_selection_retains_each_count_boundary() {
 /// evaluator with the supplied proved run table, and writes only private
 /// raw words and one status per word. It has no binding-key or refusal-ring use.
 pub fn desc_resolve_probe() -> Vec<u32> {
-    build_desc_resolve::<false, false, true>().expect("descriptor readback kernel")
+    build_desc_resolve::<false, false, true>(None).expect("descriptor readback kernel")
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4343,7 +4371,9 @@ fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
     Ok(())
 }
 
-fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE: bool>() -> Rr<Vec<u32>> {
+fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE: bool>(
+    texture_bits: Option<[u32; 3]>,
+) -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -5153,6 +5183,16 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                     let layout_ok = k.ld_at(e, 52)?;
                     let index = k.ld_at(e, 36)?;
                     k.put32(bind_v, binding)?;
+                    if let Some((record, enabled)) = probe {
+                        k.if_(enabled, |k| {
+                            let binding_at = k.at(record, 72)?;
+                            let index_at = k.at(record, 76)?;
+                            let layout_at = k.at(record, 80)?;
+                            k.st(binding_at, binding)?;
+                            k.st(index_at, index)?;
+                            k.st(layout_at, layout_ok)
+                        })?;
+                    }
                     // A table of no one class: the entry's dimension must be the program's (`out2`), its class is the entry's own and goes
                     // above the index in the word written.
                     let fclass = k.shr(flags, 2)?;
@@ -5168,13 +5208,34 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                     // (VUID-VkShaderModuleCreateInfo-pCode-08737: "Expected both operands to be of Result Type: LogicalOr").
                     let tagged = k.b.bitwise_or(k.u32t, None, index, cbits)?;
                     let index = k.b.select(k.u32t, None, classed, tagged, index)?;
+                    let note = |k: &mut K, which: usize| -> Rr<()> {
+                        if let (Some(bits), Some((record, enabled))) = (texture_bits, probe) {
+                            k.if_(enabled, |k| {
+                                let mark = k.c(bits[which]);
+                                let dst = k.at(record, 68)?;
+                                k.st(dst, mark)
+                            })?;
+                        }
+                        Ok(())
+                    };
                     k.if_else(
                         wrong,
-                        |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS),
+                        |k| {
+                            note(k, 1)?;
+                            k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS)
+                        },
                         |k| {
                             let z = k.c(0);
                             let out_of_layout = k.eq(layout_ok, z)?;
-                            k.if_else(out_of_layout, |k| k.set_fail_first(CODE_DESC_GPU_LAYOUT), |k| k.put32(slot_v, index))
+                            k.if_else(out_of_layout,
+                                |k| {
+                                    note(k, 2)?;
+                                    k.set_fail_first(CODE_DESC_GPU_LAYOUT)
+                                },
+                                |k| {
+                                    note(k, 0)?;
+                                    k.put32(slot_v, index)
+                                })
                         },
                     )
                 },

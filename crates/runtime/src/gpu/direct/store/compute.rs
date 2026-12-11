@@ -1399,7 +1399,7 @@ impl ComputeStore for ComputeIndex {
         self.program_of(self.facts(id)?)
     }
 
-    fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<ash::vk::ShaderEXT, &'static str> {
+    fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
         let facts = self.by_id.get(id).into_iter().flatten()
             .find(|facts| self.objects.get(&facts.program_id).is_some_and(|object| object.shader == shader))
             .ok_or("table_probe_stored_spec_unavailable")?;

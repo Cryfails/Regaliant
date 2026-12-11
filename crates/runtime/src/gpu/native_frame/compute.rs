@@ -1136,11 +1136,7 @@ pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Resul
         return Err(refusal::IMAGE_TABLE_WRITTEN);
     }
     let bytes = bytes.ok_or(if ptr_form { refusal::IMAGE_TABLE_EXTENT } else { refusal::IMAGE_TABLE_UNCHECKED })?;
-    match bytes / 32 {
-        0 => Err(refusal::IMAGE_TABLE_EMPTY),
-        n if n > u64::from(tr::IMAGE_TABLE_MAX) => Err(refusal::IMAGE_TABLE_OVER),
-        n => Ok(n),
-    }
+    table_rows_in_extent(bytes, &mut rdna::seal::Evaluation::off())
 }
 
 /// The detail of a refusal name that has none.
@@ -1404,7 +1400,7 @@ impl At {
 /// pointer is the dispatch's register file (`Regs`, which persists across command buffers: it is the value of the last SET_SH_REG
 /// of that register, named by the packet that wrote it); a pointer read from memory is read through the arena (`LiveArena::read`: the
 /// game's memory as it is now, with the CP words not yet published laid over it).
-fn probe_ptr_text(guest: &Guest<'_>, p: &rdna::analysis::Ptr, user: &[u32], code_base: u64, depth: u8) -> String {
+fn probe_ptr_text(guest: &super::guest::GuestReader<'_, false, impl Watch>, p: &rdna::analysis::Ptr, user: &[u32], code_base: u64, depth: u8) -> String {
     use rdna::analysis::Ptr;
     if depth > 4 {
         return "...".to_string();
@@ -1435,7 +1431,7 @@ fn probe_writer(reg: u32) -> String {
 
 /// How a dword at `addr` is read by `Guest::word`: through the arena as it stands, a copy's source (`forward_source`), or not read
 /// at all because a pending GPU write covers it (the device resolves it).
-fn probe_word_how(guest: &Guest<'_>, addr: u64) -> String {
+fn probe_word_how(guest: &super::guest::GuestReader<'_, false, impl Watch>, addr: u64) -> String {
     if guest.gpu_written_raw_probe(addr) {
         match guest.arena.forward_source(addr) {
             Some(src) => format!(" [read from the source of a proven copy, guest {src:#x} (arena.forward_source)]"),
@@ -1449,7 +1445,7 @@ fn probe_word_how(guest: &Guest<'_>, addr: u64) -> String {
 /// The descriptor of written buffer resource `res` of the running dispatch (`words` are the dwords the engine used): where each of its
 /// dwords came from.
 #[allow(clippy::too_many_arguments)]
-fn probe_desc(guest: &Guest<'_>, dwords: &[rdna::analysis::Prov], res: u32, binding: u32, user: &[u32], code_base: u64, range: GuestRange, words: &[u32; 8]) -> crate::heapprobe::Desc {
+fn probe_desc(guest: &super::guest::GuestReader<'_, false, impl Watch>, dwords: &[rdna::analysis::Prov], res: u32, binding: u32, user: &[u32], code_base: u64, range: GuestRange, words: &[u32; 8]) -> crate::heapprobe::Desc {
     use rdna::analysis::Prov;
     let mut how: Vec<String> = Vec::new();
     let mut addr = 0u64;
@@ -1804,11 +1800,17 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReplayTableShader {
+    pub(crate) shader: vk::ShaderEXT,
+    pub(crate) seal: rdna::seal::TableProbeSeal,
+}
+
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
 
     /// Request an ephemeral diagnostic form of the already selected store variant.
-    fn what_if_table_shader(&self, _id: &ComputeId, _shader: vk::ShaderEXT, _code: &[rdna::Inst]) -> Result<vk::ShaderEXT, &'static str> {
+    fn what_if_table_shader(&self, _id: &ComputeId, _shader: vk::ShaderEXT, _code: &[rdna::Inst]) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
         Err("table_probe_stored_spec_unavailable")
     }
 
@@ -2151,7 +2153,18 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
 }
 
 pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
-    super::fmtbuf::v_sharp_fields(v)?;
+    let check = if addressed { "descriptor.vsharp.byte_extent" } else { "descriptor.vsharp.swizzled_addressed" };
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "compute.rs::buffer_range", check, "the selected shader and actual buffer descriptor",
+        buffer_range_evaluated, v, res, addressed, wave64, watch)
+}
+
+#[inline(always)]
+pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
+    super::fmtbuf::v_sharp_fields_watched(v, watch)?;
     let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
@@ -2174,13 +2187,15 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
             decisive_table_visit(watch, R::BufferAddressed, 0, "swizzled_buffer_has_device_address", addressed, None);
         });
     }
-    if !addressed {
-        return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+    if !swizzled_binding_addressed(addressed, evaluation) {
+        let result = Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+        return adopt_swizzled_bytes(result, evaluation);
     }
     if res.scalar {
-        return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
+        return adopt_swizzled_bytes(Err(super::fmtbuf::refusal::SWIZZLED_SCALAR), evaluation);
     }
-    let result = super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 });
+    let result = super::fmtbuf::swizzled_bytes_evaluated(v, super::fmtbuf::SwzUse::of(res).reach,
+        if wave64 { 64 } else { 32 }, evaluation);
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
             watch.result(R::BufferRange, &result);
@@ -2194,14 +2209,76 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
             }, None, None);
         });
     }
-    result
+    adopt_swizzled_bytes(result, evaluation)
+}
+
+#[inline(always)]
+fn swizzled_binding_addressed<P: rdna::seal::EvaluationPolicy>(
+    addressed: bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    if addressed {
+        rdna::decide!(P, evaluation, "range.swizzled_address.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.swizzled_address.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn adopt_swizzled_bytes<P: rdna::seal::EvaluationPolicy>(
+    result: Result<Option<u64>, &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
+    rdna::consume_decision!(P, evaluation, "descriptor.byte_extent.use", result)
+}
+
+#[inline(always)]
+fn compute_empty_binding<P: rdna::seal::EvaluationPolicy>(storage: bool, supported: impl FnOnce() -> bool, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if !storage || supported() {
+        rdna::decide!(P, evaluation, "range.compute_place.null.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.compute_place.null.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn compute_storage_length<P: rdna::seal::EvaluationPolicy>(storage: bool, len: u64, limit: impl FnOnce() -> u64, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if !storage || len <= limit() {
+        rdna::decide!(P, evaluation, "range.compute_place.storage_length.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.compute_place.storage_length.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn compute_shader_length<P: rdna::seal::EvaluationPolicy>(len: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if u32::try_from(len).is_ok() {
+        rdna::decide!(P, evaluation, "range.compute_place.shader_length.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.compute_place.shader_length.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn compute_locate<P: rdna::seal::EvaluationPolicy>(
+    arena: &dyn Arena, range: GuestRange, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<BufRef, &'static str> {
+    match arena.locate(range) {
+        Ok(buf) => rdna::decide!(P, evaluation, "range.compute_place.arena.accept", Ok(buf)),
+        Err(name) => rdna::decide!(P, evaluation, "range.compute_place.arena.refuse", Err(name)),
+    }
 }
 
 fn buffer_range_with<const WHAT_IF: bool>(
     v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
     resource: u64, trace: &mut ShadowTrace<'_, WHAT_IF>,
 ) -> Result<Option<u64>, &'static str> {
-    let range = buffer_range(v, res, addressed, wave64);
+    buffer_range_with_watch(v, res, addressed, wave64, resource, trace, ())
+}
+
+fn buffer_range_with_watch<const WHAT_IF: bool>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
+    resource: u64, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch,
+) -> Result<Option<u64>, &'static str> {
+    let range = buffer_range_watched(v, res, addressed, wave64, watch);
     if WHAT_IF {
         let (taken, route, reason) = match range {
             Ok(_) => (true, "buffer_range_accepted", None),
@@ -2393,7 +2470,7 @@ pub trait CsGpu {
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
-    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
         Err("table_probe_resolver_unavailable")
     }
 
@@ -2444,6 +2521,13 @@ pub trait CsGpu {
     fn slot_texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<super::bindless::Slot, &'static str> {
         let _ = (buffer, offset, range, format, binding);
         Err(super::bindless::UNAVAILABLE)
+    }
+
+    fn slot_texel_replay(
+        &mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32,
+        _: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) -> Result<super::bindless::Slot, &'static str> {
+        self.slot_texel(buffer, offset, range, format, binding)
     }
     /// Report for replay diagnostics. Test devices can provide their own.
     fn sgpr_offer(&self) -> Option<&crate::gpu::offer::Offer> {
@@ -2584,11 +2668,30 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
 /// The same T# compatibility check for dispatch preparation and replay's row report.
 #[inline]
 pub(super) fn table_entry_spec(t: &Tsharp, desired: ResSpec, watch: impl Watch) -> Result<(), &'static str> {
-    let result = image_spec(t).and_then(|have| {
-        if spec_fits(desired, have) { Ok(()) } else { Err(refusal::SPEC_DIFFERS) }
-    });
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "compute.rs::read_table", "table.read.row_spec", "the decoded table row and selected stored spec",
+        table_entry_spec_evaluated, t, desired, watch)
+}
+
+#[inline(always)]
+pub(super) fn table_entry_spec_evaluated<P: rdna::seal::EvaluationPolicy>(
+    t: &Tsharp, desired: ResSpec, watch: impl Watch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let result = decide_table_entry_spec(t, desired, evaluation);
     decisive_table_visit(watch, R::TableRowSpec, 0, "table_row_matches_stored_image_spec", result.is_ok(), Some(u64::from(t.format)));
-    result
+    rdna::consume_decision!(P, evaluation, "range.table_entry_spec.use", result)
+}
+
+#[inline(always)]
+fn decide_table_entry_spec<P: rdna::seal::EvaluationPolicy>(
+    t: &Tsharp, desired: ResSpec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let have = image_spec(t)?;
+    if spec_fits(desired, have) {
+        rdna::decide!(P, evaluation, "range.table_entry_spec.accept", Ok(()))
+    } else {
+        rdna::decide!(P, evaluation, "range.table_entry_spec.refuse", Err(refusal::SPEC_DIFFERS))
+    }
 }
 
 /// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
@@ -2761,6 +2864,100 @@ pub(crate) fn common_table_spec(entries: &[Option<Tsharp>]) -> Result<ResSpec, &
     Ok(spec)
 }
 
+#[inline(always)]
+pub(super) fn resource_slot_evaluated<'a, P: rdna::seal::EvaluationPolicy>(
+    slots: &'a ComputeSlots, index: usize, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<&'a ResSlot> {
+    let slot = decide_resource_slot(slots, index, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.compute_slot.use", slot)
+}
+
+#[inline(always)]
+fn decide_resource_slot<'a, P: rdna::seal::EvaluationPolicy>(
+    slots: &'a ComputeSlots, index: usize, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<&'a ResSlot> {
+    match slots.res.iter().find(|slot| slot.res as usize == index) {
+        Some(slot) => rdna::decide!(P, evaluation, "range.compute_slot.accept", Some(slot)),
+        None => rdna::decide!(P, evaluation, "range.compute_slot.refuse", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn buffer_spec_evaluated<P: rdna::seal::EvaluationPolicy>(
+    formatted: bool, v: &Vsharp, stored: ResSpec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    let matches = decide_buffer_spec(formatted, v, stored, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.compute_buffer_spec.use", matches)
+}
+
+#[inline(always)]
+fn decide_buffer_spec<P: rdna::seal::EvaluationPolicy>(
+    formatted: bool, v: &Vsharp, stored: ResSpec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    if buffer_spec(formatted, v) == stored {
+        rdna::decide!(P, evaluation, "range.compute_buffer_spec.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.compute_buffer_spec.refuse", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn resource_word_evaluated<T, P: rdna::seal::EvaluationPolicy>(
+    read: impl FnOnce() -> Result<T, Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<T, Why> {
+    let word = decide_resource_word(read(), evaluation);
+    rdna::consume_decision!(P, evaluation, "range.compute_resource_word.use", word)
+}
+
+#[inline(always)]
+fn decide_resource_word<T, P: rdna::seal::EvaluationPolicy>(
+    read: Result<T, Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<T, Why> {
+    match read {
+        Ok(word) => rdna::decide!(P, evaluation, "range.compute_resource_word.accept", Ok(word)),
+        Err(name) => rdna::decide!(P, evaluation, "range.compute_resource_word.refuse", Err(name)),
+    }
+}
+
+#[inline(always)]
+pub(super) fn sgpr_source_evaluated<P: rdna::seal::EvaluationPolicy>(
+    pointer: &Addr, device: impl FnOnce(u64) -> bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<Chain> {
+    let chain = decide_sgpr_source(pointer, device, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.compute_sgpr.use", chain)
+}
+
+#[inline(always)]
+fn decide_sgpr_source<P: rdna::seal::EvaluationPolicy>(
+    pointer: &Addr, device: impl FnOnce(u64) -> bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<Chain> {
+    match pointer {
+        Addr::Gpu(chain) => rdna::decide!(P, evaluation, "range.compute_sgpr.chain", Some(chain.clone())),
+        Addr::Known(base) if device(*base) => rdna::decide!(P, evaluation, "range.compute_sgpr.device", Some(Chain { base: *base, ops: Vec::new() })),
+        Addr::Known(_) => rdna::decide!(P, evaluation, "range.compute_sgpr.cpu", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn texel_route_evaluated<P: rdna::seal::EvaluationPolicy>(
+    bind: super::fmtbuf::TexelBind, addressed: bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<super::fmtbuf::TexelBind, &'static str> {
+    let result = decide_texel_route(bind, addressed, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.compute_texel_route.use", result)
+}
+
+#[inline(always)]
+fn decide_texel_route<P: rdna::seal::EvaluationPolicy>(
+    bind: super::fmtbuf::TexelBind, addressed: bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<super::fmtbuf::TexelBind, &'static str> {
+    use super::fmtbuf::TexelBind;
+    match bind {
+        TexelBind::View { .. } => rdna::decide!(P, evaluation, "range.compute_texel_route.view", Ok(bind)),
+        TexelBind::Raw { .. } if addressed => rdna::decide!(P, evaluation, "range.compute_texel_route.raw", Ok(bind)),
+        TexelBind::Raw { view_refusal, .. } => rdna::decide!(P, evaluation, "range.compute_texel_route.refuse", Err(view_refusal)),
+    }
+}
+
 /// A buffer resource placed on the device.
 pub(super) struct Placed {
     /// None: an empty range, bound null.
@@ -2900,7 +3097,18 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64, counts: &mut S,
 ) -> Result<TableSource<S::Proof>, Why> {
-    let result = prove_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        guest.watch, "compute.rs::prove_table_source", "table.source.proof",
+        "the actual command's table provenance, register values and shader reach", table_source_evaluated,
+        guest, plan, index, bindings, user, code_base, counts)
+}
+
+#[inline(always)]
+pub(super) fn table_source_evaluated<'a, const OBSERVE: bool, S: TableCounter, P: rdna::seal::EvaluationPolicy>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    user: &[u32], code_base: u64, counts: &mut S, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<TableSource<S::Proof>, Why> {
+    let result = prove_table_source_evaluated::<OBSERVE, S, P>(guest, plan, index, bindings, user, code_base, evaluation);
     if guest.watch.enabled() && result.as_ref().is_err_and(|why| matches!(why.verdict,
         refusal::IMAGE_TABLE_EXTENT | refusal::IMAGE_TABLE_GRID | refusal::DESC_GPU_WRITTEN_TABLE_STORE
         | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ | refusal::DESC_NOT_PROVEN | hole::ARENA_GAP))
@@ -2911,7 +3119,7 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
     if S::ENABLED {
         counts.note(result.as_ref().map(|source| &source.proof).map_err(|why| why.verdict));
     }
-    result
+    rdna::consume_decision!(P, evaluation, "range.table_source.use", result)
 }
 
 /// The same guest extent proof, without the native stage's descriptor limit.
@@ -2970,8 +3178,19 @@ impl<P> TableSource<P> {
     }
 
     pub(super) fn include_backing_with(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize, watch: impl Watch) {
+        super::issue::allwhy::what_if::wifrange::evaluate_range!(watch,
+            "compute.rs::TableSource::include_backing", "table.backing.residue_bias",
+            "the adopted image table and its declared buffer backing", Self::include_backing_evaluated,
+            self, fold, plan, index, watch);
+    }
+
+    #[inline(always)]
+    pub(super) fn include_backing_evaluated<Q: rdna::seal::EvaluationPolicy>(
+        &self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize,
+        watch: impl Watch, evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    ) {
         for &(_, backing, bias) in plan.table_backings.iter().filter(|row| row.0 == index) {
-            let delta = bias.checked_add(self.residue);
+            let delta = backing_bias(bias, self.residue, evaluation);
             if watch.enabled() {
                 watch.under_predicate("compute.rs::TableSource::include_backing", || {
                     watch.exact(R::TableBackingBias, delta.is_some(), Some(u64::from(bias)));
@@ -2987,13 +3206,34 @@ impl<P> TableSource<P> {
                     watch.route(R::TableBackingView, self.resource.is_some(), "independent_backing_declaration");
                     decisive_table_visit(watch, R::TableBackingView, 0, "table_backing_has_declaration", self.resource.is_some(), None);
                 });
-                if let Some(view) = self.resource {
+                if let Some(view) = backing_declaration(self.resource, evaluation) {
                     fold.declare_with(backing, self.base, u64::from(delta), view, watch);
                 }
             } else {
                 fold.include_with(backing, bias, u64::MAX, watch);
             }
         }
+        rdna::consume_decision!(Q, evaluation, "range.table_backing.use", ())
+    }
+}
+
+#[inline(always)]
+fn backing_bias<P: rdna::seal::EvaluationPolicy>(
+    bias: u32, residue: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u32> {
+    match bias.checked_add(residue) {
+        Some(delta) => rdna::decide!(P, evaluation, "range.table_backing.bias.accept", Some(delta)),
+        None => rdna::decide!(P, evaluation, "range.table_backing.bias.refuse", None),
+    }
+}
+
+#[inline(always)]
+fn backing_declaration<P: rdna::seal::EvaluationPolicy>(
+    resource: Option<super::ranges::RecordedBuffer>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<super::ranges::RecordedBuffer> {
+    match resource {
+        Some(view) => rdna::decide!(P, evaluation, "range.table_backing.view.declared", Some(view)),
+        None => rdna::decide!(P, evaluation, "range.table_backing.view.undeclared", None),
     }
 }
 
@@ -3002,9 +3242,19 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64,
 ) -> Result<TableSource<S::Proof>, Why> {
+    prove_table_source_evaluated::<OBSERVE, S, rdna::seal::Off>(
+        guest, plan, index, bindings, user, code_base, &mut rdna::seal::Evaluation::off(),
+    )
+}
+
+#[inline(always)]
+fn prove_table_source_evaluated<'a, const OBSERVE: bool, S: TableCounter, P: rdna::seal::EvaluationPolicy>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    user: &[u32], code_base: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<TableSource<S::Proof>, Why> {
     let watch = guest.watch;
     watch.under_predicate("compute.rs::prove_table_source", || {
-        let result = check_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
+        let result = check_table_source::<OBSERVE, S, P>(guest, plan, index, bindings, user, code_base, evaluation);
         if watch.enabled() {
             let (value, reason) = match &result {
                 Ok(source) => (Some(source.entries), None),
@@ -3017,9 +3267,9 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     })
 }
 
-fn check_table_source<'a, const OBSERVE: bool, S: TableCounter>(
+fn check_table_source<'a, const OBSERVE: bool, S: TableCounter, P: rdna::seal::EvaluationPolicy>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
-    user: &[u32], code_base: u64,
+    user: &[u32], code_base: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<TableSource<S::Proof>, Why> {
     prove_table_source_with_limit::<OBSERVE, S, true>(guest, plan, index, bindings, user, code_base, true)
 }
@@ -3030,7 +3280,8 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
 ) -> Result<TableSource<S::Proof>, Why> {
     let res = &plan.resources[index];
     let watch = guest.watch;
-    let ptr_form = res.dwords.len() == 2;
+    let form = table_source_form(&res.dwords, evaluation);
+    let ptr_form = matches!(form, TableForm::Pointer);
     let grid = || res.table.and_then(|pc| plan.table_grids.get(&pc)).copied();
     if watch.enabled() {
         watch.exact(R::TableForm, matches!(res.dwords.len(), 2 | 4), Some(res.dwords.len() as u64));
@@ -3045,7 +3296,7 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         visit_form(true);
         let (addr, bias) = bindings.pointer(guest, &res.dwords, user, code_base)?;
         (addr, u64::from(bias), None)
-    } else if let Ok(prov) = <&[rdna::analysis::Prov; 4]>::try_from(res.dwords.as_slice()) {
+    } else if let TableForm::Descriptor(prov) = form {
         visit_form(true);
         let range = guest.scalar_binding(prov, user, code_base).map_err(|e| {
             if STAGE_LIMIT && e.verdict == refusal::IMAGE_TABLE_EXTENT && res.written {
@@ -3061,7 +3312,7 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
     };
     let base = match &addr {
         Addr::Known(a) => {
-            let base = a.checked_add(bias).filter(|&base| base < super::ranges::GUEST_END).map(|base| base & !3);
+            let base = biased_table_base(*a, bias, evaluation);
             if watch.enabled() {
                 watch.exact(R::TablePointer, base.is_some(), Some(bias));
                 decisive_table_visit(watch, R::TablePointer, 0, "biased_table_base_in_guest_space", base.is_some(), Some(bias));
@@ -3079,11 +3330,11 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
     decisive_table_visit(watch, R::TableWritten, 0, "table_source_is_read_only", !res.written, None);
     // A shader store through the resolved entries forbids the stage's table
     // binding. Saved evidence can still read the descriptor words themselves.
-    if STAGE_LIMIT && res.written {
+    if STAGE_LIMIT && !table_read_only(res.written, evaluation) {
         let name = if matches!(addr, Addr::Gpu(_)) { refusal::DESC_GPU_WRITTEN_TABLE_STORE } else { refusal::IMAGE_TABLE_WRITTEN };
         return Err(Why::at(name, base));
     }
-    let untouched = lax_before == guest.lax.map(|l| l.borrow().len());
+    let untouched = authoritative_table_source(lax_before, guest.lax.map(|l| l.borrow().len()), evaluation);
     watch.exact(R::TableUntainted, untouched, Some(base));
     decisive_table_visit(watch, R::TableUntainted, 0, "table_source_uses_authoritative_words", untouched, Some(base));
     if !untouched {
@@ -3111,21 +3362,21 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
             }
         }
     }
-    let has_extent = declared.is_some() || shader.is_some();
+    let has_extent = table_source_has_extent(declared, shader, evaluation);
     decisive_table_visit(watch, R::TableExtent, 0, "table_source_has_finite_extent", has_extent, declared.or(shader));
     if !has_extent {
         if watch.enabled() {
             observe_table_source_domain(None, watch);
         }
-        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
+        return rdna::decide!(P, evaluation, "range.table_source.proof.no_extent", Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base)));
     }
     if let Some(len) = declared {
         decisive_table_visit(watch, R::TableNonempty, 0, "declared_table_view_contains_a_row", len >= 32, Some(len));
     }
-    if declared.is_some_and(|len| len < 32) {
+    if let Some(len) = declared && !table_has_complete_row(len, evaluation) {
         return Err(Why::at(refusal::IMAGE_TABLE_EMPTY, base));
     }
-    let residue = grid();
+    let residue = analysed_table_residue(grid(), evaluation);
     decisive_table_visit(watch, R::TableGrid, 0, "table_source_has_analysed_grid", residue.is_some(), residue.map(u64::from));
     let residue = residue.ok_or_else(|| {
         if watch.enabled() {
@@ -3143,7 +3394,7 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         Some(len) => {
             let remaining = len.saturating_sub(u64::from(residue));
             if ptr_form && let Some(reach) = shader {
-                let fits = reach <= remaining;
+                let fits = shader_inside_table_view(reach, remaining, evaluation);
                 decisive_table_visit(watch, R::TableFits, 0, "shader_reach_inside_table_view", fits, Some(reach));
                 if !fits {
                     return Err(Why::at(refusal::IMAGE_TABLE_OUTSIDE_BINDING, base));
@@ -3157,7 +3408,7 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         super::ranges::guest_range_with(base, bytes, watch).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
     let entries = if STAGE_LIMIT {
-        let entries = table_entries(ptr_form, false, Some(bytes));
+        let entries = table_rows_in_extent(bytes, evaluation);
         let whole_rows = bytes / 32;
         decisive_table_visit(watch, R::TableNonempty, 0, "remaining_table_span_contains_a_row", whole_rows != 0, Some(bytes));
         if whole_rows != 0 {
@@ -3169,7 +3420,7 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         entries.map_err(|name| Why::at(name, base))?
     } else {
         let entries = bytes / 32;
-        if entries == 0 {
+        if !table_has_complete_row(bytes, evaluation) {
             return Err(Why::at(refusal::IMAGE_TABLE_EMPTY, base));
         }
         entries
@@ -3179,11 +3430,147 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         (Some(_), true) => TableProof::Resource,
         (None, _) => TableProof::Shader,
     });
-    Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource })
+    rdna::decide!(P, evaluation, "range.table_source.proof.proved",
+        Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource }))
+}
+
+enum TableForm<'a> {
+    Pointer,
+    Descriptor(&'a [rdna::analysis::Prov; 4]),
+    Unsupported,
+}
+
+#[inline(always)]
+fn table_source_form<'a, P: rdna::seal::EvaluationPolicy>(
+    words: &'a [rdna::analysis::Prov], evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> TableForm<'a> {
+    if words.len() == 2 {
+        return rdna::decide!(P, evaluation, "range.table_source.form.pointer", TableForm::Pointer);
+    }
+    match <&[rdna::analysis::Prov; 4]>::try_from(words) {
+        Ok(words) => rdna::decide!(P, evaluation, "range.table_source.form.descriptor", TableForm::Descriptor(words)),
+        Err(_) => rdna::decide!(P, evaluation, "range.table_source.form.refuse", TableForm::Unsupported),
+    }
+}
+
+#[inline(always)]
+fn biased_table_base<P: rdna::seal::EvaluationPolicy>(
+    base: u64, bias: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u64> {
+    match base.checked_add(bias).filter(|&base| base < super::ranges::GUEST_END) {
+        Some(base) => rdna::decide!(P, evaluation, "range.table_source.pointer.accept", Some(base & !3)),
+        None => rdna::decide!(P, evaluation, "range.table_source.pointer.refuse", None),
+    }
+}
+
+#[inline(always)]
+fn table_read_only<P: rdna::seal::EvaluationPolicy>(written: bool, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if !written {
+        rdna::decide!(P, evaluation, "range.table_source.written.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.written.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn authoritative_table_source<P: rdna::seal::EvaluationPolicy>(before: Option<usize>, after: Option<usize>, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if before == after {
+        rdna::decide!(P, evaluation, "range.table_source.no_substitution.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.no_substitution.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn table_source_has_extent<P: rdna::seal::EvaluationPolicy>(declared: Option<u64>, shader: Option<u64>, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if declared.is_some() || shader.is_some() {
+        rdna::decide!(P, evaluation, "range.table_source.extent.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.extent.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn table_has_complete_row<P: rdna::seal::EvaluationPolicy>(len: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if len >= 32 {
+        rdna::decide!(P, evaluation, "range.table_source.nonempty.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.nonempty.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn shader_inside_table_view<P: rdna::seal::EvaluationPolicy>(reach: u64, remaining: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if reach <= remaining {
+        rdna::decide!(P, evaluation, "range.table_source.inside_binding.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.inside_binding.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn analysed_table_residue<P: rdna::seal::EvaluationPolicy>(
+    residue: Option<u8>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u8> {
+    match residue {
+        Some(value) => rdna::decide!(P, evaluation, "range.table_source.grid.accept", Some(value)),
+        None => rdna::decide!(P, evaluation, "range.table_source.grid.refuse", None),
+    }
+}
+
+#[inline(always)]
+fn table_rows_in_extent<P: rdna::seal::EvaluationPolicy>(
+    bytes: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u64, &'static str> {
+    if !table_has_complete_row(bytes, evaluation) {
+        return Err(refusal::IMAGE_TABLE_EMPTY);
+    }
+    let rows = bytes / 32;
+    if rows > u64::from(tr::IMAGE_TABLE_MAX) {
+        rdna::decide!(P, evaluation, "range.table_source.rows.capacity", Err(refusal::IMAGE_TABLE_OVER))
+    } else {
+        rdna::decide!(P, evaluation, "range.table_source.rows.fit", Ok(rows))
+    }
 }
 
 pub(super) fn table_chain_word(chain: &super::resolve::Chain, offset: u64, watch: impl Watch) -> Result<Src, Why> {
-    let depth = chain.ops.len() < rdna::kernels::RESOLVE_MAX_OPS;
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "compute.rs::read_table", "table.read.chain_offset", "the current resolver chain and row word offset",
+        table_chain_word_evaluated, chain, offset, watch)
+}
+
+#[inline(always)]
+pub(super) fn table_chain_word_evaluated<P: rdna::seal::EvaluationPolicy>(
+    chain: &super::resolve::Chain, offset: u64, watch: impl Watch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Src, Why> {
+    let result = decide_table_chain_word(chain, offset, watch, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.table_chain.use", result)
+}
+
+#[inline(always)]
+fn table_chain_has_room<P: rdna::seal::EvaluationPolicy>(depth: usize, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if depth < rdna::kernels::RESOLVE_MAX_OPS {
+        rdna::decide!(P, evaluation, "range.table_chain.depth.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_chain.depth.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn table_chain_offset<P: rdna::seal::EvaluationPolicy>(
+    converted: Result<u32, std::num::TryFromIntError>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u32, std::num::TryFromIntError> {
+    match converted {
+        Ok(offset) => rdna::decide!(P, evaluation, "range.table_chain.offset.accept", Ok(offset)),
+        Err(error) => rdna::decide!(P, evaluation, "range.table_chain.offset.refuse", Err(error)),
+    }
+}
+
+#[inline(always)]
+fn decide_table_chain_word<P: rdna::seal::EvaluationPolicy>(
+    chain: &super::resolve::Chain, offset: u64, watch: impl Watch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Src, Why> {
+    let depth = table_chain_has_room(chain.ops.len(), evaluation);
     let offset_word = u32::try_from(offset);
     if watch.enabled() {
         watch.under_predicate("compute.rs::read_table", || {
@@ -3203,7 +3590,7 @@ pub(super) fn table_chain_word(chain: &super::resolve::Chain, offset: u64, watch
         return Err(refuse());
     }
     let mut chain = chain.clone();
-    chain.ops.push(super::resolve::Op::AlignedDeref32(offset_word.map_err(|_| refuse())?));
+    chain.ops.push(super::resolve::Op::AlignedDeref32(table_chain_offset(offset_word, evaluation).map_err(|_| refuse())?));
     Ok(Src::Chain(chain))
 }
 
@@ -3428,8 +3815,19 @@ pub(super) fn read_table_with_offer<const OBSERVE: bool, P>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
     device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
 ) -> Result<TableRead, Why> {
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        guest.watch, "compute.rs::read_table", "table.read.device", "the consumed table source and its ownership",
+        read_table_evaluated, guest, source, strict, spec, device_offer)
+}
+
+#[inline(always)]
+pub(super) fn read_table_evaluated<const OBSERVE: bool, P, Q: rdna::seal::EvaluationPolicy>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
+    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>, evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+) -> Result<TableRead, Why> {
     let watch = guest.watch;
-    watch.under_predicate("compute.rs::read_table", || check_table_rows(guest, source, strict, spec, device_offer))
+    let result = watch.under_predicate("compute.rs::read_table", || check_table_rows(guest, source, strict, spec, device_offer, evaluation));
+    rdna::consume_decision!(Q, evaluation, "range.table_read.use", result)
 }
 
 /// Both table readers use this result to admit or reject a complete CPU row.
@@ -3440,7 +3838,15 @@ fn table_row_format_usable(
     format: u16,
     watch: impl Watch,
 ) -> bool {
-    let usable = result.is_ok();
+    table_row_format_evaluated(result, format, watch, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+fn table_row_format_evaluated<P: rdna::seal::EvaluationPolicy>(
+    result: Result<super::images::vkformat::NativeFormat, &'static str>, format: u16, watch: impl Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    let usable = valid_table_row_format(result, evaluation);
     #[cfg(test)]
     decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", usable, Some(u64::from(format)));
     #[cfg(not(test))]
@@ -3448,15 +3854,74 @@ fn table_row_format_usable(
     usable
 }
 
-fn check_table_rows<const OBSERVE: bool, P>(
+#[inline(always)]
+fn table_read_route<P: rdna::seal::EvaluationPolicy>(address: &Addr, device_owned: impl FnOnce() -> bool, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if match address { Addr::Gpu(_) => true, Addr::Known(_) => device_owned() } {
+        rdna::decide!(P, evaluation, "range.table_read.device.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_read.device.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_table_row_format<P: rdna::seal::EvaluationPolicy>(format: Result<super::images::vkformat::NativeFormat, &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if format.is_ok() {
+        rdna::decide!(P, evaluation, "range.table_read.format.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_read.format.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn table_row_dimension<P: rdna::seal::EvaluationPolicy>(dim: Option<ImageDim>, first: Option<ImageDim>, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if dim.is_some() && first.is_none_or(|f| Some(f) == dim) {
+        rdna::decide!(P, evaluation, "range.table_read.dimension.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.table_read.dimension.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn table_word_result<T, P: rdna::seal::EvaluationPolicy>(
+    word: Result<T, Why>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<T, Why> {
+    match word {
+        Ok(value) => rdna::decide!(P, evaluation, "range.table_read.word.accept", Ok(value)),
+        Err(name) => rdna::decide!(P, evaluation, "range.table_read.word.refuse", Err(name)),
+    }
+}
+
+#[inline(always)]
+fn complete_table_row<T, P: rdna::seal::EvaluationPolicy>(
+    row: Option<T>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<T> {
+    match row {
+        Some(row) => rdna::decide!(P, evaluation, "range.table_read.row.accept", Some(row)),
+        None => rdna::decide!(P, evaluation, "range.table_read.row.refuse", None),
+    }
+}
+
+#[inline(always)]
+fn usable_table_row<P: rdna::seal::EvaluationPolicy>(
+    t: Tsharp, usable: bool, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<Tsharp> {
+    if usable {
+        rdna::decide!(P, evaluation, "range.table_read.usable.accept", Some(t))
+    } else {
+        rdna::decide!(P, evaluation, "range.table_read.usable.refuse", None)
+    }
+}
+
+fn check_table_rows<const OBSERVE: bool, P, Q: rdna::seal::EvaluationPolicy>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
-    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
+    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>, evaluation: &mut rdna::seal::Evaluation<'_, Q>,
 ) -> Result<TableRead, Why> {
     use super::issue::allwhy::what_if::wifrange::selection;
     let watch = guest.watch;
+    let survey = watch.surveys_operands();
     let TableSource { addr, bias, base, entries: n, .. } = source;
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
-    let observed_gate = if watch.enabled() {
+    let observed_gate = if survey {
         let offer = device_offer();
         let gate = super::bindless::record_table_gate(n, 0, offer, watch);
         if let Some(offer) = offer {
@@ -3472,13 +3937,10 @@ fn check_table_rows<const OBSERVE: bool, P>(
         selection::index_domain(n, watch);
         gate.and_then(Result::err)
     } else {
-        super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
+        super::bindless::table_gate_watched(n, watch).map_err(|name| Why::at(name, base))?;
         None
     };
-    let on_device = match &addr {
-        Addr::Gpu(_) => true,
-        Addr::Known(_) => guest.gpu_written(base, 32 * n),
-    };
+    let on_device = table_read_route(&addr, || guest.gpu_written(base, 32 * n), evaluation);
     watch.route(R::TableDevice, on_device, "device_table_read");
     decisive_table_visit(watch, R::TableDevice, 0, "table_read_uses_device_resolver", on_device, Some(base));
     if on_device {
@@ -3495,7 +3957,8 @@ fn check_table_rows<const OBSERVE: bool, P>(
                     Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j),
                     Addr::Gpu(chain) => table_chain_word(chain, off, watch),
                 });
-                if watch.enabled() {
+                let result = table_word_result(result, evaluation);
+                if survey {
                     let (outcome, value, reason) = match &result {
                         Ok(Src::Known(word)) => {
                             known[j as usize] = Some(*word);
@@ -3513,13 +3976,13 @@ fn check_table_rows<const OBSERVE: bool, P>(
                 }
                 match result {
                     Ok(word) => words.push(word),
-                    Err(why) if watch.enabled() => { first_error.get_or_insert(why); }
+                    Err(why) if survey => { first_error.get_or_insert(why); }
                     Err(why) => return Err(why),
                 }
             }
-            if watch.enabled() {
+            if survey {
                 let format_word = known[1];
-                super::images::observe_texture_fields_in(known, None, false, None, watch);;
+                super::images::observe_texture_fields_in(known, None, false, None, watch);
                 if missing_format_writer { known[1] = None; }
                 observe_table_row_shape(&known, None, false, spec, watch);
                 let observed = observe_table_format(format_word.map(|word| ((word >> 20) & 0x1ff) as u16), missing_format_writer, watch);
@@ -3532,7 +3995,7 @@ fn check_table_rows<const OBSERVE: bool, P>(
                 let candidate = observe_device_table_candidate(k, &known, format, watch);
                 selection::slot(k, if candidate { selection::Slot::Unknown } else { selection::Slot::Null }, watch);
             }
-            if let Ok(row) = <[Src; 8]>::try_from(words) {
+            if let Some(row) = complete_table_row(<[Src; 8]>::try_from(words).ok(), evaluation) {
                 entries.push(row);
             }
         }
@@ -3558,12 +4021,12 @@ fn check_table_rows<const OBSERVE: bool, P>(
             let result = read_table_word(guest, j, &mut missing_format_writer, || {
                 guest.word_with_evidence(R::TableWord, j as u8, || guest.word(a + 4 * j as u64))
             });
-            match result {
+            match table_word_result(result, evaluation) {
                 Ok(v) => {
                     *dw = v;
-                    if watch.enabled() { known[j] = Some(v); }
+                    if survey { known[j] = Some(v); }
                 }
-                Err(e) if watch.enabled() => {
+                Err(e) if survey => {
                     why.get_or_insert(e.verdict);
                     if strict || e.verdict == refusal::DESC_NOT_PROVEN { first_error.get_or_insert(e); }
                 }
@@ -3576,11 +4039,11 @@ fn check_table_rows<const OBSERVE: bool, P>(
         }
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
-        let complete = why.is_none();
+        let complete = complete_table_row(why.is_none().then_some(()), evaluation).is_some();
         let format_word = known[1];
-        let format_unproved = watch.enabled() && (missing_format_writer || format_word.is_none());
-        if watch.enabled() {
-            super::images::observe_texture_fields_in(known, None, false, None, watch);;
+        let format_unproved = survey && (missing_format_writer || format_word.is_none());
+        if survey {
+            super::images::observe_texture_fields_in(known, None, false, None, watch);
             watch.exact(R::TableRow, complete, Some(k));
             decisive_table_visit(watch, R::TableRow, 0, "cpu_table_row_has_all_words", complete, Some(k));
             if missing_format_writer { known[1] = None; }
@@ -3588,9 +4051,9 @@ fn check_table_rows<const OBSERVE: bool, P>(
         }
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
         // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
-        let observed_format = watch.enabled().then(|| observe_table_format(format_word.map(|_| t.format), missing_format_writer, watch)).flatten();
-        let compatible_dim = || {
-            let matches = dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        let observed_format = survey.then(|| observe_table_format(format_word.map(|_| t.format), missing_format_writer, watch)).flatten();
+        let compatible_dim = |evaluation: &mut rdna::seal::Evaluation<'_, Q>| {
+            let matches = table_row_dimension(dim, first, evaluation);
             if !first_format_unproved {
                 decisive_table_visit(watch, R::TableRowDim, 0, "table_row_dimension_matches_first_usable_row", matches, Some(u64::from(t.ty)));
             }
@@ -3603,8 +4066,8 @@ fn check_table_rows<const OBSERVE: bool, P>(
                 Some(super::images::vkformat::resolve(t.format))
             };
             match resolved {
-                Some(result) => table_row_format_usable(result, t.format, watch) && compatible_dim(),
-                None if watch.enabled() => {
+                Some(result) => table_row_format_evaluated(result, t.format, watch, evaluation) && compatible_dim(evaluation),
+                None if survey => {
                     first_error.get_or_insert_with(|| Why::at("unknown:image_table_format:device_offer", a));
                     false
                 }
@@ -3613,7 +4076,7 @@ fn check_table_rows<const OBSERVE: bool, P>(
         } else {
             false
         };
-        if watch.enabled() {
+        if survey {
             let incomplete = !complete || format_unproved || first_format_unproved || matches!(observed_format, Some(Ok(None)));
             if incomplete {
                 watch.unknown(R::TableRowUsable, "table_row_inputs_unproved");
@@ -3652,7 +4115,7 @@ fn check_table_rows<const OBSERVE: bool, P>(
         if let Some(why) = why {
             unread.push((k as u32, why));
         }
-        entries.push(usable.then_some(t));
+        entries.push(usable_table_row(t, usable, evaluation));
     }
     if let Some(error) = first_error { return Err(error); }
     Ok(TableRead::Cpu(entries, unread))
@@ -3762,6 +4225,18 @@ fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>
             let out = row.at(k) as u32;
             if classed { Job::table_entry_classed(w.to_vec(), out, binding) } else { Job::table_entry(w.to_vec(), out, binding) }
         })
+}
+
+pub(super) fn adopt_table_probe(
+    observation: &super::issue::allwhy::what_if::table_readback::FencedSelection,
+    predicate: &'static str,
+    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+) {
+    let (seal, mask) = observation.marker();
+    // The observation can only originate from the assigned command region
+    // read after the probe dispatch was recorded and its fence completed.
+    unsafe { rdna::seal::stage_table_probe_readback(seal, evaluation, mask, predicate) };
+    rdna::consume_decision!(rdna::seal::On, evaluation, "range.shader_table.use", ())
 }
 
 fn table_probe_requests<const WHAT_IF: bool>(
@@ -4078,18 +4553,41 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
     fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
+        self.plan_evaluated(arena, program, addr, rsrc2, seeds, &mut rdna::seal::Evaluation::off())
+    }
+
+    #[inline(always)]
+    pub(super) fn plan_evaluated<Q: rdna::seal::EvaluationPolicy>(
+        &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    ) -> Result<Arc<Analysed>, Why> {
+        let plan = self.decide_plan(arena, program, addr, rsrc2, seeds, evaluation);
+        rdna::consume_decision!(Q, evaluation, "range.compute_plan.use", plan)
+    }
+
+    fn decide_plan<Q: rdna::seal::EvaluationPolicy>(
+        &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    ) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, rsrc2, seeds);
-        if let Some(f) = self.facts.get(&key) {
-            return f.clone().map_err(|n| Why::at(n, addr));
+        let facts = match self.facts.get(&key) {
+            Some(facts) => facts.clone(),
+            None => {
+                let facts = Self::analyse(arena, program, addr, rsrc2, seeds);
+                self.facts.insert(key, facts.clone());
+                facts
+            }
+        };
+        match facts {
+            Ok(plan) => rdna::decide!(Q, evaluation, "range.compute_plan.accept", Ok(plan)),
+            Err(name) => rdna::decide!(Q, evaluation, "range.compute_plan.refuse", Err(Why::at(name, addr))),
         }
-        let made = Self::analyse(arena, program, addr, rsrc2, seeds);
-        self.facts.insert(key, made.clone());
-        made.map_err(|n| Why::at(n, addr))
     }
 
     fn observed_plan(&self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, rsrc2, seeds);
-        self.facts.get(&key).cloned().unwrap_or_else(|| Self::analyse(arena, program, addr, rsrc2, seeds)).map_err(|n| Why::at(n, addr))
+        self.facts.get(&key).cloned().unwrap_or_else(|| Self::analyse(arena, program, addr, rsrc2, seeds))
+            .map_err(|name| Why::at(name, addr))
     }
 
     fn decode_program(arena: &dyn Arena, program: u64, addr: u64) -> Result<Vec<rdna::Inst>, &'static str> {
@@ -4170,6 +4668,41 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
         pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
     ) -> Result<Placed, Why> {
+        self.place_sealed_with(arena, range, storage, pointer, watch, window, watch)
+    }
+
+    #[inline(always)]
+    fn place_sealed_with<const WHAT_IF: bool>(
+        &self, arena: &dyn Arena, range: GuestRange, storage: bool,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch, seal: impl Watch,
+    ) -> Result<Placed, Why> {
+        let check = if range.len == 0 { "binding.resource.null" } else { "binding.resource.placement" };
+        seal.seal_range_call("compute.rs::SeamCompute::place", check, "native placement of the requested guest range", |context| {
+            if let Some((batch, input)) = context {
+                let mut evaluation = super::issue::allwhy::what_if::wifrange::command_evaluation(batch, input);
+                self.place_evaluated(arena, range, storage, pointer, watch, window, &mut evaluation)
+            } else {
+                self.place_evaluated(arena, range, storage, pointer, watch, window, &mut rdna::seal::Evaluation::off())
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn place_evaluated<const WHAT_IF: bool, Q: rdna::seal::EvaluationPolicy>(
+        &self, arena: &dyn Arena, range: GuestRange, storage: bool,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
+        evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    ) -> Result<Placed, Why> {
+        let result = self.decide_place(arena, range, storage, pointer, watch, window, evaluation);
+        rdna::consume_decision!(Q, evaluation, "range.compute_place.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_place<const WHAT_IF: bool, Q: rdna::seal::EvaluationPolicy>(
+        &self, arena: &dyn Arena, range: GuestRange, storage: bool,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
+        evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    ) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
         let validated = super::ranges::guest_range_with(base, len, watch);
@@ -4202,24 +4735,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         validated.map_err(|name| Why::at(name, base))?;
         if len == 0 {
-            let allowed = !storage || self.gpu.null_storage();
+            let allowed = compute_empty_binding(storage, || self.gpu.null_storage(), evaluation);
             decisive_table_visit(watch, R::ResourceNull, 0, "empty_resource_has_valid_storage_route", allowed, Some(base));
             if !allowed {
                 return Err(Why::at("buffer_null_descriptor_unavailable", base));
             }
             return Ok(Placed { buf: None, range, offset: 0, vk_range: 0, bias: 0 });
         }
-        let storage_fits = !storage || len <= self.gpu.max_range();
+        let storage_fits = compute_storage_length(storage, len, || self.gpu.max_range(), evaluation);
         decisive_table_visit(watch, R::ResourceStorageLength, 0, "nonempty_storage_range_fits_device_limit", storage_fits, Some(len));
         if !storage_fits {
             return Err(Why::named(refusal::BUFFER_UNRESOLVED, "buffer_over_device_range", base));
         }
-        let shader_fits = u32::try_from(len).is_ok();
+        let shader_fits = compute_shader_length(len, evaluation);
         decisive_table_visit(watch, R::ResourceShaderLength, 0, "nonempty_buffer_length_fits_shader_dword", shader_fits, Some(len));
         if !shader_fits {
             return Err(Why::at("buffer_over_shader_range", base));
         }
-        let located = arena.locate(range);
+        let located = compute_locate(arena, range, evaluation);
         if WHAT_IF && let Some((trace, resource)) = pointer {
             let (taken, route) = match located {
                 Ok(_) => (true, "global_pointer_mapped"),
@@ -4598,7 +5131,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let code_base = program_address(regs);
         #[cfg(feature = "live5-timing")]
         super::live5time::mark(super::live5time::Part::DSetup);
-        let analysed = self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs))?;
+        let analysed = watch.seal_range_call(
+            "compute/survey.rs::binding_ranges_for_dispatch",
+            "binding.plan",
+            "selected dispatch program, RSRC2 and launch registers",
+            |context| match context {
+                Some((batch, input)) => {
+                    let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::begin(batch, || input);
+                    self.plan_evaluated(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut evaluation)
+                }
+                None => self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs)),
+            },
+        )?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
         // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
@@ -4666,7 +5210,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
-        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, watch: () };
+        let guest = super::guest::GuestReader::<false, _> {
+            arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
+            log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, watch,
+        };
 
         // Prove all table bounds before placing its bindings or recording the dispatch.
         let mut table_sources = Vec::new();
@@ -4676,9 +5223,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if has_table {
             let mut counts = C::Tables::EMPTY;
             for (i, _) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
+                watch.resource(i);
                 match table_source(&guest, plan, i, &bindings, &user, code_base, &mut counts) {
                     Ok(source) => {
-                        source.include_backing(&mut table_backings, plan, i);
+                        source.include_backing_with(&mut table_backings, plan, i, watch);
                         table_sources.push(Some(source));
                     }
                     Err(e) if run_all && table_can_be_empty(e.verdict) => {
@@ -4732,12 +5280,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut jobs: Vec<Job> = Vec::new();
         for (l, off) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
             let ptr = guest.chain_ptr(&l.ptr, &user, code_base)?;
-            let chain = match &ptr {
-                Addr::Gpu(c) => Some(c.clone()),
-                // A known pointer to data a shader wrote: the device copies the words.
-                Addr::Known(base) if guest.gpu_written(*base + l.offset as u64, 4 * u64::from(l.dwords)) => Some(Chain { base: *base, ops: Vec::new() }),
-                Addr::Known(_) => None,
-            };
+            let chain = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                watch, "compute/survey.rs::observe_dispatch_sgpr", "binding.sgpr.device",
+                "the resolved scalar pointer and ownership of its complete load span",
+                sgpr_source_evaluated, &ptr, |base| guest.gpu_written(base + u64::from(l.offset), 4 * u64::from(l.dwords)));
             if let Some(c) = chain {
                 jobs.push(Job::load(Src::Chain(c), l.offset, off, l.dwords));
                 continue;
@@ -4761,6 +5307,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
         let mut probe_requests = Vec::new();
+        let mut device_probe_requests = Vec::new();
         let probe_capacity = if WHAT_IF && run_all && bindless {
             trace.scope().map(|scope| scope.shader_probe.remaining())
         } else {
@@ -4785,9 +5332,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
+            watch.resource(i);
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResDesc);
-            let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
+            let slot = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                watch, "compute/survey.rs::survey_resources", "binding.resource.slot", "the selected resource and stored binding list",
+                resource_slot_evaluated, &slots, i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             // A binding the lowering made that a dispatch cannot fill is refused by its name. The comparing form of a sampler
             // (`compare_sampler`) is bound where the program has a depth-comparing sample through it (`compare.rs`).
             if let Some(n) = compare::unsupported(&slots, i, &analysed.compare_pairs) {
@@ -4804,7 +5354,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let mut any_gpu = false;
             if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
-                    let v = guest.chain_prov(p, &user, code_base)?;
+                    let v = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                        watch, "compute/survey.rs::survey_resources", "binding.resource.word",
+                        "resource provenance and recorded user data at the original dword",
+                        resource_word_evaluated, || guest.chain_prov(p, &user, code_base))?;
                     if let Val::Known(x) = v {
                         w[k] = x;
                     }
@@ -4878,6 +5431,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if res.kind == ResKind::Sampler && !pairs.iter().any(|p| p.1 == i) {
                             gpu_bind_jobs.push((jobs.len(), i));
                         }
+                        if WHAT_IF && probe_capacity.is_some() && res.kind == ResKind::Image {
+                            device_probe_requests.push(shader_probe::DeviceRequest { resource: i, table_entry: None, job: jobs.len() });
+                        }
                         jobs.push(match (res.kind, res.written) {
                             (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
                             (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
@@ -4894,21 +5450,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
                         let v = Vsharp::decode(&w);
                         vsharp = Some(v);
-                        if buffer_spec(res.formatted, &v) != slot.spec {
+                        let spec_matches = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                            watch, "compute/survey.rs::survey_resources", "binding.resource.spec",
+                            "the buffer form of the selected translation and its stored resource spec",
+                            buffer_spec_evaluated, res.formatted, &v, slot.spec);
+                        if !spec_matches {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        let size = buffer_range_with(&v, res, addressed, wave64, i as u64, trace).map_err(|n| Why::at(n, v.base))?;
+                        let size = buffer_range_with_watch(&v, res, addressed, wave64, i as u64, trace, watch).map_err(|n| Why::at(n, v.base))?;
                         if res.scalar {
                             (v.base & !3, size, 0, u32::MAX)
                         } else {
                             (v.base, size, v.stride, v.index_limit())
                         }
                     } else {
-                        let table_bytes = table_backings.bytes(i).map_err(Why::new)?;
+                        let table_bytes = table_backings.bytes_with(i, watch).map_err(Why::new)?;
                         let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
                         (base, bytes, 0, u32::MAX)
                     };
-                    let len = match super::ranges::require_bytes(size, res.kind) {
+                    let len = match super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) if run_all && addressed && cx.ring != 0 && !res.written => {
                             taints.push((name, base, Vec::new()));
@@ -4920,16 +5480,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let window = (watch.enabled() && !addressed).then(|| super::ranges::StorageWindowVisits::new(watch));
                     let pointer = (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64));
                     let placed = if let Some(window) = window.as_ref() {
-                        self.place_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window)
+                        self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window, watch)
                     } else {
-                        self.place_with::<WHAT_IF>(cx.io.arena, range, !addressed, pointer, (), ())
+                        self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, !addressed, pointer, (), (), watch)
                     };
                     let placed = match placed {
                         Ok(placed) => placed,
                         Err(why) => {
                             if let Some(window) = window {
                                 watch.resource(i);
-                                window.binding_decision();
+                                let _ = window.adopt(Err::<(), _>(why.verdict));
                             }
                             return Err(why);
                         }
@@ -5024,9 +5584,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             let supports = |fm, ft| gpu.buffer_format_supports(fm, ft);
                             let view = if WHAT_IF {
                                 let tainted = stand_in.is_some() || cx.unrun.tainted_now();
-                                super::fmtbuf::texel_view_with(&limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset, |checks| {
-                                    trace.texel_view(i as u64, checks, tainted);
-                                })
+                                let mut evaluate = || super::fmtbuf::texel_view_with_watch_and_observe(
+                                    &limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset,
+                                    watch, |checks| trace.texel_view(i as u64, checks, tainted),
+                                );
+                                if tainted { watch.under_taint("texel_range_or_descriptor_unproved", evaluate) } else { evaluate() }
                             } else {
                                 super::fmtbuf::texel_view(&limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset)
                             };
@@ -5047,6 +5609,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
+                            let bind = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                                watch, "compute/survey.rs::observe_texel_binding", "binding.texel.route",
+                                "the selected texel binding and translation's addressed route",
+                                texel_route_evaluated, bind, addressed).map_err(|name| Why::at(name, base))?;
                             match bind {
                                 super::fmtbuf::TexelBind::View { format, range } => {
                                     // The row of the view's class is of the kind the view is made for (a mismatch is the store's own).
@@ -5057,10 +5623,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 }
                                 // A raw texel buffer is read by the resource's device address: a program that reads its buffers through
                                 // descriptors has no such access.
-                                super::fmtbuf::TexelBind::Raw { layout, view_refusal } => {
-                                    if !addressed {
-                                        return Err(Why::at(view_refusal, base));
-                                    }
+                                super::fmtbuf::TexelBind::Raw { layout, .. } => {
                                     // A module that stores a scaled format here is counted once a frame by the census tool (`texel_scaled_store_cvt_rule`);
                                     // else this is a flag test and a shift per raw resource.
                                     if C::ENABLED && super::fmtbuf::raw_is_scaled(layout) && mine.iter().any(|t| t.store) {
@@ -5134,7 +5697,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if levels.contains(&(level - t.base_level)) {
                                 overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw, i, Some(&mut *trace));
                             }
-                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
+                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
                         }
                         bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
                     } else {
@@ -5160,7 +5723,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             });
                         }
                         overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
                 }
@@ -5208,6 +5771,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 let row = layout.entries(extent);
                                 table_probe_requests(trace, &mut probe_requests, capacity, i, entries.len(),
                                     (!entries.is_empty()).then_some(jobs.len()), probe_base, |k| row.at(k));
+                                device_probe_requests.extend((0..entries.len()).map(|entry| shader_probe::DeviceRequest {
+                                    resource: i, table_entry: Some(entry), job: jobs.len() + entry,
+                                }));
                             }
                             jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
                             continue;
@@ -5233,10 +5799,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                         }
                         // An entry that is not the stored program's kind of view is never bound as another kind.
-                        let bound_as = table_entry_spec(t, slot.spec, ()).and_then(|()| {
+                        watch.row(u64::from(k));
+                        let bound_as = table_entry_spec(t, slot.spec, watch).and_then(|()| {
                             match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {
                                 Some(name) => Err(name),
-                                None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),
+                                None => super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t.raw, false, uses, watch),
                             }
                         });
                         match bound_as {
@@ -5631,6 +6198,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     }
                     Bound::Buffer { res, binding, placed, back, texel: Some((view, class_word)), .. } => {
+                        watch.resource(*res);
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
                         // A raw texel buffer has none: its bind word says so and the shader reads the range by its address.
                         // (An empty range, `range` 0: slot 0 of the array, the null descriptor: reads 0, stores are dropped.)
@@ -5639,7 +6207,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 0
                             } else {
                                 let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                                let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
+                                let slot = watch.seal_range_call("bindless.rs::observe_texel_registration", "binding.register.allocation",
+                                    "the actual texel buffer, descriptor range, format and table binding", |context| {
+                                        let offset = buf.offset - *back;
+                                        if let Some((batch, input)) = context {
+                                            let mut evaluation = rdna::seal::Evaluation::begin(batch, || input);
+                                            self.gpu.slot_texel_replay(buf.buffer, offset, *range, *format, *binding, &mut evaluation)
+                                        } else {
+                                            self.gpu.slot_texel(buf.buffer, offset, *range, *format, *binding)
+                                        }
+                                    }).map_err(Why::new)?;
                                 if slot.binding != *binding {
                                     return Err(Why::new(super::bindless::BINDING_DIFFERS));
                                 }
@@ -5736,15 +6313,30 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
-        let (probe_ticket, probe_shader) = if WHAT_IF && !probe_requests.is_empty() && let Some(scope) = trace.scope() {
-            match scope.shader_probe.begin(*at, cb, probe_requests, &block) {
+        let (mut probe_ticket, probe_shader) = if WHAT_IF && run_all && bindless
+            && (has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
+        {
+            // Table ordinals in this directory are the translator's order.
+            // Every native table entry has an addressed branch record,
+            // independent of the bounded resolver-word capture requests.
+            let lookups: Vec<_> = plan.resources.iter().enumerate()
+                .filter(|(_, resource)| resource.kind == ResKind::ImageTable)
+                .map(|(table, _)| {
+                    let layout = TableLayout::of(plan, &pairs, table);
+                    let entries = TableExtent::read(&block, layout.bind).len;
+                    shader_probe::Lookup { table, entries }
+                }).collect();
+            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups, device_probe_requests) {
                 Ok(mut ticket) => {
-                    let shader = scope.shader_probe.shader(prog.object.shader, || {
-                        let insts = Self::decode_program(cx.io.arena, program, code_base)?;
-                        cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
-                    });
-                    ticket.selection(shader.map(|_| ()));
-                    (Some(ticket), shader.ok())
+                    let shader = has_table.then(|| {
+                        let shader = scope.shader_probe.shader(prog.object.shader, || {
+                            let insts = Self::decode_program(cx.io.arena, program, code_base)?;
+                            cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
+                        });
+                        ticket.selection(shader.map(|shader| shader.seal));
+                        shader.ok()
+                    }).flatten();
+                    (Some(ticket), shader)
                 }
                 Err(name) => {
                     for check in [ShadowCheck::TableAddress, ShadowCheck::TableWords, ShadowCheck::TableSelection] {
@@ -5773,9 +6365,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
                             .map(|&(i, addr)| (i - first, addr)).collect();
                         first = end;
-                        if !outputs.is_empty() && let Ok(recorded) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
+                        if !outputs.is_empty() && let Ok((recorded, publication)) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
                             at.queue, ring, runs, uses, Some(picture_ring), &outputs)
                         {
+                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
+                                ticket.publish_texture_views(&outputs, publication);
+                            }
                             return Ok(recorded);
                         }
                     }
@@ -5784,8 +6379,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-                let probed = WHAT_IF && !probe_outputs.is_empty()
-                    && self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs).is_ok();
+                let probed = if WHAT_IF && !probe_outputs.is_empty() {
+                    match self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs) {
+                        Ok((_, publication)) => {
+                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
+                                ticket.publish_texture_views(&probe_outputs, publication);
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
                 if !probed {
                     self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
                 }
@@ -5820,9 +6426,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     if watch.enabled() {
                         watch.resource(*res);
-                        storage_windows.next().expect("visit for each storage binding in resource order").binding_decision();
+                        storage_windows.next().expect("visit for each storage binding in resource order")
+                            .adopt(Ok(desc)).map_err(Why::new)?
+                    } else {
+                        desc
                     }
-                    desc
                 }
                 // Their indices are in the SGPR block.
                 Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
@@ -5871,7 +6479,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let recorded = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
             self.gpu.push_table_probe(cb, &prog.object, ticket.address());
-            self.gpu.dispatch(cb, &ComputeObject { shader, ..prog.object }, &descs, launch)
+            self.gpu.dispatch(cb, &ComputeObject { shader: shader.shader, ..prog.object }, &descs, launch)
         } else {
             self.gpu.dispatch(cb, &prog.object, &descs, launch)
         };
@@ -5895,7 +6503,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 lookup, substitute, prog.object.shader);
         }
         if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
-            scope.shader_probe.copy(cb, ticket);
+            scope.shader_probe.queue(ticket);
         }
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
@@ -6469,8 +7077,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
     }
 
     fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, shadow: &mut ShadowScope) -> Verdict {
-        let mut range_scope = ShadowScope::default();
-        let capture = allwhy::what_if::wifrange::Capture::new(*at, &mut range_scope, cx.io.rec.write_epoch());
+        let mut range_scope = shadow.range_call_scope();
+        let capture = allwhy::what_if::wifrange::Capture::native(*at, &mut range_scope, cx.io.rec.write_epoch());
         capture.stage("compute");
         let verdict = self.dispatch_with::<true, true>(at, d, program, regs, cx, Some(evidence), Some(shadow), &capture);
         shadow.append_range_checks(*at, range_scope);
@@ -6822,12 +7430,12 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
-    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
-        let recorded = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs)?;
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)]) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
+        let (recorded, publication) = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs)?;
         if recorded {
             self.table_in = None;
         }
-        Ok(recorded)
+        Ok((recorded, publication))
     }
 
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
@@ -6922,6 +7530,14 @@ impl CsGpu for VkGpu {
         super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.texel(buffer, offset, range, format, binding)
     }
 
+    fn slot_texel_replay(
+        &mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32,
+        evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?
+            .texel_evaluated(buffer, offset, range, format, binding, evaluation)
+    }
+
     fn sgpr_offer(&self) -> Option<&crate::gpu::offer::Offer> {
         crate::gpu::offer::current()
     }
@@ -6948,10 +7564,11 @@ impl CsGpu for VkGpu {
 #[allow(clippy::too_many_arguments)]
 fn take_image(
     images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
-    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>,
+    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
-    let surface = images.texture_used(io, w, written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+    let surface = super::images::texture_used_watched(images, io, w, written, uses, watch)
+        .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
     // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
     // binding of this dispatch holds on that base is the image that was replaced.
     if images.grown() != *grown {

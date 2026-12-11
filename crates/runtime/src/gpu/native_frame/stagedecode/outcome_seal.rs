@@ -162,8 +162,8 @@ pub(super) fn adopt_resource_spec<P: EvaluationPolicy>(evaluation: &mut Evaluati
 }
 
 #[inline(always)]
-fn check_image_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resources: &mut [ResSpec], images: &[(usize, MimgFacts)], compared: u64) -> Result<(), &'static str> {
-    match super::one_form_images(resources, images, compared) {
+fn check_image_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resources: &mut [ResSpec], images: &[(usize, MimgFacts)], compared: u64, watch: impl super::Watch) -> Result<(), &'static str> {
+    match super::one_form_images_watched(resources, images, compared, watch) {
         Ok(value) => rdna::decide!(P, evaluation, "translation.stage.image_form.accepted", Ok(value)),
         Err(reason) => rdna::decide!(P, evaluation, "translation.stage.image_form.refused", Err(reason)),
     }
@@ -171,7 +171,12 @@ fn check_image_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, res
 
 #[inline(always)]
 pub(super) fn adopt_image_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resources: &mut [ResSpec], images: &[(usize, MimgFacts)], compared: u64) -> Result<(), &'static str> {
-    let result = check_image_form(evaluation, resources, images, compared);
+    adopt_image_form_with(evaluation, resources, images, compared, ())
+}
+
+#[inline(always)]
+pub(super) fn adopt_image_form_with<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resources: &mut [ResSpec], images: &[(usize, MimgFacts)], compared: u64, watch: impl super::Watch) -> Result<(), &'static str> {
+    let result = check_image_form(evaluation, resources, images, compared, watch);
     rdna::consume_decision!(P, evaluation, "translation.stage.image_form.consume", result)
 }
 

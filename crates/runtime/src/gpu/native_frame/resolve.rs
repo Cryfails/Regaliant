@@ -677,9 +677,16 @@ fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[
     Ok(BufRec { addr: dev, size: extent as u32, stride, limit })
 }
 
+pub(super) struct TexturePublication {
+    pub seal: rdna::seal::TableProbeSeal,
+    pub version: u64,
+    pub views: HashMap<(u32, u32), super::bindless::PublishedView>,
+}
+
 struct Pipe {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+    texture_probe: Option<rdna::seal::TableProbeSeal>,
 }
 
 fn pipe<const PICTURES: bool, const TABLE_PROBE: bool>() -> Result<&'static Pipe, &'static str> {
@@ -701,12 +708,13 @@ fn pipe<const PICTURES: bool, const TABLE_PROBE: bool>() -> Result<&'static Pipe
         unsafe {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::RESOLVE_PC_DWORDS }];
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("desc resolve layout: {e}"))?;
-            let code = if TABLE_PROBE {
-                rdna::kernels::desc_resolve_table_probe::<PICTURES>()
+            let (code, texture_probe) = if TABLE_PROBE {
+                let (code, seal) = rdna::kernels::desc_resolve_table_probe::<PICTURES>();
+                (code, Some(seal))
             } else if PICTURES {
-                rdna::kernels::desc_resolve_pictures()
+                (rdna::kernels::desc_resolve_pictures(), None)
             } else {
-                rdna::kernels::desc_resolve()
+                (rdna::kernels::desc_resolve(), None)
             };
             let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("desc resolve module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
@@ -715,7 +723,7 @@ fn pipe<const PICTURES: bool, const TABLE_PROBE: bool>() -> Result<&'static Pipe
             // cache file of the old front end (a cache is a start-up saving, never a thing the resolver's correctness leans on).
             let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("desc resolve pipeline: {e}"));
             c.device.destroy_shader_module(module, None);
-            Ok(Pipe { pipeline: pipeline?[0], layout })
+            Ok(Pipe { pipeline: pipeline?[0], layout, texture_probe })
         }
     })
     .as_ref()
@@ -961,11 +969,11 @@ impl Resolver {
     /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
-        self.record_variant::<false, false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[], None)
+        self.record_variant::<false, false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[], None, None)
     }
 
     pub(super) fn record_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.record_variant::<true, false, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None)
+        self.record_variant::<true, false, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None, None)
     }
 
     #[inline(always)]
@@ -1000,7 +1008,7 @@ impl Resolver {
         jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64,
         evidence: &mut PictureJobEvidence<'_>,
     ) -> Result<bool, &'static str> {
-        match self.record_variant::<true, false, true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], Some(evidence)) {
+        match self.record_variant::<true, false, true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], Some(evidence), None) {
             // The picture loop never passes an empty chunk and picture
             // dispatches never take Resolver::joins.
             Ok(true) => rdna::decide!(P, evaluation, "image.picture.record.dispatched", Ok(true)),
@@ -1021,15 +1029,24 @@ impl Resolver {
     pub(super) fn record_table_probe(
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
         ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],
-    ) -> Result<bool, &'static str> {
-        if let Some(pictures) = picture_ring {
-            self.record_variant::<true, true, false>(cb, jobs, stamp, seq, queue, ring, runs, true, pictures, probe, None)
+    ) -> Result<(bool, Option<TexturePublication>), &'static str> {
+        let mut publication = None;
+        let recorded = if let Some(pictures) = picture_ring {
+            self.record_variant::<true, true, false>(cb, jobs, stamp, seq, queue, ring, runs, true,
+                pictures, probe, None, Some(&mut publication))
         } else {
-            self.record_variant::<false, true, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, probe, None)
-        }
+            self.record_variant::<false, true, false>(cb, jobs, stamp, seq, queue, ring, runs, uses,
+                0, probe, None, Some(&mut publication))
+        }?;
+        Ok((recorded, publication))
     }
 
-    fn record_variant<const PICTURES: bool, const TABLE_PROBE: bool, const OBSERVE: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)], mut evidence: Option<&mut PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
+    fn record_variant<const PICTURES: bool, const TABLE_PROBE: bool, const OBSERVE: bool>(
+        &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
+        ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)],
+        mut evidence: Option<&mut PictureJobEvidence<'_>>,
+        publication: Option<&mut Option<TexturePublication>>,
+    ) -> Result<bool, &'static str> {
         if jobs.is_empty() {
             return Ok(false);
         }
@@ -1051,7 +1068,7 @@ impl Resolver {
         if TABLE_PROBE {
             for &(index, address) in probe {
                 let job = jobs.get(index).ok_or(refusal::REFUSED)?;
-                if job.kind != Kind::Image || job.flags & rdna::kernels::JOB_FLAG_TABLE_ENTRY == 0 {
+                if job.kind != Kind::Image {
                     return Err(refusal::REFUSED);
                 }
                 let offset = index * rdna::kernels::RESOLVE_JOB_DWORDS as usize;
@@ -1108,6 +1125,14 @@ impl Resolver {
                 t.flush_keys(cb);
             }
             let (k, cap) = t.key_table();
+            if TABLE_PROBE && let Some(publication) = publication && let Some(seal) = pipe.texture_probe {
+                // Captured under the same lock as the exact publication
+                // this resolver dispatch reads. Rebinds later in the
+                // command stream cannot replace these view identities.
+                *publication = Some(TexturePublication {
+                    seal, version: t.key_version(), views: t.published_views(),
+                });
+            }
             (k, cap, t.key_version())
         };
         if keys == 0 {

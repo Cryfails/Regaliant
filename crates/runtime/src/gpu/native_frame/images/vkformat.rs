@@ -290,16 +290,32 @@ pub fn kind_format(id: u16) -> Option<vk::Format> {
 }
 
 pub(in crate::gpu::native_frame) fn preferred(id: u16) -> Result<NativeFormat, &'static str> {
+    preferred_evaluated(id, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn preferred_evaluated<P: rdna::seal::EvaluationPolicy>(
+    id: u16, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<NativeFormat, &'static str> {
+    let result = preferred_candidate(id, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.tsharp.encoding.use", result)
+}
+
+fn preferred_candidate<P: rdna::seal::EvaluationPolicy>(
+    id: u16, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<NativeFormat, &'static str> {
     let base = base_format(id);
     let formats = if base.is_none() { candidates(id) } else { None };
     #[cfg(test)]
     descriptor_branch!(ImageFormatEncoding, base.is_some() || formats.is_some());
     if let Some(format) = base {
-        return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
+        return rdna::decide!(P, evaluation, "range.tsharp.encoding.base", Ok(NativeFormat { format, chan: IDENTITY_CHAN }));
     }
-    let (_, formats) = formats.ok_or(name::TEXTURE_FORMAT)?;
+    let Some((_, formats)) = formats else {
+        return rdna::decide!(P, evaluation, "range.tsharp.encoding.unmapped", Err(name::TEXTURE_FORMAT));
+    };
     let first = &formats[0];
-    Ok(NativeFormat { format: first.format, chan: first.chan })
+    rdna::decide!(P, evaluation, "range.tsharp.encoding.optional", Ok(NativeFormat { format: first.format, chan: first.chan }))
 }
 
 pub(crate) fn kind(id: u16) -> Result<rdna::format::Num, &'static str> {

@@ -2427,7 +2427,7 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
     /// Private replay observation address. Ordinary translations never declare or load it.
-    table_probe_address: Option<Word>,
+    table_probe_address: Option<(Word, mem::TableProbeBits)>,
     /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
     /// no gate (every lane then appends, as the ring's contract had it before the claim).
     pub ring_gate: Option<u32>,
@@ -4596,25 +4596,33 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
 /// layout and device offer as the stored compute module.
 pub fn translate_table_probe(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
-) -> R<Output> {
+) -> R<(Output, crate::seal::TableProbeSeal)> {
     if !spec.bindless || spec.stage != Stage::Compute {
         return Err("table probe requires a bindless compute module".into());
     }
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    let (bits, seal) = mem::table_probe_seal();
+    let output = translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes,
+        true, pops_memory_model, None, Some(bits), None, &[], NoEmissionVisits, &mut Observer(|_| {}))?;
+    Ok((output, seal))
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
-pub const TABLE_PROBE_ENTRY_BYTES: u64 = 68;
+// The resolver appends its actual texture guard result, slot and layout
+// fact after the lookup shader's original selected-slot word.
+pub const TABLE_PROBE_ENTRY_BYTES: u64 = 84;
+pub const TABLE_PROBE_HEADER_BYTES: u64 = 8;
+pub const TABLE_PROBE_LOOKUP_BYTES: u64 = 8;
 pub const TABLE_PROBE_SUCCESS: u32 = 1;
 pub const TABLE_PROBE_NULL_BIT: u32 = 2;
 pub const TABLE_PROBE_OUTSIDE_BIT: u32 = 4;
+pub const TABLE_PROBE_INSIDE_BIT: u32 = 8;
 
 pub const TABLE_PROBE_SLOTS: u32 = 64;
 pub const TABLE_PROBE_WORDS: u32 = 4;
@@ -4691,7 +4699,7 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
@@ -4711,7 +4719,7 @@ pub fn translate_private_probe_with_texels(code: &[Inst], plan: &Plan, spec: &Sp
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), texel_classes, NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, None, Some(probe), texel_classes, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 struct EmissionModes {
@@ -4768,7 +4776,7 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
 }
 
 fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, emission: H) -> R<Output> {
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, &[], emission, &mut Observer(|_| {}))
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], emission, &mut Observer(|_| {}))
 }
 
 /// Replay-only entry for a versioned, already identified wave reduction candidate.
@@ -4810,12 +4818,12 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
     translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops,
-        pops_memory_model, None, false, None, &[], emission, observer)
+        pops_memory_model, None, None, None, &[], emission, observer)
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, probe_table: bool,
+    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<mem::TableProbeBits>,
     private_probe: Option<PrivateProbe>,
     texel_classes: &[Option<NumClass>],
     mut emission: H,
@@ -4835,6 +4843,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }) && !H::SHADOW {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
+    let probe_table = table_probe_bits.is_some();
     let (pops_region, shadow_pops_missing) = if strict_pops {
         match emission.prepare_pops(code, spec) {
             Ok(region) => (region, false),
@@ -5786,7 +5795,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         if probe_table {
             let field = tr.u(5);
             let p = e(tr.b.access_chain(p64, None, var, [field]))?;
-            tr.table_probe_address = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+            tr.table_probe_address = Some((e(tr.b.load(tr.t.u64, None, p, None, []))?, table_probe_bits.unwrap()));
         }
         if ring_writes {
             tr.ring_push = Some((var, 1, 3));
@@ -11165,12 +11174,16 @@ mod tests {
             spec.bindless = bindless;
             spec.addresses = bindless;
             spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
-            translate(&code, &plan, &spec)
+            spec
         };
-        let fixed = make(true).unwrap();
+        let fixed_spec = make(true);
+        let fixed = translate(&code, &plan, &fixed_spec).unwrap();
         assert!(r3_count(&fixed.spirv, 57) >= 2, "an index site and an entry site: {}", r3_count(&fixed.spirv, 57));
+        let (diagnostic, _) = translate_table_probe(&code, &plan, &fixed_spec, SgFrame::Exact32, 0, false).unwrap();
+        assert_ne!(fixed.spirv, diagnostic.spirv);
+        assert_eq!(fixed.spirv, translate(&code, &plan, &fixed_spec).unwrap().spirv);
         // (The plain layout has no ring: its module, where it is made, has no call of the refusal function.)
-        if let Ok(plain) = make(false) {
+        if let Ok(plain) = translate(&code, &plan, &make(false)) {
             assert_eq!(r3_count(&plain.spirv, 57), 0);
         }
     }

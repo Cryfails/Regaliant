@@ -1746,6 +1746,7 @@ pub(super) mod seam_consumer {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
         storage_range: Option<u64>,
+        null_storage: Option<bool>,
         /// The bindless table as the fake has it: the slot of each (view, layout) or sampler, and how many slots it made
         /// (each is one descriptor write).
         slots: HashMap<(u64, i32, u32), u32>,
@@ -1784,14 +1785,15 @@ pub(super) mod seam_consumer {
     struct FakeGpu(Arc<Mutex<GpuLog>>);
 
     impl CsGpu for FakeGpu {
-        fn null_storage(&self) -> bool {
-            !self.0.lock().deny_null_storage
-        }
         fn storage_align(&self) -> u64 {
             256
         }
         fn max_range(&self) -> u64 {
             self.0.lock().storage_range.unwrap_or(1 << 28)
+        }
+        fn null_storage(&self) -> bool {
+            let gpu = self.0.lock();
+            !gpu.deny_null_storage && gpu.null_storage.unwrap_or(true)
         }
         fn lod_point(&self) -> Option<(usize, u64)> {
             self.0.lock().lod_point
@@ -2048,6 +2050,234 @@ pub(super) mod seam_consumer {
                     }
                 } else {
                     assert!(gpu.runs.is_empty(), "global={global}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wifrange_compute_empty_binding_bypasses_storage_window() {
+        use allwhy::what_if::wifrange::Capture;
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        let at = at();
+        let packet = direct_packet([1, 1, 1], INITIATOR_FORCE_START_AT_000);
+        let p = hash_of(&READER);
+        let regs = regs_for(READER_AT, TABLE);
+        for (len, addressed, null_storage) in [(0, false, true), (0, false, false), (0, true, false), (1, false, false)] {
+            let setup = || {
+                let mut t = rig(vec![]);
+                let base = if len == 0 { MEM + 0x5004 } else { BUFFER + 4 };
+                put(&mut t.arena.bytes, TABLE, &vsharp(base, len));
+                t.gpu.lock().null_storage = Some(null_storage);
+                if addressed {
+                    let mut slots = Slots::default();
+                    let res = ResSlot { address: true, ..slot(0, 1, raw_buffer()) };
+                    slots.0.insert(p, ComputeSlots { sgpr: 0, res: vec![res], watchdog: None, bindings: 1 });
+                    t.c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+                    t.store.0.get_mut(&p).unwrap().object.addresses = true;
+                }
+                t
+            };
+            let expected = if len == 0 && !addressed && !null_storage {
+                Verdict::Skip("buffer_null_descriptor_unavailable")
+            } else {
+                Verdict::Done
+            };
+            let mut strict = setup();
+            assert_eq!(strict.dispatch(&packet, p, &regs), expected);
+            let mut t = setup();
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+            let mut frame = CollectWithWhatIf::start(&totals, 0);
+            let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 0);
+            t.c.what_if_binding_ranges(&at, &packet, p, &regs, &mut cx, &capture);
+            let verdict = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(),
+                CollectWithWhatIf::what_if(&mut frame));
+            let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+            assert_eq!(verdict, expected);
+            assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
+            assert_eq!(t.rec.log, strict.rec.log);
+            assert_eq!(report.contains("check=range.storage."), len > 0, "{report}");
+            assert_eq!(report.contains("check=binding.resource.null "), len == 0, "{report}");
+            let gpu = t.gpu.lock();
+            if verdict != Verdict::Done {
+                assert!(gpu.runs.is_empty());
+            } else if addressed {
+                assert_eq!(gpu.runs[0].0.len(), 1);
+            } else if len == 0 {
+                assert_eq!(gpu.runs[0].0[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE });
+            }
+        }
+    }
+
+    #[test]
+    fn wifrange_compute_missing_storage_stops_at_each_placement_bound() {
+        use allwhy::what_if::{
+            Outcome as RangeOutcome,
+            wifrange::{PredicateVisit, RangeRule as R, Watch},
+        };
+        use crate::gpu::native_frame::{
+            file_host::BLOCK_BYTES,
+            issue::arena::{FrameSpace, LiveTable, Place, RangeSet, RunTable},
+            ranges::{GUEST_END, STORAGE_SUM, observe_missing_compute_storage},
+        };
+
+        #[derive(Clone, Copy)]
+        struct Visits<'a>(&'a std::cell::RefCell<Vec<(R, RangeOutcome, PredicateVisit)>>);
+
+        impl Watch for Visits<'_> {
+            const ENABLED: bool = true;
+            fn record(self, _: R, _: u8, _: RangeOutcome, _: Option<u64>, _: Option<&'static str>) {}
+            fn record_predicate(self, rule: R, _: u8, outcome: RangeOutcome, _: Option<u64>, _: Option<&'static str>, visit: PredicateVisit) {
+                self.0.borrow_mut().push((rule, outcome, visit));
+            }
+        }
+
+        struct PlacementArena {
+            table: LiveTable,
+            space: FrameSpace,
+            calls: std::cell::Cell<usize>,
+        }
+
+        impl Arena for PlacementArena {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                self.calls.set(self.calls.get() + 1);
+                let offset = match self.space.place_read(&self.table, r)? {
+                    Place::Run(_, offset) | Place::Space { offset, .. } => offset,
+                };
+                Ok(BufRef { buffer: vk::Buffer::null(), offset, len: r.len })
+            }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("placement must not read bytes") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        }
+
+        let t = rig(vec![]);
+        let align = FakeGpu(t.gpu.clone()).storage_align().max(4);
+        let shader_cap = u64::from(u32::MAX);
+        let block_edge = 2 * BLOCK_BYTES - 16;
+        for (case, base, cap, run_len, live_len, written, bound, refusal) in [
+            ("guest span", GUEST_END - 16, 64, 32, 32, 0, 16, "buffer_range_out_of_address_space"),
+            ("device", 0x10000, 16, 32, 32, 0, 16, "buffer_over_device_range"),
+            ("shader width", 0x10000, u64::MAX, shader_cap + 1, shader_cap + 1, 0, shader_cap, "buffer_over_shader_range"),
+            ("run extent", 0x10000, 64, 16, 32, 0, 16, hole::ARENA_GAP),
+            ("listed extent", 0x10000, 64, 32, 16, 0, 16, hole::ARENA_GAP),
+            ("frame-space writes", 0x10000, 64, 0, 0, 16, 16, hole::ARENA_GAP),
+            // The range at the block edge also carries a 240-byte alignment bias.
+            ("frame-space block", block_edge, 512, 0, 0, 32, 16, hole::ARENA_GAP),
+            ("one byte", 0x10000, 64, 1, 1, 0, 1, hole::ARENA_GAP),
+            ("invalid base", GUEST_END, 64, 32, 32, 0, 0, "buffer_range_out_of_address_space"),
+            ("zero offer", 0x10000, 0, 32, 32, 0, 0, "buffer_over_device_range"),
+            ("unmapped", 0x10000, 64, 0, 0, 0, 0, hole::ARENA_GAP),
+        ] {
+            t.gpu.lock().storage_range = Some(cap);
+            let mut live = RangeSet::default();
+            live.add(base, base + live_len);
+            let runs = if run_len == 0 { vec![] } else { vec![(base, run_len)] };
+            let mut space = FrameSpace::default();
+            let table = LiveTable::new(Arc::new(RunTable::new(runs)), live);
+            if written > 0 {
+                let mut start = base;
+                while start < base + written {
+                    let block = start & !(BLOCK_BYTES - 1);
+                    let end = (block + BLOCK_BYTES).min(base + written);
+                    let range = GuestRange { base: start, len: end - start };
+                    assert!(matches!(space.place_write(&table, range), Ok(Place::Space { .. })));
+                    space.note_written(block, range);
+                    start = end;
+                }
+            }
+            let arena = PlacementArena { table, space, calls: Default::default() };
+            let checks = std::cell::RefCell::new(Vec::new());
+            let watch = Visits(&checks);
+            observe_missing_compute_storage(&arena, base, align, cap, ());
+            assert_eq!(arena.calls.get(), 0, "{case}");
+            observe_missing_compute_storage(&arena, base, align, cap, watch);
+            if bound == 0 {
+                assert!(checks.borrow().is_empty(), "{case}");
+            } else {
+                assert!(checks.borrow().iter().any(|&(rule, outcome, visit)| {
+                    rule == R::StorageSum
+                        && outcome == (RangeOutcome::UnsignedWindow { lo: 0, hi: bound - 1, max: bound - 1 })
+                        && matches!(visit, PredicateVisit::Partition { id: STORAGE_SUM, .. })
+                }), "{case}");
+            }
+            assert!(checks.borrow().iter().all(|(_, _, visit)| matches!(visit, PredicateVisit::Partition { .. })));
+
+            for len in [bound, bound + 1] {
+                arena.calls.set(0);
+                let result = t.c.place(&arena, GuestRange { base, len }, true);
+                if len == bound && bound > 0 {
+                    let placed = result.unwrap_or_else(|err| panic!("{case}: {err:?}"));
+                    assert_eq!(placed.buf.unwrap().len, len, "{case}");
+                    assert_eq!(arena.calls.get(), 1, "{case}");
+                } else if len > 0 {
+                    assert_eq!(result.err().unwrap().hole, refusal, "{case}");
+                    assert_eq!(arena.calls.get(), usize::from(refusal == hole::ARENA_GAP), "{case}");
+                } else {
+                    assert_eq!(arena.calls.get(), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wifrange_compute_survey_missing_length_uses_the_placed_offset() {
+        use allwhy::what_if::wifrange::Capture;
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        // One global scalar load with a runtime offset, and one vector
+        // buffer load with an unchecked offset (RDNA2 ISA Table 35).
+        let global = [0xf408_0200, 0x0400_0000, 0xbf8c_c07f, 0xbf81_0000];
+        let vector = [(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xbf8c_0f70, 0xbf81_0000];
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let code = MEM + 0x800;
+        let at = at();
+        let packet = direct_packet([1, 1, 1], INITIATOR_FORCE_START_AT_000);
+        for (words, spec, oob) in [
+            (global, ResSpec::Global, None),
+            (vector, raw_buffer(), Some(1)),
+            (vector, raw_buffer(), Some(2)),
+        ] {
+            let p = hash_of(&words);
+            for (base, addressed, stored, shadow) in [
+                (BUFFER + 4, Some(false), Some(spec), true),
+                (MEM + 0x5004, Some(false), Some(spec), false),
+                (BUFFER + 4, Some(true), Some(spec), false),
+                (BUFFER + 4, None, Some(spec), false),
+                (BUFFER + 4, Some(false), None, false),
+                (BUFFER + 4, Some(false), Some(ResSpec::Sampler), false),
+            ] {
+                let mut regs = regs_for(code, base);
+                regs.set(Space::Sh, REG_RSRC2, rsrc2);
+                if let Some(oob) = oob {
+                    let mut v = vsharp(base, 16);
+                    v[3] = oob << 28;
+                    for (i, word) in v.into_iter().enumerate() {
+                        regs.set(Space::Sh, REG_USER_DATA + 4 + i as u32, word);
+                    }
+                }
+                let resource_slots = stored.into_iter().map(|spec| slot(0, 3, spec)).collect();
+                let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], resource_slots, 1);
+                if let Some(addressed) = addressed {
+                    t.store.0.get_mut(&p).unwrap().object.addresses = addressed;
+                } else {
+                    t.store.0.remove(&p);
+                }
+                t.gpu.lock().storage_range = Some(16);
+                let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+                let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+                let mut frame = CollectWithWhatIf::start(&totals, 0);
+                let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 0);
+                t.c.what_if_binding_ranges(&at, &packet, p, &regs, &mut cx, &capture);
+                let survey = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert!(survey.contains("check=range.require_bytes "), "{survey}");
+                assert_eq!(survey.contains("check=range.storage.limit "), shadow, "{survey}");
+                assert!(!survey.contains("binding=storage_buffer"), "{survey}");
+                if shadow {
+                    // Logical lengths 1..=16 enter the window. The offset's
+                    // four-byte bias leaves lengths 1..=12 inside the device cap.
+                    assert!(survey.contains("domain=0..=15 pass_if=0<=value<=11"), "{survey}");
                 }
             }
         }

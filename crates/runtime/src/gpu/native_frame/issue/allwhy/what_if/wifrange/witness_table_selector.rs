@@ -2,7 +2,7 @@
 //! The fixture injects the byte offset where the translated scalar T# load
 //! writes it. It stops at the image array index, before descriptor access.
 
-use super::{DWORD_MAX, Decision, DecisionWatch, Partitions, TABLE_ROW_BYTES, Watch, windows};
+use super::{DWORD_MAX, Decision, DecisionWatch, Partitions, TABLE_ROW_BYTES, Watch, window_endpoints, windows};
 use crate::gpu::native_frame::bindless::TableLayout;
 use crate::gpu::native_frame::compute::decisive_table_visit;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule as R;
@@ -14,7 +14,7 @@ use rspirv::{
     dr::{Instruction, Module, Operand},
     spirv::{Op, StorageClass, Word},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INDEX: &str = "translated_table_index_inside_bound_count";
 const SLOT: &str = "translated_table_selected_slot_nonzero";
@@ -228,6 +228,16 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
     let fixed = u64::from(tr::IMAGE_TABLE_LEN);
     let max = u64::from(tr::IMAGE_TABLE_MAX);
     let max_index = DWORD_MAX / TABLE_ROW_BYTES;
+    let mut required = BTreeSet::new();
+    for count in window_endpoints(max, [1, fixed, fixed + 1]) {
+        for index in window_endpoints(max_index, [1, fixed, count, count + 1]) {
+            for residue in 0..TABLE_ROW_BYTES {
+                for slot in [0, 1 + index, DWORD_MAX] {
+                    required.insert((count, index, residue, slot));
+                }
+            }
+        }
+    }
 
     // Quotient classes have cuts at the fixed prefix and the dynamic
     // count. The order of those cuts is constant for count < fixed,
@@ -250,14 +260,17 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
             })
     };
     for decision in [INDEX_DECISION, SLOT_DECISION] {
+        let mut remaining = required.clone();
         let mut data = Vec::new();
         let mut table_data = None;
         partitions.prove(
             watch,
             decision,
             "Every byte-offset residue; quotient intervals cut at the physical prefix and loaded count, including both orders and equality of the cuts; zero and nonzero loaded slot.",
+            required.len(),
             cases(),
             |(count, index, residue, bound)| {
+                assert!(remaining.remove(&(count, index, residue, bound)), "unexpected or duplicate selector class");
                 if !table_data.is_some_and(|(previous, _)| previous == count) {
                     data.resize(
                         (tr::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4),
@@ -288,5 +301,6 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
                 })
             },
         );
+        assert!(remaining.is_empty(), "selector fixture omitted required classes");
     }
 }

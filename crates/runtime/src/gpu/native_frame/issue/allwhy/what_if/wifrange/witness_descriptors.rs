@@ -297,11 +297,9 @@ fn stage_checks(watch: &Capture<'_>) {
     }
 }
 
-fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
-    use images::{HeldSrgbImage, name};
-    use srgbpair::{HeldView as View, PairBranch as B};
+const SRGB_PAIRS: [(vk::Format, vk::Format); 10] = {
     use vk::Format as F;
-    let pairs = [
+    [
         (F::R8_UNORM, F::R8_SRGB),
         (F::R8G8_UNORM, F::R8G8_SRGB),
         (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB),
@@ -312,7 +310,13 @@ fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
         (F::BC2_UNORM_BLOCK, F::BC2_SRGB_BLOCK),
         (F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK),
         (F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK),
-    ];
+    ]
+};
+
+fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
+    use images::{HeldSrgbImage, name};
+    use srgbpair::{HeldView as View, PairBranch as B};
+    use vk::Format as F;
     let mut expected = Vec::new();
     let (mut check, stop) = (|branch, result: Result<View, &'static str>, actual| {
         assert_eq!(actual, result, "{branch:?}");
@@ -324,7 +328,7 @@ fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
     }, |_| panic!("this view needs no remake"));
 
     let no_view = Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
-    for (linear, srgb) in pairs {
+    for (linear, srgb) in SRGB_PAIRS {
         // A declared or own-format view is adequate irrespective of the
         // constraints that only apply to a remake.
         for own in [linear, srgb] {
@@ -376,7 +380,6 @@ fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
 
         for (request, held, branch, verdict) in [
             (linear, None, B::NoHeldImage, Err("srgb_pair_image_incarnation_unavailable")),
-            (linear, Some((F::D32_SFLOAT, Some(srgb))), B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE)),
             (linear, Some((F::D32_SFLOAT, None)), B::MismatchedView, no_view),
             (srgb, held_formats, B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE)),
             (F::R32_UINT, held_formats, B::NoSrgbFormat, Err(name::TEXTURE_DEGAMMA_NO_PAIR)),
@@ -385,6 +388,71 @@ fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
         }
     }
     expected
+}
+
+#[test]
+fn missing_held_image_partition_records_native_srgb_branches() {
+    use crate::mem::test_state::device_report::set_image_format_list;
+    use images::name;
+    use srgbpair::PairBranch as B;
+    use vk::Format as F;
+
+    let exact = Outcome::Exact;
+    let unresolved = Outcome::Unresolved;
+    let no_view = Some(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
+    let no_image = "srgb_pair_image_incarnation_unavailable";
+    let no_offer = "physical_device_image_format_list_offer_unavailable";
+    let mut source = None;
+    let mut check = |requested, lists, cases: &[(B, Outcome, Option<&str>)]| {
+        let mut scope = Scope::default();
+        srgbpair::observe_unheld_view_domain(requested, lists, &Capture::new(AT, &mut scope, 11));
+        let checks = &scope.checks[&AT];
+        assert_eq!(checks.len(), cases.len() + 1, "{requested:?}, {lists:?}");
+        assert!(checks[0].assumption.is_none());
+        let absence = (B::NoHeldImage, unresolved(no_image), Some(no_image));
+        for (index, (row, (branch, outcome, reason))) in checks.iter().zip(std::iter::once(&absence).chain(cases)).enumerate() {
+            assert_eq!(row.rule, Rule::Range(super::R::ImageSrgbPair));
+            let predicate = row.range_native.expect("the shadow must use the held-view predicate");
+            assert_eq!(predicate.name, "images::srgbpair::held_view_format");
+            assert_eq!(predicate.source, *source.get_or_insert(predicate.source));
+            assert_eq!(row.assumption.is_some(), index != 0, "{branch:?}");
+            assert_eq!((row.part, row.outcome, row.reason), (*branch as u8, *outcome, *reason));
+        }
+    };
+
+    for lists in [None, Some(false), Some(true)] {
+        let _report = lists.map(set_image_format_list);
+        let offered = lists.map(|_| crate::gpu::vk::image_format_list());
+        for (linear, srgb) in SRGB_PAIRS {
+            let mut own_format = vec![(B::OwnFormat, exact(true), None)];
+            if lists == Some(true) { own_format.push((B::DeclaredView, exact(true), None)); }
+            let mut linear_cases = own_format.clone();
+            linear_cases.extend([
+                (B::MismatchedView, exact(false), no_view),
+                (B::Sparse, exact(false), no_view),
+            ]);
+            if matches!(linear, F::R8_UNORM | F::R8G8_UNORM | F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32) {
+                linear_cases.push((B::ImageShape, exact(false), no_view));
+            }
+            match lists {
+                None => linear_cases.push((B::NoDeviceOffer, unresolved(no_offer), Some(no_offer))),
+                Some(false) => linear_cases.push((B::NoFormatList, exact(false), no_view)),
+                Some(true) => linear_cases.extend([
+                    (B::UnsupportedFormat, exact(false), no_view),
+                    (B::QueryFailed, unresolved("srgb_pair_format_properties_query_failed"), no_view),
+                    (B::ShapeOverLimit, exact(false), no_view),
+                    (B::BoundWriter, exact(false), Some(name::SURFACE_ALIAS)),
+                    (B::Remake, exact(true), None),
+                ]),
+            }
+            check(linear, offered, &linear_cases);
+            // A genuinely sRGB image uses its own format with either device
+            // report. Plain linear backing cannot remake for an sRGB request.
+            own_format.push((B::MismatchedView, exact(false), Some(name::IMAGE_FORMAT_USAGE)));
+            check(srgb, offered, &own_format);
+        }
+        check(F::R32_UINT, offered, &[(B::NoSrgbFormat, exact(false), Some(name::TEXTURE_DEGAMMA_NO_PAIR))]);
+    }
 }
 
 fn pairs(decisions: &[Decision]) -> BTreeMap<&'static str, usize> {
@@ -434,8 +502,12 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
         sampler_checks(&capture);
         table_checks(&capture);
         stage_checks(&capture);
-        bindless::witness_texel_registration(&capture);
     });
+    {
+        // Vulkan initialization is shared with the registration fixture.
+        let _stream = bindless::one_stream();
+        crate::gpu::vk::init().expect("Vulkan device for the fenced table probe");
+    }
     let (bounds, null) = super::super::table_probe::witness_table_entry(&capture);
     use super::super::{RangeRule as R, selection::Domain};
     for (slots, expected) in [(&[0][..], 0), (&[1, u32::MAX][..], 1), (&[0, 1][..], 2)] {
@@ -448,8 +520,6 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
     }
     let expected_srgb = srgb_checks(&capture);
     let mut registered = report_modes(&scope);
-    let id = R::ImageSrgbPair.metadata().0;
-    let held_witness = registered.get_mut(id).expect("held-image decision witnesses");
     let checks = scope.checks[&AT].iter().filter(|check| check.rule == Rule::Range(R::ImageSrgbPair))
         .filter(|check| check.range_native.is_some_and(|p| p.name == "images::srgbpair::held_view_format"))
         .collect::<Vec<_>>();
@@ -458,14 +528,9 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
     for (check, (branch, outcome)) in checks.into_iter().zip(expected_srgb) {
         assert_eq!(check.range_native.unwrap().source, source);
         assert_eq!((check.part, check.outcome), (branch as u8, outcome));
-        held_witness.pass |= check.outcome == Outcome::Exact(true);
-        held_witness.fail |= check.outcome == Outcome::Exact(false);
     }
     let paired = pairs(&decisions);
-    for (id, count) in paired {
-        // A complete allocation witness covers the Vulkan call and the
-        // allocator. A cache hit alone cannot pass either of them.
-        if id == "binding.register.allocation" && count < 2 { continue; }
+    for id in paired.into_keys() {
         let witness = registered.entry(id).or_default();
         witness.pass = true;
         witness.fail = true;

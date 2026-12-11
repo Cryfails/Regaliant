@@ -10,6 +10,40 @@ fn texture_spec_reads_the_games_words() {
     assert_eq!(s.layout.as_ref().unwrap().size(1), 64 * 1024);
 }
 
+#[test]
+fn wifrange_texture_spec_seals_the_adopted_decode_and_drops_the_stand_in() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::replay_row;
+    use rdna::seal::{Input, Occurrence, Provenance, Run};
+
+    let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    images.begin_range_replay(Some((9, 1)));
+    let input = |words| Input {
+        row: replay_row("images/tsharp.rs::texture_spec_mapped", "descriptor.tsharp.unmapped_bits"),
+        scenario: "observed", class: "command-input",
+        occurrence: Occurrence { command: 10, version: 0, generation: 0 },
+        run: Run::Fixture,
+        provenance: Provenance::TextureDescriptor { resource: 0, element: None, words, storage: false },
+        device_offer: 1, specialization: "compute",
+    };
+    let uses = ImageUses::default();
+    let good = good();
+    images.contents.ledger.diagnostics.range_replay().unwrap().texture = Some(input(good));
+    assert_eq!(images.spec_face(&good, uses, false).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+    let bad = with(6, 1 << 10);
+    images.contents.ledger.diagnostics.range_replay().unwrap().texture = Some(input(bad));
+    assert_eq!(images.spec_face(&bad, uses, false).unwrap_err(), name::TEXTURE_WORDS);
+    let before = images.contents.ledger.diagnostics.range_replay().unwrap().batch.events().count();
+    let replay = images.contents.ledger.diagnostics.range_replay().unwrap();
+    assert!(replay.batch.events().any(|(event, _, _)| event.branch() == "range.tsharp.bits.accept"));
+    assert!(replay.batch.events().any(|(event, _, _)| event.branch() == "range.tsharp.bits.refuse"));
+
+    images.set_run_all(true);
+    images.contents.ledger.diagnostics.range_replay().unwrap().texture = Some(input(bad));
+    assert!(images.spec_face(&bad, uses, false).is_ok());
+    let replay = images.contents.ledger.diagnostics.range_replay().unwrap();
+    assert_eq!(replay.batch.events().count(), before);
+}
+
 /// A 2D T# the stage's code reads as a 2D array of slice 0 (`ImageUses::array_form`) is the one-layer 2D-array view of its layer,
 /// and one the code reads in both forms in a draw is refused. A 2D-array T# and a plain read of a 2D T# are as they were.
 #[test]

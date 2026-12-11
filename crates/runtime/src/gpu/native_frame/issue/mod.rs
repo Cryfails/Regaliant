@@ -328,6 +328,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         if D::ENABLED {
             consumers.images.observe_image_frame(frame);
         }
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            consumers.images.begin_range_replay(D::what_if(&mut diagnostics).range_replay_identity());
+        }
         let stats = arena.stats.clone();
         host.reset(frame)?;
         for r in &records {
@@ -364,6 +367,10 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             let mut w = sh.world();
             w.flush_pending();
             w.close_draw();
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                let w = &mut *w;
+                D::what_if(&mut w.allwhy).shader_probe.record_copies(|| seam::Recorder::cmd(&mut w.rec));
+            }
             if let Some(d) = display {
                 let copied = final_copy(&mut w, d);
                 w.cp_readback_fence(copied.as_ref().map(|_| ()).map_err(|_| "cp_display_readback_fence_unobserved"));

@@ -93,10 +93,10 @@ fn full_group(local: [u32; 3], lanes: u32) -> bool {
 /// the stored interface and the canonical subgroup creation rules.
 pub(crate) fn replay_table_shader(
     code: &[rdna::Inst], spec: &rdna::translate::Spec,
-) -> Result<vk::ShaderEXT, &'static str> {
+) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
     let c = runtime_vk::ctx();
     let direct = c.direct.as_ref().ok_or("table_probe_shader_objects_disabled")?;
-    let words = table_probe_words(code, spec)?;
+    let (words, seal) = table_probe_words(code, spec)?;
     let stage = vk::ShaderStageFlags::COMPUTE;
     let layouts = [crate::gpu::native_frame::bindless::set_layout().map_err(|_| "table_probe_layout_unavailable")?];
     let interface = Interface { set_layouts: &layouts, push_ranges: &crate::gpu::native_frame::bindless::PUSH_RANGE, layout_generation: 0 };
@@ -106,20 +106,21 @@ pub(crate) fn replay_table_shader(
         return Err(refusal::LANE_IDENTITY_DEVICE);
     }
     let size = if full { Some(required) } else { c.wants_subgroup32(stage).then_some(32) };
-    unsafe { direct.create_stage_full(&interface, stage, vk::ShaderStageFlags::empty(),
-        vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), size, full) }.map_err(|_| "table_probe_shader_unavailable")
+    let shader = unsafe { direct.create_stage_full(&interface, stage, vk::ShaderStageFlags::empty(),
+        vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), size, full) }.map_err(|_| "table_probe_shader_unavailable")?;
+    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal })
 }
 
 pub(crate) fn table_probe_words(
     code: &[rdna::Inst], spec: &rdna::translate::Spec,
-) -> Result<Vec<u32>, &'static str> {
+) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal), &'static str> {
     let modes = crate::gpu::offer_modes::current();
     let stage = vk::ShaderStageFlags::COMPUTE;
     let plan = rdna::analysis::analyze_native(code, spec.user_sgprs, spec.user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Err("table_probe_analysis_failed");
     }
-    let out = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
+    let (out, seal) = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
         modes.stage_lanes(stage), modes.pops_memory_model).map_err(|_| "table_probe_translation_failed")?;
     if !out.warnings.is_empty() {
         return Err("table_probe_translation_warning");
@@ -132,7 +133,7 @@ pub(crate) fn table_probe_words(
     if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
         return Err(missing.name);
     }
-    Ok(words.into_owned())
+    Ok((words.into_owned(), seal))
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use super::*;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 
 #[path = "envelope.rs"]
 pub(super) mod envelope;
@@ -513,12 +514,38 @@ pub fn border_check(s: &[u32; 4], t: &[u32; 8]) -> Result<Option<(u16, bool)>, &
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
 pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
-    Some(vk::ComponentMapping {
+    swizzle_of_evaluated(dst_sel, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn swizzle_of_evaluated<P: EvaluationPolicy>(
+    dst_sel: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<vk::ComponentMapping> {
+    let result = decide_components(dst_sel, evaluation);
+    adopt_components(result, evaluation)
+}
+
+#[inline(always)]
+fn decide_components<P: EvaluationPolicy>(
+    dst_sel: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<vk::ComponentMapping> {
+    let selected = || Some(vk::ComponentMapping {
         r: component(dst_sel & 7)?,
         g: component((dst_sel >> 3) & 7)?,
         b: component((dst_sel >> 6) & 7)?,
         a: component((dst_sel >> 9) & 7)?,
-    })
+    });
+    match selected() {
+        Some(mapping) => rdna::decide!(P, evaluation, "range.tsharp.components.mapped", Some(mapping)),
+        None => rdna::decide!(P, evaluation, "range.tsharp.components.reserved", None),
+    }
+}
+
+#[inline(always)]
+fn adopt_components<P: EvaluationPolicy>(
+    result: Option<vk::ComponentMapping>, evaluation: &mut Evaluation<'_, P>,
+) -> Option<vk::ComponentMapping> {
+    rdna::consume_decision!(P, evaluation, "range.tsharp.components.use", result)
 }
 
 pub(in crate::gpu::native_frame) fn what_if_components(
@@ -719,7 +746,10 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
     let format = words[1].map(|w| ((w >> 20) & 0x1ff) as u16);
     let native = format.map(vkformat::what_if_resolve);
     if let Some(format) = format {
-        watch.predicate("vkformat::preferred").exact(R::ImageFormatEncoding, vkformat::preferred(format).is_ok(), Some(u64::from(format)));
+        let candidate = super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
+            watch, "images/tsharp.rs::texture_spec_mapped", "descriptor.tsharp.format_encoding",
+            "the known nine-bit texture format before applying its device offer", vkformat::preferred_evaluated, format);
+        watch.predicate("vkformat::preferred").exact(R::ImageFormatEncoding, candidate.is_ok(), Some(u64::from(format)));
     } else {
         static ENCODINGS: std::sync::OnceLock<[u64; 8]> = std::sync::OnceLock::new();
         let blocks = ENCODINGS.get_or_init(|| std::array::from_fn(|block| {
@@ -999,22 +1029,41 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evi
 }
 
 fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses, resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>) -> Result<TextureSpec, &'static str> {
-    if !lax && !descriptor_branch!(ImageBits, unread_field(words).is_none()) {
+    texture_spec_evaluated(words, lax, all_levels, storage, uses, resolve, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn texture_spec_evaluated<P: EvaluationPolicy>(
+    words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses,
+    resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>,
+    evaluation: &mut Evaluation<'_, P>,
+) -> Result<TextureSpec, &'static str> {
+    let result = decide_texture_spec(words, lax, all_levels, storage, uses, resolve, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.tsharp.spec.use", result)
+}
+
+#[inline(always)]
+fn decide_texture_spec<P: EvaluationPolicy>(
+    words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses,
+    resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>,
+    evaluation: &mut Evaluation<'_, P>,
+) -> Result<TextureSpec, &'static str> {
+    if !lax && !unread_bits_clear(words, evaluation) {
         return Err(name::TEXTURE_WORDS);
     }
     let t = Tsharp::decode(words);
-    if !texture_base_valid(t.base) {
+    if !valid_texture_base(t.base, evaluation) {
         return Err(name::TEXTURE_BASE);
     }
-    let dim = texture_dim(&t)?;
+    let dim = checked_texture_dim(&t, evaluation)?;
     // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
     // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
-    if !texture_storage_allowed(msaa, storage) {
+    if !valid_texture_storage(msaa, storage, evaluation) {
         // No storage use of a multisampled T#: the stage's image dimension has no multisampled storage form here.
         return Err(name::TEXTURE_MSAA_STORE);
     }
-    let samples = if msaa { super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip)? } else { 1 };
+    let samples = if msaa { checked_texture_samples(&t, evaluation)? } else { 1 };
     let mut t = t;
     if msaa {
         t.last_level = 0;
@@ -1024,24 +1073,21 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     // layer, sampled or stored through (a storage view of a 2D image is a 2D-array view of layerCount 1 as well: Vulkan, "Image View
     // Type" table, a 2D-array view of a 2D image). A T# two bindings read in both forms is one view of one type, so it is refused.
     let array_view = dim == Dim::D2 && uses.array_form;
-    if dim == Dim::D2 && !texture_forms_allowed(uses) {
+    if dim == Dim::D2 && !valid_texture_forms(uses, evaluation) {
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
         // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
-        if !descriptor_branch!(ImageVolumeMode, super::detile::volume_mode(t.sw_mode)) {
+        if !valid_volume_mode(t.sw_mode, evaluation) {
             return Err(name::TEXTURE_3D_MODE);
         }
         // (Every level of the volume is laid out: `detile::NativeLayout::for_game_3d` takes the mip chain of AMD's `ComputeSurfaceInfoMacroTiled`;
         // the level range is checked below as for any other T#, against the chain the volume's own size allows.)
     }
-    let native = resolve(t.format);
-    #[cfg(test)]
-    descriptor_branch!(ImageFormat, native.is_ok());
-    let native = native?;
+    let native = checked_texture_format(t.format, resolve, evaluation)?;
     let format = native.format;
-    if dim == Dim::D3 && !volume_format_allowed(t.format) {
+    if dim == Dim::D3 && !valid_volume_format(t.format, evaluation) {
         return Err(name::TEXTURE_3D_MIPS);
     }
     let swizzle = vkformat::in_components(swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?, native.chan);
@@ -1052,11 +1098,11 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     // A storage view reads BASE_LEVEL only (`texture_spec_view`): its LAST_LEVEL is not checked and the view is that level.
     let mut t = t;
     if storage && !all_levels {
-        if mip_range_invalid(&t, levels, longest, true) {
+        if !valid_texture_mips(&t, levels, longest, true, evaluation) {
             return Err(name::TEXTURE_MIPS);
         }
         t.last_level = t.base_level;
-    } else if !all_levels && mip_range_invalid(&t, levels, longest, false) {
+    } else if !all_levels && !valid_texture_mips(&t, levels, longest, false, evaluation) {
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
@@ -1069,10 +1115,7 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
-    let linear_pitch = linearpitch::linear_pitch(&t);
-    #[cfg(test)]
-    if t.sw_mode == 0 && t.ty == 9 { descriptor_branch!(ImagePitch, linear_pitch.is_ok()); }
-    let linear_pitch = linear_pitch?;
+    let linear_pitch = checked_texture_pitch(&t, evaluation)?;
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
     let layout = if dim == Dim::D3 {
         NativeLayout::for_game_3d(&desc)
@@ -1082,6 +1125,111 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         NativeLayout::for_game(&desc)
     };
     Ok(TextureSpec { t, format, chan: native.chan, dim, levels, layers, depth, samples, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: guest_compression_enabled(words), desc })
+}
+
+#[inline(always)]
+fn unread_bits_clear<P: EvaluationPolicy>(words: &[u32; 8], evaluation: &mut Evaluation<'_, P>) -> bool {
+    if descriptor_branch!(ImageBits, unread_field(words).is_none()) {
+        rdna::decide!(P, evaluation, "range.tsharp.bits.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.bits.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_texture_base<P: EvaluationPolicy>(base: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if texture_base_valid(base) {
+        rdna::decide!(P, evaluation, "range.tsharp.base.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.base.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_texture_storage<P: EvaluationPolicy>(msaa: bool, storage: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if texture_storage_allowed(msaa, storage) {
+        rdna::decide!(P, evaluation, "range.tsharp.storage.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.storage.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_texture_forms<P: EvaluationPolicy>(uses: ImageUses, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if texture_forms_allowed(uses) {
+        rdna::decide!(P, evaluation, "range.tsharp.forms.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.forms.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_volume_mode<P: EvaluationPolicy>(mode: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if descriptor_branch!(ImageVolumeMode, super::detile::volume_mode(mode)) {
+        rdna::decide!(P, evaluation, "range.tsharp.volume_mode.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.volume_mode.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn valid_volume_format<P: EvaluationPolicy>(format: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if volume_format_allowed(format) {
+        rdna::decide!(P, evaluation, "range.tsharp.volume_format.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.volume_format.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn checked_texture_dim<P: EvaluationPolicy>(t: &Tsharp, evaluation: &mut Evaluation<'_, P>) -> Result<Dim, &'static str> {
+    match texture_dim(t) {
+        Ok(value) => rdna::decide!(P, evaluation, "range.tsharp.type.accept", Ok(value)),
+        Err(name) => rdna::decide!(P, evaluation, "range.tsharp.type.refuse", Err(name)),
+    }
+}
+
+#[inline(always)]
+fn checked_texture_samples<P: EvaluationPolicy>(t: &Tsharp, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    match super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip) {
+        Ok(value) => rdna::decide!(P, evaluation, "range.tsharp.samples.accept", Ok(value)),
+        Err(name) => rdna::decide!(P, evaluation, "range.tsharp.samples.refuse", Err(name)),
+    }
+}
+
+#[inline(always)]
+fn checked_texture_format<P: EvaluationPolicy>(id: u16, resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>, evaluation: &mut Evaluation<'_, P>) -> Result<vkformat::NativeFormat, &'static str> {
+    let native = resolve(id);
+    #[cfg(test)]
+    descriptor_branch!(ImageFormat, native.is_ok());
+    match native {
+        Ok(value) => rdna::decide!(P, evaluation, "range.tsharp.format.accept", Ok(value)),
+        Err(name) => rdna::decide!(P, evaluation, "range.tsharp.format.refuse", Err(name)),
+    }
+}
+
+#[inline(always)]
+fn valid_texture_mips<P: EvaluationPolicy>(
+    t: &Tsharp, levels: u32, longest: u32, storage: bool, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if mip_range_invalid(t, levels, longest, storage) {
+        rdna::decide!(P, evaluation, "range.tsharp.mips.refuse", false)
+    } else {
+        rdna::decide!(P, evaluation, "range.tsharp.mips.accept", true)
+    }
+}
+
+#[inline(always)]
+fn checked_texture_pitch<P: EvaluationPolicy>(
+    t: &Tsharp, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Option<u32>, &'static str> {
+    let pitch = linearpitch::linear_pitch(t);
+    #[cfg(test)]
+    if t.sw_mode == 0 && t.ty == 9 { descriptor_branch!(ImagePitch, pitch.is_ok()); }
+    match pitch {
+        Ok(value) => rdna::decide!(P, evaluation, "range.tsharp.pitch.accept", Ok(value)),
+        Err(name) => rdna::decide!(P, evaluation, "range.tsharp.pitch.refuse", Err(name)),
+    }
 }
 
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
@@ -1291,12 +1439,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let c = ctx();
         let caps = rres_sampler::native_caps(c);
-        let spec = if OBSERVE && let Some(visit) = visit {
-            super::super::draw::sampler_spec_at(s, compare, caps, uses, visit)
+        let mut decode = || if D::WHAT_IF && let Some(replay) = self.contents.ledger.diagnostics.range_replay() {
+            let capture = super::super::issue::allwhy::what_if::wifrange::SamplerCapture::new(
+                &mut replay.batch, replay.capture, replay.device_offer, self.contents.ledger.cmd,
+            );
+            rres_sampler::decode_for_with(*s, compare, caps, uses, &capture)
         } else {
             super::super::draw::sampler_spec_check::<false>(s, compare, caps, uses).value
         };
-        let spec = spec.map_err(|r| {
+        let decoded = if OBSERVE && let Some(visit) = visit {
+            super::super::draw::sampler_spec_at_with(s, compare, caps, uses, visit, decode)
+        } else {
+            decode()
+        };
+        let spec = decoded.map_err(|r| {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;

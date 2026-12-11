@@ -248,7 +248,22 @@ fn native_format(format: u16) -> Option<(vk::Format, rdna::format::Format)> {
 /// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
 /// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
-    let (mut vkf, f) = native_format(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+    map_used_evaluated(format, dst_sel, used, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+fn map_used_watched(format: u16, dst_sel: u16, used: u8, watch: impl super::issue::allwhy::what_if::wifrange::Watch) -> Result<Mapped, &'static str> {
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(watch,
+        "fmtbuf.rs::map_used", "descriptor.vsharp.format", "the format and swizzle used by the texel binding",
+        map_used_evaluated, format, dst_sel, used)
+}
+
+#[inline(always)]
+pub(super) fn map_used_evaluated<P: rdna::seal::EvaluationPolicy>(
+    format: u16, dst_sel: u16, used: u8, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Mapped, &'static str> {
+    let native = decide_buffer_format(format, evaluation);
+    let (mut vkf, f) = adopt_buffer_format(native, evaluation)?;
     let comps = f.components() as u8;
     // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
     // does not take is never seen, as `identity_like` has it.)
@@ -276,6 +291,23 @@ pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static 
     let packed = f.bits.iter().filter(|&&b| b != 0).any(|&b| b != 8 && b != 16 && b != 32);
     let align = if packed { bytes } else { u32::from(f.bits[0]) / 8 };
     Ok(Mapped { format: vkf, class, bytes, comps, align, swizzle, twin })
+}
+
+#[inline(always)]
+fn decide_buffer_format<P: rdna::seal::EvaluationPolicy>(
+    format: u16, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(vk::Format, rdna::format::Format), &'static str> {
+    match native_format(format) {
+        Some(native) => rdna::decide!(P, evaluation, "range.buffer_format.mapped", Ok(native)),
+        None => rdna::decide!(P, evaluation, "range.buffer_format.unmapped", Err(refusal::FORMAT_UNSUPPORTED)),
+    }
+}
+
+#[inline(always)]
+fn adopt_buffer_format<P: rdna::seal::EvaluationPolicy>(
+    result: Result<(vk::Format, rdna::format::Format), &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(vk::Format, rdna::format::Format), &'static str> {
+    rdna::consume_decision!(P, evaluation, "range.buffer_format.use", result)
 }
 
 impl Mapped {
@@ -367,13 +399,21 @@ pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
 /// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
 /// (`buffer_add_tid_raw_units`).
 pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
+    swizzled_bytes_evaluated(v, reach, wave, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn swizzled_bytes_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
     v_sharp_fields(v)?;
     let sw = v.swizzle_en();
     if sw && v.stride % 4 != 0 {
-        return Err(refusal::SWIZZLED_STRIDE);
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.unaligned_stride", Err(refusal::SWIZZLED_STRIDE));
     }
     if !sw && v.add_tid && v.oob_select == 3 {
-        return Err(refusal::ADD_TID_RAW_UNITS);
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.add_tid_raw", Err(refusal::ADD_TID_RAW_UNITS));
     }
     let is = 8u64 << ((v.raw[3] >> 21) & 3);
     let (stride, nr) = (u64::from(v.stride), u64::from(v.num_records));
@@ -387,33 +427,40 @@ pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wav
         }
     };
     if nr == 0 {
-        return Ok(Some(0));
+        return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_records", Ok(Some(0)));
     }
     match v.oob_select {
         0 => {
             if stride == 0 {
-                return Ok(Some(0));
+                return rdna::decide!(P, evaluation, "descriptor.byte_extent.zero_structured_stride", Ok(Some(0)));
             }
             let imax = reach.map_or(nr - 1, |r| (u64::from(r.index) + tid).min(nr - 1));
             let vmax = reach.map_or(stride + 15, |r| u64::from(r.voffset).min(stride + 15));
-            Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset)))))
+            rdna::decide!(P, evaluation, "descriptor.byte_extent.structured_bounds",
+                Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset))))))
         }
-        1 | 2 => Ok(reach.map(|r| {
-            let imax = u64::from(r.index) + tid;
-            let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
-            end(imax, u64::from(r.voffset), u64::from(r.soffset))
-        })),
+        1 | 2 => match reach {
+            Some(r) => {
+                let imax = u64::from(r.index) + tid;
+                let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.index_bounds_with_reach",
+                    Ok(Some(end(imax, u64::from(r.voffset), u64::from(r.soffset)))))
+            }
+            None => rdna::decide!(P, evaluation, "descriptor.byte_extent.index_bounds_without_reach", Ok(None)),
+        },
         _ => {
-            let Some(r) = reach else { return Err(refusal::SWIZZLED_BOUNDS_UNDECIDED) };
+            let Some(r) = reach else {
+                return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_raw_reach", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+            };
             let (imax, vmax, soff) = (u64::from(r.index) + tid, u64::from(r.voffset), u64::from(r.soffset));
             let phys = end(imax, vmax, soff);
             // The ISA's rule, and Mesa's: both must call every access in range.
             let isa = if sw && stride != 0 { imax < nr && vmax <= stride } else { vmax + soff <= nr };
             let mesa = if sw { phys <= nr } else { vmax <= nr };
             if isa && mesa {
-                Ok(Some(phys))
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_agree", Ok(Some(phys)))
             } else {
-                Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_refuse", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED))
             }
         }
     }
@@ -584,9 +631,41 @@ pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtp
 /// or 121 (`refusal::WORDS_UNMAPPED`). Cost: one shift and one mask test per V# the caller reads, where it prepares a stage's buffers
 /// (CPU, per binding of a draw or dispatch; nothing per element, lane or submission, and nothing on the GPU).
 pub fn v_sharp_fields(v: &crate::gpu::desc::Vsharp) -> Result<(), &'static str> {
-    match v.unmapped_field() {
+    v_sharp_fields_evaluated(v, &mut rdna::seal::Evaluation::off())
+}
+
+pub(super) fn v_sharp_fields_watched(v: &crate::gpu::desc::Vsharp, watch: impl Watch) -> Result<(), &'static str> {
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "fmtbuf.rs::v_sharp_fields", "descriptor.vsharp.type",
+        "resolved buffer descriptor type and reserved field bits", v_sharp_fields_evaluated, v)
+}
+
+#[inline(always)]
+pub(super) fn v_sharp_fields_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &crate::gpu::desc::Vsharp, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let result = match v.unmapped_field_with(evaluation, decide_buffer_type, decide_buffer_bits) {
         Some(name) => Err(name),
         None => Ok(()),
+    };
+    rdna::consume_decision!(P, evaluation, "range.vsharp.field.use", result)
+}
+
+#[inline(always)]
+fn decide_buffer_type<P: rdna::seal::EvaluationPolicy>(word: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if crate::gpu::desc::Vsharp::buffer_type_valid(word) {
+        rdna::decide!(P, evaluation, "range.vsharp.type.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.vsharp.type.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn decide_buffer_bits<P: rdna::seal::EvaluationPolicy>(word: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>) -> bool {
+    if crate::gpu::desc::Vsharp::buffer_bits_valid(word) {
+        rdna::decide!(P, evaluation, "range.vsharp.bits.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.vsharp.bits.refuse", false)
     }
 }
 
@@ -701,7 +780,19 @@ pub(super) fn texel_view_with_watch(
     mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    texel_view_observed(l, supports, v, mine, class, storage, stride, len, offset, |_| {}, watch)
+    texel_view_with_watch_and_observe(l, supports, v, mine, class, storage, stride, len, offset, watch, |_| {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn texel_view_with_watch_and_observe(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
+    mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch, observe: impl FnOnce(TexelViewChecks),
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "fmtbuf.rs::texel_view_with_watch", "binding.texel.format_offer",
+        "the mapped buffer format, effective Vulkan usage and the command's placed view",
+        texel_view_evaluated, l, supports, v, mine, class, storage, stride, len, offset, observe, watch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -709,6 +800,30 @@ fn texel_view_observed(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
     mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
     observe: impl FnOnce(TexelViewChecks), watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    texel_view_evaluated(l, supports, v, mine, class, storage, stride, len, offset, observe, watch,
+        &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn texel_view_evaluated<P: rdna::seal::EvaluationPolicy>(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
+    mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+    observe: impl FnOnce(TexelViewChecks), watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    let result = decide_texel_view(l, supports, v, mine, class, storage, stride, len, offset, observe, watch, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.texel_view.use", result)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn decide_texel_view<P: rdna::seal::EvaluationPolicy>(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
+    mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+    observe: impl FnOnce(TexelViewChecks), watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
@@ -728,12 +843,12 @@ fn texel_view_observed(
         if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
             return Err(refusal::SWIZZLE_UNSUPPORTED);
         }
-        let by_v = map_used(u16::from(v.format), v.dst_sel, used)?;
-        let plain = map_used(u16::from(v.format), IDENTITY, used)?;
+        let by_v = map_used_watched(u16::from(v.format), v.dst_sel, used, watch)?;
+        let plain = map_used_watched(u16::from(v.format), IDENTITY, used, watch)?;
         let word = if by_v.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { by_v.swizzle };
         Mapped { swizzle: word, ..plain }
     } else {
-        map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
+        map_used_watched(unified, if all_own { IDENTITY } else { v.dst_sel }, used, watch)?
     };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
     // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
@@ -753,17 +868,15 @@ fn texel_view_observed(
     // these four limits (the view's route is chosen per resource, in the bind word, as the unchecked bit is: no variant of the program).
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
     let class_mismatch = class != NumClass::Any && m.class != class;
-    let unsupported = !supports(m.format, want);
+    let unsupported = !texel_usage_offered(supports, m.format, want, evaluation);
     let view_len_elements = len / u64::from(m.bytes).max(1);
     // VUID-VkBufferViewCreateInfo-buffer-02750 and 02751: "offset must be a
     // multiple of the effective alignment requirement" for storage or uniform
     // texel use. view_lead applies the corresponding reported alignment.
-    let lead = view_lead(l, storage, m.bytes, offset);
+    let lead = texel_view_lead(l, storage, m.bytes, offset, evaluation);
     // VUID-VkBufferViewCreateInfo-range-00930: the number of texel buffer
     // elements "must be less than or equal to ... maxTexelBufferElements".
-    let fits = lead.map(|lead| {
-        view_len_elements.checked_add(lead).is_some_and(|n| n <= u64::from(l.max_texel_elements))
-    });
+    let fits = lead.map(|lead| texel_elements_fit(view_len_elements, lead, l.max_texel_elements, evaluation));
     observe(TexelViewChecks {
         has_format_feature: !unsupported,
         aligned: lead.is_some(),
@@ -902,6 +1015,39 @@ fn texel_view_observed(
     let bytes = range.checked_add(back).ok_or(refusal::TEXEL_RANGE_OVER_LIMIT)?;
     let bind = TexelBind::View { format: m.format, range: bytes };
     Ok((bind, m.class, info))
+}
+
+#[inline(always)]
+fn texel_usage_offered<P: rdna::seal::EvaluationPolicy>(
+    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, format: vk::Format, usage: vk::FormatFeatureFlags,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    if supports(format, usage) {
+        rdna::decide!(P, evaluation, "range.texel_view.offer.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.texel_view.offer.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn texel_view_lead<P: rdna::seal::EvaluationPolicy>(
+    l: &Limits, storage: bool, bytes: u32, offset: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u64> {
+    match view_lead(l, storage, bytes, offset) {
+        Some(lead) => rdna::decide!(P, evaluation, "range.texel_view.align.accept", Some(lead)),
+        None => rdna::decide!(P, evaluation, "range.texel_view.align.refuse", None),
+    }
+}
+
+#[inline(always)]
+fn texel_elements_fit<P: rdna::seal::EvaluationPolicy>(
+    elements: u64, lead: u64, limit: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    if elements.checked_add(lead).is_some_and(|n| n <= u64::from(limit)) {
+        rdna::decide!(P, evaluation, "range.texel_view.limit.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.texel_view.limit.refuse", false)
+    }
 }
 
 /// A vertex attribute resource the card's vertex input unit cannot serve, read as a raw buffer by device address (vertex pulling): the

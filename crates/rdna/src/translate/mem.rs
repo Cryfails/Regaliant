@@ -5309,20 +5309,60 @@ fn table_entry<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins:
         let empty = e(tr.b.logical_and(bt, None, empty, act))?;
         tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
     }
-    if let Some(probe) = tr.table_probe_address {
+    if let Some((probe, bits)) = tr.table_probe_address {
         let zero_addr = tr.u64c(0);
         let enabled = e(tr.b.i_not_equal(bt, None, probe, zero_addr))?;
         let enabled = e(tr.b.logical_and(bt, None, enabled, act))?;
-        tr.guarded(enabled, &mut |tr| table_probe_selection(tr, probe, r, raw, inr, set, slot))?;
+        tr.guarded(enabled, &mut |tr| table_probe_selection(tr, probe, bits, r, raw, len, inr, set, slot))?;
     }
     Ok(slot)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TableProbeBits {
+    bound: u32,
+    null: u32,
+    outside: u32,
+    inside: u32,
+}
+
+pub(super) fn table_probe_seal() -> (TableProbeBits, crate::seal::TableProbeSeal) {
+    use crate::seal::{Evaluation, TableProbeEmission};
+    let mut schema = crate::seal::TableProbeSeal::default();
+    let mut evaluation = Evaluation::<TableProbeEmission>::begin(&mut schema,
+        || unreachable!("table probe translation takes no replay input"));
+    let bits = TableProbeBits {
+        bound: table_bound_marker(&mut evaluation),
+        null: table_null_marker(&mut evaluation),
+        outside: table_outside_marker(&mut evaluation),
+        inside: table_inside_marker(&mut evaluation),
+    };
+    // A buffer bit indexes the checked marker at that position.
+    assert_eq!([bits.bound, bits.null, bits.outside, bits.inside], [1, 2, 4, 8]);
+    (bits, schema)
+}
+
+fn table_bound_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.table.slot.bound", super::TABLE_PROBE_SUCCESS)
+}
+
+fn table_null_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.table.slot.null", super::TABLE_PROBE_NULL_BIT)
+}
+
+fn table_outside_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.table.index.outside", super::TABLE_PROBE_OUTSIDE_BIT)
+}
+
+fn table_inside_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.table.index.inside", super::TABLE_PROBE_INSIDE_BIT)
 }
 
 /// Mark the branch of the same lane's table lookup that returns the binding.
 /// The record is private to replay. Atomic OR is idempotent across lanes
 /// and keeps both branch bits if execution ever sees inconsistent bindings.
-fn table_probe_selection<H: EmissionHook>(tr: &mut T<'_, H>, probe: Word, resource: usize, raw: Word, in_range: Word, set: Word, slot: Word) -> R<()> {
-    use super::{TABLE_PROBE_ENTRY_BYTES, TABLE_PROBE_MAX_JOBS, TABLE_PROBE_NULL_BIT, TABLE_PROBE_OUTSIDE_BIT, TABLE_PROBE_SUCCESS};
+fn table_probe_selection<H: EmissionHook>(tr: &mut T<'_, H>, probe: Word, bits: TableProbeBits, resource: usize, raw: Word, len: Word, in_range: Word, set: Word, slot: Word) -> R<()> {
+    use super::{TABLE_PROBE_ENTRY_BYTES, TABLE_PROBE_HEADER_BYTES, TABLE_PROBE_LOOKUP_BYTES};
     let (u, q, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let physical = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let load = |tr: &mut T<'_, H>, addr| {
@@ -5331,51 +5371,51 @@ fn table_probe_selection<H: EmissionHook>(tr: &mut T<'_, H>, probe: Word, resour
     };
     let count = load(tr, probe)?;
     let four = tr.u64c(4);
-    let entries = e(tr.b.i_add(q, None, probe, four))?;
-    tr.counted_loop(TABLE_PROBE_MAX_JOBS as u32, &mut |tr, i| {
-        let within = e(tr.b.u_less_than(bt, None, i, count))?;
-        tr.guarded(within, &mut |tr| {
-            let qi = e(tr.b.u_convert(q, None, i))?;
-            let stride = tr.u64c(TABLE_PROBE_ENTRY_BYTES);
-            let offset = e(tr.b.i_mul(q, None, qi, stride))?;
-            let base = e(tr.b.i_add(q, None, entries, offset))?;
-            let row = load(tr, base)?;
-            let resource = tr.u(resource as u32);
-            let same = e(tr.b.i_equal(bt, None, row, resource))?;
-            tr.guarded(same, &mut |tr| {
-                let key_addr = e(tr.b.i_add(q, None, base, four))?;
-                let key = load(tr, key_addr)?;
-                let equal = e(tr.b.i_equal(bt, None, key, raw))?;
-                let hit = e(tr.b.logical_and(bt, None, equal, in_range))?;
-                let outside = e(tr.b.logical_not(bt, None, in_range))?;
-                let zero = tr.u(0);
-                let first = e(tr.b.i_equal(bt, None, key, zero))?;
-                let outside = e(tr.b.logical_and(bt, None, outside, first))?;
-                let mark = e(tr.b.logical_or(bt, None, hit, outside))?;
-                tr.guarded(mark, &mut |tr| {
-                    let success = tr.u(TABLE_PROBE_SUCCESS);
-                    let null = tr.u(TABLE_PROBE_NULL_BIT);
-                    let far = tr.u(TABLE_PROBE_OUTSIDE_BIT);
-                    let selected = e(tr.b.select(u, None, set, success, null))?;
-                    let selected = e(tr.b.select(u, None, hit, selected, far))?;
-                    let eight = tr.u64c(8);
-                    let addr = e(tr.b.i_add(q, None, base, eight))?;
-                    let dst = e(tr.b.convert_u_to_ptr(physical, None, addr))?;
-                    let device = tr.u(spirv::Scope::Device as u32);
-                    e(tr.b.atomic_or(u, None, dst, device, zero, selected))?;
-                    let bound = e(tr.b.logical_and(bt, None, hit, set))?;
-                    tr.guarded(bound, &mut |tr| {
-                        // Every lane selecting this entry reads the same
-                        // immutable command block. Publish the actual
-                        // selected word independently of the resolver tap.
-                        let slot_offset = tr.u64c(64);
-                        let addr = e(tr.b.i_add(q, None, base, slot_offset))?;
-                        let dst = e(tr.b.convert_u_to_ptr(physical, None, addr))?;
-                        e(tr.b.atomic_or(u, None, dst, device, zero, slot))?;
-                        Ok(())
-                    })
-                })
-            })
+    let header = tr.u64c(TABLE_PROBE_HEADER_BYTES);
+    let entries = e(tr.b.i_add(q, None, probe, header))?;
+    let table = tr.u(super::table_slot(tr.plan, resource));
+    let tables_address = e(tr.b.i_add(q, None, probe, four))?;
+    let tables = load(tr, tables_address)?;
+    let tracked = e(tr.b.u_less_than(bt, None, table, tables))?;
+    tr.guarded(tracked, &mut |tr| {
+        // The command's table ordinal addresses its complete slot row.
+        // Index len is reserved for the rejected selector class.
+        let count = e(tr.b.u_convert(q, None, count))?;
+        let record_bytes = tr.u64c(TABLE_PROBE_ENTRY_BYTES);
+        let kept_bytes = e(tr.b.i_mul(q, None, count, record_bytes))?;
+        let directory = e(tr.b.i_add(q, None, entries, kept_bytes))?;
+        let table = e(tr.b.u_convert(q, None, table))?;
+        let column = e(tr.b.i_mul(q, None, table, four))?;
+        let row = e(tr.b.i_add(q, None, directory, column))?;
+        let relative = load(tr, row)?;
+        let base = e(tr.b.u_convert(q, None, relative))?;
+        let base = e(tr.b.i_add(q, None, probe, base))?;
+        let entry = e(tr.b.select(u, None, in_range, raw, len))?;
+        let entry = e(tr.b.u_convert(q, None, entry))?;
+        let stride = tr.u64c(TABLE_PROBE_LOOKUP_BYTES);
+        let offset = e(tr.b.i_mul(q, None, entry, stride))?;
+        let output = e(tr.b.i_add(q, None, base, offset))?;
+        let bound = tr.u(bits.inside | bits.bound);
+        let null = tr.u(bits.inside | bits.null);
+        let outside = tr.u(bits.outside);
+        let in_row = e(tr.b.select(u, None, set, bound, null))?;
+        let taken = e(tr.b.select(u, None, in_range, in_row, outside))?;
+        let dst = e(tr.b.convert_u_to_ptr(physical, None, output))?;
+        let device = tr.u(spirv::Scope::Device as u32);
+        let zero = tr.u(0);
+        // SPIR-V OpAtomicOr preserves the selected branch across invocations
+        // without racing. All lanes selecting a cell share its command block.
+        e(tr.b.atomic_or(u, None, dst, device, zero, taken))?;
+        let rejected = e(tr.b.logical_not(bt, None, in_range))?;
+        let has_payload = e(tr.b.logical_or(bt, None, rejected, set))?;
+        tr.guarded(has_payload, &mut |tr| {
+            let word = e(tr.b.i_add(q, None, output, four))?;
+            let dst = e(tr.b.convert_u_to_ptr(physical, None, word))?;
+            // An in-range cell reads one command slot. The outside cell
+            // keeps an index that a lane actually used in that command.
+            let payload = e(tr.b.select(u, None, in_range, slot, raw))?;
+            e(tr.b.atomic_u_max(u, None, dst, device, zero, payload))?;
+            Ok(())
         })
     })
 }

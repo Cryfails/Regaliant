@@ -1690,6 +1690,11 @@ pub trait ImageStore {
         let _ = uses;
         self.texture(io, tsharp, write)
     }
+    fn texture_used_range(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses,
+        _input: rdna::seal::Input,
+    ) -> Result<Surface, &'static str> {
+        self.texture_used(io, tsharp, write, uses)
+    }
     /// `--run-all` (the replay's test side, set once before the first frame by `Session::with_diagnostics`; never set by a live
     /// engine or a plain replay): where a strict fetch would refuse a surface for what it was made as (another format, size or
     /// tiling), for a T# word it does not prove, or for a binding kind it does not bind, the store makes a TEST-ONLY STAND-IN
@@ -2022,6 +2027,7 @@ pub trait ImageStore {
     fn observe_guest_sync_range(&self, _arena: &dyn Arena, _range: GuestRange, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observe_image_frame(&mut self, _frame: usize) {}
+    fn begin_range_replay(&mut self, _identity: Option<(u64, u64)>) {}
 
     fn observe_image_command(&mut self, _at: At) {}
 

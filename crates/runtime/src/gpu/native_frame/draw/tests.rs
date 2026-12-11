@@ -35,6 +35,7 @@ struct FakeDev {
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
     image_table_jobs: Rc<RefCell<Vec<Job>>>,
     storage_align: u64,
+    nulls: Rc<Cell<(bool, bool)>>,
     /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
     indirect: Rc<Cell<(u32, bool)>>,
     /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
@@ -70,7 +71,10 @@ impl DrawDevice for FakeDev {
         }
     }
     fn null_descriptors(&self) -> bool {
-        self.null_descriptor.get()
+        self.null_descriptor.get() && self.nulls.get().0
+    }
+    fn null_storage(&self) -> bool {
+        self.nulls.get().1
     }
     fn has_draw_indirect_count(&self) -> bool {
         self.count_feature.get()
@@ -737,6 +741,7 @@ struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = 
     passes: Rc<RefCell<Vec<PassViews>>>,
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
+    nulls: Rc<Cell<(bool, bool)>>,
     image_table_jobs: Rc<RefCell<Vec<Job>>>,
     script: Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>,
     cb: Rc<RefCell<u64>>,
@@ -815,6 +820,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
     let max_fb = Rc::new(Cell::new((16384, 16384)));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     let passes = Rc::new(RefCell::new(Vec::new()));
+    let nulls = Rc::new(Cell::new((true, true)));
     Rig {
         lane: DrawLane::with_census(
             Box::new(FakeDev {
@@ -823,6 +829,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
                 uploads: uploads.clone(),
                 image_table_jobs: image_table_jobs.clone(),
                 storage_align: 256,
+                nulls: nulls.clone(),
                 indirect: indirect.clone(),
                 args_at: 0,
                 count_feature: count_feature.clone(),
@@ -841,6 +848,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         log: log.clone(),
         passes,
         uploads,
+        nulls,
         image_table_jobs,
         script,
         cb: cb.clone(),
@@ -904,6 +912,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> Rig<C, P, 
 
     /// `draw` with the ids table of a private multi-instanced draw (`CommandCtx::instance_ids`).
     fn draw_ids(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool, instance_ids: Option<u64>) -> Verdict {
+        self.draw_ids_with(regs, opcode, payload, instances, predicated, instance_ids, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ids_with(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool,
+        instance_ids: Option<u64>, scope: Option<&mut allwhy::what_if::Scope>,
+    ) -> Verdict {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
         let c = CommandCtx {
             queue: at.queue,
@@ -941,7 +956,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> Rig<C, P, 
             Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun)
         };
         cx.ring = self.ring;
-        self.lane.draw(&at, &c, &mut cx)
+        if let Some(scope) = scope {
+            self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), scope)
+        } else {
+            self.lane.draw(&at, &c, &mut cx)
+        }
     }
 
     fn auto(&mut self, regs: &Regs) -> Verdict {
@@ -2412,12 +2431,118 @@ fn draw_storage_range_reports_the_branch_that_controls_its_descriptor() {
 pub(in crate::gpu::native_frame) fn witness_storage_binding(
     offset: u64, len: u64, align: u64, cap: u64, watch: impl RangeWatch,
 ) -> Result<(u64, u64, u32), &'static str> {
+    witness_storage_binding_evaluated(offset, len, align, cap, watch, &mut rdna::seal::Evaluation::off())
+}
+
+pub(in crate::gpu::native_frame) fn witness_storage_binding_evaluated<P: rdna::seal::EvaluationPolicy>(
+    offset: u64, len: u64, align: u64, cap: u64, watch: impl RangeWatch, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(u64, u64, u32), &'static str> {
+    assert_ne!(len, 0, "zero lengths must enter through the draw's group preparation");
     let io = io(0, vec![], vec![]);
     let placed = BufRef { buffer: vk::Buffer::from_raw(4), offset, len };
     let mut data = vec![0; io.res_info + 4];
-    let (buffer, offset, range) = place_buffer(&io, 0, len, placed, align, cap, 0, u32::MAX, &mut data, watch)?;
+    let (buffer, offset, range) = place_buffer_evaluated(&io, 0, len, placed, align, cap, 0, u32::MAX, &mut data, watch, evaluation)?;
     assert_eq!(buffer, placed.buffer);
     Ok((offset, range, data[io.res_info]))
+}
+
+#[test]
+fn wifrange_abandoned_storage_window_does_not_commit() {
+    use super::allwhy::what_if::wifrange::seal_fixtures::varied;
+    use rdna::seal::{Evaluation, On, WitnessBatch};
+
+    let io = io(0, vec![], vec![]);
+    let buffer = vk::Buffer::from_raw(1);
+    let placed = BufRef { buffer, offset: 4, len: 8 };
+    let mut batch = WitnessBatch::default();
+    {
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied(
+            "range.storage.limit", "biased-range-fits", "positive placed size", "same buffer and device offer", 1,
+        ));
+        // The native window passes. A malformed SGPR block refuses before
+        // its offset and range become a storage descriptor.
+        assert_eq!(
+            place_buffer_evaluated(&io, 0, 8, placed, 256, 1 << 27, 0, u32::MAX, &mut [], (), &mut evaluation),
+            Err(refusal::BINDING_MISMATCH),
+        );
+    }
+    assert_eq!(batch.events().count(), 0);
+
+    let mut data = vec![0; io.res_info + 4];
+    {
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied(
+            "range.storage.limit", "biased-range-fits", "positive placed size", "same buffer and device offer", 2,
+        ));
+        assert_eq!(
+            place_buffer_evaluated(&io, 0, 8, placed, 256, 1 << 27, 0, u32::MAX, &mut data, (), &mut evaluation),
+            Ok((buffer, 0, 12)),
+        );
+    }
+    assert_eq!(data[io.res_info], 4);
+    assert!(batch.events().any(|(event, _, input)| {
+        event.branch() == "range.storage.limit.fits_offer" && input.occurrence.command == 2
+    }));
+}
+
+#[test]
+fn wifrange_draw_empty_binding_bypasses_storage_window() {
+    use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    for global in [false, true] {
+        for (len, nulls, addressed, expected) in [
+            (0, (false, false), false, Verdict::Skip(refusal::BUFFER_EMPTY)),
+            (0, (false, true), false, Verdict::Skip(refusal::BUFFER_EMPTY)),
+            (0, (true, false), false, Verdict::Skip("buffer_null_descriptor_unavailable")),
+            (0, (true, true), false, Verdict::Done),
+            (0, (false, false), true, Verdict::Done),
+            (1, (false, false), false, Verdict::Done),
+        ] {
+            let setup = || {
+                let mut r = rig();
+                r.nulls.set(nulls);
+                // A zero-length binding needs no arena mapping. A positive
+                // control uses a mapped base with a nonzero alignment bias.
+                let base = if len == 0 { 0x20_0004 } else { 0x10_0104 };
+                let resource = if global { Resolved::Global(base, Some(u64::from(len))) } else { vsharp(base, len) };
+                let vs = if addressed {
+                    use rdna::translate::ResSpec;
+                    let spec = if global { ResSpec::Global } else { ResSpec::Buffer { format: 0, dst_sel: 0 } };
+                    let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Address(0))], vec![resource]);
+                    vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![spec], formatted: vec![false] };
+                    let mut p = bindless_program(Vec::new(), Vec::new(), Vec::new());
+                    Arc::get_mut(&mut p).unwrap().addressed = vec![(GfxStage::Vertex, 0)];
+                    r.store = Store(Ok(p));
+                    vs
+                } else {
+                    r.store = Store(Ok(program(vec![named(GfxStage::Vertex, 0, BindKind::Buffer)], true)));
+                    io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![resource])
+                };
+                *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
+                r
+            };
+            let mut strict = setup();
+            assert_eq!(strict.auto(&regs), expected);
+            let mut replay = setup();
+            let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+            let mut frame = CollectWithWhatIf::start(&totals, 0);
+            let verdict = replay.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None,
+                Some(CollectWithWhatIf::what_if(&mut frame)));
+            assert_eq!(verdict, expected, "global={global}, len={len}, device={nulls:?}");
+            assert_eq!(*replay.log.borrow(), *strict.log.borrow());
+            assert_eq!(*replay.uploads.borrow(), *strict.uploads.borrow());
+            let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+            assert_eq!(report.contains("check=range.storage."), len > 0, "{report}");
+            if addressed {
+                let row = 16 + tr::ADDR_HEADER_DWORDS as usize;
+                assert_eq!(&replay.uploads.borrow()[0][row..row + 3], &[0x0F00_0000, 0, 0]);
+            } else if len == 0 && verdict == Verdict::Done {
+                let null = DescWrite::Buffer { binding: 1, uniform: false, buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
+                assert!(replay.log.borrow().iter().any(|line| line.contains(&format!("{null:?}"))));
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,11 +1,14 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
-use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch}};
+use super::issue::allwhy::what_if::wifrange::evaluate_range;
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch, seal_range}};
+use super::issue::seam::Arena;
 use super::compute::GuestRange;
 use super::draw::refusal;
 use super::guest::{Addr, GuestReader, Why};
 use crate::gpu::desc::Vsharp;
 use rdna::analysis::{BackingReach, Plan, Prov, Ptr, ResKind, Resource};
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -31,11 +34,25 @@ impl NativeRangeVisit {
 pub(super) struct StorageWindowVisits<W> {
     watch: W,
     visits: RefCell<[Option<NativeRangeVisit>; 5]>,
+    pending: RefCell<Option<rdna::seal::PendingDecision>>,
 }
 
 impl<W: Watch> StorageWindowVisits<W> {
     pub(super) fn new(watch: W) -> Self {
-        Self { watch, visits: RefCell::new([const { None }; 5]) }
+        Self { watch, visits: RefCell::new([const { None }; 5]), pending: RefCell::default() }
+    }
+
+    pub(super) fn adopt<T>(self, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        let pending = self.pending.borrow_mut().take();
+        let watch = self.watch;
+        self.binding_decision();
+        let Some(pending) = pending else { return result };
+        watch.seal_range_call("ranges.rs::storage_window", "range.storage.positive",
+            "the computed window adopted by the storage descriptor", |context| {
+                let Some((batch, _)) = context else { return result };
+                let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::resume(batch, pending);
+                adopt_storage_window(&mut evaluation, result)
+            })
     }
 
     pub(super) fn binding_decision(self) {
@@ -54,6 +71,18 @@ impl<W: Watch> Watch for &StorageWindowVisits<W> {
 
     fn record(self, _: R, _: u8, _: RangeOutcome, _: Option<u64>, _: Option<&'static str>) {
         unreachable!("storage windows emit only native predicate visits");
+    }
+
+    fn defer_window<T>(self, run: impl FnOnce(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T) -> T {
+        use super::issue::allwhy::what_if::wifrange::command_evaluation;
+        self.watch.seal_range_call("ranges.rs::storage_window", "range.storage.positive",
+            "placed buffer offset, length and exact offered storage limits", |context| {
+                let Some((batch, input)) = context else { return run(None) };
+                let mut evaluation = command_evaluation(batch, input);
+                let result = run(Some(&mut evaluation));
+                self.pending.replace(Some(evaluation.defer()));
+                result
+            })
     }
 
     fn range_predicate(self, visit: NativeRangeVisit) {
@@ -147,14 +176,45 @@ const GUEST_LENGTH: &str = "guest_length_fits";
 
 fn guest_base_fits(base: u64) -> bool { base < GUEST_END }
 
+#[inline(always)]
+fn decide_guest_address<P: EvaluationPolicy>(base: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if guest_base_fits(base) {
+        rdna::decide!(P, evaluation, "range.address.in_guest", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.address.outside_guest", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_guest_address<P: EvaluationPolicy>(base: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let fits = decide_guest_address(base, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.address.use", fits)
+}
+
 fn guest_address(base: u64, watch: impl Watch) -> bool {
-    exact(watch, R::GuestAddress, GUEST_ADDRESS, guest_base_fits(base), Some(base))
+    exact(watch, R::GuestAddress, GUEST_ADDRESS, seal_range!(watch, "range.address", 0, base, check_guest_address), Some(base))
 }
 
 fn guest_length_fits(base: u64, len: u64) -> bool { len <= GUEST_END - base }
 
+#[inline(always)]
+fn decide_guest_length<P: EvaluationPolicy>(base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if guest_length_fits(base, len) {
+        rdna::decide!(P, evaluation, "range.length.within_span", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.length.exceeds_span", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_guest_length<P: EvaluationPolicy>(base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let fits = decide_guest_length(base, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.length.use", fits)
+}
+
 fn guest_length(base: u64, len: u64, watch: impl Watch) -> bool {
-    exact(watch, R::GuestLength, GUEST_LENGTH, guest_length_fits(base, len), Some(len))
+    exact(watch, R::GuestLength, GUEST_LENGTH, evaluate_range!(watch, "ranges.rs::guest_range", "range.length",
+            "validated guest base and requested binding span", check_guest_length, base, len), Some(len))
 }
 
 pub(super) fn observe_guest_range(base: Option<u64>, len: Option<u64>, watch: impl Watch) {
@@ -218,10 +278,28 @@ fn scalar_span_fits(range: GuestRange) -> bool {
 }
 
 pub(super) fn checked_scalar_span(v: &Vsharp, watch: impl Watch) -> Option<GuestRange> {
+    evaluate_range!(watch, "ranges.rs::scalar_span", "range.scalar_span",
+        "resolved scalar buffer descriptor", checked_scalar_span_evaluated, v, watch)
+}
+
+#[inline(always)]
+fn decide_scalar_span<P: EvaluationPolicy>(
+    range: GuestRange, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<GuestRange> {
+    match guest_range_with(range.base, range.len, watch) {
+        Ok(range) => rdna::decide!(P, evaluation, "range.scalar_span.fits", Some(range)),
+        Err(_) => rdna::decide!(P, evaluation, "range.scalar_span.exceeds_space", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn checked_scalar_span_evaluated<P: EvaluationPolicy>(
+    v: &Vsharp, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<GuestRange> {
     let range = scalar_span(v);
-    let checked = guest_range_with(range.base, range.len, watch).ok();
+    let checked = decide_scalar_span(range, watch, evaluation);
     exact(watch, R::ScalarSpan, SCALAR_SPAN, checked.is_some(), Some(range.len));
-    checked
+    rdna::consume_decision!(P, evaluation, "range.scalar_span.use", checked)
 }
 
 pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
@@ -264,6 +342,175 @@ const TARGET_DECODED: &str = "current_descriptor_words_proved";
 const TARGET_PREFIX: &str = "remaining_span_can_intersect";
 const TARGET_MEMBERSHIP: &str = "span_contains_address";
 const TARGET_REMAINING: &str = "declared_bytes_remaining";
+
+#[inline(always)]
+fn decide_target_kind<P: EvaluationPolicy>(kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if matches!(kind, ResKind::Buffer | ResKind::ImageTable) {
+        rdna::decide!(P, evaluation, "range.target.resource_kind.buffer_or_table", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.resource_kind.other_kind", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_kind<P: EvaluationPolicy>(kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_kind(kind, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.resource_kind.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_words<P: EvaluationPolicy>(count: usize, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if vsharp_word_count(count) {
+        rdna::decide!(P, evaluation, "range.target.word_count.four_words", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.word_count.other_count", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_words<P: EvaluationPolicy>(count: usize, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_words(count, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.word_count.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_linear<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if descriptor_linear(v) {
+        rdna::decide!(P, evaluation, "range.target.linear.linear", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.linear.swizzled", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_linear<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_linear(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.linear.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_nonempty<P: EvaluationPolicy>(range: Option<GuestRange>, evaluation: &mut Evaluation<'_, P>) -> Option<GuestRange> {
+    match range {
+        Some(range) if nonempty_declaration(Some(range)) => rdna::decide!(P, evaluation, "range.target.nonempty.nonempty", Some(range)),
+        _ => rdna::decide!(P, evaluation, "range.target.nonempty.absent_or_empty", None),
+    }
+}
+
+#[inline(always)]
+fn check_target_nonempty<P: EvaluationPolicy>(range: Option<GuestRange>, evaluation: &mut Evaluation<'_, P>) -> Option<GuestRange> {
+    let selected = decide_target_nonempty(range, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.nonempty.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_prefix<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if before_end(query.0, query.1) {
+        rdna::decide!(P, evaluation, "range.target.prefix.may_intersect", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.prefix.past_prefix", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_prefix<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_prefix(query, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.prefix.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_membership<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if before_end(query.0, query.1) {
+        rdna::decide!(P, evaluation, "range.target.membership.contains", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.membership.outside", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_membership<P: EvaluationPolicy>(query: (u64, u64), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_membership(query, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.membership.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_independent<P: EvaluationPolicy>(input: (&[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !input.0.iter().any(|half| match half {
+        Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == input.1,
+        _ => false,
+    }) {
+        rdna::decide!(P, evaluation, "range.target.independent.independent", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.independent.source", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_independent<P: EvaluationPolicy>(input: (&[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_independent(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.independent.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_identity<P: EvaluationPolicy>(input: (GuestRange, GuestRange, &[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if input.0 == input.1 && input.2 == input.3 {
+        rdna::decide!(P, evaluation, "range.target.identity.same", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.identity.different", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_identity<P: EvaluationPolicy>(input: (GuestRange, GuestRange, &[Prov], &[Prov]), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_identity(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.identity.use", selected)
+}
+
+#[inline(always)]
+fn decide_target_earliest<P: EvaluationPolicy>(input: (usize, Option<usize>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    if input.1.is_none_or(|prior| input.0 < prior) {
+        rdna::decide!(P, evaluation, "range.target.earliest_slot.selected", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.target.earliest_slot.retained", false)
+    }
+}
+
+#[inline(always)]
+fn check_target_earliest<P: EvaluationPolicy>(input: (usize, Option<usize>), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let selected = decide_target_earliest(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.earliest_slot.use", selected)
+}
+
+#[inline(always)]
+fn decide_vsharp_extent<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match v.isa_bytes() {
+        Some(bytes) => rdna::decide!(P, evaluation, "descriptor.vsharp.oob_extent.bounded", Some(bytes)),
+        None => rdna::decide!(P, evaluation, "descriptor.vsharp.oob_extent.unbounded", None),
+    }
+}
+
+#[inline(always)]
+fn vsharp_extent<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    let bytes = decide_vsharp_extent(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.vsharp.oob_extent.use", bytes)
+}
+
+#[inline(always)]
+fn decide_target_decode<P: EvaluationPolicy>(
+    decode: impl FnOnce() -> Result<Vsharp, Why>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, Why> {
+    match decode() {
+        binding @ Ok(_) => rdna::decide!(P, evaluation, "range.target.decoded.complete", binding),
+        refusal @ Err(_) => rdna::decide!(P, evaluation, "range.target.decoded.unproved", refusal),
+    }
+}
+
+#[inline(always)]
+fn check_target_decode<P: EvaluationPolicy>(
+    decode: impl FnOnce() -> Result<Vsharp, Why>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, Why> {
+    let binding = decide_target_decode(decode, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.target.decoded.use", binding)
+}
 
 fn vsharp_word_count(len: usize) -> bool { len == 4 }
 
@@ -377,11 +624,31 @@ pub(super) fn linear_bytes(v: &Vsharp, access: Option<(u32, u32)>) -> Option<u64
 }
 
 pub(super) fn linear_bytes_with(v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch) -> Option<u64> {
-    let bytes = v.isa_bytes().or_else(|| {
-        access().map(|(end, index)| u64::from(end) + u64::from(index) * u64::from(v.stride))
-    });
+    evaluate_range!(watch, "ranges.rs::linear_bytes", "range.linear_reach",
+        "resolved linear descriptor and proved shader reach", linear_bytes_evaluated, v, access, watch)
+}
+
+#[inline(always)]
+fn decide_linear_bytes<P: EvaluationPolicy>(
+    v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u64> {
+    if let Some(bytes) = seal_range!(watch, "descriptor.vsharp.oob_extent", 0, v, vsharp_extent) {
+        return rdna::decide!(P, evaluation, "range.linear_reach.from_descriptor", Some(bytes));
+    }
+    match access() {
+        Some((end, index)) => rdna::decide!(P, evaluation, "range.linear_reach.from_shader",
+            Some(u64::from(end) + u64::from(index) * u64::from(v.stride))),
+        None => rdna::decide!(P, evaluation, "range.linear_reach.unbounded", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn linear_bytes_evaluated<P: EvaluationPolicy>(
+    v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u64> {
+    let bytes = decide_linear_bytes(v, access, watch, evaluation);
     exact(watch, R::LinearReach, "linear_bytes", bytes.is_some(), bytes);
-    bytes
+    rdna::consume_decision!(P, evaluation, "range.linear_reach.use", bytes)
 }
 
 /// Table 35 reads two bits of OOB_SELECT and only distinguishes zero from
@@ -410,9 +677,25 @@ pub(super) fn vector_access(res: &Resource) -> Option<(u32, u32)> {
 }
 
 pub(super) fn vector_access_with(res: &Resource, watch: impl Watch) -> Option<(u32, u32)> {
-    let extent = vector_access(res);
+    evaluate_range!(watch, "ranges.rs::vector_access", "range.vector_reach",
+        "selected shader resource's analysed access", vector_access_evaluated, res, watch)
+}
+
+#[inline(always)]
+fn decide_vector_access<P: EvaluationPolicy>(res: &Resource, evaluation: &mut Evaluation<'_, P>) -> Option<(u32, u32)> {
+    match vector_access(res) {
+        Some(extent) => rdna::decide!(P, evaluation, "range.vector_reach.proved", Some(extent)),
+        None => rdna::decide!(P, evaluation, "range.vector_reach.unproved", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn vector_access_evaluated<P: EvaluationPolicy>(
+    res: &Resource, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<(u32, u32)> {
+    let extent = decide_vector_access(res, evaluation);
     route(watch, R::VectorReach, "finite_shader_access", extent.is_some());
-    extent
+    rdna::consume_decision!(P, evaluation, "range.vector_reach.use", extent)
 }
 
 pub(super) fn observe_partial_vector_range(res: &Resource, words: [Option<u32>; 4], watch: impl Watch) {
@@ -439,9 +722,25 @@ impl RecordedBuffer {
     }
 
     fn remaining_with(self, base: u64, watch: impl Watch) -> Option<u64> {
-        let remaining = self.remaining(base);
+        evaluate_range!(watch, "ranges.rs::RecordedBuffer::remaining", "range.target.remaining",
+            "selected declaration and requested base", Self::remaining_evaluated, self, base, watch)
+    }
+
+    #[inline(always)]
+    fn decide_remaining<P: EvaluationPolicy>(self, base: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+        match self.remaining(base) {
+            Some(bytes) => rdna::decide!(P, evaluation, "range.target.remaining.inside", Some(bytes)),
+            None => rdna::decide!(P, evaluation, "range.target.remaining.outside", None),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn remaining_evaluated<P: EvaluationPolicy>(
+        self, base: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) -> Option<u64> {
+        let remaining = self.decide_remaining(base, evaluation);
         exact(watch, R::TargetRemaining, TARGET_REMAINING, remaining.is_some(), Some(base));
-        remaining
+        rdna::consume_decision!(P, evaluation, "range.target.remaining.use", remaining)
     }
 }
 
@@ -456,7 +755,8 @@ pub(super) struct RecordedBindings<'a> {
 }
 
 pub(super) fn earliest_slot_with(slot: usize, prior_slot: Option<usize>, watch: impl Watch) -> bool {
-    route(watch, R::TargetSelected, "earliest_equivalent_declaration", prior_slot.is_none_or(|prior| slot < prior))
+    route(watch, R::TargetSelected, "earliest_equivalent_declaration",
+        seal_range!(watch, "range.target.earliest_slot", slot, (slot, prior_slot), check_target_earliest))
 }
 
 impl<'a> RecordedBindings<'a> {
@@ -475,25 +775,58 @@ impl<'a> RecordedBindings<'a> {
     pub(super) fn pointer<const OBSERVE: bool>(
         &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
     ) -> Result<(Addr, u32), Why> {
-        let source = Self::source(prov);
+        evaluate_range!(guest.watch, "ranges.rs::RecordedBindings::pointer", "range.pointer.source_pair",
+            "selected pointer provenance and ordered guest memory", Self::pointer_evaluated, self, guest, prov, user, code_base)
+    }
+
+    #[inline(always)]
+    pub(super) fn pointer_evaluated<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
+        evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<(Addr, u32), Why> {
+        let result = self.pointer_decision(guest, prov, user, code_base, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.pointer.use", result)
+    }
+
+    #[inline(always)]
+    fn pointer_decision<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
+        evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<(Addr, u32), Why> {
+        let source = decide_pointer_source(prov, evaluation);
         route(guest.watch, R::SourcePair, "matching_buffer_provenance", source.is_some());
         if let Some((words, offset, bias)) = source {
             let mut pointers = self.pointers.borrow_mut();
-            let addr = pointers.entry((words, offset)).or_insert_with(|| {
-                let before = guest.lax.map(|l| l.borrow().len());
-                self.sources.borrow_mut().entry(words)
-                    .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone().and_then(|range| {
-                        let addr = guest.pointer_in_binding(range, offset)?;
-                        if before != guest.lax.map(|l| l.borrow().len()) {
-                            return Err(Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset)));
-                        }
-                        Ok(addr)
-                    })
-            }).clone();
+            let addr = pointers.entry((words, offset))
+                .or_insert_with(|| self.read_pointer_source(guest, words, offset, user, code_base, evaluation))
+                .clone();
             exact(guest.watch, R::SourceProof, "buffer_pointer_slot_proved", addr.is_ok(), None);
             return addr.map(|addr| (addr, bias));
         }
         guest.pair_addr(prov, user, code_base)
+    }
+
+    #[inline(always)]
+    fn read_pointer_source<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, words: &'a [Prov; 4],
+        offset: u32, user: &[u32], code_base: u64, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Addr, Why> {
+        let before = guest.lax.map(|l| l.borrow().len());
+        let range = self.sources.borrow_mut().entry(words)
+            .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone();
+        let range = match range {
+            Ok(range) => range,
+            Err(why) => return rdna::decide!(P, evaluation, "range.pointer.source_proof.no_span", Err(why)),
+        };
+        let address = match guest.pointer_in_binding(range, offset) {
+            Ok(address) => address,
+            Err(why) => return rdna::decide!(P, evaluation, "range.pointer.source_proof.no_slot", Err(why)),
+        };
+        if before != guest.lax.map(|l| l.borrow().len()) {
+            let why = Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset));
+            return rdna::decide!(P, evaluation, "range.pointer.source_proof.substituted", Err(why));
+        }
+        rdna::decide!(P, evaluation, "range.pointer.source_proof.proved", Ok(address))
     }
 
     fn record_targets<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE, impl Watch>, user: &[u32], code_base: u64) -> Vec<(RecordedBuffer, u64)> {
@@ -502,17 +835,17 @@ impl<'a> RecordedBindings<'a> {
         let watch = guest.watch;
         let mut targets = Vec::new();
         for (slot, res) in self.plan.resources.iter().enumerate() {
-            let compatible = matches!(res.kind, ResKind::Buffer | ResKind::ImageTable);
+            let compatible = seal_range!(watch, "range.target.resource_kind", slot, res.kind, check_target_kind);
             if !route(watch, R::TargetKind, "buffer_or_table_declaration", compatible) {
                 continue;
             }
             let count = res.dwords.len();
-            if !route(watch, R::TargetWords, TARGET_WORDS, vsharp_word_count(count)) {
+            if !route(watch, R::TargetWords, TARGET_WORDS, seal_range!(watch, "range.target.word_count", slot, count, check_target_words)) {
                 continue;
             }
             let words = <&[Prov; 4]>::try_from(res.dwords.as_slice()).expect("four descriptor words");
             let scalar = res.scalar || res.kind == ResKind::ImageTable;
-            let binding = guest.binding_vsharp_with(words, user, code_base, |known| {
+            let binding = seal_range!(watch, "range.target.decoded", slot, || guest.binding_vsharp_with(words, user, code_base, |known| {
                 if watch.enabled() {
                     // The command plan fixes the form even when the writer
                     // has not supplied its data. The decode consumes the
@@ -528,23 +861,26 @@ impl<'a> RecordedBindings<'a> {
                     observe_target_descriptor(known, scalar, watch);
                     observe_target_search(watch);
                 }
-            });
+            }), check_target_decode);
             exact(watch, R::TargetDecoded, TARGET_DECODED, decoded_target(&binding), None);
             let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if scalar {
-                super::guest::scalar_vsharp_range_deciding(&v, watch, |linear| {
+                super::guest::scalar_vsharp_range_with_linearity(&v, watch, |v| {
+                    seal_range!(watch, "range.target.linear", slot, v, check_target_linear)
+                }, |linear| {
                     route(watch, R::TargetLinear, TARGET_LINEAR, linear);
                 }).ok()
             } else if {
-                route(watch, R::TargetLinear, TARGET_LINEAR, descriptor_linear(&v))
+                route(watch, R::TargetLinear, TARGET_LINEAR, seal_range!(watch, "range.target.linear", slot, &v, check_target_linear))
                     && super::fmtbuf::v_sharp_fields(&v).is_ok()
             } {
-                v.isa_bytes().and_then(|len| guest_range_with(v.base, len, watch).ok())
+                seal_range!(watch, "descriptor.vsharp.oob_extent", slot, &v, vsharp_extent)
+                    .and_then(|len| guest_range_with(v.base, len, watch).ok())
             } else {
                 None
             };
-            let nonempty = range.filter(|r| nonempty_declaration(Some(*r)));
+            let nonempty = seal_range!(watch, "range.target.nonempty", slot, range, check_target_nonempty);
             route(watch, R::TargetNonempty, TARGET_NONEMPTY, nonempty.is_some());
             if let Some(range) = nonempty {
                 targets.push((RecordedBuffer { slot, range }, 0));
@@ -567,21 +903,20 @@ impl<'a> RecordedBindings<'a> {
         let mut target: Option<RecordedBuffer> = None;
         let watch = guest.watch;
         for &(view, prefix_end) in targets[..through].iter().rev() {
-            if !route(watch, R::TargetPrefix, TARGET_PREFIX, before_end(base, prefix_end)) {
+            if !route(watch, R::TargetPrefix, TARGET_PREFIX, seal_range!(watch, "range.target.prefix", view.slot, (base, prefix_end), check_target_prefix)) {
                 break;
             }
             let words = self.plan.resources[view.slot].dwords.as_slice();
-            let intersects = before_end(base, view.range.base + view.range.len);
-            let independent = || !prov.iter().any(|half| match half {
-                Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
-                _ => false,
-            });
+            let intersects = seal_range!(watch, "range.target.membership", view.slot,
+                (base, view.range.base + view.range.len), check_target_membership);
             if !route(watch, R::TargetMembership, TARGET_MEMBERSHIP, intersects)
-                || !route(watch, R::TargetIndependent, "not_the_pointer_source", independent()) {
+                || !route(watch, R::TargetIndependent, "not_the_pointer_source",
+                    seal_range!(watch, "range.target.independent", view.slot, (prov, words), check_target_independent)) {
                 continue;
             }
             if let Some(prior) = target {
-                let same = prior.range == view.range && self.plan.resources[prior.slot].dwords == words;
+                let same = seal_range!(watch, "range.target.identity", view.slot,
+                    (prior.range, view.range, self.plan.resources[prior.slot].dwords.as_slice(), words), check_target_identity);
                 if !exact(watch, R::TargetIdentity, "matching_declaration_identity", same, Some(view.slot as u64)) {
                     return None;
                 }
@@ -598,14 +933,62 @@ impl<'a> RecordedBindings<'a> {
     pub(super) fn global_range<const OBSERVE: bool>(
         &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32], code_base: u64, table_bytes: Option<Option<u64>>,
     ) -> Result<(u64, Option<u64>), Why> {
+        evaluate_range!(guest.watch, "ranges.rs::RecordedBindings::global_range", "range.global.pointer",
+            "ordered guest pointer resolution and command-local extent", Self::global_range_evaluated,
+            self, guest, res, user, code_base, table_bytes)
+    }
+
+    #[inline(always)]
+    pub(super) fn global_range_evaluated<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32], code_base: u64,
+        table_bytes: Option<Option<u64>>, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<(u64, Option<u64>), Why> {
+        let result = self.global_range_decision(guest, res, user, code_base, table_bytes, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.global.use", result)
+    }
+
+    #[inline(always)]
+    fn global_range_decision<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32], code_base: u64,
+        table_bytes: Option<Option<u64>>, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<(u64, Option<u64>), Why> {
         let watch = guest.watch;
-        let empty = table_bytes == Some(Some(0));
+        let empty = decide_empty_global_table(table_bytes, evaluation);
         if route(watch, R::GlobalEmptyTable, "empty_backing", empty) {
             return Ok((0, Some(0)));
         }
         let before = guest.lax.map(|l| l.borrow().len());
-        let pointer = self.pointer(guest, &res.dwords, user, code_base);
-        let (addr, bias) = match pointer {
+        let (addr, bias) = self.resolve_global_pointer(guest, res, user, code_base, table_bytes, before, evaluation)?;
+        let base = decide_global_bias(addr, bias, evaluation);
+        exact(watch, R::GlobalBias, GLOBAL_BIAS, base.is_some(), Some(addr));
+        let base = base.ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
+        let align = route(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, decide_global_alignment(res.scalar, table_bytes, evaluation));
+        let base = if align { base & !3 } else { base };
+        let table_bytes = decide_global_table(table_bytes, evaluation);
+        route(watch, R::GlobalTable, "folded_table_span", table_bytes.is_some());
+        if let Some(bytes) = table_bytes {
+            return Ok((base, bytes));
+        }
+        let proof = super::compute::global_extent(res);
+        let untouched = decide_global_provenance(before, guest.lax.map(|l| l.borrow().len()), evaluation);
+        let declared = if exact(watch, R::GlobalProof, "pointer_read_without_substitution", untouched, Some(base)) {
+            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining_with(base, watch))
+        } else {
+            None
+        };
+        if !exact(watch, R::GlobalExtent, GLOBAL_EXTENT, decide_global_extent(proof, declared, evaluation), proof) {
+            return Err(Why::at("buffer_access_outside_binding", base));
+        }
+        Ok((base, proof.or(declared)))
+    }
+
+    #[inline(always)]
+    fn resolve_global_pointer<const OBSERVE: bool, P: EvaluationPolicy>(
+        &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32],
+        code_base: u64, table_bytes: Option<Option<u64>>, before: Option<usize>, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<(u64, u32), Why> {
+        let watch = guest.watch;
+        match self.pointer(guest, &res.dwords, user, code_base) {
             Ok((Addr::Known(addr), bias)) => {
                 if watch.enabled() {
                     let resolved = GlobalResolution::Known.passes();
@@ -617,14 +1000,15 @@ impl<'a> RecordedBindings<'a> {
                     };
                     branch(watch, R::GlobalPointer, GLOBAL_POINTER, resolved, outcome, Some(addr));
                 }
-                (addr, bias)
+                rdna::decide!(P, evaluation, "range.global.pointer.known", Ok((addr, bias)))
             }
             Ok((Addr::Gpu(chain), bias)) => {
                 exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Device.passes(), Some(chain.base));
                 if watch.enabled() {
                     observe_missing_global(bias, res, table_bytes.is_some(), watch);
                 }
-                return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base));
+                rdna::decide!(P, evaluation, "range.global.pointer.deferred",
+                    Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base)))
             }
             Err(why) => {
                 exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Unavailable.passes(), why.addr);
@@ -638,29 +1022,75 @@ impl<'a> RecordedBindings<'a> {
                     };
                     observe_missing_global(bias, res, table_bytes.is_some(), watch);
                 }
-                return Err(why);
+                rdna::decide!(P, evaluation, "range.global.pointer.unavailable", Err(why))
             }
-        };
-        let base = biased_address(addr, bias);
-        exact(watch, R::GlobalBias, GLOBAL_BIAS, base.is_some(), Some(addr));
-        let base = base.ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
-        let align = route(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, align_global(res.scalar, table_bytes.is_some()));
-        let base = if align { base & !3 } else { base };
-        route(watch, R::GlobalTable, "folded_table_span", table_bytes.is_some());
-        if let Some(bytes) = table_bytes {
-            return Ok((base, bytes));
         }
-        let proof = super::compute::global_extent(res);
-        let untouched = before == guest.lax.map(|l| l.borrow().len());
-        let declared = if exact(watch, R::GlobalProof, "pointer_read_without_substitution", untouched, Some(base)) {
-            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining_with(base, watch))
-        } else {
-            None
-        };
-        if !exact(watch, R::GlobalExtent, GLOBAL_EXTENT, global_extent_fits(proof, declared), proof) {
-            return Err(Why::at("buffer_access_outside_binding", base));
-        }
-        Ok((base, proof.or(declared)))
+    }
+}
+
+#[inline(always)]
+fn decide_pointer_source<'a, P: EvaluationPolicy>(prov: &'a [Prov], evaluation: &mut Evaluation<'_, P>) -> Option<(&'a [Prov; 4], u32, u32)> {
+    match RecordedBindings::source(prov) {
+        Some(source) => rdna::decide!(P, evaluation, "range.pointer.source_pair.direct", Some(source)),
+        None => rdna::decide!(P, evaluation, "range.pointer.source_pair.general", None),
+    }
+}
+
+#[inline(always)]
+fn decide_empty_global_table<P: EvaluationPolicy>(table: Option<Option<u64>>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if table == Some(Some(0)) {
+        rdna::decide!(P, evaluation, "range.global.empty_table.empty", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.global.empty_table.other", false)
+    }
+}
+
+#[inline(always)]
+fn decide_global_bias<P: EvaluationPolicy>(base: u64, bias: u32, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match biased_address(base, bias) {
+        Some(address) => rdna::decide!(P, evaluation, "range.global.bias.fits", Some(address)),
+        None => rdna::decide!(P, evaluation, "range.global.bias.exceeds", None),
+    }
+}
+
+#[inline(always)]
+fn decide_global_alignment<P: EvaluationPolicy>(
+    scalar: bool, table: Option<Option<u64>>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if align_global(scalar, table.is_some()) {
+        rdna::decide!(P, evaluation, "range.global.scalar_alignment.dword", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.global.scalar_alignment.byte", false)
+    }
+}
+
+#[inline(always)]
+fn decide_global_table<P: EvaluationPolicy>(table: Option<Option<u64>>, evaluation: &mut Evaluation<'_, P>) -> Option<Option<u64>> {
+    match table {
+        Some(span) => rdna::decide!(P, evaluation, "range.global.table.folded", Some(span)),
+        None => rdna::decide!(P, evaluation, "range.global.table.plain", None),
+    }
+}
+
+#[inline(always)]
+fn decide_global_provenance<P: EvaluationPolicy>(
+    before: Option<usize>, after: Option<usize>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if before == after {
+        rdna::decide!(P, evaluation, "range.global.no_substitution.authoritative", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.global.no_substitution.substituted", false)
+    }
+}
+
+#[inline(always)]
+fn decide_global_extent<P: EvaluationPolicy>(
+    reach: Option<u64>, declared: Option<u64>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if global_extent_fits(reach, declared) {
+        rdna::decide!(P, evaluation, "range.global.extent.fits", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.global.extent.exceeds", false)
     }
 }
 
@@ -819,24 +1249,29 @@ impl TableBackings {
     }
 
     pub(super) fn include_with(&mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch) {
-        if route(watch, R::BackingEmpty, BACKING_EMPTY, empty_backing(entries)) {
+        evaluate_range!(watch, "ranges.rs::TableBackings::include", "range.backing.empty",
+            "accepted table source and selected command-local backing", Self::include_evaluated, self, backing, bias, entries, watch);
+    }
+
+    #[inline(always)]
+    pub(super) fn include_evaluated<P: EvaluationPolicy>(
+        &mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) {
+        self.include_decision(backing, bias, entries, watch, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.backing.include", ())
+    }
+
+    #[inline(always)]
+    fn include_decision<P: EvaluationPolicy>(
+        &mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) {
+        if route(watch, R::BackingEmpty, BACKING_EMPTY, decide_empty_backing(entries, evaluation)) {
             return;
         }
         let view = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
         let end = backing_end(entries, bias);
         view.table_end = view.table_end.max(end);
-        let bytes = bounded_backing(end);
-        view.reach = match (view.reach, bytes) {
-            (BackingReach::Unknown, _) => BackingReach::Unknown,
-            (reach, bytes) => {
-                route(watch, R::BackingByteWidth, BACKING_WIDTH, bytes.is_some());
-                match (reach, bytes) {
-                    (_, None) => BackingReach::Unknown,
-                    (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
-                    (_, Some(end)) => BackingReach::End(end),
-                }
-            }
-        };
+        view.reach = include_backing_reach(view.reach, end, watch, evaluation);
     }
 
     pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer) {
@@ -844,14 +1279,32 @@ impl TableBackings {
     }
 
     pub(super) fn declare_with(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer, watch: impl Watch) {
-        let origin = backing_origin(base, table_bias);
+        evaluate_range!(watch, "ranges.rs::TableBackings::declare", "range.backing.origin",
+            "actual table source and its backing declaration", Self::declare_evaluated, self, backing, base, table_bias, view, watch);
+    }
+
+    #[inline(always)]
+    pub(super) fn declare_evaluated<P: EvaluationPolicy>(
+        &mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer,
+        watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) {
+        self.declare_decision(backing, base, table_bias, view, watch, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.backing.declare", ())
+    }
+
+    #[inline(always)]
+    fn declare_decision<P: EvaluationPolicy>(
+        &mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer,
+        watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) {
+        let origin = decide_backing_origin(base, table_bias, evaluation);
         route(watch, R::BackingOrigin, BACKING_ORIGIN, origin.is_some());
         let Some(origin) = origin else { return };
-        let remaining = view.remaining_with(origin, watch);
+        let remaining = decide_backing_membership(view, origin, watch, evaluation);
         route(watch, R::BackingMembership, BACKING_MEMBERSHIP, remaining.is_some());
         if let Some(remaining) = remaining {
             let backing = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-            let same = backing.declared.is_none_or(|prior| prior == (view, remaining));
+            let same = decide_backing_agreement(backing.declared, (view, remaining), evaluation);
             if !exact(watch, R::BackingDeclare, "declarations_match", same, Some(remaining)) {
                 backing.conflicting = true;
             }
@@ -865,34 +1318,40 @@ impl TableBackings {
     }
 
     pub(super) fn bytes_with(&self, resource: usize, watch: impl Watch) -> Result<Option<Option<u64>>, &'static str> {
-        let view = self.views.get(resource).copied().flatten();
+        evaluate_range!(watch, "ranges.rs::TableBackings::bytes", "range.backing.present",
+            "command-local table declarations and the selected backing", Self::bytes_evaluated, self, resource, watch)
+    }
+
+    #[inline(always)]
+    pub(super) fn bytes_evaluated<P: EvaluationPolicy>(
+        &self, resource: usize, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Option<Option<u64>>, &'static str> {
+        let bytes = self.bytes_decision(resource, watch, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.backing.bytes", bytes)
+    }
+
+    #[inline(always)]
+    fn backing_view<P: EvaluationPolicy>(&self, resource: usize, evaluation: &mut Evaluation<'_, P>) -> Option<TableBacking> {
+        match self.views.get(resource).copied().flatten() {
+            Some(view) => rdna::decide!(P, evaluation, "range.backing.present.yes", Some(view)),
+            None => rdna::decide!(P, evaluation, "range.backing.present.no", None),
+        }
+    }
+
+    #[inline(always)]
+    fn bytes_decision<P: EvaluationPolicy>(
+        &self, resource: usize, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Option<Option<u64>>, &'static str> {
+        let view = self.backing_view(resource, evaluation);
         route(watch, R::BackingPresent, "table_sibling_backing", view.is_some());
         let Some(view) = view else { return Ok(None) };
-        if !exact(watch, R::BackingConflict, "no_conflicting_declaration", !view.conflicting, Some(resource as u64)) {
+        if !exact(watch, R::BackingConflict, "no_conflicting_declaration", decide_backing_conflict(view, evaluation), Some(resource as u64)) {
             return Err("buffer_binding_ambiguous");
         }
-        let fits = |bytes| reach_fits(bytes, view.declared.map(|(_, len)| len));
-        if !exact(watch, R::BackingTableFits, BACKING_TABLE_FITS, fits(view.table_end), Some(view.table_end)) {
+        if !exact(watch, R::BackingTableFits, BACKING_TABLE_FITS, decide_table_fits(view, evaluation), Some(view.table_end)) {
             return Err("buffer_access_outside_binding");
         }
-        let bytes = match view.reach {
-            BackingReach::Empty => {
-                route(watch, R::BackingReach, BACKING_REACH, true);
-                Some(0)
-            }
-            BackingReach::End(bytes) => {
-                route(watch, R::BackingReach, BACKING_REACH, true);
-                let bytes = u64::from(bytes);
-                if !exact(watch, R::BackingReachFits, BACKING_REACH_FITS, fits(bytes), Some(bytes)) {
-                    return Err("buffer_access_outside_binding");
-                }
-                Some(bytes)
-            }
-            BackingReach::Unknown => {
-                route(watch, R::BackingReach, BACKING_REACH, false);
-                view.declared.map(|(_, len)| len)
-            }
-        };
+        let bytes = decide_backing_extent(view, watch, evaluation)?;
         if watch.enabled() {
             let route = match (view.reach, view.declared) {
                 (BackingReach::Empty, _) => "empty_sibling_reach",
@@ -907,24 +1366,164 @@ impl TableBackings {
     }
 }
 
+#[inline(always)]
+fn decide_empty_backing<P: EvaluationPolicy>(entries: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if empty_backing(entries) {
+        rdna::decide!(P, evaluation, "range.backing.empty.empty", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.backing.empty.nonempty", false)
+    }
+}
+
+#[inline(always)]
+fn decide_backing_width<P: EvaluationPolicy>(end: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u32> {
+    match bounded_backing(end) {
+        Some(end) => rdna::decide!(P, evaluation, "range.backing.byte_width.fits", Some(end)),
+        None => rdna::decide!(P, evaluation, "range.backing.byte_width.exceeds", None),
+    }
+}
+
+#[inline(always)]
+fn decide_backing_origin<P: EvaluationPolicy>(base: u64, bias: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match backing_origin(base, bias) {
+        Some(base) => rdna::decide!(P, evaluation, "range.backing.origin.fits", Some(base)),
+        None => rdna::decide!(P, evaluation, "range.backing.origin.underflows", None),
+    }
+}
+
+#[inline(always)]
+fn decide_backing_membership<P: EvaluationPolicy>(
+    view: RecordedBuffer, origin: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u64> {
+    match view.remaining_with(origin, watch) {
+        Some(bytes) => rdna::decide!(P, evaluation, "range.backing.membership.inside", Some(bytes)),
+        None => rdna::decide!(P, evaluation, "range.backing.membership.outside", None),
+    }
+}
+
+#[inline(always)]
+fn decide_backing_agreement<P: EvaluationPolicy>(
+    declared: Option<(RecordedBuffer, u64)>, fresh: (RecordedBuffer, u64), evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if declared.is_none_or(|prior| prior == fresh) {
+        rdna::decide!(P, evaluation, "range.backing.declarations_agree.compatible", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.backing.declarations_agree.conflict", false)
+    }
+}
+
+#[inline(always)]
+fn decide_backing_conflict<P: EvaluationPolicy>(view: TableBacking, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if view.conflicting {
+        rdna::decide!(P, evaluation, "range.backing.no_conflict.ambiguous", false)
+    } else {
+        rdna::decide!(P, evaluation, "range.backing.no_conflict.clear", true)
+    }
+}
+
+#[inline(always)]
+fn decide_table_fits<P: EvaluationPolicy>(view: TableBacking, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if reach_fits(view.table_end, view.declared.map(|(_, len)| len)) {
+        rdna::decide!(P, evaluation, "range.backing.table_fits.within", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.backing.table_fits.exceeds", false)
+    }
+}
+
+#[inline(always)]
+fn decide_reach_fits<P: EvaluationPolicy>(bytes: u64, declared: Option<u64>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if reach_fits(bytes, declared) {
+        rdna::decide!(P, evaluation, "range.backing.reach_fits.within", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.backing.reach_fits.exceeds", false)
+    }
+}
+
+#[inline(always)]
+fn include_backing_reach<P: EvaluationPolicy>(
+    prior: BackingReach, end: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> BackingReach {
+    if prior == BackingReach::Unknown {
+        return rdna::decide!(P, evaluation, "range.backing.reach.prior_unknown", BackingReach::Unknown);
+    }
+    let bytes = decide_backing_width(end, evaluation);
+    route(watch, R::BackingByteWidth, BACKING_WIDTH, bytes.is_some());
+    match (prior, bytes) {
+        (_, None) => rdna::decide!(P, evaluation, "range.backing.reach.width_unknown", BackingReach::Unknown),
+        (BackingReach::End(prior), Some(end)) => rdna::decide!(P, evaluation, "range.backing.reach.extended", BackingReach::End(prior.max(end))),
+        (_, Some(end)) => rdna::decide!(P, evaluation, "range.backing.reach.first", BackingReach::End(end)),
+    }
+}
+
+#[inline(always)]
+fn decide_backing_extent<P: EvaluationPolicy>(
+    view: TableBacking, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
+    let declared = view.declared.map(|(_, len)| len);
+    match view.reach {
+        BackingReach::Empty => {
+            route(watch, R::BackingReach, BACKING_REACH, true);
+            rdna::decide!(P, evaluation, "range.backing.extent_route.empty", Ok(Some(0)))
+        }
+        BackingReach::End(bytes) => {
+            route(watch, R::BackingReach, BACKING_REACH, true);
+            let bytes = u64::from(bytes);
+            if !exact(watch, R::BackingReachFits, BACKING_REACH_FITS, decide_reach_fits(bytes, declared, evaluation), Some(bytes)) {
+                return Err("buffer_access_outside_binding");
+            }
+            rdna::decide!(P, evaluation, "range.backing.extent_route.finite", Ok(Some(bytes)))
+        }
+        BackingReach::Unknown => match declared {
+            Some(len) => {
+                route(watch, R::BackingReach, BACKING_REACH, false);
+                rdna::decide!(P, evaluation, "range.backing.extent_route.declared", Ok(Some(len)))
+            }
+            None => {
+                route(watch, R::BackingReach, BACKING_REACH, false);
+                rdna::decide!(P, evaluation, "range.backing.extent_route.unproved", Ok(None))
+            }
+        },
+    }
+}
+
 pub(super) fn require_bytes(size: Option<u64>, kind: ResKind) -> Result<u64, &'static str> {
     require_bytes_with(size, kind, ())
 }
 
 pub(super) fn require_bytes_with(size: Option<u64>, kind: ResKind, watch: impl Watch) -> Result<u64, &'static str> {
-    let result = size.ok_or(match kind {
-        ResKind::Global => refusal::BUFFER_UNBOUNDED_GLOBAL,
-        _ => refusal::BUFFER_UNBOUNDED,
-    });
+    let result = evaluate_range!(watch, "ranges.rs::require_bytes", "range.require_bytes",
+        "resolved extent and requested binding class", checked_bytes, size, kind);
     exact(watch, R::RequiredBytes, "finite_byte_span_required", result.is_ok(), size);
     result
 }
 
+#[inline(always)]
+fn decide_bytes<P: EvaluationPolicy>(size: Option<u64>, kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    match size {
+        Some(size) => rdna::decide!(P, evaluation, "range.require_bytes.finite", Ok(size)),
+        None if kind == ResKind::Global => rdna::decide!(P, evaluation, "range.require_bytes.unbounded_global", Err(refusal::BUFFER_UNBOUNDED_GLOBAL)),
+        None => rdna::decide!(P, evaluation, "range.require_bytes.unbounded", Err(refusal::BUFFER_UNBOUNDED)),
+    }
+}
+
+#[inline(always)]
+pub(super) fn checked_bytes<P: EvaluationPolicy>(size: Option<u64>, kind: ResKind, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_bytes(size, kind, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.require_bytes.use", result)
+}
 pub(super) const STORAGE_SUM: &str = "storage_prefix_sum_fits_u64";
 pub(super) const STORAGE_BIAS: &str = "storage_prefix_fits_shader_width";
 pub(super) const STORAGE_POSITIVE: &str = "storage_range_is_positive";
 pub(super) const STORAGE_LIMIT: &str = "storage_range_fits_device_limit";
 pub(super) const STORAGE_END: &str = "storage_end_fits_u64";
+// Draw prepare_group skips empty address bindings and either refuses
+// buffer_empty or installs a null buffer for the others. The storage bind
+// then refuses buffer_null_descriptor_unavailable or returns the null
+// descriptor in place_buffer. Compute place_with first validates the guest
+// span, then refuses buffer_null_descriptor_unavailable or returns an empty
+// Placed before arena lookup. Both routes leave the window with len > 0.
+pub(super) const STORAGE_POSITIVE_DOMAIN: &str =
+    "empty_draw_and_compute_bindings_bypass_the_window_and_nonnegative_bias_cannot_cancel_positive_length";
 
 fn storage_prefix(offset: u64, align: u64) -> (u64, u64) {
     let aligned = offset & !(align - 1);
@@ -940,27 +1539,16 @@ fn storage_end(offset: u64, len: u64) -> bool { offset.checked_add(len).is_some(
 /// Rebase the end check by the aligned part of the offset. If q is the
 /// aligned offset, b the bias and s = b + len, offset + len is q + s.
 /// Every q (0, align, ..., last_aligned) admits the same interval of s:
-/// fixed len leaves b in 0..=min(align-1, u32::MAX, max-len), with s=0
-/// removed. With unknown len, b=0 realizes every s in 1..=max.
-fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOutcome> {
+/// fixed positive len leaves b in 0..=min(align-1, u32::MAX, max-len).
+fn guarded_storage_end(len: u64, align: u64, max: u64) -> Option<RangeOutcome> {
     let (last_aligned, largest_bias) = storage_prefix(u64::MAX, align);
-    let smallest_sum = len.unwrap_or(0).max(1);
-    let largest_sum = match len {
-        Some(len) => len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?),
-        None => max,
-    };
-    if smallest_sum > largest_sum {
-        return None;
-    }
-    let passes = |aligned, sum| match len {
-        Some(len) => storage_end(aligned + (sum - len), len),
-        None => storage_end(aligned, sum),
-    };
+    let largest_sum = len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?);
+    let passes = |aligned, sum| storage_end(aligned + (sum - len), len);
     // For each q, the surviving sums are contiguous. Intersect the sum
     // threshold with that interval and test both endpoints of each class.
     let cuts = [0, last_aligned].map(|aligned| {
-        prefix(largest_sum - smallest_sum, (u64::MAX - aligned).checked_sub(smallest_sum),
-            |delta| passes(aligned, smallest_sum + delta))
+        prefix(largest_sum - len, (u64::MAX - aligned).checked_sub(len),
+            |delta| passes(aligned, len + delta))
     });
     Some(if cuts.iter().any(|cut| matches!(cut, RangeOutcome::Unresolved(_))) {
         RangeOutcome::Unresolved("storage_end_partition_disagrees_with_native_predicate")
@@ -970,53 +1558,37 @@ fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOu
         // q=0 passes for every surviving sum. The final block contains a
         // failing class if its largest sum exceeds MAX - last_aligned.
         RangeOutcome::Relation {
-            domain: "q any aligned offset; s in max(1,len)..=len+min(align-1,u32::MAX,max-len) for fixed len<=max, or 1..=max for unknown len",
+            domain: "q any aligned offset; s in len..=len+min(align-1,u32::MAX,max-len) for fixed positive len<=max",
             passes_if: "s <= u64::MAX - q, with q = offset - bias and s = bias + len",
         }
     })
 }
 
-/// No placed buffer was available. Work in the numeric predicate's input
-/// domain only, conditional on placement. The offered alignment is a power
-/// of two (VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment), so its
-/// low bits give every bias exactly once per alignment block.
+/// A known positive length with no placed buffer. Vulkan's
+/// minStorageBufferOffsetAlignment is a power of two, so its low bits give
+/// every bias once per alignment block. A missing length needs a separate
+/// proof of its reachable input domain.
 pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, watch: impl Watch) {
-    if !watch.enabled() { return; }
-    use RangeOutcome as O;
+    let Some(len) = len.filter(|&len| len > 0 && watch.enabled()) else { return };
     let largest_bias = storage_prefix(u64::MAX, align).1;
-    let sums = match len {
-        Some(len) => prefix(largest_bias, Some(u64::MAX - len), |bias| storage_sum_fits(bias, len)),
-        None => sum_partition(largest_bias, "alignment bias and len in u64", storage_sum_fits),
-    };
+    let sums = prefix(largest_bias, Some(u64::MAX - len), |bias| storage_sum_fits(bias, len));
     partition(watch, R::StorageSum, STORAGE_SUM, sums, "checked_add_is_defined_exactly_through_max_minus_the_other_addend");
 
-    let bias_after_sum = largest_bias.min(u64::MAX - len.unwrap_or(0));
+    let bias_after_sum = largest_bias.min(u64::MAX - len);
     watch.under_proof("prefix_sum_exists", || {
         let widths = prefix(bias_after_sum, Some(u32::MAX.into()), |bias| storage_bias(bias).is_ok());
         partition(watch, R::StorageBias, STORAGE_BIAS, widths,
             "power_of_two_alignment_yields_every_residue_and_fitting_sum_clips_the_prefix");
     });
     watch.under_proof("prefix_sum_exists_and_prefix_fits_shader_width", || {
-        // The earlier sum emits a u64. Length plus bias can be zero
-        // exactly when both are zero; every positive sum is uniform here.
-        let zero_possible = len.is_none_or(|len| len == 0);
+        // Surviving biases start at zero and increment by one.
         let largest_bias = bias_after_sum.min(u64::from(u32::MAX));
-        let lo = len.unwrap_or(0);
-        let hi = len.map_or(u64::MAX, |len| len.saturating_add(largest_bias));
-        let positive = if !zero_possible || hi == 0 {
-            O::Finite { encodings: 1, pass_bits: u64::from(storage_positive(hi)) }
-        } else {
-            O::Finite { encodings: 2, pass_bits: u64::from(storage_positive(0)) | u64::from(storage_positive(1)) << 1 }
-        };
-        partition(watch, R::StoragePositive, STORAGE_POSITIVE, positive,
-            "every_representable_prefix_sum_is_zero_or_positive");
-        if hi != 0 {
+        let hi = len + largest_bias;
+        let positive = storage_positive(len) && storage_positive(hi);
+        finite_partition(watch, R::StoragePositive, STORAGE_POSITIVE, [positive], STORAGE_POSITIVE_DOMAIN);
+        if positive {
             watch.under_proof("prefix_sum_is_positive", || {
-                // Reachable sums form one closed interval: when len is
-                // fixed, the permitted biases start at zero and increment
-                // by one. When len is unknown, bias zero reaches all sums.
-                let lo = lo.max(1);
-                let ranges = prefix(hi - lo, max.checked_sub(lo), |delta| storage_limit(lo + delta, max));
+                let ranges = prefix(hi - len, max.checked_sub(len), |delta| storage_limit(len + delta, max));
                 partition(watch, R::StorageLimit, STORAGE_LIMIT, ranges,
                     "positive_prefix_sums_are_contiguous_and_bounded_by_the_offered_limit_after_rebasing_to_the_minimum");
             });
@@ -1030,18 +1602,72 @@ pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, w
     }
 }
 
-fn sum_partition(bound: u64, domain: &'static str, fits: impl Fn(u64, u64) -> bool) -> RangeOutcome {
-    if bound == 0 {
-        return RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(fits(0, u64::MAX)) };
-    }
-    // For any first addend, the addition is monotone in the second.
-    // These edge classes verify the two extreme cuts of that relation.
-    let extremes = [0, bound].map(|first| prefix(u64::MAX, Some(u64::MAX - first), |second| fits(first, second)));
-    if extremes.iter().all(|end| matches!(end, RangeOutcome::UnsignedWindow { .. })) {
-        RangeOutcome::Relation { domain, passes_if: "len <= u64::MAX minus the first addend" }
+/// `SeamCompute::place_with` checks the guest span, takes the empty binding
+/// exit, then checks the device limit and the shader's u32 length before
+/// calling `Arena::locate`. VkPhysicalDeviceLimits defines maxStorageBufferRange
+/// as the "maximum value that can be specified in the range member" of a
+/// storage descriptor. Compute checks the logical length here and the biased
+/// range at StorageLimit.
+pub(super) fn observe_missing_compute_storage(
+    arena: &dyn Arena, base: u64, align: u64, max: u64, watch: impl Watch,
+) {
+    if !watch.enabled() || !guest_base_fits(base) { return; }
+    let cap = (GUEST_END - base).min(max).min(u64::from(u32::MAX));
+    if cap == 0 { return; }
+    let locate = |len| arena.locate(GuestRange { base, len });
+    // Replay's GpuArena::locate uses FrameSpace::place_read. At a fixed
+    // base, LiveTable::find requires containment in one run and in the
+    // current frame's live bytes. Frame space instead requires one block
+    // with written coverage and is allocated only outside the live blocks.
+    // Both tests accept prefixes, with one buffer and offset for all lengths.
+    let (len, offset) = if let Ok(placed) = locate(cap) {
+        (cap, placed.offset)
     } else {
-        RangeOutcome::Unresolved("storage_sum_partition_disagrees_with_native_predicate")
-    }
+        if cap == 1 { return; }
+        let Ok(first) = locate(1) else { return };
+        let mut accepted = 1;
+        let mut refused = cap;
+        while refused - accepted > 1 {
+            let candidate = accepted + (refused - accepted) / 2;
+            if locate(candidate).is_ok() {
+                accepted = candidate;
+            } else {
+                refused = candidate;
+            }
+        }
+        (accepted, first.offset)
+    };
+
+    // Lengths 1..=len reach the window at this one offset. Each
+    // varying predicate cuts a prefix of the preceding domain, rebased at
+    // length one. Test the real predicate at the ends of its nonempty classes.
+    watch.under_proof("compute_storage_descriptor_with_positive_length_passing_guest_device_shader_and_arena_guards", || {
+        let (_, bias) = storage_prefix(offset, align);
+        let lengths = len - 1;
+        let sum_cap = u64::MAX - bias;
+        partition(watch, R::StorageSum, STORAGE_SUM,
+            prefix(lengths, sum_cap.checked_sub(1), |delta| storage_sum_fits(bias, delta + 1)),
+            "fixed_offset_checked_add_accepts_lengths_through_u64_max_minus_bias");
+
+        let sum_len = len.min(sum_cap);
+        if sum_len == 0 { return; }
+        let fits = storage_bias(bias).is_ok();
+        finite_partition(watch, R::StorageBias, STORAGE_BIAS, [fits], "one_placed_offset_has_one_alignment_bias");
+        if !fits { return; }
+        let positive = storage_positive(bias + 1) && storage_positive(bias + sum_len);
+        finite_partition(watch, R::StoragePositive, STORAGE_POSITIVE, [positive], STORAGE_POSITIVE_DOMAIN);
+        if !positive { return; }
+
+        let limit = max.checked_sub(bias);
+        partition(watch, R::StorageLimit, STORAGE_LIMIT,
+            prefix(sum_len - 1, limit.and_then(|limit| limit.checked_sub(1)), |delta| storage_limit(bias + delta + 1, max)),
+            "biased_range_is_monotone_in_length_at_the_placed_offset");
+        let end_len = sum_len.min(limit.unwrap_or(0));
+        if end_len == 0 { return; }
+        partition(watch, R::StorageEnd, STORAGE_END,
+            prefix(end_len - 1, (u64::MAX - offset).checked_sub(1), |delta| storage_end(offset, delta + 1)),
+            "fixed_offset_checked_add_accepts_lengths_through_u64_max_minus_offset");
+    });
 }
 
 fn storage_sum_fits(bias: u64, len: u64) -> bool { storage_sum(bias, len).is_some() }
@@ -1058,22 +1684,79 @@ pub(super) fn storage_window(offset: u64, len: u64, align: u64, max: u64) -> Res
 }
 
 pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) -> Result<(u64, u64, u32), &'static str> {
+    watch.defer_window(|pending| match pending {
+        Some(evaluation) => storage_window_decision(offset, len, align, max, watch, evaluation),
+        None => storage_window_decision(offset, len, align, max, watch, &mut Evaluation::off()),
+    })
+}
+
+#[inline(always)]
+pub(super) fn storage_window_decision<P: EvaluationPolicy>(
+    offset: u64, len: u64, align: u64, max: u64, watch: impl Watch, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(u64, u64, u32), &'static str> {
     const OVER: &str = "buffer_over_device_range";
     let (aligned, bias) = storage_prefix(offset, align);
-    let range = storage_sum(bias, len);
+    let range = decide_storage_sum(bias, len, evaluation);
     exact(watch, R::StorageSum, STORAGE_SUM, range.is_some(), Some(bias));
     let range = range.ok_or(OVER)?;
-    let bias = storage_bias(bias);
+    let bias = decide_storage_bias(bias, evaluation);
     exact(watch, R::StorageBias, STORAGE_BIAS, bias.is_ok(), Some(offset - aligned));
     let bias = bias.map_err(|_| OVER)?;
-    if !exact(watch, R::StoragePositive, STORAGE_POSITIVE, storage_positive(range), Some(range))
-        || !exact(watch, R::StorageLimit, STORAGE_LIMIT, storage_limit(range, max), Some(max))
-        || !exact(watch, R::StorageEnd, STORAGE_END, storage_end(offset, len), Some(offset)) {
+    if !exact(watch, R::StoragePositive, STORAGE_POSITIVE, decide_storage_positive(range, evaluation), Some(range))
+        || !exact(watch, R::StorageLimit, STORAGE_LIMIT, decide_storage_limit(range, max, evaluation), Some(max))
+        || !exact(watch, R::StorageEnd, STORAGE_END, decide_storage_end(offset, len, evaluation), Some(offset)) {
         return Err(OVER);
     }
     Ok((aligned, range, bias))
 }
 
+#[inline(always)]
+fn decide_storage_sum<P: EvaluationPolicy>(bias: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    match storage_sum(bias, len) {
+        Some(sum) => rdna::decide!(P, evaluation, "range.storage.prefix_sum.fits", Some(sum)),
+        None => None,
+    }
+}
+
+#[inline(always)]
+fn decide_storage_bias<P: EvaluationPolicy>(bias: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u32, std::num::TryFromIntError> {
+    match storage_bias(bias) {
+        Ok(bias) => rdna::decide!(P, evaluation, "range.storage.prefix_width.fits", Ok(bias)),
+        Err(error) => Err(error),
+    }
+}
+
+#[inline(always)]
+fn decide_storage_positive<P: EvaluationPolicy>(range: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if storage_positive(range) {
+        rdna::decide!(P, evaluation, "range.storage.positive.nonempty", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn decide_storage_limit<P: EvaluationPolicy>(range: u64, max: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if storage_limit(range, max) {
+        rdna::decide!(P, evaluation, "range.storage.limit.fits_offer", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.storage.limit.exceeds_offer", false)
+    }
+}
+
+#[inline(always)]
+fn decide_storage_end<P: EvaluationPolicy>(offset: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if storage_end(offset, len) {
+        rdna::decide!(P, evaluation, "range.storage.end.in_address_space", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_storage_window<P: EvaluationPolicy, T>(evaluation: &mut Evaluation<'_, P>, result: Result<T, &'static str>) -> Result<T, &'static str> {
+    rdna::consume_decision!(P, evaluation, "range.storage.use", result)
+}
 /// Diagnose the window behind an earlier placement guard. The hypothetical
 /// window cannot be returned to the binding, so its checks are probes.
 #[cfg(test)]

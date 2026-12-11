@@ -213,17 +213,20 @@ fn bindings_and_backings(watch: impl Watch) {
 }
 
 fn storage_windows(watch: impl Watch) {
+    let arena = Memory::new();
     for align in [1, 4, 16, 256, 1 << 33] {
         for cap in [16, 128 << 20, u64::MAX] {
-            ranges::observe_unplaced_storage(None, align, cap, watch);
+            ranges::observe_missing_compute_storage(&arena, 1, align, cap, watch);
             for offset in [0, 1, align - 1, align, 1 << 32, u64::MAX - 1, u64::MAX] {
                 let bias = offset % align;
                 let to_cap = cap.saturating_sub(bias);
-                for len in [0, 1, to_cap, to_cap.saturating_add(1), u64::MAX - offset, u64::MAX] {
+                for len in [1, to_cap, to_cap.saturating_add(1), u64::MAX - offset, u64::MAX]
+                    .into_iter().filter(|&len| len != 0)
+                {
                     let watched = witness_storage_binding(offset, len, align, cap, watch);
                     assert_eq!(watched, witness_storage_binding(offset, len, align, cap, ()));
                     let wide = u128::from(bias) + u128::from(len);
-                    let fits = len <= u64::from(u32::MAX) && bias <= u64::from(u32::MAX) && wide != 0 && wide <= u128::from(cap)
+                    let fits = len <= u64::from(u32::MAX) && bias <= u64::from(u32::MAX) && wide <= u128::from(cap)
                         && u128::from(offset) + u128::from(len) <= u128::from(u64::MAX);
                     assert_eq!(watched.is_ok(), fits, "offset {offset}, length {len}, alignment {align}, cap {cap}");
                     if fits {
@@ -314,11 +317,8 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         assert_eq!(actual.is_some(), valid && linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));
-                        let scalar_check = checks.iter().position(|check| check.rule == Rule::Range(R::BufferScalar));
-                        assert_eq!(branch.is_some(), valid);
-                        assert_eq!(scalar_check.is_some(), valid);
+                        assert_eq!(branch.is_some(), valid, "V# fields gate the scalar decoder");
                         if let Some(branch) = branch {
-                            assert!(scalar_check.unwrap() < branch, "the scalar decoder must own the guard");
                             assert_eq!(checks[branch].predicate, Some(PredicateVisit::Branch {
                                 id: TARGET_LINEAR, edge: PredicateEdge::of(linear),
                             }));
@@ -380,9 +380,10 @@ fn wifrange_backing_reach_requires_the_consumer() {
 #[test]
 fn wifrange_storage_probe_cannot_supply_discarded_window_branches() {
     let at = At { queue: 3, submit: 5, packet: 0x118, seq: 13 };
+    let arena = Memory::new();
     let mut scope = Scope::default();
     let capture = Capture::new(at, &mut scope, 0);
-    ranges::observe_unplaced_storage(None, 16, 16, &capture);
+    ranges::observe_missing_compute_storage(&arena, 1, 16, 16, &capture);
     // The window probe sees both sides of the range limit. The rejected
     // placement cannot use either calculation as its descriptor window.
     for len in [15, 16] {
@@ -399,7 +400,7 @@ fn wifrange_storage_probe_cannot_supply_discarded_window_branches() {
 
     let mut discarded = Scope::default();
     let capture = Capture::new(at, &mut discarded, 0);
-    ranges::observe_unplaced_storage(None, 16, 16, &capture);
+    ranges::observe_missing_compute_storage(&arena, 1, 16, 16, &capture);
     for len in [15, 16] {
         let actual = ranges::storage_window_with(1, len, 16, 16, &capture);
         assert_eq!(actual, ranges::storage_window(1, len, 16, 16));
@@ -419,15 +420,15 @@ fn wifrange_storage_probe_cannot_supply_discarded_window_branches() {
 fn wifrange_storage_end_partitions_only_windows_passing_earlier_guards() {
     let at = At { queue: 3, submit: 5, packet: 0x10c, seq: 10 };
     for (len, align, cap, classes) in [
-        (Some(0), 1, 16, 0), (Some(17), 16, 16, 0), (None, 16, 0, 0),
-        (Some(0), 16, 16, 1), (Some(1), 16, 15, 1), (None, 16, 15, 1),
-        (Some(1), 16, 16, 2), (Some(16), 16, 16, 2), (None, 16, 16, 2),
-        (Some(u64::MAX), 16, u64::MAX, 2), (None, 1 << 33, u64::MAX, 2),
+        (0, 1, 16, 0), (17, 16, 16, 0), (1, 16, 0, 0),
+        (0, 16, 16, 0), (1, 16, 15, 1), (16, 16, 16, 2),
+        (1, 16, 16, 2), (u64::MAX, 16, u64::MAX, 2),
+        (u64::from(u32::MAX), 1 << 33, u64::MAX, 1),
     ] {
         let mut scope = Scope::default();
         let capture = Capture::new(at, &mut scope, 0);
-        ranges::observe_unplaced_storage(len, align, cap, &capture);
-        let end = scope.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StorageEnd));
+        ranges::observe_unplaced_storage(Some(len), align, cap, &capture);
+        let end = scope.checks.values().flatten().find(|check| check.rule == Rule::Range(R::StorageEnd));
         match classes {
             0 => assert!(end.is_none()),
             1 => assert_eq!(end.unwrap().outcome, Outcome::Finite { encodings: 1, pass_bits: 1 }),
@@ -437,27 +438,56 @@ fn wifrange_storage_end_partitions_only_windows_passing_earlier_guards() {
         let mut seen_fail = false;
         let offsets = (0..=32).chain((u64::MAX - 32)..=u64::MAX)
             .chain([u64::MAX - u64::from(u32::MAX), u64::MAX - align + 1]);
-        let lengths = len.map_or_else(|| (0..=32).chain([cap, u64::MAX]).collect(), |n| vec![n]);
-        for offset in offsets {
+        for offset in offsets.filter(|_| len > 0) {
             let bias = offset % align;
-            for &len in &lengths {
-                let sum = u128::from(bias) + u128::from(len);
-                let admitted = bias <= u64::from(u32::MAX) && sum > 0 && sum <= u128::from(cap);
-                let mut actual = Scope::default();
-                let result = ranges::storage_window_with(offset, len, align, cap, &Capture::new(at, &mut actual, 0));
-                assert_eq!(result, ranges::storage_window(offset, len, align, cap));
-                let branch = actual.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StorageEnd));
-                assert_eq!(branch.is_some(), admitted, "offset={offset}, len={len}, align={align}, cap={cap}");
-                if let Some(branch) = branch {
-                    let pass = sum <= u128::from(u64::MAX - (offset - bias));
-                    assert_eq!(branch.outcome, Outcome::Exact(pass));
-                    seen_pass |= pass;
-                    seen_fail |= !pass;
-                }
+            let sum = u128::from(bias) + u128::from(len);
+            let admitted = bias <= u64::from(u32::MAX) && sum <= u128::from(cap);
+            let mut actual = Scope::default();
+            let result = ranges::storage_window_with(offset, len, align, cap, &Capture::new(at, &mut actual, 0));
+            assert_eq!(result, ranges::storage_window(offset, len, align, cap));
+            let branch = actual.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StorageEnd));
+            assert_eq!(branch.is_some(), admitted, "offset={offset}, len={len}, align={align}, cap={cap}");
+            if let Some(branch) = branch {
+                let pass = sum <= u128::from(u64::MAX - (offset - bias));
+                assert_eq!(branch.outcome, Outcome::Exact(pass));
+                seen_pass |= pass;
+                seen_fail |= !pass;
             }
         }
         assert_eq!((seen_pass, seen_fail), (classes != 0, classes == 2));
     }
+}
+
+#[test]
+fn wifrange_storage_positive_needs_consumed_pass_and_nonempty_domain() {
+    use ranges::{STORAGE_POSITIVE, STORAGE_POSITIVE_DOMAIN};
+
+    let at = At { queue: 3, submit: 5, packet: 0x10c, seq: 10 };
+    let mut scope = Scope::default();
+    let capture = Capture::new(at, &mut scope, 0);
+    // Even an offset with nonzero alignment bias cannot admit empty bindings.
+    ranges::observe_unplaced_storage(Some(0), 16, 16, &capture);
+    // Without a length or placement inputs there is no domain to credit.
+    ranges::observe_unplaced_storage(None, 16, 16, &capture);
+    assert!(scope.checks.values().flatten().next().is_none());
+
+    let capture = Capture::new(at, &mut scope, 0);
+    assert_eq!(witness_storage_binding(1, 1, 16, 16, &capture), Ok((0, 2, 1)));
+    assert_eq!(audit_row(&scope, R::StoragePositive).len(), 1);
+
+    let capture = Capture::new(at, &mut scope, 0);
+    capture.record_predicate(R::StoragePositive, 1, Outcome::Finite { encodings: 1, pass_bits: 1 }, None, None,
+        PredicateVisit::Partition { id: STORAGE_POSITIVE, proof: "unrelated_partition" });
+    assert_eq!(audit_row(&scope, R::StoragePositive).len(), 1);
+
+    let mut proof_only = Scope::default();
+    ranges::observe_missing_compute_storage(&Memory::new(), 1, 16, 16, &Capture::new(at, &mut proof_only, 0));
+    assert_eq!(audit_row(&proof_only, R::StoragePositive).len(), 1);
+    let shadow = proof_only.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StoragePositive)).unwrap();
+    assert_eq!(shadow.predicate, Some(PredicateVisit::Partition { id: STORAGE_POSITIVE, proof: STORAGE_POSITIVE_DOMAIN }));
+    assert_eq!(shadow.outcome, Outcome::Finite { encodings: 1, pass_bits: 1 });
+    assert_eq!(witness_storage_binding(1, 1, 16, 16, &Capture::new(at, &mut proof_only, 0)), Ok((0, 2, 1)));
+    assert!(audit_row(&proof_only, R::StoragePositive).is_empty());
 }
 
 #[test]

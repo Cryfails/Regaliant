@@ -574,6 +574,10 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1 << n) - 1)
 }
 
+
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::seal_range;
+use rdna::seal::{Evaluation, EvaluationPolicy};
+
 /// The pure S# decode: the 4 words, the recipe's compare flag and the device's three limits in; a spec or a named
 /// refusal out. Checks run in this order: unmapped bits (word order), address modes (u, v, w), border type, mip filter,
 /// anisotropy (a ratio above 4; every other ratio maps under `aniso_rule`), lod bias, lod range. The `PC_FILTER` fields are not
@@ -585,53 +589,189 @@ pub(in crate::gpu) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> R
 }
 
 /// `uses` is read for the z filter count (`z_filter_rule`) and for the perf_mod `lod_bias_sec` is scaled by: see `SampleUses`.
+
+#[inline(always)]
+fn decide_sampler_clamp<P: EvaluationPolicy>(input: (u32, bool), evaluation: &mut Evaluation<'_, P>) -> Option<Addr> {
+    match address_mode(input.0, input.1) {
+        value @ Some(_) => rdna::decide!(P, evaluation, "descriptor.ssharp.clamp.mapped", value),
+        None => rdna::decide!(P, evaluation, "descriptor.ssharp.clamp.refused", None),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_clamp<P: EvaluationPolicy>(input: (u32, bool), evaluation: &mut Evaluation<'_, P>) -> Option<Addr> {
+    let result = decide_sampler_clamp(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.clamp.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_border<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> Option<Border> {
+    match border_mode(input) {
+        value @ Some(_) => rdna::decide!(P, evaluation, "descriptor.ssharp.border.mapped", value),
+        None => rdna::decide!(P, evaluation, "descriptor.ssharp.border.refused", None),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_border<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> Option<Border> {
+    let result = decide_sampler_border(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.border.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_mip<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> Option<Mip> {
+    match mip_mode(input) {
+        value @ Some(_) => rdna::decide!(P, evaluation, "descriptor.ssharp.mip.mapped", value),
+        None => rdna::decide!(P, evaluation, "descriptor.ssharp.mip.refused", None),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_mip<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> Option<Mip> {
+    let result = decide_sampler_mip(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.mip.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_ratio<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    match ratio_valid(input) {
+        true => rdna::decide!(P, evaluation, "descriptor.ssharp.anisotropy.valid", true),
+        false => rdna::decide!(P, evaluation, "descriptor.ssharp.anisotropy.invalid", false),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_ratio<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_sampler_ratio(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.anisotropy.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, bool, bool), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match sampler_flag_allowed(input.0, input.1, input.2, input.3) {
+        true => rdna::decide!(P, evaluation, "descriptor.ssharp.unmapped_bits.valid", true),
+        false => rdna::decide!(P, evaluation, "descriptor.ssharp.unmapped_bits.invalid", false),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, bool, bool), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_sampler_bits(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.unmapped_bits.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_bias<P: EvaluationPolicy>(input: (i32, f32), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match !bias_exceeds_offer(input.0, input.1) {
+        true => rdna::decide!(P, evaluation, "descriptor.ssharp.lod_bias.valid", true),
+        false => rdna::decide!(P, evaluation, "descriptor.ssharp.lod_bias.invalid", false),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_bias<P: EvaluationPolicy>(input: (i32, f32), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_sampler_bias(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.lod_bias.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_lod<P: EvaluationPolicy>(input: (Mip, u32, u32), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match lod_order_valid(input.0, input.1, input.2) {
+        true => rdna::decide!(P, evaluation, "descriptor.ssharp.lod_range.valid", true),
+        false => rdna::decide!(P, evaluation, "descriptor.ssharp.lod_range.invalid", false),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_lod<P: EvaluationPolicy>(input: (Mip, u32, u32), evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_sampler_lod(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.lod_range.use", result)
+}
+
+#[inline(always)]
+fn decide_sampler_offer<P: EvaluationPolicy>(input: ([u32; 4], SamplerCaps), evaluation: &mut Evaluation<'_, P>) -> u8 {
+    match aniso_rule(input.0, input.1).0 {
+        value @ 1..=u8::MAX => rdna::decide!(P, evaluation, "descriptor.ssharp.anisotropy_offer.enabled", value),
+        0 => rdna::decide!(P, evaluation, "descriptor.ssharp.anisotropy_offer.plain", 0),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_offer<P: EvaluationPolicy>(input: ([u32; 4], SamplerCaps), evaluation: &mut Evaluation<'_, P>) -> u8 {
+    let result = decide_sampler_offer(input, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.anisotropy_offer.use", result)
+}
+#[inline(always)]
+fn decide_sampler_pair<P: EvaluationPolicy>(
+    (secondary, perf_mod): (i32, Option<u8>), evaluation: &mut Evaluation<'_, P>,
+) -> Option<i32> {
+    match secondary_bias(secondary, perf_mod) {
+        value @ Some(_) => rdna::decide!(P, evaluation, "descriptor.ssharp.pair.proved", value),
+        None => rdna::decide!(P, evaluation, "descriptor.ssharp.pair.unproved", None),
+    }
+}
+
+#[inline(always)]
+fn check_sampler_pair<P: EvaluationPolicy>(
+    operand: (i32, Option<u8>), evaluation: &mut Evaluation<'_, P>,
+) -> Option<i32> {
+    let bias = decide_sampler_pair(operand, evaluation);
+    rdna::consume_decision!(P, evaluation, "descriptor.ssharp.pair.use", bias)
+}
+
 pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, uses: SampleUses) -> Result<SamplerSpec, SamplerRefusal> {
+    decode_for_with(s, compare, caps, uses, ())
+}
+
+pub(in crate::gpu) fn decode_for_with(
+    s: [u32; 4], compare: bool, caps: SamplerCaps, uses: SampleUses, watch: impl Watch,
+) -> Result<SamplerSpec, SamplerRefusal> {
     census_note(s, &rule_notes(s, caps, uses));
-    for (word, table) in s.iter().zip(UNMAPPED.iter()) {
+    for (index, (word, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
         for &(mask, name) in *table {
-            if !sampler_flag_allowed(word & mask != 0, name, caps.non_seamless, uses.degamma_view) {
+            if !seal_range!(watch, "descriptor.ssharp.unmapped_bits", 32 * index + mask.trailing_zeros() as usize, (word & mask != 0, name, caps.non_seamless, uses.degamma_view), check_sampler_bits) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
     }
     let addr = |lo: u32, axis: &'static str| -> Result<Addr, SamplerRefusal> {
-        let mode = address_mode(field(s[0], lo, 3), caps.mirror_once);
+        let mode = seal_range!(watch, "descriptor.ssharp.clamp", (lo / 3) as usize, (field(s[0], lo, 3), caps.mirror_once), check_sampler_clamp);
         #[cfg(test)]
         descriptor_branch!(SamplerAddress, mode.is_some());
         mode.ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
     };
     let addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
-    let border = border_mode(border_type(s));
+    let border = seal_range!(watch, "descriptor.ssharp.border", 0, border_type(s), check_sampler_border);
     #[cfg(test)]
     descriptor_branch!(SamplerBorder, border.is_some());
     let Some(border) = border else { return refuse(BORDER_TABLE, "border_color_type") };
-    let mip = mip_mode(field(s[2], 26, 2));
+    let mip = seal_range!(watch, "descriptor.ssharp.mip", 0, field(s[2], 26, 2), check_sampler_mip);
     #[cfg(test)]
     descriptor_branch!(SamplerMip, mip.is_some());
     let Some(mip) = mip else { return refuse(BITS_UNMAPPED, "mip_filter") };
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     let ratio = field(s[0], 9, 3);
-    if !ratio_valid(ratio) {
+    if !seal_range!(watch, "descriptor.ssharp.anisotropy", 0, ratio, check_sampler_ratio) {
         return refuse(BITS_UNMAPPED, "max_aniso_ratio");
     }
     // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 is `aniso_rule`: it never refuses (a named, counted rule).
-    let aniso = aniso_rule(s, caps).0;
+    let aniso = seal_range!(watch, "descriptor.ssharp.anisotropy_offer", 0, (s, caps), check_sampler_offer);
     #[cfg(test)]
     if ratio > 0 { descriptor_branch!(SamplerAnisoOffer, aniso != 0); }
     // The secondary bias: scaled by the perf_mod of the T#s the sampler is used with, which must be known (`SampleUses::perf_mod`).
     let sec = lod_bias_sec_raw(s);
-    let sec_bias = secondary_bias(sec, uses.perf_mod);
+    let sec_bias = seal_range!(watch, "descriptor.ssharp.pair", 0, (sec, uses.perf_mod), check_sampler_pair);
     #[cfg(test)]
     descriptor_branch!(SamplerPair, sec_bias.is_some());
     let Some(sec_bias) = sec_bias else {
         return refuse(BITS_UNMAPPED, "lod_bias_sec");
     };
     let lod_bias = primary_bias(s[2]) + sec_bias;
-    if !descriptor_branch!(SamplerBias, !bias_exceeds_offer(lod_bias, caps.max_lod_bias)) {
+    if !descriptor_branch!(SamplerBias, seal_range!(watch, "descriptor.ssharp.lod_bias", 0, (lod_bias, caps.max_lod_bias), check_sampler_bias)) {
         return refuse(BITS_UNMAPPED, "lod_bias");
     }
     let (min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
-    if !descriptor_branch!(SamplerLod, lod_order_valid(mip, min_lod, max_lod)) {
+    if !descriptor_branch!(SamplerLod, seal_range!(watch, "descriptor.ssharp.lod_range", 0, (mip, min_lod, max_lod), check_sampler_lod)) {
         return refuse(BITS_UNMAPPED, "max_lod_below_min");
     }
     Ok(SamplerSpec {

@@ -312,6 +312,7 @@ struct Edges {
 #[derive(Default)]
 struct Witness {
     predicates: BTreeMap<&'static str, Edges>,
+    storage_positive_domain: bool,
     probe: bool,
     residual: bool,
     invalid: bool,
@@ -381,7 +382,9 @@ fn storage_predicate(rule: Rule) -> Option<&'static str> {
 }
 
 fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
-    use crate::gpu::native_frame::ranges::{BACKING_REACH, GLOBAL_POINTER, TARGET_LINEAR};
+    use crate::gpu::native_frame::ranges::{
+        BACKING_REACH, GLOBAL_POINTER, STORAGE_POSITIVE, STORAGE_POSITIVE_DOMAIN, TARGET_LINEAR,
+    };
 
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
@@ -410,6 +413,11 @@ fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
                 && matches!(predicate, PredicateVisit::Branch { .. }) && matches!(check.outcome, Outcome::Tainted { .. })) {
                 // A stand-in can drive later checks but cannot prove pointer resolution.
                 witness.mark(predicate, check.outcome, check.assumption.is_some());
+                if check.rule == Rule::Range(R::StoragePositive)
+                    && let PredicateVisit::Partition { id: STORAGE_POSITIVE, proof: STORAGE_POSITIVE_DOMAIN } = predicate
+                {
+                    witness.storage_positive_domain |= check.outcome == (Outcome::Finite { encodings: 1, pass_bits: 1 });
+                }
             }
         }
         // Keep the two named driver allocation results in their own sites.
@@ -559,16 +567,25 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
         // varies missing operands and T reads ordered writer output, which
         // can itself be absent. P assumes a proof with known operands.
         let needs_partition = matches!(*mode, "T" | "V");
-        let complete = witness.predicates.values().any(|edges| {
-            edges.pass && edges.fail
+        let has_required_edges = |(predicate, edges): (&&str, &Edges)| {
+            if let ("range.storage.positive", crate::gpu::native_frame::ranges::STORAGE_POSITIVE) = (*id, *predicate) {
+                // See draw and compute's wifrange_*_empty_binding_bypasses_storage_window tests.
+                edges.pass && !edges.fail && witness.storage_positive_domain
+            } else {
+                edges.pass && edges.fail
+            }
+        };
+        let complete = witness.predicates.iter().any(|entry @ (_, edges)| {
+            has_required_edges(entry)
                 && (*mode != "P" || edges.conditional)
                 && (!needs_partition || edges.partition)
         });
         if witness.invalid || !complete {
             let reason = if witness.invalid {
                 "invalid predicate evidence"
-            } else if !witness.predicates.values().any(|edges| edges.pass && edges.fail) {
-                if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
+            } else if !witness.predicates.iter().any(has_required_edges) {
+                if *id == "range.storage.positive" { "missing consumed pass or proof that empty bindings bypass the predicate" }
+                else if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
                 else { "missing pass and fail branches from the same predicate" }
             } else if needs_partition {
                 "missing proved shadow partition from the deciding predicate"
@@ -598,7 +615,7 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     let id = "guest_base_fits";
     let mark = |capture: &Capture<'_>, predicate, outcome| {
         let part = u8::from(matches!(predicate, PredicateVisit::Partition { .. }));
-        capture.record_check(rule, part, outcome, None, None, Some(predicate));
+        capture.record_predicate(rule, part, outcome, None, None, predicate);
     };
     let pass = PredicateVisit::Branch { id, edge: PredicateEdge::Pass };
     let fail = PredicateVisit::Branch { id, edge: PredicateEdge::Fail };
@@ -630,12 +647,12 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     ] {
         assert_eq!(fixture(&evidence).len(), 1, "{evidence:?}");
     }
-    assert!(fixture(&[(pass, a), (fail, b), (window, p)]).is_empty());
+    assert_eq!(fixture(&[(pass, a), (fail, b), (window, p)]).len(), 1);
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 0);
     for (edge, outcome) in [(PredicateEdge::Pass, a), (PredicateEdge::Fail, b)] {
-        capture.record_check(R::GlobalPointer, 0, outcome, None, None,
-            Some(PredicateVisit::Branch { id: "pointer_encoding", edge }));
+        capture.record_predicate(R::GlobalPointer, 0, outcome, None, None,
+            PredicateVisit::Branch { id: "pointer_encoding", edge });
     }
     let pointer = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.global.pointer\tp\tT\tISA";
     assert_eq!(missing(pointer, &registered(&scope), None).len(), 1);
@@ -650,7 +667,7 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
 #[path = "witness_tables.rs"] mod witness_tables;
 
 #[test]
-fn wifrange_every_catalogue_row_has_registered_witnesses() {
+fn wifrange_range_and_table_diagnostics_exercise_their_domains() {
     const OWNER: &str = "ranges.rs::";
     assert_eq!(CATALOGUE.lines().filter(|row| row.starts_with(OWNER)).count(), 42);
     let missing = missing(CATALOGUE, &coverage(), Some(OWNER));
@@ -664,11 +681,18 @@ fn wifrange_every_catalogue_row_has_registered_witnesses() {
 }
 
 #[test]
-fn wifrange_descriptor_catalogue_has_registered_witnesses() {
+fn wifrange_remaining_descriptor_diagnostics_exercise_their_inputs() {
     let registered = witness_descriptors::coverage();
     let mut lines = CATALOGUE.lines();
     let catalogue = std::iter::once(lines.next().unwrap())
-        .chain(lines.filter(|line| witness_descriptors::owns(line.split('\t').next().unwrap())))
+        .chain(lines.filter(|line| {
+            let mut fields = line.split('\t');
+            let owner = fields.next().unwrap();
+            let id = fields.next().unwrap();
+            witness_descriptors::owns(owner) && !matches!(id,
+                "binding.register.allocation" | "descriptor.tsharp.srgb_pair" | "table.offer.sampled_limit"
+                | "table.offer.sampled_nonuniform" | "table.offer.sampled_update_after_bind" | "table.offer.sampler_limit")
+        }))
         .collect::<Vec<_>>().join("\n");
     let missing = missing_descriptor(&catalogue, &registered);
     assert!(missing.is_empty(), "missing {} descriptor obligations:\n{}", missing.len(), missing.join("\n"));

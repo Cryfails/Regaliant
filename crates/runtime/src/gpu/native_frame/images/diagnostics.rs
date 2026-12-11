@@ -109,6 +109,13 @@ mod sealed {
     impl<D: super::Diagnostics> Sealed for super::WithImageWhatIf<D> {}
 }
 
+pub(crate) struct RangeReplay {
+    pub(super) capture: u64,
+    pub(super) device_offer: u64,
+    pub(super) batch: rdna::seal::WitnessBatch,
+    pub(super) texture: Option<rdna::seal::Input>,
+}
+
 pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
     const CENSUS: bool;
@@ -140,12 +147,19 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     fn what_if(&self, _: impl FnOnce(&mut wifimg::Visits)) {}
 
     fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { None }
+
+    #[inline(always)]
+    fn begin_range_replay(&mut self, _: Option<(u64, u64)>) {}
+
+    #[inline(always)]
+    fn range_replay(&mut self) -> Option<&mut RangeReplay> { None }
 }
 
 #[derive(Default)]
 pub(crate) struct WithImageWhatIf<D> {
     inner: D,
     visits: std::cell::RefCell<wifimg::Visits>,
+    range_replay: Option<RangeReplay>,
 }
 
 impl<D: Diagnostics> Diagnostics for WithImageWhatIf<D> {
@@ -176,6 +190,12 @@ impl<D: Diagnostics> Diagnostics for WithImageWhatIf<D> {
 
     fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { event(&mut self.visits.borrow_mut()); }
     fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { Some(self.visits.get_mut()) }
+    fn begin_range_replay(&mut self, identity: Option<(u64, u64)>) {
+        self.range_replay = identity.map(|(capture, device_offer)| RangeReplay {
+            capture, device_offer, batch: rdna::seal::WitnessBatch::default(), texture: None,
+        });
+    }
+    fn range_replay(&mut self) -> Option<&mut RangeReplay> { self.range_replay.as_mut() }
 }
 
 impl<const CENSUS: bool> Diagnostics for WithoutAllWhy<CENSUS> {
@@ -283,6 +303,10 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
         self.0.carry_frame_rows(surfaces);
     }
 
+    #[inline(always)]
+    fn begin_range_replay(&mut self, identity: Option<(u64, u64)>) { self.0.begin_range_replay(identity); }
+    #[inline(always)]
+    fn range_replay(&mut self) -> Option<&mut RangeReplay> { self.0.range_replay() }
     fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
         self.0.advance_parked(rows, base, image);
     }

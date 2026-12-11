@@ -489,10 +489,11 @@ pub(crate) fn graphics_header(
 
 pub(crate) fn graphics_translation(
     scope: &mut Scope, route: TranslationRoute, hash: u64, words: &[u32], spec: Spec,
-    build: impl FnOnce(&Spec, &mut rdna::seal::WitnessBatch) -> Translation,
+    build: impl FnOnce(&Spec, &mut rdna::seal::WitnessBatch, &mut crate::seal_audit::translation_replay::Capture) -> Translation,
 ) -> Arc<Translation> {
     let batch = &mut scope.sealed;
-    scope.shader_checks.translation(route, hash, words, spec, |spec| build(spec, batch))
+    let capture = &mut scope.translation_seal;
+    scope.shader_checks.translation(route, hash, words, spec, |spec| build(spec, batch, capture))
 }
 
 pub(crate) fn graphics_plan_domain(

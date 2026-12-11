@@ -127,10 +127,10 @@ pub(super) enum PostRefusal {
 #[inline(always)]
 fn check_post<'a, P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, inputs: super::lowering_seal::Inputs<'_>,
-    observe: Option<impl FnMut(rdna::translate::what_if::Visit)>,
+    lower: impl FnOnce() -> Result<super::Output, String>,
     offers: impl FnOnce() -> (Option<&'a crate::gpu::offer::Offer>, Option<&'a crate::gpu::offer::Offer>),
 ) -> Result<super::Output, PostRefusal> {
-    let output = match super::lowering_seal::adopt_lowering(&mut Evaluation::off(), inputs, observe, |_| {}) {
+    let output = match lower() {
         Ok(output) => output,
         Err(reason) => return rdna::decide!(P, evaluation, "translation.stage.post.lowering_refused", Err(PostRefusal::Lowering(reason))),
     };
@@ -147,7 +147,18 @@ pub(super) fn adopt_post<'a, P: EvaluationPolicy>(
     observe: Option<impl FnMut(rdna::translate::what_if::Visit)>,
     offers: impl FnOnce() -> (Option<&'a crate::gpu::offer::Offer>, Option<&'a crate::gpu::offer::Offer>),
 ) -> Result<super::Output, PostRefusal> {
-    let result = check_post(evaluation, inputs, observe, offers);
+    adopt_post_with(evaluation, inputs, || {
+        super::lowering_seal::adopt_lowering(&mut Evaluation::off(), inputs, observe, |_| {})
+    }, offers)
+}
+
+#[inline(always)]
+pub(super) fn adopt_post_with<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, inputs: super::lowering_seal::Inputs<'_>,
+    lower: impl FnOnce() -> Result<super::Output, String>,
+    offers: impl FnOnce() -> (Option<&'a crate::gpu::offer::Offer>, Option<&'a crate::gpu::offer::Offer>),
+) -> Result<super::Output, PostRefusal> {
+    let result = check_post(evaluation, inputs, lower, offers);
     rdna::consume_decision!(P, evaluation, "translation.stage.post.consume", result)
 }
 

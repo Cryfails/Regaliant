@@ -5095,14 +5095,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut by_header: Option<DispatchHeader> = None;
         // Either native lookup may populate the shared analysis cache. Seal
         // the copy analysis where it is built, without walking cached code again.
-        let mut copy_scope = ShadowScope::default();
-        if WHAT_IF {
-            copy_scope.native_seal_capture = trace.scope().and_then(|scope| scope.native_seal_capture);
-        }
+        let mut copy_recording = if WHAT_IF {
+            trace.scope().and_then(|scope| scope.native_seal_capture)
+                .map(|capture| (capture, rdna::seal::WitnessBatch::default()))
+        } else {
+            None
+        };
         let mut prove_copy = |insts: &[rdna::Inst], user_sgprs| {
-            if WHAT_IF && copy_scope.native_seal_capture.is_some() {
-                let mut recording = ShadowTrace::<false, true>::new(Some(&mut copy_scope), *at);
-                recording.overwrite_epoch(epoch0);
+            if let Some((capture, batch)) = &mut copy_recording {
+                let mut recording = ShadowTrace::<false, true>::with_copy_replay(batch, *capture, *at, epoch0);
                 super::copyproof::prove_recorded(insts, user_sgprs, &mut recording)
             } else {
                 super::copyproof::prove(insts, user_sgprs)
@@ -5346,8 +5347,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else {
             analyse_without_comp(self)
         };
-        if WHAT_IF && let Some(scope) = trace.scope() {
-            scope.sealed.append(std::mem::take(&mut copy_scope.sealed));
+        if WHAT_IF && let Some((_, batch)) = copy_recording && let Some(scope) = trace.scope() {
+            scope.sealed.append(batch);
         }
         let analysed = analysed?;
         let plan = &analysed.plan;

@@ -3434,29 +3434,32 @@ impl Visit<'_, '_> {
         let run = stage_run.filter(|_| !assumed);
         let route = if run.is_some() { TranslationRoute::GraphicsExactOffer } else { TranslationRoute::Graphics };
         let at = self.at;
-        let result = graphics_translation(self.scope, route, code.hash, &code.words, spec, |spec, batch| {
+        let result = graphics_translation(self.scope, route, code.hash, &code.words, spec, |spec, batch, capture| {
                 let modes = crate::gpu::offer_modes::current();
-                let lower = |spec: &Spec, visits: &mut Vec<_>| {
-                    modes.translate_replay_observed(&code.insts, plan, spec, |row| visits.push(row))
-                };
                 let mut emission = Vec::new();
                 let plain = plain_spec(spec);
                 let inputs = lowering_seal::Inputs { modes, code: &code.insts, plan, spec: &plain };
-                let translated = if let Some((run, shader, physical)) = run.and_then(|run|
-                    Some((run, crate::gpu::offer::shader_current()?, crate::gpu::offer::current()?)))
-                {
-                    match close_seal::trial(batch, run, at, close_seal::POST, "native_stage_translation", close_seal::POST_INPUT,
-                        |evaluation| close_seal::adopt_post(evaluation, inputs, Some(|row| emission.push(row)),
-                            || (Some(shader), Some(physical))),
-                    ) {
-                        Ok(out) | Err(close_seal::PostRefusal::Offer { output: out, .. }) => Ok(out),
-                        Err(close_seal::PostRefusal::Lowering(reason)) => Err(reason),
+                let translated = if let Some(run) = run {
+                    let operands = capture.operands(at.cmd(), stage.part, modes.digest_bits(), "captured graphics specialization");
+                    let native = modes.translate_sealed::<true>(&code.insts, plan, &plain, batch, operands, |row| emission.push(row));
+                    let lower = || lowering_seal::adopt_lowering_with(&mut rdna::seal::Evaluation::off(), || native, |_| {});
+                    if let Some((shader, physical)) = crate::gpu::offer::shader_current().zip(crate::gpu::offer::current()) {
+                        match close_seal::trial(batch, run, at, close_seal::POST, "native_stage_translation", close_seal::POST_INPUT,
+                            |evaluation| close_seal::adopt_post_with(evaluation, inputs, lower,
+                                || (Some(shader), Some(physical))),
+                        ) {
+                            Ok(out) | Err(close_seal::PostRefusal::Offer { output: out, .. }) => Ok(out),
+                            Err(close_seal::PostRefusal::Lowering(reason)) => Err(reason),
+                        }
+                    } else {
+                        lower()
                     }
-                } else { match stage_run.filter(|_| assumed) {
-                    Some(run) => lowering_seal::observed_lowering(batch, run, at, inputs, |row| emission.push(row)),
-                    None => lowering_seal::adopt_lowering(&mut rdna::seal::Evaluation::off(), inputs,
-                        Some(|row| emission.push(row)), |_| {}),
-                } };
+                } else if let Some(run) = stage_run.filter(|_| assumed) {
+                    lowering_seal::observed_lowering(batch, run, at, inputs, |row| emission.push(row))
+                } else {
+                    lowering_seal::adopt_lowering(&mut rdna::seal::Evaluation::off(), inputs,
+                        Some(|row| emission.push(row)), |_| {})
+                };
                 let (translated, output) = predicate::output(translated);
                 // The plain draw translation strips LOD feedback. Observe
                 // its stored form separately, using the same fixed-layout

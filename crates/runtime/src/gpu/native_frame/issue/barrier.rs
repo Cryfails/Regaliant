@@ -8,7 +8,7 @@
 //! walk's order: the walk's order is the order on the card.
 
 use super::super::fixcompc as seal;
-use rdna::seal::{Evaluation, EvaluationPolicy};
+use rdna::seal::{Evaluation, EvaluationPolicy, On};
 #[cfg(test)]
 use crate::gpu::vk::test_failure::{Call as VkTestCall, take as vk_test_failure};
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
@@ -1175,7 +1175,7 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                     return Err("cp_copy_overlap");
                 }
             }
-            CpTransfer::Fill(value) => {
+            CpTransfer::Fill(_) => {
                 if !fill_zero_with(dst.len, &mut trace.entry(&seal::FILL_ZERO, || self.write_epoch())) {
                     return Ok(None);
                 }
@@ -1184,7 +1184,8 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 if !fill_alignment_with(dst, &mut trace.entry(&seal::FILL_ALIGNMENT, || self.write_epoch())) {
                     return Err(CP_UNALIGNED);
                 }
-                let value = fill_word_with(value, &mut trace.entry(&seal::FILL_WORD, || self.write_epoch()));
+                let value = fill_word_with(command, &mut trace.entry(&seal::FILL_WORD, || self.write_epoch()))
+                    .expect("the accepted command is a fill");
                 return Ok(Some(CpTransfer::Fill(value)));
             }
         }
@@ -1586,14 +1587,17 @@ fn decide_fill_alignment<P: EvaluationPolicy>(dst: BufRef, evaluation: &mut Eval
 }
 
 #[inline(always)]
-pub(super) fn fill_word_with<P: EvaluationPolicy>(value: u32, evaluation: &mut Evaluation<'_, P>) -> u32 {
-    let result = decide_fill_word(value, evaluation);
+pub(super) fn fill_word_with<P: EvaluationPolicy>(command: CpTransfer<'_>, evaluation: &mut Evaluation<'_, P>) -> Option<u32> {
+    let result = decide_fill_word(command, evaluation);
     rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.fill_word.use", result)
 }
 
 #[inline(always)]
-fn decide_fill_word<P: EvaluationPolicy>(value: u32, evaluation: &mut Evaluation<'_, P>) -> u32 {
-    rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_word.uint32", value)
+fn decide_fill_word<P: EvaluationPolicy>(command: CpTransfer<'_>, evaluation: &mut Evaluation<'_, P>) -> Option<u32> {
+    match command {
+        CpTransfer::Fill(value) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_word.uint32", Some(value)),
+        CpTransfer::Write(_) | CpTransfer::Copy(_) => None,
+    }
 }
 
 impl<P: PicturePolicy, F: WriterFence> Recorder for VkRecorder<P, F> {

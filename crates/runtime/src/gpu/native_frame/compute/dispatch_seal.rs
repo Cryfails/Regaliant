@@ -1452,7 +1452,7 @@ pub(super) fn storage_range_fits_with<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
     fits: impl FnOnce() -> bool,
 ) -> bool {
-    let decision = decide_storage_range_fits(evaluation, storage, len, gpu);
+    let decision = decide_storage_range_fits(evaluation, fits);
     rdna::consume_decision!(
         P,
         evaluation,
@@ -1896,6 +1896,24 @@ pub(super) fn adopt_dispatch_specs_from<P: EvaluationPolicy>(
 ) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
     let decision = decide_adopt_dispatch_specs(evaluation, specs);
     rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.specs.use", decision)
+}
+
+#[cfg(test)]
+pub(super) fn adopt_dispatch_specs<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    unrun: Option<super::super::issue::seam::BookRef<'_>>,
+    at: &At,
+    regs: &Regs,
+    program: u64,
+) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+    adopt_dispatch_specs_from(evaluation, || compute.dispatch_specs(arena, unrun, at, regs, program))
 }
 
 pub(super) const BUFFER_WRITER: RowKey<'static> = RowKey {

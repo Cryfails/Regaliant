@@ -3,7 +3,7 @@ use crate::gpu::{
     native_frame::{
         file_host::{Save, testsave::{Deflate, TestFrame, display, write}},
         fillproof::{self, ENDPGM, RSRC2, insts, kernel, lshl_add, store, user, vop1_mov, vsharp},
-        issue::{allwhy::CollectWithWhatIf, arena::arena_usage, barrier::fill_word_with},
+        issue::{allwhy::CollectWithWhatIf, arena::arena_usage, barrier::{CpTransfer, fill_word_with}},
         prtpics::picture_fence_sealed,
     },
     vk::test_failure::{Call, CpHeapReport, with_cp_heap_report, with_failures},
@@ -538,7 +538,7 @@ fn fill_word_domain(classes: &[(&str, &str)], premises: &str) -> bool {
         return false;
     }
     [0, 1, 0x8000_0000, u32::MAX].into_iter().chain((0..32).map(|bit| 1 << bit))
-        .all(|word| fill_word_with(word, &mut Evaluation::off()) == word)
+        .all(|word| fill_word_with(CpTransfer::Fill(word), &mut Evaluation::off()) == Some(word))
 }
 
 #[test]

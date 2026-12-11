@@ -475,6 +475,11 @@ struct CopyFixture<'a> {
 /// later because recursive address and interval operations use it too.
 pub(in crate::gpu::native_frame) struct CopyEvaluationInput(rdna::seal::Input);
 
+struct CopyReplay<'a> {
+    capture: u64,
+    batch: &'a mut rdna::seal::WitnessBatch,
+}
+
 /// A replay-only observer. Callers select the path before running a command.
 pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> {
     scope: Option<&'a mut Scope>,
@@ -483,6 +488,7 @@ pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> 
     reached: u8,
     taint_source: Option<&'static str>,
     assumption: Option<&'static str>,
+    copy_replay: Option<CopyReplay<'a>>,
     #[cfg(test)]
     copy_fixture: Option<CopyFixture<'a>>,
 }
@@ -490,9 +496,19 @@ pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> 
 impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEAL> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
         Self { scope, at, overwrite_epoch: 0, reached: 0, taint_source: None, assumption: None,
+            copy_replay: None,
             #[cfg(test)]
             copy_fixture: None,
         }
+    }
+
+    pub(in crate::gpu::native_frame) fn with_copy_replay(
+        batch: &'a mut rdna::seal::WitnessBatch, capture: u64, at: At, version: u64,
+    ) -> Self {
+        let mut trace = Self::new(None, at);
+        trace.overwrite_epoch = version;
+        trace.copy_replay = Some(CopyReplay { capture, batch });
+        trace
     }
 
     #[cfg(test)]
@@ -597,6 +613,10 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
             return None;
         }
+        if let Some(replay) = &mut self.copy_replay {
+            let input = Self::copy_replay_input(replay.capture, self.at, self.overwrite_epoch, row, specialization);
+            return Some(rdna::seal::Evaluation::begin(replay.batch, || input));
+        }
         Self::open_copy_evaluation(self.scope.as_deref_mut()?, self.at, self.overwrite_epoch, row, specialization)
     }
 
@@ -647,7 +667,10 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         if let Some(fixture) = &mut self.copy_fixture {
             return (fixture.input)(row, predicate, _operand).map(CopyEvaluationInput);
         }
-        let capture = self.scope.as_ref()?.native_seal_capture?;
+        let capture = match &self.copy_replay {
+            Some(replay) => replay.capture,
+            None => self.scope.as_ref()?.native_seal_capture?,
+        };
         Some(CopyEvaluationInput(Self::copy_replay_input(capture, self.at, self.overwrite_epoch, row, predicate)))
     }
 
@@ -658,6 +681,9 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         #[cfg(test)]
         if let Some(fixture) = &mut self.copy_fixture {
             return rdna::seal::Evaluation::begin(fixture.batch, || input.0);
+        }
+        if let Some(replay) = &mut self.copy_replay {
+            return rdna::seal::Evaluation::begin(replay.batch, || input.0);
         }
         let scope = self.scope.as_deref_mut().expect("prepared copy input has a replay scope");
         rdna::seal::Evaluation::begin(&mut scope.sealed, || input.0)

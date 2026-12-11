@@ -1,6 +1,5 @@
 use crate::gpu::native_frame::images::*;
 use ash::vk::Handle as _;
-use super::predicate::ImagePredicate;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi, wifdraw::{DrawRule, Visit}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 

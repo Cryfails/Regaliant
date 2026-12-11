@@ -34,6 +34,7 @@ impl<F> EmissionHook for ObserveMemory<'_, F>
 where
     F: FnMut(&'static str, MemoryPoint) -> Option<Input>,
 {
+    type Seal = crate::seal::Off;
     const ACTIVE: bool = false;
     const MEMORY_DECISIONS: bool = true;
 

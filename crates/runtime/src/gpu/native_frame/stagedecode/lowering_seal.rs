@@ -15,15 +15,10 @@ pub(in crate::gpu::native_frame) struct Inputs<'a> {
 
 #[inline(always)]
 fn check_lowering<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, inputs: Inputs<'_>, replay: Option<impl FnMut(Visit)>,
+    evaluation: &mut Evaluation<'_, P>, lower: impl FnOnce() -> Result<Output, String>,
     branch: impl FnOnce(&'static str),
 ) -> Result<Output, String> {
-    let Inputs { modes, code, plan, spec } = inputs;
-    let result = match replay {
-        Some(visit) => modes.translate_replay_observed(code, plan, spec, visit),
-        None => modes.translate(code, plan, spec),
-    };
-    match result {
+    match lower() {
         Ok(module) => {
             branch("translation.stage.lowering.module");
             rdna::decide!(P, evaluation, "translation.stage.lowering.module", Ok(module))
@@ -40,7 +35,19 @@ pub(in crate::gpu::native_frame) fn adopt_lowering<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, inputs: Inputs<'_>, replay: Option<impl FnMut(Visit)>,
     branch: impl FnOnce(&'static str),
 ) -> Result<Output, String> {
-    let result = check_lowering(evaluation, inputs, replay, branch);
+    let Inputs { modes, code, plan, spec } = inputs;
+    adopt_lowering_with(evaluation, || match replay {
+        Some(visit) => modes.translate_replay_observed(code, plan, spec, visit),
+        None => modes.translate(code, plan, spec),
+    }, branch)
+}
+
+#[inline(always)]
+pub(super) fn adopt_lowering_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, lower: impl FnOnce() -> Result<Output, String>,
+    branch: impl FnOnce(&'static str),
+) -> Result<Output, String> {
+    let result = check_lowering(evaluation, lower, branch);
     rdna::consume_decision!(P, evaluation, "translation.stage.lowering.consume", result)
 }
 

@@ -4,6 +4,11 @@ use rdna::seal::{Evaluation, Off, On};
 use rdna::seal_example::{TooLarge, candidate, checked_entry};
 use std::io::Write as _;
 
+mod memory;
+
+#[path = "fiximgc_live_only.rs"]
+mod fiximgc_live_only;
+
 const EXAMPLE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/example.seal.tsv");
 const CHECKED: RowKey<'static> = RowKey {
     family: "example",
@@ -48,11 +53,13 @@ fn example_rows() -> [Row<'static>; 2] {
             key: CHECKED,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: OTHER,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
     ]
 }
@@ -245,16 +252,19 @@ fn witness_cannot_move_between_slots_or_runs() {
             key: new_slot,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: CHECKED,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: OTHER,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
     ];
     let entries = registered();
@@ -314,7 +324,7 @@ fn independent_roster_rejects_deleted_and_duplicate_rows() {
     let smaller = format!("{header}{a}");
     let smaller = catalogues::parse("wiftrans", &smaller).unwrap();
     assert!(
-        catalogues::reconcile(&smaller, &roster, &[])
+        catalogues::reconcile(&smaller, &roster, &[], &[])
             .unwrap_err()
             .contains("deleted")
     );
@@ -327,6 +337,13 @@ fn independent_roster_rejects_deleted_and_duplicate_rows() {
 
 #[test]
 fn all_five_catalogues_use_one_audit() {
+    use crate::gpu::native_frame::{copyproof::fixcompa2_witnesses, draw, images::{fiximgb, fixdrawsb}, reader, stagedecode};
+    use crate::gpu::native_frame::issue::{
+        sched::fixcompc_fixtures,
+        allwhy::what_if::{emission_checks, pops_checks, shader_probe, wifcomp, wifdraw,
+            table_readback::tests::sealed_table_decisions, wifrange::{fixrangea_fixtures, fixrangeb, seal_fixtures}},
+    };
+
     // The lead changes this gate to true after the family fix wave reconciles
     // the in-tree catalogues and supplies their native fixture drivers.
     const REQUIRE_ZERO_GAPS: bool = false;
@@ -337,6 +354,8 @@ fn all_five_catalogues_use_one_audit() {
     );
     let mut inventory = Vec::new();
     let mut catalogues = Vec::new();
+    let draw_retired = wifdraw::fixdrawsc_retirements();
+    let translation_retired = fetch_retirement();
     for (family, revision) in catalogues::PREVIEW {
         let roster = catalogues::from_preview(runtime, family, revision).unwrap();
         let catalogue = match catalogues::Catalogue::in_tree(runtime, family) {
@@ -364,16 +383,218 @@ fn all_five_catalogues_use_one_audit() {
     for (catalogue, (family, roster)) in catalogues.iter().zip(&inventory) {
         let family_rows = catalogue.catalogue_rows().unwrap();
         let guards = catalogues::parse(family, roster).unwrap();
-        catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        if *family == "wifdraw" {
+            // wifdraw7c split the old inert-setup row at the actual draw
+            // selection and native image-store admission.
+            let old = RowKey {
+                family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_depth_setup",
+                part: "route/occurrence", prerequisite: "inert draw: bound planes, held depth state, selected setup and actual bind attempt",
+            };
+            let selection = RowKey {
+                owner: "draw.rs::plan_inert_depth", part: "0",
+                prerequisite: "inert draw selects setup for bound depth with no held plan", ..old
+            };
+            let bind = RowKey {
+                owner: "images/target_spec.rs::bind_depth_with", part: "1",
+                prerequisite: "prepared depth view admitted to compression tracking and refill", ..old
+            };
+            assert!(family_rows.iter().any(|row| row.key == bind));
+            let predicted_extent = RowKey {
+                family: "wifdraw", owner: "draw/survey.rs::what_if_resolve_render_area => MISSING",
+                check: "draw.resolve.recording_extent", part: "0",
+                prerequisite: "decoded resolve under its real view and source load proof",
+            };
+            let guarded_extent = RowKey {
+                owner: "draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent",
+                prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
+                ..predicted_extent
+            };
+            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)], &draw_retired).unwrap();
+        } else if *family == "wiftrans" {
+            catalogues::reconcile(&family_rows, &guards, &[], std::slice::from_ref(&translation_retired)).unwrap();
+        } else {
+            catalogues::reconcile(&family_rows, &guards, &[], &[]).unwrap();
+        }
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::plane_overlap_partitions());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_load_domains());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_view_cells());
+    use crate::gpu::native_frame::images::fixdrawsb;
+    draw_batches.extend(fixdrawsb::held_saved_target_states());
+    draw_batches.push(fixdrawsb::target_extent_offers());
+    draw_batches.push(fixdrawsb::target_description_routes());
+    draw_batches.push(fixdrawsb::depth_attachment_forms());
+    draw_batches.extend(fixdrawsb::metadata_clear_claims());
+    draw_batches.push(fixdrawsb::depth_import_preflight());
+    draw_batches.push(fixdrawsb::depth_target_layouts());
+    draw_batches.push(fixdrawsb::target_refill_plans());
+    draw_batches.push(fixdrawsb::target_materialization_routes());
+
+    let (register_batch, register_domain) = crate::gpu::native_frame::regs::regvalid::seal_fixtures();
+    draw_batches.push(register_batch);
+    draw_batches.push(draw::fixdrawsa_batch());
+    draw_batches.extend(wifdraw::fixdrawsc_batches());
+
+    let (mut compute_batches, mut expected) = wifcomp::seal_fixture_batches();
+    let (lane_batches, lane_inputs) = wifcomp::fixcompa_seal_fixtures();
+    compute_batches.extend(lane_batches);
+    expected.extend(lane_inputs);
+    let (copy_batch, copy_inputs) = fixcompa2_witnesses::fixtures();
+    compute_batches.push(copy_batch);
+    expected.extend(copy_inputs);
+
+    let (range, mut range_inputs) = seal_fixtures::collect();
+    let range_a = fixrangea_fixtures::collect(&mut range_inputs);
+    let (range_b, range_b_inputs) = fixrangeb::collect();
+    let (table, gpu_inputs) = sealed_table_decisions();
+    expected.extend(range_inputs);
+    expected.extend(range_b_inputs);
+    expected.extend_from_slice(gpu_inputs);
+
+    let mut image_batches_inner = fiximgb::fiximgb_native_decisions();
+    image_batches_inner.push(crate::gpu::native_frame::images::fiximga_witnesses());
+    let image_feed = crate::gpu::native_frame::images::sparse::feed::tests::feed_census_batch();
+    use crate::gpu::native_frame::images::sparse::dense::fiximgk_witnesses as dense_witnesses;
+    let image_dense = dense_witnesses::dense_batch();
+    let image_pending_maps = crate::gpu::native_frame::images::sparse::remap::tests::map_work_batch();
+    let image_map_phases = crate::gpu::native_frame::images::sparse::remap::tests::map_phase_batches();
+    let image_remap_layout = crate::gpu::native_frame::images::sparse::remap::tests::remap_layout_batch();
+    let image_map_queues = crate::gpu::native_frame::images::sparse::remap::tests::map_queue_batch();
+    let image_maps = crate::gpu::native_frame::images::sparse::feed::fiximgc_witnesses::map_batches();
+    use crate::gpu::native_frame::ring::fiximgc_witnesses as ring_witnesses;
+    let image_ring = ring_witnesses::ring_batch();
+    let (image_ring_forwarded, image_ring_parsed) = ring_witnesses::forwarding_batch();
+    use crate::gpu::native_frame::images::sparse::fiximgc_attempt_witnesses as attempt_witnesses;
+    let image_attempt = attempt_witnesses::attempt_batch();
+    let image_replay_map_order = crate::gpu::native_frame::images::sparse::attempt::fixrsparse2_tests::map_order_batch();
+    let image_sparse_device = attempt_witnesses::sparse_device_batch();
+    use crate::gpu::native_frame::images::fiximgc_alias_witnesses;
+    let (image_alias, image_alias_pending) = fiximgc_alias_witnesses::alias_batch();
+    use crate::gpu::native_frame::images::fiximgc_ledger_witnesses;
+    let image_ledger = fiximgc_ledger_witnesses::ledger_batches();
+    use crate::gpu::native_frame::resolve::fiximgc_witnesses as resolve_witnesses;
+    let image_pictures = resolve_witnesses::picture_batches();
+    use crate::gpu::native_frame::fiximgc_descriptor_witnesses as descriptor_witnesses;
+    let image_picture_drain = descriptor_witnesses::drain_batch();
+    let (image_picture_entries, picture_expected) = descriptor_witnesses::fenced_writer_batches();
+    let (image_resolver, mut image_expected) = resolve_witnesses::resolver_batches();
+    image_expected.extend(picture_expected);
+    image_expected.extend_from_slice(dense_witnesses::STAGED_DEPTH_INPUTS);
+    let sparse_domains: Vec<_> = fiximgc_alias_witnesses::PROOFS.iter().chain(fiximgc_ledger_witnesses::PROOFS).chain(ring_witnesses::PROOFS).chain(attempt_witnesses::HOST_PROOFS).chain(attempt_witnesses::CACHE_PROOFS).chain(dense_witnesses::PROOFS).chain(crate::gpu::native_frame::images::sparse::remap::tests::QUEUE_PROOFS)
+        .map(|proof| DomainProof { ..*proof }).collect();
+    let image_batches = [&image_maps, &image_remap_layout, &image_pending_maps, &image_dense, &image_map_queues, &image_feed, &image_ring, &image_ring_forwarded, &image_ring_parsed, &image_attempt, &image_replay_map_order, &image_sparse_device, &image_alias, &image_alias_pending, &image_picture_drain];
+
+    expected.extend(image_expected);
+    let translation_runtime = [
+        reader::wiftrans4b1::sealed_packet_extent_fixtures(),
+        reader::fixtrreada::fixture_batch(),
+        reader::fixtrreadb_fixtures::sealed_reader_fixtures(),
+        stagedecode::mrt_seal_fixtures(),
+        stagedecode::device_offer_seal_fixtures(),
+        stagedecode::stage_register_seal_fixtures(),
+        stagedecode::stage_close_fixtures(),
+        stagedecode::stage_writer_attribution_fixtures(),
+        draw::fixtrreadc::stage_route_fixtures(),
+        stagedecode::fixtrreadc::stage_field_fixtures(),
+        stagedecode::fixtrreadc::stage_plan_fixtures(),
+        stagedecode::fixtrreadc::stage_flow_fixtures(),
+        stagedecode::fixtrreadc::stage_lowering_fixtures(),
+        stagedecode::fixtrreadc::stage_outcome_fixtures(),
+        stagedecode::fixtrreadc::stage_resource_fixtures(),
+        stagedecode::fixtrreadc::stage_survey_fixtures(),
+        shader_probe::fixtrreadc::private_dispatch_seal_fixtures(),
+    ];
+    let mut live_only = Vec::from(reader::wiftrans4b1::live_only_reader_proofs());
+    live_only.extend(reader::fixtrreadb_fixtures::live_only_proofs());
+    live_only.extend(fiximgc_live_only::PROOFS.iter().map(|proof| LiveOnlyProof { ..*proof }));
+    live_only.extend(wifcomp::live_only_proofs(&rows));
+    let mut stage_domains = stagedecode::fixtrreadc::stage_domain_proofs().into_iter().collect::<Vec<_>>();
+    stage_domains.push(stagedecode::census_domain_proof());
+
+    let memory = memory::collect();
+    expected.extend(memory.expected);
+    let wave_entries = wave_reduction_entries();
+    let wave_batch = wave_reduction::collect(&wave_entries);
+    let translation_entries = translation_domains::entries();
+    let sizing_batches = translation_domains::collect_sizing(&translation_entries);
+    let translation_batches = translation_domains::collect_other(&translation_entries);
+    emission_checks::validate_domains(&entries);
+    let (pops_batch, pops_domains) = pops_checks::fixtures();
+    let (emission_batch, emission_domains) = emission_checks::fixtures();
+
+    let mut domains = Vec::from(wifcomp::seal_domain_proofs());
+    domains.extend(wifcomp::fixcompa_domain_proofs());
+    domains.extend(fixcompa2_witnesses::domain_proofs());
+    domains.push(fixcompc_fixtures::fill_word_proof());
+    domains.extend(wifdraw::fixdrawsc_domains());
+    domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF]);
+    domains.extend(crate::gpu::native_frame::images::fiximga_domains());
+    domains.extend(fiximgb::DOMAINS);
+    domains.extend(sparse_domains);
+    domains.extend(seal_fixtures::domains());
+    domains.extend(fixrangeb::domains());
+    domains.extend(stage_domains);
+    domains.extend(reader::fixtrreada::domain_proofs());
+    domains.extend(reader::fixtrreadb_fixtures::domain_proofs());
+    domains.extend(memory.domains);
+    domains.extend(wave_reduction::proofs(&wave_entries));
+    domains.extend(translation_domains::domains(&translation_entries));
+    domains.extend(pops_domains);
+    domains.extend(emission_domains);
+    let mut retired = draw_retired;
+    retired.push(translation_retired);
+    let proofs = Proofs { domains: &domains, live_only: &live_only, retired: &retired, ..Proofs::default() };
+    let batches = compute_batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures())
+        .chain(&draw_batches)
+        .chain(&image_batches_inner).chain(image_batches)
+        .chain(&image_map_phases).chain(&image_resolver).chain(&image_pictures)
+        .chain(&image_picture_entries).chain(&image_ledger)
+        .chain([&range, &range_a, &range_b, table, &memory.batch, &wave_batch, &pops_batch, &emission_batch])
+        .chain(&translation_runtime).chain(&sizing_batches).chain(&translation_batches);
+    let packet_rows: BTreeSet<_> = rows.iter().filter(|row| reader::fixtrreada::owns(row.key)).map(|row| row.key).collect();
+    let audit = verify(rows, &entries, batches, AuditMode::Unit { expected: &expected }, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()
         .write_all(audit.report().as_bytes())
         .unwrap();
+    assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.color_pass.unknown_writer | ")));
+    assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.resolve.distinct_images | ")));
+    let resolve_and_recording_gaps: Vec<_> = audit.missing().iter()
+        .filter(|gap| [
+            " | draw.resolve.source_load_plan | ",
+            " | draw.resolve.unreached_environment | ",
+            " | draw.inert_stage_code_missing_program | ",
+        ].iter().any(|check| gap.contains(check)))
+        .collect();
+    assert!(resolve_and_recording_gaps.iter().all(|gap| gap.contains(" | prescribed=T ")),
+        "uncovered non-writer resolve or recorder inputs: {resolve_and_recording_gaps:?}");
+    // This sweep is checked against the same audit that matches the other
+    // families. The three executed-writer obligations remain with their lane.
+    const STAGE_RECEIPT_SWEEP: &[&str] = &[
+        "site.4c6266e028f1.1", "site.c95f8de7e236.1", "site.37346a6d50c8.1",
+        "site.75aa0ca0eaba.1", "site.5e6155cb608f.1", "stage.plan.format",
+        "site.8fb6a63f63b4.1", "site.5a348f3303c8.1", "site.ba3a5a28ad92.1",
+        "site.db38f6822cc3.1", "site.107b9798a078.3", "stage.program.changed",
+        "site.7f9e0e3a691a.1", "site.c94506ca2482.1", "site.011f09ed1c94.1",
+        "site.8a05363d59c6.1",
+    ];
+    let sweep_gaps: Vec<_> = audit.missing().iter().filter(|diagnostic| {
+        let mut fields = diagnostic.split(" | ");
+        fields.next() == Some("wiftrans")
+            && fields.nth(1).is_some_and(|check| STAGE_RECEIPT_SWEEP.contains(&check))
+    }).collect();
+    writeln!(std::io::stdout().lock(), "wiftrans stage receipt sweep | {} rows | {} gaps",
+        STAGE_RECEIPT_SWEEP.len(), sweep_gaps.len()).unwrap();
+    assert!(sweep_gaps.is_empty(), "stage receipt sweep: {sweep_gaps:#?}");
+    assert!(audit.missing().iter().all(|gap| {
+        !packet_rows.iter().any(|row| {
+            gap.contains(&format!(" | {} | {} | ", row.owner, row.check))
+        })
+    }), "translation packet reader has uncovered rows");
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }
@@ -468,6 +689,7 @@ fn absence_requires_all_sources_and_gpu_resident_input_is_present() {
         key: CHECKED,
         kinds: "T",
         source: SOURCE,
+            retired: false,
     }];
     let entries: Vec<_> = registered()
         .into_iter()
@@ -614,4 +836,229 @@ fn cached_origin_requires_identity_and_remains_pending_until_adopted() {
     let events: Vec<_> = batch.events().collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0.cached_origin(), None);
+}
+#[path = "wave_reduction.rs"]
+mod wave_reduction;
+
+fn wave_reduction_entries() -> Vec<Entry<'static>> {
+    const CROSSWALK: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.seal.tsv");
+    rdna::seal::registry::parse("wiftrans", CROSSWALK).unwrap()
+        .into_iter().filter(|entry| wave_reduction::owns(entry.row.owner)).collect()
+}
+
+#[test]
+fn wave_reduction_domains() {
+    const CATALOGUE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.tsv");
+    let rows: Vec<_> = catalogues::parse("wiftrans", CATALOGUE).unwrap()
+        .into_iter().filter(|row| wave_reduction::owns(row.key.owner)).collect();
+    assert_eq!(rows.len(), 22);
+    let entries = wave_reduction_entries();
+    let batch = wave_reduction::collect(&entries);
+    let domains = wave_reduction::proofs(&entries);
+    for proof in &domains {
+        assert!((proof.executable)(proof.classes, proof.premises));
+        assert!(!(proof.executable)(&[], proof.premises));
+        assert!(!(proof.executable)(proof.classes, "unrestricted"));
+    }
+    let proofs = Proofs { domains: &domains, ..Proofs::default() };
+    let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+}
+
+#[path = "translation_domains.rs"]
+mod translation_domains;
+
+const FETCH_COPY_KEYS: &[&str] = &[
+    "texture_is_target:predraw_copy",
+    "texture_is_target:depth_written:plane_copy_unavailable",
+];
+
+fn fetch_retirement() -> RetiredProof<'static> {
+    RetiredProof {
+        row: RowKey {
+            family: "wiftrans",
+            owner: "crates/rdna/src/analysis.rs::fetched_bits",
+            check: "site.aeac9a67430f.1",
+            part: "0",
+            prerequisite: "reached native branch and predicate operands",
+        },
+        replacements: FETCH_COPY_KEYS,
+        test: "seal_audit::tests::retired_fetched_bits_has_no_production_consumer",
+        executable: fetched_bits_is_research_only,
+    }
+}
+
+fn fetched_bits_is_research_only() -> bool {
+    fn test_module(source: &str, declaration: &str) -> bool {
+        source.lines().zip(source.lines().skip(1))
+            .any(|(attribute, item)| attribute == "#[cfg(test)]" && item == declaration)
+    }
+
+    fn search(workspace: &std::path::Path, dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().all(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                return search(workspace, &path);
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                return true;
+            }
+            let relative = path.strip_prefix(workspace).unwrap().to_str().unwrap().replace('\\', "/");
+            let source = std::fs::read_to_string(path).unwrap();
+            // The two test submodules are excluded from the production graph.
+            let excluded = match relative.as_str() {
+                "crates/runtime/src/gpu/direct/store/covscan.rs" => {
+                    test_module(include_str!("../gpu/direct/store.rs"), "mod covscan;")
+                }
+                "crates/rdna/src/lanes/taint/tests.rs" => {
+                    test_module(include_str!("../../../rdna/src/lanes/taint.rs"), "mod tests;")
+                }
+                _ => false,
+            };
+            if excluded {
+                return true;
+            }
+            let pops_checks = relative == "crates/rdna/src/translate/what_if/pops_checks.rs";
+            if pops_checks && !test_module(&source, "mod tests {") {
+                return false;
+            }
+            source.lines().take_while(|line| !pops_checks || *line != "mod tests {").all(|line| {
+                !line.split("//").next().unwrap().split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|token| token == "fetched_bits")
+                    || relative == "crates/rdna/src/analysis.rs" && line.starts_with("pub fn fetched_bits(")
+                    // The audit itself names the legacy producer by key.
+                    || relative == "crates/runtime/src/seal_audit/tests.rs"
+            })
+        })
+    }
+    let workspace = catalogues::runtime_path().parent().unwrap().parent().unwrap();
+    search(workspace, &workspace.join("crates/rdna/src"))
+        && search(workspace, &workspace.join("crates/runtime/src"))
+}
+
+#[test]
+fn retired_fetched_bits_has_no_production_consumer() {
+    let retirement = fetch_retirement();
+    let current = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wiftrans").unwrap();
+    let rows: Vec<_> = current.catalogue_rows().unwrap().into_iter()
+        .filter(|row| row.key == retirement.row).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(current.entries().unwrap().iter().all(|entry| entry.row != retirement.row));
+    assert!(catalogues::reconcile(&rows, &rows, &[], &[]).is_err());
+    for bad in [
+        RetiredProof { replacements: &[], ..fetch_retirement() },
+        RetiredProof { replacements: &["unregistered_plane_copy"], ..fetch_retirement() },
+        RetiredProof { test: "", ..fetch_retirement() },
+        RetiredProof { executable: || false, ..fetch_retirement() },
+    ] {
+        assert!(catalogues::reconcile(&rows, &rows, &[], &[bad]).is_err());
+    }
+    catalogues::reconcile(&rows, &rows, &[], &[fetch_retirement()]).unwrap();
+    let proofs = Proofs { retired: &[retirement], ..Proofs::default() };
+    let audit = verify(rows, &[], [], AuditMode::UNIT, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    assert!(audit.report().contains("RETIRED wiftrans"));
+}
+
+#[test]
+fn translation_seal_domains() {
+    const CATALOGUE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.tsv");
+    let entries = translation_domains::entries();
+    let keys: BTreeSet<_> = entries.iter().map(|entry| entry.row).collect();
+    let sorted = [
+        "crates/rdna/src/vgprs.rs", "crates/rdna/src/analysis.rs",
+        "crates/rdna/src/translate/alu.rs", "crates/rdna/src/translate/sgframe.rs",
+        "crates/rdna/src/translate/wlane.rs",
+    ];
+    let rows: Vec<_> = catalogues::parse("wiftrans", CATALOGUE).unwrap().into_iter()
+        .filter(|row| row.key.owner.split_once("::").is_some_and(|(file, _)| sorted.contains(&file)))
+        .collect();
+    assert_eq!(rows.len(), 53);
+    assert_eq!(rows.iter().filter(|row| !row.retired).map(|row| row.key).collect::<BTreeSet<_>>(), keys);
+    let sizing_batches = translation_domains::collect_sizing(&entries);
+    let other_batches = translation_domains::collect_other(&entries);
+    let domains = translation_domains::domains(&entries);
+    let proofs = Proofs { domains: &domains, retired: &[fetch_retirement()], ..Proofs::default() };
+    let audit = verify(rows.iter().copied(), &entries, sizing_batches.iter().chain(&other_batches), AuditMode::UNIT, &proofs).unwrap();
+    eprint!("{}", audit.report());
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    let vgpr_rows: Vec<_> = rows.into_iter().filter(|row| row.retired || row.key.owner.starts_with("crates/rdna/src/vgprs.rs::")).collect();
+    assert_eq!(vgpr_rows.len(), 40);
+    let keys: BTreeSet<_> = vgpr_rows.iter().map(|row| row.key).collect();
+    let entries = translation_domains::entries().into_iter().filter(|entry| keys.contains(&entry.row)).collect::<Vec<_>>();
+    let lane = verify(vgpr_rows, &entries, &sizing_batches, AuditMode::UNIT, &proofs).unwrap();
+    eprint!("fixtrwave4\n{}", lane.report());
+    assert_eq!(lane.gap_rows(), 0, "{}", lane.report());
+}
+
+
+#[test]
+fn translation_replay_matches_consumed_native_wave_guards() {
+    use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+    use crate::gpu::offer_modes::Modes;
+    use rdna::translate::{self, SgFrame, Stage};
+
+    let mut capture = translation_replay::Capture::default();
+    let mut batch = WitnessBatch::default();
+    let device = Modes::NONE;
+    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
+    spec.wave64 = true;
+    let mut words = wave_reduction::REDUCTION;
+    for (version, valid) in [true, false].into_iter().enumerate() {
+        let at = capture.operands(12, 1, device.digest_bits(), "captured graphics specialization");
+        if !valid {
+            words[15] = 0x0001_3f12;
+        }
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+        let output = device.translate_sealed::<true>(&code, &plan, &spec, &mut batch, at, |_| {});
+        let off = translate::what_if::translate_for_replay(
+            &code, &plan, &spec, SgFrame::Exact32, device.gfx_lanes, device.pops_memory_model,
+        );
+        assert_eq!(output.map(|out| (out.spirv, out.warnings)), off.map(|out| (out.spirv, out.warnings)));
+        let branch = if valid { "wave.chain.accept" } else { "wave.chain.reject" };
+        assert!(batch.events().any(|(w, _, input)| {
+            w.branch() == branch && input.row.check == "site.39c132a1ef5b.1"
+                && input.occurrence.command == 12 && input.occurrence.version == version as u64
+                && input.occurrence.generation >> 56 == 1
+        }));
+    }
+    let mut report = String::new();
+    capture.report(&batch, &mut report);
+    assert!(report.contains("rejected=0"), "{report}");
+    assert!(!report.contains("exact_rows=0"), "{report}");
+}
+
+
+#[test]
+fn translation_replay_preserves_the_pops_signature_without_store_witnesses() {
+    use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+    use crate::gpu::offer_modes::Modes;
+    use rdna::translate::{self, SgFrame, Stage};
+
+    let mut capture = translation_replay::Capture::default();
+    let mut batch = WitnessBatch::default();
+    let device = Modes::NONE;
+    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
+    spec.cs_rsrc2 = translate::RSRC2_LOAD_COLLISION_WAVEID;
+    spec.vgprs = Some(rdna::vgprs::Allocation::of_field(0, false));
+    // A delivered collision slot makes native POPS validate every retained
+    // scalar read, even in a program without the ordered polling loop.
+    for mnemonic in ["v_mov_b32", "v_movrels_b32"] {
+        let opcode = rdna::tables::VOP1.iter().find(|(_, name)| name.split('/').next() == Some(mnemonic)).unwrap().0;
+        let words = [0x7e02_0100 | u32::from(opcode) << 9, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+        let source = capture.operands(21, 1, device.digest_bits(), "captured graphics specialization");
+        let output = device.translate_sealed::<true>(&code, &plan, &spec, &mut batch, source, |_| {});
+        let native = translate::what_if::translate_for_replay(
+            &code, &plan, &spec, SgFrame::Exact32, device.gfx_lanes, device.pops_memory_model,
+        );
+        assert_eq!(output.map(|out| (out.spirv, out.warnings)), native.map(|out| (out.spirv, out.warnings)));
+        assert!(batch.events().all(|(w, _, _)| !w.branch().starts_with("vgpr.")), "{mnemonic}");
+    }
+    let mut report = String::new();
+    capture.report(&batch, &mut report);
+    assert!(!report.contains("vgpr."), "{report}");
+    assert!(report.contains("rejected=0"), "{report}");
 }

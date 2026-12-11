@@ -773,15 +773,28 @@ pub struct ComputeMemoryInputs {
     /// Proven COMPUTE_NUM_THREAD_X/Y/Z words, in axis order.
     pub num_thread: [Option<u32>; 3],
     pub partial_tg_en: bool,
+    /// Present only when COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS is set.
+    pub thread_launch: Option<ThreadLaunch>,
     pub wave64: bool,
 }
+
+/// Saved thread dimensions reduced to the facts the wave predicates consume.
+/// A complete launch and an empty launch both have no partial group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadLaunch {
+    NoTail,
+    Tail([u32; 3]),
+    Refused(&'static str),
+}
+
+type GroupBounds = ([u32; 3], [u32; 3]);
 
 impl ComputeMemoryInputs {
     fn wave_width(self) -> u32 {
         if self.wave64 { 64 } else { 32 }
     }
 
-    fn group_bounds(self, partial: bool) -> Result<([u32; 3], [u32; 3]), &'static str> {
+    fn group_bounds(self, partial: bool) -> Result<GroupBounds, &'static str> {
         let mut min = [1; 3];
         let mut max = [u32::from(u16::MAX); 3];
         for (axis, word) in self.num_thread.into_iter().enumerate() {
@@ -791,7 +804,7 @@ impl ComputeMemoryInputs {
             if full == 0 {
                 return Err("compute_num_thread_full_zero");
             }
-            // RADV radv_emit_dispatch_packets: NUM_THREAD_PARTIAL is the
+            // RADV radv_get_dispatch_params: NUM_THREAD_PARTIAL is the
             // remainder on the last group along each axis. An aligned axis
             // uses the full count. Zero and counts above full have no proof.
             let count = if partial { word >> 16 } else { full };
@@ -804,12 +817,57 @@ impl ComputeMemoryInputs {
         Ok((min, max))
     }
 
-    pub fn last_group_subgroup(self) -> LastGroupSubgroup {
-        if !self.partial_tg_en {
-            return LastGroupSubgroup::Disabled;
+    pub fn with_thread_dimensions(mut self, end: [Option<u32>; 3], start: [Option<u32>; 3]) -> Self {
+        self.thread_launch = Some(self.resolve_thread_launch(end, start).unwrap_or_else(ThreadLaunch::Refused));
+        self
+    }
+
+    fn resolve_thread_launch(self, end: [Option<u32>; 3], start: [Option<u32>; 3]) -> Result<ThreadLaunch, &'static str> {
+        let [Some(x), Some(y), Some(z)] = end else {
+            return Err("compute_thread_dimensions_arguments_unproved");
+        };
+        let [Some(sx), Some(sy), Some(sz)] = start else {
+            return Err("compute_thread_dimensions_start_unproved");
+        };
+        if self.num_thread.contains(&None) {
+            return Err("compute_subgroup_local_size_unproved");
         }
-        let (min, max) = match self.group_bounds(true) {
-            Ok(bounds) => bounds,
+        let (full, _) = self.group_bounds(false)?;
+        let end = [x, y, z];
+        let start = [sx, sy, sz];
+        // RADV radv_get_dispatch_params asserts START is group aligned and
+        // rounds the thread endpoint up to get the group endpoint. Its
+        // partial count is the remainder, with a full count on aligned axes.
+        if (0..3).any(|axis| start[axis] % full[axis] != 0) {
+            return Err("dispatch_start_not_group_aligned");
+        }
+        let partial = self.partial_tg_en.then(|| self.group_bounds(true)).transpose()?;
+        if (0..3).any(|axis| end[axis] <= start[axis]) {
+            return Ok(ThreadLaunch::NoTail);
+        }
+        let last = std::array::from_fn(|axis| 1 + (end[axis] - 1) % full[axis]);
+        // RADV emits both sources for an unaligned direct thread launch.
+        // Agreement proves the edge without assuming which source wins.
+        if partial.is_some_and(|(counts, _)| counts != last) {
+            return Err("compute_thread_dimensions_partial_counts_disagree");
+        }
+        Ok(if last == full { ThreadLaunch::NoTail } else { ThreadLaunch::Tail(last) })
+    }
+
+    fn last_group_bounds(self) -> Result<Option<GroupBounds>, &'static str> {
+        match self.thread_launch {
+            Some(ThreadLaunch::Tail(last)) => Ok(Some((last, last))),
+            Some(ThreadLaunch::Refused(reason)) => Err(reason),
+            Some(ThreadLaunch::NoTail) => Ok(None),
+            None if self.partial_tg_en => self.group_bounds(true).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn last_group_subgroup(self) -> LastGroupSubgroup {
+        let (min, max) = match self.last_group_bounds() {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) => return LastGroupSubgroup::Disabled,
             Err(reason) => return LastGroupSubgroup::Refused(reason),
         };
         let width = self.wave_width();
@@ -865,7 +923,8 @@ impl LastGroupSubgroup {
 
 fn last_group_subgroup_branch(counts: [u32; 3], wave_width: u32) -> SubgroupBranch {
     // Vulkan Shaders, Full Subgroups: required full subgroups launch "with
-    // all invocations active" and require X to be a multiple of SubgroupSize.
+    // all invocations active". VUID-VkShaderCreateInfoEXT-flags-08417:
+    // "the local workgroup size in the X dimension of the shader must be a multiple of subgroupSize".
     // This also implies a divisible invocation count for positive Y and Z.
     let (id, pass) = if counts[0] % wave_width == 0 {
         ("compute.subgroup.last_group.full", true)
@@ -977,9 +1036,9 @@ fn stage_inputs(
                 );
             }
         }
-        replay_wave_count(inputs, false, visit);
-        if inputs.partial_tg_en {
-            replay_wave_count(inputs, true, visit);
+        replay_wave_count(inputs, false, inputs.group_bounds(false), visit);
+        if let Some(bounds) = inputs.last_group_bounds().transpose() {
+            replay_wave_count(inputs, true, bounds, visit);
         }
         return;
     }
@@ -1003,8 +1062,10 @@ fn stage_inputs(
     }
 }
 
-fn replay_wave_count(inputs: ComputeMemoryInputs, partial: bool, visit: Report<'_>) {
-    let (min, max) = match inputs.group_bounds(partial) {
+fn replay_wave_count(
+    inputs: ComputeMemoryInputs, partial: bool, bounds: Result<GroupBounds, &'static str>, visit: Report<'_>,
+) {
+    let (min, max) = match bounds {
         Ok(bounds) => bounds,
         Err(reason) => {
             visit(MemoryVisit {
@@ -1028,6 +1089,7 @@ fn replay_wave_count(inputs: ComputeMemoryInputs, partial: bool, visit: Report<'
     }
     let fields = match (partial, min == max) {
         (false, true) => "COMPUTE_PGM_RSRC2.TG_SIZE_EN",
+        (true, true) if inputs.thread_launch.is_some() => "TG_SIZE_EN over captured thread-dimension last group",
         (true, true) => "TG_SIZE_EN over captured COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL",
         (false, false) => "TG_SIZE_EN and NUM_THREAD_FULL: feasible minimum/maximum group waves",
         (true, false) => "TG_SIZE_EN and NUM_THREAD_PARTIAL: feasible minimum/maximum last-group waves",

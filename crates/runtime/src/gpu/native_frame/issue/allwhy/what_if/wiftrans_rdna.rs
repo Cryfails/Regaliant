@@ -310,8 +310,8 @@ impl SubgroupOffer {
     }
 }
 
-fn subgroup_wave_proof(
-    code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>, last: LastGroupSubgroup,
+fn subgroup_wave_shader_proof(
+    code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>,
 ) -> Result<(), &'static str> {
     what_if::subgroup_wave_structure(code, inputs)?;
     let offer = offer.ok_or("compute_subgroup_device_report_unavailable")?;
@@ -335,16 +335,14 @@ fn subgroup_wave_proof(
     if !offer.operations.contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC) {
         return Err("compute_subgroup_wave_mask_operations_unoffered");
     }
-    // The shader proof admits a [64, 1, 1] regular group. Y and Z of any
-    // sourced edge group are therefore also 1. Its X count must fill that
-    // same subgroup before the wave mask is proved for the whole dispatch.
-    last.refusal().map_or(Ok(()), Err)
+    Ok(())
 }
 
 fn last_group_detail(inputs: ComputeMemoryInputs, last: LastGroupSubgroup) -> Option<Arc<str>> {
     const PREDICATE: &str = "compute.subgroup.last_group";
-    const SOURCE: &str = "AMD gc_10_3_0_sh_mask.h, RADV radv_emit_dispatch_packets, Vulkan Full Subgroups";
+    const SOURCE: &str = "AMD gc_10_3_0_sh_mask.h, RADV radv_get_dispatch_params, Vulkan Full Subgroups";
     const COUNTS: &str = "COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL";
+    let field = if inputs.thread_launch.is_some() { "saved_thread_dimensions" } else { COUNTS };
     let describe = |branch: SubgroupBranch| {
         let SubgroupBranch { id, pass, counts, threads, wave_width, waves } = branch;
         let outcome = if pass { "PASS" } else { "FAIL" };
@@ -353,11 +351,11 @@ fn last_group_detail(inputs: ComputeMemoryInputs, last: LastGroupSubgroup) -> Op
     let detail = match last {
         LastGroupSubgroup::Disabled => return None,
         LastGroupSubgroup::Refused(reason) => format!(
-            "predicate={PREDICATE} mode=REFUSED reason={reason} num_thread_words={:?} source={SOURCE}",
+            "predicate={PREDICATE} mode=REFUSED reason={reason} field={field} num_thread_words={:?} source={SOURCE}",
             inputs.num_thread,
         ),
         LastGroupSubgroup::Exact(branch) => format!(
-            "predicate={PREDICATE} mode=EXACT {} field={COUNTS} source={SOURCE}", describe(branch),
+            "predicate={PREDICATE} mode=EXACT {} field={field} source={SOURCE}", describe(branch),
         ),
         LastGroupSubgroup::Projected { min, max, first, other } => {
             let label = if other.is_some_and(|other| other.pass != first.pass) {
@@ -390,14 +388,23 @@ impl Programs {
         }) {
             return Arc::clone(result);
         }
-        // This proves the mask diagnostic only. The native specialization
-        // remains portable, including its TG_SIZE_EN subgroup refusal.
+        // An exact launch failure decides before the separate shader/device
+        // proof, including on Wave32. Keep that proof's refusal visible too.
         let last = inputs.last_group_subgroup();
-        let result = subgroup_wave_proof(code, inputs, offer, last)
-            .err()
+        let shader_refusal = subgroup_wave_shader_proof(code, inputs, offer).err();
+        let launch_refusal = last.refusal();
+        let exact_refusal = match last {
+            LastGroupSubgroup::Exact(_) | LastGroupSubgroup::Refused(_) => launch_refusal,
+            _ => None,
+        };
+        let result = exact_refusal.or(shader_refusal).or(launch_refusal)
             .unwrap_or("compute_subgroup_wave_mask_proved");
-        let details = std::iter::once(Arc::from(result)).chain(last_group_detail(inputs, last));
-        let details: Arc<[Arc<str>]> = details.collect::<Vec<_>>().into();
+        let mut details = vec![Arc::from(result)];
+        details.extend(last_group_detail(inputs, last));
+        if let Some(reason) = shader_refusal.filter(|reason| *reason != result) {
+            details.push(format!("predicate=compute.subgroup.wave_mask_structure mode=REFUSED reason={reason}").into());
+        }
+        let details: Arc<[Arc<str>]> = details.into();
         cache.push((inputs, offer, Arc::clone(&details)));
         details
     }
@@ -561,7 +568,7 @@ mod tests {
     fn wave_inputs() -> ComputeMemoryInputs {
         ComputeMemoryInputs {
             rsrc2: Some(1 << 10), num_thread: [Some(64), Some(1), Some(1)],
-            partial_tg_en: false, wave64: true,
+            partial_tg_en: false, thread_launch: None, wave64: true,
         }
     }
 
@@ -570,9 +577,7 @@ mod tests {
         let code = rdna::decode_native_program(&mask_shader()).unwrap();
         let inputs = wave_inputs();
         let report = wave64_report();
-        let evaluate = |inputs: ComputeMemoryInputs, offer| {
-            subgroup_wave_proof(&code, inputs, offer, inputs.last_group_subgroup())
-        };
+        let evaluate = |inputs, offer| subgroup_wave_shader_proof(&code, inputs, offer);
         let proof = |r: &offer::Report| evaluate(inputs, Some(subgroup_offer(r)));
         assert_eq!(proof(&report), Ok(()));
         let offer = Some(subgroup_offer(&report));
@@ -635,6 +640,34 @@ mod tests {
         let unknown = run(unknown);
         assert_eq!(unknown[0].as_ref(), "compute_subgroup_local_size_unproved");
         assert!(unknown[1].contains("mode=OVER-VALUES outcome=DEPENDS"));
+    }
+
+    #[test]
+    fn wave32_alignment_failure_decides_the_proof_and_preserves_the_shader_refusal() {
+        let words = mask_shader();
+        let code = rdna::decode_native_program(&words).unwrap();
+        let mut programs = Programs::default();
+        let inputs = ComputeMemoryInputs {
+            num_thread: [Some(64), Some(2), Some(1)], wave64: false, ..wave_inputs()
+        };
+        let mut run = |end: [u32; 3]| {
+            programs.subgroup_diagnostic(&words, &code, inputs.with_thread_dimensions(end.map(Some), [Some(0); 3]), None)
+        };
+        let pass = run([32, 2, 1]);
+        let fail = run([31, 2, 1]);
+        assert_eq!(pass[0].as_ref(), "compute_subgroup_wave32_unsupported");
+        assert_eq!(fail[0].as_ref(), "compute_subgroup_partial_group_not_full");
+        assert!(pass[1].starts_with("predicate=compute.subgroup.last_group mode=EXACT outcome=PASS branch=compute.subgroup.last_group.full "));
+        assert!(fail[1].starts_with("predicate=compute.subgroup.last_group mode=EXACT outcome=FAIL branch=compute.subgroup.last_group.incomplete "));
+        assert!(pass[1].contains("wave_width=32"));
+        assert!(fail[1].contains("wave_width=32"));
+        assert!(fail[2].contains("mode=REFUSED reason=compute_subgroup_wave32_unsupported"));
+        // A different total dispatch size with the same tail has the same proof.
+        assert!(Arc::ptr_eq(&fail, &run([95, 4, 1])));
+        let absent = programs.subgroup_diagnostic(&words, &code,
+            inputs.with_thread_dimensions([None; 3], [Some(0); 3]), None);
+        assert_eq!(absent[0].as_ref(), "compute_thread_dimensions_arguments_unproved");
+        assert!(absent[2].contains("mode=REFUSED reason=compute_subgroup_wave32_unsupported"));
     }
 
     #[test]

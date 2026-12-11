@@ -602,7 +602,7 @@ fn asking_for_memory_visits_leaves_strict_translation_unchanged() {
 fn captured_tg_size_and_lds_use_native_predicates_instead_of_stand_ins() {
     let code = crate::decode_program(&ds("ds_read_b32", false, 0)).unwrap();
     let base = ComputeMemoryInputs {
-        rsrc2: None, num_thread: [None; 3], partial_tg_en: false, wave64: true,
+        rsrc2: None, num_thread: [None; 3], partial_tg_en: false, thread_launch: None, wave64: true,
     };
     let rows = |inputs| {
         let mut rows = Vec::new();
@@ -658,6 +658,7 @@ fn partial_launch(wave64: bool, full: [u16; 3], partial: [u16; 3]) -> ComputeMem
         rsrc2: Some(TG_SIZE_EN),
         num_thread: std::array::from_fn(|axis| Some(u32::from(full[axis]) | u32::from(partial[axis]) << 16)),
         partial_tg_en: true,
+        thread_launch: None,
         wave64,
     }
 }
@@ -723,6 +724,65 @@ fn last_group_subgroup_witnesses_decide_both_branches_for_every_partial_count() 
 }
 
 #[test]
+fn thread_dimensions_use_all_axes_and_require_consistent_saved_arguments() {
+    for (wave64, width) in [(false, 32u16), (true, 64)] {
+        let full = [2 * width, 5, 7];
+        let start = full.map(|count| Some(u32::from(count) * 2));
+        for partial_tg_en in [false, true] {
+            let proof = |end: [u16; 3], packed| {
+                ComputeMemoryInputs { partial_tg_en, ..partial_launch(wave64, full, packed) }
+                    .with_thread_dimensions(std::array::from_fn(|axis| {
+                        start[axis].map(|start| start + u32::from(end[axis]))
+                    }), start)
+                    .last_group_subgroup()
+            };
+            assert_eq!(proof(full, full), LastGroupSubgroup::Disabled);
+            assert_eq!(proof([0, 4, 6], full), LastGroupSubgroup::Disabled);
+            // Exercise every residue on every axis, without relying on one
+            // launch shape. Aligned Y uses the full count in an X or Z edge.
+            for axis in 0..3 {
+                for count in 1..=full[axis] {
+                    let mut last = [width, full[1], 6];
+                    last[axis] = count;
+                    let LastGroupSubgroup::Exact(branch) = proof(last, last) else {
+                        panic!("missing tail for {last:?}");
+                    };
+                    assert_eq!(branch.counts, last.map(u32::from));
+                    assert_eq!(branch.pass, last[0] % width == 0);
+                }
+            }
+            let last = [width, 4, 6];
+            if partial_tg_en {
+                assert_eq!(proof(last, full).refusal(), Some("compute_thread_dimensions_partial_counts_disagree"));
+                assert_eq!(proof(last, [0, 4, 6]).refusal(), Some("compute_num_thread_partial_outside_full"));
+            } else {
+                assert_eq!(proof(last, [0; 3]), proof(last, full));
+            }
+        }
+        let inputs = partial_launch(wave64, full, full);
+        let end = [Some(1); 3];
+        for axis in 0..3 {
+            let mut missing = end;
+            missing[axis] = None;
+            assert_eq!(inputs.with_thread_dimensions(missing, start).last_group_subgroup().refusal(),
+                Some("compute_thread_dimensions_arguments_unproved"));
+            let mut missing = start;
+            missing[axis] = None;
+            assert_eq!(inputs.with_thread_dimensions(end, missing).last_group_subgroup().refusal(),
+                Some("compute_thread_dimensions_start_unproved"));
+            let mut misaligned = start;
+            misaligned[axis] = Some(1);
+            assert_eq!(inputs.with_thread_dimensions(end, misaligned).last_group_subgroup().refusal(),
+                Some("dispatch_start_not_group_aligned"));
+        }
+        let mut unproved = inputs;
+        unproved.num_thread[2] = None;
+        assert_eq!(unproved.with_thread_dimensions(end, start).last_group_subgroup().refusal(),
+            Some("compute_subgroup_local_size_unproved"));
+    }
+}
+
+#[test]
 fn replay_tg_size_uses_last_group_waves_and_projects_missing_counts_through_the_same_predicate() {
     let code = crate::decode_program(&[END]).unwrap();
     let wave_rows = |inputs| {
@@ -738,7 +798,9 @@ fn replay_tg_size_uses_last_group_waves_and_projects_missing_counts_through_the_
         let full = [width * 32 + 1, 1, 1];
         let aligned = partial_launch(wave64, full, [width * 32, 1, 1]);
         let unaligned = partial_launch(wave64, full, full);
-        for (inputs, waves, pass) in [(aligned, 32, true), (unaligned, 33, false)] {
+        let thread = ComputeMemoryInputs { partial_tg_en: false, ..aligned };
+        let thread_tail = thread.with_thread_dimensions([Some(u32::from(width) * 32), Some(1), Some(1)], [Some(0); 3]);
+        for (inputs, waves, pass) in [(aligned, 32, true), (unaligned, 33, false), (thread_tail, 32, true)] {
             let rows = wave_rows(inputs);
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].visit().verdict, Verdict::Exact(false));
@@ -747,6 +809,9 @@ fn replay_tg_size_uses_last_group_waves_and_projects_missing_counts_through_the_
             let mark = rows[1].mark.unwrap();
             assert_eq!((mark.site.id, mark.pass), (TG_WAVES.id, pass));
         }
+        let missing_args = wave_rows(thread.with_thread_dimensions([None; 3], [Some(0); 3]));
+        assert_eq!(missing_args[1].visit().verdict, Verdict::Residual("compute_thread_dimensions_arguments_unproved"));
+        assert_eq!(missing_args[1].native_check_id(), None);
         assert_eq!(wave_rows(ComputeMemoryInputs { partial_tg_en: false, ..aligned }).len(), 1);
         assert!(wave_rows(ComputeMemoryInputs { rsrc2: Some(0), ..aligned }).is_empty());
         let mut missing = aligned;

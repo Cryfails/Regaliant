@@ -2307,7 +2307,7 @@ pub trait ShaderStore: ComputeStore {
     /// The serialized specialization for this header and, when supplied, the
     /// dispatch's resource facts. WhatIf needs no driver object to read it.
     fn what_if_compute_spec(
-        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader,
+        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader, _rsrc1: u32,
         _resources: Option<&super::super::compute::WhatIfComputeResources>,
     ) -> Result<&str, &'static str> {
         Err(super::super::compute::refusal::STORE_MISS)

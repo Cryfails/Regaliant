@@ -4641,6 +4641,56 @@ mod r8_tests {
         lane.pixel_spec(regs).map_err(|e| e.detail)
     }
 
+    #[test]
+    fn pops_collision_slot_range_is_one_sided_on_native_pixel_inputs() {
+        use crate::gpu::native_frame::regs::Space;
+        use rdna::translate::{
+            RSRC2_LOAD_COLLISION_WAVEID as WAVE, RSRC2_LOAD_INTRAWAVE_COLLISION as QUAD,
+            what_if::{self, Verdict},
+        };
+        const RANGE: &str = "site.c46f020341c4.1";
+        let lane = lane();
+        let mut regs = iface_baseline();
+        let ordinary_end = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
+        let ordered_end = rdna::decode_native_program(&[0xbf9e_0000]).unwrap();
+
+        // Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS: low five count bits, one high bit,
+        // and independent collision enables. Native pixel decode refuses WAVE_CNT_EN
+        // and caps the count at 32 from s0. AMD RDNA2 ISA §3.12.2 packs the enabled
+        // slots after one system word, so the greatest possible slot is s34.
+        for wave64 in [false, true] {
+            assert!(regs.set(Space::Ctx, (SPI_PS_IN_CONTROL - 0x28000) / 4, u32::from(!wave64) << 15));
+            for count in 0..64u32 {
+                for loads in [0, WAVE, QUAD, WAVE | QUAD] {
+                    let rsrc2 = (count & 31) << 1 | (count >> 5) << 27 | loads;
+                    assert!(regs.set(Space::Sh, PS_RSRC2, rsrc2));
+                    let spec = lane.pixel_spec_with(&regs, &crate::gpu::offer_modes::Modes::NONE)
+                        .map_err(|reason| reason.detail).unwrap();
+                    assert_eq!((spec.user_base, spec.user_sgprs, spec.wave64), (0, count.min(32) as u16, wave64));
+                    let (wave, quad) = translate::ps_collision_sgprs(&spec);
+                    let first = count.min(32) + 1;
+                    assert_eq!(wave, (loads & WAVE != 0).then_some(first));
+                    assert_eq!(quad, (loads & QUAD != 0).then_some(first + u32::from(wave.is_some())));
+                    for (code, reaches) in [(&ordinary_end, loads != 0), (&ordered_end, true)] {
+                        let mut decisions = 0;
+                        what_if::pops_protocol(code, &spec, |row| {
+                            if row.site.id == RANGE && let Verdict::Native(witness) = row.verdict {
+                                assert_eq!(witness.branch_id(), Some(RANGE));
+                                assert!(witness.passed() && witness.uniform_domain());
+                                decisions += 1;
+                            }
+                        });
+                        assert_eq!(decisions, usize::from(reaches));
+                    }
+                }
+            }
+        }
+
+        assert!(regs.set(Space::Sh, PS_RSRC2, 1 << 7));
+        assert_eq!(lane.pixel_spec_with(&regs, &crate::gpu::offer_modes::Modes::NONE).err().map(|why| why.detail),
+            Some("ps_rsrc_bits"));
+    }
+
     fn vertex(lane: &NativeStages, regs: &Regs) -> Result<Spec, &'static str> {
         lane.vertex_spec(regs, None).map_err(|e| e.detail)
     }

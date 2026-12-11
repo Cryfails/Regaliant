@@ -1073,13 +1073,23 @@ impl Facts {
     /// nowhere else a lookup reads: a saved header holds relocated words (the shared store's `K` hashes them), so
     /// one program recorded by two captures has two ids. A difference in any field read here stays ambiguous.
     fn same_program(&self, other: &Facts) -> bool {
-        self.rsrc1 == other.rsrc1 && self.vgprs == other.vgprs && self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
+        self.rsrc1 == other.rsrc1 && self.same_translation(other)
+    }
+
+    // WhatIf candidates have already been filtered on the RSRC1 fields read by the translator.
+    fn same_translation(&self, other: &Facts) -> bool {
+        self.vgprs == other.vgprs && self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
             && self.bindings == other.bindings && self.modifier == other.modifier
             && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
             && self.layout == other.layout && self.watchdog == other.watchdog
             && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash && self.addresses == other.addresses
     }
 }
+
+// Mesa gfx103 COMPUTE_PGM_RSRC1: VGPRS [5:0], FLOAT_MODE [19:12], DX10_CLAMP [21],
+// IEEE_MODE [23], FP16_OVFL [26]. These are the fields `native_spec` reads through
+// `ComputeRegs::vgprs` and `ComputeRegs::float_mode`. Wave size is already in ComputeId.
+const TRANSLATION_RSRC1_MASK: u32 = 0x3f | (0xff << 12) | (1 << 21) | (1 << 23) | (1 << 26);
 
 /// The lookup names (STAGE2-CONTRACTS section 5, plus one the contract does not have).
 pub(crate) mod lookup {
@@ -1213,19 +1223,25 @@ impl ComputeIndex {
     }
 
     /// WhatIf needs the specialization of this dispatch, even if the ordinary
-    /// consumer would stop at an ambiguous store lookup. The stored RSRC2 and
-    /// local size must both agree before resource facts can select a program.
+    /// consumer would stop at an ambiguous store lookup. Match the translation's
+    /// RSRC1 fields, RSRC2 and local size before considering resource facts.
     /// A GPU-written V# requires addresses. A CPU-known V# can also use them.
     /// The whole-game store may have a compatible one-form image specialization
     /// (for example, Any class). Prefer an exact capture key when it is known.
     pub(crate) fn facts_for_dispatch(
-        &self, id: &ComputeId, header: &DispatchHeader, resources: &WhatIfComputeResources,
+        &self, id: &ComputeId, header: &DispatchHeader, rsrc1: u32, resources: Option<&WhatIfComputeResources>,
     ) -> Result<&Facts, &'static str> {
         let forms = self.by_id.get(id).ok_or(lookup::STORE_MISS)?;
-        let mut candidates = forms.iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).peekable();
-        if candidates.peek().is_none() {
+        let key = rsrc1 & TRANSLATION_RSRC1_MASK;
+        let mut candidates = forms.iter().filter(|f| {
+            f.rsrc2 == header.rsrc2 && f.local_size == header.local && f.rsrc1 & TRANSLATION_RSRC1_MASK == key
+        }).peekable();
+        let Some(first) = candidates.peek().copied() else {
             return Err(lookup::STORE_HEADER_UNMATCHED);
-        }
+        };
+        let Some(resources) = resources else {
+            return if candidates.skip(1).all(|other| first.same_translation(other)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) };
+        };
         let matches = |compatible: bool| candidates.clone().filter(move |f| {
             (!resources.needs_addresses || f.addresses)
                 && resources.specs.len() == f.resources.len()
@@ -1254,7 +1270,7 @@ impl ComputeIndex {
             hits = matches(true);
         }
         let first = hits.next().ok_or(lookup::STORE_SPEC_UNMATCHED)?;
-        if hits.all(|other| first.same_program(other)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) }
+        if hits.all(|other| first.same_translation(other)) { Ok(first) } else { Err(lookup::STORE_SPEC_AMBIGUOUS) }
     }
 
     /// Gives the index the recipe of a stored program: where each of its resources sits in the descriptor set.
@@ -1710,6 +1726,28 @@ mod tests {
         let mut graphics = bytes.clone();
         graphics[..8].copy_from_slice(b"DSA7P004");
         assert!(ComputeProgram::decode(&graphics).is_err());
+    }
+
+    #[test]
+    fn what_if_rsrc1_mask_preserves_exactly_the_compute_translator_fields() {
+        for wave64 in [false, true] {
+            for (shift, width) in [(0, 6), (12, 8), (21, 1), (23, 1), (26, 1)] {
+                for value in 0..1u32 << width {
+                    let field = value << shift;
+                    assert_eq!(field & TRANSLATION_RSRC1_MASK, field);
+                    let raw = field | !TRANSLATION_RSRC1_MASK;
+                    let registers = |rsrc1| ComputeRegs { rsrc1, rsrc2: 0, num_thread: [64, 1, 1] };
+                    let decoded = |rsrc1| (registers(rsrc1).float_mode(), registers(rsrc1).vgprs(wave64));
+                    assert_eq!(decoded(raw), decoded(raw & TRANSLATION_RSRC1_MASK));
+                }
+            }
+            for bit in 0..32 {
+                let base = ComputeRegs { rsrc1: 0, rsrc2: 0, num_thread: [64, 1, 1] };
+                let changed = ComputeRegs { rsrc1: 1 << bit, ..base };
+                let translated = changed.float_mode() != base.float_mode() || changed.vgprs(wave64) != base.vgprs(wave64);
+                assert_eq!(changed.rsrc1 & TRANSLATION_RSRC1_MASK != 0, translated, "bit {bit}");
+            }
+        }
     }
 
     #[test]

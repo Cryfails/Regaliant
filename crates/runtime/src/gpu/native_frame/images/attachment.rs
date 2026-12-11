@@ -51,20 +51,20 @@ fn what_if_completed_store<D: ImageDiagnostics>(
     ledger: &Ledger<D>, cell: (u64, u32, u32), rect: CoverRect, extent: (u32, u32),
     created: bool, incomplete: bool, part: u8, visit: &mut Visit<'_>,
 ) {
-    // unproven_attachment first refuses a pending store. Once the store has
-    // settled, every possible coverage map either covers the requested
-    // rectangle or leaves a gap. Full and empty cover represent these two
-    // classes while keeping the actual cell, area and refusal inputs.
+    // Settling the store changes its completion state. Coverage is an
+    // independent ledger entry and must be retained, including a partial cover.
     let mut settled = Ledger::<super::NoDiag>::default();
     if ledger.refused.contains(&cell) { settled.refused.insert(cell); }
     if ledger.named.contains(&cell.0) { settled.named.insert(cell.0); }
-    visit.assuming("settled_attachment_store_leaves_gap", |visit| {
-        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
-    });
-    settled.cover.insert(cell, cover::Cover::Full);
-    visit.assuming("settled_attachment_store_covers_area", |visit| {
-        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
-    });
+    if let Some(covered) = ledger.cover.get(&cell) {
+        settled.cover.insert(cell, covered.clone());
+    }
+    let reason = if let Some(mut evaluation) = visit.settled_attachment_evaluation() {
+        settled.settled_attachment_contents(&mut evaluation, cell, rect, extent, created, incomplete)
+    } else {
+        settled.unproven_attachment(cell, rect, extent, created, incomplete)
+    };
+    visit.report_settled_attachment(CELL_CONTENTS, part, cell.2, reason);
 }
 
 #[cfg(test)]
@@ -142,7 +142,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
             let cell = (base, 0, layer);
             let ledger = &images.contents.ledger;
             let Some(reason) = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut()) else { continue };
-            if MARK && matches!(reason, hole::READ_BEFORE_WRITE | "color_attachment_store_pending") && let Some(visit) = &mut shadow {
+            if MARK && reason == "color_attachment_store_pending" && let Some(visit) = &mut shadow {
                 what_if_completed_store(ledger, cell, rect, extent, created, e.incomplete, part, visit);
             }
             reason
@@ -248,27 +248,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     fn read_view_contents(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
-        let e = self.active.surfaces.get(&image)?;
-        if e.aspect != vk::ImageAspectFlags::COLOR {
-            let plane = if image == key { crate::gpu::native_frame::images::DsPlane::Depth } else { crate::gpu::native_frame::images::DsPlane::Stencil };
-            return self.contents.ledger.unproven_of_why(image, key, lo, hi, layers, e.holes_for_plane(plane, layers), e.incomplete);
+        let entry = self.active.surfaces.get(&image)?;
+        self.admit_view_contents(&mut rdna::seal::Evaluation::off(), entry, image, key, (lo, hi), layers)
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame::images) fn admit_view_contents<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, entry: &Entry,
+        image: u64, key: u64, levels: (u32, u32), layers: (u32, u32),
+    ) -> Option<(&'static str, u32, bool)> {
+        let result = self.view_contents_predicate(evaluation, entry, image, key, levels, layers);
+        rdna::consume_decision!(P, evaluation, "draw.writer.texture_view.consume", result)
+    }
+
+    #[inline]
+    fn view_contents_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, entry: &Entry,
+        image: u64, key: u64, (lo, hi): (u32, u32), layers: (u32, u32),
+    ) -> Option<(&'static str, u32, bool)> {
+        if entry.aspect != vk::ImageAspectFlags::COLOR {
+            let plane = if image == key { super::DsPlane::Depth } else { super::DsPlane::Stencil };
+            if let Some(blocked) = self.contents.ledger.unproven_of_why(image, key, lo, hi, layers, entry.holes_for_plane(plane, layers), entry.incomplete) {
+                return rdna::decide!(P, evaluation, "draw.writer.texture_view.plane_unproven", Some(blocked));
+            }
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.plane_proven", None);
         }
         let (first, count) = layers;
-        let Some(end) = inside_layers(first, count, e.layers) else {
-            return Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false));
+        let Some(end) = inside_layers(first, count, entry.layers) else {
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.invalid_layers", Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false)));
         };
-        if hi >= e.levels || hi < lo {
-            return Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false));
+        if hi >= entry.levels || hi < lo {
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.invalid_levels", Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false)));
         }
-        (lo..=hi).find_map(|mip| {
-            let extent = ((e.width >> mip).max(1), (e.height >> mip).max(1));
+        for mip in lo..=hi {
+            let extent = ((entry.width >> mip).max(1), (entry.height >> mip).max(1));
             let rect = (0, 0, extent.0, extent.1);
-            (first..end).find_map(|layer| {
-                let k = (image, mip, layer);
-                let created = e.holes().at(mip, layer);
-                self.contents.ledger.unproven_attachment(k, rect, extent, created, e.incomplete)
-                    .map(|why| (why, mip, self.contents.ledger.refused.contains(&k)))
-            })
-        })
+            for layer in first..end {
+                let cell = (image, mip, layer);
+                let created = entry.holes().at(mip, layer);
+                if let Some(why) = self.contents.ledger.unproven_attachment(cell, rect, extent, created, entry.incomplete) {
+                    let refused = self.contents.ledger.refused.contains(&cell);
+                    return rdna::decide!(P, evaluation, "draw.writer.texture_view.color_unproven", Some((why, mip, refused)));
+                }
+            }
+        }
+        rdna::decide!(P, evaluation, "draw.writer.texture_view.color_proven", None)
     }
 }

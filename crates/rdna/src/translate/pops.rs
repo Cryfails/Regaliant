@@ -43,32 +43,37 @@ pub fn refusal(error: &str) -> Option<&'static str> {
 }
 
 pub fn check_delivery(required: u32, pa_sc_shader_control: u32) -> Result<(), &'static str> {
-    check_delivery_evaluated(&mut Evaluation::<Off>::off(), required, pa_sc_shader_control)
+    admit_pops_delivery(&mut crate::seal::Evaluation::off(), required, pa_sc_shader_control)
 }
 
 #[inline]
 pub fn check_delivery_evaluated<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, required: u32, control: u32,
 ) -> Result<(), &'static str> {
-    adopt_delivery(evaluation, required, control)
+    admit_pops_delivery(evaluation, required, control)
 }
 
-#[inline]
-fn adopt_delivery<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, required: u32, control: u32,
+pub fn admit_pops_delivery<P: crate::seal::EvaluationPolicy>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, required: u32, control: u32,
 ) -> Result<(), &'static str> {
-    let result = delivery_decision(evaluation, required, control);
-    crate::consume_decision!(P, evaluation, "pops.delivery.consume", result)
+    let result = check_delivery_with::<P, false>(evaluation, required, control, &mut |_| {});
+    crate::consume_decision!(P, evaluation, "draw.program.pixel_interlock_delivery.consume", result)
 }
 
 #[inline]
-fn delivery_decision<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, required: u32, control: u32,
+fn check_delivery_with<P: crate::seal::EvaluationPolicy, const REPLAY: bool>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, required: u32, control: u32, visit: &mut impl FnMut(Visit),
 ) -> Result<(), &'static str> {
     if required & !control == 0 {
-        crate::decide!(P, evaluation, "pops.delivery.pass", Ok(()))
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, true)) });
+        }
+        crate::decide!(P, evaluation, "draw.program.pixel_interlock_delivery.delivered", Ok(()))
     } else {
-        crate::decide!(P, evaluation, "pops.delivery.fail", Err(INPUT_UNAVAILABLE))
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, false)) });
+        }
+        crate::decide!(P, evaluation, "draw.program.pixel_interlock_delivery.unavailable", Err(INPUT_UNAVAILABLE))
     }
 }
 
@@ -77,7 +82,7 @@ pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: i
         return;
     }
     if let Some(word) = control {
-        visit(Visit::exact(DELIVERY, word, Some(check_delivery(required, word).is_ok()), "-"));
+        let _ = check_delivery_with::<_, true>(&mut crate::seal::Evaluation::off(), required, word, &mut visit);
     }
     if required != WAVE_DELIVERY {
         // Native POPS preparation can only require WAVE_DELIVERY. For an
@@ -93,7 +98,9 @@ pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: i
     // other bits at zero represents both equivalence classes of this test.
     let mut domain = Projection { fields: "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", encodings: 2, applicable_bits: 0, pass_bits: 0 };
     for bit in 0..2 {
-        domain.observe(bit, Some(check_delivery(required, u32::from(bit) << 2).is_ok()));
+        let _ = check_delivery_with::<_, true>(&mut crate::seal::Evaluation::off(), required, u32::from(bit) << 2, &mut |row| {
+            domain.observe(bit, row.verdict.exact_result());
+        });
     }
     visit(Visit { site: DELIVERY, operand: None, verdict: Verdict::Projected(domain) });
 }

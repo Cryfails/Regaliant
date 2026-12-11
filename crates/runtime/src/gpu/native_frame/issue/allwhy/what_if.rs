@@ -91,7 +91,11 @@ impl Policy for On {
     fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &Self::StoreVgprs { state }
 
     fn start(capture: usize) -> Scope {
-        Scope { sealed_capture: Some(capture as u64), ..Scope::default() }
+        Scope {
+            sealed_capture: Some(capture as u64),
+            sealed_run: Some(rdna::seal::Run::Replay { capture: capture as u64 }),
+            ..Scope::default()
+        }
     }
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
@@ -458,6 +462,8 @@ pub(crate) struct Scope {
     pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
     translation_shadows: translation_seal::ShadowReports,
     translation_selections: translation_seal::Selections,
+    sealed_run: Option<rdna::seal::Run>,
+    draw_shadows: rdna::seal::Shadows,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -494,6 +500,35 @@ struct Snapshot {
 }
 
 impl Scope {
+    pub(in crate::gpu::native_frame) fn draw_recording_failure(
+        &mut self, row: rdna::seal::RowKey<'static>, api: &'static str, recording: u64, offer: u64,
+    ) -> Option<rdna::seal::Evaluation<'_, On>> {
+        use rdna::seal::{Evaluation, Input, Occurrence, Provenance};
+        let run = self.sealed_run?;
+        Some(Evaluation::begin(&mut self.sealed, || Input {
+            row,
+            scenario: "failed_replay_recording",
+            class: api,
+            // This identifies a recorder batch. There is no guest command or
+            // shader-program identity in either Vulkan result.
+            occurrence: Occurrence { command: 0, version: recording, generation: 0 },
+            run,
+            provenance: Provenance::Device { offer, observation: api },
+            device_offer: offer,
+            specialization: "replay_recorder_batch",
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seal_fixture() -> Self {
+        Self { sealed_run: Some(rdna::seal::Run::Fixture), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_sealed(&mut self) -> rdna::seal::WitnessBatch {
+        std::mem::take(&mut self.sealed)
+    }
+
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn native_outcomes(
         &self, rule: Rule, part: u8,
@@ -994,6 +1029,7 @@ impl Scope {
         self.translation_shadows.report(text);
         self.shader_probe.report(text);
         self.translation_seal.report(&self.sealed, text);
+        wifdraw::report_sealed_draw(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
@@ -1047,7 +1083,7 @@ impl Scope {
                     records.write_to(text);
                 }
                 if let Some(native) = check.native {
-                    text.push_str(" native_predicate=yes");
+                    text.push_str(" survey_predicate=yes");
                     native.write_branch(text);
                 }
                 if check.compute_native.is_some() {

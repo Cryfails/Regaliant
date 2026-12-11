@@ -49,7 +49,7 @@ pub mod sparse;
 pub mod stagingretire;
 mod target_spec;
 #[cfg(test)]
-pub(in crate::gpu::native_frame) use target_spec::what_if_target_extent_witnesses;
+pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
 mod tsharp;
 mod writer_spans;
 pub(crate) use writer_spans::ImageWrite;
@@ -1671,7 +1671,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.bind_depth(io, regs, false).map(|(surface, _)| surface)
     }
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
-        self.bind_depth_with::<true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
+        self.bind_depth_with::<true, true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
     }
 
     fn refill_watch_begin(&mut self) {
@@ -2170,6 +2170,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let r = self.unproven_view(image, base, lo, hi, layers);
         self.contents.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         r
+    }
+
+    fn unproven_draw_view(
+        &self, base: u64, lo: u32, hi: u32, layers: (u32, u32), reader: u8,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Option<(&'static str, u32, bool)> {
+        let image = self.canon(base);
+        let entry = self.active.surfaces.get(&image)?;
+        let status = if let Some(mut evaluation) = visit.texture_view_evaluation(reader) {
+            self.admit_view_contents(&mut evaluation, entry, image, base, (lo, hi), layers)
+        } else {
+            self.unproven_view(image, base, lo, hi, layers)
+        };
+        self.contents.ledger.log_check(image, base, lo, hi, layers, entry.created_holes, entry.alias_holes.len(), entry.incomplete, status);
+        status
     }
 
     fn held_srgb_image(&self, base: u64, visit: &mut HeldSrgbVisitor<'_>) -> bool {

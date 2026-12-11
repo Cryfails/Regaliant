@@ -730,9 +730,9 @@ fn pops_delivery_consumes_the_native_pass_and_fail_arms() {
         for other_bits in [0, u32::MAX & !(3 << 2)] {
             let control = enables << 2 | other_bits;
             let (class, branch, outcome, expected) = if control & WAVE_DELIVERY != 0 {
-                ("enabled", "pops.delivery.pass", Outcome::Pass, Ok(()))
+                ("enabled", "draw.program.pixel_interlock_delivery.delivered", Outcome::Pass, Ok(()))
             } else {
-                ("disabled", "pops.delivery.fail", Outcome::Fail, Err(INPUT_UNAVAILABLE))
+                ("disabled", "draw.program.pixel_interlock_delivery.unavailable", Outcome::Fail, Err(INPUT_UNAVAILABLE))
             };
             let mut batch = WitnessBatch::default();
             {

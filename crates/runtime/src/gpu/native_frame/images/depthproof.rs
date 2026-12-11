@@ -42,18 +42,32 @@ pub(in crate::gpu::native_frame::images) fn block_bytes(sw_mode: u32) -> Option<
 
 /// A plane base is no address when it is zero or off its swizzle block.
 pub(in crate::gpu::native_frame::images) fn base_ok(base: u64, sw_mode: u32) -> bool {
-    base_ok_with::<false>(base, sw_mode, None)
+    admit_plane_base(&mut rdna::seal::Evaluation::off(), base, sw_mode)
 }
 
 #[inline(always)]
-fn base_ok_with<const MARK: bool>(base: u64, sw_mode: u32, shadow: Option<(DrawRule, u8, &mut Visit<'_>)>) -> bool {
-    let valid = base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0);
-    let id = if MARK { shadow.as_ref().expect("base visit").0.id() } else { "" };
-    ImagePredicate::legacy_branch::<MARK>(id, valid, "usable_base", "absent_or_misaligned_base", |marker| {
-        if let Some((rule, part, visit)) = shadow {
-            visit.image_predicate(rule, part, Some(base), rule.reason(), marker);
-        }
-    })
+fn plane_base_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, sw_mode: u32,
+) -> bool {
+    if base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0) {
+        rdna::decide!(P, evaluation, "draw.plane.base.aligned", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.plane.base.zero_or_unaligned", false)
+    }
+}
+
+#[inline(always)]
+fn admit_plane_base<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, sw_mode: u32,
+) -> bool {
+    let valid = plane_base_predicate(evaluation, base, sw_mode);
+    rdna::consume_decision!(P, evaluation, "draw.plane.base.admission", valid)
+}
+
+fn report_base(rule: DrawRule, part: u8, base: u64, mode: u32, visit: &mut Visit<'_>) -> bool {
+    let valid = base_ok(base, mode);
+    visit.check(rule, part, Outcome::Exact(valid), Some(base));
+    valid
 }
 
 /// Every plane the target binds has a base the address library can lay it on: the depth plane at `t.base` in `t.sw_mode`, the stencil
@@ -80,7 +94,7 @@ pub(super) fn observe_bases<const OBSERVE: bool>(checks: &mut TargetChecks<OBSER
                 if prior && checks.first.is_some() {
                     visit.check(rule, 8, Outcome::Unresolved("earlier_target_predicate_refused"), Some(base));
                 } else if prior && word(lo).is_some() && word(hi).is_some() {
-                    marked = Some(base_ok_with::<true>(base, mode, Some((rule, 8, &mut visit))));
+                    marked = Some(report_base(rule, 8, base, mode, &mut visit));
                 } else {
                     let check = |visit: &mut Visit<'_>| {
                         what_if_base(rule, 8, word(lo), word(hi), word(select).map(|info| (info >> 4) & 31), visit);
@@ -174,9 +188,7 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
     let hi = hi.map(|word| word as u8);
     let base = lo.zip(hi).map(|(lo, hi)| (u64::from(lo) << 8) | (u64::from(hi) << 40));
     if let (Some(base), Some(mode)) = (base, mode) {
-        base_ok_with::<true>(base, mode, Some((rule, part, visit)));
-    } else if let Some(base) = base {
-        visit.check(rule, part, wifdraw::field(None, 32, |mode| base_ok(base, mode)), Some(base));
+        report_base(rule, part, base, mode, visit);
     } else {
         // BASE and BASE_HI reconstruct every address in units of 256 bytes.
         // For each permitted block size the decision depends only on whether
@@ -184,7 +196,13 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
         // Those classes cover both known and missing words; any high bits are
         // multiples of all three block sizes and cannot change the alignment.
         let record = |mode, visit: &mut Visit<'_>| {
-            let units = (block_bytes(mode).unwrap_or(256) >> 8) as u32;
+            let alignment = block_bytes(mode).unwrap_or(256);
+            let units = (alignment >> 8) as u32;
+            let scenario = match alignment {
+                4_096 => "alignment_4k",
+                65_536 => "alignment_64k",
+                _ => "alignment_256_or_deferred",
+            };
             visit.check(rule, part, Outcome::DrawDomain(Domain::PlaneBase { lo, hi, low_mask: units - 1 }), None);
             // The low word is zero, nonzero aligned, or unaligned. A high
             // word can change the result only in the first class. Keep known
@@ -200,17 +218,21 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
                     let class = if base == 0 { "plane_base_zero" } else if low & (units - 1) == 0 {
                         "plane_base_nonzero_aligned"
                     } else { "plane_base_unaligned" };
-                    visit.assuming(class, |visit| {
-                        base_ok_with::<true>(base, mode, Some((rule, part, visit)));
-                    });
+                    let valid = if let Some(mut evaluation) = visit.plane_base_evaluation(rule, part, scenario, class) {
+                        admit_plane_base(&mut evaluation, base, mode)
+                    } else {
+                        base_ok(base, mode)
+                    };
+                    visit.check(rule, part, Outcome::Assumed { pass: valid, proof: class }, Some(base));
                 }
             }
         };
         if let Some(mode) = mode {
             record(mode, visit);
         } else {
-            // Every SW_MODE encoding is in one of these three classes. Modes
-            // whose layout has no block proof are refused by the layout itself.
+            // Bases have 256-byte units, so the 256-byte alignment class and
+            // modes with no block rule give the same base-predicate result.
+            // These classes cover all 32 modes and retain any known base words.
             for (guard, representative) in [
                 ("SW_MODE in 0..=3,12..=15,28..=31", 0),
                 ("SW_MODE in 4..=7,20..=23", 4),
@@ -222,7 +244,7 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
     }
 }
 
-pub(super) fn what_if_planes(regs: &Regs, visit: &mut Visit<'_>) {
+pub(in crate::gpu::native_frame::images) fn what_if_planes(regs: &Regs, visit: &mut Visit<'_>) {
     let word = |addr| target_word(regs, addr);
     for (rule, select, format_mask, lo, hi, guard) in [
         (DEPTH_BASE, 0x28040, 3, 0x28048, 0x28068, "DB_Z_INFO.FORMAT!=0"),

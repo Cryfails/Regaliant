@@ -537,7 +537,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     pub(super) fn submit_wait(&mut self) -> Result<(), &'static str> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            let (result, predicate) = self.rec.submit_wait_observed();
+            let (result, predicate) = self.rec.submit_wait_draw_observed(D::what_if(&mut self.allwhy));
             D::what_if(&mut self.allwhy).cp_native_fence(result, predicate);
             result
         } else {

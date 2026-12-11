@@ -45,7 +45,7 @@ struct FakeDev {
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
-    max_fb: Rc<Cell<u32>>,
+    max_fb: Rc<Cell<(u32, u32)>>,
     /// `DrawDevice::rendering_open`: whether the instance the device began is still open (a live engine ends one from outside the lane).
     open: Rc<Cell<bool>>,
     pixel_interlock: Rc<Cell<bool>>,
@@ -109,7 +109,7 @@ impl DrawDevice for FakeDev {
         self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
     }
     fn max_framebuffer(&self) -> (u32, u32) {
-        (self.max_fb.get(), self.max_fb.get())
+        self.max_fb.get()
     }
     fn caps(&self) -> Capabilities {
         let [list_restart, depth_bias_float, large_points] = self.features.get();
@@ -765,7 +765,7 @@ struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = 
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
-    max_fb: Rc<Cell<u32>>,
+    max_fb: Rc<Cell<(u32, u32)>>,
     /// `DrawDevice::rendering_open`, `DrawDevice::draw_start`, and the recorder's batch splits (`Rec::splits`).
     open: Rc<Cell<bool>>,
     start: Rc<Cell<Option<&'static str>>>,
@@ -810,7 +810,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
     let pixel_interlock = Rc::new(Cell::new(false));
     let msaa = Rc::new(Cell::new(None));
     let joins = Rc::new(Cell::new(false));
-    let max_fb = Rc::new(Cell::new(16384u32));
+    let max_fb = Rc::new(Cell::new((16384, 16384)));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     let passes = Rc::new(RefCell::new(Vec::new()));
     Rig {
@@ -891,7 +891,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> Rig<C, P, 
         self.unrun.run_all = run_all;
         let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
         cx.ring = self.ring;
-        let mut scope = allwhy::what_if::Scope::default();
+        let mut scope = allwhy::what_if::Scope::seal_fixture();
         let verdict = self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
         (verdict, at, scope)
     }
@@ -6891,15 +6891,15 @@ fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
 fn an_attachless_area_over_the_device_limit_refuses_by_name() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
-    r.max_fb.set(2048);
+    r.max_fb.set((2048, 2048));
     assert_eq!(r.auto(&attachless_regs()), Verdict::Skip(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
     // At the limit it is drawn (a fresh frame: the refused draw's image is unrun in the first); an area with an attachment is not asked
     // about the limit.
     let mut r = storing_rig(false);
-    r.max_fb.set(3840);
+    r.max_fb.set((3840, 3840));
     assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
     let mut r = storing_rig(true);
-    r.max_fb.set(16);
+    r.max_fb.set((16, 16));
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x2880C, (1 << 12) | (1 << 10));
     assert_eq!(r.auto(&regs), Verdict::Done);
@@ -7775,4 +7775,346 @@ fn what_if_draw_tainted_depth_does_not_publish_overwrite_coverage() {
         assert_eq!(cover.len(), 1);
         assert_eq!(matches!(cover[0].1, Must::Rect { .. }), !tainted);
     }
+}
+
+pub(in crate::gpu::native_frame) fn seal_exact_draw_guards_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    let words = [0; 10];
+    for (opcode, required) in [
+        (op::DRAW_INDEX_AUTO, 2),
+        (op::DRAW_INDEX_2, 5),
+        (op::DRAW_INDEX_OFFSET_2, 4),
+        (op::DRAW_INDEX_INDIRECT, 4),
+        (op::DRAW_INDIRECT, 4),
+        (op::DRAW_INDEX_INDIRECT_MULTI, 9),
+        (op::DRAW_INDIRECT_MULTI, 9),
+    ] {
+        for size in 0..=words.len() {
+            let mut evaluation = visit.exact_guard_evaluation("draw.packet.required_words", 0, packet_form(opcode)).unwrap();
+            assert_eq!(admit_draw_packet_payload(&mut evaluation, opcode, &words[..size]), words[..size].get(..required));
+        }
+    }
+
+    for offered in [false, true] {
+        {
+            let mut evaluation = visit.exact_guard_evaluation("draw.indirect.count_feature", u64::from(offered), None).unwrap();
+            assert_eq!(admit_indirect_count_feature(&mut evaluation, offered), offered);
+        }
+        {
+            let mut evaluation = visit.exact_guard_evaluation("draw.indirect.first_instance_offer", u64::from(offered), None).unwrap();
+            assert_eq!(admit_indirect_instance_feature(&mut evaluation, offered), offered);
+        }
+        for per_sample in [false, true] {
+            let caps = Capabilities { sample_rate_shading: offered, ..Default::default() };
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_shading_offer", u64::from(offered), None).unwrap();
+            assert_eq!(super::super::msaa::admit_sample_shading(&mut evaluation, per_sample, caps).is_ok(), !per_sample || offered);
+        }
+    }
+
+    let limits = (37, 53);
+    for (extent, fits) in [((37, 53), true), ((38, 53), false), ((37, 54), false), ((38, 54), false)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.attachless_extent", 37_u64 << 32 | 53, None).unwrap();
+        assert_eq!(admit_attachless_extent(&mut evaluation, extent, limits), fits);
+    }
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let mut emit = state(&regs, 1).unwrap();
+    for (area, empty) in [(vk::Extent2D { width: 1, height: 1 }, false),
+                          (vk::Extent2D { width: 0, height: 1 }, true),
+                          (vk::Extent2D { width: 1, height: 0 }, true)] {
+        emit.scissor.extent = area;
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.scissors", 0, None).unwrap();
+        assert_eq!(admit_scissor_route(&mut evaluation, &emit), empty);
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_draw_recording_guards_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for (jobs, fit) in [(0, true), (resolve::MAX_JOBS, true), (resolve::MAX_JOBS + 1, false)] {
+        let mut eval = visit.exact_guard_evaluation("draw.program.resolver_capacity", 0, None).unwrap();
+        assert_eq!(admit_resolver_jobs(&mut eval, jobs), fit);
+    }
+    for ring in [0, 4096] {
+        let mut eval = visit.exact_guard_evaluation("draw.program.resolver_available", 0, None).unwrap();
+        assert_eq!(admit_resolver_ring(&mut eval, ring), ring != 0);
+    }
+    let mut program = program(Vec::new(), true);
+    for interlock in [false, true] {
+        Arc::get_mut(&mut program).unwrap().ps_pops_interlock = interlock;
+        for form in [targets::PopsForm::Off, targets::PopsForm::Interlock] {
+            let mut eval = visit.exact_guard_evaluation("draw.program.pixel_interlock_declaration", 0, None).unwrap();
+            assert_eq!(admit_pops_declaration(&mut eval, &program, form), interlock == (form == targets::PopsForm::Interlock));
+        }
+    }
+    for range_free in [false, true] {
+        for (range, expected) in [(None, true), (Some([0.0, 1.0]), true), (Some([-0.5, 0.5]), false),
+            (Some([0.5, 1.5]), false), (Some([0.0, f32::NAN]), false), (Some([f32::NEG_INFINITY, f32::INFINITY]), false)] {
+            let mut eval = visit.exact_guard_evaluation("draw.state.clamp_range", 0, None).unwrap();
+            assert_eq!(admit_clamp_range(&mut eval, range_free, range.map(|r| r.map(f32::to_bits))), range_free || expected);
+        }
+    }
+    for enabled in [false, true] {
+        for disabled in [false, true] {
+            let mut eval = visit.exact_guard_evaluation("draw.state.logic_mixed_slots", 0, None).unwrap();
+            assert_eq!(admit_logic_slots(&mut eval, enabled, disabled), !(enabled && disabled));
+        }
+        for slot in LOGIC_BLEND_SLOTS {
+            let mut eval = visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(slot)).unwrap();
+            assert_eq!(admit_logic_blend(&mut eval, enabled), !enabled);
+        }
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+
+    for (w0, w1, valid) in [(0, 0, true), (u32::MAX, u32::MAX, true),
+        (0x8000_8000, 0x8000_8000, true), (1, 0, false), (1 << 16, 0, false), (0, 1, false), (0, 1 << 16, false)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_mask", 0, None).unwrap();
+        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1).is_ok(), valid);
+    }
+    let valid_dither = 0x18700;
+    for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
+        (1, Err(ds::refusal::ALPHA_TO_MASK_DITHER)), ((valid_dither ^ 0x100) | 1, Err(ds::refusal::ALPHA_TO_MASK_DITHER))] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None).unwrap();
+        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word), expected);
+    }
+    for word in [0, 0x100, 0x80, u32::MAX] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.shader_control", 0, None).unwrap();
+        assert_eq!(ds::admit_shader_control(&mut evaluation, word).is_ok(), word & 0x80 == 0);
+    }
+    for active in [false, true] {
+        for (lo, hi) in [(0.0, 1.0), (-1.0, 2.0), (f32::NEG_INFINITY, f32::INFINITY), (f32::NAN, 1.0), (0.0, -f32::NAN)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.depth_bounds", 0, None).unwrap();
+            let bounds = ds::admit_depth_bounds(&mut evaluation, u32::from(active) << 3, lo.to_bits(), hi.to_bits());
+            assert_eq!(bounds.is_ok(), !active || (!lo.is_nan() && !hi.is_nan()));
+        }
+    }
+    for lines in [false, true] {
+        let class = Some(if lines { "lines" } else { "non_line" });
+        for bits in 0..4 {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.line_mode", 0, class).unwrap();
+            let expected = if lines {
+                [Ok(vk::LineRasterizationModeEXT::DEFAULT), Ok(vk::LineRasterizationModeEXT::RECTANGULAR),
+                 Ok(vk::LineRasterizationModeEXT::BRESENHAM), Err(ds::refusal::LINE_MODE_COMBINED)][bits]
+            } else { Ok(vk::LineRasterizationModeEXT::DEFAULT) };
+            assert_eq!(ds::admit_line_mode(&mut evaluation, (bits as u32) << 11, lines), expected);
+        }
+        for width in [0, 1, 8, 0xffff, 0xffff_0000] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.line_width", 0, class).unwrap();
+            assert_eq!(ds::admit_line_width(&mut evaluation, width, lines).is_ok(), !lines || width & 0xffff != 0);
+        }
+    }
+    for rop3 in 0..256 {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_operation", 0, None).unwrap();
+        let op = ds::admit_logic_op(&mut evaluation, rop3);
+        assert_eq!(op.is_ok(), rop3 >> 4 == rop3 & 15);
+        if rop3 == 0xCC { assert_eq!(op, Ok(None)); }
+    }
+    for class in LOGIC_BLEND_SLOTS {
+        for (format, valid) in [(vk::Format::R8G8B8A8_UNORM, true), (vk::Format::R8_UINT, true),
+            (vk::Format::R8G8B8A8_SRGB, false), (vk::Format::R32_SFLOAT, false)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_format", 0, Some(class)).unwrap();
+            assert_eq!(ds::admit_logic_format(&mut evaluation, format), valid);
+        }
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for mode in 0..2048 {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.polygon", 0, None).unwrap();
+        assert_eq!(ds::admit_polygon_mode(&mut evaluation, mode, false), ds::polygon_mode(mode, false));
+    }
+
+    let whole = 24 << 16;
+    let equal_size = 8 << 16 | 8;
+    for (topology, polygon, out, size, limits, expected) in [
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 0, 0, 1, true),
+        (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL, 0, equal_size, whole, true),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 1 << 16, 1, whole, true),
+        (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL, 0, equal_size, 1, false),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 1, whole, false),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 0, whole, false),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.point_size", 0, None).unwrap();
+        assert_eq!(ds::admit_points(&mut evaluation, topology, polygon, out, size, limits).is_ok(), expected);
+    }
+
+    for edge in [false, true] {
+        for fill in [false, true] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.vertex_outputs", 0, None).unwrap();
+            assert_eq!(ds::admit_vs_out_outputs(&mut evaluation, u32::from(edge) << 17, fill).is_ok(), fill || !edge);
+        }
+    }
+
+    let mut regs = regs_with(0x10d0980000);
+    let depth = Some(vk::Format::D32_SFLOAT);
+    for (word, cull, format, expected) in [(0, 1 << 11, None, true), (0, 3, depth, true), (0, 0, depth, true),
+        (0x1e9, 1 << 11, depth, true), (1 << 9, 1 << 11, depth, false)] {
+        set(&mut regs, 0x28B78, word);
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.depth_bias", 0, None).unwrap();
+        assert_eq!(ds::admit_depth_bias(&mut evaluation, &regs, cull, false, format).is_ok(), expected);
+    }
+
+    let good_view = [10.0f32, 10.0, 10.0, 10.0, 1.0, 0.0].map(f32::to_bits);
+    let bad_scale = [0, good_view[1], good_view[2], good_view[3], good_view[4], good_view[5]];
+    let too_deep = [good_view[0], good_view[1], good_view[2], good_view[3], 2.0f32.to_bits(), 0];
+    for (n, _) in VIEWPORT_CLASSES.iter().enumerate() {
+        for (vte, view, free, negative_one, accepted) in [
+            (0x3f, good_view, false, false, true),
+            (0x3f, too_deep, true, false, true),
+            (0x3f, good_view, true, true, true),
+            (0x3e, good_view, false, false, false),
+            (0x13f, good_view, false, false, false),
+            (0x3f, bad_scale, false, false, false),
+            (0x3f, too_deep, false, false, false),
+        ] {
+            assert_eq!(state_viewport::<true>(vte, view, free, negative_one, n, Some(&mut visit)).is_ok(), accepted);
+        }
+    }
+
+    let z = [0, 1.0f32.to_bits()];
+    for (clip, override_word, min, max, accepted) in [
+        (0, 0, z[0], z[1], true), (3 << 26, 0, z[0], z[1], true),
+        (1 << 26, 0, z[0], z[1], false), (1 << 16, 0, z[0], z[1], false),
+        (1, 0, z[0], z[1], false), (1 << 18, 0, z[0], z[1], false),
+        (3 << 26, 1 << 16, z[0], z[1], false), (3 << 26, 0, z[1], z[0], false),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.clip_volume", 0, None).unwrap();
+        assert_eq!(ds::admit_clip_volume(&mut evaluation, clip, override_word, min, max, z).is_ok(), accepted);
+    }
+
+    for class in VIEWPORT_CLASSES.into_iter().skip(1) {
+        for (clip, min, max, user, accepted) in [
+            (0, z[1], z[0], None, true), (3 << 26, z[0], z[1], None, true),
+            (3 << 26, z[0], z[1], Some(z), true), (3 << 26, z[1], z[0], None, false),
+            (3 << 26, z[0], z[1], Some([z[0], z[0]]), false),
+        ] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(class)).unwrap();
+            assert_eq!(ds::admit_viewport_clamp_matches(&mut evaluation, clip, min, max, z, user), accepted);
+        }
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_depth_and_draw_state_inputs_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for plane in [reads::Plane::Depth, reads::Plane::Stencil] {
+        survey::depth_writer_partition(&mut visit, DEPTH_BASE, plane, 7, (0, 0, 8, 8));
+    }
+    assert!(depth_plane_load_proved(true, || panic!("already-proved image LOAD never reads overwrite coverage")));
+
+    for prim in 0..64 {
+        for varied in [false, true] {
+            let mut evaluation = if varied {
+                visit.packet_range_evaluation("draw.state.topology", "primitive_encoding")
+            } else {
+                visit.exact_guard_evaluation("draw.state.topology", 0, None)
+            }.unwrap();
+            assert_eq!(admit_draw_topology(&mut evaluation, prim), state_predicate::topology::<false>(prim).value);
+        }
+    }
+
+    use tr::TestsDeclare;
+    let mut program = program(Vec::new(), true);
+    for decl in [TestsDeclare::Nothing, TestsDeclare::EarlyFragmentTests, TestsDeclare::EarlyAndLateFragmentTests] {
+        Arc::get_mut(&mut program).unwrap().ps_tests_declare = decl;
+        for (shader, early) in [(0x10, false), (0x10, true), (0, true), (1 << 12, false)] {
+            let expected = u64::from(decl == TestsDeclare::Nothing)
+                | (u64::from(decl == targets::tests_declare_of(shader, true, early)) << 1);
+            assert_eq!(survey::pixel_test_partition(&mut visit, &program, shader, early), expected);
+            for writes in [false, true] {
+                let mut evaluation = visit.exact_guard_evaluation("draw.program.pixel_tests_declaration", u64::from(early), None).unwrap();
+                assert_eq!(admit_tests_declaration(&mut evaluation, &program, shader, writes, early),
+                           expected & (1 << u32::from(writes)) != 0);
+            }
+        }
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+
+    for (mode, window, out, stream, clips, lines, accepted) in [
+        (0, 0, 0, 0, 0xffff, false, true),
+        (0, 0, 0, 1, 0xffff, false, false),
+        (0, 0, 0, 0, 0xfffe, false, false),
+        (1 << 20, 0, 0, 0, 0xffff, false, false),
+        (1 << 16, 1, 0, 0, 0xffff, false, false),
+        (0, 0, 1 << 20, 0, 0xffff, false, false),
+        (0, 0, 1 << 28, 0, 0xffff, false, false),
+        (0, 0, 1 << 27, 0, 0xffff, true, false),
+        (0, 0, 1 << 27, 0, 0xffff, false, true),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.assembly", 0, None).unwrap();
+        assert_eq!(ds::admit_assembly(&mut evaluation, mode, window, out, stream, clips, lines).is_ok(), accepted);
+    }
+
+    for (dctl, sctl, test, accepted) in [(0, 0, false, true), (0, 0, true, true),
+        (0, 13, true, false), (1 << 7, 13 << 12, true, false), (0, 13 << 12, true, true)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.stencil", 0, None).unwrap();
+        assert_eq!(ds::admit_stencil(&mut evaluation, dctl, sctl, 0x55ff_0000, 0x55ff_0000, test, false).is_ok(), accepted);
+    }
+
+    let regs = regs_with(0x10d0980000);
+    for (field, bits, accepted) in [(0x28A48, targets::ctx(&regs, 0x28A48) | 1, false),
+        (0x28200, 1, false), (0x28BE8, f32::NAN.to_bits(), false),
+        (0x28BE8, 3.0f32.to_bits(), true)] {
+        let mut candidate = regs.clone();
+        set(&mut candidate, field, bits);
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.raster_registers", 0, None).unwrap();
+        assert_eq!(ds::admit_raster_registers_ms(&mut evaluation, &candidate, false, false, false).is_ok(), accepted, "{field:#x}");
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_storage_and_instance_table_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for (invalid, table, offered, accepted) in [
+        (true, 4096, true, false), (false, 4097, true, false),
+        (false, 4096, false, false), (false, 4096, true, true),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.instance_table", 0, None).unwrap();
+        assert_eq!(admit_instance_table(&mut evaluation, invalid, table, || Capabilities {
+            draw_indirect_first_instance: offered, ..Default::default()
+        }).is_ok(), accepted);
+    }
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for rejects in [false, true] {
+        let mut regs = regs_with_depth(0x10d0980000, if rejects { 2 | (1 << 4) } else { 2 | (7 << 4) }, false);
+        let (tgt, _) = targets::decode(&regs, ColorSelect::of(&regs, 1)).unwrap();
+        assert_eq!(targets::tests_can_reject(targets::ctx(&regs, 0x28800), &tgt).any(), rejects);
+        set(&mut regs, targets::DB_SHADER_CONTROL, 0);
+        assert_eq!(survey::pixel_storage_partition(&mut visit, &regs, &tgt, false, false), if rejects { 2 } else { 3 });
+        for (early, order, accepted) in [(true, Some(targets::PsOrder::Late), false),
+            (false, Some(targets::PsOrder::Unseen), !rejects), (false, Some(targets::PsOrder::Late), true)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.program.pixel_storage_order", 0, None).unwrap();
+            assert_eq!(admit_pixel_storage(&mut evaluation, &regs, &tgt, early, order).is_ok(), accepted);
+        }
+    }
+    scope.take_sealed()
 }

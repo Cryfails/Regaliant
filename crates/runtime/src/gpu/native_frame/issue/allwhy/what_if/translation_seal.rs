@@ -708,9 +708,9 @@ mod tests {
         let key = GraphicsKey { vertex: 5, pixel: Some(9), instance_slot: None, key: Some(11), rt: None };
         let mut scope = super::super::Scope::default();
         for (control, branch, class) in [
-            (0, "pops.delivery.fail", "disabled"),
-            (required, "pops.delivery.pass", "enabled"),
-            (required | (1 << 15), "pops.delivery.pass", "enabled"),
+            (0, "draw.program.pixel_interlock_delivery.unavailable", "disabled"),
+            (required, "draw.program.pixel_interlock_delivery.delivered", "enabled"),
+            (required | (1 << 15), "draw.program.pixel_interlock_delivery.delivered", "enabled"),
         ] {
             let result = delivery(&mut scope, at(), &key, shader, required, control);
             assert_eq!(result, translate::pops::check_delivery(required, control));

@@ -449,7 +449,12 @@ pub struct SaveBytes<'a> {
 impl FetchMem for SaveBytes<'_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str> {
         let r = super::compute::GuestRange { base: addr, len: out.len() as u64 };
-        if self.arena.save_hole(r).is_some() || self.arena.gpu_written(r) || (self.unrun)(r) || (self.image_newer)(r) {
+        if self.arena.save_hole(r).is_some() || self.arena.gpu_written(r) {
+            return Err(name::VS_LOAD);
+        }
+        // The overwrite evaluator supplies the ordered writer check. Reach it
+        // only when the saved bytes have survived both preceding gates.
+        if (self.unrun)(r) || (self.image_newer)(r) {
             return Err(name::VS_LOAD);
         }
         self.arena.read(r, out).map_err(|_| name::VS_LOAD)

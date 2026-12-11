@@ -9,6 +9,8 @@
 
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
+use super::super::draw::{self, INERT_STAGE_QUEUE_SUBMIT_ROW, RESOLVE_END_RECORDING_ROW};
+use super::allwhy::what_if::{self, Scope};
 use super::arena::{RangeSet, Written};
 use super::allwhy::writer_log::WriterFence;
 use super::seam::{BufRef, ImageUse, Recorder, Use};
@@ -587,6 +589,8 @@ pub struct VkRecorder<P: PicturePolicy = PicturesOff, F: WriterFence = ()> {
     submitted: bool,
     #[cfg(test)]
     fail_next_cp_wait: bool,
+    #[cfg(test)]
+    draw_recording_fault: Option<(&'static str, vk::Result)>,
     hazards: Hazards,
     images: HashMap<vk::Image, TrackedImage>,
     /// Multisampled depth contents and the sample locations that go with their layout.
@@ -697,6 +701,8 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             Ok(VkRecorder { writer_fence: F::default(), pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
                 #[cfg(test)]
                 picture_wait_error: None,
+                #[cfg(test)]
+                draw_recording_fault: None,
             })
         }
     }
@@ -888,8 +894,20 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
         super::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| self.submit_wait())
     }
 
+    pub(super) fn submit_wait_draw_observed(
+        &mut self, scope: &mut Scope,
+    ) -> (Result<(), &'static str>, super::allwhy::what_if::wifcomp::NativePredicate) {
+        super::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| self.submit_wait_with_draw_seal::<what_if::On>(Some(scope)))
+    }
+
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
+        self.submit_wait_with_draw_seal::<what_if::Off>(None)
+    }
+
+    pub(in crate::gpu::native_frame) fn submit_wait_with_draw_seal<W: what_if::Policy>(
+        &mut self, mut scope: Option<&mut Scope>,
+    ) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
         // The ring's shader writes are visible to the host once this submit's fence is waited for.
@@ -898,10 +916,28 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             g.on_end(self.cmd);
         }
         unsafe {
-            if let Err(e) = c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer")) {
-                crate::error!("native issue: vkEndCommandBuffer: {e}");
+            #[cfg(test)]
+            let injected_end = self.draw_recording_fault("vkEndCommandBuffer");
+            #[cfg(not(test))]
+            let injected_end: Option<vk::Result> = None;
+            let ended = if let Some(error) = injected_end {
+                Err(error)
+            } else {
+                c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer"))
+            };
+            let adopted = if W::ENABLED && ended.is_err()
+                && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
+                    scope.draw_recording_failure(RESOLVE_END_RECORDING_ROW, "vkEndCommandBuffer",
+                        self.recording_epoch, draw_recording_device_offer(c))
+                })
+            {
+                draw::adopt_end_recording_result(&mut evaluation, ended)
+            } else {
+                draw::adopt_end_recording_result(&mut rdna::seal::Evaluation::off(), ended)
+            };
+            if let Err(reason) = adopted {
                 self.writer_fence.finish(false);
-                return Err("vk_end_failed");
+                return Err(reason);
             }
             self.open = false;
             if let Err(e) = c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences")) {
@@ -909,10 +945,28 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 self.writer_fence.finish(false);
                 return Err("vk_submit_failed");
             }
-            if let Err(e) = c.submit_typed(self.cmd, &[], &[], self.fence) {
-                crate::error!("native issue: submit: vkQueueSubmit2: {e}");
+            #[cfg(test)]
+            let injected_submit = self.draw_recording_fault("vkQueueSubmit2");
+            #[cfg(not(test))]
+            let injected_submit: Option<vk::Result> = None;
+            let submitted = if let Some(error) = injected_submit {
+                Err(error)
+            } else {
+                c.submit_typed(self.cmd, &[], &[], self.fence)
+            };
+            let adopted = if W::ENABLED && submitted.is_err()
+                && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
+                    scope.draw_recording_failure(INERT_STAGE_QUEUE_SUBMIT_ROW, "vkQueueSubmit2",
+                        self.recording_epoch, draw_recording_device_offer(c))
+                })
+            {
+                draw::adopt_queue_submit_result(&mut evaluation, submitted, super::super::hostlife::device_lost)
+            } else {
+                draw::adopt_queue_submit_result(&mut rdna::seal::Evaluation::off(), submitted, super::super::hostlife::device_lost)
+            };
+            if let Err(reason) = adopted {
                 self.writer_fence.finish(false);
-                return Err(submit_stop(e, super::super::hostlife::device_lost));
+                return Err(reason);
             }
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
@@ -947,6 +1001,20 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn fail_next_draw_recording(&mut self, api: &'static str, error: vk::Result) {
+        self.draw_recording_fault = Some((api, error));
+    }
+
+    #[cfg(test)]
+    fn draw_recording_fault(&mut self, api: &str) -> Option<vk::Result> {
+        if self.draw_recording_fault.is_some_and(|(name, _)| name == api) {
+            self.draw_recording_fault.take().map(|(_, error)| error)
+        } else {
+            None
+        }
     }
 
     fn staging(&mut self, bytes: u64) -> Result<(vk::Buffer, *mut u8), &'static str> {
@@ -1070,6 +1138,14 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
     pub fn buffer_barriers(&self) -> u64 {
         self.hazards.barriers
     }
+}
+
+fn draw_recording_device_offer(c: &crate::gpu::vk::Ctx) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    c.device_digest.hash(&mut hash);
+    c.queue_family.hash(&mut hash);
+    hash.finish()
 }
 
 impl<P: PicturePolicy, F: WriterFence> Drop for VkRecorder<P, F> {

@@ -167,7 +167,7 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
     Ok(())
 }
 
-pub(super) fn what_if_planes(regs: &Regs, slot: u32, visit: &mut Visit<'_>) {
+pub(in crate::gpu::native_frame::images) fn what_if_planes(regs: &Regs, slot: u32, visit: &mut Visit<'_>) {
     const BASE: DrawRule = DrawRule::new("draw.color.base", TARGET_BASE_UNPROVEN_COLOUR, ADDRLIB);
     const DCC: DrawRule = DrawRule::new("draw.color.dcc_base", TARGET_BASE_UNPROVEN_DCC, REGISTERS);
     let word = |addr| target_word(regs, addr);

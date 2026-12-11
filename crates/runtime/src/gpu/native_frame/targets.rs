@@ -19,6 +19,11 @@ use crate::gpu::offer_modes::Modes;
 use ash::vk;
 
 mod reserved_bits;
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_reserved_bit_fixtures() -> rdna::seal::WitnessBatch {
+    reserved_bits::seal_fixtures()
+}
 mod stencil_export;
 
 pub const MAX_COLOR: usize = 8;
@@ -160,9 +165,27 @@ impl ColorSelect {
         ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), col_format: ctx(regs, 0x28714), mrt_mask }
     }
 
+    #[inline]
+    fn select_slot<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, slot: usize) -> bool {
+        if self.mask(slot) != 0 {
+            rdna::decide!(P, evaluation, "draw.color.slot.selected", true)
+        } else {
+            rdna::decide!(P, evaluation, "draw.color.slot.unselected", false)
+        }
+    }
+
+    #[inline]
+    fn admit_slot<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, slot: usize) -> bool {
+        let selected = self.select_slot(evaluation, slot);
+        rdna::consume_decision!(P, evaluation, "draw.color.slot.admission", selected)
+    }
+
     fn selects<const REPORT: bool>(&self, slot: usize, visit: Option<&mut DrawVisit<'_>>) -> bool {
-        decide::<REPORT>(visit, COLOR_SLOT, slot as u8, self.mask(slot) != 0,
-            None, None, DecisionForm::Selector("selected_color_slot"))
+        let selected = self.admit_slot(&mut rdna::seal::Evaluation::off(), slot);
+        if REPORT && let Some(visit) = visit {
+            visit.check(COLOR_SLOT, slot as u8, DrawOutcome::Selector { taken: selected, route: "selected_color_slot" }, None);
+        }
+        selected
     }
 
     /// The channels slot `i` writes (4 bits), 0: the slot is not drawn to.
@@ -495,21 +518,43 @@ pub(super) fn pops_request(shader: u32) -> Result<PopsRequest, &'static str> {
 
 fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<PopsRequest, &'static str> {
     let ordered = shader & (1 << 16) != 0;
-    if ordered && !pops_samples_supported::<false>((shader >> 20) & 7, None) {
+    if ordered && !admit_pops_samples(&mut rdna::seal::Evaluation::off(), (shader >> 20) & 7) {
         refuse(refusal::POPS_OVERLAP_SAMPLES_RESERVED)?;
     }
-    if !pops_exec_supported::<false>(shader, None) {
+    if !admit_pops_execution(&mut rdna::seal::Evaluation::off(), shader) {
         refuse(refusal::DB_SHADER_ORDER_UNMODELED)?;
     }
     Ok(if ordered { PopsRequest::Required } else { PopsRequest::Off })
 }
 
-fn pops_samples_supported<const REPORT: bool>(log2: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, POPS_SAMPLES, 0, log2 <= 4, Some(u64::from(log2)), None, DecisionForm::Exact)
+#[inline]
+fn pops_samples_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, log2: u32) -> bool {
+    if log2 <= 4 {
+        rdna::decide!(P, evaluation, "draw.pops.samples.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.pops.samples.refuse", false)
+    }
 }
 
-fn pops_exec_supported<const REPORT: bool>(shader: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, POPS_EXEC, 0, shader & (1 << 17) == 0, Some(u64::from(shader)), None, DecisionForm::Exact)
+#[inline]
+fn admit_pops_samples<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, log2: u32) -> bool {
+    let pass = pops_samples_supported(evaluation, log2);
+    rdna::consume_decision!(P, evaluation, "draw.pops.samples.admission", pass)
+}
+
+#[inline]
+fn pops_exec_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32) -> bool {
+    if shader & (1 << 17) == 0 {
+        rdna::decide!(P, evaluation, "draw.pops.execution.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.pops.execution.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_pops_execution<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32) -> bool {
+    let pass = pops_exec_supported(evaluation, shader);
+    rdna::consume_decision!(P, evaluation, "draw.pops.execution.admission", pass)
 }
 
 pub(super) fn observe_pops(shader: u32, resolve: Option<bool>, pixel_interlock: impl FnOnce() -> bool, evidence: &mut super::issue::allwhy::Evidence) {
@@ -536,18 +581,33 @@ impl PopsRequest {
         self.resolve_with::<false>(pixel_interlock, None)
     }
 
-    fn resolve_with<const REPORT: bool>(self, pixel_interlock: impl FnOnce() -> bool, visit: Option<&mut DrawVisit<'_>>) -> Result<PopsForm, &'static str> {
+    pub(super) fn resolve_with<const REPORT: bool>(self, pixel_interlock: impl FnOnce() -> bool, visit: Option<&mut DrawVisit<'_>>) -> Result<PopsForm, &'static str> {
         match self {
             Self::Off => Ok(PopsForm::Off),
             Self::Required => {
-                if decide::<REPORT>(visit, INTERLOCK, 0, pixel_interlock(), None, None, DecisionForm::Exact) {
-                    Ok(PopsForm::Interlock)
-                } else {
-                    Err(refusal::PS_OVERLAP_ORDER_UNOFFERED)
+                let offered = pixel_interlock();
+                if REPORT && let Some(visit) = visit && let Some(mut evaluation) = visit.pops_interlock_evaluation(offered) {
+                    return admit_pops_interlock(&mut evaluation, offered);
                 }
+                admit_pops_interlock(&mut rdna::seal::Evaluation::off(), offered)
             }
         }
     }
+}
+
+#[inline]
+fn pops_interlock<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool) -> Result<PopsForm, &'static str> {
+    if offered {
+        rdna::decide!(P, evaluation, "draw.pops.interlock.offered", Ok(PopsForm::Interlock))
+    } else {
+        rdna::decide!(P, evaluation, "draw.pops.interlock.unavailable", Err(refusal::PS_OVERLAP_ORDER_UNOFFERED))
+    }
+}
+
+#[inline]
+fn admit_pops_interlock<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool) -> Result<PopsForm, &'static str> {
+    let interlock = pops_interlock(evaluation, offered);
+    rdna::consume_decision!(P, evaluation, "draw.pops.interlock.admission", interlock)
 }
 
 pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<PopsForm, &'static str> {
@@ -818,17 +878,7 @@ pub(super) fn cb_mode(regs: &Regs) -> u32 {
 }
 
 pub(super) fn is_cb_resolve_mode(mode: u32) -> bool {
-    resolve_route::<false>(mode, None)
-}
-
-pub(super) fn resolve_route<const REPORT: bool>(mode: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let resolve = mode == CB_MODE_RESOLVE;
-    if REPORT && let Some(visit) = visit {
-        use super::issue::allwhy::what_if::{Rule, wifdraw::Edge};
-        visit.branch_for(Rule::DrawRoute, 0, if resolve { Edge::Pass } else { Edge::Fail },
-            Some(u64::from(mode)), None, DecisionForm::Selector("resolve"));
-    }
-    resolve
+    super::draw::resolve_route::<false>(mode, None)
 }
 
 fn color_extent(attrib2: u32) -> (u32, u32) {
@@ -839,24 +889,6 @@ const RESOLVE_SAMPLES: DrawRule = DrawRule::new("draw.resolve.source_samples", s
 const RESOLVE_EQAA: DrawRule = DrawRule::new("draw.resolve.source_fragments_match", refusal::TARGET_EQAA_UNMODELED, REGISTERS);
 const RESOLVE_SHAPE: DrawRule = DrawRule::new("draw.resolve.pair_form", super::msaa::refusal::RESOLVE_FORM, "AMD radeonsi si_do_CB_resolve; VkRenderingAttachmentInfo");
 
-fn resolve_samples_supported<const REPORT: bool>(fragments: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, RESOLVE_SAMPLES, 0, (1..=3).contains(&fragments),
-        Some(u64::from(fragments)), None, DecisionForm::Exact)
-}
-
-fn resolve_samples_match<const REPORT: bool>(samples: u32, fragments: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, RESOLVE_EQAA, 0, samples == fragments,
-        Some(u64::from(samples << 12 | fragments << 15)), None, DecisionForm::Exact)
-}
-
-fn resolve_single_layer<const REPORT: bool>((first, last): (u32, u32), slot: u8, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, RESOLVE_SHAPE, 5 + slot, first == last, None, None, DecisionForm::Exact)
-}
-
-fn resolve_extent_matches<const REPORT: bool>(source: (u32, u32), dest: (u32, u32), visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, RESOLVE_SHAPE, 7, source == dest, None, None, DecisionForm::Exact)
-}
-
 // si_do_CB_resolve binds no depth or blending, writes all four channels of slot 1,
 // and copies the source. Entries retain their order in the replay report.
 const RESOLVE_CONTROLS: [(u32, u32, u32); 5] = [
@@ -864,10 +896,80 @@ const RESOLVE_CONTROLS: [(u32, u32, u32); 5] = [
     (0x28784, 1 << 30, 0), (CB_COLOR_CONTROL, 0xff0000, 0xcc0000),
 ];
 
-fn resolve_control_matches<const REPORT: bool>(word: u32, part: usize, visit: Option<&mut DrawVisit<'_>>) -> bool {
+#[inline]
+fn resolve_samples_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, fragments: u32) -> bool {
+    if (1..=3).contains(&fragments) {
+        rdna::decide!(P, evaluation, "draw.resolve.samples.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.samples.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_resolve_samples_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, fragments: u32) -> bool {
+    let valid = resolve_samples_supported(evaluation, fragments);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.samples.admission", valid)
+}
+
+#[inline]
+fn resolve_samples_match<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, samples: u32, fragments: u32) -> bool {
+    if samples == fragments {
+        rdna::decide!(P, evaluation, "draw.resolve.fragment_match.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.fragment_match.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_resolve_samples_match<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, samples: u32, fragments: u32) -> bool {
+    let valid = resolve_samples_match(evaluation, samples, fragments);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.fragment_match.admission", valid)
+}
+
+#[inline]
+fn resolve_single_layer<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, (first, last): (u32, u32)) -> bool {
+    if first == last {
+        rdna::decide!(P, evaluation, "draw.resolve.single_layer.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.single_layer.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_resolve_single_layer<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, slices: (u32, u32)) -> bool {
+    let valid = resolve_single_layer(evaluation, slices);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.single_layer.admission", valid)
+}
+
+#[inline]
+fn resolve_extent_matches<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, source: (u32, u32), dest: (u32, u32)) -> bool {
+    if source == dest {
+        rdna::decide!(P, evaluation, "draw.resolve.equal_extent.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.equal_extent.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_resolve_extent_matches<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, source: (u32, u32), dest: (u32, u32)) -> bool {
+    let valid = resolve_extent_matches(evaluation, source, dest);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.equal_extent.admission", valid)
+}
+
+#[inline]
+fn resolve_control_matches<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, part: usize) -> bool {
     let (_, mask, required) = RESOLVE_CONTROLS[part];
-    decide::<REPORT>(visit, RESOLVE_SHAPE, part as u8, word & mask == required,
-        Some(u64::from(word)), None, DecisionForm::Exact)
+    if word & mask == required {
+        rdna::decide!(P, evaluation, "draw.resolve.control.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.control.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_resolve_control_matches<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, part: usize) -> bool {
+    let valid = resolve_control_matches(evaluation, word, part);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.control.admission", valid)
 }
 
 /// Inputs of resolve admission and setup before selecting view and metadata fields. The image
@@ -896,18 +998,18 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     use super::msaa::refusal as mr;
     let a0 = ctx(regs, 0x28C74);
     let (ns, nf) = ((a0 >> 12) & 7, (a0 >> 15) & 3);
-    if !resolve_samples_match::<false>(ns, nf, None) {
+    if !admit_resolve_samples_match(&mut rdna::seal::Evaluation::off(), ns, nf) {
         return Err(refusal::TARGET_EQAA_UNMODELED);
     }
-    if !resolve_samples_supported::<false>(nf, None) {
+    if !admit_resolve_samples_supported(&mut rdna::seal::Evaluation::off(), nf) {
         return Err(mr::RESOLVE_FORM);
     }
     let (Some(source), Some(dest)) = (color_slot(regs, 0, nf)?, color_slot(regs, 1, 0)?) else { return Err(mr::RESOLVE_FORM) };
     if source.format != dest.format
-        || !resolve_extent_matches::<false>((source.width, source.height), (dest.width, dest.height), None)
-        || !resolve_single_layer::<false>(source.slices, 0, None)
-        || !resolve_single_layer::<false>(dest.slices, 1, None)
-        || !RESOLVE_CONTROLS.into_iter().enumerate().all(|(part, (addr, _, _))| resolve_control_matches::<false>(ctx(regs, addr), part, None))
+        || !admit_resolve_extent_matches(&mut rdna::seal::Evaluation::off(), (source.width, source.height), (dest.width, dest.height))
+        || !admit_resolve_single_layer(&mut rdna::seal::Evaluation::off(), source.slices)
+        || !admit_resolve_single_layer(&mut rdna::seal::Evaluation::off(), dest.slices)
+        || !RESOLVE_CONTROLS.into_iter().enumerate().all(|(part, (addr, _, _))| admit_resolve_control_matches(&mut rdna::seal::Evaluation::off(), ctx(regs, addr), part))
     {
         return Err(mr::RESOLVE_FORM);
     }
@@ -920,8 +1022,27 @@ pub(super) fn geometry_mode_supported(mode: u32) -> bool {
 }
 
 #[inline]
+pub(super) fn admit_geometry_color_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    let result = geometry_mode_predicate(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "draw.geometry.cb_mode.consume", result)
+}
+
+#[inline]
+fn geometry_mode_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    if mode <= 1 {
+        rdna::decide!(P, evaluation, "draw.geometry.cb_mode.supported", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.geometry.cb_mode.unsupported", false)
+    }
+}
+
+#[inline]
 pub(super) fn geometry_mode_check<const OBSERVE: bool>(mode: u32) -> super::draw::ProductionCheck<bool> {
-    let supported = mode <= 1;
+    let supported = admit_geometry_color_mode(&mut rdna::seal::Evaluation::off(), mode);
     super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::geometry_mode_check", supported, |supported| {
         if *supported { Ok(()) } else { Err(refusal::CB_MODE_UNSUPPORTED) }
     })
@@ -1246,23 +1367,44 @@ const INTERLOCK: DrawRule = DrawRule::new("draw.pops.interlock_offer", refusal::
 pub(super) fn what_if_pops(regs: &Regs, mode: Option<u32>, offer: impl Fn() -> bool, visit: &mut DrawVisit<'_>) {
     let word = regs.proven_addr(DB_SHADER_CONTROL).then(|| ctx(regs, DB_SHADER_CONTROL));
     if let Some(word) = word {
-        pops_exec_supported::<true>(word, Some(visit));
+        let supported = admit_pops_execution(&mut rdna::seal::Evaluation::off(), word);
+        visit.check(POPS_EXEC, 0, DrawOutcome::Exact(supported), Some(u64::from(word)));
     } else {
-        // EXEC_IF_OVERLAPPED is a single bit. All other bits are irrelevant.
-        visit.check(POPS_EXEC, 0, wifdraw::partition_mask(1 << 17, 0,
-            |word| pops_exec_supported::<false>(word, None)), None);
+        // EXEC_IF_OVERLAPPED is a single bit.
+        let mut probe = |word, class| {
+            if let Some(mut evaluation) = visit.pops_field_evaluation(POPS_EXEC, class) {
+                admit_pops_execution(&mut evaluation, word)
+            } else {
+                admit_pops_execution(&mut rdna::seal::Evaluation::off(), word)
+            }
+        };
+        let supported = probe(0, "exec_bit_clear");
+        let refused = !probe(1 << 17, "exec_bit_set");
+        let outcome = if supported && refused { DrawOutcome::MaskEqual { mask: 1 << 17, expected: 0 } }
+            else { DrawOutcome::Unresolved("pops_execution_partition_disagrees_with_native_predicate") };
+        visit.check(POPS_EXEC, 0, outcome, None);
     }
     let ordered = |visit: &mut DrawVisit<'_>| {
         let samples = word.map(|word| (word >> 20) & 7);
         if let Some(samples) = samples {
-            pops_samples_supported::<true>(samples, Some(visit));
+            let supported = admit_pops_samples(&mut rdna::seal::Evaluation::off(), samples);
+            visit.check(POPS_SAMPLES, 0, DrawOutcome::Exact(supported), Some(u64::from(samples)));
         } else {
-            // Three bits distinguish all eight possible sample-count encodings.
-            visit.check(POPS_SAMPLES, 0, wifdraw::field(None, 8, |samples| pops_samples_supported::<false>(samples, None)), None);
+            let cases = ["samples_0", "samples_1", "samples_2", "samples_3", "samples_4", "samples_5", "samples_6", "samples_7"];
+            let mut pass_bits = 0;
+            for (log2, case) in cases.into_iter().enumerate() {
+                let pass = if let Some(mut evaluation) = visit.pops_field_evaluation(POPS_SAMPLES, case) {
+                    admit_pops_samples(&mut evaluation, log2 as u32)
+                } else {
+                    admit_pops_samples(&mut rdna::seal::Evaluation::off(), log2 as u32)
+                };
+                if pass { pass_bits |= 1 << log2; }
+            }
+            visit.check(POPS_SAMPLES, 0, DrawOutcome::Finite { encodings: 8, pass_bits }, None);
         }
         let device = |visit: &mut DrawVisit<'_>| {
-            // Evaluate under the ordered route even if another POPS field refuses.
-            let _ = PopsRequest::Required.resolve_with::<true>(&offer, Some(visit));
+            let result = PopsRequest::Required.resolve(&offer);
+            visit.result(INTERLOCK, 0, &result, None);
         };
         match mode {
             Some(CB_MODE_RESOLVE) => visit.check(INTERLOCK, 0, DrawOutcome::NotApplicable("cb_resolve"), None),
@@ -1277,6 +1419,22 @@ pub(super) fn what_if_pops(regs: &Regs, mode: Option<u32>, offer: impl Fn() -> b
         }
         None => visit.guarded("PRIMITIVE_ORDERED_PIXEL_SHADER=1", ordered),
     }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_pops_fixtures() -> rdna::seal::WitnessBatch {
+    use super::issue::allwhy::what_if::Scope;
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    what_if_pops(&Regs::unwritten(), Some(CB_MODE_RESOLVE), || unreachable!("resolve has no fragment work"), &mut visit);
+    assert_eq!(PopsRequest::Off.resolve_with::<true>(|| unreachable!("no offer query"), Some(&mut visit)), Ok(PopsForm::Off));
+    for (offered, expected) in [(true, Ok(PopsForm::Interlock)), (false, Err(refusal::PS_OVERLAP_ORDER_UNOFFERED))] {
+        assert_eq!(PopsRequest::Required.resolve_with::<true>(|| offered, Some(&mut visit)), expected);
+    }
+    let batch = scope.take_sealed();
+    assert_eq!(batch.events().count(), 12);
+    batch
 }
 
 const COLOR_SLOT: DrawRule = DrawRule::new("draw.color.slot_selected", "-", REGISTERS);
@@ -1317,9 +1475,21 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
                     let feasible = (0..8).filter(|&case| inputs.iter().enumerate().all(|(bit, input)|
                         input.is_none_or(|v| v == (case & (1 << bit) != 0))
                     )).fold(0u64, |bits, case| bits | (1 << case));
-                    let domain = wifdraw::field_subset(feasible, |case| ColorSelect {
-                        write_masks: case & 1, col_format: (case >> 1) & 1, mrt_mask: (case >> 2) & 1,
-                    }.selects::<false>(0, None));
+                    let mut pass = 0;
+                    for case in 0..8 {
+                        if feasible & (1 << case) == 0 { continue; }
+                        let candidate = ColorSelect {
+                            write_masks: (case & 1) << shift, col_format: ((case >> 1) & 1) << shift,
+                            mrt_mask: ((case >> 2) & 1) << slot,
+                        };
+                        let selected = if let Some(mut evaluation) = visit.attachment_selection_evaluation(COLOR_SLOT, slot as u8, case as u8) {
+                            candidate.admit_slot(&mut evaluation, slot as usize)
+                        } else {
+                            candidate.selects::<false>(slot as usize, None)
+                        };
+                        if selected { pass |= 1 << case; }
+                    }
+                    let domain = DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass });
                     let active = match domain {
                         DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { pass: 0, .. }) => Some(false),
                         DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass }) if pass == feasible => Some(true),
@@ -1362,14 +1532,29 @@ pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSele
             let feasible = (0..32).filter(|&case| inputs.iter().enumerate().all(|(bit, input)|
                 input.is_none_or(|v| v == (case & (1 << bit) != 0))
             )).fold(0u64, |bits, case| bits | (1 << case));
-            let domain = wifdraw::field_subset(feasible, |case| {
+            let mut pass = 0;
+            for case in 0..32 {
+                if feasible & (1 << case) == 0 { continue; }
                 let mut candidate = regs.clone();
                 let has_depth = case & 1 != 0;
-                candidate.write_by_addr(0x28040, u32::from(has_depth));
-                candidate.write_by_addr(0x28044, (case >> 1) & 1);
-                candidate.write_by_addr(0x28800, ((case >> 2) & 3) | ((case >> 1) & 8));
-                uses_depth_attachment::<false>(&candidate, has_depth, &ds_facts_of(&candidate), None)
-            });
+                if !regs.proven_addr(0x28040) {
+                    candidate.write_by_addr(0x28040, u32::from(has_depth));
+                }
+                if !regs.proven_addr(0x28044) {
+                    candidate.write_by_addr(0x28044, (case >> 1) & 1);
+                }
+                if !regs.proven_addr(0x28800) {
+                    candidate.write_by_addr(0x28800, ((case >> 2) & 3) | ((case >> 1) & 8));
+                }
+                let facts = ds_facts_of(&candidate);
+                let selected = if let Some(mut evaluation) = visit.attachment_selection_evaluation(DEPTH_SLOT, 8, case as u8) {
+                    admit_depth_usage(&mut evaluation, &candidate, has_depth, &facts)
+                } else {
+                    uses_depth_attachment::<false>(&candidate, has_depth, &facts, None)
+                };
+                if selected { pass |= 1 << case; }
+            }
+            let domain = DrawOutcome::DrawDomain(wifdraw::Domain::EnumSubset { feasible, pass });
             visit.check(DEPTH_SLOT, 8, domain, None);
         }
         let describe = |visit: &mut DrawVisit<'_>| {
@@ -1410,60 +1595,155 @@ fn what_if_resolve(regs: &Regs, visit: &mut DrawVisit<'_>) {
     let word = |addr| regs.proven_addr(addr).then(|| ctx(regs, addr));
     if let Some(attr) = word(0x28c74) {
         let fragments = (attr >> 15) & 3;
-        resolve_samples_supported::<true>(fragments, Some(visit));
-        resolve_samples_match::<true>((attr >> 12) & 7, fragments, Some(visit));
+        let samples = (attr >> 12) & 7;
+        let supported = admit_resolve_samples_supported(&mut rdna::seal::Evaluation::off(), fragments);
+        let equal = admit_resolve_samples_match(&mut rdna::seal::Evaluation::off(), samples, fragments);
+        visit.check(RESOLVE_SAMPLES, 0, DrawOutcome::Exact(supported), Some(u64::from(fragments)));
+        visit.check(RESOLVE_EQAA, 0, DrawOutcome::Exact(equal), Some(u64::from(attr)));
     } else {
-        // Every sample/fragment pair appears in the finite product of these
-        // unsigned fields, 8 sample encodings by 4 fragment encodings.
-        visit.check(RESOLVE_SAMPLES, 0, wifdraw::field(None, 4, |n| resolve_samples_supported::<false>(n, None)), None);
-        let equality = (0..8).all(|samples| (0..4).all(|fragments|
-            resolve_samples_match::<false>(samples, fragments, None) == (samples == fragments)));
-        let domain = if equality {
+        let mut pass_bits = 0;
+        for (n, class) in ["zero_fragments", "two_fragments", "four_fragments", "eight_fragments"].into_iter().enumerate() {
+            let pass = if let Some(mut evaluation) = visit.resolve_field_evaluation(RESOLVE_SAMPLES, "source_fragments", class) {
+                admit_resolve_samples_supported(&mut evaluation, n as u32)
+            } else {
+                admit_resolve_samples_supported(&mut rdna::seal::Evaluation::off(), n as u32)
+            };
+            if pass { pass_bits |= 1 << n; }
+        }
+        visit.check(RESOLVE_SAMPLES, 0, DrawOutcome::Finite { encodings: 4, pass_bits }, None);
+        let mut unconditional = true;
+        for samples in 0..8 {
+            for fragments in 0..4 {
+                let class = if samples == fragments { "equal" } else { "unequal" };
+                let equal = if let Some(mut evaluation) = visit.resolve_field_evaluation(RESOLVE_EQAA, "sample_and_fragment_counts", class) {
+                    admit_resolve_samples_match(&mut evaluation, samples, fragments)
+                } else {
+                    admit_resolve_samples_match(&mut rdna::seal::Evaluation::off(), samples, fragments)
+                };
+                unconditional &= equal == (samples == fragments);
+            }
+        }
+        let domain = if unconditional {
             DrawOutcome::DrawDomain(wifdraw::Domain::EqualSampleCounts { sample_max: 7, fragment_max: 3 })
         } else {
             DrawOutcome::Unresolved("resolve_sample_partition_does_not_match_predicate")
         };
         visit.check(RESOLVE_EQAA, 0, domain, None);
     }
+
+    let controls = ["z_disabled", "stencil_disabled", "destination_channel_mask", "blend_disabled", "source_copy_operation"];
     for (part, (addr, mask, want)) in RESOLVE_CONTROLS.into_iter().enumerate() {
         if let Some(value) = word(addr) {
-            resolve_control_matches::<true>(value, part, Some(visit));
-        } else {
-            visit.check(RESOLVE_SHAPE, part as u8, wifdraw::partition_mask(mask, want,
-                |word| resolve_control_matches::<false>(word, part, None)), None);
+            let allowed = admit_resolve_control_matches(&mut rdna::seal::Evaluation::off(), value, part);
+            visit.check(RESOLVE_SHAPE, part as u8, DrawOutcome::Exact(allowed), Some(u64::from(value)));
+            continue;
         }
+        // The unmasked register bits cannot affect the control predicate.
+        let mut probe = |value, class| {
+            if let Some(mut evaluation) = visit.resolve_field_evaluation(RESOLVE_SHAPE, controls[part], class) {
+                admit_resolve_control_matches(&mut evaluation, value, part)
+            } else {
+                admit_resolve_control_matches(&mut rdna::seal::Evaluation::off(), value, part)
+            }
+        };
+        let allowed = probe(want, "equal");
+        let refused = !probe(want ^ (1 << mask.trailing_zeros()), "unequal");
+        let outcome = if allowed && refused { DrawOutcome::MaskEqual { mask, expected: want } }
+            else { DrawOutcome::Unresolved("resolve_control_partition_disagrees_with_native_predicate") };
+        visit.check(RESOLVE_SHAPE, part as u8, outcome, None);
     }
-    for slot in [0, 1] {
-        let view = word(0x28c6c + 0x3c * slot);
+    for (slot, scenario) in ["source_layer_span", "destination_layer_span"].into_iter().enumerate() {
+        let view = word(0x28c6c + 0x3c * slot as u32);
         if let Some(view) = view {
-            resolve_single_layer::<true>(super::images::color_view_slices(view), slot as u8, Some(visit));
+            let single = admit_resolve_single_layer(&mut rdna::seal::Evaluation::off(), super::images::color_view_slices(view));
+            visit.check(RESOLVE_SHAPE, 5 + slot as u8, DrawOutcome::Exact(single), None);
         } else {
-            // The two 13-bit endpoints affect the decision only by equality.
-            let domain = wifdraw::field(None, 2, |unequal| resolve_single_layer::<false>((0, unequal), slot as u8, None));
-            visit.check(RESOLVE_SHAPE, 5 + slot as u8, domain, None);
+            let mut pass_bits = 0;
+            for (last, class) in ["equal", "unequal"].into_iter().enumerate() {
+                let single = if let Some(mut evaluation) = visit.resolve_field_evaluation(RESOLVE_SHAPE, scenario, class) {
+                    admit_resolve_single_layer(&mut evaluation, (0, last as u32))
+                } else {
+                    admit_resolve_single_layer(&mut rdna::seal::Evaluation::off(), (0, last as u32))
+                };
+                if single { pass_bits |= 1 << last; }
+            }
+            visit.check(RESOLVE_SHAPE, 5 + slot as u8, DrawOutcome::Finite { encodings: 2, pass_bits }, None);
         }
     }
     let src = word(0x28ec0);
     let dst = word(0x28ec4);
     if let Some((src, dst)) = src.zip(dst) {
-        resolve_extent_matches::<true>(color_extent(src), color_extent(dst), Some(visit));
+        let equal = admit_resolve_extent_matches(&mut rdna::seal::Evaluation::off(), color_extent(src), color_extent(dst));
+        visit.check(RESOLVE_SHAPE, 7, DrawOutcome::Exact(equal), None);
     } else {
         // Preserve an available extent. The absent extent can equal it or
         // differ in at least one coordinate. Each 14-bit extent offers both.
         let extent = src.or(dst).map(color_extent).unwrap_or((1, 1));
         let other = (if extent.0 == 1 { 2 } else { 1 }, extent.1);
-        let domain = wifdraw::field(None, 2, |unequal| {
-            resolve_extent_matches::<false>(extent, if unequal == 0 { extent } else { other }, None)
-        });
-        visit.check(RESOLVE_SHAPE, 7, domain, None);
+        let mut pass_bits = 0;
+        for (index, (dest, class)) in [(extent, "equal"), (other, "unequal")].into_iter().enumerate() {
+            let equal = if let Some(mut evaluation) = visit.resolve_field_evaluation(RESOLVE_SHAPE, "image_extent", class) {
+                admit_resolve_extent_matches(&mut evaluation, extent, dest)
+            } else {
+                admit_resolve_extent_matches(&mut rdna::seal::Evaluation::off(), extent, dest)
+            };
+            if equal { pass_bits |= 1 << index; }
+        }
+        visit.check(RESOLVE_SHAPE, 7, DrawOutcome::Finite { encodings: 2, pass_bits }, None);
     }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_resolve_forms_fixture() -> rdna::seal::WitnessBatch {
+    use super::issue::allwhy::what_if::Scope;
+
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    what_if_resolve(&Regs::unwritten(), &mut DrawVisit { at, scope: &mut scope });
+    let batch = scope.take_sealed();
+    assert_eq!(batch.events().count(), 4 + 8 * 4 + 2 * 8);
+    batch
 }
 
 #[inline]
 fn uses_depth_attachment<const REPORT: bool>(regs: &Regs, has_depth: bool, facts: &DsFacts, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let selected = admit_depth_usage(&mut rdna::seal::Evaluation::off(), regs, has_depth, facts);
+    if REPORT && let Some(visit) = visit {
+        visit.check(DEPTH_SLOT, 8, DrawOutcome::Selector { taken: selected, route: "depth_attachment_used" }, None);
+    }
+    selected
+}
+
+#[inline]
+fn depth_usage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, has_depth: bool, facts: &DsFacts,
+) -> bool {
     let bounds_only = has_depth && ctx(regs, 0x28800) & (1 << 3) != 0;
-    let selects = facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only;
-    decide::<REPORT>(visit, DEPTH_SLOT, 8, selects, None, None, DecisionForm::Selector("depth_attachment_used"))
+    if facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only {
+        rdna::decide!(P, evaluation, "draw.depth.slot.selected", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.depth.slot.unselected", false)
+    }
+}
+
+#[inline]
+fn admit_depth_usage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, has_depth: bool, facts: &DsFacts,
+) -> bool {
+    let selected = depth_usage(evaluation, regs, has_depth, facts);
+    rdna::consume_decision!(P, evaluation, "draw.depth.slot.admission", selected)
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_attachment_selection_fixture() -> rdna::seal::WitnessBatch {
+    use super::issue::allwhy::what_if::Scope;
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let modes = crate::gpu::offer_modes::current();
+    let mut regs = Regs::unwritten();
+    regs.write_by_addr(CB_COLOR_CONTROL, 1 << 4);
+    what_if_targets(&regs, crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO, None, &modes, &mut DrawVisit { at, scope: &mut scope });
+    scope.take_sealed()
 }
 
 /// Inspect just the bound descriptions when another part of draw-state decode refused.

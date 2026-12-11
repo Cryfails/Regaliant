@@ -3944,6 +3944,10 @@ trait DrawArgOps {
     fn nonzero(&mut self, word: Self::Word) -> Result<Self::Flag, Self::Error>;
     fn sum_above(&mut self, first: Self::Word, count: Self::Word, limit: Self::Word) -> Result<Self::Flag, Self::Error>;
     fn both(&mut self, a: Self::Flag, b: Self::Flag) -> Result<Self::Flag, Self::Error>;
+
+    fn finish(&mut self, _field: DrawArgField, failed: Self::Flag) -> Self::Flag {
+        failed
+    }
 }
 
 struct DrawArgDecision<B> {
@@ -3969,10 +3973,10 @@ impl DrawArgWitness {
     pub fn passed(self) -> bool { self.pass }
 }
 
-fn draw_arg_zero<O: DrawArgOps>(ops: &mut O, require_zero: O::Flag, word: O::Word) -> Result<DrawArgDecision<O::Flag>, O::Error> {
+fn draw_arg_zero<O: DrawArgOps>(ops: &mut O, field: DrawArgField, require_zero: O::Flag, word: O::Word) -> Result<DrawArgDecision<O::Flag>, O::Error> {
     let nonzero = ops.nonzero(word)?;
     let failed = ops.both(require_zero, nonzero)?;
-    Ok(DrawArgDecision { failed })
+    Ok(DrawArgDecision { failed: ops.finish(field, failed) })
 }
 
 fn draw_arg_index<O: DrawArgOps>(ops: &mut O, indexed: O::Flag, first: O::Word, count: O::Word, limit: O::Word) -> Result<DrawArgDecision<O::Flag>, O::Error> {
@@ -3980,7 +3984,7 @@ fn draw_arg_index<O: DrawArgOps>(ops: &mut O, indexed: O::Flag, first: O::Word, 
     let has_indices = ops.nonzero(count)?;
     let past = ops.both(past, has_indices)?;
     let failed = ops.both(past, indexed)?;
-    Ok(DrawArgDecision { failed })
+    Ok(DrawArgDecision { failed: ops.finish(DrawArgField::IndexEnd, failed) })
 }
 
 struct SpirvDrawArgs<'a> {
@@ -4011,9 +4015,11 @@ impl DrawArgOps for SpirvDrawArgs<'_> {
     }
 }
 
-struct CpuDrawArgs;
+struct CpuDrawArgs<'borrow, 'batch, P: crate::seal::EvaluationPolicy> {
+    evaluation: &'borrow mut crate::seal::Evaluation<'batch, P>,
+}
 
-impl DrawArgOps for CpuDrawArgs {
+impl<P: crate::seal::EvaluationPolicy> DrawArgOps for CpuDrawArgs<'_, '_, P> {
     type Word = u32;
     type Flag = bool;
     type Error = std::convert::Infallible;
@@ -4029,21 +4035,57 @@ impl DrawArgOps for CpuDrawArgs {
     fn both(&mut self, a: bool, b: bool) -> Result<bool, Self::Error> {
         Ok(a && b)
     }
+
+    fn finish(&mut self, field: DrawArgField, failed: bool) -> bool {
+        match (field, failed) {
+            (DrawArgField::Vertex, false) => crate::decide!(P, self.evaluation, "draw.indirect.vertex.accepted", false),
+            (DrawArgField::Vertex, true) => crate::decide!(P, self.evaluation, "draw.indirect.vertex.refused", true),
+            (DrawArgField::Instance, false) => crate::decide!(P, self.evaluation, "draw.indirect.instance.accepted", false),
+            (DrawArgField::Instance, true) => crate::decide!(P, self.evaluation, "draw.indirect.instance.refused", true),
+            (DrawArgField::IndexEnd, false) => crate::decide!(P, self.evaluation, "draw.indirect.index_end.accepted", false),
+            (DrawArgField::IndexEnd, true) => crate::decide!(P, self.evaluation, "draw.indirect.index_end.refused", true),
+        }
+    }
+}
+
+fn consume_draw_argument<P: crate::seal::EvaluationPolicy>(evaluation: &mut crate::seal::Evaluation<'_, P>,
+    decision: DrawArgDecision<bool>, field: DrawArgField,
+) -> DrawArgWitness {
+    let failed = consume_draw_argument_failure(evaluation, decision.failed);
+    DrawArgWitness { field, pass: !failed }
+}
+
+fn consume_draw_argument_failure<P: crate::seal::EvaluationPolicy>(evaluation: &mut crate::seal::Evaluation<'_, P>,
+    failed: bool,
+) -> bool {
+    crate::consume_decision!(P, evaluation, "draw.indirect.argument.apply", failed)
+}
+
+pub fn evaluate_draw_arg_word<P: crate::seal::EvaluationPolicy>(evaluation: &mut crate::seal::Evaluation<'_, P>,
+    field: DrawArgField, required: bool, word: u32,
+) -> DrawArgWitness {
+    assert!(matches!(field, DrawArgField::Vertex | DrawArgField::Instance));
+    let decision = draw_arg_zero(&mut CpuDrawArgs { evaluation }, field, required, word).unwrap();
+    consume_draw_argument(evaluation, decision, field)
+}
+
+pub fn evaluate_draw_arg_index<P: crate::seal::EvaluationPolicy>(evaluation: &mut crate::seal::Evaluation<'_, P>,
+    first: u32, count: u32, limit: u32,
+) -> DrawArgWitness {
+    let decision = draw_arg_index(&mut CpuDrawArgs { evaluation }, true, first, count, limit).unwrap();
+    consume_draw_argument(evaluation, decision, DrawArgField::IndexEnd)
 }
 
 pub fn draw_arg_vertex(word: u32) -> DrawArgWitness {
-    let decision = draw_arg_zero(&mut CpuDrawArgs, true, word).unwrap();
-    DrawArgWitness { field: DrawArgField::Vertex, pass: !decision.failed }
+    evaluate_draw_arg_word(&mut crate::seal::Evaluation::off(), DrawArgField::Vertex, true, word)
 }
 
 pub fn draw_arg_instance(required: bool, word: u32) -> DrawArgWitness {
-    let decision = draw_arg_zero(&mut CpuDrawArgs, required, word).unwrap();
-    DrawArgWitness { field: DrawArgField::Instance, pass: !decision.failed }
+    evaluate_draw_arg_word(&mut crate::seal::Evaluation::off(), DrawArgField::Instance, required, word)
 }
 
 pub fn draw_arg_index_end(first: u32, count: u32, limit: u32) -> DrawArgWitness {
-    let decision = draw_arg_index(&mut CpuDrawArgs, true, first, count, limit).unwrap();
-    DrawArgWitness { field: DrawArgField::IndexEnd, pass: !decision.failed }
+    evaluate_draw_arg_index(&mut crate::seal::Evaluation::off(), first, count, limit)
 }
 
 // Keep the CPU replay evaluator and the SPIR-V resolver on the same count
@@ -4061,19 +4103,31 @@ fn draw_argument_ordinal_selected<T, F, E>(ordinal: T, count: T, unsigned_less: 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectedDrawArguments {
     count: u32,
-    entered: bool,
+    branch: DrawArgumentOrdinalBranch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrawArgumentOrdinalBranch {
+    Enter,
+    Exit,
 }
 
 impl SelectedDrawArguments {
     pub fn count(self) -> u32 { self.count }
-    pub fn entered(self) -> bool { self.entered }
+    pub fn branch(self) -> DrawArgumentOrdinalBranch { self.branch }
 }
 
 pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArguments {
     use std::convert::Infallible;
     let count = word.map_or(count, |word| select_draw_argument_count(word, count, |a, b| Ok::<_, Infallible>(a.min(b))).unwrap());
-    let entered = draw_argument_ordinal_selected(0, count, |a, b| Ok::<_, Infallible>(a < b)).unwrap();
-    SelectedDrawArguments { count, entered }
+    let branch = draw_argument_ordinal_selected(0, count, |ordinal, count| {
+        Ok::<_, Infallible>(if ordinal < count {
+            DrawArgumentOrdinalBranch::Enter
+        } else {
+            DrawArgumentOrdinalBranch::Exit
+        })
+    }).unwrap();
+    SelectedDrawArguments { count, branch }
 }
 
 #[test]
@@ -4083,7 +4137,8 @@ fn draw_argument_selection_retains_each_count_boundary() {
             let selected = selected_draw_arguments(count, runtime);
             let want = runtime.map_or(count, |word| word.min(count));
             assert_eq!(selected.count(), want);
-            assert_eq!(selected.entered(), want != 0);
+            let branch = if want == 0 { DrawArgumentOrdinalBranch::Exit } else { DrawArgumentOrdinalBranch::Enter };
+            assert_eq!(selected.branch(), branch);
         }
     }
 }
@@ -4225,8 +4280,8 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
                     let vertex_word = k.b.select(k.u32t, None, is_indexed, w3, w2)?;
                     let inst_word = k.b.select(k.u32t, None, is_indexed, w4, w3)?;
                     let mut predicates = SpirvDrawArgs { kernel: k, zero };
-                    let bad_v = draw_arg_zero(&mut predicates, zero_vertex, vertex_word)?.failed;
-                    let bad_i = draw_arg_zero(&mut predicates, zero_instance, inst_word)?.failed;
+                    let bad_v = draw_arg_zero(&mut predicates, DrawArgField::Vertex, zero_vertex, vertex_word)?.failed;
+                    let bad_i = draw_arg_zero(&mut predicates, DrawArgField::Instance, zero_instance, inst_word)?.failed;
                     let past = draw_arg_index(&mut predicates, is_indexed, w2, w0, index_elems)?.failed;
                     let (c_v, c_i, c_p) = (k.c(CODE_ARGS_VERTEX_WORD), k.c(CODE_ARGS_INSTANCE_WORD), k.c(CODE_ARGS_PAST_INDEX));
                     let code = k.b.select(k.u32t, None, past, c_p, zero)?;

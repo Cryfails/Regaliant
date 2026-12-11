@@ -1417,6 +1417,52 @@ impl SavedRegistry {
         found
     }
 
+    /// A candidate in the replay's held bytes. `sceAgcCreateShader` records CODE
+    /// before rebasing the stage's adjacent PGM_LO/PGM_HI pair. The program can
+    /// start after CODE, so use CODE for placement and the pair for identity.
+    fn held_header_at(v: &impl HeaderView, addr: u64, h: u64) -> Result<Option<StageObject>, &'static str> {
+        use crate::hle::libs::agc::shader::*;
+        if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
+            return Ok(None);
+        }
+        let unread = refusal::SHADER_HEADER_UNREAD;
+        let code = v.rd64(h + CODE).ok_or(unread)?;
+        let size = u64::from(v.rd32(h + SHADER_SIZE).ok_or(unread)?);
+        if code == 0 || code & 255 != 0 || code > addr || code.checked_add((size + 255) & !255) != Some(h) {
+            return Ok(None);
+        }
+        let kind = v.rd8(h + TYPE).ok_or(unread)?;
+        let Some(lo_reg) = program_register(kind) else { return Ok(None) };
+        let regs = v.rd64(h + SH_REGS).ok_or(unread)?;
+        let n = u64::from(v.rd8(h + NUM_SH).ok_or(unread)?);
+        if regs.checked_add(8 * n).is_none() {
+            return Ok(None);
+        }
+        for i in 0..n.saturating_sub(1) {
+            let e = regs + 8 * i;
+            if v.rd32(e).ok_or(unread)? != lo_reg || v.rd32(e + 8).ok_or(unread)? != lo_reg + 1 {
+                continue;
+            }
+            let lo = v.rd32(e + 4).ok_or(unread)?;
+            let hi = v.rd32(e + 12).ok_or(unread)?;
+            let program = (u64::from(lo) << 8) | (u64::from(hi & 0xff) << 40);
+            if program != addr {
+                return Ok(None);
+            }
+            // AGC registers the bytes from the programmed entry to CODE + SHADER_SIZE.
+            if let Err(name) = registered_size((code + size).saturating_sub(program)) {
+                return Ok(Some(StageObject::Hole(name)));
+            }
+            return Ok(Some(StageObject::Found {
+                header: h,
+                kind,
+                instance: instance_of_header(h, kind, &|a| v.rd32(a)),
+                slot_check: instance_slot_with(h, |a, out| v.read(a, out)),
+            }));
+        }
+        Ok(None)
+    }
+
     /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it. That function reads the
     /// header's words from mapped memory; here a word the saved blocks do not hold is a named refusal (`SHADER_HEADER_UNREAD`), never
     /// an absent: the type byte, the SH register array, its count and every register pair up to the program register's.
@@ -1554,9 +1600,27 @@ impl StageObjects for SavedRegistry {
     }
 
     fn inspect_held_header(&self, addr: u64, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
-        Some(match Self::header_after(&read, addr) {
-            Some(header) => Self::decode_stage(&read, addr, header).object,
-            None => StageObject::Absent,
+        // CODE and the programmed entry are both 256-byte aligned. The header's
+        // distance from the entry is the padded remaining size, even when the
+        // whole code allocation is larger. Probe all sizes the registry holds,
+        // including the 1 MiB boundary that registered_size refuses by name.
+        if addr & 255 != 0 || addr >> 48 != 0 {
+            return Some(StageObject::Absent);
+        }
+        let mut unread = None;
+        for k in 1..=HEADER_SEARCH_STEPS {
+            let h = addr + 256 * k;
+            match Self::held_header_at(&read, addr, h) {
+                Ok(Some(object)) => return Some(object),
+                Ok(None) => {}
+                Err(_) => { unread.get_or_insert(h); }
+            }
+        }
+        // Later probes can miss unrelated memory. Recheck the incomplete
+        // candidate so the observer receives its missing byte range.
+        unread.map_or(Some(StageObject::Absent), |h| match Self::held_header_at(&read, addr, h) {
+            Ok(object) => Some(object.unwrap_or(StageObject::Absent)),
+            Err(name) => Some(StageObject::Hole(name)),
         })
     }
 
@@ -1850,13 +1914,16 @@ mod tests {
     /// `regs`, its specials at `specials` (0: none) with the draw modifier `modifier`.
     #[allow(clippy::too_many_arguments)]
     fn put_header(mem: &mut [u8], base: u64, h: u64, kind: u8, program: u64, code_bytes: u32, regs: u64, specials: u64, modifier: u64) {
+        use crate::hle::libs::agc::shader::{CODE, MAGIC, VERSION};
         fn put(mem: &mut [u8], at: usize, bytes: &[u8]) {
             mem[at..at + bytes.len()].copy_from_slice(bytes);
         }
         let (lo_reg, hi_reg) = match kind { 0 => (0x20Cu32, 0x20Du32), 1 => (0x8, 0x9), 3 => (0x148, 0x149), 6 => (0x88, 0x89), 7 => (0x108, 0x109), _ => (0xC8, 0xC9) };
         let at = |a: u64| (a - base) as usize;
-        put(mem, at(h), &crate::hle::libs::agc::shader::MAGIC.to_le_bytes());
-        put(mem, at(h + 4), &crate::hle::libs::agc::shader::VERSION.to_le_bytes());
+        put(mem, at(h), &MAGIC.to_le_bytes());
+        put(mem, at(h + 4), &VERSION.to_le_bytes());
+        let code = h - ((u64::from(code_bytes) + 255) & !255);
+        put(mem, at(h + CODE), &code.to_le_bytes());
         put(mem, at(h + 0x44), &code_bytes.to_le_bytes());
         put(mem, at(h + 0x40), &0x200u32.to_le_bytes());
         put(mem, at(h + 0x58), &0x30u32.to_le_bytes());
@@ -2062,29 +2129,101 @@ mod tests {
     }
 
     #[test]
+    fn replay_header_finds_offset_entries_after_incomplete_and_mismatching_candidates() {
+        use crate::hle::libs::agc::shader::{CODE, NUM_SH, SH_REGS};
+        // Nonzero address bits in PGM_HI and unrelated bits above them.
+        let code = OB | (0xabu64 << 40);
+        let entry = code + 0x100;
+        let h = code + 0x500;
+        let (_, reg) = cut_rig("reg-held-offset", &vec![0; 0x1_0000], vec![(OB, 256)]);
+        for kind in [0, 1, 2, 3, 6, 7] {
+            let mut mem = [0; 0x600];
+            let put = |mem: &mut [u8], at: u64, value: &[u8]| {
+                let at = (at - code) as usize;
+                mem[at..at + value.len()].copy_from_slice(value);
+            };
+            // An incomplete header, a pair naming another entry, and a pair
+            // that names this entry but whose recorded base doesn't fit.
+            put_header(&mut mem, code, code + 0x200, kind, entry, 0x200, code + 0x260, 0, 0);
+            put_header(&mut mem, code, code + 0x300, kind, entry + 0x100, 0x300, code + 0x360, 0, 0);
+            put_header(&mut mem, code, code + 0x400, kind, entry, 0x400, code + 0x460, 0, 0);
+            put(&mut mem, code + 0x400 + CODE, &entry.to_le_bytes());
+            let regs = h + 0x70;
+            put_header(&mut mem, code, h, kind, entry, 0x401, regs, 0, 0);
+            // An unrelated row can precede the adjacent register pair.
+            put(&mut mem, h + SH_REGS, &(regs - 8).to_le_bytes());
+            put(&mut mem, h + NUM_SH, &[3]);
+            put(&mut mem, regs + 12, &0xface_00abu32.to_le_bytes());
+            let read = |at: u64, out: &mut [u8]| {
+                if at == code + 0x26c { return None; }
+                let at = usize::try_from(at.checked_sub(code)?).ok()?;
+                out.copy_from_slice(mem.get(at..at.checked_add(out.len())?)?);
+                Some(())
+            };
+            // This is the predecessor's held lookup predicate and is still
+            // the strict path's lookup predicate.
+            assert!(SavedRegistry::header_after(&read, entry).is_none());
+            assert!(matches!(reg.inspect_held_header(entry, &read),
+                Some(StageObject::Found { header, kind: found, .. }) if header == h && found == kind));
+        }
+    }
+
+    #[test]
+    fn replay_header_does_not_credit_wrong_entry_or_register_pair() {
+        let h = OB + 0x300;
+        let entry = OB + 0x100;
+        let regs = h + 0x60;
+        for (lo, hi_reg, hi) in [
+            ((OB >> 8) as u32, 0xc9u32, 0u32), // wrong low address
+            ((entry >> 8) as u32, 0xc9, 1), // wrong high address
+            ((entry >> 8) as u32, 0xca, 0), // matching values without the high register
+        ] {
+            let mut mem = vec![0; 0x1_0000];
+            put_header(&mut mem, OB, h, 2, entry, 0x201, regs, 0, 0);
+            let values = [lo, hi_reg, hi];
+            for (i, value) in values.into_iter().enumerate() {
+                let at = (regs + 4 - OB) as usize + i * 4;
+                mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let (host, reg) = cut_rig("reg-held-wrong-pair", &mem, vec![(OB, 0x1_0000)]);
+            assert_eq!(reg.inspect_held_header(entry, &|at, out| host.read_for_what_if(at, out).ok()), Some(StageObject::Absent));
+            assert_eq!(reg.object(entry), StageObject::Absent);
+            assert!(host.holes().is_empty());
+        }
+    }
+
+    #[test]
     fn replay_header_checks_every_candidate_up_to_the_registration_limit() {
-        use crate::hle::libs::agc::shader::SHADER_SIZE;
+        use crate::hle::libs::agc::shader::CODE;
         let mem = vec![0; 0x1_0000];
         let (_, reg) = cut_rig("reg-held-header-limit", &mem, vec![(OB, 256)]);
-        let limit = OB + 256 * HEADER_SEARCH_STEPS;
-        for terminal in [false, true] {
+        for (prefix, remaining, want) in [
+            (0, 0, Some(StageObject::Absent)),
+            (0, 1 << 20, Some(StageObject::Hole(refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE))),
+            (0x200, (1 << 20) - 1, None),
+        ] {
+            let entry = OB + prefix;
+            let limit = entry + 256 * HEADER_SEARCH_STEPS;
+            let mut header = [0; 0x100];
+            if remaining != 0 {
+                put_header(&mut header, limit, limit, 2, entry, remaining + prefix as u32, limit + 0x60, 0, 0);
+                assert_eq!(&header[CODE as usize..CODE as usize + 8], &OB.to_le_bytes());
+            }
             let probes = std::cell::Cell::new(0);
-            let result = reg.inspect_held_header(OB, &|addr, out| {
+            let result = reg.inspect_held_header(entry, &|addr, out| {
                 if out.len() == 4 && addr & 255 == 0 {
                     probes.set(probes.get() + 1);
                 }
-                let word = match addr.checked_sub(limit)? {
-                    0 if terminal && addr == limit => HEADER_MAGIC,
-                    4 if terminal => HEADER_VERSION,
-                    SHADER_SIZE if terminal => 1 << 20,
-                    _ => return None,
-                };
-                out.copy_from_slice(&word.to_le_bytes());
+                let at = usize::try_from(addr.checked_sub(limit)?).ok()?;
+                out.copy_from_slice(header.get(at..at.checked_add(out.len())?)?);
                 Some(())
             });
             assert_eq!(probes.get(), HEADER_SEARCH_STEPS);
-            assert_eq!(result, Some(if terminal { StageObject::Hole(refusal::SHADER_HEADER_UNREAD) } else { StageObject::Absent }));
-            assert_eq!(reg.object(OB), StageObject::Absent);
+            assert_eq!(result, want.or(Some(StageObject::Found {
+                header: limit, kind: 2, instance: crate::gpu::native_frame::draw::Instance::Unread,
+                slot_check: Err("header_specials_absent"),
+            })));
+            assert_eq!(reg.object(entry), StageObject::Absent);
         }
     }
 

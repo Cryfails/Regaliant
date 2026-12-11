@@ -324,6 +324,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, diagnostics, pictures);
         world.unrun.run_all = RUN_ALL;
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            D::what_if(&mut world.allwhy).native_seal_capture = Some(frame as u64);
+        }
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }
@@ -334,8 +337,14 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             seam::HoleSink::hole(&mut world.holes, Hole::new(kind.as_str(), *addr));
         }
         let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
+        use allwhy::what_if::Policy as _;
+        let cp_seal = D::WhatIf::cp_seal_frame(&sh.book, frame as u64);
         let seeds = seeds.as_deref().unwrap_or(&[]);
         let ends = walk(&sh, &plan, seeds);
+        if D::WhatIf::ENABLED {
+            let batches = D::WhatIf::finish_cp_seal(cp_seal);
+            D::what_if(&mut sh.world().allwhy).cp_seal_batches = batches;
+        }
         let display = save.meta.display[frame];
         let mut picture = None;
         let mut display_written = false;

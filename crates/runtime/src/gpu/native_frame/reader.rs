@@ -317,6 +317,7 @@ impl Fetched {
 
 pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     diagnostic_packet: D::ReaderPacket,
+    cp_seal: <D::WhatIf as super::issue::allwhy::what_if::Policy>::CpSealQueue,
     pub name: String,
     pub queue: u32,
     pub compute: bool,
@@ -391,6 +392,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
     pub(super) fn with_diagnostics(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Self {
         Self {
             diagnostic_packet: D::ReaderPacket::default(),
+            cp_seal: <D::WhatIf as super::issue::allwhy::what_if::Policy>::cp_seal_queue(&book),
             name: name.to_string(),
             queue,
             compute,
@@ -562,6 +564,28 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     #[inline(always)]
+    pub(super) fn cp_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        use super::issue::allwhy::what_if::Policy as _;
+        use rdna::seal::{Input, Occurrence, Provenance, Run};
+        if !D::WhatIf::ENABLED {
+            return None;
+        }
+        let (at, _, _) = (*D::packet(&mut self.diagnostic_packet))?;
+        D::WhatIf::cp_evaluation(&mut self.cp_seal, |capture| Input {
+            row,
+            scenario: "cp-replay",
+            class: "command_operands",
+            occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
+            run: Run::Replay { capture },
+            provenance: Provenance::Exact { facts: row.prerequisite },
+            device_offer: 0,
+            specialization,
+        })
+    }
+
+    #[inline(always)]
     pub(super) fn observe_dma_check(
         &mut self, check: super::issue::allwhy::what_if::wifcomp::Check, part: u8,
         outcome: super::issue::allwhy::what_if::Outcome, value: Option<u64>,
@@ -599,7 +623,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     pub(super) fn note_dma_range(&mut self, base: u64, len: u64) {
-        let state = self.book.note_block_write(base, len);
+        use super::issue::allwhy::what_if::Policy as _;
+        let state = if D::WhatIf::ENABLED {
+            let book = self.book.clone();
+            match self.cp_evaluation(super::effects::dma_ranges::INSERT, "DMA range booking") {
+                Some(mut evaluation) => book.note_block_write_with(base, len, &mut evaluation),
+                None => book.note_block_write(base, len),
+            }
+        } else {
+            self.book.note_block_write(base, len)
+        };
         if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED
             && let Some((at, _, _)) = *D::packet(&mut self.diagnostic_packet)
             && let Some(hook) = &mut self.hook

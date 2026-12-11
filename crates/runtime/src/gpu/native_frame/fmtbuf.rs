@@ -488,13 +488,31 @@ pub fn view_alignment(l: &Limits, storage: bool, element: u32) -> u64 {
 /// texel index (`FMT_LEAD_SHIFT` of the bind word), so the element it reads is the one at the V#'s own address. 0 for an offset already
 /// aligned. `None`: no whole number of elements reaches an aligned offset inside the buffer.
 pub fn view_lead(l: &Limits, storage: bool, element: u32, offset: u64) -> Option<u64> {
+    view_lead_with(l, storage, element, offset, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+fn view_lead_with<P: rdna::seal::EvaluationPolicy>(
+    l: &Limits, storage: bool, element: u32, offset: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u64> {
+    let lead = decide_view_lead(l, storage, element, offset, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.texel.align.use", lead)
+}
+
+#[inline(always)]
+fn decide_view_lead<P: rdna::seal::EvaluationPolicy>(
+    l: &Limits, storage: bool, element: u32, offset: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Option<u64> {
     let a = view_alignment(l, storage, element);
     if offset % a == 0 {
-        return Some(0);
+        return rdna::decide!(P, evaluation, "wifcomp.texel.align.at_offset", Some(0));
     }
     let bytes = u64::from(element).max(1);
-    // (`a` is a power of two, so the residues of `k * bytes` repeat within `a` steps.)
-    (1..=a).find(|k| k * bytes <= offset && (offset - k * bytes) % a == 0)
+    // Residues of k * bytes modulo a repeat within a steps.
+    if let Some(lead) = (1..=a).find(|k| k * bytes <= offset && (offset - k * bytes) % a == 0) {
+        return rdna::decide!(P, evaluation, "wifcomp.texel.align.prefix", Some(lead));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.texel.align.unreachable", None)
 }
 
 /// Logs once per run which buffer formats of the translator's mapping (`vulkan`, every unified format with a Vulkan format) the card lacks
@@ -692,7 +710,7 @@ pub(super) fn texel_view_with(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64, observe: impl FnOnce(TexelViewChecks),
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    texel_view_observed(l, supports, v, mine, class, storage, stride, len, offset, observe, ())
+    texel_view_observed::<false>(l, supports, v, mine, class, storage, stride, len, offset, observe, (), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -701,14 +719,28 @@ pub(super) fn texel_view_with_watch(
     mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    texel_view_observed(l, supports, v, mine, class, storage, stride, len, offset, |_| {}, watch)
+    texel_view_observed::<false>(l, supports, v, mine, class, storage, stride, len, offset, |_| {}, watch, None)
+}
+
+type NativeTexelTrace<'a> = super::issue::allwhy::what_if::wifcomp::Trace<'a, false, true>;
+
+/// Same binding as texel_view, with exact device and binding observations
+/// admitted only by the caller holding the untainted dispatch context.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn texel_view_sealed(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
+    mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+    trace: &mut NativeTexelTrace<'_>,
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    texel_view_observed::<true>(l, supports, v, mine, class, storage, stride, len, offset, |_| {}, (), Some(trace))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn texel_view_observed(
+fn texel_view_observed<const SEALED: bool>(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
     mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
     observe: impl FnOnce(TexelViewChecks), watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+    mut trace: Option<&mut NativeTexelTrace<'_>>,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
@@ -753,16 +785,35 @@ fn texel_view_observed(
     // these four limits (the view's route is chosen per resource, in the bind word, as the unchecked bit is: no variant of the program).
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
     let class_mismatch = class != NumClass::Any && m.class != class;
-    let unsupported = !supports(m.format, want);
+    let offered = if SEALED && !sw && !class_mismatch
+        && let Some(mut evaluation) = trace.as_deref_mut().and_then(|trace| trace.native_evaluation(TEXEL_FEATURE, "texel buffer format offer"))
+    {
+        texel_offer_with(supports, m.format, want, &mut evaluation)
+    } else {
+        texel_offer_with(supports, m.format, want, &mut rdna::seal::Evaluation::off())
+    };
+    let unsupported = !offered;
     let view_len_elements = len / u64::from(m.bytes).max(1);
     // VUID-VkBufferViewCreateInfo-buffer-02750 and 02751: "offset must be a
     // multiple of the effective alignment requirement" for storage or uniform
     // texel use. view_lead applies the corresponding reported alignment.
-    let lead = view_lead(l, storage, m.bytes, offset);
+    let lead = if SEALED && !sw && !class_mismatch && !unsupported
+        && let Some(mut evaluation) = trace.as_deref_mut().and_then(|trace| trace.native_evaluation(TEXEL_ALIGNMENT, "texel buffer offset"))
+    {
+        view_lead_with(l, storage, m.bytes, offset, &mut evaluation)
+    } else {
+        view_lead(l, storage, m.bytes, offset)
+    };
     // VUID-VkBufferViewCreateInfo-range-00930: the number of texel buffer
     // elements "must be less than or equal to ... maxTexelBufferElements".
     let fits = lead.map(|lead| {
-        view_len_elements.checked_add(lead).is_some_and(|n| n <= u64::from(l.max_texel_elements))
+        if SEALED && !sw && !class_mismatch && !unsupported
+            && let Some(mut evaluation) = trace.as_deref_mut().and_then(|trace| trace.native_evaluation(TEXEL_EXTENT, "texel buffer element count"))
+        {
+            texel_extent_with(view_len_elements, lead, l.max_texel_elements, &mut evaluation)
+        } else {
+            texel_extent_with(view_len_elements, lead, l.max_texel_elements, &mut rdna::seal::Evaluation::off())
+        }
     });
     observe(TexelViewChecks {
         has_format_feature: !unsupported,
@@ -903,6 +954,62 @@ fn texel_view_observed(
     let bind = TexelBind::View { format: m.format, range: bytes };
     Ok((bind, m.class, info))
 }
+
+const fn texel_row(check: &'static str, prerequisite: &'static str) -> rdna::seal::RowKey<'static> {
+    rdna::seal::RowKey { family: "wifcomp", owner: "fmtbuf.rs::texel_view_with", check, part: "0", prerequisite }
+}
+
+const TEXEL_FEATURE: rdna::seal::RowKey<'static> =
+    texel_row("dispatch.device.texel_feature", "texel view format is mapped");
+const TEXEL_ALIGNMENT: rdna::seal::RowKey<'static> =
+    texel_row("dispatch.device.texel_alignment", "texel view format and buffer offset known");
+const TEXEL_EXTENT: rdna::seal::RowKey<'static> =
+    texel_row("dispatch.device.texel_extent", "aligned texel view interval and format known");
+
+#[inline(always)]
+fn texel_offer_with<P: rdna::seal::EvaluationPolicy>(
+    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, format: vk::Format,
+    use_feature: vk::FormatFeatureFlags, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    let result = decide_texel_offer(supports, format, use_feature, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.texel.offer.use", result)
+}
+
+#[inline(always)]
+fn decide_texel_offer<P: rdna::seal::EvaluationPolicy>(
+    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, format: vk::Format,
+    use_feature: vk::FormatFeatureFlags, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    if supports(format, use_feature) {
+        return rdna::decide!(P, evaluation, "wifcomp.texel.offer.available", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.texel.offer.missing", false)
+}
+
+#[inline(always)]
+fn texel_extent_with<P: rdna::seal::EvaluationPolicy>(
+    length: u64, lead: u64, max_elements: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    let result = decide_texel_extent(length, lead, max_elements, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.texel.extent.use", result)
+}
+
+#[inline(always)]
+fn decide_texel_extent<P: rdna::seal::EvaluationPolicy>(
+    length: u64, lead: u64, max_elements: u32, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    let Some(total) = length.checked_add(lead) else {
+        return rdna::decide!(P, evaluation, "wifcomp.texel.extent.overflow", false);
+    };
+    if total <= u64::from(max_elements) {
+        return rdna::decide!(P, evaluation, "wifcomp.texel.extent.fits", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.texel.extent.above_limit", false)
+}
+
+#[cfg(test)]
+#[path = "fixcompa_fmtbuf_witnesses.rs"]
+pub(crate) mod fixcompa_fmtbuf_witnesses;
 
 /// A vertex attribute resource the card's vertex input unit cannot serve, read as a raw buffer by device address (vertex pulling): the
 /// layout field of the format (`fmtplan::raw_word_of`, which every load of the resource must share: one bind word per resource) and the

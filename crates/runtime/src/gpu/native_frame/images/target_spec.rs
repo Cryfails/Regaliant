@@ -34,16 +34,38 @@ const COLOR_BIND_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: COLOR
 const DEPTH_BIND_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: DEPTH_BIND_OWNER,
     check: "draw.target.depth_bind_and_refill", part: "route/occurrence",
     prerequisite: "depth target description, stencil_backing, initial_contents and refill_result" };
-const CONTENTS_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: MATERIALIZE_OWNER,
+pub(super) const CONTENTS_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: MATERIALIZE_OWNER,
     check: "draw.target.initial_contents", part: "route/occurrence",
     prerequisite: "target materialization and view success; reshape_alias, saved_compressed_color, create_or_restore, import_planes, view_creation" };
+/// fixm4gap: the T input of `draw.target.initial_contents`, the one known executed producer of a held target's cells.
+pub(super) const CONTENTS_T_SCENARIO: &str = "ordered_target_contents";
+pub(super) const CONTENTS_T_CLASS: &str = "held_target_cells";
+/// A pending metadata clear gives the target's first contents: no producer is asked.
+pub(super) const CONTENTS_CLEAR_PENDING: &str = "target_contents_clear_pending";
 const BIND_DESCENDANTS: DrawRule = DrawRule::new("draw.target.bind_descendants", "-", TARGET_VK);
 const BIND_DESCENDANTS_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: TARGET_BIND_OWNER,
     check: "draw.target.bind_descendants", part: "route/occurrence",
     prerequisite: "bind_description, held_incarnation, refill_plan, bind_layout, rebind_preflight, bound_plane, resize_preflight, import_layout_resize, import_plane_preflight, creation_extent_offer, create_attempt" };
-const DEVICE_RESULT_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: TARGET_BIND_OWNER,
+pub(super) const DEVICE_RESULT_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: TARGET_BIND_OWNER,
     check: "draw.target.unattempted_device_result", part: "missing input",
     prerequisite: "runtime allocation, memory bind, view, import or refill result unavailable; eligibility checked against the device report" };
+/// fixm4gap: the view-create refusal of a target's device result is reached only when the device runs out of memory.
+/// Vulkan, vkCreateImageView Return Codes: "On failure, this command returns VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS_KHR,
+/// VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY". The engine never sets
+/// VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT, the only use that returns the capture-address code, so
+/// the branch is out of memory alone: the live game's, never a saved replay's. The unit fixture still drives it by an
+/// injected failure; in a replay the row is counted LIVE-ONLY on this one branch and its other branch is witnessed.
+pub(crate) const DEVICE_VIEW_LIVE_ONLY: crate::seal_audit::LiveOnlyBranchProof<'static> = crate::seal_audit::LiveOnlyBranchProof {
+    row: DEVICE_RESULT_ROW,
+    branch: "draw.target.device_view.failed",
+    boundary: rdna::seal::registry::SiteOwner {
+        file: "crates/runtime/src/gpu/native_frame/images/tsharp.rs",
+        function: "device_view_result",
+    },
+    reason: "device_out_of_memory_live_only",
+    reference: "Vulkan vkCreateImageView Return Codes; images/tsharp.rs::device_view_result",
+};
+
 const CLEAR_JOB_ROW: RowKey<'static> = target_descendant(COLOR_BIND_OWNER, "draw.target.color_clear_job");
 const REFILL_RESULT_ROW: RowKey<'static> = target_descendant(COLOR_BIND_OWNER, "draw.target.refill_result");
 const ALIAS_ROW: RowKey<'static> = target_descendant(MATERIALIZE_OWNER, "draw.target.reshape_alias");
@@ -1687,7 +1709,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.description_refused", Err(why)),
         };
-        let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8) {
+        // A colour target's DCC metadata clear is applied after materialization (`color_clear_job_with` below): its pending
+        // fill gives the target's first contents, so the contents question asks no producer under it. WhatIf only.
+        let colour_clear = (WHAT_IF && target.compressed).then(|| dcc_bind(regs, slot, &target));
+        let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
         };
@@ -2184,7 +2209,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Inert setup has its own admission at the completed bind below. It
         // supplies no target selected for rendering and no draw-bind credit.
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
-        let (surface, clear) = match self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8) {
+        let (surface, clear) = match self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8, None) {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.depth_bind.contents_refused", Err(why)),
         };
@@ -2426,7 +2451,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[cfg(test)]
     pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
-        self.target_with_clear::<false>(io, t, made, meta, stencil, false, None, 0).map(|(surface, _)| surface)
+        self.target_with_clear::<false>(io, t, made, meta, stencil, false, None, 0, None).map(|(surface, _)| surface)
     }
 
     #[inline(always)]
@@ -2503,11 +2528,67 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.view(base, key)
     }
 
-    fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    /// The held target image's bound cells (layers `slice..slice + slice_count` of level 0), each with the resident
+    /// subresource of the image's own aspect the executed-write log publishes writes under. Empty when no image is held at
+    /// the base or a cell has no guest span: the target's first contents are then the save's or a new image's, which no
+    /// executed command produced.
+    pub(super) fn target_contents_cells(&self, t: &TargetSpec)
+        -> Vec<(std::ops::Range<u64>, super::super::issue::allwhy::writer_log::ReadVersion)>
+    {
+        use super::super::issue::allwhy::writer_log::{Home, ReadVersion};
+        let Some(e) = self.active.surfaces.get(&t.base) else { return Vec::new() };
+        let first = t.slice;
+        let end = first.saturating_add(t.slice_count).min(e.layers);
+        let mut cells = Vec::with_capacity(end.saturating_sub(first) as usize);
+        for layer in first..end {
+            // The same span rule as an attachment LOAD's cells (`attachment::carried_cover_read`).
+            let span = e.cell_span(0, layer).or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))));
+            let Some((start, stop)) = span else { return Vec::new() };
+            if start >= stop {
+                return Vec::new();
+            }
+            let version = super::writer_spans::resource(e.image, e.aspect, 0, layer, Home::Resident);
+            cells.push((start..stop, ReadVersion::Ordered(version)));
+        }
+        cells
+    }
+
+    /// fixm4gap, `draw.target.initial_contents` T: where the engine picks a target's first contents. A pending
+    /// metadata clear over the target's metadata (the depth target's HTILE, cleared here, or the colour target's DCC,
+    /// cleared by its clear job right after) gives them (a CLEAR reads nothing, so no producer is asked). Otherwise a
+    /// held image's bound cells keep what the last executed command wrote: the command's held executed-write view is
+    /// asked once for their one known producer (the same attribution as an attachment LOAD, `attach_t::attachment_writer`).
+    /// Its named refusal (`writer_ambiguous`, `writer_unrecorded`, `writer_multiple_versions`) or no held cell makes no T
+    /// witness, and the decision is made on its exact input as before. WhatIf replay only: one attribution query over the
+    /// bound cells per target bind; live and strict never reach it.
+    fn target_contents_writer(&self, t: &TargetSpec, meta: Option<&MetaBind>,
+        view: &super::super::issue::allwhy::WriterView,
+    ) -> Result<super::super::issue::allwhy::what_if::wifdraw::attach_t::AttachmentWriter, &'static str> {
+        if meta.is_some_and(|m| {
+            let (lo, hi) = m.void_range();
+            self.refills.meta.find(lo, hi) != metaclear::Found::None
+        }) {
+            return Err(CONTENTS_CLEAR_PENDING);
+        }
+        let cells = self.target_contents_cells(t);
+        if cells.is_empty() {
+            return Err("writer_unrecorded");
+        }
+        super::super::issue::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cells)
+    }
+
+    fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8, colour_clear: Option<MetaBind>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         if WHAT_IF && let Some(visit) = shadow.as_deref_mut() {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());
-            let result = visit.with_target_evaluation(CONTENTS_ROW, "target_materialization", target_slot(part),
-                Provenance::Exact { facts: "the requested target, held image state and real materialization and view results" },
+            let clear = meta.as_ref().or(colour_clear.as_ref());
+            let writer = visit.scope.attachment_writers.as_ref().map(|view| self.target_contents_writer(&t, clear, view));
+            let (scenario, class, provenance, generation) = match writer {
+                Some(Ok(writer)) => (CONTENTS_T_SCENARIO, CONTENTS_T_CLASS, writer.provenance, writer.generation),
+                _ => ("target_materialization", target_slot(part),
+                    Provenance::Exact { facts: "the requested target, held image state and real materialization and view results" },
+                    generation),
+            };
+            let result = visit.with_target_evaluation(CONTENTS_ROW, scenario, class, provenance,
                 generation, 0, (self, io, meta),
                 |evaluation, visit, (images, io, meta)| images.admit_target_contents::<WHAT_IF, _>(
                     evaluation, io, t, made, meta, stencil, defer_clear, Some(visit), part),

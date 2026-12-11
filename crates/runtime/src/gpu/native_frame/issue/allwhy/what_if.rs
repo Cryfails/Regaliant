@@ -756,6 +756,14 @@ impl Scope {
     }
 
     #[cfg(test)]
+    pub(crate) fn last_target_event(&self, row: rdna::seal::RowKey<'static>) -> Option<(&'static str, rdna::seal::Input)> {
+        let (_, batch) = self.target_sealed.iter().find(|(held, _)| *held == row)?;
+        batch.as_ref()?.events().filter(|(_, _, input)| input.row == row)
+            .max_by_key(|(_, sequence, _)| *sequence)
+            .map(|(witness, _, input)| (witness.branch(), input.clone()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_target_sealed(&mut self) -> Vec<rdna::seal::WitnessBatch> {
         let mut batches: Vec<_> = std::mem::take(&mut self.target_sealed).into_iter()
             .map(|(_, batch)| batch.expect("target evaluations complete")).collect();
@@ -1384,7 +1392,9 @@ impl Scope {
         let mut live_only = wifcomp::live_only_proofs(&rows);
         live_only.extend(crate::gpu::native_frame::reader::replay_live_only_proofs());
         let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof()];
-        let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, ..seal_audit::Proofs::default() };
+        let live_only_branches = [crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY];
+        let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, live_only_branches: &live_only_branches,
+            ..seal_audit::Proofs::default() };
         audit.finish(&proofs, text);
     }
 

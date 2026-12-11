@@ -420,6 +420,9 @@ impl<'a> Frame<'a> {
             }
             let covered = self.covered.get(&key);
             let mut open = false;
+            // fixm4gap: the one registered branch a LIVE-ONLY proof names is never witnessed by it; the row is counted LIVE-ONLY.
+            let live_only_branch = super::live_only_branch_of(proofs, key, entries);
+            let mut live_only_open = 0;
             let mut kinds = BTreeSet::new();
             let mut classes = BTreeSet::new();
             let mut missing_classes = BTreeSet::new();
@@ -428,11 +431,11 @@ impl<'a> Frame<'a> {
                 let class = (entry.scenario, entry.kind, entry.class);
                 classes.insert(class);
                 branches_expected += 1;
-                if !covered.is_some_and(|covered| covered.contains(&index))
-                    && !ledger_absent
-                        .get(&key)
-                        .is_some_and(|absent| absent.contains(&index))
-                {
+                let unwitnessed = !covered.is_some_and(|covered| covered.contains(&index))
+                    && !ledger_absent.get(&key).is_some_and(|absent| absent.contains(&index));
+                if unwitnessed && live_only_branch.is_some_and(|proof| proof.branch == entry.binding.branch) {
+                    live_only_open += 1;
+                } else if unwitnessed {
                     open = true;
                     branches_missing += 1;
                     missing_classes.insert(class);
@@ -454,6 +457,13 @@ impl<'a> Frame<'a> {
             classes_expected += classes.len();
             classes_missing += missing_classes.len();
             for kind in row.kinds.split('/').filter(|kind| !kinds.contains(kind)) {
+                if let Some(retired) = InputKind::parse(kind).and_then(|parsed| super::retired::kind_retired(key, parsed))
+                    && !observed.is_some_and(|actual| actual.kinds.contains(kind))
+                {
+                    let _ = writeln!(text, "seal_kind=RETIRED row={} kind={kind} reason={:?} retired_by={:?}",
+                        display_key(key), retired.reason, retired.retired_by);
+                    continue;
+                }
                 open = true;
                 kinds_unregistered += 1;
                 let source =
@@ -474,6 +484,11 @@ impl<'a> Frame<'a> {
             let status = if faulted || open || row.retired {
                 count.gaps += 1;
                 "gap"
+            } else if live_only_open != 0 && let Some(proof) = live_only_branch {
+                count.live_only += 1;
+                let _ = writeln!(text, "seal_branch=LIVE-ONLY row={} branch={} unwitnessed={live_only_open} boundary={:?} reason={:?} proof={}",
+                    display_key(key), proof.branch, proof.boundary, proof.reason, proof.reference);
+                "LIVE-ONLY"
             } else if ledger_absent.contains_key(&key) {
                 count.residual += 1;
                 "absent"

@@ -1067,3 +1067,134 @@ pub(crate) fn target_alias_routes() -> WitnessBatch {
     }
     batch
 }
+
+/// fixm4gap: `draw.target.initial_contents` decided on its T input at the place the engine picks a target's first
+/// contents (`target_with_clear`). A held colour target's bound cell was produced by one executed definite write in the
+/// command's held executed-write view: the ready and reshape-refused branches are decided on that producer. A pending
+/// metadata clear gives the contents and asks no producer; an ambiguous producer and an absent view make no T witness
+/// and change nothing in the native result.
+pub(crate) fn target_contents_writers() -> (Vec<WitnessBatch>, Vec<Input>) {
+    use crate::gpu::native_frame::images::fixm2a2_writers::writer_recorder_for;
+    use crate::gpu::native_frame::issue::allwhy::{WriterView, what_if::wifdraw::attach_t};
+    use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Strength};
+    use crate::gpu::native_frame::issue::seam::Unrun;
+    use super::super::super::target_spec::{CONTENTS_ROW, CONTENTS_T_CLASS, CONTENTS_T_SCENARIO};
+    use rdna::seal::InputKind::{Exact, Tainted};
+
+    let present = OneRun { base: COLOR_META, bytes: vec![0; 0x10000], save_holes: Vec::new() };
+    let mut regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    let target = color_target_spec(&regs, 0).unwrap();
+    let (lo, hi) = dcc_bind(&regs, 0, &target).void_range();
+    let mut rig = Rig::new();
+    let mut entry = color_entry(target);
+    cached_view(&mut entry, target);
+    rig.0.surf_insert(COLOR, entry);
+    let cells = rig.0.target_contents_cells(&target);
+    let [(bytes, ReadVersion::Ordered(resource))] = cells.as_slice() else { panic!("one ordered held cell: {cells:?}") };
+    let range = GuestRange { base: bytes.start, len: bytes.end - bytes.start };
+    let recorder = writer_recorder_for(range, *resource, None);
+    let view = recorder.0.read_view(&Unrun::default()).expect("active WhatIf index");
+    let later = writer_recorder_for(range, *resource, Some(Strength::May));
+    let ambiguous = later.0.read_view(&Unrun::default()).expect("active WhatIf index");
+    let writer = attach_t::attachment_writer(&view, &cells).expect("one known producer");
+    assert_eq!(attach_t::attachment_writer(&ambiguous, &cells).err(), Some("writer_ambiguous"));
+    let expected = Input {
+        row: CONTENTS_ROW, scenario: CONTENTS_T_SCENARIO, class: CONTENTS_T_CLASS,
+        occurrence: Occurrence { command: AT.cmd(), version: AT.seq, generation: writer.generation },
+        run: Run::Fixture, provenance: writer.provenance.clone(), device_offer: 0, specialization: "draw_target",
+    };
+
+    let mut scope = Scope::seal_fixture();
+    let mut bind = |rig: &mut Rig, regs: &Regs, begin, view: Option<&WriterView>, scope: &mut Scope| {
+        scope.attachment_writers = view.cloned();
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &present, rec: &mut rec, holes: &mut holes };
+        let mut visit = Visit { at: AT, scope: &mut *scope };
+        let result = rig.0.bind_color_with::<true>(&mut io, regs, 0, begin, Some(&mut visit)).map(|_| ());
+        drop(visit);
+        scope.attachment_writers = None;
+        let (branch, input) = scope.last_target_event(CONTENTS_ROW).expect("an initial_contents evaluation");
+        (result, (branch, input.provenance.kind(), input))
+    };
+    const READY: &str = "draw.target.initial_contents.ready";
+    const RESHAPE: &str = "draw.target.initial_contents.reshape_refused";
+
+    // A pending metadata clear gives the first contents: no producer is asked, the decision stays on its exact input.
+    rig.0.refills.meta.add(lo, hi, 0);
+    let (result, (branch, kind, _)) = bind(&mut rig, &regs, Some((FULL, 1)), Some(&view), &mut scope);
+    assert_eq!((result, branch, kind), (Ok(()), READY, Exact));
+    rig.0.refills.meta.take(lo, hi);
+    // The held cell keeps what the executed command wrote: decided on its one known producer.
+    let (result, (branch, kind, input)) = bind(&mut rig, &regs, None, Some(&view), &mut scope);
+    assert_eq!((result, branch, kind), (Ok(()), READY, Tainted));
+    assert_eq!(input, expected);
+    // Must change nothing: no view, the same result on the exact input.
+    let (result, (branch, kind, _)) = bind(&mut rig, &regs, None, None, &mut scope);
+    assert_eq!((result, branch, kind), (Ok(()), READY, Exact));
+    // A later MAY write over the cell: the named refusal makes no T witness; the native result is unchanged.
+    let (result, (branch, kind, _)) = bind(&mut rig, &regs, None, Some(&ambiguous), &mut scope);
+    assert_eq!((result, branch, kind), (Ok(()), READY, Exact));
+    // Another shape over the held image this command already bound for writing: refused, on the same producer.
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().bound_writer = Some((rig.0.contents.frame_no, rig.0.contents.ledger.cmd));
+    let mut changed = regs.clone();
+    write(&mut changed, 0x28ec0, ((SIDE - 2) << 14) | (SIDE - 1));
+    let (result, (branch, kind, input)) = bind(&mut rig, &changed, None, Some(&view), &mut scope);
+    assert_eq!((result, branch, kind), (Err(name::SURFACE_ALIAS), RESHAPE, Tainted));
+    assert_eq!(input, expected);
+    let (result, (branch, kind, _)) = bind(&mut rig, &changed, None, None, &mut scope);
+    assert_eq!((result, branch, kind), (Err(name::SURFACE_ALIAS), RESHAPE, Exact));
+    drop(bind);
+    drop((recorder, later));
+    (scope.take_target_sealed(), vec![expected])
+}
+
+#[test]
+fn fixm4gap_target_contents_writers() {
+    let (batches, expected) = target_contents_writers();
+    let tainted: std::collections::BTreeSet<_> = batches.iter().flat_map(|batch| batch.events())
+        .filter(|(_, _, input)| input.provenance.kind() == rdna::seal::InputKind::Tainted)
+        .map(|(witness, _, input)| {
+            assert_eq!(input, &expected[0], "every T witness was decided on the one known producer");
+            witness.branch()
+        }).collect();
+    assert_eq!(tainted.into_iter().collect::<Vec<_>>(),
+        ["draw.target.initial_contents.ready", "draw.target.initial_contents.reshape_refused"]);
+}
+
+/// fixm4gap: the retired kinds of `catalogue/retired.tsv` this module proves. `draw.target.unattempted_device_result`
+/// T: the replay creates every target on the GPU at its bind, so its device result is the bind's own answer.
+pub(crate) fn target_kind_retirements() -> Vec<crate::seal_audit::RetiredKindProof<'static>> {
+    crate::seal_audit::retired::kind_proofs("wifdraw", |test| (test == "device_result_is_the_bind_commands_own_answer")
+        .then_some((|| *std::sync::OnceLock::get_or_init(&DEVICE_ANSWER, device_result_is_the_bind_commands_own_answer)) as fn() -> bool))
+}
+
+static DEVICE_ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Every device-result evaluation the native target creation makes (every colour slot and the depth target, with and
+/// without an injected create, bind or view failure) is the device's own answer at the binding command (`G`, the bind's
+/// occurrence), and both the created and the failed branch are reached. No evaluation is made on an earlier command's
+/// result (`T`), so that kind has no input to register.
+fn device_result_is_the_bind_commands_own_answer() -> bool {
+    use super::super::super::target_spec::DEVICE_RESULT_ROW;
+    let mut branches = std::collections::BTreeSet::new();
+    for (witness, _, input) in target_materialization_routes().iter().flat_map(|batch| batch.events()) {
+        if input.row != DEVICE_RESULT_ROW {
+            continue;
+        }
+        if input.provenance.kind() != rdna::seal::InputKind::Device || input.occurrence.command != AT.cmd() {
+            return false;
+        }
+        branches.insert(witness.branch());
+    }
+    branches.into_iter().collect::<Vec<_>>() == ["draw.target.device_view.created", "draw.target.device_view.failed"]
+}
+
+#[test]
+fn fixm4gap_retired_device_result_kind() {
+    let proofs = target_kind_retirements();
+    assert_eq!(proofs.len(), 1, "one retired kind in retired.tsv");
+    assert_eq!((proofs[0].row, proofs[0].kind), (super::super::super::target_spec::DEVICE_RESULT_ROW, rdna::seal::InputKind::Tainted));
+    assert!((proofs[0].executable)(), "the device result is the bind command's own answer");
+}

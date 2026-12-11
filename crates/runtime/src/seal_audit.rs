@@ -97,6 +97,45 @@ pub(crate) struct LiveOnlyProof<'a> {
     pub reference: &'a str,
 }
 
+/// One registered branch of a live row that only the live game can reach (fixm4gap). Its other branches must be
+/// witnessed. The branch itself never counts as witnessed: the row is counted LIVE-ONLY and the audit names the branch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveOnlyBranchProof<'a> {
+    pub row: RowKey<'a>,
+    pub branch: &'a str,
+    pub boundary: rdna::seal::registry::SiteOwner<'a>,
+    pub reason: &'a str,
+    pub reference: &'a str,
+}
+
+fn valid_live_only_branch<'e>(proof: &LiveOnlyBranchProof<'_>, mut branches: impl Iterator<Item = &'e str>) -> bool {
+    catalogues::known_boundary(proof.boundary)
+        && nonempty(proof.boundary.function)
+        && nonempty(proof.reason)
+        && nonempty(proof.reference)
+        && branches.any(|branch| branch == proof.branch)
+}
+
+/// The one valid LIVE-ONLY branch proof of `key` over its registered entries, for the replay audit. Two proofs of
+/// one row, or a proof of an unregistered branch, give none: the row's open branch stays a gap.
+pub(crate) fn live_only_branch_of<'p>(proofs: &Proofs<'p>, key: RowKey<'_>, entries: &[Entry<'_>]) -> Option<&'p LiveOnlyBranchProof<'p>> {
+    let live_only: &'p [LiveOnlyBranchProof<'p>] = proofs.live_only_branches;
+    let mut matches = live_only.iter().filter(|proof| proof.row == key);
+    let proof = matches.next()?;
+    (matches.next().is_none() && valid_live_only_branch(proof, entries.iter().map(|entry| entry.binding.branch))).then_some(proof)
+}
+
+/// One prescribed input kind of a live row retired through `catalogue/retired.tsv` (its kind section): the row's
+/// other kinds are judged as usual, the retired kind is neither registered nor witnessed. Deleting the line unretires it.
+pub(crate) struct RetiredKindProof<'a> {
+    pub row: RowKey<'a>,
+    pub kind: InputKind,
+    pub reason: &'a str,
+    pub retired_by: &'a str,
+    pub test: &'a str,
+    pub executable: fn() -> bool,
+}
+
 pub(crate) struct RetiredProof<'a> {
     pub row: RowKey<'a>,
     pub replacements: &'a [&'a str],
@@ -119,6 +158,8 @@ pub(crate) struct Proofs<'a> {
     pub absent: &'a [AbsentInputProof<'a>],
     pub live_only: &'a [LiveOnlyProof<'a>],
     pub retired: &'a [RetiredProof<'a>],
+    pub retired_kinds: &'a [RetiredKindProof<'a>],
+    pub live_only_branches: &'a [LiveOnlyBranchProof<'a>],
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +386,8 @@ pub(crate) struct Audit {
     families: BTreeMap<String, Count>,
     gaps: Vec<String>,
     retired: Vec<String>,
+    /// Rows counted LIVE-ONLY on one registered branch, each naming the branch.
+    live_only_branches: Vec<String>,
     expected_branches: usize,
     missing_branches: usize,
     expected_classes: usize,
@@ -363,6 +406,10 @@ impl Audit {
 
     pub(crate) fn missing(&self) -> &[String] {
         &self.gaps
+    }
+
+    pub(crate) fn live_only_branch_rows(&self) -> &[String] {
+        &self.live_only_branches
     }
 
     pub(crate) fn report(&self) -> String {
@@ -393,6 +440,12 @@ impl Audit {
             writeln!(report, "retired rows ({}):", self.retired.len()).unwrap();
         }
         for row in &self.retired {
+            writeln!(report, "{row}").unwrap();
+        }
+        if !self.live_only_branches.is_empty() {
+            writeln!(report, "LIVE-ONLY branches ({}):", self.live_only_branches.len()).unwrap();
+        }
+        for row in &self.live_only_branches {
             writeln!(report, "{row}").unwrap();
         }
         for gap in &self.gaps {
@@ -676,6 +729,7 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         families: BTreeMap::new(),
         gaps: Vec::new(),
         retired: Vec::new(),
+        live_only_branches: Vec::new(),
         expected_branches: 0,
         missing_branches: 0,
         expected_classes: 0,
@@ -739,6 +793,19 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         let mut row_gaps = Vec::new();
         // Obligations closed by a sealed stop over a proved absent operand.
         let mut absent_closed = Vec::new();
+        // fixm4gap: one registered branch a live-only proof names. It is never witnessed by the proof: an
+        // unwitnessed instance of it is set aside here and the row is counted LIVE-ONLY, never witnessed.
+        let live_only_proofs: Vec<_> = proofs.live_only_branches.iter().filter(|proof| proof.row == key).collect();
+        let live_only_branch = match live_only_proofs.as_slice() {
+            [] => None,
+            [proof] if valid_live_only_branch(proof, requirements.iter().map(|want| want.binding.branch)) => Some(*proof),
+            _ => {
+                row_gaps.push(format!("{} | invalid LIVE-ONLY branch proof: one registered branch with a known boundary, reason and reference",
+                    display_key(key)));
+                None
+            }
+        };
+        let mut live_only_open = 0;
         let mut classes = BTreeSet::new();
         let mut missing_classes = BTreeSet::new();
         for want in &requirements {
@@ -746,10 +813,15 @@ pub(crate) fn verify_with_recording_gaps<'a>(
             classes.insert(class);
             let instances = matching_instances(mode, want);
             audit.expected_branches += instances.len().max(1);
+            let live_only = live_only_branch.is_some_and(|proof| proof.branch == want.binding.branch);
             if instances.is_empty() {
-                audit.missing_branches += 1;
-                missing_classes.insert(class);
-                missing_evidence(&mut row_gaps, want, None, None);
+                if live_only {
+                    live_only_open += 1;
+                } else {
+                    audit.missing_branches += 1;
+                    missing_classes.insert(class);
+                    missing_evidence(&mut row_gaps, want, None, None);
+                }
             }
             for instance in instances {
                 let mut nearest = None;
@@ -770,7 +842,9 @@ pub(crate) fn verify_with_recording_gaps<'a>(
                                 false
                             }
                         });
-                if !committed {
+                if !committed && live_only {
+                    live_only_open += 1;
+                } else if !committed {
                     audit.missing_branches += 1;
                     missing_classes.insert(class);
                     missing_evidence(
@@ -784,7 +858,25 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         }
         audit.expected_classes += classes.len();
         audit.missing_classes += missing_classes.len();
-        let unregistered: Vec<_> = row_kinds.difference(&registered_kinds).copied().collect();
+        let mut unregistered: Vec<_> = row_kinds.difference(&registered_kinds).copied().collect();
+        // fixm4gap: a kind retired in `retired.tsv` is not registered and has no witness; its test must pass.
+        for proof in proofs.retired_kinds.iter().filter(|proof| proof.row == key) {
+            let kind_events = row_events.iter().any(|event| event.input.provenance.kind() == proof.kind);
+            if unregistered.contains(&proof.kind) && !kind_events && row_kinds.contains(&proof.kind)
+                && nonempty(proof.reason) && nonempty(proof.retired_by) && nonempty(proof.test) && (proof.executable)()
+            {
+                unregistered.retain(|kind| *kind != proof.kind);
+                audit.retired.push(format!(
+                    "RETIRED-KIND {} | kind={} | reason={} | retired_by={} | test={}",
+                    display_key(key), proof.kind.code(), proof.reason, proof.retired_by, proof.test,
+                ));
+            } else {
+                row_gaps.push(format!(
+                    "{} | invalid kind retirement {}: the kind is registered, witnessed, not prescribed, or its test fails",
+                    display_key(key), proof.kind.code(),
+                ));
+            }
+        }
         audit.unregistered_kinds += unregistered.len();
         for kind in &unregistered {
             row_gaps.push(format!(
@@ -841,6 +933,12 @@ pub(crate) fn verify_with_recording_gaps<'a>(
             audit.gaps.extend(gaps.into_iter().map(|gap| format!("{} | {gap}", display_key(key))));
         } else if inaccessible {
             count.one_sided += 1;
+        } else if row_gaps.is_empty() && live_only_open != 0 && let Some(proof) = live_only_branch {
+            count.live_only += 1;
+            audit.live_only_branches.push(format!(
+                "LIVE-ONLY-BRANCH {} | branch={} | unwitnessed instances={live_only_open} | boundary={}::{} | reason={} | proof={}",
+                display_key(key), proof.branch, proof.boundary.file, proof.boundary.function, proof.reason, proof.reference,
+            ));
         } else if row_gaps.is_empty() && !absent_closed.is_empty() {
             // The present case must fall to the stop's own registered pass arm: another
             // row's, or this row's own (every entry of this row is a requirement, and

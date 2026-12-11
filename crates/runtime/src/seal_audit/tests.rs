@@ -364,7 +364,8 @@ fn all_five_catalogues_use_one_audit() {
 
     // The lead changes this gate to true after the family fix wave reconciles
     // the in-tree catalogues and supplies their native fixture drivers.
-    const REQUIRE_ZERO_GAPS: bool = false;
+    // fixm4gap: every family shows 0 gaps (the last two wifdraw target rows are closed), so the gate is on.
+    const REQUIRE_ZERO_GAPS: bool = true;
     let runtime = catalogues::runtime_path();
     assert_eq!(
         catalogues::PREVIEW.map(|(family, _)| family),
@@ -481,6 +482,10 @@ fn all_five_catalogues_use_one_audit() {
     let (set_batch, set_inputs) = wifdraw::fixm3b1b_refused_writer_set();
     draw_batches.push(set_batch);
     expected.extend(set_inputs);
+    // fixm4gap: a held target's first contents decided on the one known executed producer of its cells.
+    let (contents_batches, contents_inputs) = fixdrawsb::target_contents_writers();
+    draw_batches.extend(contents_batches);
+    expected.extend(contents_inputs);
     // fixm3b2: the native resolve view stops in the draw batches carry this
     // missing-input obligation.
     let resolve_absent = wifdraw::FIXM3B2_ABSENT_RESOLVE_AT;
@@ -611,7 +616,10 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(translator_input_domains);
     let mut retired = draw_retired;
     retired.push(translation_retired);
-    let proofs = Proofs { domains: &domains, absent: &absent, live_only: &live_only, retired: &retired };
+    let retired_kinds = fixdrawsb::target_kind_retirements();
+    let live_only_branches = [crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY];
+    let proofs = Proofs { domains: &domains, absent: &absent, live_only: &live_only, retired: &retired,
+        retired_kinds: &retired_kinds, live_only_branches: &live_only_branches };
     let batches = compute_batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures())
         .chain(&draw_batches)
         .chain(&image_batches_inner).chain(image_batches)
@@ -1332,4 +1340,129 @@ fn translation_replay_preserves_the_pops_signature_without_store_witnesses() {
     capture.report(&batch, &mut report);
     assert!(!report.contains("vgpr."), "{report}");
     assert!(report.contains("rejected=0"), "{report}");
+}
+
+fn checked_batch(values: &[u32]) -> WitnessBatch {
+    let mut batch = WitnessBatch::default();
+    for &value in values {
+        let class = if value < 8 { "small" } else { "large" };
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(CHECKED, class, exact()));
+        let _ = checked_entry(&mut evaluation, value);
+    }
+    batch
+}
+
+fn checked_rows(kinds: &'static str) -> [Row<'static>; 1] {
+    [Row { key: CHECKED, kinds, source: SOURCE, retired: false }]
+}
+
+const CHECKED_FAIL_LIVE_ONLY: LiveOnlyBranchProof<'static> = LiveOnlyBranchProof {
+    row: CHECKED,
+    branch: "example.checked.fail",
+    boundary: rdna::seal::registry::SiteOwner { file: "crates/rdna/src/seal_example.rs", function: "checked" },
+    reason: "example_live_only",
+    reference: "seal_example.rs: integer bound",
+};
+
+#[test]
+fn fixm4gap_live_only_branch_never_counts_as_witnessed() {
+    let entries: Vec<_> = registered().into_iter().filter(|entry| entry.row == CHECKED).collect();
+    let audit_with = |batch: &WitnessBatch, branches: &[LiveOnlyBranchProof<'static>]| {
+        verify(checked_rows("E"), &entries, [batch], AuditMode::UNIT,
+            &Proofs { live_only_branches: branches, ..Proofs::default() }).unwrap()
+    };
+    let pass_only = checked_batch(&[7]);
+    // No proof: the unwitnessed failing branch is a gap.
+    assert_eq!(audit_with(&pass_only, &[]).gap_rows(), 1);
+    // One registered branch proved live-only, the other witnessed: LIVE-ONLY, never witnessed, and the row names the branch.
+    let audit = audit_with(&pass_only, &[CHECKED_FAIL_LIVE_ONLY]);
+    let count = &audit.families["example"];
+    assert_eq!((count.witnessed, count.live_only, count.gaps), (0, 1, 0), "{}", audit.report());
+    assert_eq!(audit.live_only_branch_rows().len(), 1);
+    assert!(audit.live_only_branch_rows()[0].contains("branch=example.checked.fail")
+        && audit.live_only_branch_rows()[0].contains("reason=example_live_only"), "{}", audit.report());
+    assert!(audit.report().contains("LIVE-ONLY-BRANCH example | seal_example.rs::checked"));
+    // The proof never stands in for another branch: with the passing branch unwitnessed the row is a gap.
+    let fail_only = checked_batch(&[8]);
+    assert_eq!(audit_with(&fail_only, &[CHECKED_FAIL_LIVE_ONLY]).gap_rows(), 1);
+    // No evidence at all: the passing branch is open, a gap.
+    assert_eq!(audit_with(&WitnessBatch::default(), &[CHECKED_FAIL_LIVE_ONLY]).gap_rows(), 1);
+    // Must change nothing: both branches witnessed, the row is witnessed and no LIVE-ONLY branch is named.
+    let both = checked_batch(&[7, 8]);
+    let audit = audit_with(&both, &[CHECKED_FAIL_LIVE_ONLY]);
+    let count = &audit.families["example"];
+    assert_eq!((count.witnessed, count.live_only, count.gaps), (1, 0, 0), "{}", audit.report());
+    assert!(audit.live_only_branch_rows().is_empty());
+    // Invalid proofs: an unregistered branch, no reason, an unknown boundary, or two branches of one row.
+    for bad in [
+        vec![LiveOnlyBranchProof { branch: "example.checked.unregistered", ..CHECKED_FAIL_LIVE_ONLY }],
+        vec![LiveOnlyBranchProof { reason: " ", ..CHECKED_FAIL_LIVE_ONLY }],
+        vec![LiveOnlyBranchProof { boundary: rdna::seal::registry::SiteOwner { file: "elsewhere.rs", function: "checked" }, ..CHECKED_FAIL_LIVE_ONLY }],
+        vec![CHECKED_FAIL_LIVE_ONLY, LiveOnlyBranchProof { branch: "example.checked.pass", ..CHECKED_FAIL_LIVE_ONLY }],
+    ] {
+        let audit = audit_with(&pass_only, &bad);
+        assert_eq!(audit.gap_rows(), 1, "{}", audit.report());
+        assert_eq!(audit.families["example"].live_only, 0);
+        assert!(audit.missing().iter().any(|gap| gap.contains("invalid LIVE-ONLY branch proof")), "{}", audit.report());
+        let proofs = Proofs { live_only_branches: &bad, ..Proofs::default() };
+        assert!(live_only_branch_of(&proofs, CHECKED, &entries).is_none());
+    }
+    // The replay audit takes the same one valid proof.
+    let one = [CHECKED_FAIL_LIVE_ONLY];
+    let proofs = Proofs { live_only_branches: &one, ..Proofs::default() };
+    assert_eq!(live_only_branch_of(&proofs, CHECKED, &entries).map(|proof| proof.branch), Some("example.checked.fail"));
+    assert!(live_only_branch_of(&proofs, OTHER, &entries).is_none());
+    // The registered device view proof names a registered branch of its row, with the named reason.
+    let draw = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifdraw").unwrap();
+    let device = crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY;
+    assert_eq!(device.reason, "device_out_of_memory_live_only");
+    let device_proofs = [device];
+    let proofs = Proofs { live_only_branches: &device_proofs, ..Proofs::default() };
+    let row_entries: Vec<_> = draw.entries().unwrap().into_iter().filter(|entry| entry.row == device.row).collect();
+    assert_eq!(live_only_branch_of(&proofs, device.row, &row_entries).map(|proof| proof.branch), Some("draw.target.device_view.failed"));
+}
+
+fn retired_t(executable: fn() -> bool) -> RetiredKindProof<'static> {
+    RetiredKindProof { row: CHECKED, kind: InputKind::Tainted, reason: "example has no earlier writer",
+        retired_by: "fixm4gap", test: "example_kind_test", executable }
+}
+
+#[test]
+fn fixm4gap_retired_kind_closes_only_an_unregistered_prescribed_kind() {
+    let entries: Vec<_> = registered().into_iter().filter(|entry| entry.row == CHECKED).collect();
+    let both = checked_batch(&[7, 8]);
+    let audit_with = |kinds: &'static str, retired: &[RetiredKindProof<'static>]| {
+        verify(checked_rows(kinds), &entries, [&both], AuditMode::UNIT,
+            &Proofs { retired_kinds: retired, ..Proofs::default() }).unwrap()
+    };
+    // T prescribed and not registered: a missing registration gap.
+    let audit = audit_with("T/E", &[]);
+    assert_eq!(audit.gap_rows(), 1);
+    assert!(audit.missing().iter().any(|gap| gap.contains("prescribed=T actual=none | missing class/branch registration")));
+    // Retired with a passing test: the row is judged on its E branches alone, and the report names the retired kind.
+    let audit = audit_with("T/E", &[retired_t(|| true)]);
+    let count = &audit.families["example"];
+    assert_eq!((count.witnessed, count.gaps), (1, 0), "{}", audit.report());
+    assert!(audit.report().contains("RETIRED-KIND example | seal_example.rs::checked | example.checked | part=0"));
+    assert!(audit.report().contains("kind=T | reason=example has no earlier writer | retired_by=fixm4gap"));
+    // Invalid: a failing test, a registered kind, a kind the catalogue does not prescribe, an empty reason.
+    for (kinds, bad) in [
+        ("T/E", retired_t(|| false)),
+        ("T/E", RetiredKindProof { kind: InputKind::Exact, ..retired_t(|| true) }),
+        ("E", retired_t(|| true)),
+        ("T/E", RetiredKindProof { reason: "", ..retired_t(|| true) }),
+    ] {
+        let audit = audit_with(kinds, &[bad]);
+        assert_eq!(audit.gap_rows(), 1, "{}", audit.report());
+        assert!(audit.missing().iter().any(|gap| gap.contains("invalid kind retirement")), "{}", audit.report());
+    }
+    // The file's kind section: the one retired kind, found by the replay audit's lookup and by no other kind.
+    let kinds = retired::kinds();
+    assert_eq!(kinds.len(), 1);
+    assert_eq!((kinds[0].key.check, kinds[0].kind), ("draw.target.unattempted_device_result", InputKind::Tainted));
+    assert!(retired::kind_retired(kinds[0].key, InputKind::Tainted).is_some());
+    assert!(retired::kind_retired(kinds[0].key, InputKind::Device).is_none());
+    assert!(kinds[0].retired_by.contains("efe1ff57d"));
+    // Must change nothing: the row retirements of the file are the same rows as before.
+    assert_eq!(retired::rows().len(), 22);
 }

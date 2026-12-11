@@ -702,6 +702,15 @@ fn wifrange_seal_audit_native_decisions() {
     // The shared GPU table capture also visits the compute family's table rows.
     let comp = seal_audit::catalogues::Catalogue::in_tree(seal_audit::catalogues::runtime_path(), "wifcomp").unwrap();
     entries.extend(comp.entries().unwrap());
+    // fixm3b3: the graphics table capture also adopts its markers for the draw family's unobserved-selection row
+    // (device observations and the ordered writer log's answer). That row is registered in wifdraw; audit it here
+    // with its own catalogue row and every registered entry, so its evidence is matched, never skipped.
+    let draw = seal_audit::catalogues::Catalogue::in_tree(seal_audit::catalogues::runtime_path(), "wifdraw").unwrap();
+    let selection = |key: &rdna::seal::RowKey<'_>| key.family == "wifdraw" && key.owner == "draw/survey.rs::observe_stage_items"
+        && key.check == "draw.stage.unobserved_device_selection";
+    let draw_entries: Vec<_> = draw.entries().unwrap().into_iter().filter(|entry| selection(&entry.row)).collect();
+    assert!(!draw_entries.is_empty(), "the unobserved-selection row is registered in wifdraw");
+    entries.extend(draw_entries);
     let (batch, mut expected) = collect();
     let (range_b, range_b_expected) = fixrangeb::collect();
     expected.extend(range_b_expected);
@@ -712,10 +721,13 @@ fn wifrange_seal_audit_native_decisions() {
     expected.extend_from_slice(gpu_inputs);
     let batches = [&batch, &range_a, &range_b, gpu];
     let mode = AuditMode::Unit { expected: &expected };
-    let rows: Vec<_> = catalogue().iter().copied().chain(comp.catalogue_rows().unwrap()).collect();
+    let draw_rows: Vec<_> = draw.catalogue_rows().unwrap().into_iter().filter(|row| selection(&row.key)).collect();
+    assert_eq!(draw_rows.len(), 1);
+    let rows: Vec<_> = catalogue().iter().copied().chain(comp.catalogue_rows().unwrap()).chain(draw_rows).collect();
     let audit = seal_audit::verify(rows.iter().copied(), &entries, batches, mode,
         &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     use std::io::Write;
     std::io::stdout().lock().write_all(audit.report().as_bytes()).unwrap();
     assert_eq!(audit.family_gap_rows("wifrange"), 0, "{}", audit.report());
+    assert_eq!(audit.family_gap_rows("wifdraw"), 0, "the unobserved-selection row is witnessed: {}", audit.report());
 }

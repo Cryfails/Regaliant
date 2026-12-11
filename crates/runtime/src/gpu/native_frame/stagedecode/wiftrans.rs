@@ -1182,12 +1182,14 @@ impl Visit<'_, '_> {
         result.ok().map(|()| spec)
     }
 
-    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: Spec) {
+    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, mut spec: Spec) {
+        // Replay identity is the verified program words and stage specialization.
+        spec.code_base = 0;
         let result = self
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match crate::gpu::offer_modes::translate_stage(&code.insts, plan, spec) {
+                match wiftrans_rdna::replay_translation(&code.insts, plan, spec) {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,

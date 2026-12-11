@@ -1,12 +1,16 @@
 //! Bridge between the replay report and the RDNA translator's visitors.
 
 use super::{Outcome, Scope, wiftrans};
-use crate::gpu::native_frame::compute::{At, content_hash};
+use crate::gpu::{
+    native_frame::compute::{At, content_hash},
+    offer, offer_modes,
+};
+use ash::vk;
 use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
     posexport::Offer,
-    what_if::{self, Bounded, Masked, Projection, Verdict, Visit},
+    what_if::{self, Bounded, ComputeMemoryInputs, Masked, Projection, Verdict, Visit},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -43,6 +47,7 @@ struct Program {
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
     pops_instructions: [Option<Arc<[Visit]>>; 2],
     pops: Vec<(Spec, Arc<[Visit]>)>,
+    subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<str>)>,
 }
 
 impl Programs {
@@ -63,6 +68,7 @@ impl Programs {
             wave_or: Vec::new(),
             pops_instructions: [None, None],
             pops: Vec::new(),
+            subgroup_waves: Vec::new(),
         });
         entries.last_mut().unwrap()
     }
@@ -238,27 +244,128 @@ pub(crate) fn memory_and_sampler_checks(
     spec: Option<&Spec>,
 ) {
     what_if::sampler_checks(code, stage, plan, spec, |row| record(scope, at, part, row));
-    what_if::memory_lowering(code, stage, plan, spec, |marked| {
-        let row = marked.visit();
-        debug_assert_eq!(marked.native_check_id(), row.site.id);
-        if marked.selector {
-            let outcome = match row.verdict {
-                Verdict::Exact(passed) | Verdict::Assumed { pass: passed, .. } => Outcome::Selector {
-                    taken: !passed, route: "geometry_shader_per_vertex_inputs",
-                },
-                Verdict::Projected(domain) => Outcome::Selector {
-                    taken: domain.applicable_bits & !domain.pass_bits != 0,
-                    route: "geometry_shader_per_vertex_inputs_possible",
-                },
-                _ => unreachable!("memory selectors carry proof or field-domain facts"),
-            };
-            wiftrans::record(scope, at, wiftrans::Check::Rdna(row.site), part, outcome, row.operand, row.site.refusal);
-        } else if matches!(row.verdict, Verdict::Projected(_)) {
-            scope.guarded(at, "memory_lowering_operand_domain", |scope| record(scope, at, part, row));
-        } else {
-            record(scope, at, part, row);
+    what_if::memory_lowering(code, stage, plan, spec, |marked| memory_row(scope, at, part, marked));
+}
+
+fn memory_row(scope: &mut Scope, at: At, part: u8, marked: what_if::MemoryVisit) {
+    let row = marked.visit();
+    debug_assert_eq!(marked.native_check_id(), row.site.id);
+    if marked.selector {
+        let outcome = match row.verdict {
+            Verdict::Exact(passed) | Verdict::Assumed { pass: passed, .. } => Outcome::Selector {
+                taken: !passed, route: "geometry_shader_per_vertex_inputs",
+            },
+            Verdict::Projected(domain) => Outcome::Selector {
+                taken: domain.applicable_bits & !domain.pass_bits != 0,
+                route: "geometry_shader_per_vertex_inputs_possible",
+            },
+            _ => unreachable!("memory selectors carry proof or field-domain facts"),
+        };
+        wiftrans::record(scope, at, wiftrans::Check::Rdna(row.site), part, outcome, row.operand, row.site.refusal);
+    } else if matches!(row.verdict, Verdict::Projected(_)) {
+        scope.guarded(at, "memory_lowering_operand_domain", |scope| record(scope, at, part, row));
+    } else {
+        record(scope, at, part, row);
+    }
+}
+
+pub(super) fn compute_memory_checks(
+    scope: &mut Scope,
+    at: At,
+    part: u8,
+    words: &[u32],
+    code: &[rdna::Inst],
+    plan: Option<&rdna::analysis::Plan>,
+    inputs: ComputeMemoryInputs,
+) {
+    what_if::sampler_checks(code, Stage::Compute, plan, None, |row| record(scope, at, part, row));
+    what_if::compute_memory_lowering(code, plan, inputs, |marked| memory_row(scope, at, part, marked));
+
+    let offer = offer::shader_current().map(|offer| SubgroupOffer::read(&offer.report, offer_modes::current()));
+    let diagnostic = scope.rdna_programs.subgroup_diagnostic(words, code, inputs, offer);
+    scope.shader_checks.detail(at, part, &[diagnostic]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubgroupOffer {
+    lanes: u32,
+    full: bool,
+    stages: vk::ShaderStageFlags,
+    operations: vk::SubgroupFeatureFlags,
+}
+
+impl SubgroupOffer {
+    fn read(report: &offer::Report, modes: &offer_modes::Modes) -> Self {
+        let compute = vk::ShaderStageFlags::COMPUTE;
+        let lanes = modes.stage_lanes(compute);
+        Self {
+            lanes,
+            full: lanes != 0 && modes.compute_lanes == lanes,
+            stages: report.limits.subgroup_supported_stages,
+            operations: report.limits.subgroup_supported_operations,
         }
-    });
+    }
+}
+
+fn subgroup_wave_proof(
+    code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>,
+) -> Result<(), &'static str> {
+    what_if::subgroup_wave_structure(code, inputs)?;
+    let offer = offer.ok_or("compute_subgroup_device_report_unavailable")?;
+    // Vulkan VkPhysicalDeviceSubgroupProperties: subgroupSize is "the default
+    // number of invocations in each subgroup"; supportedStages and
+    // supportedOperations constrain which subgroup instructions may be used.
+    // Vulkan Shaders / Full Subgroups: "subgroups must be launched with all
+    // invocations active" when required. Here X is exactly one 64-lane wave.
+    if !offer.stages.contains(vk::ShaderStageFlags::COMPUTE) {
+        return Err("compute_subgroup_stage_unoffered");
+    }
+    if offer.lanes != 64 {
+        return Err("compute_subgroup_wave64_size_unoffered");
+    }
+    if !offer.full {
+        return Err("compute_subgroup_full_launch_unoffered");
+    }
+    // VkSubgroupFeatureFlagBits maps BASIC to GroupNonUniform and ARITHMETIC
+    // to GroupNonUniformArithmetic. The emitter's subgroup_ballot reduces
+    // the low and high wave-mask words with OpGroupNonUniformBitwiseOr.
+    if !offer.operations.contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC) {
+        return Err("compute_subgroup_wave_mask_operations_unoffered");
+    }
+    Ok(())
+}
+
+impl Programs {
+    fn subgroup_diagnostic(
+        &mut self, words: &[u32], code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>,
+    ) -> Arc<str> {
+        let cache = &mut self.program(words).subgroup_waves;
+        if let Some((_, _, result)) = cache.iter().find(|(old_inputs, old_offer, _)| {
+            *old_inputs == inputs && *old_offer == offer
+        }) {
+            return Arc::clone(result);
+        }
+        // This proves the mask diagnostic only. The native specialization
+        // remains portable, including its TG_SIZE_EN subgroup refusal.
+        let result = subgroup_wave_proof(code, inputs, offer)
+            .err()
+            .unwrap_or("compute_subgroup_wave_mask_proved");
+        let result: Arc<str> = result.into();
+        cache.push((inputs, offer, Arc::clone(&result)));
+        result
+    }
+}
+
+pub(crate) fn replay_translation(
+    code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &Spec,
+) -> Result<rdna::translate::Output, String> {
+    let stage = match spec.stage {
+        Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+        Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+    };
+    let modes = offer_modes::current();
+    what_if::translate_for_replay(code, plan, spec, modes.frame(stage), modes.stage_lanes(stage), modes.pops_memory_model)
 }
 
 pub(crate) fn resource_layout(
@@ -383,6 +490,96 @@ pub(super) fn category(domain: Projection, conditional: bool) -> Option<u8> {
 mod tests {
     use super::super::{Frame, Summary};
     use super::*;
+
+    // V_CMP_LT_F32 vcc, v0, v1; V_MOV_B32 v0, vcc_lo; S_ENDPGM.
+    fn mask_shader() -> [u32; 3] {
+        let cmp = rdna::tables::VOPC.iter().find(|(_, name)| *name == "v_cmp_lt_f32").unwrap().0;
+        [0x7c00_0000 | u32::from(cmp) << 17 | 1 << 9 | 256, 0x7e00_026a, 0xbf81_0000]
+    }
+
+    fn wave64_report() -> offer::Report {
+        let mut report = offer::Report::everything();
+        report.limits.subgroup_size = 64;
+        report.limits.min_subgroup_size = 64;
+        report.limits.max_subgroup_size = 64;
+        report
+    }
+
+    fn subgroup_offer(report: &offer::Report) -> SubgroupOffer {
+        let offer = offer::Offer { report: report.clone() };
+        let modes = offer_modes::modes(&offer, &crate::gpu::spirv_code::FloatFacts::NONE);
+        SubgroupOffer::read(report, &modes)
+    }
+
+    fn wave_inputs() -> ComputeMemoryInputs {
+        ComputeMemoryInputs { rsrc2: Some(1 << 10), local: Some([64, 1, 1]), wave64: true }
+    }
+
+    #[test]
+    fn subgroup_wave_mask_proof_requires_the_reported_size_stage_operations_and_full_launch() {
+        let code = rdna::decode_native_program(&mask_shader()).unwrap();
+        let inputs = wave_inputs();
+        let report = wave64_report();
+        let proof = |r: &offer::Report| subgroup_wave_proof(&code, inputs, Some(subgroup_offer(r)));
+        assert_eq!(proof(&report), Ok(()));
+        let offer = Some(subgroup_offer(&report));
+        for (inputs, reason) in [
+            (ComputeMemoryInputs { wave64: false, ..inputs }, "compute_subgroup_wave32_unsupported"),
+            (ComputeMemoryInputs { local: Some([32, 2, 1]), ..inputs }, "compute_subgroup_single_full_wave_unproved"),
+            (ComputeMemoryInputs { local: None, ..inputs }, "compute_subgroup_local_size_unproved"),
+            (ComputeMemoryInputs { rsrc2: None, ..inputs }, "compute_subgroup_rsrc2_unproved"),
+            (ComputeMemoryInputs { rsrc2: Some(1 << 15), ..inputs }, "compute_subgroup_lds_allocated"),
+        ] {
+            assert_eq!(subgroup_wave_proof(&code, inputs, offer), Err(reason));
+        }
+        assert_eq!(subgroup_wave_proof(&code, inputs, None), Err("compute_subgroup_device_report_unavailable"));
+
+        let mut changed = report.clone();
+        changed.limits.subgroup_supported_stages = vk::ShaderStageFlags::FRAGMENT;
+        assert_eq!(proof(&changed), Err("compute_subgroup_stage_unoffered"));
+        assert_eq!(proof(&offer::Report::everything()), Err("compute_subgroup_wave64_size_unoffered"));
+        changed = report.clone();
+        changed.limits.min_subgroup_size = 32;
+        assert_eq!(proof(&changed), Err("compute_subgroup_wave64_size_unoffered"));
+        for missing in [vk::SubgroupFeatureFlags::BASIC, vk::SubgroupFeatureFlags::ARITHMETIC] {
+            changed = report.clone();
+            changed.limits.subgroup_supported_operations &= !missing;
+            assert_eq!(proof(&changed), Err("compute_subgroup_wave_mask_operations_unoffered"));
+        }
+        changed = report;
+        changed.features.compute_full_subgroups = false;
+        assert_eq!(proof(&changed), Err("compute_subgroup_full_launch_unoffered"));
+    }
+
+    #[test]
+    fn replay_diagnostics_follow_shader_words_and_structure_across_guest_locations() {
+        use crate::gpu::native_pass::direct::store::compute::{ComputeRegs, native_spec};
+
+        let inputs = wave_inputs();
+        let offer = Some(subgroup_offer(&wave64_report()));
+        let mut programs = Programs::default();
+        let words = mask_shader();
+        let empty = [0xbf81_0000];
+        let mut evaluate = |words: &[u32], address| {
+            let code = rdna::decode_native_program(words).unwrap();
+            let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+            let regs = ComputeRegs { rsrc1: 0, rsrc2: 1 << 10, num_thread: [64, 1, 1] };
+            let mut spec = native_spec(&regs, true, Vec::new());
+            spec.code_base = address;
+            let translated = replay_translation(&code, &plan, &spec).unwrap();
+            (programs.subgroup_diagnostic(words, &code, inputs, offer), translated)
+        };
+        let (mask, first) = evaluate(&words, 0x10000);
+        let (plain, plain_translation) = evaluate(&empty, 0x10000);
+        let (relocated, second) = evaluate(&words, 0x20000);
+        assert_eq!(mask.as_ref(), "compute_subgroup_wave_mask_proved");
+        assert_eq!(plain.as_ref(), "compute_subgroup_mask_value_unused");
+        assert!(Arc::ptr_eq(&mask, &relocated));
+        assert!(first.wave_masks && !plain_translation.wave_masks);
+        assert_eq!(first.spirv, second.spirv);
+        assert_eq!(first.warnings, second.warnings);
+        assert!(!first.sg_waves && !second.sg_waves);
+    }
 
     #[test]
     fn memory_lowering_report_keeps_the_exact_warning_and_opcode_domain() {

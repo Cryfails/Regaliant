@@ -765,7 +765,64 @@ fn form_results(
     }
 }
 
-fn stage_inputs(code: &[Inst], stage: Stage, spec: Option<&Spec>, visit: Report<'_>) {
+/// Compute replay knows these fields independently of resource specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeMemoryInputs {
+    pub rsrc2: Option<u32>,
+    pub local: Option<[u32; 3]>,
+    pub wave64: bool,
+}
+
+// AMD gc_10_3_0_sh_mask.h COMPUTE_PGM_RSRC2.TG_SIZE_EN (bit 10).
+// RDNA2 ISA §3.12, Compute Shader: the enabled SGPR carries a 5-bit wave ID
+// and a 6-bit count of the workgroup's waves.
+const TG_SIZE_EN: u32 = 1 << 10;
+
+fn group_threads(local: [u32; 3]) -> u64 {
+    local.into_iter().map(|axis| u64::from(axis.max(1))).product()
+}
+
+fn group_waves(local: [u32; 3], wave64: bool) -> u64 {
+    group_threads(local).div_ceil(if wave64 { 64 } else { 32 })
+}
+
+/// Check the shader side of the optional subgroup-wave diagnostic. The
+/// emitter's existing structural exclusions apply. A whole, one-dimensional
+/// wave can be matched to one full Vulkan subgroup. Programs with guest
+/// branches need their own reconvergence proof and stay on the native route.
+pub fn subgroup_wave_structure(code: &[Inst], inputs: ComputeMemoryInputs) -> Result<(), &'static str> {
+    let rsrc2 = inputs.rsrc2.ok_or("compute_subgroup_rsrc2_unproved")?;
+    let local = inputs.local.ok_or("compute_subgroup_local_size_unproved")?;
+    if !inputs.wave64 {
+        return Err("compute_subgroup_wave32_unsupported");
+    }
+    if local != [64, 1, 1] {
+        return Err("compute_subgroup_single_full_wave_unproved");
+    }
+    if mem::lds_dwords(rsrc2) != 0 {
+        return Err("compute_subgroup_lds_allocated");
+    }
+    if code.is_empty() {
+        return Err("compute_subgroup_program_unavailable");
+    }
+    let structured = tr::block_starts(code).len() == 1;
+    if let Some(reason) = tr::sg_waves_refusal(Stage::Compute, inputs.wave64, code, structured) {
+        return Err(reason);
+    }
+    if code.iter().any(|ins| ins.branch_target().is_some() || matches!(
+        ins.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64")
+    )) {
+        return Err("compute_subgroup_control_flow_unproved");
+    }
+    if !crate::wavemask::reads_mask_values(code, inputs.wave64) {
+        return Err("compute_subgroup_mask_value_unused");
+    }
+    Ok(())
+}
+
+fn stage_inputs(
+    code: &[Inst], stage: Stage, spec: Option<&Spec>, compute: Option<ComputeMemoryInputs>, visit: Report<'_>,
+) {
     if stage == Stage::Fragment {
         match spec {
             Some(spec)
@@ -793,21 +850,41 @@ fn stage_inputs(code: &[Inst], stage: Stage, spec: Option<&Spec>, visit: Report<
         "compute_entry_declares_batch_or_WorkgroupId",
         visit,
     );
+    if let Some(inputs) = compute {
+        let count = inputs.local.map(|local| wave_count(group_waves(local, inputs.wave64)));
+        match inputs.rsrc2 {
+            Some(word) if word & TG_SIZE_EN == 0 => {}
+            Some(_) => {
+                // The store's portable compute specialization sets sg_waves=false.
+                visit(subgroup_waves(false).visit(None, None));
+                if let Some(count) = count {
+                    visit(count.visit(None, None));
+                } else {
+                    project_wave_count(visit);
+                }
+            }
+            None => {
+                project(
+                    None, "COMPUTE_PGM_RSRC2.TG_SIZE_EN", 2,
+                    |enabled| (enabled != 0).then(|| subgroup_waves(false).decision()), visit,
+                );
+                if let Some(count) = count {
+                    project(
+                        None, "COMPUTE_PGM_RSRC2.TG_SIZE_EN", 2,
+                        |enabled| (enabled != 0).then(|| count.decision()), visit,
+                    );
+                } else {
+                    project_wave_count(visit);
+                }
+            }
+        }
+        return;
+    }
+
     match spec {
-        Some(spec) if spec.cs_rsrc2 & (1 << 10) != 0 => {
-            proof(
-                subgroup_waves(tr::memory_subgroup_waves(code, spec)),
-                None,
-                "compute_subgroup_wave_and_mask_analysis",
-                visit,
-            );
-            let threads: u64 = spec
-                .cs_local_size
-                .iter()
-                .map(|&axis| u64::from(axis.max(1)))
-                .product();
-            let waves = threads.div_ceil(if spec.wave64 { 64 } else { 32 });
-            visit(wave_count(waves).visit(None, None));
+        Some(spec) if spec.cs_rsrc2 & TG_SIZE_EN != 0 => {
+            visit(subgroup_waves(tr::wave_setup::<true>(code, spec).4).visit(None, None));
+            visit(wave_count(group_waves(spec.cs_local_size, spec.wave64)).visit(None, None));
         }
         None => {
             project(
@@ -817,16 +894,20 @@ fn stage_inputs(code: &[Inst], stage: Stage, spec: Option<&Spec>, visit: Report<
                 |i| Some(subgroup_waves(i != 0).decision()),
                 visit,
             );
-            project(
-                None,
-                "TG_SIZE_EN=1, group waves: 0=1..32, 1=33 or more",
-                2,
-                |i| Some(wave_count(if i == 0 { 32 } else { 33 }).decision()),
-                visit,
-            );
+            project_wave_count(visit);
         }
         _ => {}
     }
+}
+
+fn project_wave_count(visit: Report<'_>) {
+    project(
+        None,
+        "TG_SIZE_EN=1, group waves: 0=1..32, 1=33 or more",
+        2,
+        |i| Some(wave_count(if i == 0 { 32 } else { 33 }).decision()),
+        visit,
+    );
 }
 
 fn interpolation(code: &[Inst], spec: Option<&Spec>, visit: Report<'_>) {
@@ -1485,7 +1566,7 @@ fn image(
     }
 }
 
-fn data_share(ins: &Inst, stage: Stage, spec: Option<&Spec>, visit: Report<'_>) {
+fn data_share(ins: &Inst, stage: Stage, spec: Option<&Spec>, rsrc2: Option<u32>, visit: Report<'_>) {
     let pc = Some(ins.pc);
     let name = ins.name().unwrap_or("");
     if ins.ds_gds() {
@@ -1543,15 +1624,12 @@ fn data_share(ins: &Inst, stage: Stage, spec: Option<&Spec>, visit: Report<'_>) 
                     visit,
                 );
             }
-        } else if let Some(spec) = spec {
-            let lds = mem::lds_dwords(spec.cs_rsrc2) != 0;
+        } else if let Some(word) = rsrc2 {
+            // AMD gc_10_3_0_sh_mask.h COMPUTE_PGM_RSRC2.LDS_SIZE [23:15].
+            // The shared native predicate consumes the workgroup declaration.
+            let lds = mem::lds_dwords(word) != 0;
             if lds || !name.ends_with("_addtid_b32") {
-                proof(
-                    ds_lds(lds.then_some(())),
-                    pc,
-                    "compute_LDS_SIZE_emits_workgroup_storage",
-                    visit,
-                );
+                visit(ds_lds(lds.then_some(())).visit(pc, None));
             }
         } else {
             project(
@@ -1635,10 +1713,31 @@ pub fn memory_lowering(
     stage: Stage,
     plan: Option<&Plan>,
     spec: Option<&Spec>,
+    visit: impl FnMut(MemoryVisit),
+) {
+    memory_lowering_with_inputs(code, stage, plan, spec, None, visit);
+}
+
+pub fn compute_memory_lowering(
+    code: &[Inst],
+    plan: Option<&Plan>,
+    inputs: ComputeMemoryInputs,
+    visit: impl FnMut(MemoryVisit),
+) {
+    memory_lowering_with_inputs(code, Stage::Compute, plan, None, Some(inputs), visit);
+}
+
+fn memory_lowering_with_inputs(
+    code: &[Inst],
+    stage: Stage,
+    plan: Option<&Plan>,
+    spec: Option<&Spec>,
+    compute: Option<ComputeMemoryInputs>,
     mut visit: impl FnMut(MemoryVisit),
 ) {
     let visit = &mut visit;
-    stage_inputs(code, stage, spec, visit);
+    let rsrc2 = compute.map_or_else(|| spec.map(|spec| spec.cs_rsrc2), |inputs| inputs.rsrc2);
+    stage_inputs(code, stage, spec, compute, visit);
     if stage == Stage::Fragment {
         interpolation(code, spec, visit);
     }
@@ -1689,9 +1788,7 @@ pub fn memory_lowering(
                         ins.name(),
                         Some("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")
                     )
-                    && spec.is_none_or(|spec| {
-                        stage != Stage::Compute || mem::lds_dwords(spec.cs_rsrc2) == 0
-                    }) =>
+                    && (stage != Stage::Compute || rsrc2.is_none_or(|word| mem::lds_dwords(word) == 0)) =>
             {
                 Some("LDS_is_emitted_for_data_share")
             }
@@ -1714,7 +1811,7 @@ pub fn memory_lowering(
             Enc::Smem => scalar_memory(ins, plan, visit),
             Enc::Mubuf | Enc::Mtbuf => buffer(ins, plan, spec, fmt.as_ref(), visit),
             Enc::Mimg => image(ins, &mip_resources, stage, plan, spec, visit),
-            Enc::Ds => data_share(ins, stage, spec, visit),
+            Enc::Ds => data_share(ins, stage, spec, rsrc2, visit),
             Enc::Global if !preflight::global_lds(ins) => {
                 if let Some(plan) = plan {
                     proof(

@@ -18,13 +18,13 @@ use crate::gpu::{
         store::compute::{ComputeRegs, native_spec},
         work,
     },
-    offer_modes, vk as device,
+    vk as device,
 };
 use ash::vk;
 use rdna::{
     Enc, Inst,
     analysis::{self, Plan},
-    translate::{self, BindingKind, Spec},
+    translate::{self, BindingKind, Spec, what_if::ComputeMemoryInputs},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -114,6 +114,21 @@ fn envelope(code: &[Inst], users: u32) -> Option<(u32, usize)> {
     body.last().map(|ins| (ins.pc, result_word))
 }
 
+fn compute_memory_inputs(regs: &Regs, initiator: u32) -> ComputeMemoryInputs {
+    let sh = |reg| regs.proven(Space::Sh, reg).then(|| regs.get(Space::Sh, reg));
+    let [x, y, z] = [0, 1, 2].map(|axis| sh(compute::REG_NUM_THREAD_X + axis));
+    let local = match (x, y, z) {
+        // AMD gc_10_3_0_sh_mask.h NUM_THREAD_FULL[15:0] and CS_W32_EN[15].
+        (Some(x), Some(y), Some(z)) => Some([x, y, z].map(|word| word & 0xffff)),
+        _ => None,
+    };
+    ComputeMemoryInputs {
+        rsrc2: sh(compute::REG_RSRC2),
+        local,
+        wave64: initiator & compute::INITIATOR_W32 == 0,
+    }
+}
+
 pub(in crate::gpu::native_frame) fn dispatch(
     scope: &mut Scope,
     at: At,
@@ -136,8 +151,8 @@ pub(in crate::gpu::native_frame) fn dispatch(
         );
         return;
     }
-    let rsrc2 = regs.proven(Space::Sh, compute::REG_RSRC2).then(|| regs.get(Space::Sh, compute::REG_RSRC2));
-    super::wiftrans_rdna::lds_size(scope, at, COMPUTE, rsrc2);
+    let memory_inputs = compute_memory_inputs(regs, packet.initiator);
+    super::wiftrans_rdna::lds_size(scope, at, COMPUTE, memory_inputs.rsrc2);
     let raw = current_words(program, regs, cx, registry);
     let code = raw.and_then(|mut words| {
         let extent = compute::program_extent(&words);
@@ -228,7 +243,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
         "plan_errors",
     );
     let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
-    super::wiftrans_rdna::memory_and_sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
+    super::wiftrans_rdna::compute_memory_checks(scope, at, COMPUTE, &words, &code, usable, memory_inputs);
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     if let Some(plan) = usable {
         super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);
@@ -493,7 +508,7 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
     {
         return Err("probe_compute_offer_unavailable");
     }
-    let out = offer_modes::translate_stage(&job.code, &job.plan, &job.spec)
+    let out = super::wiftrans_rdna::replay_translation(&job.code, &job.plan, &job.spec)
         .map_err(|_| "probe_translation_refused")?;
     if !out.warnings.is_empty()
         || crate::gpu::offer::shader_current()
@@ -880,6 +895,49 @@ mod tests {
             },
             256
         ));
+    }
+
+    #[test]
+    fn dispatch_memory_capture_preserves_rsrc2_without_a_complete_specialization() {
+        let mut regs = Regs::unwritten();
+        let missing = compute_memory_inputs(&regs, 0);
+        assert_eq!(missing, ComputeMemoryInputs { rsrc2: None, local: None, wave64: true });
+        regs.set(Space::Sh, compute::REG_RSRC2, (1 << 10) | (511 << 15));
+        regs.set(Space::Sh, compute::REG_NUM_THREAD_X, 0x1234_0040);
+        let partial = compute_memory_inputs(&regs, compute::INITIATOR_W32);
+        assert_eq!(partial, ComputeMemoryInputs { rsrc2: Some((1 << 10) | (511 << 15)), local: None, wave64: false });
+        regs.set(Space::Sh, compute::REG_NUM_THREAD_X + 1, 1);
+        regs.set(Space::Sh, compute::REG_NUM_THREAD_X + 2, 1);
+        assert_eq!(compute_memory_inputs(&regs, 0).local, Some([64, 1, 1]));
+        assert!(!regs.proven(Space::Sh, compute::REG_RSRC1));
+
+        // Captured and missing facts come through the same production bridge.
+        let ds_read = rdna::tables::DS.iter().find(|(_, name)| *name == "ds_read_b32").unwrap().0;
+        let words = [0xd800_0000 | u32::from(ds_read) << 18, 0, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let report = |inputs: ComputeMemoryInputs| {
+            let at = At { queue: 0, submit: 1, seq: 2, packet: 0x1000 };
+            let mut scope = Scope::default();
+            super::super::wiftrans_rdna::lds_size(&mut scope, at, COMPUTE, inputs.rsrc2);
+            super::super::wiftrans_rdna::compute_memory_checks(&mut scope, at, COMPUTE, &words, &code, None, inputs);
+            let mut text = String::new();
+            scope.canonical(&super::super::Frame::new(0));
+            scope.report(0, &mut text, &mut super::super::Summary::default());
+            text
+        };
+        let exact = report(compute_memory_inputs(&regs, 0));
+        for expected in [
+            "mode=EXACT outcome=PASS reason=tg_size_subgroup_waves",
+            "mode=EXACT outcome=PASS reason=tg_size_waves_over_field",
+            "mode=EXACT outcome=PASS reason=ds_lds_unemitted",
+            "mode=EXACT outcome=FAIL reason=lds_size_over_limit",
+        ] {
+            assert!(exact.contains(expected), "missing {expected}: {exact}");
+        }
+        assert!(!exact.contains("domain=\"COMPUTE_PGM_RSRC2.LDS_SIZE"), "{exact}");
+        let missing = report(missing);
+        assert!(missing.contains("domain=\"COMPUTE_PGM_RSRC2.TG_SIZE_EN\""), "{missing}");
+        assert!(missing.contains("domain=\"COMPUTE_PGM_RSRC2.LDS_SIZE"), "{missing}");
     }
 
     fn job() -> Job {

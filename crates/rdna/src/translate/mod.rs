@@ -4470,7 +4470,7 @@ pub(crate) fn pops_end(tr: &mut T) -> R<()> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
-    translate_with(code, plan, spec, SgFrame::Exact32, 0, false, false)
+    translate_with::<false>(code, plan, spec, SgFrame::Exact32, 0, false, false)
 }
 
 /// [`translate`] for a stage that runs in subgroups of `subgroup_lanes` invocations (the device's reported `subgroupSize`, or the
@@ -4478,11 +4478,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 /// [`SgFrame`] ([`SgFrame::for_size`]: 32 lanes the guest wave as it was, 64 or 128 a window of it, any other size a named refusal at
 /// the first guest cross-lane form), and a wave64 lane read outside the workgroup exchange ([`wlane::LaneRead`]).
 pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
-    translate_with(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes, false, false)
+    translate_with::<false>(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes, false, false)
 }
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
-pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
+pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
@@ -4579,7 +4579,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         sb_u32: b.type_pointer(None, StorageClass::StorageBuffer, u32t),
     };
     let sampler_ty = b.type_sampler();
-    let (sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why) = wave_setup(code, spec);
+    let (sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why) = wave_setup::<REPLAY>(code, spec);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
     if preflight::wrap_unoffered(spec) {
@@ -5632,15 +5632,12 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
 // The replay proof needs the same control-flow and wave-mask choice as the
 // emitter. The remainder of translation consumes these facts without visiting.
 #[inline]
-fn wave_setup(
+fn wave_setup<const REPLAY: bool>(
     code: &[Inst], spec: &Spec,
 ) -> (Appends, Option<&'static str>, bool, bool, bool, Option<&'static str>) {
     // Wave-aggregated appends per subgroup: structured translations only
     // (each subgroup runs the appends' blocks together).
-    let structured = {
-        let starts = block_starts(code);
-        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
-    };
+    let structured = structured_wave_code(code, spec.force_dispatcher, spec.dispatcher_for_loops);
     let (sg, sg_why) = match spec.sg_appends {
         false => (Appends::default(), None),
         true if !structured => (Appends::default(), Some("a dispatcher translation")),
@@ -5649,26 +5646,26 @@ fn wave_setup(
             Err(why) => (Appends::default(), Some(why)),
         },
     };
-    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    let (lockstep, one_wave) = lockstep_mode::<REPLAY>(spec, code, &sg.ballots);
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    let wave_masks = lockstep && one_wave && (REPLAY || wave_masks_wanted(spec.code_base)) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
     // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
     // too, by address), where the translation allows.
-    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base);
+    let sg_waves_asked = spec.sg_waves || (!REPLAY && sg_waves_wanted(spec.code_base));
     let sg_waves_why = if !sg_waves_asked {
         None
     } else if !wave_masks {
         Some("not in wave-mask mode")
     } else {
-        sg_waves_refusal(spec, code, structured)
+        sg_waves_refusal(spec.stage, spec.wave64, code, structured)
     };
     let sg_waves = sg_waves_asked && sg_waves_why.is_none();
     (sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why)
@@ -5682,8 +5679,9 @@ fn mip_resources(code: &[Inst], plan: &Plan) -> BTreeSet<usize> {
         .collect()
 }
 
-fn memory_subgroup_waves(code: &[Inst], spec: &Spec) -> bool {
-    wave_setup(code, spec).4
+fn structured_wave_code(code: &[Inst], force_dispatcher: bool, dispatcher_for_loops: bool) -> bool {
+    let starts = block_starts(code);
+    starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !force_dispatcher && (loops.is_empty() || !dispatcher_for_loops))
 }
 
 fn wave_masks_wanted(addr: u64) -> bool {
@@ -5707,8 +5705,8 @@ fn sg_waves_wanted(addr: u64) -> bool {
 /// invocations take its branches together), with no LDS (the waves would
 /// address the workgroup's alike) or lane exchange through it, and no
 /// s_barrier.
-fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'static str> {
-    if spec.stage != Stage::Compute || !spec.wave64 {
+fn sg_waves_refusal(stage: Stage, wave64: bool, code: &[Inst], structured: bool) -> Option<&'static str> {
+    if stage != Stage::Compute || !wave64 {
         return Some("not a wave64 compute program");
     }
     if !structured {
@@ -5725,7 +5723,7 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
-fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
+fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
@@ -5738,7 +5736,7 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
     let mask_values = spec.stage == Stage::Compute
         && one_wave
         && !uses_lds
-        && std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0")
+        && (REPLAY || std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0"))
         && crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots);
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
@@ -5747,10 +5745,10 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
     let lockstep = spec.stage == Stage::Compute
         && (uses_lds || mask_values || divergent_lanes)
         && (one_wave || !wave_scalars)
-        && std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0")
+        && (REPLAY || std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0"))
         && !spec.per_lane
         && !spec.lockstep_off
-        && !lockstep_off(spec.code_base);
+        && (REPLAY || !lockstep_off(spec.code_base));
     (lockstep, one_wave)
 }
 

@@ -597,3 +597,56 @@ fn asking_for_memory_visits_leaves_strict_translation_unchanged() {
     );
     assert!(visits.iter().any(|row| row.visit().site == BUFFER_LOAD));
 }
+
+#[test]
+fn captured_tg_size_and_lds_use_native_predicates_instead_of_stand_ins() {
+    let code = crate::decode_program(&ds("ds_read_b32", false, 0)).unwrap();
+    let base = ComputeMemoryInputs { rsrc2: None, local: None, wave64: true };
+    let rows = |inputs| {
+        let mut rows = Vec::new();
+        compute_memory_lowering(&code, None, inputs, |row| rows.push(row.visit()));
+        rows
+    };
+    let verdict = |rows: &[Visit], site| rows.iter().find(|row| row.site == site).map(|row| row.verdict);
+    let unknown = rows(base);
+    assert!(matches!(verdict(&unknown, TG_SUBGROUP), Some(Verdict::Projected(_))));
+    assert!(matches!(verdict(&unknown, TG_WAVES), Some(Verdict::Projected(_))));
+    assert!(matches!(verdict(&unknown, DS_LDS), Some(Verdict::Projected(_))));
+
+    for lds in 0..=511 {
+        let mut visits = Vec::new();
+        data_share(&code[0], Stage::Compute, None, Some(lds << 15), &mut |row| visits.push(row.visit()));
+        assert_eq!(verdict(&visits, DS_LDS), Some(Verdict::Exact(lds != 0)), "LDS_SIZE={lds}");
+    }
+    let addtid = crate::decode_program(&ds("ds_read_addtid_b32", false, 0)).unwrap();
+    for (word, expected) in [(None, Some(false)), (Some(0), None), (Some(1 << 15), Some(true))] {
+        let mut visits = Vec::new();
+        data_share(&addtid[0], Stage::Compute, None, word, &mut |row| visits.push(row.visit()));
+        match expected {
+            Some(false) => assert!(matches!(verdict(&visits, DS_LDS), Some(Verdict::Projected(_)))),
+            Some(true) => assert_eq!(verdict(&visits, DS_LDS), Some(Verdict::Exact(true))),
+            None => assert_eq!(verdict(&visits, DS_LDS), None),
+        }
+    }
+    for (wave64, width) in [(false, 32), (true, 64)] {
+        for (threads, passes) in [(1, true), (width, true), (width * 32, true), (width * 32 + 1, false)] {
+            let on = rows(ComputeMemoryInputs {
+                rsrc2: Some(TG_SIZE_EN), local: Some([threads, 1, 1]), wave64,
+            });
+            assert_eq!(verdict(&on, TG_SUBGROUP), Some(Verdict::Exact(true)));
+            assert_eq!(verdict(&on, TG_WAVES), Some(Verdict::Exact(passes)));
+        }
+        let off = rows(ComputeMemoryInputs { rsrc2: Some(0), local: None, wave64 });
+        assert_eq!(verdict(&off, TG_SUBGROUP), None);
+        assert_eq!(verdict(&off, TG_WAVES), None);
+        assert_eq!(verdict(&off, DS_LDS), Some(Verdict::Exact(false)));
+    }
+    let local_absent = rows(ComputeMemoryInputs { rsrc2: Some(TG_SIZE_EN), ..base });
+    assert_eq!(verdict(&local_absent, TG_SUBGROUP), Some(Verdict::Exact(true)));
+    assert!(matches!(verdict(&local_absent, TG_WAVES), Some(Verdict::Projected(_))));
+    let rsrc2_absent = rows(ComputeMemoryInputs { local: Some([64 * 32 + 1, 1, 1]), ..base });
+    assert!(matches!(
+        verdict(&rsrc2_absent, TG_WAVES),
+        Some(Verdict::Projected(Projection { applicable_bits: 2, pass_bits: 0, .. }))
+    ));
+}

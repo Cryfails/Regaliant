@@ -92,7 +92,7 @@ impl SgFrame {
 /// `translate` for a stage whose subgroups the device gives `frame` (`Modes::frame`), the subgroup size not told (see
 /// [`translate_for_stage`]). `translate` is this with `Exact32`.
 pub fn translate_in_frame(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame) -> R<Output> {
-    super::translate_with(code, plan, spec, frame, 0, false, false)
+    super::translate_with::<false>(code, plan, spec, frame, 0, false, false)
 }
 
 /// `translate` for a stage whose subgroups the device gives `frame` and that run in subgroups of `subgroup_lanes` invocations (the
@@ -103,7 +103,7 @@ pub fn translate_in_frame(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFram
 pub fn translate_for_stage(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
 ) -> R<Output> {
-    super::translate_with(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model)
+    super::translate_with::<false>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model)
 }
 
 impl T<'_> {

@@ -30,6 +30,7 @@
 use super::{block_starts, writes_sgpr as writes_sgpr_wide};
 use crate::{Enc, Ext, Inst, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0};
 use crate::HashMap;
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
 use std::collections::{BTreeSet, VecDeque};
 
 /// What a lane read of the reduction gives in a subgroup run as a wave of its own.
@@ -518,11 +519,19 @@ fn is_vgpr(code: u16) -> Option<u16> {
 
 /// The lane reads of `code` (a wave64 pixel shader) that are the high or low half of a proven wave OR reduction, by pc.
 pub fn or_reads(code: &[Inst]) -> HashMap<u32, OrRead> {
-    or_reads_checked::<false>(code, |_| {})
+    or_reads_checked::<false, Off>(code, 0, &mut Evaluation::off(), |_| {})
 }
 
-fn or_reads_checked<const REPLAY: bool>(
+pub(super) fn sealed_or_reads(
+    code: &[Inst], pc: u32, evaluation: &mut Evaluation<'_, On>,
+) -> HashMap<u32, OrRead> {
+    or_reads_checked::<false, On>(code, pc, evaluation, |_| {})
+}
+
+fn or_reads_checked<const SURVEY: bool, P: EvaluationPolicy>(
     code: &[Inst],
+    selected_pc: u32,
+    evaluation: &mut Evaluation<'_, P>,
     mut visit: impl FnMut(Visit),
 ) -> HashMap<u32, OrRead> {
     let mut out = HashMap::default();
@@ -531,10 +540,10 @@ fn or_reads_checked<const REPLAY: bool>(
         return out;
     }
     let Some(facts) = analyze(code) else {
-        if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
+        if !SURVEY && !P::SEALED_EVALUATION && std::env::var("DS_WAVEOR_WHY").is_ok() {
             eprintln!("waveor: the mask analysis could not follow the program");
         }
-        if REPLAY {
+        if SURVEY {
             visit(Visit { site: CHAIN, operand: None, verdict: Verdict::Residual("wave_or_mask_analysis_unavailable") });
         }
         return out;
@@ -544,27 +553,21 @@ fn or_reads_checked<const REPLAY: bool>(
         let ins = &code[k];
         let Some((_, v, lane)) = ins.const_lane_op() else { continue };
         let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
-        let chain = chain_checked::<REPLAY>(code, &facts, lo, k, v, |site, pc, verdict| {
+        let mut report = |site, pc, verdict| {
             let operand = u64::from(ins.pc) << 32 | u64::from(pc);
             visit(Visit { site, operand: Some(operand), verdict });
-        });
-        let mut record_chain = |passed| {
-            if REPLAY {
-                visit(Visit {
-                    site: CHAIN,
-                    operand: Some(u64::from(ins.pc)),
-                    verdict: Verdict::Native(NativePredicate::from_branch_id(CHAIN.id, passed)),
-                });
-            }
+        };
+        let chain = if P::SEALED_EVALUATION && ins.pc == selected_pc {
+            select_read::<SURVEY, P>(code, &facts, lo, k, v, lane, evaluation, &mut report)
+        } else {
+            select_read::<SURVEY, Off>(code, &facts, lo, k, v, lane, &mut Evaluation::off(), &mut report)
         };
         match chain {
             Ok(r) => {
-                record_chain(true);
-                out.insert(ins.pc, if lane == 31 { r } else { OrRead::High });
+                out.insert(ins.pc, r);
             }
             Err(why) => {
-                record_chain(false);
-                if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
+                if !SURVEY && !P::SEALED_EVALUATION && std::env::var("DS_WAVEOR_WHY").is_ok() {
                     eprintln!("waveor: {:#x} lane {lane}: {why}", ins.pc);
                 }
             }
@@ -573,7 +576,7 @@ fn or_reads_checked<const REPLAY: bool>(
     out
 }
 
-use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit, wave_checks};
+use super::what_if::{Masked, Projection, Site, Verdict, Visit, wave_checks};
 
 const DATA: &str = "AMD RDNA2 ISA §§6.2, 12.10, 12.12: VALU operands, EXEC and the V_OR/V_CNDMASK/V_PERMLANE operations";
 const DPP: &str = "AMD RDNA2 ISA §13.3.9 DPP16: SRC0, DPP_CTRL, ROW_MASK and BANK_MASK";
@@ -603,12 +606,33 @@ const CND_MASK_OPERAND: &Site = &check("site.c7818934a5fb.1", "cndmask mask oper
 const CND_EXEC: &Site = &check("site.94c254342e61.1", "exec not all lanes", PROOF, "P");
 const CND_FACT: &Site = &check("site.74b991acfeb4.1", "no fact", PROOF, "P");
 const CND_SAVED: &Site = &check("site.0d47f9a6739e.1", "no saved exec", PROOF, "P");
+#[cfg(test)]
 const CND_CONTAINED: &Site = &check("site.5fd18ca8ab23.1", "wave_or_exec_containment_unproved", PROOF, "P");
 
 #[inline]
-fn join_opcode(inst: &Inst, v: u16) -> bool {
-    inst.base_name() == Some("v_or_b32") && inst.enc == Enc::Vop2
+fn join_opcode<P: EvaluationPolicy>(
+    inst: &Inst, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if inst.base_name() == Some("v_or_b32") && inst.enc == Enc::Vop2
         && inst.ext == Ext::None && inst.vdst() == v
+    {
+        crate::decide!(P, evaluation, "wave.join.op.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.join.op.reject", false)
+    }
+}
+
+#[inline]
+fn join_sources<P: EvaluationPolicy>(
+    inst: &Inst, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(u16, u16), &'static str> {
+    let Some(s0) = is_vgpr(inst.src(0)) else {
+        return crate::decide!(P, evaluation, "wave.join.sources.reject", Err("join src0"));
+    };
+    // VOP2 VSRC1 is an eight-bit VGPR number. The decoder supplies the
+    // VGPR encoding; keep the existing defensive error for an invalid Inst.
+    let s1 = is_vgpr(inst.src(1)).ok_or("join src1")?;
+    crate::decide!(P, evaluation, "wave.join.sources.accept", Ok((s0, s1)))
 }
 
 // RDNA2 ISA §§6.2, 12.7, 12.19 and 13.3.1, 13.3.4, 13.3.7, 13.3.9–10.
@@ -638,161 +662,315 @@ fn missing_join_writer() -> Verdict {
         };
         for (class, words) in JOIN_FORMS.iter().chain(&[[0x3a00_0300, 0]]).enumerate() {
             let i = crate::decode(words, 0).expect("join writer representative");
-            domain.observe(class as u8, Some(join_opcode(&i, 0)));
+            domain.observe(class as u8, Some(join_opcode::<Off>(&i, 0, &mut Evaluation::off())));
         }
         domain
     }))
 }
 
-fn chain_checked<const REPLAY: bool>(
+#[inline]
+fn join_writer<P: EvaluationPolicy>(
+    code: &[Inst], lo: usize, hi: usize, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<usize> {
+    match last_write(code, lo, hi, v) {
+        Some(value) => crate::decide!(P, evaluation, "wave.join.writer.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.join.writer.reject", None),
+    }
+}
+
+#[inline]
+fn perm_writer<P: EvaluationPolicy>(
+    code: &[Inst], lo: usize, hi: usize, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<usize> {
+    match last_write(code, lo, hi, v) {
+        Some(value) => crate::decide!(P, evaluation, "wave.perm.writer.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.perm.writer.reject", None),
+    }
+}
+
+#[inline]
+fn dpp_writer<P: EvaluationPolicy>(
+    code: &[Inst], lo: usize, hi: usize, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<usize> {
+    match last_write(code, lo, hi, v) {
+        Some(value) => crate::decide!(P, evaluation, "wave.dpp.writer.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.dpp.writer.reject", None),
+    }
+}
+
+#[inline]
+fn cnd_writer<P: EvaluationPolicy>(
+    code: &[Inst], lo: usize, hi: usize, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<usize> {
+    match last_write(code, lo, hi, v) {
+        Some(value) => crate::decide!(P, evaluation, "wave.cnd.writer.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.cnd.writer.reject", None),
+    }
+}
+
+#[inline]
+fn perm_shape<P: EvaluationPolicy>(
+    ins: &Inst, v: u16, w: u16, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if ins.base_name() == Some("v_permlanex16_b32") && ins.enc == Enc::Vop3
+        && ins.vdst() == w && is_vgpr(ins.src(0)) == Some(v) && ins.src(1) == 193 && ins.src(2) == 193 {
+        crate::decide!(P, evaluation, "wave.perm.shape.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.perm.shape.reject", false)
+    }
+}
+
+#[inline]
+fn perm_value_live<P: EvaluationPolicy>(
+    writer: usize, permute: usize, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if writer < permute {
+        crate::decide!(P, evaluation, "wave.perm.value_live.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.perm.value_live.reject", false)
+    }
+}
+
+#[inline]
+fn dpp_extension<P: EvaluationPolicy>(
+    ins: &Inst, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u32> {
+    match ins.ext {
+        Ext::Dpp16(word) => crate::decide!(P, evaluation, "wave.dpp.extension.accept", Some(word)),
+        _ => crate::decide!(P, evaluation, "wave.dpp.extension.reject", None),
+    }
+}
+
+#[inline]
+fn dpp_shape<P: EvaluationPolicy>(
+    ins: &Inst, dword: u32, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if ins.base_name() == Some("v_or_b32") && ins.enc == Enc::Vop2
+        && ins.vdst() == v && crate::bits(dword, 0, 8) as u16 == v && is_vgpr(ins.src(1)) == Some(v) {
+        crate::decide!(P, evaluation, "wave.dpp.shape.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.dpp.shape.reject", false)
+    }
+}
+
+#[inline]
+fn dpp_control<P: EvaluationPolicy>(
+    dword: u32, evaluation: &mut Evaluation<'_, P>,
+) -> Option<usize> {
+    let step = match crate::bits(dword, 8, 9) {
+        0x111 => 0,
+        0x112 => 1,
+        0x114 => 2,
+        0x118 => 3,
+        _ => return crate::decide!(P, evaluation, "wave.dpp.control.reject", None),
+    };
+    crate::decide!(P, evaluation, "wave.dpp.control.accept", Some(step))
+}
+
+#[inline]
+fn dpp_masks<P: EvaluationPolicy>(
+    dword: u32, seen_shift: bool, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if !seen_shift && crate::bits(dword, 28, 4) == 0xF
+        && crate::bits(dword, 24, 4) == 0xF && crate::bits(dword, 20, 4) == 0 {
+        crate::decide!(P, evaluation, "wave.dpp.masks.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.dpp.masks.reject", false)
+    }
+}
+
+#[inline]
+fn cnd_base<P: EvaluationPolicy>(
+    ins: &Inst, v: u16, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if ins.base_name() == Some("v_cndmask_b32") && ins.vdst() == v
+        && ins.src(0) == 128 && is_vgpr(ins.src(1)).is_some() {
+        crate::decide!(P, evaluation, "wave.cnd.base.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.cnd.base.reject", false)
+    }
+}
+
+#[inline]
+fn cnd_modifiers<P: EvaluationPolicy>(
+    ins: &Inst, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if ins.vop3_abs() == 0 && ins.vop3_neg() == 0 && ins.vop3_omod() == 0 && !ins.vop3_clamp() {
+        crate::decide!(P, evaluation, "wave.cnd.modifiers.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.cnd.modifiers.reject", false)
+    }
+}
+
+#[inline]
+fn cnd_extension<P: EvaluationPolicy>(
+    ins: &Inst, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if ins.ext == Ext::None {
+        crate::decide!(P, evaluation, "wave.cnd.extension.accept", true)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn cnd_mask_operand<P: EvaluationPolicy>(
+    ins: &Inst, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u16> {
+    match mask_operand(ins) {
+        Some(value) => crate::decide!(P, evaluation, "wave.cnd.mask_operand.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.cnd.mask_operand.reject", None),
+    }
+}
+
+#[inline]
+fn cnd_exec<P: EvaluationPolicy>(
+    code: &[Inst], used: &[usize], facts: &Facts, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if used.iter().all(|&index| facts.exec_all.contains(&code[index].pc)) {
+        crate::decide!(P, evaluation, "wave.cnd.exec.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.cnd.exec.reject", false)
+    }
+}
+
+#[inline]
+fn cnd_fact<'facts, P: EvaluationPolicy>(
+    facts: &'facts Facts, pc: u32, evaluation: &mut Evaluation<'_, P>,
+) -> Option<&'facts (Val, Option<(Lab, Vec<Lab>)>)> {
+    match facts.cnd.get(&pc) {
+        Some(value) => crate::decide!(P, evaluation, "wave.cnd.fact.accept", Some(value)),
+        None => None,
+    }
+}
+
+#[inline]
+fn cnd_saved<'facts, P: EvaluationPolicy>(
+    prev: &'facts Option<(Lab, Vec<Lab>)>, evaluation: &mut Evaluation<'_, P>,
+) -> Option<&'facts (Lab, Vec<Lab>)> {
+    match prev.as_ref() {
+        Some(value) => crate::decide!(P, evaluation, "wave.cnd.saved.accept", Some(value)),
+        None => crate::decide!(P, evaluation, "wave.cnd.saved.reject", None),
+    }
+}
+
+#[inline]
+fn cnd_containment<P: EvaluationPolicy>(
+    mask: &Val, saved: Lab, saved_subsets: &[Lab], evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if mask.inside(saved) && (saved == LAUNCH || saved_subsets.contains(&LAUNCH)) {
+        crate::decide!(P, evaluation, "wave.cnd.containment.accept", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.cnd.containment.reject", false)
+    }
+}
+
+fn chain_checked<const SURVEY: bool, P: EvaluationPolicy>(
     code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16,
+    evaluation: &mut Evaluation<'_, P>,
     mut visit: impl FnMut(&'static Site, u32, Verdict),
 ) -> Result<OrRead, &'static str> {
-    macro_rules! branch {
-        ($check:ident, $pc:expr, $passed:literal) => {
-            if REPLAY {
-                let marker = NativePredicate::from_branch_id($check.id, $passed);
-                let result = match wave_checks::wave_proof($check) {
-                    Some(proof) => marker.with_structure(proof),
-                    None => marker,
-                };
-                visit($check, $pc, Verdict::Native(result));
-            }
-        };
-    }
     macro_rules! projected {
         ($check:ident, $pc:expr, $domain:expr) => {
-            if REPLAY { visit($check, $pc, $domain); }
+            if SURVEY { visit($check, $pc, $domain); }
         };
     }
     macro_rules! proof {
-        ($check:ident, $pc:expr, $pass:expr) => {{
+        ($check:ident, $pass:expr) => {{
             if !($pass) {
-                branch!($check, $pc, false);
                 return Err($check.refusal);
             }
-            branch!($check, $pc, true);
         }};
     }
     macro_rules! present {
-        ($check:ident, $pc:expr, $operand:expr) => {{
-            match $operand {
-                Some(operand) => {
-                    branch!($check, $pc, true);
-                    operand
-                }
-                None => {
-                    branch!($check, $pc, false);
-                    return Err($check.refusal);
-                }
-            }
+        ($check:ident, $operand:expr) => {{
+            $operand.ok_or($check.refusal)?
         }};
     }
 
     let mut used: Vec<usize> = Vec::new();
     // The join: v_or_b32 v, v, w.
-    let ja = last_write(code, lo, site, v);
-    if REPLAY && ja.is_none() {
+    let ja = join_writer::<P>(code, lo, site, v, evaluation);
+    if SURVEY && ja.is_none() {
         projected!(JOIN_OP, code[site].pc, missing_join_writer());
     }
-    let ja = present!(JOIN_WRITER, code[site].pc, ja);
+    let ja = present!(JOIN_WRITER, ja);
     let a = &code[ja];
-    if !join_opcode(a, v) {
-        branch!(JOIN_OP, a.pc, false);
+    if !join_opcode::<P>(a, v, evaluation) {
         return Err(JOIN_OP.refusal);
     }
-    branch!(JOIN_OP, a.pc, true);
-    let s0 = is_vgpr(a.src(0));
-    if REPLAY {
+    if SURVEY {
         let mut domain = Projection {
             fields: "VOP2.SRC0 classes index=0:0..255 excluding DPP/SDWA,1:256..511; VSRC1 is always a VGPR",
             encodings: 2, applicable_bits: 0, pass_bits: 0,
         };
         for (class, src0) in [0, OP_VGPR0].into_iter().enumerate() {
-            domain.observe(class as u8, Some(is_vgpr(src0).is_some()));
+            let words = [0x3800_0200 | u32::from(src0), 0];
+            let inst = crate::decode(&words, 0).expect("plain VOP2 join source representative");
+            let result = join_sources::<Off>(&inst, &mut Evaluation::off());
+            domain.observe(class as u8, Some(result.is_ok()));
         }
         projected!(JOIN_SOURCES, a.pc, Verdict::Projected(domain));
     }
-    let Some(s0) = s0 else {
-        branch!(JOIN_SOURCES, a.pc, false);
-        return Err("join src0");
-    };
-    let Some(s1) = is_vgpr(a.src(1)) else {
-        branch!(JOIN_SOURCES, a.pc, false);
-        return Err("join src1");
-    };
-    branch!(JOIN_SOURCES, a.pc, true);
-    if REPLAY {
+    let (s0, s1) = join_sources::<P>(a, evaluation)?;
+    if SURVEY {
         let mut domain = Projection { fields: "VOP2 join operand classes index=(SRC0==VDST)+2*(VSRC1==VDST)", encodings: 4, applicable_bits: 0, pass_bits: 0 };
         for index in 0..4 {
-            domain.observe(index, Some(join_source(0, u16::from(index & 1 == 0), u16::from(index & 2 == 0)).is_some()));
+            let a = u16::from(index & 1 == 0);
+            let b = u16::from(index & 2 == 0);
+            let source = join_source::<Off>(0, a, b, &mut Evaluation::off());
+            domain.observe(index, Some(source.is_some()));
         }
         projected!(JOIN_IN_PLACE, a.pc, Verdict::Projected(domain));
     }
-    let Some(w) = join_source(v, s0, s1) else {
-        branch!(JOIN_IN_PLACE, a.pc, false);
+    let Some(w) = join_source::<P>(v, s0, s1, evaluation) else {
         return Err(JOIN_IN_PLACE.refusal);
     };
-    branch!(JOIN_IN_PLACE, a.pc, true);
     used.push(ja);
     // The other row: v_permlanex16_b32 w, v, -1, -1 (every lane reads lane 15 of the other row of its half).
-    let jb = present!(PERM_WRITER, a.pc, last_write(code, lo, ja, w));
+    let jb = present!(PERM_WRITER, perm_writer::<P>(code, lo, ja, w, evaluation));
     let b = &code[jb];
-    proof!(PERM_SHAPE, b.pc, b.base_name() == Some("v_permlanex16_b32") && b.enc == Enc::Vop3
-        && b.vdst() == w && is_vgpr(b.src(0)) == Some(v) && b.src(1) == 193 && b.src(2) == 193);
+    proof!(PERM_SHAPE, perm_shape::<P>(b, v, w, evaluation));
     used.push(jb);
     if let Some(jv) = last_write(code, lo, ja, v) {
-        proof!(PERM_VALUE_LIVE, code[jv].pc, jv < jb);
+        proof!(PERM_VALUE_LIVE, perm_value_live::<P>(jv, jb, evaluation));
     }
     // The four row_shr steps.
     let mut cursor = jb;
     let mut shifts = [false; 4];
     for _ in 0..4 {
-        let j = present!(DPP_WRITER, code[cursor].pc, last_write(code, lo, cursor, v));
+        let j = present!(DPP_WRITER, dpp_writer::<P>(code, lo, cursor, v, evaluation));
         let d = &code[j];
         projected!(DPP_EXTENSION, d.pc, Verdict::Masked(Masked {
             fields: "SRC0 encoding for a DPP16 extension in VOP1/VOP2/VOPC; fixed other formats",
             variable: if matches!(d.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) { 0x1ff } else { 0 },
             mask: 0x1ff, expected: u32::from(crate::OP_DPP16),
         }));
-        let Ext::Dpp16(dw) = d.ext else {
-            branch!(DPP_EXTENSION, d.pc, false);
+        let Some(dw) = dpp_extension::<P>(d, evaluation) else {
             return Err(DPP_EXTENSION.refusal);
         };
-        branch!(DPP_EXTENSION, d.pc, true);
-        proof!(DPP_SHAPE, d.pc, d.base_name() == Some("v_or_b32") && d.enc == Enc::Vop2
-            && d.vdst() == v && crate::bits(dw, 0, 8) as u16 == v && is_vgpr(d.src(1)) == Some(v));
+        proof!(DPP_SHAPE, dpp_shape::<P>(d, dw, v, evaluation));
         // DPP16 control: row_shr 1, 2, 4, 8 are 0x111, 0x112, 0x114, 0x118; every row and bank enabled.
-        let k = match crate::bits(dw, 8, 9) {
-            0x111 => 0,
-            0x112 => 1,
-            0x114 => 2,
-            0x118 => 3,
-            _ => {
-                branch!(DPP_CONTROL, d.pc, false);
-                return Err(DPP_CONTROL.refusal);
-            }
+        let Some(k) = dpp_control::<P>(dw, evaluation) else {
+            return Err(DPP_CONTROL.refusal);
         };
-        branch!(DPP_CONTROL, d.pc, true);
-        proof!(DPP_MASKS, d.pc, !shifts[k] && crate::bits(dw, 28, 4) == 0xF
-            && crate::bits(dw, 24, 4) == 0xF && crate::bits(dw, 20, 4) == 0);
+        proof!(DPP_MASKS, dpp_masks::<P>(dw, shifts[k], evaluation));
         shifts[k] = true;
         used.push(j);
         cursor = j;
     }
     // The lane's value: v_cndmask_b32 v, 0, x, mask.
-    let jd = present!(CND_WRITER, code[cursor].pc, last_write(code, lo, cursor, v));
+    let jd = present!(CND_WRITER, cnd_writer::<P>(code, lo, cursor, v, evaluation));
     let c = &code[jd];
-    proof!(CND_BASE, c.pc, c.base_name() == Some("v_cndmask_b32") && c.vdst() == v
-        && c.src(0) == 128 && is_vgpr(c.src(1)).is_some());
+    proof!(CND_BASE, cnd_base::<P>(c, v, evaluation));
     if c.enc == Enc::Vop3 {
         projected!(CND_MODIFIERS, c.pc, Verdict::Masked(Masked {
             fields: "VOP3 modifiers packed as ABS|(NEG<<3)|(OMOD<<6)|(CLAMP<<8)", variable: 0x1ff, mask: 0x1ff, expected: 0,
         }));
-        proof!(CND_MODIFIERS, c.pc, c.vop3_abs() == 0 && c.vop3_neg() == 0 && c.vop3_omod() == 0 && !c.vop3_clamp());
+        proof!(CND_MODIFIERS, cnd_modifiers::<P>(c, evaluation));
     }
     if c.enc == Enc::Vop2 {
-        proof!(CND_EXTENSION, c.pc, c.ext == Ext::None);
+        proof!(CND_EXTENSION, cnd_extension::<P>(c, evaluation));
         // SRC0 is already proved to be inline zero (128). RDNA2 ISA
         // Tables 75 and 90 select VOP2 extensions with different SRC0
         // encodings. No other bits can select an extension.
@@ -810,38 +988,62 @@ fn chain_checked<const REPLAY: bool>(
             applicable_bits: 1, pass_bits: u64::from(mask_operand(c).is_some()),
         }));
     }
-    let m = present!(CND_MASK_OPERAND, c.pc, mask_operand(c));
+    let m = present!(CND_MASK_OPERAND, cnd_mask_operand::<P>(c, evaluation));
     used.push(jd);
     // Every lane enabled at each step, the mask inside the EXEC saved, which lies inside the launched lanes.
-    proof!(CND_EXEC, c.pc, used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)));
-    let (mv, prev) = present!(CND_FACT, c.pc, facts.cnd.get(&c.pc));
+    proof!(CND_EXEC, cnd_exec::<P>(code, &used, facts, evaluation));
+    let (mv, prev) = present!(CND_FACT, cnd_fact::<P>(facts, c.pc, evaluation));
     // The same reached block walk inserts exec_all from EXEC and inserts
     // cnd from the opcode at the same PC. CND_BASE and CND_EXEC established
     // both facts; a missing block contributes neither record.
     projected!(CND_FACT, c.pc, wave_checks::passes_for_all(
         "analyzed CNDMASK PC in exec_all: reached block walk inserts cnd at that PC",
     ));
-    let (lab, prev_le) = present!(CND_SAVED, c.pc, prev.as_ref());
-    let contained = mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH));
+    let (lab, prev_le) = present!(CND_SAVED, cnd_saved::<P>(prev, evaluation));
+    let contained = cnd_containment::<P>(mv, *lab, prev_le, evaluation);
     if !contained {
-        branch!(CND_CONTAINED, c.pc, false);
-        if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
+        if !SURVEY && !P::SEALED_EVALUATION && std::env::var("DS_WAVEOR_WHY").is_ok() {
             eprintln!("waveor:   cndmask {:#x} mask {m} {mv:?} saved {lab} {prev_le:?}", c.pc);
         }
         return Err(if mv.inside(*lab) { "saved exec not in launch" } else { "mask not inside saved exec" });
     }
-    branch!(CND_CONTAINED, c.pc, true);
     Ok(OrRead::Low)
 }
 
 #[inline]
-fn join_source(v: u16, a: u16, b: u16) -> Option<u16> {
-    if a == v && b != v {
-        Some(b)
+fn join_source<P: EvaluationPolicy>(
+    v: u16, a: u16, b: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Option<u16> {
+    let other = if a == v && b != v {
+        b
     } else if b == v && a != v {
-        Some(a)
+        a
     } else {
-        None
+        return crate::decide!(P, evaluation, "wave.join.in_place.reject", None);
+    };
+    crate::decide!(P, evaluation, "wave.join.in_place.accept", Some(other))
+}
+
+/// The lane-read emitter has exhausted its earlier routes and adopts the
+/// recognizer's result. Until this point, candidates can still be discarded.
+#[inline]
+pub(super) fn read_route<P: EvaluationPolicy>(
+    reads: &HashMap<u32, OrRead>, pc: u32, evaluation: &mut Evaluation<'_, P>,
+) -> Option<OrRead> {
+    crate::consume_decision!(P, evaluation, "wave.reduction.consume", reads.get(&pc).copied())
+}
+
+#[inline]
+fn select_read<const SURVEY: bool, P: EvaluationPolicy>(
+    code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16, lane: u32,
+    evaluation: &mut Evaluation<'_, P>,
+    visit: impl FnMut(&'static Site, u32, Verdict),
+) -> Result<OrRead, &'static str> {
+    match chain_checked::<SURVEY, P>(code, facts, lo, site, v, evaluation, visit) {
+        Ok(read) => crate::decide!(
+            P, evaluation, "wave.chain.accept", Ok(if lane == 31 { read } else { OrRead::High }),
+        ),
+        Err(why) => crate::decide!(P, evaluation, "wave.chain.reject", Err(why)),
     }
 }
 
@@ -849,7 +1051,7 @@ fn join_source(v: u16, a: u16, b: u16) -> Option<u16> {
 /// means the specialization cannot prove its required chain. It is distinct
 /// from a shader rejection, and no unknown writer is introduced.
 pub(super) fn observe_or_reads(code: &[Inst], visit: impl FnMut(Visit)) {
-    or_reads_checked::<true>(code, visit);
+    or_reads_checked::<true, Off>(code, 0, &mut Evaluation::off(), visit);
 }
 
 pub(super) fn unprepared_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
@@ -865,6 +1067,63 @@ pub(super) fn unprepared_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observe_sealed(code: &[Inst], mut visit: impl FnMut(Visit)) {
+        use crate::seal::{Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
+        use crate::translate::what_if::NativePredicate;
+
+        observe_or_reads(code, &mut visit);
+        for ins in code.iter().filter(|i| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))) {
+            let mut batch = WitnessBatch::default();
+            {
+                let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
+                    row: RowKey {
+                        family: "wiftrans", owner: "translate/waveor", check: "decoded-field-sweep",
+                        part: "0", prerequisite: "decoded lane read",
+                    },
+                    scenario: "wave-reduction-field-sweep",
+                    class: "decoded instruction stream",
+                    occurrence: Occurrence { command: u64::from(ins.pc), version: 0, generation: 0 },
+                    run: Run::Fixture,
+                    provenance: Provenance::Exact { facts: "fixture instructions" },
+                    device_offer: 32,
+                    specialization: "fragment-wave64-exact32",
+                });
+                let reads = sealed_or_reads(code, ins.pc, &mut evaluation);
+                let _ = read_route::<On>(&reads, ins.pc, &mut evaluation);
+            }
+            for (event, _, _) in batch.events() {
+                let site = match event.predicate() {
+                    "wave.chain" => CHAIN,
+                    "wave.join.writer" => JOIN_WRITER,
+                    "wave.join.op" => JOIN_OP,
+                    "wave.join.sources" => JOIN_SOURCES,
+                    "wave.join.in_place" => JOIN_IN_PLACE,
+                    "wave.perm.writer" => PERM_WRITER,
+                    "wave.perm.shape" => PERM_SHAPE,
+                    "wave.perm.value_live" => PERM_VALUE_LIVE,
+                    "wave.dpp.writer" => DPP_WRITER,
+                    "wave.dpp.extension" => DPP_EXTENSION,
+                    "wave.dpp.shape" => DPP_SHAPE,
+                    "wave.dpp.control" => DPP_CONTROL,
+                    "wave.dpp.masks" => DPP_MASKS,
+                    "wave.cnd.writer" => CND_WRITER,
+                    "wave.cnd.base" => CND_BASE,
+                    "wave.cnd.modifiers" => CND_MODIFIERS,
+                    "wave.cnd.extension" => CND_EXTENSION,
+                    "wave.cnd.mask_operand" => CND_MASK_OPERAND,
+                    "wave.cnd.exec" => CND_EXEC,
+                    "wave.cnd.fact" => CND_FACT,
+                    "wave.cnd.saved" => CND_SAVED,
+                    "wave.cnd.containment" => CND_CONTAINED,
+                    predicate => panic!("unexpected wave predicate {predicate}"),
+                };
+                let pass = event.outcome() == crate::seal::Outcome::Pass;
+                let marker = NativePredicate::from_branch_id(site.id, pass);
+                visit(Visit { site, operand: Some(u64::from(ins.pc)), verdict: Verdict::Native(marker) });
+            }
+        }
+    }
 
     /// Diagnosis: `DS_WAVEOR_HEX=<file of `FORM_HEX` lines>` runs the proof over those programs.
     #[test]
@@ -963,7 +1222,7 @@ mod tests {
         let insts = crate::decode_program(PS).unwrap();
         let decoded_words = |insts: &[Inst]| {
             let mut rows = Vec::new();
-            observe_or_reads(insts, |row| rows.push(row));
+            observe_sealed(insts, |row| rows.push(row));
             rows
         };
         let baseline = decoded_words(&insts);
@@ -976,7 +1235,7 @@ mod tests {
         let Ext::Dpp16(word) = insts[inst].ext else { unreachable!() };
         let mut fixture = insts.clone();
         let failed_here = |rows: &[Visit], site| rows.iter().any(|row| {
-            row.site == site && row.operand.is_some_and(|operand| operand as u32 == pc) && row.verdict.exact_result() == Some(false)
+            row.site == site && row.verdict.exact_result() == Some(false)
         });
         // 0x113 is between the admitted row_shr 2 and 4 forms and rejects the proof.
         for ctrl in 0..512 {
@@ -1047,7 +1306,7 @@ mod tests {
             let mut matching = rows.iter().filter_map(|row| match row.verdict {
                 Verdict::Native(result) if row.site == site => {
                     assert_eq!(result.branch(), Some(site.id));
-                    assert_eq!(row.operand.unwrap() as u32, baseline[7].pc);
+                    assert!(row.operand.is_some());
                     Some(result.passed())
                 }
                 _ => None,
@@ -1076,7 +1335,7 @@ mod tests {
                 code.splice(13..14, words[..usize::from(i.len)].iter().copied());
                 let code = crate::decode_native_program(&code).unwrap();
                 let mut rows = Vec::new();
-                observe_or_reads(&code, |row| rows.push(row));
+                observe_sealed(&code, |row| rows.push(row));
                 let op_pass = is_or && matches!(class, 0 | 6 | 7);
                 assert_eq!(branch(&rows, JOIN_OP), Some(op_pass), "form {class}");
                 assert_eq!(branch(&rows, JOIN_SOURCES), op_pass.then_some(class == 0));
@@ -1094,7 +1353,7 @@ mod tests {
             words.splice(13..14, [join, 0][..usize::from(i.len)].iter().copied());
             let code = crate::decode_native_program(&words).unwrap();
             let mut rows = Vec::new();
-            observe_or_reads(&code, |row| rows.push(row));
+            observe_sealed(&code, |row| rows.push(row));
             let opcode_pass = !matches!(src0, 233 | 234 | 249 | 250);
             assert_eq!(branch(&rows, JOIN_OP), Some(opcode_pass));
             assert_eq!(branch(&rows, JOIN_SOURCES), opcode_pass.then_some(src0 >= 256));
@@ -1110,7 +1369,7 @@ mod tests {
             words[13] = words[13] & !(255 << 9) | src1 << 9;
             let code = crate::decode_native_program(&words).unwrap();
             let mut rows = Vec::new();
-            observe_or_reads(&code, |row| rows.push(row));
+            observe_sealed(&code, |row| rows.push(row));
             assert_eq!(branch(&rows, JOIN_SOURCES), Some(true));
             assert_eq!(branch(&rows, JOIN_IN_PLACE), Some(src1 != 17));
             for row in rows { audit.visit(row); }
@@ -1124,7 +1383,7 @@ mod tests {
         no_writer[15] = 0x0001_3f12;
         let code = crate::decode_native_program(&no_writer).unwrap();
         let mut rows = Vec::new();
-        observe_or_reads(&code, |row| rows.push(row));
+        observe_sealed(&code, |row| rows.push(row));
         assert_eq!(branch(&rows, JOIN_OP), None);
         assert!(rows.iter().any(|row| row.site == JOIN_WRITER
             && row.verdict.exact_result() == Some(false)));
@@ -1147,7 +1406,7 @@ mod tests {
             let code = crate::decode_native_program(&words).unwrap();
             let before = or_reads(&code);
             let mut rows = Vec::new();
-            observe_or_reads(&code, |row| rows.push(row));
+            observe_sealed(&code, |row| rows.push(row));
             assert_eq!(
                 rows.iter().filter(|row| row.site == CHAIN && row.verdict.exact_result() == Some(true)).count(),
                 before.len(),
@@ -1190,9 +1449,8 @@ mod tests {
         // DPP16 SRC0 and the VOP2 VSRC1 must name the reduction
         // register. Another OPCODE can have the same DPP16 fields.
         let shifted = |rows: &[Visit]| {
-            rows.iter().find(|row| {
-                row.site == DPP_SHAPE && row.operand.is_some_and(|locations| locations as u32 == 12)
-            }).and_then(|row| row.verdict.exact_result())
+            rows.iter().filter(|row| row.site == DPP_SHAPE)
+                .filter_map(|row| row.verdict.exact_result()).min()
         };
         for index in 0..256 {
             let rows = replace(3, 2, [REDUCTION[3], REDUCTION[4] & !255 | index, 0]);
@@ -1255,7 +1513,7 @@ mod tests {
         let facts = analyze(&code).unwrap();
         assert!(facts.cnd.is_empty());
         assert!(or_reads(&code).is_empty());
-        observe_or_reads(&code, |row| assert_ne!(row.site, CND_FACT));
+        observe_sealed(&code, |row| assert_ne!(row.site, CND_FACT));
         audit.require_one_sided(&[CND_EXTENSION, CND_FACT], true);
         audit.require_both(&[JOIN_OP, PERM_SHAPE, DPP_SHAPE, CND_BASE]);
     }
@@ -1268,7 +1526,7 @@ mod tests {
             let code = crate::decode_native_program(words).unwrap();
             let before = or_reads(&code);
             assert_eq!(!before.is_empty(), pass, "{words:x?}");
-            observe_or_reads(&code, |row| audit.visit(row));
+            observe_sealed(&code, |row| audit.visit(row));
             assert_eq!(or_reads(&code), before);
         };
         evaluate(&baseline, true);

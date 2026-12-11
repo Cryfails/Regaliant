@@ -4762,6 +4762,16 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission, &mut Observer(|_| {}))
 }
 
+/// Replay-only entry for a versioned, already identified wave reduction candidate.
+/// The result is the actual native builder output, including its first refusal.
+pub fn translate_with_wave_witness(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    pops_memory_model: bool, pc: u32, evaluation: &mut crate::seal::Evaluation<'_, crate::seal::On>,
+) -> R<Output> {
+    let emission = emit::WaveReduction { pc, evaluation: Some(evaluation) };
+    translate_emission(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, emission)
+}
+
 pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
     strict_pops: bool, pops_memory_model: bool, emission: H,
@@ -4906,7 +4916,6 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let partial = group_threads % lanes != 0;
     let lane_identity = spec.lane_identity && spec.stage == Stage::Compute && !sg_waves;
     let mut tr = T {
-        emission,
         b,
         t,
         glsl,
@@ -5017,7 +5026,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         leader: None,
         known_active: crate::HashSet::default(),
         // (A wave64 pixel shader runs each subgroup as a wave of its own: [`waveor`].)
-        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks && frame == SgFrame::Exact32 { waveor::or_reads(code) } else { HashMap::default() },
+        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks && frame == SgFrame::Exact32 { emission.wave_or_reads(code) } else { HashMap::default() },
+        emission,
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,

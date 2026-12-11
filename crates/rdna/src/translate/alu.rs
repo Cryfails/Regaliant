@@ -1903,22 +1903,22 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
                 // A half of a wave OR reduction of a wave64 pixel shader, whose subgroup is a wave of its own
                 // (`waveor`): the lower half's OR is the subgroup's, the upper half's is 0.
-                None if tr.or_reads.contains_key(&ins.pc) => match tr.or_reads[&ins.pc] {
-                    waveor::OrRead::Low => {
+                None => match tr.emission.wave_or_route(&tr.or_reads, ins.pc) {
+                    Some(waveor::OrRead::Low) => {
                         let x = tr.operand(ins, v.src[0])?;
                         tr.subgroup_or(x)?
                     }
-                    waveor::OrRead::High => tr.u(0),
+                    Some(waveor::OrRead::High) => tr.u(0),
+                    None => {
+                        let x = tr.operand(ins, v.src[0])?;
+                        // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
+                        let l = match ins.const_lane_op() {
+                            Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
+                            None => tr.operand(ins, v.src[1])?,
+                        };
+                        tr.wave_read(ins, x, l)?
+                    }
                 },
-                None => {
-                    let x = tr.operand(ins, v.src[0])?;
-                    // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
-                    let l = match ins.const_lane_op() {
-                        Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
-                        None => tr.operand(ins, v.src[1])?,
-                    };
-                    tr.wave_read(ins, x, l)?
-                }
             };
             tr.set_sreg(v.dst as u32, a)?;
         }

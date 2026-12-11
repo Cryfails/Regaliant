@@ -368,7 +368,11 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let wave_entries = wave_reduction_entries();
+    let wave_batch = wave_reduction::collect(&wave_entries);
+    let wave_proofs = wave_reduction::proofs(&wave_entries);
+    let proofs = Proofs { domains: &wave_proofs, ..Proofs::default() };
+    let audit = verify(rows, &entries, [&wave_batch], AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()
@@ -614,4 +618,32 @@ fn cached_origin_requires_identity_and_remains_pending_until_adopted() {
     let events: Vec<_> = batch.events().collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0.cached_origin(), None);
+}
+
+#[path = "wave_reduction.rs"]
+mod wave_reduction;
+
+fn wave_reduction_entries() -> Vec<Entry<'static>> {
+    const CROSSWALK: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.seal.tsv");
+    rdna::seal::registry::parse("wiftrans", CROSSWALK).unwrap()
+        .into_iter().filter(|entry| wave_reduction::owns(entry.row.owner)).collect()
+}
+
+#[test]
+fn wave_reduction_domains() {
+    const CATALOGUE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.tsv");
+    let rows: Vec<_> = catalogues::parse("wiftrans", CATALOGUE).unwrap()
+        .into_iter().filter(|row| wave_reduction::owns(row.key.owner)).collect();
+    assert_eq!(rows.len(), 22);
+    let entries = wave_reduction_entries();
+    let batch = wave_reduction::collect(&entries);
+    let domains = wave_reduction::proofs(&entries);
+    for proof in &domains {
+        assert!((proof.executable)(proof.classes, proof.premises));
+        assert!(!(proof.executable)(&[], proof.premises));
+        assert!(!(proof.executable)(proof.classes, "unrestricted"));
+    }
+    let proofs = Proofs { domains: &domains, ..Proofs::default() };
+    let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }

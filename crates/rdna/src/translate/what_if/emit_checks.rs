@@ -6,7 +6,9 @@ use crate::translate::{
     self, Binding, BindingKind, NumClass, Output, R, SgFrame, Spec, Stage, Types, fmtplan,
     preflight,
 };
-use crate::{Enc, Inst};
+use crate::{Enc, HashMap, Inst};
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
+use crate::translate::waveor::{self, OrRead};
 use std::sync::OnceLock;
 
 mod shadow;
@@ -104,9 +106,19 @@ fn shadow_visit(mut row: Visit) -> Visit {
 /// Statically select emission instrumentation at the translation entry point.
 pub(crate) trait EmissionHook {
     const ACTIVE: bool;
-    const LOWERING: bool = false;
+    const LOWERING: bool = <Off as EvaluationPolicy>::SEALED_EVALUATION;
     const SHADOW: bool = false;
     fn visit(&mut self, row: Visit);
+
+    #[inline(always)]
+    fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
+        waveor::or_reads(code)
+    }
+
+    #[inline(always)]
+    fn wave_or_route(&mut self, reads: &HashMap<u32, OrRead>, pc: u32) -> Option<OrRead> {
+        waveor::read_route::<Off>(reads, pc, &mut Evaluation::off())
+    }
 
     fn skip_instruction(&self, _: u32) -> bool {
         false
@@ -134,6 +146,17 @@ impl EmissionHook for NoEmissionVisits {
     fn visit(&mut self, _: Visit) {}
 }
 
+#[cfg(test)]
+#[test]
+fn wave_recorder_off_has_no_state_or_input_lookup() {
+    const {
+        assert!(std::mem::size_of::<NoEmissionVisits>() == 0);
+        assert!(std::mem::size_of::<Evaluation<'static, Off>>() == 0);
+        assert!(!NoEmissionVisits::ACTIVE && !NoEmissionVisits::LOWERING);
+    }
+    let _ = Evaluation::<Off>::begin(&mut (), || panic!("Off consulted its diagnostic input"));
+}
+
 pub(in crate::translate) struct ReportEmission<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
@@ -147,10 +170,36 @@ pub(in crate::translate) struct ReportLowering<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportLowering<F> {
     const ACTIVE: bool = false;
-    const LOWERING: bool = true;
+    const LOWERING: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
 
     fn visit(&mut self, row: Visit) {
         (self.0)(row);
+    }
+}
+
+/// A replay operand provider opens one evaluation for one prepared lane read.
+pub(in crate::translate) struct WaveReduction<'eval, 'batch> {
+    pub(in crate::translate) pc: u32,
+    pub(in crate::translate) evaluation: Option<&'eval mut Evaluation<'batch, On>>,
+}
+
+impl EmissionHook for WaveReduction<'_, '_> {
+    const ACTIVE: bool = false;
+    fn visit(&mut self, _: Visit) {}
+
+    fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
+        match self.evaluation.as_deref_mut() {
+            Some(evaluation) => waveor::sealed_or_reads(code, self.pc, evaluation),
+            None => waveor::or_reads(code),
+        }
+    }
+
+    fn wave_or_route(&mut self, reads: &HashMap<u32, OrRead>, pc: u32) -> Option<OrRead> {
+        if pc == self.pc && let Some(evaluation) = self.evaluation.take() {
+            waveor::read_route::<On>(reads, pc, evaluation)
+        } else {
+            waveor::read_route::<Off>(reads, pc, &mut Evaluation::off())
+        }
     }
 }
 

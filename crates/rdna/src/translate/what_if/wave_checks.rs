@@ -73,10 +73,6 @@ impl NativePredicate {
         Self { branch_id: Some(branch), ..Self::evaluated(pass) }
     }
 
-    pub(in crate::translate) fn with_structure(mut self, structure: &'static str) -> Self {
-        self.structure = Some(structure);
-        self
-    }
 
     pub fn branch(self) -> Option<&'static str> {
         self.branch_id
@@ -127,23 +123,6 @@ pub(crate) const fn vgpr_site(
         source,
         stand_in: "V",
     }
-}
-
-pub(crate) fn wave_proof(site: &Site) -> Option<&'static str> {
-    Some(match site.id {
-        "site.18003d14704d.1" => "lane_read_value_has_a_known_writer_in_the_same_block",
-        "site.c9759c66094b.1" => "other_join_operand_has_a_known_writer_in_the_same_block",
-        "site.6fde1446353b.1" => "join_source_is_not_rewritten_after_the_permute",
-        "site.36999bdcd440.1" => {
-            "permuted_value_has_four_consecutive_shift_writers_in_the_same_block"
-        }
-        "site.be05482ad7e0.1" => "initial_shift_source_has_a_known_writer_in_the_same_block",
-        "site.94c254342e61.1" => "exec_contains_all_lanes_at_each_definition_in_the_reduction",
-        "site.74b991acfeb4.1" => "reachable_cndmask_has_a_mask_fact",
-        "site.0d47f9a6739e.1" => "all_lanes_exec_was_saved_by_the_cndmask",
-        "site.5fd18ca8ab23.1" => "cndmask_is_inside_saved_exec_and_saved_exec_is_inside_launch",
-        _ => return None,
-    })
 }
 
 pub(crate) fn passes_for_all(fields: &'static str) -> Verdict {

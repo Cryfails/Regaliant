@@ -387,6 +387,77 @@ fn surface(t: TargetSpec) -> Surface {
     }
 }
 
+pub(in crate::gpu::native_frame) fn seal_plane_base_fixtures() -> rdna::seal::WitnessBatch {
+    let mut scope = Scope::seal_fixture();
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    super::super::target_spec::depthproof::what_if_planes(&Regs::unwritten(), &mut visit);
+    for slot in 0..8 {
+        super::super::target_spec::colorproof::what_if_planes(&Regs::unwritten(), slot, &mut visit);
+    }
+
+    let mut known = Regs::unwritten();
+    write(&mut known, 0x28048, 0x100);
+    write(&mut known, 0x28068, 0);
+    super::super::target_spec::depthproof::what_if_planes(&known, &mut visit);
+    let outcomes = test_checks(&scope, AT, "draw.depth.base");
+    let passes: Vec<_> = outcomes.into_iter().filter_map(|(_, outcome, address)| match outcome {
+        Outcome::Assumed { pass, .. } if address == Some(0x10000) => Some(pass),
+        _ => None,
+    }).collect();
+    assert!(passes.len() >= 3 && passes.iter().all(|pass| *pass));
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_completed_depth_fixture() -> rdna::seal::WitnessBatch {
+    let mut rig = Rig::new();
+    let regs = depth_regs(false, true);
+    let target = depth_target_spec(&regs).unwrap();
+    let mut entry = depth_entry(target, &regs);
+    cached_view(&mut entry, target);
+    rig.0.surf_insert(DEPTH, entry);
+    let mut scope = Scope::seal_fixture();
+    let arena = OneRun { base: DEPTH, bytes: Vec::new(), save_holes: Vec::new() };
+    let mut rec = NoteRecorder::default();
+    let mut holes = HoleList::default();
+    let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    assert!(rig.0.bind_depth_with::<true, true>(&mut io, &regs, false, Some(&mut visit)).is_ok());
+    rig.0.refill_mark(GuestRange { base: DEPTH, len: 1 });
+    let refused = rig.0.bind_depth_with::<true, true>(&mut io, &regs, false, Some(&mut visit));
+    assert_eq!(refused.err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    let batch = scope.take_sealed();
+    let outcomes: Vec<_> = batch.events().map(|(event, _, _)| event.outcome()).collect();
+    assert_eq!(outcomes, [rdna::seal::Outcome::Pass, rdna::seal::Outcome::Fail]);
+    batch
+}
+
+pub(in crate::gpu::native_frame) fn seal_attachment_cell_fixture() -> rdna::seal::WitnessBatch {
+    let mut rig = Rig::new();
+    let target = color_target_spec(&color_regs(), 0).unwrap();
+    let actual = surface(target);
+    rig.0.surf_insert(COLOR, color_entry(target));
+    let cell = (COLOR, 0, 0);
+    let left = (0, 0, SIDE / 2, SIDE);
+    let end = Arc::new(crate::gpu::native_frame::draw::color_pass::End::new(AT, 0));
+    rig.0.contents.ledger.cover.insert(cell, cover::Cover::of_rect(left, (SIDE, SIDE)).unwrap());
+    rig.0.contents.ledger.color_store(COLOR, (0, 1), &end, AT);
+    let mut scope = Scope::seal_fixture();
+    for (area, pass) in [(left, true), (FULL, false)] {
+        rig.0.what_if_color_load(&actual, (0, 1), area, 0, &mut Visit { at: AT, scope: &mut scope });
+        assert_eq!(attachment::holes(&rig.0, &actual, (0, 1), area)[0].name, "color_attachment_store_pending");
+        assert!(test_checks(&scope, AT, "draw.attachment.cell_contents").iter().any(|(_, outcome, _)| {
+            *outcome == (Outcome::Assumed { pass, proof: "attachment_store_settled" })
+        }));
+    }
+    end.finish();
+    assert!(attachment::holes(&rig.0, &actual, (0, 1), left).is_empty());
+    assert!(!attachment::holes(&rig.0, &actual, (0, 1), FULL).is_empty());
+    let batch = scope.take_sealed();
+    assert_eq!(batch.events().map(|(event, _, _)| event.outcome()).collect::<Vec<_>>(),
+        [rdna::seal::Outcome::Pass, rdna::seal::Outcome::Fail]);
+    batch
+}
+
 fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     use vk::Handle as _;
 
@@ -477,11 +548,19 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     let pending = emit(&rig.0, &good, (0, 1), FULL);
     assert_eq!(test_checks(&pending, AT, "draw.attachment.cell_contents"), [
         (0, Outcome::Exact(false), Some(0)),
-        (0, Outcome::Assumed { pass: false, proof: "settled_attachment_store_leaves_gap" }, Some(0)),
-        (0, Outcome::Assumed { pass: true, proof: "settled_attachment_store_covers_area" }, Some(0)),
+        (0, Outcome::Assumed { pass: true, proof: "attachment_store_settled" }, Some(0)),
     ]);
     assert_eq!(attachment::holes(&rig.0, &good, (0, 1), FULL)[0].name, "color_attachment_store_pending");
     record(&pending);
+    rig.0.contents.ledger.cover.insert(cell, cover::Cover::of_rect(left, (SIDE, SIDE)).unwrap());
+    for (area, pass) in [(left, true), (FULL, false)] {
+        let partial = emit(&rig.0, &good, (0, 1), area);
+        assert_eq!(test_checks(&partial, AT, "draw.attachment.cell_contents"), [
+            (0, Outcome::Exact(false), Some(0)),
+            (0, Outcome::Assumed { pass, proof: "attachment_store_settled" }, Some(0)),
+        ]);
+    }
+    rig.0.contents.ledger.cover.insert(cell, cover::Cover::Full);
     end.finish();
     let finished = emit(&rig.0, &good, (0, 1), FULL);
     assert_verdict(&finished, "draw.attachment.cell_contents", true);

@@ -839,14 +839,31 @@ impl<D: ImageDiagnostics> Ledger<D> {
     /// The attachment read is bounded by a pixel rectangle in the actual rendered cell.
     /// Refused and alias writes remove the old cover before later writes can add proof again.
     pub(super) fn unproven_attachment(&self, k: (u64, u32, u32), rect: CoverRect, extent: (u32, u32), created: bool, incomplete: bool) -> Option<&'static str> {
-        let refused = self.refused.contains(&k);
         if self.pending_color_store(k) {
             return Some("color_attachment_store_pending");
         }
+        self.settled_attachment_contents(&mut rdna::seal::Evaluation::off(), k, rect, extent, created, incomplete)
+    }
+
+    pub(super) fn settled_attachment_contents<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, k: (u64, u32, u32), rect: CoverRect,
+        extent: (u32, u32), created: bool, incomplete: bool,
+    ) -> Option<&'static str> {
+        let result = self.attachment_contents_predicate(evaluation, k, rect, extent, created, incomplete);
+        rdna::consume_decision!(P, evaluation, "draw.attachment.cell.contents", result)
+    }
+
+    fn attachment_contents_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, k: (u64, u32, u32), rect: CoverRect,
+        extent: (u32, u32), created: bool, incomplete: bool,
+    ) -> Option<&'static str> {
         if self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
-            return None;
+            rdna::decide!(P, evaluation, "draw.attachment.cell.covered", None)
+        } else {
+            let reason = unproven_name(false, self.refused.contains(&k), self.named.contains(&k.0), created, incomplete)
+                .unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN);
+            rdna::decide!(P, evaluation, "draw.attachment.cell.uncovered", Some(reason))
         }
-        Some(unproven_name(false, refused, self.named.contains(&k.0), created, incomplete).unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN))
     }
 
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded

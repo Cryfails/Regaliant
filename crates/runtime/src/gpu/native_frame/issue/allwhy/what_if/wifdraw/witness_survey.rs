@@ -939,10 +939,10 @@ fn attachments(record: Record<'_>) {
         );
     }
 
-    resolve_framebuffer_limits(record);
+    resolve_framebuffer_limits(|scope| record(&scope));
 }
 
-fn resolve_framebuffer_limits(record: Record<'_>) {
+fn resolve_framebuffer_limits(mut record: impl FnMut(Scope)) {
     // VkRenderingInfo VUIDs 07815 and 07816 bound width and height independently.
     let regs = resolve_regs();
     let source = targets::decode_resolve(&regs).unwrap().source;
@@ -977,8 +977,42 @@ fn resolve_framebuffer_limits(record: Record<'_>) {
         assert_eq!(replay.take(), events);
         assert_eq!(test_checks(&scope, at, "draw.resolve.recording_extent"),
             [(0, Outcome::Exact(fits), Some(extent))]);
-        record(&scope);
+        record(scope);
     }
+}
+
+pub(in crate::gpu::native_frame) fn resolve_seal_fixtures() -> Vec<rdna::seal::WitnessBatch> {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run};
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut batches = Vec::new();
+    resolve_framebuffer_limits(|mut scope| batches.push(scope.take_sealed()));
+
+    // Substitute only the missing device report. Retain the actual decoded
+    // source rectangle and send the report through native resolve admission.
+    let source = targets::decode_resolve(&resolve_regs()).unwrap().source;
+    let extent = (source.width, source.height);
+    let mut assumed = rdna::seal::WitnessBatch::default();
+    for (limits, expected) in [
+        (extent, Ok(())),
+        ((extent.0 - 1, extent.1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+        ((extent.0, extent.1 - 1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+        ((extent.0 - 1, extent.1 - 1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+    ] {
+        let mut evaluation = Evaluation::<On>::begin(&mut assumed, || Input {
+            row: allwhy::what_if::wifdraw::RESOLVE_EXTENT_ROW,
+            scenario: "assume_device_report",
+            class: "substituted_framebuffer_limits",
+            occurrence: Occurrence { command: 1, version: 1, generation: 0 },
+            run: Run::Fixture,
+            provenance: Provenance::Premise { missing: "device framebuffer limits", preserved: "zero origin and decoded CB resolve extent" },
+            device_offer: (u64::from(limits.0) << 32) | u64::from(limits.1),
+            specialization: "fixed_color_resolve",
+        });
+        assert_eq!(resolve_extent_admission(&mut evaluation, extent, limits), expected);
+    }
+    batches.push(assumed);
+    batches
 }
 
 pub(in crate::gpu::native_frame) fn collect(record: Record<'_>) {

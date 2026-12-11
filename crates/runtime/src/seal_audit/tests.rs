@@ -364,11 +364,41 @@ fn all_five_catalogues_use_one_audit() {
     for (catalogue, (family, roster)) in catalogues.iter().zip(&inventory) {
         let family_rows = catalogue.catalogue_rows().unwrap();
         let guards = catalogues::parse(family, roster).unwrap();
-        catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        if *family == "wifdraw" {
+            // wifdraw7c split the old inert-setup row at the actual draw
+            // selection and native image-store admission.
+            let old = RowKey {
+                family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_depth_setup",
+                part: "route/occurrence", prerequisite: "inert draw: bound planes, held depth state, selected setup and actual bind attempt",
+            };
+            let selection = RowKey {
+                owner: "draw.rs::plan_inert_depth", part: "0",
+                prerequisite: "inert draw selects setup for bound depth with no held plan", ..old
+            };
+            let bind = RowKey {
+                owner: "images/target_spec.rs::bind_depth_with", part: "1",
+                prerequisite: "prepared depth view admitted to compression tracking and refill", ..old
+            };
+            assert!(family_rows.iter().any(|row| row.key == bind));
+            let predicted_extent = RowKey {
+                family: "wifdraw", owner: "draw/survey.rs::what_if_resolve_render_area => MISSING",
+                check: "draw.resolve.recording_extent", part: "0",
+                prerequisite: "decoded resolve under its real view and source load proof",
+            };
+            let guarded_extent = RowKey {
+                owner: "draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent",
+                prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
+                ..predicted_extent
+            };
+            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)]).unwrap();
+        } else {
+            catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        }
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT, &Proofs::default()).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

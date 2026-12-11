@@ -877,7 +877,7 @@ impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
         self.unrun.run_all = run_all;
         let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
         cx.ring = self.ring;
-        let mut scope = allwhy::what_if::Scope::default();
+        let mut scope = allwhy::what_if::Scope::seal_fixture();
         let verdict = self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
         (verdict, at, scope)
     }

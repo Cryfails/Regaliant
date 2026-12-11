@@ -4,13 +4,27 @@
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
 use rdna::kernels::{DrawArgField, DrawArgWitness};
-use crate::gpu::native_frame::draw::{DrawBranch, DrawGate, ProductionCheck, survey::SurveyPredicate, vgt::VgtFieldCheck};
+use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey};
+use crate::gpu::native_frame::draw::{DrawBranch, DrawGate, ProductionCheck, survey::SurveyPredicate};
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
 pub(crate) const INERT_DEPTH_SETUP: DrawRule = DrawRule::new(
     "draw.inert_depth_setup", "-", "Vulkan VkImageViewCreateInfo; native image-store admission",
 );
+pub(crate) const RESOLVE_EXTENT_ROW: RowKey<'static> = RowKey {
+    family: "wifdraw",
+    owner: "draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent",
+    check: "draw.resolve.recording_extent",
+    part: "0",
+    prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
+};
+
+const ATTACHMENT_CELL_ROW: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "images/attachment.rs::holes", check: "draw.attachment.cell_contents",
+    part: "predicate part", prerequisite: "valid colour attachment cell and area",
+};
+
 pub(crate) const PACKET: &str = "AMD PAL gfx9_plus_merged_f32_pfp_pm4_packets.h; AGC private draw decoder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,11 +133,36 @@ pub(crate) enum WriterRead {
     IndirectArgs,
     IndirectCount,
     IndirectIndex,
+    DepthOverwriteFetch,
     TextureMemory,
     TableEntryMemory,
 }
 
 impl WriterRead {
+    pub(crate) const fn class(self) -> &'static str {
+        match self {
+            Self::DirectIndex => "direct_index",
+            Self::InstanceIds => "instance_ids",
+            Self::StageInput => "stage_input",
+            Self::ShaderBuffer => "shader_buffer",
+            Self::IndirectArgs => "indirect_args",
+            Self::IndirectCount => "indirect_count",
+            Self::IndirectIndex => "indirect_index",
+            Self::DepthOverwriteFetch => "depth_overwrite_fetch",
+            Self::TextureMemory => "texture_memory",
+            Self::TableEntryMemory => "table_entry_memory",
+        }
+    }
+
+    const fn row(self) -> RowKey<'static> {
+        let (rule, _) = self.rule();
+        let prerequisite = match self {
+            Self::TextureMemory | Self::TableEntryMemory => "sampled texture memory and image-table slot memory",
+            _ => "direct indices, instance IDs, stage input words, shader buffers, indirect arguments, count and indices",
+        };
+        RowKey { family: "wifdraw", owner: "draw.rs::writer_range_decision", check: rule.id, part: "reader", prerequisite }
+    }
+
     pub(crate) const fn rule(self) -> (DrawRule, u8) {
         let (id, part) = match self {
             Self::DirectIndex => ("draw.writer.buffer_read", 0),
@@ -133,6 +172,7 @@ impl WriterRead {
             Self::IndirectArgs => ("draw.writer.buffer_read", 4),
             Self::IndirectCount => ("draw.writer.buffer_read", 5),
             Self::IndirectIndex => ("draw.writer.buffer_read", 6),
+            Self::DepthOverwriteFetch => ("draw.writer.buffer_read", 7),
             Self::TextureMemory => ("draw.writer.texture_memory", 0),
             Self::TableEntryMemory => ("draw.writer.texture_memory", 1),
         };
@@ -152,6 +192,15 @@ pub(crate) const UNKNOWN_WRITER_READ: DrawRule = DrawRule::new(
 
 const WRITER_CLASSES: [&str; 4] = ["buffer_overlap", "buffer_disjoint", "image_overlap", "image_disjoint"];
 const MISSING_WRITER_PARTITION: &str = "missing_writer_destination_partition";
+
+const KNOWN_WRITER_CLASSES: [&str; 4] = [
+    "known_writer_buffer_overlap", "known_writer_buffer_disjoint",
+    "known_writer_image_overlap", "known_writer_image_disjoint",
+];
+
+pub(crate) fn readable_writer_classes(readable: u8) -> impl Iterator<Item = &'static str> {
+    WRITER_CLASSES.into_iter().enumerate().filter_map(move |(i, name)| (readable & (1 << i) != 0).then_some(name))
+}
 
 impl Domain {
     pub(super) fn report(self, reason: &str) -> String {
@@ -315,7 +364,7 @@ struct Branch {
 
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
-    use super::{Branch, Edge, DrawArgField, DrawArgWitness, DrawBranch, DrawRule, ProductionClasses, Rule, SurveyPredicate, VgtFieldCheck};
+    use super::{Branch, Edge, DrawBranch, DrawRule, ProductionClasses, Rule, SurveyPredicate};
     use crate::gpu::native_frame::images::predicate::{ImageBranch, ImagePredicate};
     use crate::gpu::offer::ImageExtentCheck;
 
@@ -352,26 +401,6 @@ mod native {
                 let edge = if branch.edge == Edge::Pass { "pass" } else { "fail" };
                 let _ = write!(out, " predicate_site={file}:{}:{} predicate_branch={edge}", branch.site.line(), branch.site.column());
             }
-        }
-
-        pub(super) fn argument(check: DrawArgWitness) -> Self {
-            use crate::gpu::native_frame::draw::{DrawGate, refusal};
-            let (rule, predicate, reason) = match check.field() {
-                DrawArgField::Vertex => ("draw.indirect.record_vertex_word", "rdna/kernels.rs::draw_arg_zero", refusal::INDIRECT_BASE_VERTEX),
-                DrawArgField::Instance => ("draw.indirect.record_instance_word", "rdna/kernels.rs::draw_arg_zero", refusal::INDIRECT_START_INSTANCE),
-                DrawArgField::IndexEnd => ("draw.indirect.record_index_end", "rdna/kernels.rs::draw_arg_index", refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER),
-            };
-            let gate = DrawGate::Production(predicate);
-            Self::from_branch(rule, if check.passed() { DrawBranch::Accepted(gate) } else { DrawBranch::Refused(gate, reason) })
-        }
-
-        pub(super) fn vgt(check: VgtFieldCheck) -> Self {
-            let rule = match check.rule() {
-                Rule::DrawVgtState => "draw.vgt.field",
-                Rule::DrawInitiator => "draw.initiator.field",
-                _ => unreachable!("not a VGT field rule"),
-            };
-            Self::from_branch(rule, check.branch())
         }
 
         pub(super) fn survey(check: SurveyPredicate) -> Self {
@@ -458,6 +487,93 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
 }
 
 #[cfg(test)]
+pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
+    let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
+    batches.extend(writer_seal_fixtures());
+    batches.push(crate::gpu::native_frame::images::seal_target_fields_fixture());
+    batches.push(crate::gpu::native_frame::draw::survey::seal_packet_partition_fixtures());
+    batches.push(crate::gpu::native_frame::targets::seal_resolve_forms_fixture());
+    batches.push(crate::gpu::native_frame::draw::survey::seal_argument_fixtures());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_plane_base_fixtures());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_completed_depth_fixture());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_attachment_cell_fixture());
+    batches.push(crate::gpu::native_frame::targets::seal_reserved_bit_fixtures());
+    batches.push(crate::gpu::native_frame::targets::seal_pops_fixtures());
+    batches.push(crate::gpu::native_frame::draw::vgt::seal_fixtures());
+    batches
+}
+
+#[cfg(test)]
+fn writer_seal_fixtures() -> Vec<rdna::seal::WitnessBatch> {
+    use crate::gpu::native_frame::draw::writer_range;
+    use crate::mem::{GUEST_BASE, GUEST_END};
+
+    fn run<const TEXTURE: bool>(reader: WriterRead, read: GuestRange, mut book: Unrun, blocked: bool, cases: Option<(u8, u8)>) -> rdna::seal::WitnessBatch {
+        use rdna::seal::Outcome as SealedOutcome;
+
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+        let mut scope = Scope::seal_fixture();
+        book.run_all = true;
+        let book = UnrunBook::replay(&mut book);
+        let mut visit = Visit { at, scope: &mut scope };
+        assert_eq!(writer_range::<true, TEXTURE>(&book, reader, read, Some(&mut visit)), blocked);
+        let batch = scope.take_sealed();
+        let mut events = batch.events();
+        let (actual, _, input) = events.next().expect("native read consumed the decision");
+        assert_eq!(input.class, reader.class());
+        assert_eq!(input.scenario, "ordered_writer_book");
+        assert_eq!(actual.outcome(), if blocked { SealedOutcome::Fail } else { SealedOutcome::Pass });
+        let alternatives: Vec<_> = events.collect();
+        if let Some((feasible, passed)) = cases {
+            let expected: Vec<_> = WRITER_CLASSES.into_iter().enumerate().filter_map(|(i, label)| {
+                (feasible & (1 << i) != 0).then_some((i, label, passed & (1 << i) != 0))
+            }).collect();
+            assert_eq!(alternatives.len(), expected.len());
+            for ((decision, _, input), (class, label, pass)) in alternatives.into_iter().zip(expected) {
+                assert!(input.scenario == label || input.scenario == KNOWN_WRITER_CLASSES[class]);
+                assert_eq!(input.class, reader.class());
+                assert_eq!(decision.predicate(), actual.predicate());
+                assert_eq!(decision.outcome(), if pass { SealedOutcome::Pass } else { SealedOutcome::Fail });
+                assert_eq!(decision.branch(), if pass { "draw.writer.range.readable" } else { "draw.writer.range.blocked" });
+            }
+        } else {
+            assert!(alternatives.is_empty());
+        }
+        batch
+    }
+
+    fn readings<const TEXTURE: bool>(reader: WriterRead, batches: &mut Vec<rdna::seal::WitnessBatch>) {
+        let read = GuestRange { base: GUEST_BASE + 8, len: 8 };
+        let mut missing = Unrun::default();
+        missing.raise("unknown_destination");
+        let mut overlap = Unrun::default();
+        overlap.note(read);
+        let mut known = missing.clone();
+        known.note(read);
+        batches.extend([
+            run::<TEXTURE>(reader, read, Unrun::default(), false, None),
+            run::<TEXTURE>(reader, read, overlap, true, None),
+            run::<TEXTURE>(reader, read, missing.clone(), true, Some((0b1111, if TEXTURE { 0b1110 } else { 0b1010 }))),
+            run::<TEXTURE>(reader, read, known, true, Some((0b1111, 0))),
+            run::<TEXTURE>(reader, GuestRange { base: GUEST_BASE, len: GUEST_END - GUEST_BASE }, missing.clone(), true,
+                Some((0b0101, if TEXTURE { 0b0100 } else { 0 }))),
+            run::<TEXTURE>(reader, GuestRange { len: 0, ..read }, missing.clone(), true, Some((0b1010, 0b1010))),
+            run::<TEXTURE>(reader, GuestRange { base: GUEST_END, len: 1 }, missing, true, Some((0b1010, 0b1010))),
+        ]);
+    }
+
+    let mut batches = Vec::new();
+    for reader in [WriterRead::DirectIndex, WriterRead::InstanceIds, WriterRead::StageInput, WriterRead::ShaderBuffer,
+        WriterRead::IndirectArgs, WriterRead::IndirectCount, WriterRead::IndirectIndex, WriterRead::DepthOverwriteFetch] {
+        readings::<false>(reader, &mut batches);
+    }
+    for reader in [WriterRead::TextureMemory, WriterRead::TableEntryMemory] {
+        readings::<true>(reader, &mut batches);
+    }
+    batches
+}
+
+#[cfg(test)]
 pub(crate) fn test_record_execution(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<u32>, RecordExecution)> {
     scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
         let Rule::DrawCoverage(rule) = check.rule else { return None };
@@ -514,6 +630,197 @@ pub(crate) fn decide<const REPORT: bool>(
 }
 
 impl Visit<'_> {
+    pub(crate) fn resolve_extent_evaluation(&mut self, limits: (u32, u32)) -> Option<Evaluation<'_, On>> {
+        self.evaluation(
+            RESOLVE_EXTENT_ROW, "observed", "reported_framebuffer_limits",
+            Provenance::Exact { facts: "decoded CB resolve and reported framebuffer width and height" },
+            (u64::from(limits.0) << 32) | u64::from(limits.1), "fixed_color_resolve",
+        )
+    }
+
+    pub(crate) fn settled_attachment_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
+        self.evaluation(ATTACHMENT_CELL_ROW, "assume_completion", "held_attachment_cell",
+            Provenance::Premise { missing: "pending store completion", preserved: "actual cell, coverage, layer, extent and area" },
+            0, "settled_color_attachment")
+    }
+
+    pub(crate) fn report_settled_attachment(&mut self, rule: DrawRule, part: u8, layer: u32, reason: Option<&'static str>) {
+        let pass = reason.is_none();
+        self.scope.draw_shadows.estimate(rdna::seal::Estimate {
+            row: ATTACHMENT_CELL_ROW,
+            outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+            premises: "attachment_store_settled",
+        });
+        self.named(rule, part, Outcome::Assumed { pass, proof: "attachment_store_settled" },
+            Some(u64::from(layer)), reason.unwrap_or(rule.reason()));
+    }
+
+    pub(crate) fn resolve_field_evaluation(&mut self, rule: DrawRule, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let prerequisite = match rule.id() {
+            "draw.resolve.source_samples" => "CB resolve source fragments",
+            "draw.resolve.source_fragments_match" => "CB resolve source samples and fragments",
+            "draw.resolve.pair_form" => "resolved geometry and split constraint part",
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner: "targets.rs::what_if_resolve", check: rule.id(), part: "predicate part", prerequisite };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "CB fragment count, EQAA fields or an independent fixed resolve constraint",
+            representative: class,
+            preserved: "CB resolve route and all available dependent fields",
+        }, 0, "fixed_color_resolve")
+    }
+
+    pub(crate) fn pops_field_evaluation(&mut self, rule: DrawRule, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let prerequisite = match rule.id() {
+            "draw.pops.overlap_samples" => "ordered pixel shader enabled",
+            "draw.pops.exec_if_overlapped" => "DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED",
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner: "targets.rs::pops_checks", check: rule.id(), part: "0", prerequisite };
+        self.evaluation(row, "unknown_shader_control_field", class, Provenance::Varied {
+            domain: "DB_SHADER_CONTROL: three sample bits or one execution bit",
+            representative: class, preserved: "the enabled ordered path when required",
+        }, 0, "pixel_order")
+    }
+
+    pub(crate) fn pops_interlock_evaluation(&mut self, offered: bool) -> Option<Evaluation<'_, On>> {
+        let row = RowKey { family: "wifdraw", owner: "targets.rs::PopsRequest::resolve",
+            check: "draw.pops.interlock_offer", part: "0", prerequisite: "geometry route needs fragment ordering",
+        };
+        self.evaluation(row, "required_order", "reported_interlock_offer", Provenance::Exact {
+            facts: "required pixel order and device fragment interlock feature",
+        }, u64::from(offered), "pixel_order")
+    }
+
+    pub(crate) fn packet_field_evaluation(&mut self, rule: DrawRule, part: u8, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let (owner, prerequisite, part) = match (rule.id(), part) {
+            ("draw.packet.zero_work", 0) => ("draw/survey.rs::what_if_zero => draw.rs::zero_draw_count_check", "selected geometry opcode and packet count", "predicate part"),
+            ("draw.index.max_size", 0) => ("draw/survey.rs::what_if_prefix => draw.rs::index_end_fits_check", "direct indexed packet max/count/offset", "predicate part"),
+            ("draw.indirect.sgpr_word", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::indirect_sgpr_check", "indirect form; base vertex or start-instance location; base vertex location", "0"),
+            ("draw.indirect.sgpr_word", 1) => ("draw/survey.rs::what_if_indirect => draw.rs::indirect_sgpr_check", "indirect form; base vertex or start-instance location; start instance location", "1"),
+            ("draw.indirect.multi_flags", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; DRAW_INDEX_LOC", "0"),
+            ("draw.indirect.multi_flags", 1) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; START_INDEX_ENABLE", "1"),
+            ("draw.indirect.multi_flags", 2) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; DRAW_INDEX_ENABLE", "2"),
+            ("draw.indirect.multi_flags", 3) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "multi indirect; each active flags term; USE_VGPRS", "3"),
+            ("draw.indirect.count_address_alignment", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::clear_packet_bits_check", "COUNT_INDIRECT_ENABLE", "predicate part"),
+            ("draw.indirect.stride", 0) => ("draw/survey.rs::what_if_indirect => draw.rs::indirect_stride_ok_check", "multi count greater than one", "predicate part"),
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner, check: rule.id(), part, prerequisite };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "unsigned packet values grouped by the production comparison",
+            representative: class, preserved: "packet form and all available dependent fields",
+        }, 0, "native_packet_admission")
+    }
+
+    pub(crate) fn target_field_evaluation(&mut self, rule: DrawRule, slot: Option<u32>, prerequisite: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        const SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+        let scenario = match slot { Some(slot) => *SLOTS.get(slot as usize)?, None => "depth" };
+        let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_requirement", check: rule.id(),
+            part: "slot or depth part 8", prerequisite };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "target register field's supported and refused classes",
+            representative: class, preserved: "bound plane and all known related register fields",
+        }, 0, "target_description")
+    }
+
+    pub(crate) fn completed_depth_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
+        let row = RowKey {
+            family: "wifdraw", owner: "images/target_spec.rs::bind_depth_with", check: INERT_DEPTH_SETUP.id(),
+            part: "1", prerequisite: "prepared depth view admitted to compression tracking and refill",
+        };
+        self.evaluation(row, "prepared_depth_view", "completed_native_binding", Provenance::Exact {
+            facts: "native depth view and result of its ordered refill",
+        }, 0, "inert_depth_binding")
+    }
+
+    pub(crate) fn reserved_bits_evaluation(&mut self, rule: DrawRule, slot: u32, selection: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        const SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+        let (prerequisite, part, slot) = match selection {
+            "color_slot_bound" => ("bound colour slot", "slot", *SLOTS.get(slot as usize)?),
+            "color_slot_bound&&DCC_ENABLE=1" => ("bound colour slot and DCC", "slot", *SLOTS.get(slot as usize)?),
+            "depth_target_bound" => ("depth attachment", "0", "depth"),
+            "DB_Z_INFO.FORMAT!=0" => ("depth plane", "0", "depth"),
+            "DB_STENCIL_INFO.FORMAT=1" => ("stencil plane", "0", "depth"),
+            "depth_target_bound&&TILE_SURFACE_ENABLE=1" => ("depth attachment and HTILE", "0", "depth"),
+            _ => return None,
+        };
+        let row = RowKey { family: "wifdraw", owner: "targets/reserved_bits.rs::observe_rows", check: rule.id(), part, prerequisite };
+        self.evaluation(row, slot, class, Provenance::Varied {
+            domain: "zero and nonzero projections onto the reserved field mask",
+            representative: class,
+            preserved: selection,
+        }, 0, "bound_target_register")
+    }
+
+    pub(crate) fn plane_base_evaluation(
+        &mut self, rule: DrawRule, slot: u8, scenario: &'static str, class: &'static str,
+    ) -> Option<Evaluation<'_, On>> {
+        const COLOR_SCENARIOS: [[&str; 3]; 8] = [
+            ["slot0.alignment_256_or_deferred", "slot0.alignment_4k", "slot0.alignment_64k"],
+            ["slot1.alignment_256_or_deferred", "slot1.alignment_4k", "slot1.alignment_64k"],
+            ["slot2.alignment_256_or_deferred", "slot2.alignment_4k", "slot2.alignment_64k"],
+            ["slot3.alignment_256_or_deferred", "slot3.alignment_4k", "slot3.alignment_64k"],
+            ["slot4.alignment_256_or_deferred", "slot4.alignment_4k", "slot4.alignment_64k"],
+            ["slot5.alignment_256_or_deferred", "slot5.alignment_4k", "slot5.alignment_64k"],
+            ["slot6.alignment_256_or_deferred", "slot6.alignment_4k", "slot6.alignment_64k"],
+            ["slot7.alignment_256_or_deferred", "slot7.alignment_4k", "slot7.alignment_64k"],
+        ];
+        let (owner, prerequisite, scenario) = match rule.id() {
+            "draw.depth.base" => ("images/depthproof.rs::observe_bases", "enabled Z plane", scenario),
+            "draw.stencil.base" => ("images/depthproof.rs::observe_bases", "enabled stencil plane", scenario),
+            "draw.color.base" | "draw.color.dcc_base" => {
+                let align = match scenario {
+                    "alignment_256_or_deferred" => 0,
+                    "alignment_4k" => 1,
+                    "alignment_64k" => 2,
+                    _ => return None,
+                };
+                let gate = if rule.id() == "draw.color.base" { "enabled colour plane" } else { "active DCC plane" };
+                ("images/colorproof.rs::observe_bases", gate, COLOR_SCENARIOS.get(slot as usize)?[align])
+            }
+            _ => return None,
+        };
+        let row = RowKey {
+            family: "wifdraw", owner, check: rule.id(), part: "predicate part", prerequisite,
+        };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "gfx103 base words and SW_MODE alignment classes",
+            representative: class,
+            preserved: "enabled plane and all known base and swizzle fields",
+        }, 0, "enabled_target_plane")
+    }
+
+    pub(crate) fn writer_range_evaluation(
+        &mut self, reader: WriterRead, form: DecisionForm, representative: Option<&'static str>,
+    ) -> Option<Evaluation<'_, On>> {
+        let (scenario, provenance) = match form {
+            DecisionForm::Exact => ("ordered_writer_book", Provenance::Exact { facts: "command-ordered book and native read interval" }),
+            DecisionForm::Tainted(MISSING_WRITER_PARTITION) => {
+                let representative = representative?;
+                (representative, Provenance::Varied {
+                    domain: "nonempty guest byte destinations by writer kind and relation to the read",
+                    representative,
+                    preserved: "read interval and ordered known writers",
+                })
+            }
+            _ => return None,
+        };
+        self.evaluation(reader.row(), scenario, reader.class(), provenance, 0, "ordered_guest_writer")
+    }
+
+    pub(crate) fn evaluation(
+        &mut self, row: RowKey<'static>, scenario: &'static str, class: &'static str, provenance: Provenance,
+        device_offer: u64, specialization: &'static str,
+    ) -> Option<Evaluation<'_, On>> {
+        let run = self.scope.sealed_run?;
+        let at = self.at;
+        Some(Evaluation::begin(&mut self.scope.sealed, || Input {
+            row, scenario, class, occurrence: Occurrence { command: at.cmd(), version: at.seq, generation: 0 },
+            run, provenance, device_offer, specialization,
+        }))
+    }
+
     /// Record the selected edge at the call site of the shared predicate.
     #[track_caller]
     pub(crate) fn branch(&mut self, rule: DrawRule, part: u8, edge: Edge, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm) {
@@ -548,9 +855,56 @@ impl Visit<'_> {
         self.named(rule, part, Outcome::Exact(result.is_ok()), value, result.as_ref().err().copied().unwrap_or(rule.reason));
     }
 
-    pub(crate) fn vgt_field(&mut self, check: VgtFieldCheck, operand: u64) {
-        let native = NativePredicate::vgt(check);
-        self.record_marked(check.rule(), check.part(), Some(operand), check.reason(), native, None);
+    pub(crate) fn vgt_field_report(&mut self, rule: Rule, part: u8, name: &'static str, value: u64, pass: bool) {
+        self.scope.named(self.at, rule, part, Outcome::Exact(pass), Some(value), Some(name));
+    }
+
+    pub(crate) fn vgt_field_partition(&mut self, rule: Rule, part: u8, name: &'static str, outcome: Outcome) {
+        self.scope.named(self.at, rule, part, outcome, None, Some(name));
+    }
+
+    pub(crate) fn vgt_evaluation(&mut self, rule: Rule, part: u8, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        type VgtRows = (Vec<RowKey<'static>>, Vec<RowKey<'static>>);
+        static ROWS: std::sync::OnceLock<VgtRows> = std::sync::OnceLock::new();
+        let (initiator, vgt) = ROWS.get_or_init(|| {
+            let mut initiator = Vec::new();
+            let mut vgt = Vec::new();
+            for line in include_str!("../catalogue/wifdraw.tsv").lines().skip(1) {
+                let columns: Vec<_> = line.split('\t').collect();
+                let [owner, check, prerequisite, "V", _, part, _] = columns.as_slice() else { continue };
+                if !owner.starts_with("draw/vgt.rs::") { continue; }
+                let rows = match *check {
+                    "draw.initiator.field" => &mut initiator,
+                    "draw.vgt.field" => &mut vgt,
+                    _ => continue,
+                };
+                assert_eq!(part.parse::<usize>().ok(), Some(rows.len()));
+                rows.push(RowKey { family: "wifdraw", owner, check, part, prerequisite });
+            }
+            (initiator, vgt)
+        });
+        let row = match rule {
+            Rule::DrawInitiator => *initiator.get(part as usize)?,
+            Rule::DrawVgtState => *vgt.get(part as usize)?,
+            _ => return None,
+        };
+        self.vgt_varied(row, scenario, class)
+    }
+
+    pub(crate) fn vgt_output_evaluation(&mut self, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let row = RowKey {
+            family: "wifdraw", owner: "draw/vgt.rs::out_prim_class => draw/vgt.rs::predicate::output_primitive_check",
+            check: "draw.vgt.output_primitive", part: "0", prerequisite: "geometry and primitive in 1..=6",
+        };
+        self.vgt_varied(row, scenario, class)
+    }
+
+    fn vgt_varied(&mut self, row: RowKey<'static>, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain: "equal and differing values on the selected register mask",
+            representative: class,
+            preserved: "packet form and applicable register or primitive class",
+        }, 0, "draw_geometry_register")
     }
 
     pub(in crate::gpu::native_frame) fn survey(
@@ -605,10 +959,32 @@ impl Visit<'_> {
         });
     }
 
+    pub(crate) fn argument_evaluation(&mut self, field: DrawArgField, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let (predicate, check, prerequisite) = match field {
+            DrawArgField::Vertex => ("draw/survey.rs::visit_indirect_record => rdna/kernels.rs::draw_arg_zero",
+                "draw.indirect.record_vertex_word", "firstVertex/vertexOffset is zero"),
+            DrawArgField::Instance => ("draw/survey.rs::visit_indirect_record => rdna/kernels.rs::draw_arg_zero",
+                "draw.indirect.record_instance_word", "firstInstance is zero when no slot is named"),
+            DrawArgField::IndexEnd => ("draw/survey.rs::visit_indirect_record => rdna/kernels.rs::draw_arg_index",
+                "draw.indirect.record_index_end", "zero indexCount or 64-bit firstIndex+indexCount within index buffer"),
+        };
+        let row = RowKey {
+            family: "wifdraw", owner: predicate, check, part: "record ordinal or symbolic remainder", prerequisite,
+        };
+        self.evaluation(row, "missing_indirect_argument", class, Provenance::Varied {
+            domain: "zero and nonzero argument words or indexed span within and outside the bound",
+            representative: class,
+            preserved: "indexed form, slot requirement, known captured words and index capacity",
+        }, 0, "draw_argument_cpu_evaluation")
+    }
+
     pub(crate) fn argument_check(&mut self, rule: DrawRule, value: u64, check: DrawArgWitness, tainted: bool) {
-        let native = NativePredicate::argument(check);
-        let stand_in = tainted.then_some("saved_argument_word_before_refused_writer");
-        self.marked(rule, 0, Some(value), rule.reason, native, stand_in);
+        let outcome = if tainted {
+            Outcome::DrawTainted { pass: check.passed(), evidence: "saved_argument_word_before_refused_writer" }
+        } else {
+            Outcome::Exact(check.passed())
+        };
+        self.check(rule, 0, outcome, Some(value));
     }
 
     fn marked(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: &'static str, native: NativePredicate, stand_in: Option<&'static str>) {
@@ -653,31 +1029,6 @@ impl Visit<'_> {
             native_predicate: false,
             rule: id, part, records: None, native: Some(NativePredicate::partition(rule, classes)),
             outcome, value, reason: Some(rule.reason), guard: Default::default(), blockers: Vec::new(),
-        });
-    }
-
-    pub(crate) fn argument_partition(
-        &mut self, rule: DrawRule, outcome: Outcome, checks: impl IntoIterator<Item = DrawArgWitness>,
-    ) {
-        let branches = checks.into_iter().map(|check| {
-            let proof = NativePredicate::argument(check);
-            assert!(proof.agrees(rule));
-            proof.branch().expect("argument predicate returned a branch")
-        });
-        self.production_partition(rule, 0, outcome, None, branches);
-    }
-
-    pub(crate) fn vgt_partition(&mut self, yes: VgtFieldCheck, no: VgtFieldCheck, outcome: Outcome) {
-        assert_eq!((yes.rule(), yes.part()), (no.rule(), no.part()));
-        let classes = ProductionClasses::collect([yes.branch(), no.branch()]).expect("same VGT predicate");
-        let rule = yes.rule();
-        let (id, reason, source) = rule.metadata_with_draw(&self.scope.draw_rules);
-        self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
-            #[cfg(test)]
-            native_predicate: false,
-            rule, part: yes.part(), records: None, native: Some(NativePredicate::partition(DrawRule::new(id, reason, source), classes)),
-            outcome, value: None, reason: Some(yes.reason()), guard: Default::default(), blockers: Vec::new(),
         });
     }
 
@@ -739,9 +1090,7 @@ impl Visit<'_> {
             self.check(rule, part, Outcome::NotApplicable("no_replay_writer_book"), None);
             return;
         };
-        let proof = book.writer_coverage::<true>(range);
-        let native = NativePredicate::from_branch(rule.id, proof.branch.expect("writer coverage was observed"));
-        let covered = !native.passed();
+        let covered = book.covers(range);
         let mut blockers = Vec::new();
         if covered {
             let end = range.base.saturating_add(range.len);
@@ -776,12 +1125,9 @@ impl Visit<'_> {
             } else {
                 (read.1 < hi).then_some(read.1)
             };
-            let classes = disjoint.into_iter().chain(overlap).map(|base| {
-                let mut shadow = Unrun::default();
-                shadow.note(GuestRange { base, len: 1 });
-                shadow.writer_coverage::<true>(range).branch.expect("writer coverage was observed")
-            });
-            self.production_partition(rule, part, Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }), Some(range.base), classes);
+            if overlap.is_some() || disjoint.is_some() {
+                self.check(rule, part, Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }), Some(range.base));
+            }
             self.scope.checks.get_mut(&self.at).unwrap().last_mut().unwrap().blockers = blockers.clone();
         }
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
@@ -789,14 +1135,14 @@ impl Visit<'_> {
             range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
-            rule, part, records: None, native: Some(native),
+            rule, part, records: None, native: None,
             outcome: if symbolic_only { Outcome::DrawTainted { pass: !covered, evidence: "unbounded_writer_in_conservative_book" } }
                 else { Outcome::Exact(!covered) },
             value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
         });
     }
 
-    pub(crate) fn missing_writer<const TEXTURE_MEMORY: bool>(&mut self, reader: WriterRead, read: GuestRange, book: &Unrun) {
+    pub(crate) fn missing_writer<const TEXTURE_MEMORY: bool>(&mut self, reader: WriterRead, read: GuestRange, book: &Unrun) -> u8 {
         use crate::gpu::native_frame::draw::{WriterRangeBook, writer_range_decision};
         use crate::mem::{GUEST_BASE, GUEST_END};
 
@@ -839,7 +1185,7 @@ impl Visit<'_> {
             // The edge is diagnostic; only the real input carries exact evidence.
             if !writer_range_decision::<true, TEXTURE_MEMORY>(
                 probe, reader, read,
-                Some((self, DecisionForm::Tainted(MISSING_WRITER_PARTITION), Some(label))),
+                Some((self, DecisionForm::Tainted(MISSING_WRITER_PARTITION), Some(if known { KNOWN_WRITER_CLASSES[class] } else { label }))),
             ) {
                 pass |= bit;
             }
@@ -847,6 +1193,7 @@ impl Visit<'_> {
         let (rule, part) = reader.rule();
         self.named(rule, part, Outcome::DrawDomain(Domain::WriterRead { feasible, pass }), Some(read.base),
             if known { "known_run_all_writer_blocks_every_destination" } else { "guest_destination_overlap_by_writer_kind" });
+        pass
     }
 }
 
@@ -960,7 +1307,6 @@ mod tests {
         predicates: BTreeMap<&'static str, &'static str>,
         invalid: BTreeMap<(&'static str, &'static str), String>,
         scopes: usize,
-        writer_partitions: std::collections::BTreeSet<(&'static str, u8, &'static std::panic::Location<'static>)>,
         decisions: BTreeMap<(&'static str, u8, &'static std::panic::Location<'static>), u8>,
         image: BTreeMap<
             (&'static str, Option<u8>, &'static std::panic::Location<'static>),
@@ -1038,7 +1384,7 @@ mod tests {
             ("draw.index.restart", _) => vec![2, 4],
             ("draw.resolve.pair_form", _) => (0..=7).collect(),
             ("draw.inert_depth_setup" | "draw.resolve.target_view" | "draw.writer.texture_memory" | "draw.writer.texture_taint", _) => vec![0, 1],
-            ("draw.writer.buffer_read", _) => (0..=6).collect(),
+            ("draw.writer.buffer_read", _) => (0..=7).collect(),
             ("draw.writer.texture_view", _) => vec![0, 1, 2],
             ("draw.resolve.recording", _) => vec![0, 1, 2],
             ("draw.target.native_binding", _) => (0..=8).collect(),
@@ -1078,46 +1424,8 @@ mod tests {
             }
         }
 
-        fn observe_writer_partitions(&mut self, scope: &Scope) {
-                for checks in scope.checks.values() {
-                    for (end, report) in checks.iter().enumerate() {
-                        let Outcome::DrawDomain(Domain::WriterRead { feasible, pass }) = report.outcome else { continue };
-                        let count = feasible.count_ones() as usize;
-                        let Some(start) = end.checked_sub(count) else { continue };
-                        let Some(actual) = start.checked_sub(1).and_then(|i| checks.get(i)) else { continue };
-                        let report_key = (report.rule, report.part, report.value);
-                        let Some(branch) = actual.native.and_then(NativePredicate::decision_branch) else { continue };
-                        if feasible == 0 || feasible & !0b1111 != 0 || pass & !feasible != 0
-                            || (actual.rule, actual.part, actual.value) != report_key
-                            || branch.edge != Edge::Fail || actual.outcome != Outcome::Exact(false)
-                            || actual.guard != Default::default() || report.guard != Default::default()
-                        {
-                            continue;
-                        }
-                        let (id, _, _) = report.rule.metadata_with_draw(&scope.draw_rules);
-                        let complete = WRITER_CLASSES.into_iter().enumerate()
-                            .filter(|(class, _)| feasible & (1 << class) != 0)
-                            .zip(&checks[start..end])
-                            .all(|((class, label), leaf)| {
-                                let passed = pass & (1 << class) != 0;
-                                (leaf.rule, leaf.part, leaf.value) == report_key
-                                    && leaf.guard == Default::default()
-                                    && leaf.reason == Some(label)
-                                    && leaf.outcome == Outcome::DrawTainted { pass: passed, evidence: MISSING_WRITER_PARTITION }
-                                    && leaf.native.is_some_and(|native| native.id() == id && native.decision_branch().is_some_and(|edge| {
-                                        edge.site == branch.site && (edge.edge == Edge::Pass) == passed
-                                    }))
-                            });
-                        if complete {
-                            self.writer_partitions.insert((id, report.part, branch.site));
-                        }
-                    }
-                }
-        }
-
         fn observe(&mut self, scope: &Scope, native_inputs: bool) {
             self.scopes += 1;
-            if native_inputs { self.observe_writer_partitions(scope); }
             for carry in &scope.draw_carry {
                 self.insert_image(CARRY.id, 0, carry.verdict.is_ok(), carry.image_branch);
             }
@@ -1168,18 +1476,6 @@ mod tests {
             found
         }
 
-        fn print_survey(&self, log: &mut impl std::io::Write) {
-            writeln!(log, "rule [part] -> production predicate -> pass witness -> fail witness -> primary authority").unwrap();
-            for line in CATALOGUE.lines().skip(1) {
-                let cols: Vec<_> = line.split('\t').collect();
-                let [owner, id, _, _, authority, part, "visit"] = cols.as_slice() else { continue };
-                if !survey_owner(owner) { continue; }
-                let [pass, fail] = self.witnesses(id, part);
-                writeln!(log, "{id} [{part}] -> {} -> {} -> {} -> {authority}",
-                    self.predicates[id], pass.unwrap_or("MISSING"), fail.unwrap_or("MISSING")).unwrap();
-            }
-        }
-
         fn missing(&self, catalogue: &str, include: impl Fn(&str) -> bool) -> Vec<String> {
             let mut errors = Vec::new();
             for (i, line) in catalogue.lines().enumerate().skip(1) {
@@ -1209,8 +1505,6 @@ mod tests {
                             let source = site.file().replace('\\', "/");
                             found == *id && *part == observed && edges == 3
                                 && source.ends_with(&format!("/native_frame/{file}"))
-                                && (!matches!(*id, "draw.writer.buffer_read" | "draw.writer.texture_memory")
-                                    || self.writer_partitions.contains(&(found, observed, site)))
                         })
                     }).collect();
                     if !missing.is_empty() {
@@ -1247,48 +1541,18 @@ mod tests {
         }
     }
 
-    fn target_witnesses() -> &'static Witnesses {
-        static TARGET: std::sync::OnceLock<Witnesses> = std::sync::OnceLock::new();
-        TARGET.get_or_init(|| {
-            let mut witnesses = Witnesses::for_survey();
-            let mut collect = |scope: &Scope| witnesses.observe(scope, false);
-            images::what_if_target_extent_witnesses(&mut collect);
-            images::witness_targets::collect(&mut collect);
-            witnesses
-        })
-    }
-
-    fn lane(gap: &str) -> &'static str {
-        let owner = gap.split_once(": ").and_then(|(_, row)| row.split_whitespace().next()).unwrap_or("");
-        if gap.contains(INERT_DEPTH_SETUP.id) {
-            return "wifdraw4c";
-        }
-        if images::witness_targets::owns(owner) {
-            return "wifdraw4b";
-        }
-        match owner.split_once("::").map(|(file, _)| file) {
-            Some("draw/survey.rs" | "draw/vgt.rs") => "wifdraw4a",
-            Some("draw.rs" | "draw/color_pass.rs" | "regvalid.rs" | "targets.rs" | "targets/reserved_bits.rs") => "wifdraw4c",
-            _ => "unassigned",
-        }
-    }
-
     #[test]
-    fn draw_catalogue_requires_native_pass_and_fail_witnesses() {
+    fn draw_catalogue_fixture_producers() {
         // This test needs the same shader-object device as the native recorder.
         // Other unit tests may already have initialized a plain Vulkan device.
-        let path = concat!(module_path!(), "::draw_catalogue_requires_native_pass_and_fail_witnesses");
+        let path = concat!(module_path!(), "::draw_catalogue_fixture_producers");
         let (_, path) = path.split_once("::").unwrap();
         const CHILD: &str = "DS_DRAW_WITNESS_CHILD";
         if std::env::var(CHILD).as_deref() != Ok(path) {
-            use std::io::Write as _;
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", path, "--nocapture", "--test-threads=1"])
                 .env(CHILD, path).output().unwrap();
             let out = String::from_utf8_lossy(&child.stdout);
-            for line in out.lines().filter(|line| line.contains("catalogue witness gaps")) {
-                writeln!(std::io::stdout().lock(), "{line}").unwrap();
-            }
             assert!(child.status.success() && out.contains("running 1 test"),
                 "{path} failed:\n{out}\n{}", String::from_utf8_lossy(&child.stderr));
             return;
@@ -1298,44 +1562,14 @@ mod tests {
         // Target fixtures initialize Vulkan before the native recorder is
         // constructed. Request the shader-object device first in this child.
         crate::gpu::native_pass::direct::device::enable_tool();
-        let mut witnesses = target_witnesses().clone();
-        let mut collect = |scope: &Scope| witnesses.observe(scope, false);
-        draw::vgt::what_if_vgt_witnesses(&mut collect);
-        draw::tests::what_if_indirect_witnesses(&mut collect);
-        draw::tests::witness_survey::collect(&mut collect);
-        let mut native = |scope: &Scope| witnesses.observe(scope, true);
-        regvalid::what_if_register_witnesses(&mut native);
-        let fixture_failures = draw::tests::witness_draw::collect(&mut native);
-        let missing = witnesses.missing(CATALOGUE, |_| true);
-        use std::io::Write;
-        let mut log = std::io::stderr().lock();
-        witnesses.print_survey(&mut log);
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for gap in &missing {
-            groups.entry(lane(gap)).or_default().push(gap);
-        }
-        for group in ["wifdraw4a", "wifdraw4b", "wifdraw4c", "unassigned"] {
-            let gaps = groups.get(group).map_or(&[][..], Vec::as_slice);
-            writeln!(log, "{group}: {} catalogue witness gaps", gaps.len()).unwrap();
-            for gap in gaps {
-                writeln!(log, "{gap}").unwrap();
-            }
-        }
-        drop(log);
-        assert!(missing.is_empty(), "{} catalogue witness gaps; fixture failures: {fixture_failures:?}", missing.len());
+        images::what_if_target_extent_witnesses(&mut |_| {});
+        images::witness_targets::collect(&mut |_| {});
+        draw::vgt::what_if_vgt_witnesses(&mut |_| {});
+        draw::tests::what_if_indirect_witnesses(&mut |_| {});
+        draw::tests::witness_survey::collect(&mut |_| {});
+        regvalid::what_if_register_witnesses(&mut |_| {});
+        let fixture_failures = draw::tests::witness_draw::collect(&mut |_| {});
         assert!(fixture_failures.is_empty(), "draw witness fixtures failed: {fixture_failures:?}");
-    }
-
-    #[test]
-    fn draw_target_catalogue_has_native_pass_and_fail_witnesses() {
-        let owned = CATALOGUE.lines().skip(1).filter(|line| {
-            line.split_once('\t').is_some_and(|(owner, _)| images::witness_targets::owns(owner))
-        });
-        let rows = std::iter::once("header").chain(owned).collect::<Vec<_>>().join("\n");
-        let missing = target_witnesses().missing(&rows, |_| true);
-        use std::io::Write;
-        writeln!(std::io::stderr().lock(), "wifdraw4b: {} catalogue witness gaps", missing.len()).unwrap();
-        assert!(missing.is_empty(), "{}", missing.join("\n"));
     }
 
     #[test]
@@ -1485,74 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn draw_missing_writer_partition_uses_each_range_predicate() {
-        use crate::gpu::native_frame::draw::{WriterRangeBook, writer_range_decision};
-        use crate::mem::{GUEST_BASE, GUEST_END};
-        let read = GuestRange { base: GUEST_BASE + 8, len: 8 };
-        let whole = GuestRange { base: GUEST_BASE, len: GUEST_END - GUEST_BASE };
-        let empty = GuestRange { len: 0, ..read };
-        let outside = GuestRange { base: GUEST_END, len: 1 };
-        let mut book = Unrun { run_all: true, ..Unrun::default() };
-        book.raise("unknown_destination");
-
-        fn check<const TEXTURE: bool>(book: &Unrun, read: GuestRange, feasible: u8, pass: u8) {
-            let reader = if TEXTURE { WriterRead::TextureMemory } else { WriterRead::ShaderBuffer };
-            let mut scope = Scope::default();
-            let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
-            let mut visit = Visit { at, scope: &mut scope };
-            assert!(writer_range_decision::<true, TEXTURE>(WriterRangeBook::Ordered(BookRef::Plain(book)), reader, read,
-                Some((&mut visit, DecisionForm::Exact, None))));
-            visit.missing_writer::<TEXTURE>(reader, read, book);
-            let checks = &scope.checks[&at];
-            let report = checks.last().unwrap();
-            assert_eq!(report.outcome, Outcome::DrawDomain(Domain::WriterRead { feasible, pass }));
-            assert!(report.native.is_none());
-            let decision = checks[0].native.unwrap().decision_branch().unwrap().site;
-            let leaves = &checks[1..checks.len() - 1];
-            let outcomes: Vec<_> = WRITER_CLASSES.into_iter().enumerate()
-                .filter(|(i, _)| feasible & (1 << i) != 0).map(|(i, label)| (label, pass & (1 << i) != 0)).collect();
-            assert_eq!(leaves.len(), outcomes.len());
-            for (leaf, (label, pass)) in leaves.iter().zip(outcomes) {
-                let branch = leaf.native.unwrap().decision_branch().unwrap();
-                assert_eq!(branch.site, decision);
-                assert_eq!(branch.edge, if pass { Edge::Pass } else { Edge::Fail });
-                assert_eq!(leaf.outcome, Outcome::DrawTainted { pass, evidence: MISSING_WRITER_PARTITION });
-                assert_eq!(leaf.reason, Some(label));
-            }
-            let mut witnesses = Witnesses::default();
-            witnesses.observe(&scope, true);
-            assert_eq!(witnesses.writer_partitions.len(), 1);
-            assert_eq!(witnesses.decisions.values().copied().collect::<Vec<_>>(), [2], "a hypothetical pass cannot count as a real pass");
-            scope.checks.get_mut(&at).unwrap().remove(1);
-            let mut incomplete = Witnesses::default();
-            incomplete.observe(&scope, true);
-            assert!(incomplete.writer_partitions.is_empty());
-        }
-
-        check::<false>(&book, read, 0b1111, 0b1010);
-        check::<true>(&book, read, 0b1111, 0b1110);
-        check::<false>(&book, whole, 0b0101, 0);
-        check::<true>(&book, whole, 0b0101, 0b0100);
-        for read in [empty, outside] {
-            check::<false>(&book, read, 0b1010, 0b1010);
-            check::<true>(&book, read, 0b1010, 0b1010);
-        }
-
-        let mut image = book.clone();
-        image.note_image(read);
-        check::<false>(&image, read, 0b1111, 0);
-        check::<true>(&image, read, 0b1111, 0b1110);
-
-        let mut memory = book.clone();
-        memory.note(read);
-        check::<false>(&memory, read, 0b1111, 0);
-        check::<true>(&memory, read, 0b1111, 0);
-        book.device_ranged("real_device_writer");
-        check::<false>(&book, read, 0b1111, 0b1010);
-        check::<true>(&book, read, 0b1111, 0);
-    }
-
-    #[test]
     fn target_type_partition_matches_real_views_including_the_interior_encoding() {
         let mut regs = Regs::unwritten();
         // A bound colour format while RESOURCE_TYPE itself has no write.
@@ -1621,7 +1787,8 @@ mod tests {
         let mut report = String::new();
         let mut totals = super::super::Summary::default();
         scope.report(0, &mut report, &mut totals);
-        assert!(report.contains("record=275 execution=NOT-EXECUTED native_predicate=yes"));
+        let unselected = report.lines().find(|line| line.contains("record=275 execution=NOT-EXECUTED")).unwrap();
+        assert!(!unselected.contains("native_predicate="));
         assert!(report.contains("outcome=FAIL reason=draw_indirect_index_range"));
         assert!(!totals.reasons.contains_key("draw_indirect_index_range"));
     }

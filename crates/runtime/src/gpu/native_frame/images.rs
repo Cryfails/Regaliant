@@ -49,7 +49,7 @@ pub mod sparse;
 pub mod stagingretire;
 mod target_spec;
 #[cfg(test)]
-pub(in crate::gpu::native_frame) use target_spec::what_if_target_extent_witnesses;
+pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
 mod tsharp;
 #[cfg(test)]
 #[path = "images/tests/parity_pictures.rs"]

@@ -51,20 +51,20 @@ fn what_if_completed_store<D: ImageDiagnostics>(
     ledger: &Ledger<D>, cell: (u64, u32, u32), rect: CoverRect, extent: (u32, u32),
     created: bool, incomplete: bool, part: u8, visit: &mut Visit<'_>,
 ) {
-    // unproven_attachment first refuses a pending store. Once the store has
-    // settled, every possible coverage map either covers the requested
-    // rectangle or leaves a gap. Full and empty cover represent these two
-    // classes while keeping the actual cell, area and refusal inputs.
+    // Settling the store changes its completion state. Coverage is an
+    // independent ledger entry and must be retained, including a partial cover.
     let mut settled = Ledger::<super::NoDiag>::default();
     if ledger.refused.contains(&cell) { settled.refused.insert(cell); }
     if ledger.named.contains(&cell.0) { settled.named.insert(cell.0); }
-    visit.assuming("settled_attachment_store_leaves_gap", |visit| {
-        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
-    });
-    settled.cover.insert(cell, cover::Cover::Full);
-    visit.assuming("settled_attachment_store_covers_area", |visit| {
-        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
-    });
+    if let Some(covered) = ledger.cover.get(&cell) {
+        settled.cover.insert(cell, covered.clone());
+    }
+    let reason = if let Some(mut evaluation) = visit.settled_attachment_evaluation() {
+        settled.settled_attachment_contents(&mut evaluation, cell, rect, extent, created, incomplete)
+    } else {
+        settled.unproven_attachment(cell, rect, extent, created, incomplete)
+    };
+    visit.report_settled_attachment(CELL_CONTENTS, part, cell.2, reason);
 }
 
 #[cfg(test)]
@@ -142,7 +142,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
             let cell = (base, 0, layer);
             let ledger = &images.contents.ledger;
             let Some(reason) = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut()) else { continue };
-            if MARK && matches!(reason, hole::READ_BEFORE_WRITE | "color_attachment_store_pending") && let Some(visit) = &mut shadow {
+            if MARK && reason == "color_attachment_store_pending" && let Some(visit) = &mut shadow {
                 what_if_completed_store(ledger, cell, rect, extent, created, e.incomplete, part, visit);
             }
             reason

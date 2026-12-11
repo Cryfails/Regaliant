@@ -37,7 +37,7 @@ pub(super) fn target_gate<const MARK: bool, T>(shadow: Option<&mut Visit<'_>>, r
 pub(in crate::gpu::native_frame::images) mod depthproof;
 pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
 #[path = "colorproof.rs"]
-mod colorproof;
+pub(in crate::gpu::native_frame::images) mod colorproof;
 
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
@@ -116,10 +116,10 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib2: u32, attri
     let (first, last) = color_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: CB_COLORn_VIEW.MIP_LEVEL (29:26), CB_COLORn_ATTRIB2.MAX_MIP (31:28)
     // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24).
-    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
-    let max_mip = checks.require(attrib2 >> 28 == 0, name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
-    let resource = checks.require(color_resource_supported((attrib3 >> 24) & 3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
-    let slices = checks.require(last >= first, name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
+    let mip = checks.require_field(TargetField::ColorMip(view), name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
+    let max_mip = checks.require_field(TargetField::ColorMaxMip(attrib2), name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
+    let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
     Ok((mip && max_mip && resource && slices).then_some((first, last)))
 }
 
@@ -140,10 +140,55 @@ pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> 
 fn depth_target_view_checked<const OBSERVE: bool>(view: u32, zinfo: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
     let (first, last) = depth_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16).
-    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
-    let max_mip = checks.require(zinfo & 0xF_0000 == 0, name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
-    let slices = checks.require(last >= first, name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
+    let mip = checks.require_field(TargetField::DepthMip(view), name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
+    let max_mip = checks.require_field(TargetField::DepthMaxMip(zinfo), name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
+    let slices = checks.require_field(TargetField::DepthOrder(first, last), name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
     Ok((mip && max_mip && slices).then_some((first, last)))
+}
+
+#[derive(Clone, Copy)]
+enum TargetField {
+    ColorEndian(u32),
+    ColorMip(u32),
+    ColorMaxMip(u32),
+    ColorResource(u32),
+    ColorOrder(u32, u32),
+    DepthMip(u32),
+    DepthMaxMip(u32),
+    DepthOrder(u32, u32),
+    SampleMatch(u32, u32),
+    SampleMetadata(u32, u32),
+}
+
+#[inline(always)]
+fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
+) -> bool {
+    let supported = match field {
+        TargetField::ColorEndian(value) => value & 3 == 0,
+        TargetField::ColorMip(value) => value & 0x3c00_0000 == 0,
+        TargetField::ColorMaxMip(value) => value >> 28 == 0,
+        TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
+        TargetField::ColorOrder(first, last) => last >= first,
+        TargetField::DepthMip(value) => value & 0x3c00_0000 == 0,
+        TargetField::DepthMaxMip(value) => value & 0xf_0000 == 0,
+        TargetField::DepthOrder(first, last) => last >= first,
+        TargetField::SampleMatch(samples, fragments) => samples == fragments,
+        TargetField::SampleMetadata(fragments, flags) => color_sample_metadata_supported(fragments, flags),
+    };
+    if supported {
+        rdna::decide!(P, evaluation, "draw.target.field.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.field.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn admit_target_field<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
+) -> bool {
+    let supported = target_field_predicate(evaluation, field);
+    rdna::consume_decision!(P, evaluation, "draw.target.field.admission", supported)
 }
 
 #[derive(Default)]
@@ -161,6 +206,12 @@ impl<'a> TargetChecks<'a, true> {
 }
 
 impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
+    #[inline(always)]
+    fn require_field(&mut self, operand: TargetField, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
+        let passed = admit_target_field(&mut rdna::seal::Evaluation::off(), operand);
+        self.require(passed, name, field)
+    }
+
     #[track_caller]
     #[inline(always)]
     fn require(&mut self, passed: bool, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
@@ -194,15 +245,10 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
             let mut visit = Visit { at: *at, scope };
             let rule = DrawRule::new(id, name, REGISTERS);
             let part = self.slot.unwrap_or(8) as u8;
-            let known_operands = field != "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments"
-                || (target_word(regs, 0x28c74 + 0x3c * u32::from(part)).is_some() && target_word(regs, color_info_addr(u32::from(part))).is_some());
-            if concrete && known_operands && outcome == Outcome::Exact(passed) {
-                ImagePredicate::legacy_branch::<OBSERVE>(id, passed, "requirement_met", "requirement_refused", |marker| {
-                    visit.image_predicate(rule, part, operand, name, marker);
-                });
-            } else {
-                visit.check(rule, part, outcome, operand);
+            if concrete {
+                target_field_partition(regs, self.slot, rule, field, &mut visit);
             }
+            visit.check(rule, part, outcome, operand);
         }
     }
 
@@ -223,6 +269,87 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
             evidence.unevaluated(format!("{target}:{check}:{prerequisite}"));
         }
     }
+}
+
+fn target_field_partition(
+    regs: &Regs, slot: Option<u32>, rule: DrawRule, field: &'static str, visit: &mut Visit<'_>,
+) {
+    let n = slot.unwrap_or(0);
+    let view = 0x28c6c + 0x3c * n;
+    let a2 = 0x28ec0 + 4 * n;
+    let a3 = 0x28ee0 + 4 * n;
+    let attr = 0x28c74 + 0x3c * n;
+    let info = color_info_addr(n);
+    let mut check = |value, class, pass| {
+        if let Some(mut evaluation) = visit.target_field_evaluation(rule, slot, field, class) {
+            if admit_target_field(&mut evaluation, value) != pass {
+                return false;
+            }
+        }
+        true
+    };
+    // The masks, ordered endpoints and joint sample fields are documented in
+    // target_requirement. These representatives change only the absent input.
+    let agrees = match field {
+        "CB_COLOR_INFO.ENDIAN" if !regs.proven_addr(info) => [(0x0, "accepted", true), (0x1, "refused", false), (0x2, "refused", false), (0x3, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorEndian(word), class, pass)),
+        "CB_COLOR_VIEW.MIP_LEVEL" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMip(word), class, pass)),
+        "CB_COLOR_ATTRIB2.MAX_MIP" if !regs.proven_addr(a2) => [(0x0, "accepted", true), (0x10000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMaxMip(word), class, pass)),
+        "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "refused", false), (0x3000000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
+        "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMip(word), class, pass)),
+        "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => [(0x0, "accepted", true), (0x10000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMaxMip(word), class, pass)),
+        "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthOrder(word, 0), class, pass)),
+        "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" if !regs.proven_addr(attr) => [(0x0, "accepted", true), (0x1f000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::SampleMatch((word >> 12) & 7, (word >> 15) & 3), class, pass)),
+        "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments" => {
+            let fragments = target_word(regs, attr).map(|word| (word >> 15) & 3);
+            let flags = target_word(regs, info).map(|word| (word >> 13) & 3);
+            if fragments.is_some() && flags.is_some() {
+                true
+            } else {
+                (0..4).filter(|value| fragments.is_none_or(|known| *value == known)).all(|fragments| {
+                    (0..4).filter(|value| flags.is_none_or(|known| *value == known)).all(|flags| {
+                        let pass = fragments == 0 || flags == 0;
+                        let class = if pass { "accepted" } else { "refused" };
+                        check(TargetField::SampleMetadata(fragments, flags), class, pass)
+                    })
+                })
+            }
+        }
+        _ => true,
+    };
+    if !agrees {
+        visit.check(rule, slot.unwrap_or(8) as u8, Outcome::Unresolved("target_field_partition_disagrees_with_native_predicate"), None);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::WitnessBatch {
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    let mut visit = Visit { at, scope: &mut scope };
+    let regs = Regs::unwritten();
+    for (rule, field, depth) in [
+        ("draw.color.endian", "CB_COLOR_INFO.ENDIAN", false),
+        ("draw.color.view_mip", "CB_COLOR_VIEW.MIP_LEVEL", false),
+        ("draw.color.max_mip", "CB_COLOR_ATTRIB2.MAX_MIP", false),
+        ("draw.color.resource_type", "CB_COLOR_ATTRIB3.RESOURCE_TYPE", false),
+        ("draw.color.slice_order", "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START", false),
+        ("draw.depth.view_mip", "DB_DEPTH_VIEW.MIPID", true),
+        ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
+        ("draw.depth.slice_order", "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START", true),
+        ("draw.color.sample_fragment_match", "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS", false),
+        ("draw.color.multisample_metadata", "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments", false),
+    ] {
+        let rule = DrawRule::new(rule, "-", REGISTERS);
+        if depth {
+            target_field_partition(&regs, None, rule, field, &mut visit);
+        } else {
+            for slot in 0..8 {
+                target_field_partition(&regs, Some(slot), rule, field, &mut visit);
+            }
+        }
+    }
+    scope.take_sealed()
 }
 
 fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
@@ -452,7 +579,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
     // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
-    checks.require(info & 3 == 0, name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
+    checks.require_field(TargetField::ColorEndian(info), name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
     let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3))?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
@@ -464,9 +591,8 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
     // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
     let (log_samples, log_frags) = color_sample_fields(r(0x14));
-    let plain_msaa = checks.require(log_samples == log_frags, name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
-    checks.require(color_sample_metadata_supported(log_frags, (info >> 13) & 3),
-        name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
+    let plain_msaa = checks.require_field(TargetField::SampleMatch(log_samples, log_frags), name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
+    checks.require_field(TargetField::SampleMetadata(log_frags, (info >> 13) & 3), name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
     let sw_mode = (a3 >> 14) & 0x1F;
     let compressed = info & (1 << 28) != 0;
     if OBSERVE {
@@ -1371,19 +1497,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        let result = self.finish_depth_bind::<WHAT_IF>(io, regs, defer, shadow.as_deref_mut());
+        let result = self.finish_depth_bind::<WHAT_IF, INERT>(io, regs, defer, shadow.as_deref_mut());
         if WHAT_IF && INERT && let Some(visit) = &mut shadow {
-            match &result {
-                Ok((surface, _)) => visit.branch(wifdraw::INERT_DEPTH_SETUP, 1, wifdraw::Edge::Pass,
-                    Some(surface.base), None, wifdraw::DecisionForm::Exact),
-                Err(why) => visit.branch(wifdraw::INERT_DEPTH_SETUP, 1, wifdraw::Edge::Fail,
-                    None, Some(*why), wifdraw::DecisionForm::Exact),
-            }
+            visit.result(wifdraw::INERT_DEPTH_SETUP, 1, &result, result.as_ref().ok().map(|(surface, _)| surface.base));
         }
         target_gate::<WHAT_IF, _>(shadow, DEPTH_BIND, 8, result, None)
     }
 
-    fn finish_depth_bind<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    fn finish_depth_bind<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = target_description::<false>(regs, None, &[], None)?;
         let stencil = target_stencil_backing::<WHAT_IF>(regs, &t, shadow.as_deref_mut())?;
         let fills_pending = !self.refills.meta.is_empty();
@@ -1397,9 +1518,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let meta = meta.filter(|_| t.compressed);
         let (surface, clear) = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, shadow.as_deref_mut(), 8)?;
         self.note_compression(surface.base, t.compressed);
-        self.target_refill::<WHAT_IF>(io, surface.base, (t.slice, t.slice_count.max(1)), 8, shadow)?;
-        Ok((surface, clear))
+        let refill = self.target_refill::<WHAT_IF>(io, surface.base, (t.slice, t.slice_count.max(1)), 8, shadow.as_deref_mut());
+        if WHAT_IF && INERT && let Some(mut evaluation) = shadow.as_deref_mut().and_then(Visit::completed_depth_evaluation) {
+            return admit_completed_depth(&mut evaluation, (surface, clear), refill);
+        }
+        admit_completed_depth(&mut rdna::seal::Evaluation::off(), (surface, clear), refill)
     }
+}
+
+type CompletedDepthBind = (Surface, Option<DepthClearJob>);
+
+#[inline]
+fn depth_refill_admission<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, binding: CompletedDepthBind, refill: Result<(), &'static str>,
+) -> Result<CompletedDepthBind, &'static str> {
+    match refill {
+        Ok(()) => rdna::decide!(P, evaluation, "draw.inert_depth.bind.completed", Ok(binding)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.inert_depth.bind.refill_refused", Err(why)),
+    }
+}
+
+#[inline]
+fn admit_completed_depth<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, binding: CompletedDepthBind, refill: Result<(), &'static str>,
+) -> Result<CompletedDepthBind, &'static str> {
+    let result = depth_refill_admission(evaluation, binding, refill);
+    rdna::consume_decision!(P, evaluation, "draw.inert_depth.bind.admission", result)
 }
 
 /// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).

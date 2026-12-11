@@ -60,6 +60,13 @@ fn expect(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
     );
 }
 
+fn expect_report(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
+    assert!(test_checks(scope, at, id).iter().any(|(slot, outcome, _)| *slot == part && matches!(
+        outcome, Outcome::Exact(actual) | Outcome::DrawTainted { pass: actual, .. } if *actual == pass
+    )), "{id} part {part} expected outcome {pass}: {:?}", test_checks(scope, at, id));
+    assert!(!test_native_outcomes(scope, at, id).iter().any(|(slot, _)| *slot == part), "{id} credited a report");
+}
+
 fn target_scope(run: impl FnOnce(&mut DrawVisit<'_>)) -> Scope {
     let mut scope = Scope::default();
     run(&mut DrawVisit { at: AT, scope: &mut scope });
@@ -201,8 +208,8 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
         let (verdict, scope) = rig.draw(&regs, &[vertices, 2], predicated, true);
         assert_eq!(verdict, want);
         expect(&scope, AT, "draw.predication", 0, !predicated);
-        expect(&scope, AT, "draw.native.result", 0, !predicated);
-        expect(&scope, AT, "draw.recorder.start", 0, true);
+        expect_report(&scope, AT, "draw.native.result", 0, !predicated);
+        expect_report(&scope, AT, "draw.recorder.start", 0, true);
         record(&scope);
     }
     for mode in 0..8 {
@@ -251,7 +258,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
         let scope = target_scope(|visit| {
             assert_eq!(lookup_draw_program::<true>(&rig.context(), &checked, Some(visit)).is_ok(), pass);
         });
-        expect(&scope, AT, "draw.program.store", 0, pass);
+        expect_report(&scope, AT, "draw.program.store", 0, pass);
         record(&scope);
     }
 }
@@ -319,7 +326,7 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
         if !writes {
             expect(&scope, AT, "draw.inert_depth_setup", 0, bound);
             if bound {
-                expect(&scope, AT, "draw.inert_depth_setup", 1, !missing_backing);
+                expect_report(&scope, AT, "draw.inert_depth_setup", 1, !missing_backing);
             } else {
                 assert_eq!(test_native_outcomes(&scope, AT, "draw.inert_depth_setup"), [(0, false)]);
             }
@@ -436,20 +443,27 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
             assert_eq!(findings.iter().any(|f| f.kind == refusal::UNRUN_WRITER_READ), image || memory || missing);
             assert_eq!(findings.iter().any(|f| f.kind == hole::READ_BEFORE_WRITE), image || memory || missing);
             assert!(lane.check_indirect::<true>(&mut cx, &pair, &indirect, Some(visit)).is_ok());
+            let writer = std::cell::RefCell::new(&mut *visit);
+            let skipped = |range| writer_range::<true, false>(&cx.unrun, WriterRead::DepthOverwriteFetch, range, Some(&mut **writer.borrow_mut()));
+            let save = coverproof::SaveBytes { arena: cx.io.arena, unrun: &skipped, image_newer: &|_| false };
+            let mut bytes = [0; 4];
+            assert_eq!(coverproof::FetchMem::read(&save, range(6).base, &mut bytes).is_err(), image || memory || missing);
             let refused = table_entry_unproven_with::<true>(&cx.unrun, cx.images, &raw, LevelReach::WHOLE, Some(visit));
             assert_eq!(refused, if image || memory || missing { Some(hole::READ_BEFORE_WRITE) } else { None });
         });
-        for part in 0..=6 {
-            expect(&scope, AT, "draw.writer.buffer_read", part, !(image || memory || missing));
+        for part in 0..=7 {
+            expect_report(&scope, AT, "draw.writer.buffer_read", part, !(image || memory || missing));
         }
         expect(&scope, AT, "draw.writer.unknown_read", 0, !missing);
         for part in 0..=1 {
-            expect(&scope, AT, "draw.writer.texture_memory", part, !(memory || missing));
+            expect_report(&scope, AT, "draw.writer.texture_memory", part, !(memory || missing));
             expect(&scope, AT, "draw.writer.texture_view", part, !image);
             expect(&scope, AT, "draw.writer.texture_taint", part, !image);
         }
         if memory || missing {
             assert!(!test_native_outcomes(&scope, AT, "draw.writer.texture_view").iter().any(|(part, _)| *part == 2));
+            let continuations = test_checks(&scope, AT, "draw.writer.texture_view").into_iter().filter(|(part, ..)| *part == 2);
+            assert_eq!(continuations.count(), if missing { 3 } else { 0 });
         } else {
             expect(&scope, AT, "draw.writer.texture_view", 2, !image);
         }
@@ -526,15 +540,15 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
             );
             let scope = target_scope(|visit| targets::what_if_pops(&regs, Some(1), || offered, visit));
             let at = AT;
-            expect(&scope, at, "draw.pops.overlap_samples", 0, samples <= 4);
-            expect(
+            expect_report(&scope, at, "draw.pops.overlap_samples", 0, samples <= 4);
+            expect_report(
                 &scope,
                 at,
                 "draw.pops.exec_if_overlapped",
                 0,
                 !execute_overlap,
             );
-            expect(&scope, at, "draw.pops.interlock_offer", 0, offered);
+            expect_report(&scope, at, "draw.pops.interlock_offer", 0, offered);
             record(&scope);
         }
     }
@@ -580,7 +594,7 @@ fn reserved_registers(record: &mut dyn FnMut(&Scope)) {
                 let scope = target_scope(|visit| {
                     targets::what_if_reserved_target(&regs, Some((slot, true)), visit)
                 });
-                expect(&scope, AT, id, slot as u8, word == valid);
+                expect_report(&scope, AT, id, slot as u8, word == valid);
                 record(&scope);
             }
         }
@@ -592,7 +606,7 @@ fn reserved_registers(record: &mut dyn FnMut(&Scope)) {
         for word in std::iter::once(valid).chain((0..32).map(|bit| valid | (1 << bit))) {
             set(&mut regs, addr, word);
             let scope = target_scope(|visit| targets::what_if_reserved_target(&regs, None, visit));
-            expect(&scope, AT, id, 0, word == valid);
+            expect_report(&scope, AT, id, 0, word == valid);
             record(&scope);
         }
     }
@@ -620,8 +634,8 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
             let mut input = regs.clone();
             set(&mut input, 0x28c74, (samples << 12) | (fragments << 15));
             let scope = targets(&input);
-            expect(&scope, AT, "draw.resolve.source_samples", 0, fragments != 0);
-            expect(
+            expect_report(&scope, AT, "draw.resolve.source_samples", 0, fragments != 0);
+            expect_report(
                 &scope,
                 AT,
                 "draw.resolve.source_fragments_match",
@@ -651,7 +665,7 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
             let mut input = regs.clone();
             set(&mut input, addr, unchanged | (value << shift));
             let scope = targets(&input);
-            expect(&scope, AT, "draw.resolve.pair_form", part, value == accepted);
+            expect_report(&scope, AT, "draw.resolve.pair_form", part, value == accepted);
             assert_eq!(targets::decode_resolve(&input).is_ok(), value == accepted);
             record(&scope);
         }
@@ -666,7 +680,7 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
             let mut input = regs.clone();
             set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
             let scope = targets(&input);
-            expect(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
+            expect_report(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
             if last > 0x7ff {
                 assert_eq!(targets::decode_resolve(&input).err(), Some(targets::refusal::TARGET_VIEW_SLICE_MAX_WIDE));
             } else {
@@ -687,7 +701,7 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
         set(&mut input, 0x28ec0, (source.0 << 14) | source.1);
         set(&mut input, 0x28ec4, (dest.0 << 14) | dest.1);
         let scope = targets(&input);
-        expect(&scope, AT, "draw.resolve.pair_form", 7, source == dest);
+        expect_report(&scope, AT, "draw.resolve.pair_form", 7, source == dest);
         assert_eq!(targets::decode_resolve(&input).is_ok(), source == dest);
         record(&scope);
     }
@@ -705,8 +719,8 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
 
     let (verdict, scope) = rig.draw(&regs, AUTO, false, true);
     assert_eq!(verdict, Verdict::Done);
-    for part in 0..2 { expect(&scope, AT, "draw.resolve.target_view", part, true); }
-    for part in 0..3 { expect(&scope, AT, "draw.resolve.recording", part, true); }
+    for part in 0..2 { expect_report(&scope, AT, "draw.resolve.target_view", part, true); }
+    for part in 0..3 { expect_report(&scope, AT, "draw.resolve.recording", part, true); }
     expect(&scope, AT, "draw.resolve.distinct_images", 0, true);
     expect(&scope, AT, "draw.resolve.source_load_plan", 0, true);
     expect(&scope, AT, "draw.native.clean_inputs", 0, true);
@@ -732,7 +746,7 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
             assert_eq!(dest.is_err(), slot == 1);
             assert!(admit_resolve_views::<true>(source, dest, Some(visit)).is_err());
         });
-        expect(&scope, AT, "draw.resolve.target_view", slot as u8, false);
+        expect_report(&scope, AT, "draw.resolve.target_view", slot as u8, false);
         record(&scope);
     }
 
@@ -745,7 +759,7 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
             &mut |_| panic!("unproved LOAD reached Vulkan"), Some(visit));
         assert!(matches!(result, Err(refusal::COLOR_LOAD_UNPROVEN)));
     });
-    expect(&scope, AT, "draw.resolve.recording", 2, false);
+    expect_report(&scope, AT, "draw.resolve.recording", 2, false);
     record(&scope);
 
     for run_all in [false, true] {
@@ -773,7 +787,7 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
                 Err(crate::gpu::native_frame::imagelife::USED_AFTER_RESHAPE));
         });
     });
-    expect(&scope, AT, "draw.resolve.recording", 0, false);
+    expect_report(&scope, AT, "draw.resolve.recording", 0, false);
     record(&scope);
 
     let timeline = live.witness_timeline();
@@ -789,14 +803,14 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
                 Err(crate::gpu::native_frame::submit::name::STOP_SHUTDOWN));
         });
     });
-    expect(&scope, AT, "draw.resolve.recording", 1, false);
+    expect_report(&scope, AT, "draw.resolve.recording", 1, false);
     record(&scope);
 
     let mut lane = DrawLane::new(Box::new(busy), Box::new(NativeStages::with_device(false, DeviceFacts::default())));
     let scope = target_scope(|visit| {
         assert!(lane.start_draw::<true>(Some(visit)).is_err());
     });
-    expect(&scope, AT, "draw.recorder.start", 0, false);
+    expect_report(&scope, AT, "draw.recorder.start", 0, false);
     record(&scope);
 }
 
@@ -827,8 +841,7 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
                 assert_eq!(attached.len(), usize::from(pass));
                 if pass { bound = attached[0]; }
             });
-            expect(&scope, AT, "draw.target.native_binding", slot as u8, pass);
-            assert_eq!(test_native_outcomes(&scope, AT, "draw.target.native_binding"), [(slot as u8, pass)]);
+            expect_report(&scope, AT, "draw.target.native_binding", slot as u8, pass);
             record(&scope);
         }
         let surface = bound.unwrap();
@@ -883,7 +896,7 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
             let result = admit_depth_attachment::<true>(attempt, SMALL_DEPTH, Some(visit));
             assert_eq!(result.is_ok_and(|(surface, _)| surface.is_some()), pass);
         });
-        expect(&scope, AT, "draw.target.native_binding", 8, pass);
+        expect_report(&scope, AT, "draw.target.native_binding", 8, pass);
         record(&scope);
     }
     rig.finish();

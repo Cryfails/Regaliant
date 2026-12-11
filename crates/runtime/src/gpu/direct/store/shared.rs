@@ -30,6 +30,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const STORE_KEY_CONFLICT: &str = "store_key_conflict";
 pub(crate) const STORE_KEY_MISMATCH: &str = "store_key_mismatch";
+/// The store has no folder for this device's identity and this translator (`SharedRoot::open`): the store was built for another device
+/// (its enabled extensions and features, translation modes or driver) or by another translator, or not at all.
+pub(crate) const STORE_IDENTITY_ABSENT: &str = "store_identity_absent";
+/// A key of a save's list has neither an entry nor a stored refusal in a store whose identity folder exists: the build never decided it.
+pub(crate) const STORE_ENTRY_ABSENT: &str = "store_entry_absent";
 
 /// What a graphics pair is, as far as the build can tell: the key of its shared entry.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -212,6 +217,10 @@ impl SharedRoot {
             for sub in ["entries", "refused", "conflicts", "tmp"] {
                 fs::create_dir_all(child(&shared.dir, sub)?).map_err(|e| e.to_string())?;
             }
+        } else if !fs::metadata(&shared.dir).is_ok_and(|meta| meta.is_dir()) {
+            // A reader of a store that was not built for this device's identity finds nothing under any key: it says so by name, with the
+            // folder it looked for, not an empty store (one `stat` per open).
+            return Err(format!("{STORE_IDENTITY_ABSENT}: {}", shared.dir.display()));
         }
         Ok(shared)
     }
@@ -634,6 +643,14 @@ impl KeyList {
     }
 }
 
+/// The refusal of a key that has no entry: its stored refusal's name, else `store_entry_absent`.
+pub(super) fn absent_key_refusal(stored: Option<String>) -> &'static str {
+    match stored {
+        Some(why) => intern(&why),
+        None => STORE_ENTRY_ABSENT,
+    }
+}
+
 /// The text of a refusal as a name a lookup can give back (`&'static str`): one allocation per distinct name.
 pub(crate) fn intern(name: &str) -> &'static str {
     use std::sync::Mutex;
@@ -781,6 +798,33 @@ mod tests {
         folder.write_pair(k, Headers { vs: head(), fs: None }, Binaries { vs: vec![blob; 8], fs: None, recipes: Recipes { vs: rows(), fs: None } }).unwrap();
         folder.publish_modules(k, &program, Modules { vs_hash: 5, fs: None }, &source).unwrap();
         dir
+    }
+
+    /// A reader opens only a folder the build made for its identity and translator; any other store root is the named stop, with the
+    /// folder it looked for, and the same root once built (`create`) opens for the reader.
+    #[test]
+    fn open_without_the_identity_folder_is_store_identity_absent() {
+        let temp = Temp::new();
+        let missing = SharedRoot::open(&temp.0, &identity(), false).err().expect("no folder, no store");
+        let expected = child(&child(&temp.0, identity().folder_name()).unwrap(), format!("{}-{}", binary_magic_name(), &rdna::SOURCE_HASH[..rdna::SOURCE_HASH.len().min(16)])).unwrap();
+        assert_eq!(missing, format!("{STORE_IDENTITY_ABSENT}: {}", expected.display()));
+        // Another device identity is another folder: the store built for one is absent for the other.
+        let built = SharedRoot::open(&temp.0, &identity(), true).unwrap();
+        assert!(SharedRoot::open(&temp.0, &identity(), false).is_ok(), "the built folder opens for a reader");
+        let mut other = identity();
+        other.modes = 1;
+        assert!(SharedRoot::open(&temp.0, &other, false).err().is_some_and(|e| e.starts_with(STORE_IDENTITY_ABSENT)));
+        assert!(built.entry_dir(1).is_ok());
+    }
+
+    /// A key with no entry and no stored refusal is `store_entry_absent`; a stored refusal keeps its own name.
+    #[test]
+    fn a_key_with_no_entry_and_no_refusal_is_store_entry_absent() {
+        let temp = Temp::new();
+        let root = SharedRoot::open(&temp.0, &identity(), true).unwrap();
+        assert_eq!(absent_key_refusal(root.refusal(7).unwrap()), STORE_ENTRY_ABSENT);
+        assert_eq!(publish_refusal(&root, 8, "recipe_unavailable"), Ok(Added::New));
+        assert_eq!(absent_key_refusal(root.refusal(8).unwrap()), "recipe_unavailable");
     }
 
     #[test]

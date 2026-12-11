@@ -33,7 +33,6 @@ const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--o
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
 pub fn headless_setup() {
-    crate::gpu::vk::maintenance8::set_native_replay();
     crate::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
     unsafe {

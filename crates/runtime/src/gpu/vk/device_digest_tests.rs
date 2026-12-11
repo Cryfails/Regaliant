@@ -238,22 +238,53 @@ fn digest_with_maintenance8(m8: bool) -> Vec<u8> {
     digest_of(&dci).expect("sized")
 }
 
-/// The process kinds that make a device (the store tool: none of the three; the live frame; the saved-frame replay; a test build)
-/// on a made-up report: the digest each gets.
-fn digest_by_process(report: &crate::gpu::offer::Report) -> Vec<Vec<u8>> {
-    [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
-        .into_iter()
-        .map(|(live, replay, test)| digest_with_maintenance8(maintenance8_enabled(report, live, replay, test)))
-        .collect()
+/// A made-up report that offers VK_KHR_maintenance8 (or, `offered` false, one that has neither the feature nor the extension).
+fn report_offering_maintenance8(offered: bool) -> crate::gpu::offer::Report {
+    let mut report = crate::gpu::offer::Report::everything();
+    report.features.maintenance8 = offered;
+    if offered {
+        report.extensions.insert("VK_KHR_maintenance8".into());
+    } else {
+        report.extensions.remove("VK_KHR_maintenance8");
+    }
+    report
+}
+
+/// The digest the device creation makes from `report`: the one function every process kind (the store tool, the saved-frame replay, the
+/// live frame, a test build) calls. At the base the replay and live processes enabled maintenance8 and the tool did not
+/// (`vk::init` branched on the process), so the tool wrote its store under another identity folder than the replay opened (the pm3dra replay:
+/// strict loaded 0 of 557 graphics and 0 of 494 compute).
+fn digest_of_creation(report: &crate::gpu::offer::Report) -> Vec<u8> {
+    digest_with_maintenance8(maintenance8_enabled(report))
 }
 
 #[test]
 fn the_store_tool_and_the_replay_share_one_device_digest() {
-    let mut offers = crate::gpu::offer::Report::everything();
-    offers.features.maintenance8 = true;
-    offers.extensions.insert("VK_KHR_maintenance8".into());
-    assert!(offers.depth_color_copy());
-    let digests = digest_by_process(&offers);
-    // BASE (the cause): the tool (first) enables nothing the replay (third) does, so the two derive different store identity folders.
-    assert_ne!(digests[0], digests[2], "tool and replay digests differ at the base");
+    let offering = report_offering_maintenance8(true);
+    assert!(offering.depth_color_copy());
+    let (tool, replay, live) = (digest_of_creation(&offering), digest_of_creation(&offering), digest_of_creation(&offering));
+    assert_eq!(tool, replay, "one report, one digest, whatever process makes the device");
+    assert_eq!(replay, live);
+    // The offered extension is in the digest (so a store of a device that offers it is not read by one that does not).
+    let not_offering = report_offering_maintenance8(false);
+    assert!(!not_offering.depth_color_copy());
+    assert_eq!(digest_of_creation(&not_offering), digest_with_maintenance8(false), "a device that does not offer it makes none");
+    assert_ne!(tool, digest_of_creation(&not_offering));
+    assert_eq!(tool, digest_with_maintenance8(true));
+}
+
+/// Each way a report fails to offer VK_KHR_maintenance8 (the feature alone, the extension alone, Vulkan 1.0) leaves it off.
+#[test]
+fn maintenance8_needs_the_feature_the_extension_and_vulkan_1_1() {
+    let on = report_offering_maintenance8(true);
+    assert!(maintenance8_enabled(&on));
+    let mut no_feature = on.clone();
+    no_feature.features.maintenance8 = false;
+    let mut no_extension = on.clone();
+    no_extension.extensions.remove("VK_KHR_maintenance8");
+    let mut v10 = on.clone();
+    v10.api_version = vk::API_VERSION_1_0;
+    for report in [no_feature, no_extension, v10] {
+        assert!(!maintenance8_enabled(&report));
+    }
 }

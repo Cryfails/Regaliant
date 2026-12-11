@@ -41,6 +41,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::name;
 use crate::gpu::native_frame::images::tsharp::ViewFill;
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -112,16 +113,33 @@ pub fn verdict(has_spans: bool, attached: bool, unitless: bool, offer: &SparseOf
     if !has_spans {
         return Verdict::Plain;
     }
+    take_verdict(&mut Evaluation::<Off>::off(), attached, unitless, offer, ask, probe)
+}
+
+#[inline(always)]
+fn decide_verdict<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, attached: bool, unitless: bool,
+    offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe,
+) -> Verdict {
     if !attached {
-        return Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.host_missing", Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED));
     }
     if let Err(n) = check_offer(offer, ask, probe) {
-        return Verdict::Dense(n);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.offer_refused", Verdict::Dense(n));
     }
     if unitless {
-        return Verdict::Dense(name::PRT_BIND_GRANULARITY);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.unitless", Verdict::Dense(name::PRT_BIND_GRANULARITY));
     }
-    Verdict::Sparse
+    rdna::decide!(P, evaluation, "image.sparse.verdict.sparse", Verdict::Sparse)
+}
+
+#[inline(always)]
+pub(super) fn take_verdict<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, attached: bool, unitless: bool,
+    offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe,
+) -> Verdict {
+    let result = decide_verdict(evaluation, attached, unitless, offer, ask, probe);
+    rdna::consume_decision!(P, evaluation, "image.sparse.verdict.consume", result)
 }
 
 /// The format's sparse facts of an image whose aspects are `aspect`, from the device's own entries (`offer::format_sparse`, prtb1dev: the entries of
@@ -138,8 +156,16 @@ pub fn pick_requirements(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk:
 /// The sparse facts of an image of every aspect it has (`offer::aspects_sparse`): the first entry, the stencil aspect's own entry and the metadata tail,
 /// each from the device's own entries; the entry of an aspect the image has not, a repeated aspect and an uncovered one are `prt_sparse_format_unsupported`.
 pub fn pick_aspects(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk::ImageAspectFlags, props: &[FormatEntry]) -> Result<offer::AspectSparse, &'static str> {
+    take_image_requirements(&mut Evaluation::<Off>::off(), reqs, aspect, props)
+}
+
+#[inline]
+pub(super) fn take_image_requirements<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, reqs: &[vk::SparseImageMemoryRequirements],
+    aspect: vk::ImageAspectFlags, props: &[FormatEntry],
+) -> Result<offer::AspectSparse, &'static str> {
     let entries: Vec<ReqEntry> = reqs.iter().map(ReqEntry::from_vk).collect();
-    offer::aspects_sparse(props, &entries, aspect)
+    offer::take_sparse_aspects(evaluation, props, &entries, aspect)
 }
 
 /// The units a creation or a remap binds: every resident part that has a place with memory, in the order of `units` (a part with no place or no bytes
@@ -184,12 +210,31 @@ impl SparseRecord {
 /// The residency of a larger or reshaped image's units from the image it replaces: a unit the old image had keeps the old image's state (the state its
 /// binds are in); a unit it had not (a new layer) keeps what the arena says. Cost: one map of the old units.
 pub fn carry_units(new: &mut [(Part, Residency)], old: &[(Part, Residency)]) {
+    carry_units_with(&mut Evaluation::<Off>::off(), new, old);
+}
+
+#[inline(always)]
+fn decide_carried_residency<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, held: &HashMap<Part, Residency>, part: &Part,
+) -> Option<Residency> {
+    match held.get(part) {
+        Some(&value) => rdna::decide!(P, evaluation, "image.sparse.carry.retained", Some(value)),
+        None => rdna::decide!(P, evaluation, "image.sparse.carry.new_part", None),
+    }
+}
+
+#[inline]
+pub(super) fn carry_units_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, new: &mut [(Part, Residency)], old: &[(Part, Residency)],
+) {
     let held: HashMap<Part, Residency> = old.iter().copied().collect();
-    for (p, r) in new.iter_mut() {
-        if let Some(o) = held.get(p) {
-            *r = *o;
+    for (part, residency) in new.iter_mut() {
+        let carried = decide_carried_residency(evaluation, &held, part);
+        if let Some(value) = carried {
+            *residency = value;
         }
     }
+    rdna::consume_decision!(P, evaluation, "image.sparse.carry.consume", ())
 }
 
 /// The store's sparse state: where binds and pages go, the records, and the counted fallbacks. What the device offers is `Ctx::sparse`

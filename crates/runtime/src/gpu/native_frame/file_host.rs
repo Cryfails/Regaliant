@@ -122,6 +122,40 @@ fn parse_hex(s: &str) -> Option<u64> {
 }
 
 impl Meta {
+    pub(super) fn sparse_map_evidence(&self, frames: &[usize]) -> SparseMapEvidence {
+        use crate::mem::MapOperation;
+        let mut ranges = super::issue::arena::RangeSet::default();
+        let mut host_writes = super::issue::arena::RangeSet::default();
+        let mut previous: Option<usize> = None;
+        for &frame in frames {
+            let Some(meta) = self.maps[frame].as_ref().filter(|meta| meta.changes_known) else {
+                return SparseMapEvidence::Incomplete;
+            };
+            if let Some(prev) = previous {
+                let prev_meta = self.maps[prev].as_ref().expect("previous frame was checked");
+                if prev_meta.gen1 != meta.gen0 || self.prt[prev] != self.prt[frame] {
+                    return SparseMapEvidence::Incomplete;
+                }
+            }
+            let mut generation = meta.gen0;
+            for change in &self.map_changes[frame] {
+                if generation.checked_add(1) != Some(change.generation) {
+                    return SparseMapEvidence::Incomplete;
+                }
+                generation = change.generation;
+                // mem::MapOperation preserves mappings on a HostWrite. A
+                // depth remap can still need backing evidence for a touched plane.
+                let affected = if change.operation == Some(MapOperation::HostWrite) { &mut host_writes } else { &mut ranges };
+                affected.add(change.start, change.end);
+            }
+            if generation != meta.gen1 {
+                return SparseMapEvidence::Incomplete;
+            }
+            previous = Some(frame);
+        }
+        SparseMapEvidence::Complete { ranges, host_writes }
+    }
+
     pub fn parse(text: &str) -> Result<Meta, String> {
         let mut kv: HashMap<&str, &str> = HashMap::new();
         for line in text.lines() {
@@ -897,6 +931,26 @@ pub struct FileHost {
     planned: Mutex<super::issue::arena::RangeSet>,
 }
 
+/// NFSAVE4 records map generations and submission ordinals on separate
+/// clocks. A complete log can prove a range was untouched for the session.
+/// It cannot order a touching change against a recorded image use.
+pub(super) enum SparseMapEvidence {
+    Incomplete,
+    Complete { ranges: super::issue::arena::RangeSet, host_writes: super::issue::arena::RangeSet },
+}
+
+impl SparseMapEvidence {
+    pub(super) fn may_change(&self, range: super::compute::GuestRange, depth: bool) -> bool {
+        range.len != 0 && match self {
+            Self::Incomplete => true,
+            Self::Complete { ranges, host_writes } => {
+                let end = range.base.saturating_add(range.len);
+                ranges.overlaps(range.base, end) || (depth && host_writes.overlaps(range.base, end))
+            }
+        }
+    }
+}
+
 impl FileHost {
     /// A host over frame `frame` of the save.
     pub fn new(save: Arc<Save>, frame: usize) -> Result<FileHost, String> {
@@ -977,6 +1031,14 @@ impl FileHost {
 
     pub fn save(&self) -> &Arc<Save> {
         &self.save
+    }
+
+    pub(super) fn sparse_map_evidence(&self, frames: &[usize]) -> SparseMapEvidence {
+        self.save.meta.sparse_map_evidence(frames)
+    }
+
+    pub(super) fn replay_map_changes(&self, frame: usize) -> &[(u64, u64, u64)] {
+        &self.save.meta.mapchg[frame]
     }
 
     /// Starts a run of frame `frame`: the writes, the holes and the counters are dropped (the inflated blocks stay).
@@ -2346,6 +2408,35 @@ frame.0.cpur=cpur-0.bin releases=2 versions=5
         assert_eq!(host.holes().iter().find(|x| x.start == crate::mem::GUEST_END + 0x5_0000).unwrap().reads, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn fixrsparse_map_generations_do_not_prove_submission_order() {
+        use super::super::compute::GuestRange;
+
+        let header = "format=NFSAVE4\nscreen=test\nexe=test.exe\nframes=2\nframe.0.flip=1\nframe.1.flip=2\n";
+        let capture = |lines: &str| Meta::parse(&format!("{header}{lines}")).unwrap();
+        let a = "frame.0.maps=maps-0.bin records=0 gen=7..10 changes_known=1 cls=cls-0.bin\n";
+        let b = "frame.1.maps=maps-1.bin records=0 gen=10..11 changes_known=1 cls=cls-1.bin\n";
+        let changes = "mapchg.0.0=8 10000 14000 unmap\nmapchg.0.1=9 14000 18000 host-write\nmapchg.0.2=10 20000 24000\nmapchg.1.0=11 28000 2c000 map 1 10 40000\n";
+        let joined = format!("{a}{b}{changes}");
+        let range = |base| GuestRange { base, len: 0x4000 };
+        let exact = capture(&joined).sparse_map_evidence(&[0, 1]);
+        assert!(exact.may_change(range(0x1_0000), false)); // unmap
+        assert!(!exact.may_change(range(0x1_4000), false)); // a host write preserves color residency
+        assert!(exact.may_change(range(0x1_4000), true)); // it may still touch depth backing
+        assert!(exact.may_change(range(0x2_0000), false)); // range-only change
+        assert!(exact.may_change(range(0x2_8000), false)); // later frame map
+        assert!(!exact.may_change(range(0x2_4000), false)); // touching edges do not overlap
+
+        for incomplete in [String::new(), joined.replace("changes_known=1", "changes_known=0"),
+            joined.replace("gen=10..11", "gen=11..11"), joined.replace("=9 14000", "=10 14000"),
+            format!("{joined}prt.1.0=0 10000 4000\n")]
+        {
+            let proof = capture(&incomplete).sparse_map_evidence(&[0, 1]);
+            assert!(matches!(proof, SparseMapEvidence::Incomplete), "{incomplete}");
+            assert!(proof.may_change(range(0x3_0000), false));
+        }
+    }
+
     /// A save written with the map table reads back through `Save` (records, class bytes, apertures, changes); one without the lines
     /// reads as before; an aperture index 3 or a missing file the meta names is refused.
     #[test]

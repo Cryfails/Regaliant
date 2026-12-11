@@ -1,7 +1,7 @@
 //! Route C of the partially-resident textures (DRAFT-B, piece prtb6dense): the dense image the named fallbacks send an image to.
 //!
 //! An image whose span holds non-resident bytes (the arena's `non_resident` spans: memory not mapped inside a PRT aperture) is made as
-//! sparse (route B, prtb2make) where the device offers it; where it does not, one of the seven fallback names ([`FALLBACKS`]) sends it here.
+//! sparse (route B, prtb2make) where the device offers it; where it does not, one of the fallback names ([`FALLBACKS`]) sends it here.
 //! Here it is the dense image of today (`placer.bind_on`, memory for the whole reserved span), with every non-resident span uploaded as zero
 //! bytes (`Arena::read_texture` already gives zero bytes under a span) and the fallback name noted once per image (`fill_lines`). The read of
 //! it is not refused (owner G391, 12-10: no stop for want of a console; the value is the one a strict device gives, zero bytes decoded).
@@ -49,10 +49,11 @@ use super::super::*;
 use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
 use std::ops::Range;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
-/// The seven names that send an image to route C, each a census name of DRAFT-B. `prt_replay_map_change` and `prt_change_log_overflow` are
+/// Names that send an image to route C, including saved replay's map-order fallback. `prt_replay_map_change` and `prt_change_log_overflow` are
 /// notes of sparse images, not fallbacks, and `prt_nonresident_device_value` is the count of a read; none of them sends an image here.
-pub const FALLBACKS: [&str; 7] = [
+pub const FALLBACKS: [&str; 8] = [
     name::PRT_DEVICE_NOT_STRICT,
     name::PRT_SPARSE_UNSUPPORTED,
     name::PRT_SPARSE_NO_QUEUE,
@@ -60,7 +61,14 @@ pub const FALLBACKS: [&str; 7] = [
     name::PRT_SPARSE_SINGLE_MIPTAIL,
     name::PRT_BIND_GRANULARITY,
     name::PRT_PAGE_POOL_FULL,
+    name::PRT_REPLAY_MAP_ORDER_UNPROVEN,
 ];
+
+impl Entry {
+    pub(in crate::gpu::native_frame::images) fn replay_map_order_unproven(&self) -> bool {
+        self.dense.as_ref().is_some_and(|dense| dense.fallback == name::PRT_REPLAY_MAP_ORDER_UNPROVEN)
+    }
+}
 
 /// Where an image goes: today's path, or route C under the fallback name that sent it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +216,35 @@ pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
 
 /// The residency decision common to dense remaps and the saved-map audit.
 pub(in crate::gpu::native_frame) fn layer_action(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> Option<Action> {
-    if was == now { return None; }
-    Some(if now == [range] { Action::Zero } else { Action::Refill })
+    evaluate_layer_action(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), was, now, range)
+}
+
+#[inline]
+fn decide_layer_action<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    was: &[(u64, u64)],
+    now: &[(u64, u64)],
+    range: (u64, u64),
+) -> Option<Action> {
+    if was == now {
+        return rdna::decide!(P, evaluation, "image.map.layer.keep", None);
+    }
+    if now == [range] {
+        rdna::decide!(P, evaluation, "image.map.layer.zero", Some(Action::Zero))
+    } else {
+        rdna::decide!(P, evaluation, "image.map.layer.refill", Some(Action::Refill))
+    }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame) fn evaluate_layer_action<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    was: &[(u64, u64)],
+    now: &[(u64, u64)],
+    range: (u64, u64),
+) -> Option<Action> {
+    let result = decide_layer_action(evaluation, was, now, range);
+    rdna::consume_decision!(P, evaluation, "image.map.layer.consume", result)
 }
 
 /// The layers of `d` whose bytes the move from `d.spans` to `now` (the image's non-resident spans now) changed, with what each needs, in
@@ -319,15 +354,36 @@ pub fn copy_aspect(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::Imag
 }
 
 pub(in crate::gpu::native_frame::images) fn check_map_copy_queue(aspects: vk::ImageAspectFlags, graphics_queue: bool) -> Result<(), &'static str> {
+    take_map_copy_queue(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), aspects, graphics_queue)
+}
+
+pub(super) const DENSE_QUEUE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifimg", owner: "images/sparse/dense.rs::dense_apply", check: "image.sparse.dense_copy_queue", part: "0",
+    prerequisite: "nonempty zero/refill regions",
+};
+
+#[inline(always)]
+fn decide_map_copy_queue<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics_queue: bool,
+) -> Result<(), &'static str> {
     // VUID-vkCmdCopyBufferToImage-commandBuffer-07739: on a non-graphics
     // family without maintenance10, the mask "must not be
     // VK_IMAGE_ASPECT_DEPTH_BIT or VK_IMAGE_ASPECT_STENCIL_BIT".
     // The native recorder offers no ordered handoff of this upload to a
     // graphics command buffer in the middle of the consuming batch.
     if !graphics_queue && aspects.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-        return Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE);
+        return rdna::decide!(P, evaluation, "image.map.copy_queue.requires_graphics",
+            Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE));
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "image.map.copy_queue.allowed", Ok(()))
+}
+
+#[inline(always)]
+pub(super) fn take_map_copy_queue<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics_queue: bool,
+) -> Result<(), &'static str> {
+    let result = decide_map_copy_queue(evaluation, aspects, graphics_queue);
+    rdna::consume_decision!(P, evaluation, "image.map.copy_queue.consume", result)
 }
 
 pub(super) fn check_copy_depth_range(
@@ -341,6 +397,98 @@ pub(super) fn check_copy_depth_range(
         return Err(IMAGE_REFILL_DEPTH_RANGE);
     }
     Ok(())
+}
+
+const DENSE_LAYER_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.map_apply", part: "4", prerequisite: "dense residency changed for any layer", ..DENSE_QUEUE_ROW
+};
+const DENSE_PLANE_ROW: RowKey<'static> = RowKey {
+    part: "5", prerequisite: "changed depth/stencil plane", ..DENSE_LAYER_ROW
+};
+const DENSE_DEPTH_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.dense_depth_route", prerequisite: "tracked depth changed", ..DENSE_QUEUE_ROW
+};
+const DENSE_MSAA_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.dense_msaa", prerequisite: "MSAA image contents route", ..DENSE_QUEUE_ROW
+};
+
+#[inline(always)]
+fn decide_dense_layer_changes<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, actions: &[(u32, Action)]) -> bool {
+    if actions.is_empty() {
+        return rdna::decide!(P, evaluation, "image.map.changed_layers.same", false);
+    }
+    rdna::decide!(P, evaluation, "image.map.changed_layers.changed", true)
+}
+
+#[inline(always)]
+fn take_dense_layer_changes<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, actions: &[(u32, Action)]) -> bool {
+    let result = decide_dense_layer_changes(evaluation, actions);
+    rdna::consume_decision!(P, evaluation, "image.map.changed_layers.consume", result)
+}
+
+#[inline]
+fn decide_dense_plane<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, e: &Entry, dense: &Dense, base: u64, layout: &NativeLayout, aspect: vk::ImageAspectFlags,
+) -> Result<(), &'static str> {
+    if let Err(why) = e.check_map_plane(e.image, dense.base, layout, aspect, e.levels, dense.layers) {
+        return rdna::decide!(P, evaluation, "image.map.dense_plane.layout", Err(why));
+    }
+    if let Some(which) = DsPlane::of_aspect(aspect) {
+        if dense.base != base || dense.slice != layout.slice_size || dense.lo >= dense.hi || dense.hi > dense.slice
+            || dense.mips.is_empty() || dense.mips.end > e.levels as usize
+        {
+            return Err(which.layout_error());
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn take_dense_plane<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, e: &Entry, dense: &Dense, base: u64, layout: &NativeLayout, aspect: vk::ImageAspectFlags,
+) -> Result<(), &'static str> {
+    let result = decide_dense_plane(evaluation, e, dense, base, layout, aspect);
+    rdna::consume_decision!(P, evaluation, "image.map.dense_plane.consume", result)
+}
+
+#[inline(always)]
+fn decide_dense_depth_route<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, e: &Entry, events: &[MapEvent],
+) -> bool {
+    if super::depth_remap::depth_meets(e, events) {
+        return rdna::decide!(P, evaluation, "image.map.dense_depth.meets", true);
+    }
+    rdna::decide!(P, evaluation, "image.map.dense_depth.disjoint", false)
+}
+
+#[inline(always)]
+fn queue_dense_depth_route<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, e: &Entry, events: &[MapEvent], jobs: &mut Vec<u64>, base: u64,
+) -> bool {
+    let meets = decide_dense_depth_route(evaluation, e, events);
+    if meets {
+        jobs.push(base);
+    }
+    rdna::consume_decision!(P, evaluation, "image.map.dense_depth.consume", meets)
+}
+
+#[inline(always)]
+fn decide_dense_msaa<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, samples: u32, format: vk::Format, storage: bool,
+) -> Option<&'static str> {
+    match msaaimg::store_refusal_of(samples, format, storage) {
+        Some(name::IMAGE_MSAA_DEPTH) => rdna::decide!(P, evaluation, "image.map.dense_msaa.depth", Some(name::IMAGE_MSAA_DEPTH)),
+        Some(why) => rdna::decide!(P, evaluation, "image.map.dense_msaa.storage", Some(why)),
+        None => rdna::decide!(P, evaluation, "image.map.dense_msaa.ready", None),
+    }
+}
+
+#[inline(always)]
+fn take_dense_msaa<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, samples: u32, format: vk::Format, storage: bool,
+) -> Option<&'static str> {
+    let refusal = decide_dense_msaa(evaluation, samples, format, storage);
+    rdna::consume_decision!(P, evaluation, "image.map.dense_msaa.consume", refusal)
 }
 
 pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
@@ -369,6 +517,7 @@ pub(in crate::gpu::native_frame::images) fn observe_dense_msaa(
     v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(refusal), Some(base), refusal);
 }
 
+#[cfg(test)]
 pub(super) fn observe_dense_copy_queue(
     v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
     aspect: vk::ImageAspectFlags, graphics_queue: bool, range_proven: bool,
@@ -376,6 +525,7 @@ pub(super) fn observe_dense_copy_queue(
     note_dense_copy_queue(v, aspect, check_map_copy_queue(aspect, graphics_queue), range_proven);
 }
 
+#[cfg(test)]
 fn note_dense_copy_queue(
     v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
     aspect: vk::ImageAspectFlags, result: Result<(), &'static str>, range_proven: bool,
@@ -417,14 +567,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let layout = p.layout.as_ref().ok()?;
         // The change feed follows the image (its layers are zeroed or read again by `dense_apply` from the same log): the generation is read before the
         // spans are asked, so a change after it reaches the image at the feed's next poll.
-        let generation = super::feed::KernelLog.generation();
+        let saved = if D::SAVED_REPLAY { arena.saved_sparse_log() } else { None };
+        let generation = saved.unwrap_or(&super::feed::KernelLog).generation();
         let spans = arena.non_resident_spans(GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
         self.fill_line(format!("{fallback}: surface {:#x} {:?} {}x{} lv{} x{} made dense, {} non-resident span(s) uploaded as zero bytes", p.base, p.format, p.width, p.height, p.levels, p.layers, spans.len()));
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.register_dense(p.base, generation));
         }
         let mut dense = Dense::new(p, layout, fallback, spans);
-        dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        if saved.is_none() {
+            dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        }
         self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.register_dense(&dense));
         Some(dense)
     }
@@ -447,19 +600,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut depth = Vec::new();
         for (base, e) in self.active.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
-            let depth_image = e.depth_layout.is_some();
-            self.contents.ledger.diagnostics.what_if(|v| {
-                if depth_image || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-                    observe_dense_depth(v, *base, e, events);
+            if e.depth_layout.is_some() {
+                let mut observed = false;
+                if D::WHAT_IF {
+                    self.contents.ledger.diagnostics.what_if(|v| {
+                        if let Some(mut evaluation) = v.image_evaluation(DENSE_DEPTH_ROW, DENSE_DEPTH_ROW.prerequisite) {
+                            queue_dense_depth_route(&mut evaluation, e, events, &mut depth, *base);
+                            observed = true;
+                        }
+                    });
                 }
-                if e.samples > 1 && e.layout.is_err() {
-                    observe_dense_msaa(v, *base, e.samples, e.format, e.msaa_storage && msaaimg::available());
-                }
-            });
-            if depth_image {
-                let meets = super::depth_remap::depth_meets(e, events);
-                if meets {
-                    depth.push(*base);
+                if !observed {
+                    queue_dense_depth_route(&mut Evaluation::<Off>::off(), e, events, &mut depth, *base);
                 }
                 continue;
             }
@@ -468,8 +620,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let now = io.arena.non_resident_spans(d.range());
             let ch = changes(d, &now);
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 4,
-                Outcome::Selector { taken: !ch.is_empty(), route: "dense_layer_residency_changed" }, Some(*base), None));
+
             done.images += 1;
             let aspect = copy_aspect(e.format, e.aspect);
             let layout = match &e.layout {
@@ -481,18 +632,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     continue;
                 }
             };
-            if !ch.is_empty() {
-                let check = e.check_map_plane(e.image, d.base, layout, aspect, e.levels, d.layers).and_then(|()| {
-                    if let Some(which) = DsPlane::of_aspect(aspect) {
-                        if d.base != *base || d.slice != layout.slice_size || d.lo >= d.hi || d.hi > d.slice
-                            || d.mips.is_empty() || d.mips.end > e.levels as usize
-                        {
-                            return Err(which.layout_error());
-                        }
-                    }
-                    Ok(())
-                });
-                self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 5, &check, Some(*base)));
+            let changed = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_LAYER_ROW,
+                DENSE_LAYER_ROW.prerequisite, |evaluation| take_dense_layer_changes(evaluation, &ch),
+                || take_dense_layer_changes(&mut Evaluation::<Off>::off(), &ch));
+            if changed {
+                let check = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_PLANE_ROW,
+                    DENSE_PLANE_ROW.prerequisite, |evaluation| take_dense_plane(evaluation, e, d, *base, layout, aspect),
+                    || take_dense_plane(&mut Evaluation::<Off>::off(), e, d, *base, layout, aspect));
                 if let Err(why) = check {
                     refused.push((*base, why));
                     continue;
@@ -505,10 +651,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Some(ms) = layout.msaa.as_deref() {
                 // VkPhysicalDeviceFeatures: shaderStorageImageMultisample "specifies whether
                 // multisampled storage images are supported".
-                let msaa_refusal = msaaimg::store_refusal(e);
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(msaa_refusal), Some(*base), msaa_refusal);
-                });
+                let msaa_refusal = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_MSAA_ROW,
+                    DENSE_MSAA_ROW.prerequisite,
+                    |evaluation| take_dense_msaa(evaluation, e.samples, e.format, e.msaa_storage && msaaimg::available()),
+                    || msaaimg::store_refusal(e));
                 if let Some(why) = msaa_refusal {
                     let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
                     jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: 0, staging, refill: regions, refilled: 0, unread, spans: now, area: (e.width, e.height), ms: None });
@@ -521,29 +667,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
             let range = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps());
-            self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 6, &range, Some(*base)));
             if let Err(why) = range {
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    if !regions.is_empty() || (!zero.is_empty() && !zero_plan(layout, &d.mips, &zero).regions.is_empty()) {
-                        observe_dense_copy_queue(v, aspect, io.rec.graphics_queue(), false);
-                    } else {
-                        v.native_check(wf::DENSE_QUEUE, 0, Predicate::Outside("no_dense_copy_regions"), Some(*base), None);
-                    }
-                });
                 refused.push((*base, why));
                 continue;
             }
             let zero_plan = zero_plan(layout, &d.mips, &zero);
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
-                let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
-                self.contents.ledger.diagnostics.what_if(|v| note_dense_copy_queue(v, aspect, queue, true));
+                let graphics = io.rec.graphics_queue();
+                let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_QUEUE_ROW,
+                    DENSE_QUEUE_ROW.prerequisite, |evaluation| take_map_copy_queue(evaluation, aspect, graphics),
+                    || check_map_copy_queue(aspect, graphics));
                 if let Err(why) = queue {
                     refused.push((*base, why));
                     continue;
                 }
-            } else {
-                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::DENSE_QUEUE, 0,
-                    Predicate::Outside("no_dense_copy_regions"), Some(*base), None));
             }
             jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }
@@ -619,5 +756,185 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fiximgk_witnesses {
+    use super::*;
+    use crate::seal_audit::{Direction, DomainProof};
+    use rdna::seal::{Input, Occurrence, On, Provenance, Run, WitnessBatch};
+
+    const PLANE_PREMISE: &str = "A changed depth or stencil plane reaches the ordinary dense transfer after rejecting the tracked depth route.";
+    const PLANE_DOMAIN: &[(&str, &str)] = &[("dense_map_domain", "tracked_plane")];
+    const PLANE_SOURCE: &str = "native check_map_plane";
+
+    const STAGED_DEPTH_ROW: RowKey<'static> = RowKey {
+        part: "6", prerequisite: "copy staged bytes for depth", ..DENSE_LAYER_ROW
+    };
+    const DEPTH_STOP_OCCURRENCE: Occurrence = Occurrence { command: 32, version: 0, generation: 3 };
+    const DEPTH_STOP_INPUT: Input = Input {
+        row: DENSE_PLANE_ROW, scenario: "dense_map_domain", class: "tracked_plane", run: Run::Fixture,
+        occurrence: DEPTH_STOP_OCCURRENCE,
+        provenance: Provenance::Premise {
+            missing: "changed depth/stencil plane",
+            preserved: "ordinary dense route with a changed layer and no registered DepthLayout",
+        },
+        device_offer: 0, specialization: "dense map application",
+    };
+    pub(crate) const STAGED_DEPTH_INPUTS: &[Input] = &[Input {
+        row: STAGED_DEPTH_ROW, scenario: "dense_map_domain", class: "ordinary_dense_depth_copy", run: Run::Fixture,
+        occurrence: DEPTH_STOP_OCCURRENCE,
+        provenance: Provenance::Varied {
+            domain: "all possible staged D32 texel bytes",
+            representative: "unreachable before any staging",
+            preserved: "ordinary dense path and its changed untracked depth layer",
+        },
+        device_offer: 0, specialization: "dense map application",
+    }];
+
+    fn prove_staged_depth_unreachable(classes: &[(&str, &str)], premise: &str) -> bool {
+        if !classes.is_empty() || premise != "A nonempty ordinary dense depth transfer would require a changed layer" {
+            return false;
+        }
+        let (mut entry, dense, layout, _) = fixture();
+        entry.aspect = vk::ImageAspectFlags::DEPTH;
+        entry.format = vk::Format::D32_SFLOAT;
+        if entry.depth_layout.is_some() || !changes(&dense, &dense.spans).is_empty() {
+            return false;
+        }
+        let changed = changes(&dense, &[dense.interval(0)]);
+        take_dense_layer_changes(&mut Evaluation::<Off>::off(), &changed) &&
+            take_dense_plane(&mut Evaluation::<Off>::off(), &entry, &dense, dense.base, &layout, entry.aspect)
+                == Err(DsPlane::Depth.layout_error())
+    }
+
+    fn fixture() -> (Entry, Dense, NativeLayout, SurfaceDesc) {
+        let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 128, height: 128, levels: 1, slices: 2, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let base = 0x30_0000;
+        let entry = super::super::super::alias::tests::entry(base, layout.clone(), 1, 2, Made::Depth);
+        let dense = Dense {
+            fallback: name::PRT_SPARSE_UNSUPPORTED, base, slice: layout.slice_size, layers: 2,
+            lo: 0, hi: layout.slice_size, view: None, mips: 0..1, spans: vec![], depth_runs: None,
+        };
+        (entry, dense, layout, desc)
+    }
+
+    fn prove_untracked_plane_never_passes(classes: &[(&str, &str)], premise: &str) -> bool {
+        if classes != PLANE_DOMAIN || premise != PLANE_PREMISE { return false; }
+        let (entry, dense, layout, _) = fixture();
+        assert!(entry.depth_layout.is_none());
+        [DsPlane::Depth, DsPlane::Stencil].into_iter().all(|plane| {
+            let aspect = match plane { DsPlane::Depth => vk::ImageAspectFlags::DEPTH, DsPlane::Stencil => vk::ImageAspectFlags::STENCIL };
+            take_dense_plane(&mut Evaluation::<Off>::off(), &entry, &dense, dense.base, &layout, aspect) == Err(plane.layout_error())
+        })
+    }
+
+    pub(crate) const PROOFS: &[DomainProof<'static>] = &[DomainProof {
+        row: DENSE_PLANE_ROW, direction: Direction::FailsForAll, predicate: "image.map.dense_plane",
+        branch: "image.map.dense_plane.layout", source: PLANE_SOURCE, premises: PLANE_PREMISE, classes: PLANE_DOMAIN,
+        exclusion: "The earlier depth_layout.is_some() route unconditionally continues, so every ordinary dense depth/stencil candidate lacks a DepthLayout. Entry::checked_plane requires that layout before it can admit either depth or stencil.",
+        test: "wifimg_fiximgk_dense_map_domains", executable: prove_untracked_plane_never_passes, earlier_stop: None, stop_inputs: &[],
+    }, DomainProof {
+        row: STAGED_DEPTH_ROW, direction: Direction::UpstreamInaccessible,
+        predicate: "image.map.dense_plane", branch: "image.map.dense_plane.layout",
+        source: "Vulkan Copy Commands depth-range rules",
+        premises: "A nonempty ordinary dense depth transfer would require a changed layer", classes: &[],
+        exclusion: "Tracked depth leaves the ordinary dense loop before staging. Without a tracked layout, a changed depth layer takes the earlier plane refusal. If no layers changed, the refill set is empty and cannot stage depth bytes. Changing any byte value cannot reach this predicate.",
+        test: "wifimg_fiximgk_dense_map_domains", executable: prove_staged_depth_unreachable,
+        earlier_stop: Some("image.map.dense_plane.layout"), stop_inputs: &[DEPTH_STOP_INPUT],
+    }];
+
+    pub(crate) fn dense_batch() -> WitnessBatch {
+        let mut batch = WitnessBatch::default();
+        let (mut entry, mut dense, layout, desc) = fixture();
+        let (lo, hi) = dense.interval(0);
+        let mut ordinal = 0;
+        let mut input = |row, class, varied, domain| {
+            ordinal += 1;
+            Input {
+                row, class, scenario: "dense_map_domain", run: Run::Fixture,
+                occurrence: Occurrence { command: ordinal, version: 0, generation: 3 },
+                provenance: if varied {
+                    Provenance::Varied { domain, representative: class, preserved: "unchanged image and its native visible layer intervals" }
+                } else {
+                    Provenance::Premise { missing: row.prerequisite, preserved: domain }
+                },
+                device_offer: 0, specialization: "dense map application",
+            }
+        };
+        // A layer's native actions are empty exactly when the old and new
+        // clipped intervals agree on every layer; otherwise it needs zero or refill.
+        for (was, now, changed) in [
+            (vec![], vec![], false),
+            (vec![(lo, hi)], vec![(lo, hi)], false),
+            (vec![], vec![(lo, hi)], true),
+            (vec![(lo, hi)], vec![], true),
+            (vec![(lo, lo + 2)], vec![(lo + 1, lo + 3)], true),
+            (vec![], vec![(lo + 1, lo + 3)], true),
+        ] {
+            dense.spans = was;
+            let actions = changes(&dense, &now);
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(DENSE_LAYER_ROW, "saved_spans", true,
+                "equality of complete per-layer interval lists; full, partial or empty current nonresident span"));
+            assert_eq!(take_dense_layer_changes(&mut evaluation, &actions), changed);
+        }
+
+        for (aspect, plane) in [(vk::ImageAspectFlags::DEPTH, DsPlane::Depth), (vk::ImageAspectFlags::STENCIL, DsPlane::Stencil)] {
+            entry.aspect = aspect;
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || {
+                if plane == DsPlane::Depth {
+                    DEPTH_STOP_INPUT.clone()
+                } else {
+                    input(DENSE_PLANE_ROW, "tracked_plane", false,
+                        "the ordinary dense path has already excluded the tracked depth route")
+                }
+            });
+            assert_eq!(take_dense_plane(&mut evaluation, &entry, &dense, dense.base, &layout, aspect), Err(plane.layout_error()));
+        }
+        assert_eq!(take_dense_plane(&mut Evaluation::<Off>::off(), &entry, &dense, dense.base, &layout, vk::ImageAspectFlags::COLOR), Ok(()));
+
+        let depth = depth_layout::PlaneLayout::from_native(dense.base, desc, &layout, 1);
+        entry.depth_layout = Some(DepthLayout { depth, stencil: None });
+        let end = dense.range().base + dense.range().len;
+        for (start, stop, expected) in [(lo - 4096, lo, false), (lo - 4096, lo + 1, true), (lo + 1, hi, true), (end, end + 4096, false)] {
+            let events = [MapEvent { map_gen: 3, start, end: stop }];
+            let mut jobs = Vec::new();
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(DENSE_DEPTH_ROW, "tracked_ranges", false,
+                "actual backing ranges of the held depth image and exact map events"));
+            queue_dense_depth_route(&mut evaluation, &entry, &events, &mut jobs, lo);
+            assert_eq!(jobs, if expected { vec![lo] } else { vec![] });
+        }
+
+        for samples in [2, 4, 8, 16] {
+            for available in [false, true] {
+                for (format, why) in [
+                    (vk::Format::R8G8B8A8_UNORM, (!available).then_some(name::IMAGE_MSAA_STORAGE)),
+                    (vk::Format::D32_SFLOAT, Some(name::IMAGE_MSAA_DEPTH)),
+                ] {
+                    let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(DENSE_MSAA_ROW, "msaa_storage_offer", false,
+                        "actual image aspect, multisample count and advertised storage/kernel capability"));
+                    assert_eq!(take_dense_msaa(&mut evaluation, samples, format, available), why);
+                }
+            }
+        }
+        batch
+    }
+
+    #[test]
+    fn wifimg_fiximgk_dense_map_domains() {
+        use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
+        let keys = [DENSE_LAYER_ROW, DENSE_PLANE_ROW, STAGED_DEPTH_ROW, DENSE_DEPTH_ROW, DENSE_MSAA_ROW];
+        let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
+            .filter(|row| keys.contains(&row.key)).collect();
+        let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
+            .filter(|entry| keys.contains(&entry.row)).collect();
+        assert_eq!(rows.len(), keys.len());
+        assert_eq!(entries.len(), 8);
+        let batch = dense_batch();
+        let audit = verify(rows, &entries, [&batch], AuditMode::Unit { expected: STAGED_DEPTH_INPUTS }, &Proofs { domains: PROOFS, ..Proofs::default() }).unwrap();
+        assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
     }
 }

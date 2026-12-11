@@ -433,6 +433,9 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     let session = issue::Session::<D, RUN_ALL, P>::with_diagnostics(&host, &frames, consumers, registry, P::output(&a.out));
     host.set_adopt_inflated(false);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
+    if draws {
+        session.attach_sparse_replay(&host);
+    }
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
     }

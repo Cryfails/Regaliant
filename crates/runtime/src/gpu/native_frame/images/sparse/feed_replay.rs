@@ -2,7 +2,7 @@
 
 use crate::gpu::native_frame::{
     compute::GuestRange,
-    file_host::Save,
+    file_host::{FileHost, Save},
     issue::allwhy::what_if::{
         On, Policy, Scope,
         wifimg::{
@@ -16,6 +16,8 @@ use crate::mem::{self, BackingMapping, MapChange, MapOperation, MapRec, VmaKind}
 use ash::vk;
 use rdna::seal::{Evaluation, Input, Occurrence, Off, Provenance, RowKey, Run};
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, sync::Arc};
+
+use super::SparseLane;
 
 #[path = "feed_replay/saved_planes.rs"]
 mod saved_planes;
@@ -38,6 +40,26 @@ const ALIAS_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     part: "0|1|2|3|4|5",
     prerequisite: "physical overlap of distinct guest planes",
 };
+
+const RESIDENCY_ROW: RowKey<'static> = RowKey {
+    family: "wifimg",
+    owner: "images/sparse/feed_replay.rs::residency_checks",
+    check: "image.sparse.replay_residency",
+    part: "0|1|2|3|4",
+    prerequisite: "full, empty or mixed residency of a sparse unit",
+};
+
+const DENSE_ROW: RowKey<'static> = RowKey {
+    family: "wifimg",
+    owner: "images/sparse/feed_replay.rs::dense_checks",
+    check: "image.sparse.replay_dense_layer",
+    part: "0|1|2|3|4|5",
+    prerequisite: "whether a held dense layer needs zeroing or refill",
+};
+
+#[cfg(test)]
+#[path = "feed_replay/fiximgc_witnesses.rs"]
+pub(crate) mod fiximgc_witnesses;
 
 #[derive(Default)]
 struct MapEvidence {
@@ -192,6 +214,11 @@ impl ReplayPlanes {
     ) {
         self.dense.insert(dense.base, dense.clone());
     }
+
+}
+
+fn count_feed_changes(lane: Option<&SparseLane>, changes: &[(u64, u64, u64)], run: Run, scope: &mut Scope) -> u64 {
+    lane.map_or(0, |lane| lane.replay_census::<On>(changes, On::seal_batch(scope), run))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1061,6 +1088,7 @@ fn residency_checks(
     apertures: &[Span],
     plane: Plane,
     ranges: &[Span],
+    evidence: &MapEvidence,
     scope: &mut Scope,
 ) {
     // live_non_resident_spans asks about only the parts inside a PRT aperture.
@@ -1076,7 +1104,13 @@ fn residency_checks(
             .any(|(_, mapping)| mapping.unknown().is_some())
     });
     if !unknown {
-        let decision = wf::replay_residency(&nonresident_in(table, &within), ranges);
+        let spans = nonresident_in(table, &within);
+        let decision = match evidence.exact(scope, RESIDENCY_ROW, change.generation, "known residency of captured unit ranges") {
+            Some(mut evaluation) => wf::residency_decision(super::super::units::evaluate_state_of(
+                &mut evaluation, &spans, 0, ranges,
+            )),
+            None => wf::replay_residency(&spans, ranges),
+        };
         record_case(
             scope,
             wf::REPLAY_RESIDENCY,
@@ -1168,6 +1202,7 @@ fn dense_checks(
     change: MapChange,
     plane: Plane,
     before: &[DenseBefore],
+    evidence: &MapEvidence,
     scope: &mut Scope,
 ) {
     for DenseBefore {
@@ -1183,7 +1218,12 @@ fn dense_checks(
             .any(|&span| table.segments(span).any(|(_, m)| m.residency_unknown())))
         .then(|| nonresident_in(table, within));
         let (predicate, reason) = if let (Some(before), Some(after)) = (known, &after) {
-            let decision = wf::replay_dense(before, after, *range);
+            let decision = match evidence.exact(scope, DENSE_ROW, change.generation, "known before and after captured dense layer spans") {
+                Some(mut evaluation) => wf::dense_decision(super::super::dense::evaluate_layer_action(
+                    &mut evaluation, before, after, *range,
+                )),
+                None => wf::replay_dense(before, after, *range),
+            };
             (Predicate::ReplayDecision(decision), decision.reason())
         } else {
             let mut checks = MapChecks::default();
@@ -1421,15 +1461,13 @@ fn observe_map_changes(
                 // Only report the upload branch conditional on remapping.
                 // The saved map's generation supplies no consuming queue.
                 let aspect = vk::ImageAspectFlags::from_raw(plane.aspect);
-                let domain = super::super::remap::replay_copy_queues(aspect);
-                scope.native_image_ring(
-                    None,
-                    wf::REMAP_COPIES,
-                    0,
-                    Predicate::Domain(domain),
-                    Some(plane.image),
-                    Some("saved_native_map_remap_consuming_queue"),
-                );
+                for (graphics, class) in [(false, "transfer_without_graphics"), (true, "graphics")] {
+                    let result = super::super::dense::check_map_copy_queue(aspect, graphics);
+                    scope.image_shadows.partition(rdna::seal::PartitionVisit {
+                        row: super::super::remap::REMAP_QUEUE_ROW, class,
+                        kind: if result.is_ok() { "allowed" } else { "depth_stencil_requires_graphics" },
+                    });
+                }
             }
             let ambiguous_geometry = !distinct_geometry(plane)
                 && apertures.iter().any(|&a| intersect(a, range).is_some());
@@ -1447,13 +1485,13 @@ fn observe_map_changes(
                 );
             } else if checked_units.insert(plane.image) {
                 if let Some(dense) = dense_before.get(&plane.image) {
-                    dense_checks(&table, &history, change, plane, dense, scope);
+                    dense_checks(&table, &history, change, plane, dense, &map_evidence, scope);
                 } else if let Some(units) = planes.residency.get(&plane.image) {
                     for unit in units
                         .iter()
                         .filter(|unit| unit.iter().any(|&span| intersect(span, event).is_some()))
                     {
-                        residency_checks(&table, &history, change, apertures, plane, unit, scope);
+                        residency_checks(&table, &history, change, apertures, plane, unit, &map_evidence, scope);
                     }
                 } else if apertures.iter().any(|&a| intersect(a, range).is_some()) {
                     missing_geometry = true;
@@ -1520,12 +1558,17 @@ fn note_plane_residual(counts: &mut MapCounts, key: SavedPlaneKey, reason: Resid
 }
 
 pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
-    save: &Arc<Save>,
+    host: &FileHost,
     frame: usize,
     planes: &ReplayPlanes,
+    lane: Option<&SparseLane>,
     scope: &mut Scope,
 ) {
-    let counts = observe_saved_frame(save, frame, planes, scope);
+    let (counts, run) = observe_saved_frame(host.save(), frame, planes, scope);
+    let replay_units = count_feed_changes(lane, host.replay_map_changes(frame), run, scope);
+    if replay_units != 0 {
+        crate::info!("{} frame={frame} units={replay_units}", super::name::PRT_REPLAY_MAP_CHANGE);
+    }
     if counts.exact + counts.domain == 0 && counts.command_joins == CommandJoinCounts::default()
         && counts.input_gaps.is_empty()
     {
@@ -1577,7 +1620,7 @@ fn observe_saved_frame(
     frame: usize,
     planes: &ReplayPlanes,
     scope: &mut Scope,
-) -> MapCounts {
+) -> (MapCounts, Run) {
     let changes = &save.meta.map_changes[frame];
     let needed: BTreeSet<_> = changes.iter().map(|e| e.generation).collect();
     let mut exact = BTreeMap::new();
@@ -1597,7 +1640,8 @@ fn observe_saved_frame(
         .collect();
     let gen0 = save.meta.maps[frame].as_ref().map_or(0, |meta| meta.gen0);
     let saved = SavedPlaneIndex::read(save, frame, gen0);
-    observe_map_changes(
+    let run = saved.run.expect("saved plane scan has a replay identity");
+    let counts = observe_map_changes(
         changes,
         hold.as_deref(),
         &exact,
@@ -1606,17 +1650,77 @@ fn observe_saved_frame(
         planes,
         &saved,
         scope,
-    )
+    );
+    (counts, run)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use super::super::{UnitMap, super::{Part, Residency, SparseId}};
+    use crate::gpu::native_frame::file_host::Meta;
     use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
     use crate::mem::{PAGE, PROT_GPU_READ};
 
     const BASE: u64 = crate::mem::GUEST_BASE;
     const OTHER: u64 = BASE + 8 * PAGE;
+
+    #[test]
+    fn fixrsparse_replay_feed_records_consumed_decisions() {
+        use super::super::super::Unit;
+        use rdna::seal::{InputKind, Outcome};
+
+        struct PairedPlane;
+        impl UnitMap for PairedPlane {
+            fn units(&self, _: &[Span]) -> Result<Vec<(Part, Residency)>, &'static str> {
+                panic!("the replay feed does not requery residency");
+            }
+            fn extent(&self, _: Part) -> Option<Span> { Some((BASE, BASE + PAGE)) }
+            fn second_extent(&self, _: Part) -> Option<Span> { Some((OTHER, OTHER + PAGE)) }
+        }
+
+        let meta = Meta::parse(&format!(
+            "format=NFSAVE1\nscreen=test\nexe=test.exe\nframes=2\nframe.0.flip=2\nframe.1.flip=3\nmapchg.1.0=7 {OTHER:x} {:x}\n",
+            OTHER + PAGE,
+        )).unwrap();
+        let (_images, sparse) = super::super::super::host::tests::replay_images(true);
+        let lane = sparse.lane;
+        let mut scope = Scope::default();
+        let run = Run::Replay { capture: 7 };
+        let count = |frame: usize, scope: &mut Scope| count_feed_changes(Some(&lane), &meta.mapchg[frame], run, scope);
+        assert_eq!(count(0, &mut scope), 0);
+        assert_eq!(count(1, &mut scope), 0);
+
+        let id = SparseId(3);
+        lane.with(|feed, binder| {
+            assert!(binder.is_some());
+            feed.register_planes(id, vk::Image::null(), &[(BASE, BASE + PAGE), (OTHER, OTHER + PAGE)],
+                Box::new(PairedPlane), vec![(Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::NonResident)], 0);
+        });
+        assert_eq!(count(1, &mut scope), 1);
+        assert_eq!(count(1, &mut scope), 0);
+        lane.with(|feed, _| feed.unregister(id));
+        assert_eq!(count(1, &mut scope), 0);
+
+        let got: Vec<_> = scope.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
+            .map(|(witness, _, input)| {
+                assert_eq!(input.run, run);
+                assert_eq!(input.provenance.kind(), InputKind::Exact);
+                (input.row.check, witness.branch(), witness.outcome(), input.occurrence.generation)
+            }).collect();
+        assert_eq!(got, [
+            ("census:range_images_empty", "image.sparse.census.ready.no_lines", Outcome::Fail, 0),
+            ("census:range_images_empty", "image.sparse.census.ready.no_images", Outcome::Fail, 0),
+            ("census:range_images_empty", "image.sparse.census.ready.followed", Outcome::Pass, 1),
+            ("census:dedup", "image.sparse.census.fresh.new_key", Outcome::Pass, 1),
+            ("census:primary_unit_extent", "image.sparse.census.extent.before", Outcome::Fail, 1),
+            ("census:secondary_unit_extent", "image.sparse.census.extent.meets", Outcome::Pass, 1),
+            ("census:range_images_empty", "image.sparse.census.ready.followed", Outcome::Pass, 1),
+            ("census:dedup", "image.sparse.census.fresh.repeated", Outcome::Fail, 1),
+            ("census:range_images_empty", "image.sparse.census.ready.no_images", Outcome::Fail, 2),
+        ]);
+        assert_eq!(std::mem::size_of::<rdna::seal::Evaluation<'static, Off>>(), 0);
+    }
 
     fn row(start: u64, size: u64, kind: VmaKind, physical: u64) -> MapRec {
         MapRec {
@@ -1745,115 +1849,6 @@ pub(super) mod tests {
         ] {
             assert_eq!(alias_decision(first, second).case(), expected);
         }
-    }
-
-    #[test]
-    fn wifimg_seal_map_domains() {
-        use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
-        use rdna::seal::{Input, Occurrence, On, Provenance, Run, WitnessBatch};
-
-        let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
-        let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
-            .filter(|row| [BACKING_ROW, ALIAS_ROW].contains(&row.key)).collect();
-        let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
-            .filter(|entry| [BACKING_ROW, ALIAS_ROW].contains(&entry.row)).collect();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(entries.len(), 13);
-
-        let mut batch = WitnessBatch::default();
-        let mut version = 0;
-        let mut input = |row, class, domain| {
-            version += 1;
-            Input {
-                row, class, scenario: "map_domain",
-                occurrence: Occurrence { command: version, version, generation: version },
-                run: Run::Fixture,
-                provenance: Provenance::Varied {
-                    domain, representative: class, preserved: "half-open guest and physical intervals",
-                },
-                device_offer: 0,
-                specialization: "kernel map and allocation predicates",
-            }
-        };
-
-        let direct = |physical, end| Some(BackingMapping {
-            kind: VmaKind::Direct, prot: PROT_GPU_READ, physical, end,
-        });
-        let first = direct(Some(0), PAGE);
-        let consecutive = direct(Some(PAGE), PAGE * 2);
-        let different = direct(Some(PAGE * 3), PAGE * 2);
-        let missing_offset = direct(None, PAGE);
-        let overflowing = direct(Some(u64::MAX), PAGE);
-        let inaccessible = first.map(|row| BackingMapping { prot: 0, ..row });
-        let mut check = |class, end, maps: [Option<BackingMapping>; 2], allocation, pass| {
-            let identity = input(BACKING_ROW, class, "ordered direct backing operands");
-            let mut seen = 0;
-            let mut run = |evaluation: &mut Evaluation<'_, On>| mem::check_direct_backing(
-                evaluation, 0, end, |at| {
-                    seen += 1;
-                    maps[usize::from(at != 0)]
-                }, |_, _| allocation, |_| true,
-            );
-            let mut evaluation = Evaluation::<On>::begin(&mut batch, || identity);
-            assert_eq!(run(&mut evaluation).result().is_ok(), pass, "{class}");
-            drop(evaluation);
-            assert_eq!(seen, match class {
-                "empty_or_reversed" => 0,
-                "nonempty_direct" | "continuity_offset_overflow" | "discontinuous_physical_range" => 2,
-                _ => 1,
-            }, "{class}");
-            let off = mem::check_direct_backing(&mut Evaluation::<Off>::off(), 0, end,
-                |at| maps[usize::from(at != 0)], |_, _| allocation, |_| true);
-            assert_eq!(off.result().is_ok(), pass, "{class}");
-        };
-
-        // Resolve the ordered guards in their evaluation order. A case
-        // reaches a later guard only after every earlier guard accepts it.
-        check("empty_or_reversed", 0, [None, None], None, false);
-        check("missing_or_nonadvancing_mapping", PAGE, [None, None], None, false);
-        check("missing_or_nonadvancing_mapping", PAGE, [direct(Some(0), 0), None], None, false);
-        for kind in [VmaKind::Reserved, VmaKind::Flexible, VmaKind::Module, VmaKind::Internal] {
-            let other = first.map(|row| BackingMapping { kind, ..row });
-            check("non_direct_kind", PAGE, [other, None], None, false);
-        }
-        check("no_protection", PAGE, [inaccessible, None], None, false);
-        check("unknown_physical_offset", PAGE, [missing_offset, None], None, false);
-        check("continuity_offset_overflow", 2 * PAGE, [overflowing, consecutive], None, false);
-        check("discontinuous_physical_range", 2 * PAGE, [first, different], None, false);
-        check("physical_end_overflow", PAGE, [overflowing, None], None, false);
-        check("allocation_lifetime_not_shared", PAGE, [first, None], None, false);
-        check("nonempty_direct", 2 * PAGE, [first, consecutive], Some((1, 0)), true);
-
-        let mut compare = |first: &[Span], second: &[Span], overlap| {
-            let class = if first.is_empty() || second.is_empty() { "one_set_empty" }
-                else if overlap { "positive_intersection" } else { "disjoint_including_touching" };
-            let identity = input(ALIAS_ROW, class, "legal half-open physical range arrangements");
-            let mut evaluation = Evaluation::<On>::begin(&mut batch, || identity);
-            let check = mem::check_direct_physical_alias(&mut evaluation, first.iter().copied(),
-                || second.iter().copied().enumerate());
-            assert_eq!(check.existing().is_some(), overlap);
-            let off = mem::direct_physical_alias(first.iter().copied(),
-                || second.iter().copied().enumerate());
-            assert_eq!(check.existing(), off.existing());
-        };
-        compare(&[], &[(0, 1)], false);
-        compare(&[(0, 1)], &[], false);
-        compare(&[(0, 1), (2, 3)], &[(1, 2), (2, 4)], true);
-        // Four ordered endpoint ranks realize every weak ordering of two
-        // positive-width intervals. The test oracle uses discrete membership.
-        for a in 0..4 {
-            for b in a + 1..4 {
-                for c in 0..4 {
-                    for d in c + 1..4 {
-                        compare(&[(a * PAGE, b * PAGE)], &[(c * PAGE, d * PAGE)],
-                            (a..b).any(|offset| (c..d).contains(&offset)));
-                    }
-                }
-            }
-        }
-
-        let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &Proofs::default()).unwrap();
-        assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
     }
 
     #[test]
@@ -2320,7 +2315,7 @@ pub(super) mod tests {
         let mut report = Vec::new();
         let mut total = MapCounts::default();
         for frame in 0..save.meta.frames {
-            let stats = observe_saved_frame(
+            let (stats, _) = observe_saved_frame(
                 &save,
                 frame,
                 &ReplayPlanes::default(),

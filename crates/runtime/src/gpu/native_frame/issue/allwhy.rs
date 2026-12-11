@@ -633,9 +633,16 @@ impl Evidence {
         }
     }
 
+    /// This read used the saved replay's dense fallback. Strict accepts that route.
+    pub(crate) fn replay_map_order_taint(&mut self) {
+        self.taint.insert(self.named(super::super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
+    }
+
     pub(crate) fn taint_name(&mut self, name: &str, has_roots: bool) {
         self.taint.insert(self.named(name));
-        if !name.starts_with(super::taint::STAND_IN) {
+        if name != super::super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN
+            && !name.starts_with(super::taint::STAND_IN)
+        {
             if has_roots {
                 // Legacy taint roots can be capped or cover an entire surface. The direct
                 // visitors supply the precise edges from command-time evidence.
@@ -1000,6 +1007,7 @@ impl Frame {
             target.details.extend(failure.details.iter().cloned());
         }
         facts.unknown.extend(input.unknown.iter().cloned());
+        facts.taint.extend(input.taint.iter().cloned());
     }
 
     pub(super) fn report(self, totals: &mut Totals) -> String {
@@ -1093,8 +1101,9 @@ impl Frame {
             }
             origins.push(origin);
             let mut line = String::new();
+            let replay_map_tainted = row.evidence.taint.contains(super::super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN);
             let verdict = match row.verdict {
-                Some(Verdict::Done) if row.tainted => "tainted",
+                Some(Verdict::Done) if row.tainted || replay_map_tainted => "tainted",
                 Some(Verdict::Done) => "done",
                 Some(Verdict::Skip(n) | Verdict::SkipDetail(n, _)) => n,
                 None => "-",
@@ -1651,6 +1660,33 @@ mod tests {
                 .text()
                 .contains("cascade \"carry_incomplete\" root=\"lost_color_writer\" hits=1")
         );
+    }
+
+    #[test]
+    fn fixrsparse2_run_all_lists_each_dense_reader_with_no_strict_refusal() {
+        let reason = crate::gpu::native_frame::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN;
+        let mut frame = Frame::new(3);
+        let (sample, unrelated, selected) = (at(0, 1), at(0, 2), at(0, 3));
+        let direct = frame.start(sample, op::DISPATCH_DIRECT);
+        direct.taints(&[super::super::taint::TaintReason { kind: reason.into(), addr: 8, roots: vec![], more: 0 }]);
+        assert!(!direct.has_failure());
+
+        for command in [sample, unrelated, selected] {
+            frame.finish(command, op::DISPATCH_DIRECT, Verdict::Done, None, command == sample, false);
+        }
+        let mut chosen_slot = Evidence::default();
+        chosen_slot.replay_map_order_taint();
+        frame.fenced_evidence(selected.queue, selected.seq, &chosen_slot);
+
+        let mut totals = Totals::default();
+        let report = frame.report(&mut totals);
+        assert_eq!(totals.taints.get(reason), Some(&2));
+        assert!(!totals.rules.contains_key(reason));
+        let rows: Vec<_> = report.lines().filter(|line| line.starts_with("q0 ")).collect();
+        assert_eq!(rows.len(), 3, "{report}");
+        assert!(rows[0].contains("verdict=\"tainted\"") && rows[0].contains(reason));
+        assert!(rows[1].contains("verdict=\"done\"") && !rows[1].contains(reason));
+        assert!(rows[2].contains("verdict=\"tainted\"") && rows[2].contains(reason));
     }
 
     #[test]

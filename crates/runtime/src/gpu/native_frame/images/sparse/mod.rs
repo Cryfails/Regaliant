@@ -31,6 +31,8 @@
 #![allow(dead_code)]
 
 pub mod attempt;
+#[cfg(test)]
+pub(crate) use attempt::fiximgc_witnesses as fiximgc_attempt_witnesses;
 pub mod bind;
 pub mod make;
 pub mod offer;
@@ -51,7 +53,6 @@ pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::i
     attempt::tests::wifimg_fence_sparse_creation_witnesses(witnesses);
     feed::tests::wifimg_fence_feed_witnesses(witnesses);
     remap::tests::wifimg_fence_layout_proof_checks_the_held_layer_count_and_layout(witnesses);
-    remap::tests::wifimg_fence_queue_domain_covers_every_plane_combination(witnesses);
     depth_remap::tests::wifimg_fence_htile_and_refused_regions_witnesses(witnesses);
 }
 

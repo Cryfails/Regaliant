@@ -191,3 +191,4 @@ resolve.rs::record_picture_batches	image.fence.picture_batch_begin	0|1	picture r
 resolve.rs::record_picture_batches	image.fence.picture_batch_record	0|1	actual job record	P	Vulkan recorder and resolver return
 resolve.rs::record_picture_batches	image.fence.picture_intermediate_wait	0|1	nonfinal batch and next job layout	P	vkWaitForFences actual return and resolver job ABI
 prtpics/descriptor.rs::drain_after_fence	image.fence.picture_batch_entries	0|1	successful picture fence, readable entry interval and overflow censoring	T	rdna::translate::ring USE ABI
+images/sparse/attempt.rs::sparse_try	image.sparse.replay_map_order	0	saved replay selected sparse creation	E	NFSAVE4 map generations and submission ordinals; SparseMapEvidence::may_change

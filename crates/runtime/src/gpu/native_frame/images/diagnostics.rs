@@ -2,9 +2,9 @@
 
 use super::super::prtpics::policy::{Off, Policy};
 use super::ledger::{Observed, ObservedRows};
-use super::{ImageDiagnostics, targets};
+use super::{Entry, ImageDiagnostics, targets};
 use super::super::issue::allwhy::what_if::wifimg;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[path = "sheet.rs"]
 pub(super) mod sheet;
@@ -113,8 +113,21 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
     const CENSUS: bool;
     const WHAT_IF: bool = false;
+    const SAVED_REPLAY: bool = false;
     type Parked: Default;
     type Pictures: Policy;
+
+    fn park_observed(&mut self, base: u64, _: &mut wifimg::Visits) -> Self::Parked { self.park(base) }
+    fn restore_observed(&mut self, rows: Self::Parked, _: &mut wifimg::Visits) { self.restore(rows); }
+    fn advance_parked_observed(
+        &self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image, _: &mut wifimg::Visits,
+    ) {
+        self.advance_parked(rows, base, image);
+    }
+
+    fn carry_frame_rows(&mut self, surfaces: &HashMap<u64, Entry>) {
+        self.record(|out| out.next_frame(surfaces));
+    }
 
     /// The producer's diagnostic-only operands are evaluated inside this closure.
     fn record(&mut self, event: impl FnOnce(&mut Observed));
@@ -144,11 +157,23 @@ impl<D: Diagnostics> Diagnostics for WithImageWhatIf<D> {
 
     fn record(&mut self, event: impl FnOnce(&mut Observed)) { self.inner.record(event) }
     fn state(&self) -> Option<&Observed> { self.inner.state() }
-    fn park(&mut self, base: u64) -> Self::Parked { self.inner.park(base) }
-    fn restore(&mut self, rows: Self::Parked) { self.inner.restore(rows); }
-    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
-        self.inner.advance_parked(rows, base, image);
+    fn park(&mut self, base: u64) -> Self::Parked {
+        self.inner.park_observed(base, self.visits.get_mut())
     }
+
+    fn restore(&mut self, rows: Self::Parked) {
+        self.inner.restore_observed(rows, self.visits.get_mut());
+    }
+
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
+        self.inner.advance_parked_observed(rows, base, image, &mut self.visits.borrow_mut());
+    }
+
+    fn carry_frame_rows(&mut self, surfaces: &HashMap<u64, Entry>) {
+        let visits = self.visits.get_mut();
+        self.inner.record(|out| out.next_frame_with::<true>(surfaces, Some(visits)));
+    }
+
     fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { event(&mut self.visits.borrow_mut()); }
     fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { Some(self.visits.get_mut()) }
 }
@@ -195,6 +220,20 @@ impl Diagnostics for Observed {
         rows.advance(self.frame, base, image);
     }
 
+    fn park_observed(&mut self, base: u64, visits: &mut wifimg::Visits) -> Self::Parked {
+        self.take_rows_with(base, visits)
+    }
+
+    fn restore_observed(&mut self, rows: Self::Parked, visits: &mut wifimg::Visits) {
+        self.restore_rows_with(rows, visits);
+    }
+
+    fn advance_parked_observed(
+        &self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image, visits: &mut wifimg::Visits,
+    ) {
+        rows.advance_with::<true>(self.frame, base, image, Some(visits));
+    }
+
 }
 
 #[cfg(test)]
@@ -228,6 +267,7 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     const ENABLED: bool = D::ENABLED;
     const CENSUS: bool = D::CENSUS;
     const WHAT_IF: bool = D::WHAT_IF;
+    const SAVED_REPLAY: bool = true;
     type Parked = D::Parked;
     type Pictures = P;
 
@@ -239,6 +279,10 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     #[inline(always)]
     fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { self.0.what_if(event); }
     fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { self.0.what_if_visits() }
+    fn carry_frame_rows(&mut self, surfaces: &HashMap<u64, Entry>) {
+        self.0.carry_frame_rows(surfaces);
+    }
+
     fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
         self.0.advance_parked(rows, base, image);
     }

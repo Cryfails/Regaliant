@@ -427,6 +427,14 @@ pub trait Arena {
     fn prt_region(&self, _r: GuestRange) -> bool {
         false
     }
+    /// A sparse replay can use file evidence for a range only when no
+    /// unordered map change could affect that range in the selected run.
+    fn unordered_sparse_map(&self, _r: GuestRange, _depth: bool) -> bool {
+        false
+    }
+    fn saved_sparse_log(&self) -> Option<&dyn super::super::images::sparse::feed::MapLog> {
+        None
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
@@ -536,8 +544,18 @@ pub trait Recorder {
     fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
         unreachable!("only the picture recorder supplies a job budget")
     }
+    fn begin_picture_resolve_sealed(
+        &mut self, _visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<u64, &'static str> {
+        self.begin_picture_resolve()
+    }
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
         unreachable!("only the picture recorder supplies a job budget")
+    }
+    fn wait_picture_resolve_sealed(
+        &mut self, _: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.wait_picture_resolve()
     }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
@@ -2021,6 +2039,8 @@ pub trait ImageStore {
     }
 
     fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
+    /// Run-all only. A read of this held image used the saved replay's dense fallback.
+    fn replay_map_order_unproven(&self, _base: u64, _image: Option<vk::Image>) -> bool { false }
     fn what_if_color_attachment(&self, _surface: &Surface, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
     fn what_if_clear_claims(&self, _color: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
 

@@ -1089,7 +1089,7 @@ pub trait DrawDevice {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
 
-    fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
+    fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64, _evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay draw device")
     }
     /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
@@ -1418,8 +1418,8 @@ impl DrawDevice for VkDraw {
         self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
     }
 
-    fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.resolver.record_pictures(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+    fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64, evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
+        self.resolver.record_pictures_with(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring, evidence)
     }
 
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -5827,6 +5827,9 @@ fn unrun_findings<const OBSERVE: bool>(
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
                         if run_all {
+                            if cx.images.replay_map_order_unproven(d.base, None) {
+                                found!(super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, d.base, Vec::new(), false);
+                            }
                             if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 0, shadow.as_deref_mut()) {
                                 found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                             }
@@ -5844,6 +5847,9 @@ fn unrun_findings<const OBSERVE: bool>(
                         found!(name, d.base, if refused { image_roots(cx, d.base, None) } else { Vec::new() }, refused);
                     }
                     if run_all {
+                        if cx.images.replay_map_order_unproven(d.base, None) {
+                            found!(super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, d.base, Vec::new(), false);
+                        }
                         if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 1, shadow.as_deref_mut()) {
                             found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                         }
@@ -7747,7 +7753,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if OBSERVE && let Some(visit) = &mut shadow {
             self.what_if_depth_load(cx, regs, &reads, rect, visit);
         }
-        self.check_depth_reads(cx, regs, &reads, rect)?;
+        self.check_depth_reads::<OBSERVE>(cx, regs, &reads, rect)?;
+        if OBSERVE && run_all && !rasterizer_discard {
+            let group = self.group.as_ref().expect("a group is open");
+            // Vulkan Logical Operations gives CLEAR "0", COPY "s", COPY_INVERTED "not s", and SET "all 1s".
+            let logic_reads_destination = state.logic_op.is_some_and(|op|
+                !matches!(op, vk::LogicOp::CLEAR | vk::LogicOp::COPY | vk::LogicOp::COPY_INVERTED | vk::LogicOp::SET));
+            for (surface, color) in group.colors.iter().zip(&state.colors) {
+                if (color.enable || logic_reads_destination) && !color.write_mask.is_empty()
+                    && let Some(surface) = surface
+                    && cx.images.replay_map_order_unproven(surface.base, Some(surface.image))
+                {
+                    cx.unrun.taint_note(super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, surface.base, &[]);
+                }
+            }
+        }
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if run_all {
             for (kind, addr) in cx.images.take_stand_ins() {
@@ -8394,8 +8414,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
-                resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
-                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)
+                resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring, evidence| {
+                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring, evidence)
                 })?;
                 cb = cx.io.rec.cmd();
                 let recording = cx.io.rec.recording();
@@ -8658,7 +8678,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 
     /// A draw that reads the old contents of a depth or stencil plane names holes once per frame.
-    fn check_depth_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>) -> Result<(), &'static str> {
+    fn check_depth_reads<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>) -> Result<(), &'static str> {
         if !cx.unrun.is_replay() || (reads.depth.is_none() && reads.stencil.is_none()) {
             return Ok(());
         }
@@ -8676,10 +8696,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let depth_clear = group.depth_clear.as_ref().map(|clear| clear.load());
         if let Some(d) = &group.depth {
             let layers = group.targets.depth.map_or((0, 1), |t| (t.slices.0, t.slices.1 - t.slices.0 + 1));
+            let map_order_unproven = OBSERVE && cx.unrun.run_all() && cx.images.replay_map_order_unproven(d.base, Some(d.image));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
                 let stencil = plane == reads::Plane::Stencil;
                 if why.is_none() || depth_clear.is_some_and(|load| if stencil { load.stencil.is_some() } else { load.depth.is_some() }) {
                     continue;
+                }
+                if map_order_unproven {
+                    cx.unrun.taint_note(super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, d.base, &[]);
                 }
                 let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
                 let names = reads::plane_names(all, stencil);

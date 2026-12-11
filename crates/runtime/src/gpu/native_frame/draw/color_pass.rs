@@ -169,6 +169,11 @@ impl Plan {
                 colors.push(None);
                 continue;
             };
+            if OBSERVE && clear.is_none() && cx.unrun.run_all()
+                && cx.images.replay_map_order_unproven(read.surface.base, Some(read.surface.image))
+            {
+                cx.unrun.taint_note(crate::gpu::native_frame::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, read.surface.base, &[]);
+            }
             if OBSERVE && clear.is_none() {
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
                 for layer in read.layers.0..read.layers.0.saturating_add(read.layers.1) {

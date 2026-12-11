@@ -160,6 +160,9 @@ pub trait Backend: Send + Sync {
     fn bind_value(&self) -> Result<u64, BackendError> {
         Ok(0)
     }
+    fn bind_semaphore(&self) -> Option<ash::vk::Semaphore> {
+        None
+    }
     /// Allocates device-local chunk `chunk` of `bytes` bytes of memory type `type_index` for the sparse page pool. False: the device refused.
     fn alloc_chunk(&self, _type_index: u32, _chunk: u32, _bytes: u64) -> bool {
         false
@@ -850,6 +853,16 @@ impl Spine {
     /// The newest bind value the device has executed (what the page pool reads before it reuses a freed page).
     pub fn bind_done(&self) -> u64 {
         self.backend.bind_value().unwrap_or(0)
+    }
+
+    /// The replay recorder submits outside the spine and waits on its same bind timeline.
+    pub(super) fn replay_bind_wait(&self, waited: u64) -> Result<Option<(ash::vk::Semaphore, u64)>, &'static str> {
+        let submitted = self.bind_submitted_a.load(Ordering::Acquire);
+        if submitted <= waited {
+            return Ok(None);
+        }
+        let semaphore = self.backend.bind_semaphore().ok_or(name::STOP_DEVICE_SETUP)?;
+        Ok(Some((semaphore, submitted)))
     }
 
     /// Allocates chunk `chunk` of the sparse page pool (`Backend::alloc_chunk`).

@@ -39,6 +39,7 @@ use super::{BindList, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId}
 use crate::gpu::native_frame::compute::GuestRange;
 use ash::vk;
 use parking_lot::Mutex;
+use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Off, Provenance, RowKey, Run};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -46,6 +47,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[path = "feed_replay.rs"]
 mod replay;
 pub(in crate::gpu::native_frame) use replay::{ReplayPlanes, observe_saved_map_changes};
+
+#[cfg(test)]
+pub(crate) use replay::fiximgc_witnesses;
 
 /// The kernel's map change log as the feed reads it: the generation now (one atomic load) and the changes since a generation.
 pub trait MapLog {
@@ -59,6 +63,21 @@ pub trait MapLog {
 
 /// The process's own log: `mem::MAP_GEN` and `mem::changes_since`.
 pub struct KernelLog;
+
+/// A replay can identify the save's hold generation. The hold does not
+/// identify lifetime/exposure of a direct allocation or later map ordering.
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct SavedHold(pub u64);
+
+impl MapLog for SavedHold {
+    fn generation(&self) -> u64 {
+        self.0
+    }
+
+    fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+        (generation == self.0).then(|| (generation, Vec::new()))
+    }
+}
 
 impl MapLog for KernelLog {
     fn generation(&self) -> u64 {
@@ -447,29 +466,159 @@ impl Feed {
     /// Residency is the frame-start state and is never changed: the save gives the ranges, not the state after them. Counted once for one set of
     /// images and one set of lines (a second call with the same lines and images returns 0); returns the units counted now.
     pub fn replay_changes(&mut self, changes: &[(u64, u64, u64)]) -> u64 {
-        if changes.is_empty() || self.images.is_empty() {
+        self.replay_changes_with::<Off>(changes, &mut (), Run::Fixture)
+    }
+
+    #[inline]
+    fn replay_changes_with<P: EvaluationPolicy>(
+        &mut self, changes: &[(u64, u64, u64)], batch: &mut P::Batch, run: Run,
+    ) -> u64 {
+        let mut ready = census_input::<P>(batch, CENSUS_EMPTY_ROW, run, self.epoch, 0, None);
+        if !take_replay_feed_ready(&mut ready, changes, &self.images) {
             return 0;
         }
+        drop(ready);
         let done = (self.epoch, lines_hash(changes));
-        if self.replay_done == Some(done) {
+        let mut fresh = census_input::<P>(batch, CENSUS_DEDUP_ROW, run, self.epoch, done.1, None);
+        if !take_replay_feed_fresh(&mut fresh, &mut self.replay_done, done) {
             return 0;
         }
-        self.replay_done = Some(done);
+        drop(fresh);
         let ranges = merged_ranges(changes.iter().map(|c| (c.1, c.2)));
         let mut counted = 0u64;
         for k in self.meeting(&ranges) {
             let img = &self.images[&k];
             for &part in img.state.keys() {
-                // (`ranges` is sorted and disjoint: the first range that ends after the unit's start is the only one that can meet it.)
-                let meets = |(s, e): (u64, u64)| ranges.get(ranges.partition_point(|r| r.1 <= s)).is_some_and(|r| r.0 < e);
-                if img.map.extent(part).is_some_and(meets) || img.map.second_extent(part).is_some_and(meets) {
-                    counted += 1;
+                let primary = img.map.extent(part);
+                let mut evaluation = census_input::<P>(batch, CENSUS_PRIMARY_ROW, run, self.epoch, done.1, primary);
+                let hit = take_replay_unit_hit(&mut evaluation, &ranges, primary, &mut counted);
+                drop(evaluation);
+                if !hit {
+                    let second = img.map.second_extent(part);
+                    let mut evaluation = census_input::<P>(batch, CENSUS_SECONDARY_ROW, run, self.epoch, done.1, second);
+                    take_replay_unit_hit(&mut evaluation, &ranges, second, &mut counted);
                 }
             }
         }
         self.notes.replay_units += counted;
         counted
     }
+}
+
+const CENSUS_EMPTY_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "images/sparse/feed.rs::replay_changes",
+    check: "census:range_images_empty", part: "-", prerequisite: "no map change lines or no followed images",
+};
+const CENSUS_DEDUP_ROW: RowKey<'static> = RowKey {
+    check: "census:dedup", prerequisite: "same epoch and saved line tuple", ..CENSUS_EMPTY_ROW
+};
+const CENSUS_PRIMARY_ROW: RowKey<'static> = RowKey {
+    check: "census:primary_unit_extent", prerequisite: "followed unit and changed range", ..CENSUS_EMPTY_ROW
+};
+const CENSUS_SECONDARY_ROW: RowKey<'static> = RowKey {
+    check: "census:secondary_unit_extent", prerequisite: "primary unit extent does not meet change", ..CENSUS_EMPTY_ROW
+};
+
+#[inline(always)]
+fn census_input<'a, P: EvaluationPolicy>(
+    batch: &'a mut P::Batch, row: RowKey<'static>, run: Run, epoch: u64, hash: u64, extent: Option<(u64, u64)>,
+) -> Evaluation<'a, P> {
+    Evaluation::begin(batch, || {
+        let premise = row == CENSUS_EMPTY_ROW || row == CENSUS_DEDUP_ROW;
+        let class = if premise { "feed_state" } else if extent.is_some() { "declared_interval" } else { "no_interval" };
+        let provenance = match run {
+            Run::Replay { .. } => Provenance::Exact { facts: if premise {
+                "saved mapchg lines and the replay feed registration epoch and census key"
+            } else {
+                "registered sparse image unit extent against the replay's merged saved mapchg ranges"
+            } },
+            Run::Fixture if premise => Provenance::Premise {
+                missing: "saved map change lines at the feed call",
+                preserved: "native feed registration epoch and previous census key",
+            },
+            Run::Fixture => Provenance::Varied {
+                domain: "UnitMap optional extent and sorted disjoint nonempty map change intervals",
+                representative: "unit without an extent or with a known interval against the exact coalesced ranges",
+                preserved: "unit identity, registration epoch and primary-before-secondary order",
+            },
+        };
+        Input {
+            row, scenario: "saved_feed", class, run, provenance,
+            occurrence: Occurrence { command: extent.map_or(u64::MAX, |(start, _)| start), version: hash, generation: epoch },
+            device_offer: 0, specialization: "sparse range census",
+        }
+    })
+}
+
+#[inline(always)]
+fn decide_replay_feed_ready<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, changes: &[(u64, u64, u64)], images: &BTreeMap<(u64, SparseId), FeedImage>,
+) -> bool {
+    if changes.is_empty() {
+        return rdna::decide!(P, evaluation, "image.sparse.census.ready.no_lines", false);
+    }
+    if images.is_empty() {
+        return rdna::decide!(P, evaluation, "image.sparse.census.ready.no_images", false);
+    }
+    rdna::decide!(P, evaluation, "image.sparse.census.ready.followed", true)
+}
+
+#[inline(always)]
+fn take_replay_feed_ready<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, changes: &[(u64, u64, u64)], images: &BTreeMap<(u64, SparseId), FeedImage>,
+) -> bool {
+    let ready = decide_replay_feed_ready(evaluation, changes, images);
+    rdna::consume_decision!(P, evaluation, "image.sparse.census.ready.consume", ready)
+}
+
+#[inline(always)]
+fn decide_replay_feed_fresh<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, previous: Option<(u64, u64)>, key: (u64, u64),
+) -> bool {
+    if previous == Some(key) {
+        return rdna::decide!(P, evaluation, "image.sparse.census.fresh.repeated", false);
+    }
+    rdna::decide!(P, evaluation, "image.sparse.census.fresh.new_key", true)
+}
+
+#[inline(always)]
+fn take_replay_feed_fresh<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, previous: &mut Option<(u64, u64)>, key: (u64, u64),
+) -> bool {
+    let fresh = decide_replay_feed_fresh(evaluation, *previous, key);
+    if fresh {
+        *previous = Some(key);
+    }
+    rdna::consume_decision!(P, evaluation, "image.sparse.census.fresh.consume", fresh)
+}
+
+#[inline(always)]
+fn decide_replay_unit_hit<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, ranges: &[(u64, u64)], extent: Option<(u64, u64)>,
+) -> bool {
+    let Some((start, end)) = extent else {
+        return rdna::decide!(P, evaluation, "image.sparse.census.extent.absent", false);
+    };
+    // These ranges are sorted and disjoint. Once an interval ends strictly
+    // after start, its start is the earliest remaining start.
+    let Some(range) = ranges.get(ranges.partition_point(|r| r.1 <= start)) else {
+        return rdna::decide!(P, evaluation, "image.sparse.census.extent.after", false);
+    };
+    if range.0 < end {
+        return rdna::decide!(P, evaluation, "image.sparse.census.extent.meets", true);
+    }
+    rdna::decide!(P, evaluation, "image.sparse.census.extent.before", false)
+}
+
+#[inline(always)]
+fn take_replay_unit_hit<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, ranges: &[(u64, u64)], extent: Option<(u64, u64)>, counted: &mut u64,
+) -> bool {
+    let hit = decide_replay_unit_hit(evaluation, ranges, extent);
+    if hit {
+        *counted += 1;
+    }
+    rdna::consume_decision!(P, evaluation, "image.sparse.census.extent.consume", hit)
 }
 
 /// Asks one image for its units again and queues the binds the difference needs: unbinds first, then binds, each in unit order. None: nothing changed
@@ -646,6 +795,12 @@ impl Default for SparseLane {
 }
 
 impl SparseLane {
+    pub(in crate::gpu::native_frame) fn replay_census<P: EvaluationPolicy>(
+        &self, changes: &[(u64, u64, u64)], batch: &mut P::Batch, run: Run,
+    ) -> u64 {
+        self.inner.lock().feed.replay_changes_with::<P>(changes, batch, run)
+    }
+
     pub(in crate::gpu::native_frame) fn depth_changes_pending(&self, log: &dyn MapLog) -> bool {
         self.gate.moved(log) && self.gate.depth_images.load(Ordering::Acquire) != 0
     }
@@ -699,7 +854,7 @@ impl SparseLane {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::super::{Tail, Unit};
     use super::*;
     use ash::vk::Handle;
@@ -837,6 +992,91 @@ pub(super) mod tests {
 
     pub(in crate::gpu::native_frame) fn wifimg_fence_feed_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
         replay::tests::backing_witnesses(witnesses);
+    }
+
+    pub(crate) fn feed_census_batch() -> rdna::seal::WitnessBatch {
+        struct PairedExtents;
+        impl UnitMap for PairedExtents {
+            fn units(&self, _: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str> {
+                panic!("saved census must preserve residency")
+            }
+            fn extent(&self, part: Part) -> Option<(u64, u64)> {
+                match part {
+                    Part::Unit(u) if u.layer < 3 => Some(slot(u64::from(u.layer))),
+                    _ => None,
+                }
+            }
+            fn second_extent(&self, part: Part) -> Option<(u64, u64)> {
+                match part {
+                    Part::Unit(u) if u.layer != 0 => Some(slot(6 + u64::from(u.layer))),
+                    _ => None,
+                }
+            }
+        }
+
+        fn register(feed: &mut Feed) {
+            feed.register_planes(
+                SparseId(1), vk::Image::from_raw(1),
+                &[(slot(0).0, slot(2).1), (slot(7).0, slot(9).1)],
+                Box::new(PairedExtents), all_resident(4), 1,
+            );
+        }
+        let mut batch = rdna::seal::WitnessBatch::default();
+        let (_images, replay) = super::super::host::tests::replay_images(true);
+        let observed = replay.lane;
+        let mut control = Feed::new();
+        let check = |control: &mut Feed, batch: &mut rdna::seal::WitnessBatch, lines: &[_], want| {
+            assert_eq!(observed.replay_census::<rdna::seal::On>(lines, batch, Run::Fixture), want);
+            assert_eq!(control.replay_changes(lines), want);
+        };
+        let one = [(2, slot(1).0, slot(1).1)];
+        check(&mut control, &mut batch, &[], 0);
+        check(&mut control, &mut batch, &one, 0);
+        observed.with(|feed, _| register(feed));
+        register(&mut control);
+        check(&mut control, &mut batch, &[], 0);
+        check(&mut control, &mut batch, &one, 1);
+        check(&mut control, &mut batch, &one, 0);
+        // Adjacent intervals miss, partial intervals hit, and only a primary
+        // miss permits the secondary test. These ranges end before layers
+        // whose extents sort after both changes.
+        let two = [
+            (2, slot(1).0, slot(1).1), (3, slot(8).0 + 7, slot(8).1 - 7),
+        ];
+        check(&mut control, &mut batch, &two, 2);
+        // A primary hit and a secondary hit on the same part count once.
+        let both = [
+            (2, slot(1).0, slot(1).1), (3, slot(7).0, slot(7).1),
+        ];
+        check(&mut control, &mut batch, &both, 1);
+        let later_stencil = [(2, slot(1).0, slot(1).1), (3, slot(9).0, slot(9).1)];
+        check(&mut control, &mut batch, &later_stencil, 2);
+        // With the identical lines, re-registering changes just the epoch.
+        observed.with(|feed, _| register(feed));
+        register(&mut control);
+        check(&mut control, &mut batch, &later_stencil, 2);
+        check(&mut control, &mut batch, &later_stencil, 0);
+        let all = [(4, slot(0).0, slot(9).1)];
+        check(&mut control, &mut batch, &all, 4);
+        assert_eq!(observed.with(|feed, _| feed.take_notes()).replay_units, 12);
+        assert_eq!(control.take_notes().replay_units, 12);
+        batch
+    }
+
+    #[test]
+    fn wifimg_fiximgk_feed_domains() {
+        use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
+        let keys = [CENSUS_EMPTY_ROW, CENSUS_DEDUP_ROW, CENSUS_PRIMARY_ROW, CENSUS_SECONDARY_ROW];
+        let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
+            .filter(|row| keys.contains(&row.key)).collect();
+        let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
+            .filter(|entry| keys.contains(&entry.row)).collect();
+        assert_eq!(rows.len(), keys.len());
+        assert_eq!(entries.len(), 13);
+        let batch = feed_census_batch();
+        let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &Proofs::default()).unwrap();
+        assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
     }
 
     #[test]

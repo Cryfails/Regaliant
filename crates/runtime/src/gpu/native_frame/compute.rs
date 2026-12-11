@@ -2390,7 +2390,7 @@ pub trait CsGpu {
         Ok(false)
     }
 
-    fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
+    fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
     fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
@@ -5240,7 +5240,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                         });
                         match bound_as {
-                            Ok(surface) => entries.push((k, t.raw, surface)),
+                            Ok(surface) => {
+                                if ALL_WHY && run_all && res.read && cx.images.replay_map_order_unproven(surface.base, Some(surface.image)) {
+                                    taints.push((super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, surface.base, Vec::new()));
+                                }
+                                entries.push((k, t.raw, surface));
+                            }
                             Err(name) => failed.push((k, name.to_string(), t.base)),
                         }
                     }
@@ -5762,7 +5767,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
                 let mut first = 0;
-                super::resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
+                super::resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring, evidence| {
                     if WHAT_IF && !probe_outputs.is_empty() {
                         let end = first + chunk.len();
                         let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
@@ -5774,7 +5779,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             return Ok(recorded);
                         }
                     }
-                    self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+                    self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring, evidence)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
             } else {
@@ -6809,8 +6814,8 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
-    fn resolve_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        let recorded = self.resolver.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring)?;
+    fn resolve_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64, evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record_pictures_with(cb, jobs, stamp, seq, queue, ring, runs, picture_ring, evidence)?;
         if recorded {
             self.table_in = None;
         }
@@ -6987,6 +6992,9 @@ fn take_image(
             unrun_read.get_or_insert((name, t.base, Some(level), Some(view)));
         }
         if run_all {
+            if images.replay_map_order_unproven(surface.base, Some(surface.image)) {
+                taints.push((super::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN, surface.base, Vec::new()));
+            }
             if let Some((name, _, refused)) = images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(w)) {
                 taints.push((name, t.base, if refused { roots(t.base, bytes) } else { Vec::new() }));
             }

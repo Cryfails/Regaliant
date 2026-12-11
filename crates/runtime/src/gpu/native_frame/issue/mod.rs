@@ -229,6 +229,7 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P
     /// The shader objects of the saved frame, for the dispatch and the draw lanes alike (one for the whole replay; each
     /// frame starts it on its own blocks).
     registry: Arc<sched::SavedRegistry>,
+    sparse_replay: Option<super::images::sparse::host::ReplayFeed>,
 }
 
 impl Session {
@@ -246,7 +247,20 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
+    }
+
+    pub(super) fn attach_sparse_replay(&mut self, host: &FileHost) {
+        use super::images::sparse::host::{self as sparse, ReplayBind};
+        let parts = self.parts.as_mut().expect("attach sparse residency before issuing frames");
+        let offer = crate::gpu::vk::try_ctx().map(|ctx| &ctx.sparse);
+        let feed = sparse::attach_replay(&mut *parts.consumers.images, offer, || {
+            let binds = ReplayBind::default();
+            parts.rec.set_replay_binds(binds.clone());
+            binds
+        });
+        parts.arena.enable_sparse_replay(self.frames[0], host.sparse_map_evidence(&self.frames));
+        self.sparse_replay = Some(feed);
     }
 
     /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
@@ -362,7 +376,8 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             w.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
                 let planes = w.images.picture_what_if_visits().map(|v| std::mem::take(&mut v.replay_planes)).unwrap_or_default();
-                super::images::sparse::feed::observe_saved_map_changes(&save, frame, &planes, D::what_if(&mut w.allwhy));
+                let lane = self.sparse_replay.as_ref().map(|sparse| &*sparse.lane);
+                super::images::sparse::feed::observe_saved_map_changes(host, frame, &planes, lane, D::what_if(&mut w.allwhy));
             }
             w.holes_after_fence();
         }
@@ -392,6 +407,12 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let (mut consumers, mut rec, arena, mut collected, pictures) = Shared::into_world(sh)?.into_parts();
         P::finish(pictures, frame)?;
         let mut rows = allwhy::CensusRows::default();
+        if let Some(sparse) = &self.sparse_replay && sparse.pending.notes_waiting() {
+            let names = sparse.pending.take_notes();
+            if <D::Census as Census>::ENABLED {
+                noted.extend(names.into_iter().map(|name| (name, 1)));
+            }
+        }
         if <D::Census as Census>::ENABLED {
             let draw_tables = consumers.draw.take_table_census();
             let dispatch_tables = consumers.dispatch.take_table_census();

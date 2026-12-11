@@ -19,7 +19,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::compute::{GuestRange, refusal};
-use super::super::file_host::{BLOCK_BYTES, FileHost};
+use super::super::file_host::{BLOCK_BYTES, FileHost, SparseMapEvidence};
 use super::super::savefmt::{CpuVer, SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
 use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
@@ -979,6 +979,9 @@ pub struct GpuArena {
     /// device gives a fetch of a non-resident region (Vulkan `residencyNonResidentStrict`: "as if the resource was populated with 0"; owner G391: best
     /// evidence, counted `prt_nonresident_device_value`, not a claim about what a console returns).
     nonres: Vec<(u64, u64)>,
+    sparse_map_evidence: Option<SparseMapEvidence>,
+    sparse_hold: super::super::images::sparse::feed::SavedHold,
+    sparse_apertures: [(u64, u64); 3],
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
     /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
@@ -1077,6 +1080,9 @@ impl GpuArena {
             gpu_hole_bases: Vec::new(),
             synced: Mutex::new(BTreeSet::new()),
             nonres: Vec::new(),
+            sparse_map_evidence: None,
+            sparse_hold: Default::default(),
+            sparse_apertures: [(0, 0); 3],
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
             cpur_versions: 0,
@@ -1104,6 +1110,20 @@ impl GpuArena {
         let changed = self.load_frame(frame, dirty)?;
         self.stats.upload_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(changed)
+    }
+
+    pub(super) fn enable_sparse_replay(&mut self, frame: usize, evidence: SparseMapEvidence) {
+        self.sparse_map_evidence = Some(evidence);
+        self.set_sparse_hold(frame);
+    }
+
+    fn set_sparse_hold(&mut self, frame: usize) {
+        let meta = &self.host.save().meta;
+        self.sparse_hold = super::super::images::sparse::feed::SavedHold(meta.maps[frame].as_ref().map_or(0, |maps| maps.gen0));
+        self.sparse_apertures = [(0, 0); 3];
+        for &(index, base, size) in &meta.prt[frame] {
+            self.sparse_apertures[index as usize] = (base, size);
+        }
     }
 
     fn load_frame(&mut self, frame: usize, dirty: &RangeSet) -> Result<BTreeSet<u64>, String> {
@@ -1175,6 +1195,9 @@ impl GpuArena {
         self.synced.lock().clear();
         self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
         self.nonres.sort_unstable();
+        if self.sparse_map_evidence.is_some() {
+            self.set_sparse_hold(frame);
+        }
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
         // (NFSAVE3: the wait-release versions are read and counted; no read is served from them, `read_after_cpu_wait` still refuses.)
         self.cpur_versions = save.cpur(frame)?.map_or(0, |f| f.vers.len() as u64);
@@ -1472,6 +1495,18 @@ impl Arena for GpuArena {
 
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
         non_resident_spans_of(&self.nonres, r)
+    }
+
+    fn prt_region(&self, r: GuestRange) -> bool {
+        super::super::images::sparse::feed::in_prt_aperture(r, &self.sparse_apertures)
+    }
+
+    fn unordered_sparse_map(&self, r: GuestRange, depth: bool) -> bool {
+        self.sparse_map_evidence.as_ref().is_some_and(|evidence| evidence.may_change(r, depth))
+    }
+
+    fn saved_sparse_log(&self) -> Option<&dyn super::super::images::sparse::feed::MapLog> {
+        self.sparse_map_evidence.as_ref().map(|_| &self.sparse_hold as &dyn super::super::images::sparse::feed::MapLog)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {

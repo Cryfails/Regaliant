@@ -29,6 +29,7 @@
 use super::{FormatSparse, SparseOffer};
 use crate::gpu::native_frame::images::name;
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -354,9 +355,23 @@ fn entry_sparse(r: &ReqEntry) -> FormatSparse {
 /// physical-device query did not give; a zero block dimension; an entry with no aspect, or with `METADATA` beside another aspect; two metadata entries; an
 /// aspect in two entries, or an aspect of the image in none, or an entry of an aspect the image does not have. Pure, no card key.
 pub fn aspects_sparse(props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::ImageAspectFlags) -> Result<AspectSparse, &'static str> {
+    take_sparse_aspects(&mut Evaluation::<Off>::off(), props, reqs, aspect)
+}
+
+#[inline]
+pub(super) fn take_sparse_aspects<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::ImageAspectFlags,
+) -> Result<AspectSparse, &'static str> {
+    let result = decide_sparse_aspects(evaluation, props, reqs, aspect);
+    rdna::consume_decision!(P, evaluation, "image.sparse.requirements.consume", result)
+}
+
+fn decide_sparse_aspects<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::ImageAspectFlags,
+) -> Result<AspectSparse, &'static str> {
     let no = Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
     if props.is_empty() || reqs.is_empty() {
-        return no;
+        return rdna::decide!(P, evaluation, "image.sparse.requirements.empty", no);
     }
     let mut own: Vec<PlaneSparse> = Vec::new();
     let mut meta: Option<FormatSparse> = None;
@@ -366,11 +381,11 @@ pub fn aspects_sparse(props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::Imag
         // gate it, the image's requirement entry says whether and where the image has metadata. Every other aspect's block is offered by the query.
         let own_aspect = r.format.aspect != vk::ImageAspectFlags::METADATA;
         if (own_aspect && !query_offers(props, &r.format)) || r.format.granularity.contains(&0) || r.format.aspect.is_empty() {
-            return no;
+            return rdna::decide!(P, evaluation, "image.sparse.requirements.unoffered_entry", no);
         }
         if r.format.aspect.contains(vk::ImageAspectFlags::METADATA) {
             if r.format.aspect != vk::ImageAspectFlags::METADATA || meta.is_some() {
-                return no;
+                return rdna::decide!(P, evaluation, "image.sparse.requirements.metadata", no);
             }
             meta = Some(entry_sparse(r));
         } else {
@@ -380,21 +395,23 @@ pub fn aspects_sparse(props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::Imag
     let mut union = vk::ImageAspectFlags::empty();
     for e in &own {
         if union.intersects(e.aspect) {
-            return no;
+            return rdna::decide!(P, evaluation, "image.sparse.requirements.repeated_aspect", no);
         }
         union |= e.aspect;
     }
     if union != aspect {
-        return no;
+        return rdna::decide!(P, evaluation, "image.sparse.requirements.coverage", no);
     }
     let meta = meta.filter(|m| m.tail_size > 0);
     match own.as_slice() {
-        [only] => Ok(AspectSparse { primary: *only, stencil: None, meta }),
+        [only] => rdna::decide!(P, evaluation, "image.sparse.requirements.primary",
+            Ok(AspectSparse { primary: *only, stencil: None, meta })),
         [a, b] => {
             // Two entries: depth and stencil, in either order.
             let (d, s) = if a.aspect == vk::ImageAspectFlags::DEPTH { (a, b) } else { (b, a) };
             if d.aspect == vk::ImageAspectFlags::DEPTH && s.aspect == vk::ImageAspectFlags::STENCIL {
-                Ok(AspectSparse { primary: *d, stencil: Some(*s), meta })
+                rdna::decide!(P, evaluation, "image.sparse.requirements.split",
+                    Ok(AspectSparse { primary: *d, stencil: Some(*s), meta }))
             } else {
                 no
             }

@@ -48,6 +48,10 @@ mod ledger;
 mod refill;
 mod samplercap;
 pub mod sparse;
+#[cfg(test)]
+pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
+#[cfg(test)]
+pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
 mod target_spec;
 #[cfg(test)]
@@ -265,6 +269,8 @@ pub mod name {
     pub const PRT_LAYOUT_UNAVAILABLE: &str = "prt_layout_unavailable";
     /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
     pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
+    /// Saved map changes cannot be ordered against this image's submissions.
+    pub const PRT_REPLAY_MAP_ORDER_UNPROVEN: &str = "prt_replay_map_order_unproven";
     /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.
     pub const PRT_CHANGE_LOG_OVERFLOW: &str = "prt_change_log_overflow";
     /// the device has no buffer device addresses or the kernel's pipeline could not be made,
@@ -2313,6 +2319,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.contents.ledger.refused.contains(&(self.canon(base), 0, layer))
     }
 
+    fn replay_map_order_unproven(&self, base: u64, image: Option<vk::Image>) -> bool {
+        D::SAVED_REPLAY && self.active.surfaces.get(&self.canon(base)).is_some_and(|entry|
+            image.is_none_or(|image| entry.image == image) && entry.replay_map_order_unproven())
+    }
+
     fn observe_attachment_history(&self, surface: &Surface, layer: u32, rect: CoverRect, evidence: &mut super::issue::allwhy::Evidence) {
         use ash::vk::Handle as _;
         let base = self.canon(surface.base);
@@ -2659,6 +2670,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> Drop for NativeImages<D> {
     fn drop(&mut self) {
         self.stop_reaper();
+        if D::SAVED_REPLAY && let Some(host) = &self.sparse.host
+            && let Err(why) = host.lock().submit_pending()
+        {
+            crate::warn!("native images: replay sparse binds at teardown: {why}");
+        }
         if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }

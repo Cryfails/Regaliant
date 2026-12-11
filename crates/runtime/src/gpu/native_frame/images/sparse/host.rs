@@ -12,15 +12,17 @@
 //! Per-frame cost: none. A change set of the game costs what `feed` and `bind` say; [`PendingMaps::push`] and [`PendingMaps::take`] move one `Vec` under
 //! a lock once per game submission that changed the map, and the store reads one relaxed atomic flag per texture fetch.
 
-use super::feed::{ImageChange, Pages, UnitMap};
+use super::feed::{ImageChange, Pages, SparseLane, UnitMap};
 use super::bind::{BindSink, Binder, ImageGeom};
 use super::units;
-use super::{BindList, FormatSparse, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId, Unit};
+use super::{BindList, FormatSparse, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId, SparseOffer, Unit};
 use crate::gpu::native_frame::detile::NativeLayout;
+use crate::gpu::native_frame::issue::seam::ImageStore;
+use crate::gpu::native_frame::submit::{self, Spine, binds::ImageBindOp};
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the image store asks of the binder: one interface, implemented by [`HostBinder`] over the real binder (and by a recorder in the tests).
@@ -37,6 +39,8 @@ pub trait StoreBinder: Send {
     fn forget(&mut self, id: SparseId, image: vk::Image);
     /// The newest bind value the device has executed.
     fn bind_done(&self) -> u64;
+    /// Submit queued binds before the replay store waits idle and destroys images.
+    fn submit_pending(&mut self) -> Result<(), &'static str> { Ok(()) }
     /// The pages for `part` of the image `id` (`feed::Pages`).
     fn place(&mut self, id: SparseId, part: Part) -> Result<PageRef, &'static str>;
     /// The game's own change set of an image: binds and unbinds with pages `place` gave (`SparseBinds::try_queue`, ordered against the game's work).
@@ -45,6 +49,87 @@ pub trait StoreBinder: Send {
 
 /// The one binder of the process, behind a lock: the image store and the change feed's lane both hold it.
 pub type SharedBinder = Arc<Mutex<dyn StoreBinder>>;
+
+/// Both engines attach the same page pool and feed, selected by the device's sparse offer.
+/// The dense fallback follows the feed even when there is no bind queue.
+pub(in crate::gpu::native_frame) fn attach<S: BindSink + Send + 'static>(
+    offer: Option<&SparseOffer>,
+    lane: &Arc<SparseLane>,
+    pending: &Arc<PendingMaps>,
+    sink: impl FnOnce() -> S,
+    install: impl FnOnce(Option<SharedBinder>, Arc<SparseLane>, Arc<PendingMaps>),
+) {
+    let binder = offer.is_some_and(SparseOffer::usable)
+        .then(|| Arc::new(Mutex::new(HostBinder::new(sink()))) as SharedBinder);
+    if let Some(binder) = &binder {
+        lane.set_binder(Box::new(LaneBinder(binder.clone())));
+    }
+    install(binder, lane.clone(), pending.clone());
+}
+
+pub(in crate::gpu::native_frame) struct ReplayFeed {
+    pub lane: Arc<SparseLane>,
+    pub pending: Arc<PendingMaps>,
+}
+
+pub(in crate::gpu::native_frame) fn attach_replay<S: BindSink + Send + 'static>(
+    images: &mut dyn ImageStore, offer: Option<&SparseOffer>, sink: impl FnOnce() -> S,
+) -> ReplayFeed {
+    let lane = Arc::new(SparseLane::new());
+    let pending = Arc::new(PendingMaps::default());
+    attach(offer, &lane, &pending, sink,
+        |binder, lane, pending| images.attach_sparse(binder, lane, pending));
+    ReplayFeed { lane, pending }
+}
+
+/// Replay uses the native bind queue and page pool, with its own fenced
+/// command recorder. Start the spine only when a sparse image needs pages.
+#[derive(Clone, Default)]
+pub(in crate::gpu::native_frame) struct ReplayBind(Arc<OnceLock<Result<Arc<Spine>, &'static str>>>);
+
+impl ReplayBind {
+    fn spine(&self) -> Result<&Arc<Spine>, &'static str> {
+        self.0.get_or_init(submit::global).as_ref().map_err(|&why| why)
+    }
+
+    pub(in crate::gpu::native_frame) fn wait_after(&self, waited: u64) -> Result<Option<(vk::Semaphore, u64)>, &'static str> {
+        match self.0.get() {
+            Some(Ok(spine)) => {
+                Spine::submit_binds(spine).map_err(|stop| stop.0)?;
+                spine.replay_bind_wait(waited)
+            }
+            // A setup failure is already returned to the bind request and
+            // takes the same named dense path as an allocation failure.
+            _ => Ok(None),
+        }
+    }
+}
+
+impl BindSink for ReplayBind {
+    fn queue_bind(&self, op: ImageBindOp) -> Result<u64, &'static str> {
+        // Only initial and lifetime binds can reach a sparse replay image.
+        // Reject any later map bind here before starting or using the spine.
+        if op.ordered {
+            return Err(crate::gpu::native_frame::images::name::PRT_REPLAY_MAP_ORDER_UNPROVEN);
+        }
+        Spine::queue_bind(self.spine()?, vec![op]).map_err(|stop| stop.0)
+    }
+
+    fn submit_binds(&self) -> Result<(), &'static str> {
+        match self.0.get() {
+            Some(Ok(spine)) => Spine::submit_binds(spine).map_err(|stop| stop.0),
+            _ => Ok(()),
+        }
+    }
+
+    fn bind_done(&self) -> u64 {
+        self.0.get().and_then(|spine| spine.as_ref().ok()).map_or(0, |spine| spine.bind_done())
+    }
+
+    fn grow(&self, type_index: u32, chunk: u32, bytes: u64) -> bool {
+        self.spine().is_ok_and(|spine| spine.alloc_bind_chunk(type_index, chunk, bytes))
+    }
+}
 
 /// [`StoreBinder`] over a [`Binder`] and the names the store gave its images.
 pub struct HostBinder<S: BindSink> {
@@ -85,6 +170,10 @@ impl<S: BindSink + Send> StoreBinder for HostBinder<S> {
 
     fn bind_done(&self) -> u64 {
         self.binder.bind_done()
+    }
+
+    fn submit_pending(&mut self) -> Result<(), &'static str> {
+        self.binder.submit()
     }
 
     fn place(&mut self, id: SparseId, part: Part) -> Result<PageRef, &'static str> {
@@ -263,8 +352,60 @@ impl PendingMaps {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::gpu::native_frame::images::{NativeImages, name};
+    use super::super::{make, offer::{self, SparseFamily, SparseReport}};
+
+    fn report(usable: bool) -> SparseOffer {
+        offer::offer_of(&SparseReport {
+            binding: true,
+            image2d: usable,
+            strict: true,
+            families: vec![SparseFamily { flags: vk::QueueFlags::SPARSE_BINDING, count: 1 }],
+            ..Default::default()
+        })
+    }
+
+    pub(in crate::gpu::native_frame::images::sparse) fn replay_images(usable: bool) -> (NativeImages, ReplayFeed) {
+        let mut images = NativeImages::new();
+        let sparse = attach_replay(&mut images, Some(&report(usable)), ReplayBind::default);
+        (images, sparse)
+    }
+
+    #[test]
+    fn fixrsparse_replay_attaches_the_reported_route_and_preserves_plain_images() {
+        let ask = make::Ask {
+            format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED,
+            flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false,
+            samples: vk::SampleCountFlags::TYPE_1, width: 256, height: 128, depth: 1, layers: 1, levels: 1,
+        };
+        for surface in [false, true] {
+            let (images, sparse) = replay_images(surface);
+            assert_eq!(images.sparse.attached(), surface);
+            assert!(Arc::ptr_eq(images.sparse.pending.as_ref().unwrap(), &sparse.pending));
+            assert_eq!(sparse.lane.with(|_, binder| binder.is_some()), surface);
+            let mut probe = make::fakes::FakeProbe::yes();
+            let decide = |has_spans, attached, probe: &mut make::fakes::FakeProbe| {
+                make::verdict(has_spans, attached, false, &report(surface), &ask, probe)
+            };
+            let want = if surface { make::Verdict::Sparse } else { make::Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED) };
+            assert_eq!(decide(true, images.sparse.attached(), &mut probe), want);
+            let before = decide(false, false, &mut probe);
+            assert_eq!(decide(false, images.sparse.attached(), &mut probe), before);
+            assert_eq!(before, make::Verdict::Plain);
+            assert!(!sparse.pending.waiting());
+        }
+    }
+
+    #[test]
+    fn fixrsparse2_replay_bind_never_queues_an_unordered_map_change() {
+        let bind = ReplayBind::default();
+        assert_eq!(bind.queue_bind(ImageBindOp { ordered: true, ..Default::default() }),
+            Err(name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
+        assert!(bind.0.get().is_none());
+        assert_eq!(bind.wait_after(0), Ok(None));
+    }
 
     #[test]
     fn pending_maps_hold_the_work_of_a_poll_until_the_store_takes_it() {

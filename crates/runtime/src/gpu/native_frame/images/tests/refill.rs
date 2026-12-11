@@ -312,10 +312,8 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
         assert!(s.active.surfaces[&BASE].pending.is_empty());
         s.apply_marks(BASE, Marks::Cells([(1, 0)].into()));
         assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
-        assert_eq!(s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING), [wf::assumed(!texture, "alias_cells_invalidated"); 2]);
         s.apply_marks(BASE, Marks::Whole);
         assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
-        witnesses.record(wf::ALIAS_PENDING, s.picture_what_if_visits().unwrap());
         s.active.surfaces.clear();
     }
 }

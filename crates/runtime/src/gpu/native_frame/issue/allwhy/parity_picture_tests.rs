@@ -250,7 +250,7 @@ fn record_slots<D: ReplayDiagnostics, P: PicturePolicy>(
             &jobs,
             epoch,
             &mut *w.images,
-            |cb, chunk, stamp, picture_ring| {
+            |cb, chunk, stamp, picture_ring, _| {
                 assert_eq!(chunk.len(), jobs.len());
                 for (job, &(at, ..)) in chunk.iter().zip(specs) {
                     resolver.record_pictures(

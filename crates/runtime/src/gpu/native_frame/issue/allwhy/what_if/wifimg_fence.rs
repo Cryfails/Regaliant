@@ -15,7 +15,6 @@ rules! {
     REFILL_NEWER: "image.refill.gpu_written_newer", "Arena::gpu_written_newer and image ledger layer stamp";
     REFILL_ROUTE: "image.refill.cpu_or_gpu_route", "Arena::gpu_written and refill::Route";
     REFILL_SYNC: "image.refill.sync_requirement", "guestsync::guest_sync_refusal_of and guest_sync_owed_of";
-    ALIAS_PENDING: "image.alias.nontexture_pending", "Entry::pending and alias::apply_marks";
     STENCIL_SPAN: "image.sparse.stencil_span", "AMD AddrLib Gfx10Lib::ComputeSurfaceInfoMacroTiled and StencilPlane";
     SPARSE_HOST: "image.sparse.host", "sparse::make::State::host and verdict";
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
@@ -131,8 +130,13 @@ pub(crate) fn alias_decision(check: crate::mem::DirectPhysicalAlias<()>) -> MapD
 }
 
 pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> MapDecision {
-    use crate::gpu::native_frame::images::sparse::{Residency, units::state_of};
-    match state_of(nonres, 0, ranges) {
+    use crate::gpu::native_frame::images::sparse::units::state_of;
+    residency_decision(state_of(nonres, 0, ranges))
+}
+
+pub(crate) fn residency_decision(residency: Option<crate::gpu::native_frame::images::sparse::Residency>) -> MapDecision {
+    use crate::gpu::native_frame::images::sparse::Residency;
+    match residency {
         None => MapDecision { rule: REPLAY_RESIDENCY, pass: false, case: MapCase::Mixed },
         Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, pass: true,
             case: if residency == Residency::Resident { MapCase::Resident } else { MapCase::NonResident } },
@@ -140,8 +144,13 @@ pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> 
 }
 
 pub(crate) fn replay_dense(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> MapDecision {
-    use crate::gpu::native_frame::images::sparse::dense::{Action, layer_action};
-    let case = match layer_action(was, now, range) {
+    use crate::gpu::native_frame::images::sparse::dense::layer_action;
+    dense_decision(layer_action(was, now, range))
+}
+
+pub(crate) fn dense_decision(action: Option<crate::gpu::native_frame::images::sparse::dense::Action>) -> MapDecision {
+    use crate::gpu::native_frame::images::sparse::dense::Action;
+    let case = match action {
         None => return MapDecision { rule: REPLAY_DENSE, pass: true, case: MapCase::DenseKept },
         Some(Action::Zero) => MapCase::DenseZeroed,
         Some(Action::Refill) => MapCase::DenseRefilled,
@@ -181,14 +190,6 @@ pub(crate) enum Domain {
     CopyAspects { graphics_queue: bool, pass_bits: u8 },
     /// A known copy aspect mask; both recorder queue types are possible.
     CopyQueues { aspects: u32, pass_bits: u8 },
-    /// The index is known and the command's note did not supply its entry count.
-    TableCount { index: u32 },
-    /// The note gives the count and the table gate supplies a u32 index.
-    TableIndex { count: u32 },
-    /// Each bit in the u64 is independently a null table entry.
-    TableMask,
-    /// `read_holes_with` keys by queue, sequence, normalized code and value.
-    FoldIdentity { empty_prefix: bool },
     /// Only compatible reports can advance to the guest-plane check.
     StencilRequirement { guest_plane: bool },
     /// Missing layout with a known registered plane. The native plane check
@@ -211,9 +212,8 @@ impl Domain {
         match self {
             Self::MapResults(checks) if checks.passes_for_all() => "PASSES-FOR-ALL",
             Self::MapResults(checks) if checks.fails_for_all() => "FAILS-FOR-ALL",
-            Self::CopyAspects { pass_bits: 0xff, .. } | Self::CopyQueues { pass_bits: 3, .. } | Self::FoldIdentity { empty_prefix: true } | Self::RemapColour => "PASSES-FOR-ALL",
+            Self::CopyAspects { pass_bits: 0xff, .. } | Self::CopyQueues { pass_bits: 3, .. } | Self::RemapColour => "PASSES-FOR-ALL",
             Self::CopyAspects { pass_bits: 0, .. } | Self::CopyQueues { pass_bits: 0, .. }
-            | Self::TableCount { index: u32::MAX } | Self::TableIndex { count: 0 }
             | Self::StencilRequirement { guest_plane: false }
             | Self::RemapLayout { matching_layout_possible: false } => "FAILS-FOR-ALL",
             _ => "DEPENDS",
@@ -227,14 +227,6 @@ impl Domain {
                 format!("domain=COLOR|DEPTH|STENCIL_subsets pass_bits={pass_bits:#x} fail_bits={:#x} graphics_queue={graphics_queue}", !pass_bits),
             Self::CopyQueues { aspects, pass_bits } =>
                 format!("domain=non_graphics,graphics aspects={aspects:#x} pass_bits={pass_bits:#x} fail_bits={:#x} failing_case=depth_stencil_copy_requires_graphics", 3 ^ pass_bits),
-            Self::TableCount { index: u32::MAX } => "domain=u32 field=count pass=empty fail=all".to_owned(),
-            Self::TableCount { index } => format!("domain=u32 field=count index={index} pass={}..=4294967295 fail=0..={index}", index + 1),
-            Self::TableIndex { count: 0 } => "domain=u32 field=index pass=empty fail=all".to_owned(),
-            Self::TableIndex { count } => format!("domain=u32 field=index count={count} pass=0..{} fail={count}..=4294967295", count - 1),
-            Self::TableMask => "domain=u64 field=entry_mask pass=1..=18446744073709551615 fail=0".to_owned(),
-            Self::FoldIdentity { empty_prefix: true } => "domain=queue,seq,code,key pass=all fail=empty prefix=empty".to_owned(),
-            Self::FoldIdentity { empty_prefix: false } =>
-                "domain=queue,seq,code,key pass=identity_absent_from_ring_prefix fail=identity_present_in_ring_prefix".to_owned(),
             Self::StencilRequirement { guest_plane: false } =>
                 "domain=combined_image_sparse_requirements pass=empty fail=all guest_stencil_layout=unavailable".to_owned(),
             Self::StencilRequirement { guest_plane: true } =>
@@ -291,27 +283,15 @@ pub(crate) enum Predicate {
     Missing(&'static str),
     Outside(&'static str),
     Domain(Domain),
-    StencilModes(u64),
-    StencilLayout(Option<u64>, bool),
     Result(CheckResult, Result<(), &'static str>),
-    TableNote { index: u32, count: Option<u32> },
-    TableIndex { index: u32, count: u32 },
-    TableMask(u64),
-    FoldInsertion(bool),
-    ResolverPrefix { writer: bool, unknown: u64 },
-    ResolverSlot { unproven: bool },
-    ResolverTaint { failed: bool },
     Pictures { jobs: usize, limit: usize },
     PictureLayout { result: Result<(), &'static str>, after_wait: bool },
     PictureRecordLayout(Result<(), &'static str>),
     PictureDispatched(bool),
-    PictureEntry { code: u32, tainted: bool },
-    PictureCapacity { overflow: bool },
     ArenaCoverage { newer: bool },
     ArenaRoute { device: bool },
     SyncRefusal { refusal: Option<&'static str>, proof: &'static str },
     SyncOwed { owed: bool, proof: &'static str },
-    AliasPending { texture: bool },
     SparseHost(Result<(), &'static str>),
     CarryOverlap(usize),
     DepthRegistration(Result<(), &'static str>),
@@ -332,8 +312,6 @@ impl Predicate {
             Self::Domain(domain) => match domain {
                 Domain::MapResults(_) => return None,
                 Domain::CopyAspects { .. } | Domain::CopyQueues { .. } => REMAP_COPIES,
-                Domain::TableCount { .. } | Domain::TableIndex { .. } | Domain::TableMask => TABLE_FORM,
-                Domain::FoldIdentity { .. } => FOLD_DUPLICATE,
                 Domain::StencilRequirement { .. } => STENCIL_GEOMETRY,
                 Domain::RemapLayout { .. } | Domain::RemapColour => REMAP_LAYOUT,
             },
@@ -345,22 +323,13 @@ impl Predicate {
                 CheckResult::PictureRecord => PICTURE_RECORD,
                 CheckResult::PictureWait => PICTURE_WAIT,
             },
-            Self::StencilModes(_) | Self::StencilLayout(..) => STENCIL_SPAN,
-            Self::TableNote { .. } => TABLE_NOTE,
-            Self::TableIndex { .. } | Self::TableMask(_) => TABLE_FORM,
-            Self::FoldInsertion(_) => FOLD_DUPLICATE,
-            Self::ResolverPrefix { .. } => WRITER_PREFIX,
-            Self::ResolverSlot { .. } => OBSERVED_SLOT,
-            Self::ResolverTaint { .. } => GLOBAL_TAINT,
             Self::Pictures { .. } => PICTURE_JOBS,
             Self::PictureLayout { after_wait: false, .. } => PICTURE_BEGIN,
             Self::PictureLayout { after_wait: true, .. } => PICTURE_WAIT,
             Self::PictureRecordLayout(_) | Self::PictureDispatched(_) => PICTURE_RECORD,
-            Self::PictureEntry { .. } | Self::PictureCapacity { .. } => PICTURE_ENTRIES,
             Self::ArenaCoverage { .. } => REFILL_NEWER,
             Self::ArenaRoute { .. } => REFILL_ROUTE,
             Self::SyncRefusal { .. } | Self::SyncOwed { .. } => REFILL_SYNC,
-            Self::AliasPending { .. } => ALIAS_PENDING,
             Self::SparseHost(_) => SPARSE_HOST,
             Self::CarryOverlap(_) => CARRY_UNITS,
             Self::DepthRegistration(_) => DEPTH_FEED,
@@ -378,15 +347,12 @@ impl Predicate {
     pub(super) fn visit(self, origin: super::Origin, rule: Rule, part: u8,
         value: Option<u64>, reason: Option<&'static str>,
     ) -> super::Visit {
-        use crate::gpu::native_frame::ring::{USE_KEYMISS_WORDS, table_index_fits};
-        use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
         // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
         // All other predicate results must belong to their declared rule.
         let native_kind = match self {
             Self::Missing(_) | Self::Outside(_) => None,
             Self::ReplayDecision(_) => Some(NativeKind::ShadowEstimate),
             Self::ReplayDomain(declared, _) if declared != rule => None,
-            Self::ReplayDomain(_, _) | Self::Domain(_) | Self::StencilModes(_) => Some(NativeKind::ShadowDomain),
             _ => Some(NativeKind::Predicate),
         };
         let native = native_kind
@@ -397,39 +363,17 @@ impl Predicate {
             Self::Missing(input) => Outcome::Unresolved(input),
             Self::Outside(cause) => Outcome::NotApplicable(cause),
             Self::Domain(domain) => Outcome::ImageFenceDomain(domain),
-            Self::StencilModes(pass_bits) => Outcome::Finite { encodings: 32, pass_bits },
-            Self::StencilLayout(Some(_), _) => Outcome::Exact(true),
-            Self::StencilLayout(None, true) => Outcome::Exact(false),
-            Self::StencilLayout(None, false) => Outcome::Unresolved("stencil_plane_guest_base"),
             Self::Result(_, result) => Outcome::Exact(result.is_ok()),
-            Self::TableNote { index, count } => match count {
-                Some(count) => assumed(table_index_fits(index, count), "matching_command_table_note"),
-                None => Outcome::Unresolved("matching_command_table_note_and_count"),
-            },
-            Self::TableIndex { index, count } => Outcome::Exact(table_index_fits(index, count)),
-            Self::TableMask(mask) => Outcome::Exact(mask != 0),
-            Self::FoldInsertion(first) => Outcome::Exact(first),
-            Self::ResolverPrefix { writer, unknown } => tainted(!writer && unknown == 0, "fenced_buffer_use_and_command_time_writer_prefix"),
-            Self::ResolverSlot { unproven } => tainted(!unproven, "use_image_equals_fenced_binding_and_slot"),
-            Self::ResolverTaint { failed } => tainted(!failed, "fenced_uses_and_command_time_marks"),
             Self::Pictures { jobs, limit } => assumed(jobs != 0 && (1..=crate::gpu::native_frame::resolve::MAX_JOBS).contains(&limit),
                 "resolver_selected_picture_route"),
             Self::PictureLayout { result, after_wait } => assumed(result.is_ok(),
                 if after_wait { "intermediate_picture_fence_completed" } else { "prior_picture_batch_has_fenced" }),
             Self::PictureRecordLayout(result) => assumed(result.is_ok(), "picture_batch_available_for_encoding"),
             Self::PictureDispatched(dispatched) => Outcome::Exact(dispatched),
-            Self::PictureEntry { code, tainted: observed } => {
-                let known = matches!(code, USE_BUFFER | USE_IMAGE | USE_LOAD | USE_KEYMISS_WORDS)
-                    || code == rdna::kernels::USE_POINTER_CANONICAL;
-                if !known { reason = Some("picture_resolver_use_code_unknown"); }
-                if observed { tainted(known, "picture_entry_equals_fenced_resolver_output") } else { Outcome::Exact(known) }
-            }
-            Self::PictureCapacity { overflow } => tainted(!overflow, "fenced_picture_ring_with_unrecorded_entries"),
             Self::ArenaCoverage { newer } => tainted(newer, "arena_write_coverage_at_image_layer_stamp"),
             Self::ArenaRoute { device } => tainted(device, "arena_source_equals_command_time_writer"),
             Self::SyncRefusal { refusal, proof } => tainted(refusal.is_none(), proof),
             Self::SyncOwed { owed, proof } => tainted(owed, proof),
-            Self::AliasPending { texture } => assumed(!texture, "alias_cells_invalidated"),
             Self::SparseHost(route) => assumed(route.is_ok(), "sparse_binder_attached"),
             Self::CarryOverlap(matches) => assumed(matches != 0, "prior_sparse_image_identity"),
             Self::DepthRegistration(result) => assumed(result.is_ok(), "scoped_sparse_feed_attached"),
@@ -559,7 +503,7 @@ fn witness_rejects_scripted_outcomes() {
 #[should_panic(expected = "scripted, unmarked or misattributed witness")]
 fn witness_rejects_outcomes_from_another_rule() {
     let mut visits = Visits::default();
-    visits.native_check(REMAP_LAYOUT, 0, Predicate::TableMask(1), None, None);
+    visits.native_check(REMAP_LAYOUT, 0, Predicate::Pictures { jobs: 1, limit: 1 }, None, None);
     Witnesses::default().record(REMAP_LAYOUT, &visits);
 }
 
@@ -600,18 +544,15 @@ fn shadow_memory_partitions_count_as_domain_evaluations_only() {
 #[cfg(test)]
 #[test]
 fn wifimg_fence_witness_audit() {
-    use crate::gpu::native_frame::{images, prtpics, resolve, ring};
+    use crate::gpu::native_frame::images;
     let mut witnesses = Witnesses::default();
-    ring::tests::wifimg_fence_table_proof_and_folds_keep_queue_identity(&mut witnesses);
-    resolve::tests::the_strict_check_names_the_cpus_own_hole_and_taints_after_the_first(&mut witnesses);
-    prtpics::descriptor::tests::wifimg_fence_wait_and_overflow_witnesses(&mut witnesses);
     images::wifimg_fence_witnesses(&mut witnesses);
 
     let owned: std::collections::BTreeSet<_> = OWNED.iter().copied()
-        .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE
+        .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE | TABLE_NOTE | TABLE_FORM | FOLD_DUPLICATE | PICTURE_JOBS | WRITER_PREFIX | OBSERVED_SLOT | STENCIL_SPAN | GLOBAL_TAINT | SPARSE_HOST | STENCIL_GEOMETRY | CARRY_UNITS | DEPTH_FEED | REMAP_COPIES | DENSE_QUEUE | PICTURE_BEGIN | PICTURE_RECORD | PICTURE_WAIT | PICTURE_ENTRIES | DENSE_DEPTH | DENSE_MSAA | REMAP_LAYOUT
             | REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC))
         .map(|rule| rule.id).collect();
-    assert_eq!(owned.len(), 25);
+    assert_eq!(owned.len(), 3);
     let mut missing = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for line in super::CATALOGUE.lines().skip(1) {

@@ -1,3 +1,4 @@
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::predicate::ImagePredicate;
 use super::*;
 
@@ -311,13 +312,77 @@ pub(crate) struct ObservedRows {
     carry: CarriedWriters,
 }
 
+const PARKED_CARRY_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "images/ledger.rs::ObservedRows::advance", check: "image.ledger.move",
+    part: "2", prerequisite: "parked non-shadowed image and matching generation",
+};
+const ACTIVE_CARRY_ROW: RowKey<'static> = RowKey {
+    owner: "images/ledger.rs::Observed::next_frame", part: "3",
+    prerequisite: "matching retained surface and writer row", ..PARKED_CARRY_ROW
+};
+const PARK_OBSERVED_ROW: RowKey<'static> = RowKey {
+    owner: "images/ledger.rs::Observed::take_rows", check: "forward:park_rows", part: "-",
+    prerequisite: "diagnostics enabled", ..PARKED_CARRY_ROW
+};
+const RESTORE_OBSERVED_ROW: RowKey<'static> = RowKey {
+    owner: "images/ledger.rs::Observed::restore_rows", check: "forward:restore_rows", ..PARK_OBSERVED_ROW
+};
+
+const PARK_ROW: RowKey<'static> = RowKey {
+    owner: "images/ledger.rs::Ledger::take_rows", part: "0",
+    prerequisite: "parked base's rows", ..PARKED_CARRY_ROW
+};
+const RESTORE_ROW: RowKey<'static> = RowKey {
+    owner: "images/ledger.rs::Ledger::put_rows", part: "1",
+    prerequisite: "restored parked rows and base", ..PARK_ROW
+};
+
+#[cfg(test)]
+#[path = "ledger/fiximgc_witnesses.rs"]
+pub(crate) mod fiximgc_witnesses;
+
+#[inline(always)]
+fn decide_incarnation<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, written: Option<vk::Image>, current: Option<vk::Image>,
+) -> Option<vk::Image> {
+    match current {
+        Some(image) if written == Some(image) => {
+            rdna::decide!(P, evaluation, "image.ledger.incarnation.retained", Some(image))
+        }
+        _ => rdna::decide!(P, evaluation, "image.ledger.incarnation.retired", None),
+    }
+}
+
+#[inline(always)]
+fn take_incarnation<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, written: Option<vk::Image>, current: Option<vk::Image>,
+) -> Option<vk::Image> {
+    let image = decide_incarnation(evaluation, written, current);
+    rdna::consume_decision!(P, evaluation, "image.ledger.incarnation.consume", image)
+}
+
 impl ObservedRows {
     pub(super) fn advance(&mut self, frame: usize, base: u64, image: vk::Image) {
+        self.advance_with::<false>(frame, base, image, None)
+    }
+
+    pub(super) fn advance_with<const OBSERVE: bool>(
+        &mut self, frame: usize, base: u64, image: vk::Image,
+        mut visits: Option<&mut issue::allwhy::what_if::wifimg::Visits>,
+    ) {
         use ash::vk::Handle as _;
         self.carry.retain(|&(owner, raw, _, _), _| owner == base && raw == image.as_raw());
-        for ((_, level, layer), cell) in std::mem::take(&mut self.cells) {
-            if cell.image == Some(image) {
-                Observed::carry_cell(&mut self.carry, (base, image.as_raw(), level, layer), cell, frame);
+        for (ordinal, ((_, level, layer), cell)) in std::mem::take(&mut self.cells).into_iter().enumerate() {
+            let current = if OBSERVE {
+                match visits.as_deref_mut() {
+                    Some(visits) => take_incarnation(&mut visits.frame_image_evaluation(PARKED_CARRY_ROW, frame, ordinal), cell.image, Some(image)),
+                    None => take_incarnation(&mut Evaluation::<SealOff>::off(), cell.image, Some(image)),
+                }
+            } else {
+                take_incarnation(&mut Evaluation::<SealOff>::off(), cell.image, Some(image))
+            };
+            if let Some(current) = current {
+                Observed::carry_cell(&mut self.carry, (base, current.as_raw(), level, layer), cell, frame);
             }
         }
     }
@@ -325,14 +390,53 @@ impl ObservedRows {
 
 impl Observed {
     pub(super) fn take_rows(&mut self, base: u64) -> ObservedRows {
-        let cells = self.cells.extract_if((base, 0, 0)..=(base, u32::MAX, u32::MAX), |_, _| true).collect();
-        let carry = self.carry.extract_if((base, 0, 0, 0)..=(base, u64::MAX, u32::MAX, u32::MAX), |_, _| true).collect();
-        ObservedRows { cells, carry }
+        self.take_observed_rows(&mut Evaluation::<SealOff>::off(), base)
+    }
+
+    pub(super) fn take_rows_with(&mut self, base: u64, visits: &mut issue::allwhy::what_if::wifimg::Visits) -> ObservedRows {
+        match visits.image_evaluation(PARK_OBSERVED_ROW, PARK_OBSERVED_ROW.prerequisite) {
+            Some(mut evaluation) => self.take_observed_rows(&mut evaluation, base),
+            None => self.take_rows(base),
+        }
+    }
+
+    #[inline]
+    fn decide_observed_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64) -> ObservedRows {
+        rdna::decide!(P, evaluation, "image.ledger.park_observed.moved", ObservedRows {
+            cells: self.cells.extract_if((base, 0, 0)..=(base, u32::MAX, u32::MAX), |_, _| true).collect(),
+            carry: self.carry.extract_if((base, 0, 0, 0)..=(base, u64::MAX, u32::MAX, u32::MAX), |_, _| true).collect(),
+        })
+    }
+
+    #[inline]
+    fn take_observed_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64) -> ObservedRows {
+        let rows = self.decide_observed_rows(evaluation, base);
+        rdna::consume_decision!(P, evaluation, "image.ledger.park_observed.consume", rows)
     }
 
     pub(super) fn restore_rows(&mut self, rows: ObservedRows) {
-        self.cells.extend(rows.cells);
-        self.carry.extend(rows.carry);
+        self.put_observed_rows(&mut Evaluation::<SealOff>::off(), rows)
+    }
+
+    pub(super) fn restore_rows_with(&mut self, rows: ObservedRows, visits: &mut issue::allwhy::what_if::wifimg::Visits) {
+        match visits.image_evaluation(RESTORE_OBSERVED_ROW, RESTORE_OBSERVED_ROW.prerequisite) {
+            Some(mut evaluation) => self.put_observed_rows(&mut evaluation, rows),
+            None => self.restore_rows(rows),
+        }
+    }
+
+    #[inline]
+    fn decide_restore_observed_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, rows: ObservedRows) {
+        rdna::decide!(P, evaluation, "image.ledger.restore_observed.applied", {
+            self.cells.extend(rows.cells);
+            self.carry.extend(rows.carry);
+        })
+    }
+
+    #[inline]
+    fn put_observed_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, rows: ObservedRows) {
+        self.decide_restore_observed_rows(evaluation, rows);
+        rdna::consume_decision!(P, evaluation, "image.ledger.restore_observed.consume", ())
     }
 
     fn carry_cell(carry: &mut CarriedWriters, key: (u64, u64, u32, u32), cell: ObservedCell, frame: usize) {
@@ -443,11 +547,26 @@ impl Observed {
     }
 
     pub(super) fn next_frame(&mut self, surfaces: &HashMap<u64, Entry>) {
+        self.next_frame_with::<false>(surfaces, None)
+    }
+
+    pub(super) fn next_frame_with<const OBSERVE: bool>(
+        &mut self, surfaces: &HashMap<u64, Entry>, mut visits: Option<&mut issue::allwhy::what_if::wifimg::Visits>,
+    ) {
         use ash::vk::Handle as _;
         self.carry.retain(|&(base, image, _, _), _| surfaces.get(&base).is_some_and(|e| e.image.as_raw() == image));
-        for ((base, level, layer), cell) in std::mem::take(&mut self.cells) {
-            if let Some(e) = surfaces.get(&base).filter(|entry| cell.image == Some(entry.image)) {
-                Self::carry_cell(&mut self.carry, (base, e.image.as_raw(), level, layer), cell, self.frame);
+        for (ordinal, ((base, level, layer), cell)) in std::mem::take(&mut self.cells).into_iter().enumerate() {
+            let held = surfaces.get(&base).map(|entry| entry.image);
+            let current = if OBSERVE {
+                match visits.as_deref_mut() {
+                    Some(visits) => take_incarnation(&mut visits.frame_image_evaluation(ACTIVE_CARRY_ROW, self.frame, ordinal), cell.image, held),
+                    None => take_incarnation(&mut Evaluation::<SealOff>::off(), cell.image, held),
+                }
+            } else {
+                take_incarnation(&mut Evaluation::<SealOff>::off(), cell.image, held)
+            };
+            if let Some(image) = current {
+                Self::carry_cell(&mut self.carry, (base, image.as_raw(), level, layer), cell, self.frame);
             }
         }
         self.pending.clear();
@@ -696,7 +815,6 @@ impl<D: ImageDiagnostics> Ledger<D> {
 
     /// Takes every row of `base` out (the image at `base` is being parked).
     pub(super) fn take_rows(&mut self, base: u64) -> Rows<D> {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let attempted: Vec<(u64, u32)> = self.attempted.range((base, 0)..=(base, u32::MAX)).copied().collect();
         let recorded: Vec<(u64, u32, u32)> = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
@@ -726,13 +844,60 @@ impl<D: ImageDiagnostics> Ledger<D> {
             self.writers.remove(k);
         }
         let diagnostics = self.diagnostics.park(base);
-        self.diagnostics.what_if(|v| v.check(w::LEDGER_MOVE, 0, Outcome::Exact(true), Some(base), None));
         Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, color_stores, dropped, diagnostics }
     }
 
+    #[inline]
+    fn decide_park_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Rows<D> {
+        rdna::decide!(P, evaluation, "image.ledger.park.moved", self.take_rows(base))
+    }
+
+    #[inline]
+    fn take_parked_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Rows<D> {
+        let rows = self.decide_park_rows(evaluation, base);
+        rdna::consume_decision!(P, evaluation, "image.ledger.park.consume", rows)
+    }
+
+    fn park_rows(&mut self, base: u64) -> Rows<D> {
+        let mut input = None;
+        if D::WHAT_IF {
+            self.diagnostics.what_if(|v| input = v.image_input(PARK_ROW, PARK_ROW.prerequisite));
+        }
+        let Some(input) = input else { return self.take_rows(base) };
+        let mut batch = rdna::seal::WitnessBatch::default();
+        let mut evaluation = Evaluation::<rdna::seal::On>::begin(&mut batch, || input);
+        let rows = self.take_parked_rows(&mut evaluation, base);
+        drop(evaluation);
+        self.diagnostics.what_if(|v| v.push_image_batch(batch));
+        rows
+    }
+
     /// Puts the rows of a parked image back (it is the image at its base again).
-    pub(super) fn put_rows(&mut self, base: u64, r: Rows<D>) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+    pub(super) fn put_rows(&mut self, base: u64, rows: Rows<D>) {
+        let mut input = None;
+        if D::WHAT_IF {
+            self.diagnostics.what_if(|v| input = v.image_input(RESTORE_ROW, RESTORE_ROW.prerequisite));
+        }
+        let Some(input) = input else { return self.restore_native_rows(base, rows) };
+        let mut batch = rdna::seal::WitnessBatch::default();
+        let mut evaluation = Evaluation::<rdna::seal::On>::begin(&mut batch, || input);
+        self.put_restored_rows(&mut evaluation, base, rows);
+        drop(evaluation);
+        self.diagnostics.what_if(|v| v.push_image_batch(batch));
+    }
+
+    #[inline]
+    fn decide_restore_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64, rows: Rows<D>) {
+        rdna::decide!(P, evaluation, "image.ledger.restore.applied", self.restore_native_rows(base, rows))
+    }
+
+    #[inline]
+    fn put_restored_rows<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, base: u64, rows: Rows<D>) {
+        let applied = self.decide_restore_rows(evaluation, base, rows);
+        rdna::consume_decision!(P, evaluation, "image.ledger.restore.consume", applied)
+    }
+
+    fn restore_native_rows(&mut self, base: u64, r: Rows<D>) {
         self.attempted.extend(r.attempted);
         self.recorded.extend(r.recorded);
         self.refused.extend(r.refused);
@@ -744,7 +909,6 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.color_stores.extend(r.color_stores);
         self.dropped.extend(r.dropped);
         self.diagnostics.restore(r.diagnostics);
-        self.diagnostics.what_if(|v| v.check(w::LEDGER_MOVE, 1, Outcome::Exact(true), Some(base), None));
     }
 
     /// Whether recorded writes are proven to have overwritten every texel of `level` of `base` in every layer of `layers`
@@ -1262,7 +1426,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn park_current(&mut self, base: u64) {
         let wrote = self.active.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
         let Some(cur) = self.surf_remove(&base) else { return };
-        let rows = self.contents.ledger.take_rows(base);
+        let rows = self.contents.ledger.park_rows(base);
         let list = self.contents.parked.entry(base).or_default();
         if wrote {
             for p in list.iter_mut() {
@@ -1486,10 +1650,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     rows.diagnostics = std::mem::take(&mut p.rows.diagnostics);
                     self.contents.ledger.diagnostics.advance_parked(&mut rows.diagnostics, *base, p.e.image);
                 }
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
-                    v.check(w::LEDGER_MOVE, 2, Outcome::Selector { taken: !p.shadowed, route: "carry_parked_writer_rows" }, Some(*base), None);
-                });
                 p.rows = rows;
                 // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
                 p.shadowed = false;
@@ -1513,15 +1673,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
             next.diagnostics = std::mem::take(&mut self.contents.ledger.diagnostics);
-            next.diagnostics.what_if(|v| {
-                use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
-                let observed = next.diagnostics.state().expect("enabled image history");
-                for (&(base, _, _), cell) in &observed.cells {
-                    let current = self.active.surfaces.get(&base).is_some_and(|e| cell.image == Some(e.image));
-                    v.check(w::LEDGER_MOVE, 3, Outcome::Selector { taken: current, route: "carry_same_image_incarnation" }, Some(base), None);
-                }
-            });
-            next.diagnostics.record(|out| out.next_frame(&self.active.surfaces));
+            next.diagnostics.carry_frame_rows(&self.active.surfaces);
         }
         self.contents.ledger = next;
     }
@@ -1596,10 +1748,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut pushed = false;
         if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.created_holes = true;
-            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
-                e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
-                pushed = true;
-            }
+            pushed = super::alias::mark_alias_pending(&self.contents.ledger.diagnostics, e);
         }
         if self.contents.ledger.log_on {
             let m = self.active.surfaces.get(&base).map(|e| e.made);

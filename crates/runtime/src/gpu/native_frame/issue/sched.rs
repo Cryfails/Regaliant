@@ -537,7 +537,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     pub(super) fn submit_wait(&mut self) -> Result<(), &'static str> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            let (result, predicate) = self.rec.submit_wait_draw_observed(D::what_if(&mut self.allwhy));
+            let visits = if P::ENABLED { self.images.picture_what_if_visits() } else { None };
+            let (result, predicate) = self.rec.submit_wait_draw_observed(D::what_if(&mut self.allwhy), visits);
             D::what_if(&mut self.allwhy).cp_native_fence(result, predicate);
             result
         } else {
@@ -586,7 +587,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             self.images.finish_image_findings(D::collecting(&mut self.allwhy));
         }
         let (found, uses) = if D::ENABLED {
-            let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics::<D::WhatIf>(|| D::what_if(&mut self.allwhy));
+            let fence_epoch = if <D::WhatIf as WhatIfPolicy>::ENABLED { self.rec.recording() } else { 0 };
+            let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics::<D::WhatIf>(
+                fence_epoch, || D::what_if(&mut self.allwhy),
+            );
             let observed = D::collecting(&mut self.allwhy);
             observed.include_actual_holes(&self.holes.0);
             for hole in &exact {
@@ -607,13 +611,20 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
         let uses: Vec<_> = uses.into_iter().filter(|u| u.code != USE_KEYMISS_WORDS && u.code != rdna::kernels::USE_POINTER_CANONICAL).collect();
         let checked = if D::ENABLED {
-            let observed = D::collecting(&mut self.allwhy);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed, complete_uses);
-                visits.drain_to(D::what_if(&mut self.allwhy));
+                let capture = D::what_if(&mut self.allwhy).take_fenced_resolver_uses();
+                let observed = D::collecting(&mut self.allwhy);
+                let (checked, mut visits, batches) = crate::gpu::native_frame::resolve::strict_check_what_if(
+                    &uses, &self.unrun, observed, complete_uses, capture.as_ref(),
+                );
+                let scope = D::what_if(&mut self.allwhy);
+                visits.drain_to(scope);
+                if let Some(batches) = batches {
+                    for batch in batches { scope.push_image_witness_batch(batch); }
+                }
                 checked
             } else {
-                crate::gpu::native_frame::resolve::strict_check_observed(&uses, &self.unrun, observed)
+                crate::gpu::native_frame::resolve::strict_check_observed(&uses, &self.unrun, D::collecting(&mut self.allwhy))
             }
         } else {
             crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun)

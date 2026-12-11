@@ -3105,12 +3105,16 @@ impl Ctx {
 
     /// `submit_cmds` with the Vulkan result as it came.
     pub fn submit_cmds_typed(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), vk::Result> {
-        let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
         let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
+        self.submit_cmds_with_waits_typed(cmds, &ws, signal, fence)
+    }
+
+    pub(in crate::gpu) fn submit_cmds_with_waits_typed(&self, cmds: &[vk::CommandBuffer], waits: &[vk::SemaphoreSubmitInfo<'_>], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), vk::Result> {
+        let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         ss.extend(self.progress_signal(0));
-        let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
+        let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(waits).signal_semaphore_infos(&ss);
         VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
         unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }
     }

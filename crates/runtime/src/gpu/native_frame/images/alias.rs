@@ -28,6 +28,7 @@
 
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct Overlaps {
@@ -246,7 +247,124 @@ impl Entry {
 }
 
 pub(super) fn alias_needs_pending(e: &Entry) -> bool {
-    e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN)
+    decide_alias_pending(&mut Evaluation::<Off>::off(), e)
+}
+
+const ALIAS_RESIDENT_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "images/alias.rs::take_from_partner", check: "image.alias.mark", part: "0",
+    prerequisite: "alias cell and retained device-value runs",
+};
+const ALIAS_WHOLE_ROW: RowKey<'static> = RowKey {
+    part: "1", prerequisite: "whole mark rather than cell-list", ..ALIAS_RESIDENT_ROW
+};
+const ALIAS_CELLS_ROW: RowKey<'static> = RowKey {
+    owner: "images/alias.rs::apply_marks", part: "2",
+    prerequisite: "nonempty alias-cell mark and held surface", ..ALIAS_WHOLE_ROW
+};
+const ALIAS_PENDING_ROW: RowKey<'static> = RowKey {
+    owner: "images/alias.rs::apply_marks", check: "image.alias.nontexture_pending",
+    prerequisite: "held non-texture alias and no existing reason", ..ALIAS_RESIDENT_ROW
+};
+
+#[inline(always)]
+fn decide_alias_pending<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry) -> bool {
+    if e.made == Made::Texture {
+        return rdna::decide!(P, evaluation, "image.alias.pending.texture", false);
+    }
+    if e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+        return rdna::decide!(P, evaluation, "image.alias.pending.already_present", false);
+    }
+    rdna::decide!(P, evaluation, "image.alias.pending.add", true)
+}
+
+#[inline(always)]
+fn apply_alias_pending<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &mut Entry) -> bool {
+    let add = decide_alias_pending(evaluation, e);
+    if add {
+        e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+    }
+    rdna::consume_decision!(P, evaluation, "image.alias.pending.consume", add)
+}
+
+#[inline(always)]
+pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut Entry) -> bool {
+    if D::WHAT_IF {
+        let mut added = None;
+        diagnostics.what_if(|v| {
+            if let Some(mut evaluation) = v.image_evaluation(ALIAS_PENDING_ROW, ALIAS_PENDING_ROW.prerequisite) {
+                added = Some(apply_alias_pending(&mut evaluation, e));
+            }
+        });
+        if let Some(added) = added {
+            return added;
+        }
+    }
+    apply_alias_pending(&mut Evaluation::<Off>::off(), e)
+}
+
+#[cfg(test)]
+#[path = "alias/fiximgc_witnesses.rs"]
+pub(crate) mod fiximgc_witnesses;
+
+#[inline(always)]
+fn decide_alias_resident<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, device_value: &[(u32, u32)], layer: u32,
+) -> bool {
+    if in_device_runs(device_value, layer) {
+        return rdna::decide!(P, evaluation, "image.alias.resident.unmapped", false);
+    }
+    rdna::decide!(P, evaluation, "image.alias.resident.mapped", true)
+}
+
+#[inline(always)]
+fn take_alias_resident<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, device_value: &[(u32, u32)], layer: u32,
+) -> bool {
+    let result = decide_alias_resident(evaluation, device_value, layer);
+    rdna::consume_decision!(P, evaluation, "image.alias.resident.consume", result)
+}
+
+#[inline(always)]
+fn decide_alias_extent<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, marks: &'a Marks,
+) -> Option<&'a BTreeSet<(u32, u32)>> {
+    match marks {
+        Marks::Cells(cells) => Some(cells),
+        Marks::Whole => rdna::decide!(P, evaluation, "image.alias.whole.selected", None),
+    }
+}
+
+#[inline(always)]
+fn take_alias_extent<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, marks: &'a Marks,
+) -> Option<&'a BTreeSet<(u32, u32)>> {
+    let result = decide_alias_extent(evaluation, marks);
+    rdna::consume_decision!(P, evaluation, "image.alias.whole.consume", result)
+}
+
+type AliasCells<'a> = (&'a mut Entry, BTreeSet<(u32, u32)>);
+
+#[inline(always)]
+fn decide_alias_cells<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cells: BTreeSet<(u32, u32)>,
+    held: impl FnOnce() -> Option<&'a mut Entry>,
+) -> Option<AliasCells<'a>> {
+    if cells.is_empty() {
+        return None;
+    }
+    match held() {
+        Some(e) => rdna::decide!(P, evaluation, "image.alias.cells.applied", Some((e, cells))),
+        None => None,
+    }
+}
+
+#[inline(always)]
+fn take_alias_cells<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cells: BTreeSet<(u32, u32)>,
+    held: impl FnOnce() -> Option<&'a mut Entry>,
+) -> Option<AliasCells<'a>> {
+    let result = decide_alias_cells(evaluation, cells, held);
+    rdna::consume_decision!(P, evaluation, "image.alias.cells.consume", result)
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -315,29 +433,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// What a write that reached `marks` of the surface at `b` takes from it: the recorded rows and covers of those subresources (the whole
     /// image: of every one) no longer prove them, and a read of one is `image_contents_unproven` until a write of its own is recorded.
     pub(in crate::gpu::native_frame::images) fn take_from_partner(&mut self, b: u64, marks: Marks) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         // A write through another alias cannot change what a non-resident layer of the partner gives: the memory is not mapped (Vulkan, a sparse
         // image's non-resident region reads "as if the resource was populated with 0"; the write is discarded), so those cells keep the device's value.
         let marks = match marks {
             Marks::Cells(cells) => match self.active.surfaces.get(&b) {
                 Some(e) if !e.device_value.is_empty() => Marks::Cells(cells.into_iter().filter(|c| {
-                    let mapped = !in_device_runs(&e.device_value, c.1);
-                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::ALIAS_MARK, 0,
-                        Outcome::Selector { taken: mapped, route: "alias_reaches_resident_cell" },
-                        Some(u64::from(c.0) << 32 | u64::from(c.1)), None));
-                    mapped
+                    w::with_image_evaluation(&self.contents.ledger.diagnostics, ALIAS_RESIDENT_ROW,
+                        ALIAS_RESIDENT_ROW.prerequisite, |evaluation| take_alias_resident(evaluation, &e.device_value, c.1),
+                        || take_alias_resident(&mut Evaluation::<Off>::off(), &e.device_value, c.1))
                 }).collect()),
                 _ => Marks::Cells(cells),
             },
             whole => whole,
         };
-        if let Marks::Cells(cells) = &marks {
+        let cells = w::with_image_evaluation(&self.contents.ledger.diagnostics, ALIAS_WHOLE_ROW,
+            ALIAS_WHOLE_ROW.prerequisite, |evaluation| take_alias_extent(evaluation, &marks),
+            || take_alias_extent(&mut Evaluation::<Off>::off(), &marks));
+        if let Some(cells) = cells {
             for k in cells {
                 self.contents.ledger.unprove_cell(&(b, k.0, k.1));
             }
         } else {
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::ALIAS_MARK, 1,
-                Outcome::Selector { taken: true, route: "unprove_entire_alias" }, Some(b), None));
             let rows: Vec<(u64, u32, u32)> = self.contents.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
             for k in rows {
                 self.contents.ledger.unprove_cell(&k);
@@ -442,43 +559,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// contents) are unproven (a read of one is `image_contents_unproven`) until a write of their own is recorded. It is not a
     /// same-base shape change, so its own base's reshape rule still sees the image as it was.
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         match marks {
-            Marks::Whole => {
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    if let Some(e) = self.active.surfaces.get(&base) {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !alias_needs_pending(e) }, Some(base), None);
-                    } else {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::Outside("alias_incarnation_retired"), Some(base), None);
-                    }
-                });
-                self.unprove_shared(base);
-            }
+            Marks::Whole => self.unprove_shared(base),
             Marks::Cells(cells) => {
                 if cells.is_empty() {
-                    self.contents.ledger.diagnostics.what_if(|v| {
-                        v.check(w::ALIAS_MARK, 2, Outcome::NotApplicable("no_alias_cells_after_residency_filter"), Some(base), None);
-                        if let Some(e) = self.active.surfaces.get(&base) {
-                            v.native_check(wf::ALIAS_PENDING, 0,
-                                Predicate::AliasPending { texture: !alias_needs_pending(e) },
-                                Some(base), None);
-                        }
-                    });
                     return;
                 }
-                if let Some(e) = self.active.surfaces.get_mut(&base) {
-                    e.alias_holes.cells.extend(cells);
-                    let needs_pending = alias_needs_pending(e);
+                let mut operands = Some((cells, &mut self.active.surfaces));
+                let mut marked = None;
+                if D::WHAT_IF {
                     self.contents.ledger.diagnostics.what_if(|v| {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !needs_pending }, Some(base), None);
+                        if let Some(mut evaluation) = v.image_evaluation(ALIAS_CELLS_ROW, ALIAS_CELLS_ROW.prerequisite) {
+                            let (cells, surfaces) = operands.take().expect("one marks consumption");
+                            marked = Some(take_alias_cells(&mut evaluation, cells, || surfaces.get_mut(&base)));
+                        }
                     });
-                    if needs_pending {
-                        e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
-                    }
-                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::ALIAS_MARK, 2, Outcome::Exact(true), Some(base), None));
-                } else {
-                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::ALIAS_MARK, 2,
-                        Outcome::NotApplicable("alias_surface_not_held"), Some(base), None));
+                }
+                let marked = marked.unwrap_or_else(|| {
+                    let (cells, surfaces) = operands.expect("unobserved marks");
+                    take_alias_cells(&mut Evaluation::<Off>::off(), cells, || surfaces.get_mut(&base))
+                });
+                if let Some((e, cells)) = marked {
+                    e.alias_holes.cells.extend(cells);
+                    mark_alias_pending(&self.contents.ledger.diagnostics, e);
                 }
             }
         }
@@ -553,7 +656,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
 
@@ -562,7 +665,7 @@ mod tests {
     }
 
     /// A surface at `base` of the layout and `layers` layers with no device image (null handles).
-    fn entry(base: u64, layout: NativeLayout, levels: u32, layers: u32, made: Made) -> Entry {
+    pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayout, levels: u32, layers: u32, made: Made) -> Entry {
         let ss = layout.slice_size;
         Entry {
             cube_ok: false,

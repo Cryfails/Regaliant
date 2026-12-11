@@ -40,6 +40,7 @@
 //! per unit of it). Draws and dispatches never run this.
 
 use super::super::name;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use super::{FormatSparse, Part, Residency, Tail, Unit};
 use crate::gpu::native_frame::detile::NativeLayout;
 
@@ -160,19 +161,40 @@ fn tail_ranges(layout: &NativeLayout, from: u32, levels: u32) -> Option<Vec<(u64
 /// The state of a set of byte ranges (relative to `at`) against `spans`: Resident when no byte is non-resident, NonResident when every byte is,
 /// else the cut (None).
 pub(in crate::gpu::native_frame) fn state_of(spans: &[(u64, u64)], at: u64, ranges: &[(u64, u64)]) -> Option<Residency> {
+    evaluate_state_of(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), spans, at, ranges)
+}
+
+#[inline]
+fn decide_state_of<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    spans: &[(u64, u64)],
+    at: u64,
+    ranges: &[(u64, u64)],
+) -> Option<Residency> {
     let (mut any_res, mut any_non) = (false, false);
     for r in ranges {
         match cover(spans, at + r.0, at + r.1) {
             Span::None => any_res = true,
             Span::All => any_non = true,
-            Span::Part => return None,
+            Span::Part => return rdna::decide!(P, evaluation, "image.map.unit.cut", None),
         }
     }
     match (any_res, any_non) {
-        (true, true) => None,
-        (false, true) => Some(Residency::NonResident),
-        _ => Some(Residency::Resident),
+        (true, true) => rdna::decide!(P, evaluation, "image.map.unit.split", None),
+        (false, true) => rdna::decide!(P, evaluation, "image.map.unit.nonresident", Some(Residency::NonResident)),
+        _ => rdna::decide!(P, evaluation, "image.map.unit.resident", Some(Residency::Resident)),
     }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame) fn evaluate_state_of<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    spans: &[(u64, u64)],
+    at: u64,
+    ranges: &[(u64, u64)],
+) -> Option<Residency> {
+    let result = decide_state_of(evaluation, spans, at, ranges);
+    rdna::consume_decision!(P, evaluation, "image.map.unit.consume", result)
 }
 
 /// The units of an image of `layers` layers and `levels` levels at guest `base`, and whether each holds memory, from `spans`, the guest byte
@@ -515,11 +537,48 @@ pub fn units_of_planes(
     stencil: Option<StencilIn<'_>>,
     meta: Option<&FormatSparse>,
 ) -> Result<Vec<(Part, Residency)>, &'static str> {
-    let mut out = units_of(layout, base, layers, levels, spans, fs)?;
+    take_units_of_planes(&mut Evaluation::<Off>::off(), layout, base, layers, levels, spans, fs, stencil, meta)
+}
+
+#[inline]
+pub(super) fn take_units_of_planes<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    layout: &NativeLayout,
+    base: u64,
+    layers: u32,
+    levels: u32,
+    spans: &[(u64, u64)],
+    fs: &FormatSparse,
+    stencil: Option<StencilIn<'_>>,
+    meta: Option<&FormatSparse>,
+) -> Result<Vec<(Part, Residency)>, &'static str> {
+    let units = decide_units_of_planes(evaluation, layout, base, layers, levels, spans, fs, stencil, meta);
+    rdna::consume_decision!(P, evaluation, "image.sparse.units.consume", units)
+}
+
+fn decide_units_of_planes<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    layout: &NativeLayout,
+    base: u64,
+    layers: u32,
+    levels: u32,
+    spans: &[(u64, u64)],
+    fs: &FormatSparse,
+    stencil: Option<StencilIn<'_>>,
+    meta: Option<&FormatSparse>,
+) -> Result<Vec<(Part, Residency)>, &'static str> {
+    let mut out = match units_of(layout, base, layers, levels, spans, fs) {
+        Ok(units) => units,
+        Err(why) => return rdna::decide!(P, evaluation, "image.sparse.units.primary", Err(why)),
+    };
     if let Some(s) = stencil {
         match s.split {
             Some(sfs) => {
-                for (p, r) in units_of(s.layout, s.base, layers, levels, spans, sfs)? {
+                let split = match units_of(s.layout, s.base, layers, levels, spans, sfs) {
+                    Ok(units) => units,
+                    Err(why) => return rdna::decide!(P, evaluation, "image.sparse.units.split", Err(why)),
+                };
+                for (p, r) in split {
                     out.push((
                         match p {
                             Part::Unit(u) => Part::Stencil(u),
@@ -531,7 +590,10 @@ pub fn units_of_planes(
                 }
             }
             None => {
-                let st = units_of_with(s.layout, s.base, layers, levels, spans, fs, false)?;
+                let st = match units_of_with(s.layout, s.base, layers, levels, spans, fs, false) {
+                    Ok(units) => units,
+                    Err(why) => return rdna::decide!(P, evaluation, "image.sparse.units.shared", Err(why)),
+                };
                 for (p, r) in &out {
                     // The stencil plane's state of the same level of the same layer (or the same tail).
                     let key = match p {
@@ -540,7 +602,8 @@ pub fn units_of_planes(
                     };
                     match st.iter().find(|(q, _)| *q == key) {
                         Some((_, sr)) if sr == r => {}
-                        _ => return Err(name::PRT_BIND_GRANULARITY),
+                        _ => return rdna::decide!(P, evaluation, "image.sparse.units.disagree",
+                            Err(name::PRT_BIND_GRANULARITY)),
                     }
                 }
             }
@@ -549,7 +612,7 @@ pub fn units_of_planes(
     if let Some(m) = meta {
         out.extend(meta_parts(m, layers).into_iter().map(|p| (p, Residency::Resident)));
     }
-    Ok(out)
+    rdna::decide!(P, evaluation, "image.sparse.units.formed", Ok(out))
 }
 
 /// The byte sets used by the residency comparators, including the

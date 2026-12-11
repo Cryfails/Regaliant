@@ -625,6 +625,8 @@ pub struct VkRecorder<P: PicturePolicy = PicturesOff, F: WriterFence = ()> {
     snaps: Option<Snaps>,
     /// Replay test tool (`--gpu-time`), None otherwise: the timestamps of each submission (`gputime.rs`). None: no query pool exists and nothing is recorded.
     gpu: Option<super::gputime::Stamps>,
+    replay_binds: Option<super::super::images::sparse::host::ReplayBind>,
+    waited_bind: u64,
 }
 
 /// Replay test tool (`--compare-gimg`): what each saved image's native image held when it was made, to tell the texels the frame
@@ -641,6 +643,29 @@ struct Snaps {
 
 /// The most device memory the snapshots may hold (the rest of the saved images are compared without a frame-start split and say so).
 const SNAP_BUDGET: u64 = 6 << 30;
+
+#[inline(always)]
+fn decide_picture_fence<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, waited: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    match waited {
+        Ok(()) => rdna::decide!(P, evaluation, "image.picture.intermediate_fence.completed", Ok(())),
+        Err(error) => {
+            crate::error!("native issue: the frame's work did not finish in 120 s: {error}");
+            // A loop that never ends is the driver's device loss.
+            rdna::decide!(P, evaluation, "image.picture.intermediate_fence.failed",
+                Err(wait_stop(error, super::super::hostlife::device_lost)))
+        }
+    }
+}
+
+#[inline(always)]
+fn take_picture_fence<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, waited: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    let waited = decide_picture_fence(evaluation, waited);
+    rdna::consume_decision!(P, evaluation, "image.picture.intermediate_fence.consume", waited)
+}
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
 unsafe impl<P: PicturePolicy, F: WriterFence> Send for VkRecorder<P, F> {}
@@ -699,12 +724,17 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 }
             };
             Ok(VkRecorder { writer_fence: F::default(), pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
+                replay_binds: None, waited_bind: 0,
                 #[cfg(test)]
                 picture_wait_error: None,
                 #[cfg(test)]
                 draw_recording_fault: None,
             })
         }
+    }
+
+    pub(super) fn set_replay_binds(&mut self, binds: super::super::images::sparse::host::ReplayBind) {
+        self.replay_binds = Some(binds);
     }
 
     /// Maps another buffer (a frame-space block) to guest memory, so shader writes into it are marked `Written`.
@@ -895,18 +925,36 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
     }
 
     pub(super) fn submit_wait_draw_observed(
-        &mut self, scope: &mut Scope,
+        &mut self, scope: &mut Scope, visits: Option<&mut super::allwhy::what_if::wifimg::Visits>,
     ) -> (Result<(), &'static str>, super::allwhy::what_if::wifcomp::NativePredicate) {
-        super::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| self.submit_wait_with_draw_seal::<what_if::On>(Some(scope)))
+        super::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| {
+            match visits {
+                Some(visits) => self.submit_wait_inner::<what_if::On, true>(Some(scope), Some(visits)),
+                None => self.submit_wait_with_draw_seal::<what_if::On>(Some(scope)),
+            }
+        })
     }
 
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
-        self.submit_wait_with_draw_seal::<what_if::Off>(None)
+        self.submit_wait_inner::<what_if::Off, false>(None, None)
     }
 
     pub(in crate::gpu::native_frame) fn submit_wait_with_draw_seal<W: what_if::Policy>(
+        &mut self, scope: Option<&mut Scope>,
+    ) -> Result<(), &'static str> {
+        self.submit_wait_inner::<W, false>(scope, None)
+    }
+
+    pub(in crate::gpu::native_frame) fn submit_wait_with_image_seal(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.submit_wait_inner::<what_if::Off, true>(None, Some(visits))
+    }
+
+    fn submit_wait_inner<W: what_if::Policy, const IMAGE_SEAL: bool>(
         &mut self, mut scope: Option<&mut Scope>,
+        visits: Option<&mut super::allwhy::what_if::wifimg::Visits>,
     ) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
@@ -945,6 +993,16 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 self.writer_fence.finish(false);
                 return Err("vk_submit_failed");
             }
+            let dependency = match &self.replay_binds {
+                Some(binds) => match binds.wait_after(self.waited_bind) {
+                    Ok(wait) => wait,
+                    Err(reason) => {
+                        self.writer_fence.finish(false);
+                        return Err(reason);
+                    }
+                },
+                None => None,
+            };
             #[cfg(test)]
             let injected_submit = self.draw_recording_fault("vkQueueSubmit2");
             #[cfg(not(test))]
@@ -952,7 +1010,15 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             let submitted = if let Some(error) = injected_submit {
                 Err(error)
             } else {
-                c.submit_typed(self.cmd, &[], &[], self.fence)
+                match dependency {
+                Some((semaphore, value)) => {
+                    // Vulkan Sparse Resources: "sparse binding operations are not automatically ordered against command buffer execution, even within a single queue."
+                    let wait = vk::SemaphoreSubmitInfo::default().semaphore(semaphore).value(value)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                    c.submit_cmds_with_waits_typed(&[self.cmd], &[wait], &[], self.fence)
+                }
+                None => c.submit_typed(self.cmd, &[], &[], self.fence),
+            }
             };
             let adopted = if W::ENABLED && submitted.is_err()
                 && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
@@ -967,6 +1033,9 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             if let Err(reason) = adopted {
                 self.writer_fence.finish(false);
                 return Err(reason);
+            }
+            if let Some((_, value)) = dependency {
+                self.waited_bind = value;
             }
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
@@ -984,14 +1053,36 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             let result = parity_fence::maybe_timeout(&c.device, result);
             #[cfg(test)]
             let result = result.and_then(|()| self.picture_wait_error.take().map_or(Ok(()), Err));
-            if let Err(e) = result {
-                crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
-                // A loop that never ends is the driver's device loss, named as the live path names it.
-                self.writer_fence.finish(false);
-                return Err(wait_stop(e, super::super::hostlife::device_lost));
+            let mut visits = visits;
+            let mut receipt = None;
+            let waited = if IMAGE_SEAL {
+                let visits = visits.as_deref_mut().expect("enabled picture fence seal");
+                if let Some(mut input) = visits.intermediate_picture_wait_input(super::super::resolve::PICTURE_INTERMEDIATE_ROW) {
+                    input.class = "intermediate_fence";
+                    let mut batch = rdna::seal::WitnessBatch::default();
+                    let waited = take_picture_fence(
+                        &mut rdna::seal::Evaluation::<rdna::seal::On>::begin(&mut batch, || input), result,
+                    );
+                    receipt = Some(batch);
+                    waited
+                } else {
+                    take_picture_fence(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), result)
+                }
+            } else {
+                take_picture_fence(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), result)
+            };
+            if IMAGE_SEAL && let Some(batch) = receipt {
+                visits.as_deref_mut().expect("enabled picture fence seal").push_image_batch(batch);
             }
-            self.writer_fence.finish(true);
-            P::drain(&mut self.picture_descriptors);
+            self.writer_fence.finish(waited.is_ok());
+            waited?;
+            if IMAGE_SEAL {
+                if let Some(ring) = P::ring_mut(&mut self.picture_descriptors) {
+                    ring.drain_after_fence_observed(visits.expect("enabled picture fence seal"), self.recording_epoch);
+                }
+            } else {
+                P::drain(&mut self.picture_descriptors);
+            }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
@@ -1163,6 +1254,27 @@ impl<P: PicturePolicy, F: WriterFence> Drop for VkRecorder<P, F> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn fixrsparse_empty_strict_frame_keeps_its_submission_count() {
+    use super::super::images::sparse::host::ReplayBind;
+
+    let _stream = super::super::bindless::one_stream();
+    if crate::gpu::vk::init().is_err() {
+        return;
+    }
+    let run = |binds| {
+        let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+        if let Some(binds) = binds {
+            recorder.set_replay_binds(binds);
+        }
+        recorder.submit_wait().unwrap();
+        (recorder.submits, recorder.waited_bind)
+    };
+    assert_eq!(run(None), (1, 0));
+    assert_eq!(run(Some(ReplayBind::default())), (1, 0));
+}
+
 /// What a use of an arena buffer range writes in guest memory: every write makes the device bytes differ from the
 /// save's (`dirty`); a shader or draw write also makes the CPU view stale (`written`). A buffer that is not an arena
 /// run notes nothing.
@@ -1307,8 +1419,20 @@ impl<P: PicturePolicy, F: WriterFence> Recorder for VkRecorder<P, F> {
         P::ring_mut(&mut self.picture_descriptors).expect("enabled picture resolver").begin_batch()
     }
 
+    fn begin_picture_resolve_sealed(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<u64, &'static str> {
+        P::ring_mut(&mut self.picture_descriptors).expect("enabled picture resolver").begin_batch_observed(visits)
+    }
+
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
         self.submit_wait()
+    }
+
+    fn wait_picture_resolve_sealed(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.submit_wait_with_image_seal(visits)
     }
 
     fn write_epoch(&self) -> u64 {

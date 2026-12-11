@@ -28,6 +28,9 @@ use super::issue::seam::Hole;
 use super::compute::At;
 use crate::gpu::vk::ctx;
 use ash::vk;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::num::NonZeroU64;
+use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Off, On, Provenance, RowKey, Run};
 
 pub const HEADER_BYTES: usize = rdna::translate::ring::HEADER_BYTES as usize;
 pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
@@ -142,6 +145,10 @@ impl Notes {
     }
 }
 
+#[cfg(test)]
+#[path = "ring/fiximgc_witnesses.rs"]
+pub(crate) mod fiximgc_witnesses;
+
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
@@ -159,7 +166,23 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
 /// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables. Legacy hole files fold table entries
 /// by sequence and entry or index.
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
-    read_holes::<LegacyTableKey>(b, notes)
+    take_legacy_ring_parse(&mut Evaluation::<Off>::off(), b, notes)
+}
+
+#[inline(always)]
+fn forward_legacy_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], notes: &[TableNote],
+) -> Vec<Hole> {
+    rdna::decide!(P, evaluation, "image.ring.legacy_parse.forwarded",
+        read_holes::<LegacyTableKey>(bytes, notes))
+}
+
+#[inline(always)]
+fn take_legacy_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], notes: &[TableNote],
+) -> Vec<Hole> {
+    let holes = forward_legacy_ring_parse(evaluation, bytes, notes);
+    rdna::consume_decision!(P, evaluation, "image.ring.legacy_parse.consume", holes)
 }
 
 trait TableKey {
@@ -190,53 +213,276 @@ impl TableKey for DiagnosticTableKey {
     fn matches(at: &At, queue: u32, seq: u32) -> bool { at.queue == queue && at.seq == u64::from(seq) }
 }
 
+const HEADER_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "ring.rs::read_observed_holes", check: "image.fence.ring_header",
+    part: "0", prerequisite: "fence complete and canonical ring available",
+};
+const FITS_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.ring_fits", prerequisite: "ring header and readable capacity", ..HEADER_ROW
+};
+const KIND_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.ring_kind", prerequisite: "entry inside readable capacity", ..HEADER_ROW
+};
+
+const TABLE_NOTE_ROW: RowKey<'static> = RowKey {
+    owner: "ring.rs::holes_from_bytes_with", check: "image.fence.table_note",
+    prerequisite: "table refusal identifies index and command", ..HEADER_ROW
+};
+const TABLE_FORM_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.table_index_or_mask", prerequisite: "refusal kind and entry bits", ..TABLE_NOTE_ROW
+};
+const FOLD_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.fold_duplicate", prerequisite: "matching diagnostic code, key and command", ..TABLE_NOTE_ROW
+};
+const LEGACY_PARSE_ROW: RowKey<'static> = RowKey {
+    check: "forward:legacy_ring_parse", part: "-", prerequisite: "same fenced bytes and notes", ..TABLE_NOTE_ROW
+};
+const DIAGNOSTIC_PARSE_ROW: RowKey<'static> = RowKey {
+    owner: "ring.rs::after_fence_with_diagnostics", check: "forward:diagnostic_ring_parse",
+    prerequisite: "successful frame fence", ..LEGACY_PARSE_ROW
+};
+
+struct RingEvidence<'a, P: EvaluationPolicy> {
+    batch: &'a mut P::Batch,
+    run: Run,
+    fence: u64,
+}
+
+impl<P: EvaluationPolicy> RingEvidence<'_, P> {
+    #[inline(always)]
+    fn begin(&mut self, row: RowKey<'static>, command: u64, version: u64) -> Evaluation<'_, P> {
+        Evaluation::begin(self.batch, || {
+            let (scenario, class, provenance) = match self.run {
+                Run::Replay { .. } => ("ring_replay", "fenced_bytes", Provenance::Exact {
+                    facts: "mapped canonical refusal ring bytes after the final fence",
+                }),
+                Run::Fixture if row == LEGACY_PARSE_ROW || row == DIAGNOSTIC_PARSE_ROW => {
+                    ("ring_forwarding", "canonical_bytes", Provenance::Premise {
+                        missing: row.prerequisite, preserved: "the original parser byte slice and table notes",
+                    })
+                }
+                Run::Fixture if row == HEADER_ROW || row == TABLE_NOTE_ROW => {
+                    let (class, premise, preserved) = if row == HEADER_ROW {
+                        ("readable_length", "completed native frame fence", "readable byte length of the canonical ring slice")
+                    } else {
+                        ("command_note", "matching command-time table note", "diagnostic queue and command identity from the ring")
+                    };
+                    ("ring_domain", class, Provenance::Premise { missing: premise, preserved })
+                }
+                Run::Fixture => {
+                    let (class, domain) = match row {
+                        FITS_ROW => ("header_capacity", "count versus min(advertised capacity, readable slots), and first overflow"),
+                        TABLE_FORM_ROW => ("table_form", "actual index, note count and singleton or mask encoding"),
+                        FOLD_ROW => ("folded_key", "table singleton, table mask or minimum-address data for the full fold key"),
+                        _ => ("entry_encoding", "USE, named HOLE, table mask HOLE, unknown HOLE code and all other kinds"),
+                    };
+                    ("ring_domain", class, Provenance::Varied {
+                        domain, representative: "canonical ring ABI fixture", preserved: "actual encoded header and entry bytes",
+                    })
+                }
+            };
+            Input {
+                row, scenario, class, run: self.run, provenance,
+                occurrence: Occurrence { command, version, generation: self.fence },
+                device_offer: 0, specialization: "canonical refusal ring",
+            }
+        })
+    }
+}
+
+#[inline(always)]
+fn decide_ring_header<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, bytes: &[u8]) -> bool {
+    if bytes.len() < HEADER_BYTES {
+        return rdna::decide!(P, evaluation, "image.ring.header.short", false);
+    }
+    rdna::decide!(P, evaluation, "image.ring.header.readable", true)
+}
+
+#[inline(always)]
+fn take_ring_header<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, bytes: &[u8]) -> bool {
+    let readable = decide_ring_header(evaluation, bytes);
+    rdna::consume_decision!(P, evaluation, "image.ring.header.consume", readable)
+}
+
+#[inline(always)]
+fn decide_ring_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, count: u32, room: u32, first: u32,
+) -> bool {
+    if overflows(count, room, first) {
+        return rdna::decide!(P, evaluation, "image.ring.fits.overflow", false);
+    }
+    rdna::decide!(P, evaluation, "image.ring.fits.complete", true)
+}
+
+#[inline(always)]
+fn take_ring_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, count: u32, room: u32, first: u32,
+) -> bool {
+    let fits = decide_ring_fits(evaluation, count, room, first);
+    rdna::consume_decision!(P, evaluation, "image.ring.fits.consume", fits)
+}
+
+enum EntryRoute {
+    Use,
+    Named(&'static str),
+    Mask,
+    Unknown,
+}
+
+#[inline(always)]
+fn decide_entry_route<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, kind: u32, code: u32,
+) -> EntryRoute {
+    match (kind, code_name(code)) {
+        (KIND_USE, _) => rdna::decide!(P, evaluation, "image.ring.kind.use", EntryRoute::Use),
+        (KIND_HOLE, Some(name)) => rdna::decide!(P, evaluation, "image.ring.kind.named", EntryRoute::Named(name)),
+        (KIND_HOLE, None) if code == CODE_IMAGE_TABLE_ENTRY_MASK => {
+            rdna::decide!(P, evaluation, "image.ring.kind.mask", EntryRoute::Mask)
+        }
+        _ => rdna::decide!(P, evaluation, "image.ring.kind.unknown", EntryRoute::Unknown),
+    }
+}
+
+#[inline(always)]
+fn take_entry_route<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, kind: u32, code: u32,
+) -> EntryRoute {
+    let route = decide_entry_route(evaluation, kind, code);
+    rdna::consume_decision!(P, evaluation, "image.ring.kind.consume", route)
+}
+
+// The queue and sequence are separate fields of rdna::translate::mem::ring_name_function.
+#[inline(always)]
+fn decide_table_note<'a, K: TableKey, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, notes: &'a [TableNote], queue: u32, seq: u32,
+) -> Option<&'a TableNote> {
+    match notes.iter().find(|n| K::matches(&n.at, queue, seq)) {
+        Some(note) => rdna::decide!(P, evaluation, "image.ring.note.found", Some(note)),
+        None => rdna::decide!(P, evaluation, "image.ring.note.missing", None),
+    }
+}
+
+#[inline(always)]
+fn take_table_note<'a, K: TableKey, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, notes: &'a [TableNote], queue: u32, seq: u32,
+) -> Option<&'a TableNote> {
+    let note = decide_table_note::<K, P>(evaluation, notes, queue, seq);
+    rdna::consume_decision!(P, evaluation, "image.ring.note.consume", note)
+}
+
+enum TableOperand<'a> {
+    Entry(u32, &'a TableNote),
+    Mask(u64),
+}
+
+enum TableResolution<'a> {
+    Recorded(&'a str, u64),
+    Beyond,
+    Unnoted,
+    Bits(NonZeroU64),
+    EmptyMask,
+}
+
+#[inline(always)]
+fn decide_table_form<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, operand: TableOperand<'a>,
+) -> TableResolution<'a> {
+    match operand {
+        TableOperand::Entry(index, note) => match note.failed.iter().find(|f| f.0 == index) {
+            Some(f) => rdna::decide!(P, evaluation, "image.ring.form.recorded", TableResolution::Recorded(f.1.as_str(), f.2)),
+            None if !table_index_fits(index, note.entries) => {
+                rdna::decide!(P, evaluation, "image.ring.form.beyond", TableResolution::Beyond)
+            }
+            None => rdna::decide!(P, evaluation, "image.ring.form.unnoted_in_range", TableResolution::Unnoted),
+        },
+        TableOperand::Mask(mask) => match NonZeroU64::new(mask) {
+            Some(bits) => rdna::decide!(P, evaluation, "image.ring.form.mask", TableResolution::Bits(bits)),
+            None => rdna::decide!(P, evaluation, "image.ring.form.empty_mask", TableResolution::EmptyMask),
+        },
+    }
+}
+
+#[inline(always)]
+fn take_table_form<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, operand: TableOperand<'a>,
+) -> TableResolution<'a> {
+    let form = decide_table_form(evaluation, operand);
+    rdna::consume_decision!(P, evaluation, "image.ring.form.consume", form)
+}
+
+type ExtentKey = (u32, u32, u32, u64);
+
+enum FoldKey<'a, K> {
+    Table(&'a mut BTreeSet<K>, K),
+    Extent(btree_map::Entry<'a, ExtentKey, usize>),
+}
+
+enum FoldEntry<'a> {
+    First(Option<btree_map::VacantEntry<'a, ExtentKey, usize>>),
+    Repeat(Option<btree_map::OccupiedEntry<'a, ExtentKey, usize>>),
+}
+
+#[inline(always)]
+fn decide_fold<'a, P: EvaluationPolicy, K: Ord>(
+    evaluation: &mut Evaluation<'_, P>, key: FoldKey<'a, K>,
+) -> FoldEntry<'a> {
+    let entry = match key {
+        FoldKey::Table(seen, key) => {
+            if seen.insert(key) { FoldEntry::First(None) } else { FoldEntry::Repeat(None) }
+        }
+        FoldKey::Extent(slot) => match slot {
+            btree_map::Entry::Vacant(entry) => FoldEntry::First(Some(entry)),
+            btree_map::Entry::Occupied(entry) => FoldEntry::Repeat(Some(entry)),
+        },
+    };
+    match entry {
+        first @ FoldEntry::First(_) => rdna::decide!(P, evaluation, "image.ring.fold.first", first),
+        repeat @ FoldEntry::Repeat(_) => rdna::decide!(P, evaluation, "image.ring.fold.repeat", repeat),
+    }
+}
+
+#[inline(always)]
+fn take_fold<'a, P: EvaluationPolicy, K: Ord>(
+    evaluation: &mut Evaluation<'_, P>, key: FoldKey<'a, K>,
+) -> FoldEntry<'a> {
+    let entry = decide_fold(evaluation, key);
+    rdna::consume_decision!(P, evaluation, "image.ring.fold.consume", entry)
+}
+
 fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
-    read_holes_with::<K, false>(b, notes, |_, _, _| {})
+    read_holes_with::<K, Off, false>(b, notes,
+        &mut RingEvidence { batch: &mut (), run: Run::Fixture, fence: 0 }, |_, _, _| {})
 }
 
 fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::allwhy::what_if::Scope) -> Vec<Hole> {
-    use super::issue::allwhy::what_if::{Outcome, wifimg as w};
-    let has_header = b.len() >= HEADER_BYTES;
-    scope.image_ring(None, w::RING_HEADER, 0, Outcome::Exact(has_header), Some(b.len() as u64), None);
-    if has_header {
-        let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
-        let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
-        scope.image_ring(None, w::RING_FITS, 0, Outcome::Exact(!overflows(count, cap.min(fits), overflow)), Some(u64::from(count)), None);
-    }
-    if has_header && overflows(u32_at(b, 0), u32_at(b, 4).min(((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32), u32_at(b, 8)) {
-        for rule in [w::fence::TABLE_NOTE, w::fence::TABLE_FORM, w::fence::FOLD_DUPLICATE] {
-            scope.native_image_ring(None, rule, 0, w::fence::Predicate::Missing("unrecorded_refusal_ring_entry"), None, None);
-        }
-    }
-    let mut fold_prefix_empty = true;
-    read_holes_with::<DiagnosticTableKey, true>(b, notes, |queue, seq, event| {
-        use w::fence::{self as wf, Predicate};
-        let origin = Some((queue, seq));
-        match event {
-            HoleVisit::TableRefusal(refusal) => scope.table_refusal(queue, seq, refusal),
-            HoleVisit::Kind { code, known } => scope.image_ring(origin.filter(|_| known), w::RING_KIND,
-                0, Outcome::Exact(known), Some(u64::from(code)), None),
-            HoleVisit::TableEntry { index, count } => {
-                let value = Some(u64::from(index));
-                let domain = count.map_or(wf::Domain::TableCount { index }, |count| wf::Domain::TableIndex { count });
-                scope.native_image_ring(origin, wf::TABLE_NOTE, 0, Predicate::TableNote { index, count }, value, None);
-                scope.native_image_ring(origin, wf::TABLE_FORM, 0, Predicate::Domain(domain), value, None);
-                if let Some(count) = count {
-                    scope.native_image_ring(origin, wf::TABLE_FORM, 0, Predicate::TableIndex { index, count }, value, None);
-                }
-            }
-            HoleVisit::TableMask(mask) => {
-                scope.native_image_ring(origin, wf::TABLE_FORM, 0, Predicate::Domain(wf::Domain::TableMask), Some(mask), None);
-                scope.native_image_ring(origin, wf::TABLE_FORM, 0, Predicate::TableMask(mask), Some(mask), None);
-            }
-            HoleVisit::Fold { key, first } => {
-                let domain = wf::Domain::FoldIdentity { empty_prefix: fold_prefix_empty };
-                fold_prefix_empty = false;
-                scope.native_image_ring(origin, wf::FOLD_DUPLICATE, 0, Predicate::Domain(domain), Some(key), None);
-                scope.native_image_ring(origin, wf::FOLD_DUPLICATE, 0, Predicate::FoldInsertion(first), Some(key), None);
-            }
-        }
-    })
+    let fence = if b.len() >= HEADER_BYTES { u64::from(u32_at(b, 12)) } else { 0 };
+    let run = Run::Replay { capture: fence };
+    let mut batch = rdna::seal::WitnessBatch::default();
+    let mut forwarding = rdna::seal::WitnessBatch::default();
+    let holes = take_diagnostic_ring_parse(
+        &mut RingEvidence::<On> { batch: &mut forwarding, run, fence }.begin(DIAGNOSTIC_PARSE_ROW, u64::MAX, 0),
+        &mut RingEvidence::<On> { batch: &mut batch, run, fence },
+        b, notes, |queue, seq, refusal| scope.table_refusal(queue, seq, refusal),
+    );
+    scope.push_image_witness_batch(batch);
+    scope.push_image_witness_batch(forwarding);
+    holes
+}
+
+fn forward_diagnostic_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, seal: &mut RingEvidence<'_, P>, bytes: &[u8], notes: &[TableNote],
+    observe: impl FnMut(u32, u32, TableRefusal),
+) -> Vec<Hole> {
+    rdna::decide!(P, evaluation, "image.ring.diagnostic_parse.forwarded",
+        read_holes_with::<DiagnosticTableKey, P, true>(bytes, notes, seal, observe))
+}
+
+fn take_diagnostic_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, seal: &mut RingEvidence<'_, P>, bytes: &[u8], notes: &[TableNote],
+    observe: impl FnMut(u32, u32, TableRefusal),
+) -> Vec<Hole> {
+    let result = forward_diagnostic_ring_parse(evaluation, seal, bytes, notes, observe);
+    rdna::consume_decision!(P, evaluation, "image.ring.diagnostic_parse.consume", result)
 }
 
 pub(super) fn table_index_fits(index: u32, count: u32) -> bool { index < count }
@@ -247,15 +493,6 @@ fn overflows(count: u32, room: u32, first: u32) -> bool {
     first != 0 || count > room
 }
 
-#[derive(Clone, Copy)]
-enum HoleVisit {
-    Kind { code: u32, known: bool },
-    TableEntry { index: u32, count: Option<u32> },
-    TableMask(u64),
-    Fold { key: u64, first: bool },
-    TableRefusal(TableRefusal),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TableRefusal {
     Index(u64),
@@ -264,109 +501,111 @@ pub(super) enum TableRefusal {
 
 #[cfg(test)]
 pub(super) fn observe_table_ring_bytes(bytes: &[u8], visitor: impl FnMut(u32, u32, TableRefusal)) {
-    let mut visitor = visitor;
-    read_holes_with::<DiagnosticTableKey, true>(bytes, &[], |queue, seq, event| {
-        if let HoleVisit::TableRefusal(refusal) = event { visitor(queue, seq, refusal); }
-    });
+    read_holes_with::<DiagnosticTableKey, Off, true>(bytes, &[],
+        &mut RingEvidence { batch: &mut (), run: Run::Fixture, fence: 0 }, visitor);
 }
 
-fn read_holes_with<K: TableKey, const OBSERVE: bool>(
-    b: &[u8], notes: &[TableNote], mut visit: impl FnMut(u32, u32, HoleVisit),
+fn read_holes_with<K: TableKey, P: EvaluationPolicy, const OBSERVE: bool>(
+    b: &[u8], notes: &[TableNote], seal: &mut RingEvidence<'_, P>,
+    mut visit: impl FnMut(u32, u32, TableRefusal),
 ) -> Vec<Hole> {
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     // The refusals a shader's gate may name more than once (a second value in a word of one, a command without a block): one hole for each
     // (queue, command, code, key), with the smallest `addr` of the entries (the entry that came first is not the same on every run).
-    let mut folded: std::collections::BTreeMap<(u32, u32, u32, u64), usize> = std::collections::BTreeMap::new();
-    if b.len() < HEADER_BYTES {
+    let mut folded = BTreeMap::new();
+    if !take_ring_header(&mut seal.begin(HEADER_ROW, 0, 0), b) {
         return out;
     }
     let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
     let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
     let room = cap.min(fits);
     // The hole of one image table entry the CPU left at the null slot, named from the note of its command.
-    let table_entry = |seq: u32, detail: u32, entry: u32, note: Option<&TableNote>, visit: &mut dyn FnMut(u32, u32, HoleVisit)| {
-        let (why, base) = note
-            .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
-                Some(f) => (f.1.clone(), f.2),
-                None if !table_index_fits(entry, n.entries) => ("beyond_entries".to_string(), 0),
-                None => ("unnoted".to_string(), 0),
-            })
-            .unwrap_or(("unnoted".to_string(), 0));
-        let mut h = Hole::new(format!("image_table_entry:{why}"), base);
-        h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
-        if OBSERVE {
-            visit(detail, seq, HoleVisit::TableEntry { index: entry, count: note.map(|n| n.entries) });
-        }
-        h
+    let table_entry = |seal: &mut RingEvidence<'_, P>, at: At, version, entry, note: Option<&TableNote>| {
+        let form = note.map_or(TableResolution::Unnoted, |note| {
+            take_table_form(&mut seal.begin(TABLE_FORM_ROW, at.cmd(), version), TableOperand::Entry(entry, note))
+        });
+        let (why, base) = match form {
+            TableResolution::Recorded(reason, base) => (reason, base),
+            TableResolution::Beyond => ("beyond_entries", 0),
+            TableResolution::Unnoted => ("unnoted", 0),
+            _ => unreachable!("the table entry used the singleton form"),
+        };
+        let mut hole = Hole::new(format!("image_table_entry:{why}"), base);
+        hole.at = Some(note.map_or(at, |n| n.at));
+        hole
     };
     for i in 0..count.min(room) as usize {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
         let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
-        // rdna::translate::mem::ring_name_function carries the queue separately from the packet sequence.
-        let note = notes.iter().find(|n| K::matches(&n.at, detail, seq));
-        let name = code_name(code);
-        if OBSERVE {
-            let known = kind == KIND_USE || (kind == KIND_HOLE && (name.is_some() || code == CODE_IMAGE_TABLE_ENTRY_MASK));
-            visit(detail, seq, HoleVisit::Kind { code, known });
-        }
-        match (kind, name) {
-            (KIND_USE, _) => {}
-            (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
-                let first = seen.insert(K::of(detail, seq, code, addr));
-                if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: addr, first }); }
-                if first {
-                    if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Index(addr))); }
+        let at = At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) };
+        let table_at = At { packet: 0, ..at };
+        let command = if P::SEALED_EVALUATION { at.cmd() } else { 0 };
+        // Reserve low bits for individual entries of a table mask. The slot
+        // version identifies which part of the mapped fence produced the fact.
+        let version = ((i as u64) + 1) << 6;
+        let route = take_entry_route(&mut seal.begin(KIND_ROW, command, version), kind, code);
+        match route {
+            EntryRoute::Use => {}
+            EntryRoute::Named(IMAGE_TABLE_INDEX_OUT_OF_RANGE) => {
+                let key = FoldKey::Table(&mut seen, K::of(detail, seq, code, addr));
+                let fold = take_fold(&mut seal.begin(FOLD_ROW, command, version), key);
+                if let FoldEntry::First(_) = fold {
+                    if OBSERVE { visit(detail, seq, TableRefusal::Index(addr)); }
+                    let note = take_table_note::<K, P>(&mut seal.begin(TABLE_NOTE_ROW, command, version), notes, detail, seq);
                     let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
-                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+                    h.at = Some(note.map_or(table_at, |n| n.at));
                     out.push(h);
                 }
             }
-            (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
+            EntryRoute::Named(_) if code == CODE_IMAGE_TABLE_ENTRY => {
                 let entry = u64_at(b, o + 24) as u32;
-                let first = seen.insert(K::of(detail, seq, code, u64::from(entry)));
-                if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
-                if first {
-                    if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Null(entry))); }
-                    out.push(table_entry(seq, detail, entry, note, &mut visit));
+                let key = FoldKey::Table(&mut seen, K::of(detail, seq, code, u64::from(entry)));
+                let fold = take_fold(&mut seal.begin(FOLD_ROW, command, version), key);
+                if let FoldEntry::First(_) = fold {
+                    if OBSERVE { visit(detail, seq, TableRefusal::Null(entry)); }
+                    let note = take_table_note::<K, P>(&mut seal.begin(TABLE_NOTE_ROW, command, version), notes, detail, seq);
+                    out.push(table_entry(seal, table_at, version, entry, note));
                 }
             }
-            // The entries of 0 to 63 a gate named together: each bit is the entry's own hole, once for each (command, entry) as a lone entry is.
-            (KIND_HOLE, None) if code == CODE_IMAGE_TABLE_ENTRY_MASK => {
-                let mask = u64_at(b, o + 24);
-                if OBSERVE { visit(detail, seq, HoleVisit::TableMask(mask)); }
-                for entry in (0..64u32).filter(|&e| table_mask_contains(mask, e)) {
-                    let first = seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry)));
-                    if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
-                    if first {
-                        if OBSERVE { visit(detail, seq, HoleVisit::TableRefusal(TableRefusal::Null(entry))); }
-                        out.push(table_entry(seq, detail, entry, note, &mut visit));
+            // Each bit names one null entry, with the same fold key as a singleton.
+            EntryRoute::Mask => {
+                let operand = TableOperand::Mask(u64_at(b, o + 24));
+                let form = take_table_form(&mut seal.begin(TABLE_FORM_ROW, command, version), operand);
+                if let TableResolution::Bits(mask) = form {
+                    for entry in (0..64u32).filter(|&e| table_mask_contains(mask.get(), e)) {
+                        let key = FoldKey::Table(&mut seen, K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry)));
+                        let version = version | u64::from(entry);
+                        let fold = take_fold(&mut seal.begin(FOLD_ROW, command, version), key);
+                        if let FoldEntry::First(_) = fold {
+                            if OBSERVE { visit(detail, seq, TableRefusal::Null(entry)); }
+                            let note = take_table_note::<K, P>(&mut seal.begin(TABLE_NOTE_ROW, command, version), notes, detail, seq);
+                            out.push(table_entry(seal, table_at, version, entry, note));
+                        }
                     }
                 }
             }
-            (KIND_HOLE, Some(name)) => {
-                let at = At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) };
+            EntryRoute::Named(name) => {
                 if code == CODE_GLOBAL_OUT_OF_EXTENT || code == CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT || code == CODE_IMAGE_SLICE_OUT_OF_RANGE {
-                    // The key is the entry's `extra`: the resource, or the view's layer count.
+                    // The key is the entry's extra word: the resource, or the view's layer count.
                     let key = u64_at(b, o + 24);
-                    let slot = folded.entry((detail, seq, code, key));
-                    if OBSERVE {
-                        visit(detail, seq, HoleVisit::Fold { key, first: matches!(&slot, std::collections::btree_map::Entry::Vacant(_)) });
-                    }
-                    match slot {
-                        std::collections::btree_map::Entry::Occupied(e) => {
+                    let key = FoldKey::<K::Key>::Extent(folded.entry((detail, seq, code, key)));
+                    let fold = take_fold(&mut seal.begin(FOLD_ROW, command, version), key);
+                    match fold {
+                        FoldEntry::Repeat(Some(e)) => {
                             let h: &mut Hole = &mut out[*e.get()];
                             if addr < h.addr {
                                 h.addr = addr;
                                 h.at = Some(at);
                             }
                         }
-                        std::collections::btree_map::Entry::Vacant(e) => {
+                        FoldEntry::First(Some(e)) => {
                             e.insert(out.len());
                             let mut h = Hole::new(name, addr);
                             h.at = Some(at);
                             out.push(h);
                         }
+                        _ => unreachable!("the extent used its address-preserving fold key"),
                     }
                 } else {
                     let mut h = Hole::new(name, addr);
@@ -374,10 +613,10 @@ fn read_holes_with<K: TableKey, const OBSERVE: bool>(
                     out.push(h);
                 }
             }
-            _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
+            EntryRoute::Unknown => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
         }
     }
-    if overflows(count, room, overflow) {
+    if !take_ring_fits(&mut seal.begin(FITS_ROW, 0, 0), count, room, overflow) {
         // What was lost: `addr` is the count of refusals that asked for a slot (the slots taken, entries or not), and `detail` the
         // sequence number of the first command that found the ring full (the overflow word holds it plus one; no detail when only
         // the count shows it).
@@ -410,9 +649,58 @@ pub fn uses_from_bytes(b: &[u8]) -> Vec<UseEntry> {
     uses_since(b, &mut cursor).0
 }
 
+/// Retains the exact byte ranges of canonical resolver writes only for the
+/// completed WhatIf frame. Ordinary USE entries do not carry diagnostic state.
+pub(in crate::gpu::native_frame) struct FencedResolverUses {
+    pub(super) capture: u64,
+    pub(super) fence_epoch: u64,
+    pub(super) entries: Vec<(UseEntry, std::ops::Range<u64>)>,
+}
+
 /// Reads only entries appended after a replay tool's previous fence, without
 /// consuming the draw/dispatch notes or the final strict check's entries.
 fn uses_since(b: &[u8], cursor: &mut usize) -> (Vec<UseEntry>, bool) {
+    uses_since_with::<false>(b, cursor, |_, _| {})
+}
+
+#[inline(always)]
+fn decide_fenced_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], offset: usize,
+) -> Option<UseEntry> {
+    if u32_at(bytes, offset + 20) != KIND_USE {
+        return None;
+    }
+    rdna::decide!(P, evaluation, "image.picture.fenced_use.accepted", Some(UseEntry {
+        seq: u32_at(bytes, offset), queue: u32_at(bytes, offset + 16), code: u32_at(bytes, offset + 4),
+        addr: u64_at(bytes, offset + 8), extra: u64_at(bytes, offset + 24),
+    }))
+}
+
+#[inline(always)]
+pub(super) fn take_fenced_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], offset: usize,
+) -> Option<UseEntry> {
+    let entry = decide_fenced_use(evaluation, bytes, offset);
+    rdna::consume_decision!(P, evaluation, "image.picture.fenced_use.consume", entry)
+}
+
+#[inline(always)]
+pub(super) fn use_writer_identity(bytes: &[u8], offset: usize) -> (u32, u32) {
+    (u32_at(bytes, offset + 16), u32_at(bytes, offset))
+}
+
+fn uses_since_with<const RECORD: bool>(
+    b: &[u8], cursor: &mut usize, visit: impl FnMut(UseEntry, usize),
+) -> (Vec<UseEntry>, bool) {
+    read_uses_with::<RECORD>(b, cursor, visit, |bytes, offset|
+        take_fenced_use(&mut Evaluation::<Off>::off(), bytes, offset))
+}
+
+#[inline]
+pub(super) fn read_uses_with<const RECORD: bool>(
+    b: &[u8], cursor: &mut usize, mut visit: impl FnMut(UseEntry, usize),
+    mut decode: impl FnMut(&[u8], usize) -> Option<UseEntry>,
+) -> (Vec<UseEntry>, bool) {
     let mut out = Vec::new();
     if b.len() < HEADER_BYTES {
         return (out, false);
@@ -422,8 +710,9 @@ fn uses_since(b: &[u8], cursor: &mut usize) -> (Vec<UseEntry>, bool) {
     let end = count.min(cap.min(fits)) as usize;
     for i in *cursor..end {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
-        if u32_at(b, o + 20) == KIND_USE {
-            out.push(UseEntry { seq: u32_at(b, o), queue: u32_at(b, o + 16), code: u32_at(b, o + 4), addr: u64_at(b, o + 8), extra: u64_at(b, o + 24) });
+        if let Some(entry) = decode(b, o) {
+            if RECORD { visit(entry, o); }
+            out.push(entry);
         }
     }
     *cursor = end;
@@ -638,16 +927,37 @@ impl Ring {
 
     /// The diagnostic replay uses the same mapped ring bytes and drained notes as the legacy report.
     pub(super) fn after_fence_with_diagnostics<'a, W: super::issue::allwhy::what_if::Policy>(
-        &self, scope: impl FnOnce() -> &'a mut super::issue::allwhy::what_if::Scope,
+        &self, fence_epoch: u64, scope: impl FnOnce() -> &'a mut super::issue::allwhy::what_if::Scope,
     ) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
         let b = self.bytes();
         let notes = self.notes.take();
-        let exact = if W::ENABLED {
-            read_observed_holes(&b, &notes, scope())
+        let (legacy, exact, uses) = if W::ENABLED {
+            let scope = scope();
+            let exact = read_observed_holes(&b, &notes, scope);
+            let mut entries = Vec::new();
+            let uses = uses_since_with::<true>(&b, &mut 0, |entry, offset| {
+                if entry.code != USE_KEYMISS_WORDS && entry.code != rdna::kernels::USE_POINTER_CANONICAL {
+                    let byte = offset as u64;
+                    entries.push((entry, byte..byte + ENTRY_BYTES as u64));
+                }
+            }).0;
+            scope.remember_fenced_resolver_uses(FencedResolverUses {
+                capture: u64::from(self.frame), fence_epoch, entries,
+            });
+            let mut batch = rdna::seal::WitnessBatch::default();
+            let legacy = take_legacy_ring_parse(
+                &mut RingEvidence::<On> { batch: &mut batch, run: Run::Replay { capture: u64::from(self.frame) }, fence: fence_epoch }
+                    .begin(LEGACY_PARSE_ROW, u64::MAX, 0),
+                &b, &notes,
+            );
+            scope.push_image_witness_batch(batch);
+            (legacy, exact, uses)
         } else {
-            read_holes::<DiagnosticTableKey>(&b, &notes)
+            let exact = read_holes::<DiagnosticTableKey>(&b, &notes);
+            let uses = uses_from_bytes(&b);
+            (holes_from_bytes_with(&b, &notes), exact, uses)
         };
-        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), exact)
+        (legacy, uses, exact)
     }
 
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
@@ -733,14 +1043,13 @@ pub(super) mod tests {
         let mut report = String::new();
         let mut canonical = Collect::start(&Default::default(), 3);
         On::finish(scope, Collect::collecting(&mut canonical), &mut Summary::default(), &mut report);
-        for packet in ["0x4100", "0x4200"] {
-            let row = report.lines().skip_while(|line| !line.contains(&format!("packet={packet}"))).skip(1)
-                .take_while(|line| !line.starts_with("command="))
-                .any(|line| line.starts_with("check=image.fence.ring_kind"));
-            assert!(row, "queue origin absent: {report}");
+        for at in [a, b, command(9, 0)] {
+            let identity = format!("command={:#x}", at.cmd());
+            assert!(report.lines().any(|line| line.starts_with("image_seal check=image.fence.ring_kind")
+                && line.contains(&identity)), "{report}");
         }
-        assert!(report.contains("scope=unmatched_ring_command origin=Ring { queue: 9, seq: 19 }"), "{report}");
-        assert!(report.contains("outcome=FAIL reason=ring_overflow"), "{report}");
+        assert!(report.lines().any(|line| line.starts_with("image_seal check=image.fence.ring_fits")
+            && line.contains("outcome=Fail")), "{report}");
         let empty = ring_bytes(0, 0, 0, &[]);
         let mut clean = Scope::default();
         assert!(read_observed_holes(&empty, &[], &mut clean).is_empty());
@@ -862,64 +1171,23 @@ pub(super) mod tests {
         b
     }
 
-    pub(in crate::gpu::native_frame) fn wifimg_fence_table_proof_and_folds_keep_queue_identity(witnesses: &mut super::super::issue::allwhy::what_if::wifimg::fence::Witnesses) {
-        use super::super::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence as wf};
+    #[test]
+    fn wifimg_fiximgc_table_folds_keep_queue_identity() {
+        use super::super::issue::allwhy::what_if::Scope;
         let mut b = empty_ring(8);
         let at = At { queue: 3, seq: 9, packet: 0x100, submit: 1 };
-        // Bit 61 is inside the encoded mask. A second record of the same
-        // index must fold, while the same pair on another queue stays distinct.
         lanes_name(&mut Some([0; 8]), &mut b, 9, 3, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
         lanes_name(&mut None, &mut b, 9, 3, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
         lanes_name(&mut Some([0; 8]), &mut b, 9, 4, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
         for count in [61, 62] {
             let notes = [TableNote { at, entries: count, failed: Vec::new() }];
-            let mut scope = Scope::default();
-            let observed = read_observed_holes(&b, &notes, &mut scope);
-            let plain = read_holes::<DiagnosticTableKey>(&b, &notes);
-            assert_eq!(observed.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                plain.iter().map(ToString::to_string).collect::<Vec<_>>());
+            let observed = read_observed_holes(&b, &notes, &mut Scope::default());
+            assert_eq!(observed, read_holes::<DiagnosticTableKey>(&b, &notes));
             assert_eq!(observed.len(), 2);
-            assert_eq!(scope.fence_outcomes(wf::TABLE_NOTE), [
-                wf::assumed(count > 61, "matching_command_table_note"), Outcome::Unresolved("matching_command_table_note_and_count"),
-            ]);
-            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::Exact(count > 61)));
-            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableCount { index: 61 })));
-            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableIndex { count })));
-            assert_eq!(scope.fence_outcomes(wf::FOLD_DUPLICATE), [
-                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: true }), Outcome::Exact(true),
-                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: false }), Outcome::Exact(false),
-                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: false }), Outcome::Exact(true),
-            ]);
-            for rule in [wf::TABLE_NOTE, wf::TABLE_FORM, wf::FOLD_DUPLICATE] {
-                witnesses.record_scope(rule, &scope);
-            }
+            assert_eq!(observed[0].name, if count > 61 { "image_table_entry:unnoted" } else { "image_table_entry:beyond_entries" });
+            assert_eq!(observed[0].at.unwrap().queue, 3);
+            assert_eq!(observed[1].at.unwrap().queue, 4);
         }
-        for index in 0..64 {
-            for bit in 0..64 {
-                assert_eq!(table_mask_contains(1 << bit, index), index == bit);
-            }
-        }
-        let interior = 0x4096_0201;
-        for count in [0, 1, interior - 1, interior, interior + 1, 0x5555_5555, 0xaaaa_aaaa, u32::MAX] {
-            assert_eq!(table_index_fits(interior, count), count > interior);
-        }
-        assert!(!table_index_fits(u32::MAX, u32::MAX));
-
-        let mut mask_ring = empty_ring(2);
-        let mut mask_entry = |i: usize, mask: u64| {
-            let off = HEADER_BYTES + i * ENTRY_BYTES;
-            mask_ring[off + 4..off + 8].copy_from_slice(&CODE_IMAGE_TABLE_ENTRY_MASK.to_le_bytes());
-            mask_ring[off + 24..off + 32].copy_from_slice(&mask.to_le_bytes());
-        };
-        mask_entry(0, 0);
-        mask_entry(1, 1 << 61);
-        mask_ring[..4].copy_from_slice(&2u32.to_le_bytes());
-        let mut scope = Scope::default();
-        assert_eq!(read_observed_holes(&mask_ring, &[], &mut scope).len(), 1);
-        for pass in [false, true] {
-            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::Exact(pass)));
-        }
-        assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableMask)));
     }
 
     /// The frame that overflowed the ring (1-1 under `--run-all`): a draw whose lanes all select a null image table entry. 100000 lanes

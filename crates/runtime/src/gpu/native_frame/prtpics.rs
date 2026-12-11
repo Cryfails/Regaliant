@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(super) mod descriptor;
+#[cfg(test)]
+pub(crate) use descriptor::fiximgc_witnesses as fiximgc_descriptor_witnesses;
 mod gpu;
 
 use super::issue::allwhy::what_if::wifcomp::NativePredicate;

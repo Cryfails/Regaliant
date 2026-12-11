@@ -2278,8 +2278,12 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
 
 /// The same T# compatibility check for dispatch preparation and replay's row report.
 #[inline]
-fn table_entry_spec(t: &Tsharp, desired: ResSpec) -> Result<(), &'static str> {
-    if spec_fits(desired, image_spec(t)?) { Ok(()) } else { Err(refusal::SPEC_DIFFERS) }
+pub(super) fn table_entry_spec(t: &Tsharp, desired: ResSpec, watch: impl Watch) -> Result<(), &'static str> {
+    let result = image_spec(t).and_then(|have| {
+        if spec_fits(desired, have) { Ok(()) } else { Err(refusal::SPEC_DIFFERS) }
+    });
+    decisive_table_visit(watch, R::TableRowSpec, 0, "table_row_matches_stored_image_spec", result.is_ok(), Some(u64::from(t.format)));
+    result
 }
 
 /// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
@@ -2952,10 +2956,11 @@ fn check_table_rows<const OBSERVE: bool, P>(
         }
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
+        let complete = why.is_none();
         if watch.enabled() {
             super::images::observe_texture_fields(known, None, false, watch);
-            watch.exact(R::TableRow, why.is_none(), Some(k));
-            decisive_table_visit(watch, R::TableRow, 0, "cpu_table_row_has_all_words", why.is_none(), Some(k));
+            watch.exact(R::TableRow, complete, Some(k));
+            decisive_table_visit(watch, R::TableRow, 0, "cpu_table_row_has_all_words", complete, Some(k));
             observe_table_row_shape(&known, first, spec, watch);
         }
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
@@ -2963,13 +2968,9 @@ fn check_table_rows<const OBSERVE: bool, P>(
         let observed_format = watch.enabled().then(|| known[1].map(|_| super::images::vkformat::what_if_resolve(t.format))).flatten();
         if let Some(result) = &observed_format {
             match result {
-                Ok(Some(_)) => {
-                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", true, Some(u64::from(t.format)));
-                    watch.exact(R::TableRowFormat, true, Some(u64::from(t.format)));
-                }
+                Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(t.format))),
                 Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
                 Err(name) => {
-                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", false, Some(u64::from(t.format)));
                     watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(t.format)), Some(name));
                 }
             }
@@ -2981,31 +2982,42 @@ fn check_table_rows<const OBSERVE: bool, P>(
             decisive_table_visit(watch, R::TableRowDim, 0, "table_row_dimension_matches_first_usable_row", matches, Some(u64::from(t.ty)));
             matches
         };
-        let usable = why.is_none() && t.base != 0 && (if OBSERVE {
+        let usable = complete && t.base != 0 && (if OBSERVE {
             match observed_format.unwrap_or_else(|| super::images::vkformat::observe_resolve(t.format)) {
-                Ok(Some(_)) => true,
+                Ok(Some(_)) => {
+                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", true, Some(u64::from(t.format)));
+                    true
+                }
                 Ok(None) if watch.enabled() => {
                     first_error.get_or_insert_with(|| Why::at("unknown:image_table_format:device_offer", a));
                     false
                 }
                 Ok(None) => return Err(Why::at("unknown:image_table_format:device_offer", a)),
-                Err(_) => false,
+                Err(_) => {
+                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", false, Some(u64::from(t.format)));
+                    false
+                }
             }
         } else {
             super::images::vkformat::resolve(t.format).is_ok()
         }) && compatible_dim();
         if watch.enabled() {
-            let incomplete = why.is_some() || matches!(observed_format, Some(Ok(None)));
+            let incomplete = !complete || matches!(observed_format, Some(Ok(None)));
             if incomplete {
                 watch.unknown(R::TableRowUsable, "table_row_inputs_unproved");
             } else {
                 watch.exact(R::TableRowUsable, usable, Some(k));
                 decisive_table_visit(watch, R::TableRowUsable, 0, "table_row_is_usable_candidate", usable, Some(k));
             }
-            let wrong_spec = why.is_none() && spec.is_some_and(|want| table_entry_spec(&t, want).is_err());
-            if usable && spec.is_some() {
-                decisive_table_visit(watch, R::TableRowSpec, 0, "table_row_matches_stored_image_spec", !wrong_spec, Some(u64::from(t.format)));
-            }
+            let wrong_spec = complete && spec.is_some_and(|want| {
+                // Dispatch only checks the stored spec for candidate rows.
+                let verdict = if usable {
+                    table_entry_spec(&t, want, watch)
+                } else {
+                    table_entry_spec(&t, want, ())
+                };
+                verdict.is_err()
+            });
             let slot = if wrong_spec {
                 selection::Slot::Null
             } else if incomplete {
@@ -4424,7 +4436,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             }
                         }
                         // An entry that is not the stored program's kind of view is never bound as another kind.
-                        let bound_as = table_entry_spec(t, slot.spec).and_then(|()| {
+                        let bound_as = table_entry_spec(t, slot.spec, ()).and_then(|()| {
                             match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {
                                 Some(name) => Err(name),
                                 None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),

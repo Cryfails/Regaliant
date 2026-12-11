@@ -1,5 +1,5 @@
 use super::{AT, CATALOGUE, Capture, Memory, Outcome, Scope, WORDS, Watch, guest_checks};
-use crate::gpu::desc::Vsharp;
+use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule as R;
 use crate::gpu::native_frame::{
     bindless::TableFacts,
@@ -31,9 +31,165 @@ use std::{
 #[path = "witness_table_selector.rs"]
 mod selector;
 
-type Partitions = BTreeSet<&'static str>;
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Decision {
+    owner: &'static str,
+    rule: R,
+    branch: &'static str,
+}
 
-fn guest_predicates(watch: impl Watch, partitions: &mut Partitions) {
+impl Decision {
+    const fn new(owner: &'static str, rule: R, branch: &'static str) -> Self {
+        Self {
+            owner,
+            rule,
+            branch,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Partitions(BTreeMap<Decision, (usize, u8)>);
+
+// Drives every class and compares its expected outcome to a new, exact
+// decision visit. Only a completed proof can enter the audit. A prerequisite
+// that blocks the predicate expects no visit rather than a refusal.
+impl Partitions {
+    fn prove<T: Copy + std::fmt::Debug>(
+        &mut self,
+        watch: &DecisionWatch<'_, '_>,
+        decision: Decision,
+        classes: impl IntoIterator<Item = T>,
+        mut exercise: impl FnMut(T) -> Option<bool>,
+    ) {
+        let mut count = 0;
+        let mut outcomes = 0;
+        for class in classes {
+            let (expected, seen) = watch.sample(decision, || exercise(class));
+            let edges = expected.map_or(0, |pass| 1 << u8::from(pass));
+            assert_eq!(seen, edges, "{decision:?}, class {class:?}");
+            count += 1;
+            outcomes |= edges;
+        }
+        assert!(count > 0);
+        assert!(self.0.insert(decision, (count, outcomes)).is_none());
+    }
+}
+
+// The cut points are starts of integer intervals and the intervals exhaust
+// [0, max]. Test both endpoints of each, including singleton equality classes.
+fn windows(max: u64, cuts: &[u64]) -> Vec<u64> {
+    let mut starts = vec![0];
+    starts.extend(cuts.iter().copied().filter(|&cut| cut <= max));
+    starts.sort_unstable();
+    starts.dedup();
+    let mut points = Vec::new();
+    for (i, &start) in starts.iter().enumerate() {
+        points.push(start);
+        let end = starts.get(i + 1).map_or(max, |next| next - 1);
+        if end != start {
+            points.push(end);
+        }
+    }
+    points
+}
+
+const POINTER_FORM: Decision = Decision::new(
+    "guest.rs::GuestReader::ptr_addr",
+    R::PointerForm,
+    "guest_pointer_address_decodes",
+);
+const SLOT_ALIGNMENT: Decision = Decision::new(
+    "guest.rs::GuestReader::pointer_slot",
+    R::PointerAligned,
+    "scalar_pointer_slot_is_dword_aligned",
+);
+const SLOT_FITS: Decision = Decision::new(
+    "guest.rs::GuestReader::pointer_slot",
+    R::PointerFits,
+    "aligned_scalar_slot_contains_two_words",
+);
+const SCALAR_LAYOUT: Decision = Decision::new(
+    "guest.rs::scalar_vsharp_range",
+    R::BufferScalar,
+    "scalar_vsharp_has_linear_layout",
+);
+const BYTE_EXTENT: Decision = Decision::new(
+    "compute.rs::buffer_range",
+    R::BufferRange,
+    "swizzled_bytes_result",
+);
+const TABLE_SOURCE: &str = "compute.rs::prove_table_source";
+const BIASED_POINTER: Decision = Decision::new(
+    TABLE_SOURCE,
+    R::TablePointer,
+    "biased_table_base_in_guest_space",
+);
+const DECLARED_ROW: Decision = Decision::new(
+    TABLE_SOURCE,
+    R::TableNonempty,
+    "declared_table_view_contains_a_row",
+);
+const REMAINING_ROW: Decision = Decision::new(
+    TABLE_SOURCE,
+    R::TableNonempty,
+    "remaining_table_span_contains_a_row",
+);
+const TABLE_REACH: Decision =
+    Decision::new(TABLE_SOURCE, R::TableFits, "shader_reach_inside_table_view");
+const TABLE_CAPACITY: Decision = Decision::new(
+    TABLE_SOURCE,
+    R::TableCapacity,
+    "nonempty_table_fits_selector_capacity",
+);
+const TABLE_READER: &str = "compute.rs::read_table";
+const TABLE_OFFER: Decision = Decision::new(
+    TABLE_READER,
+    R::TableGate,
+    "device_offer_accepts_table_descriptor_counts",
+);
+const CHAIN_OFFSET: Decision = Decision::new(
+    TABLE_READER,
+    R::TableOffset,
+    "table_chain_offset_fits_dword",
+);
+const ROW_DIMENSION: Decision = Decision::new(
+    TABLE_READER,
+    R::TableRowDim,
+    "table_row_dimension_matches_first_usable_row",
+);
+const ROW_FORMAT: Decision = Decision::new(
+    TABLE_READER,
+    R::TableRowFormat,
+    "table_format_resolves_under_device_offer",
+);
+const ROW_SPEC: Decision = Decision::new(
+    TABLE_READER,
+    R::TableRowSpec,
+    "table_row_matches_stored_image_spec",
+);
+const BACKING_BIAS: Decision = Decision::new(
+    "compute.rs::TableSource::include_backing",
+    R::TableBackingBias,
+    "table_backing_bias_checked_add",
+);
+const STORAGE_LENGTH: Decision = Decision::new(
+    "compute.rs::SeamCompute::place",
+    R::ResourceStorageLength,
+    "nonempty_storage_range_fits_device_limit",
+);
+const SHADER_LENGTH: Decision = Decision::new(
+    "compute.rs::SeamCompute::place",
+    R::ResourceShaderLength,
+    "nonempty_buffer_length_fits_shader_dword",
+);
+const BUFFER_SPEC: Decision = Decision::new(
+    "compute/survey.rs::survey_resources",
+    R::ResourceSpec,
+    "dispatch_buffer_spec_matches_stored_slot",
+);
+
+fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     guest_checks(watch);
 
     let mut memory = Memory::new();
@@ -162,53 +318,54 @@ fn guest_predicates(watch: impl Watch, partitions: &mut Partitions) {
         lax: None,
         watch: (),
     };
-    // The upper 17 bits are the entire canonical-address discriminator.
-    // Exercise all of them, keeping the low address and high-word payload
-    // outside that field independent. The resolved address is checked too.
-    for top in 0..(1u32 << 17) {
-        let high = top << 15 | 3;
-        let encoded = (u64::from(high) << 32) | 17;
-        let result = guest.ptr_addr(&Ptr::User(0), &[17, high], 0);
+    // The canonical-address decision reads only the upper 17 bits.
+    // The other bits are arbitrary payload, including both endpoint patterns.
+    let address_classes =
+        (0..1u32 << 17).flat_map(|top| [0, (1u64 << 47) - 1].map(|payload| (top, payload)));
+    partitions.prove(watch, POINTER_FORM, address_classes, |(top, payload)| {
+        let encoded = (u64::from(top) << 47) | payload;
+        let result = guest.ptr_addr(&Ptr::User(0), &[encoded as u32, (encoded >> 32) as u32], 0);
         match top {
             0 | 1 => assert_eq!(result.unwrap(), encoded),
             0x1ffff => assert_eq!(result.unwrap(), encoded & (ranges::GUEST_END - 1)),
             _ => assert!(result.is_err()),
         }
-    }
-    partitions.insert("guest_pointer_address_decodes");
+        Some(matches!(top, 0 | 1 | 0x1ffff))
+    });
 
-    // Within a declared span, the two checks depend solely on offset mod
-    // four and its relation to len - 8. These points straddle the latter
-    // for every possible span residue. A span shorter than 8 has no pass.
-    for len in 0..=12u64 {
-        let span = GuestRange { base: WORDS, len };
-        for off in 0..=12 {
+    // Alignment reads the two low bits. For each offset class, a span
+    // below off+8 lacks a word and one at or above it contains both.
+    let offsets = [0, 1, 2, 3, 64, u32::MAX - 3, u32::MAX];
+    let slot_classes = || {
+        offsets.into_iter().flat_map(|off| {
+            windows(ranges::GUEST_END - WORDS, &[u64::from(off) + 8])
+                .into_iter()
+                .map(move |len| (off, len))
+        })
+    };
+    for decision in [SLOT_ALIGNMENT, SLOT_FITS] {
+        partitions.prove(watch, decision, slot_classes(), |(off, len)| {
+            let span = GuestRange { base: WORDS, len };
             let observed = guest
                 .pointer_in_binding(span, off)
                 .map_err(|why| why.verdict);
-            let control = guest_without_watch
-                .pointer_in_binding(span, off)
-                .map_err(|why| why.verdict);
-            assert_eq!(observed, control);
-        }
+            assert_eq!(
+                observed,
+                guest_without_watch
+                    .pointer_in_binding(span, off)
+                    .map_err(|why| why.verdict)
+            );
+            let aligned = off % 4 == 0;
+            if decision == SLOT_ALIGNMENT {
+                Some(aligned)
+            } else {
+                aligned.then_some(u64::from(off) + 8 <= len)
+            }
+        });
     }
-    for offset in [0, 1, 2, 3, 4, 60, 64, 68, u32::MAX] {
-        assert_eq!(
-            guest
-                .pointer_in_binding(span, offset)
-                .map_err(|why| why.verdict),
-            guest_without_watch
-                .pointer_in_binding(span, offset)
-                .map_err(|why| why.verdict),
-        );
-    }
-    partitions.extend([
-        "scalar_pointer_slot_is_dword_aligned",
-        "aligned_scalar_slot_contains_two_words",
-    ]);
 
     // Table 37: all combinations of swizzle enable, cache swizzle and ADD_TID.
-    for control in 0..8u32 {
+    partitions.prove(watch, SCALAR_LAYOUT, 0..8u32, |control| {
         let raw = [
             WORDS as u32,
             (control & 3) << 30,
@@ -217,13 +374,14 @@ fn guest_predicates(watch: impl Watch, partitions: &mut Partitions) {
         ];
         let v = Vsharp::decode(&raw);
         let outcome = crate::gpu::native_frame::guest::scalar_vsharp_range_with(&v, watch);
-        assert_eq!(outcome.is_ok(), control & 6 == 0, "{raw:?}");
+        let linear = control & 6 == 0;
+        assert_eq!(outcome.is_ok(), linear, "{raw:?}");
         assert_eq!(
             outcome.map_err(|why| why.verdict),
             crate::gpu::native_frame::guest::scalar_vsharp_range(&v).map_err(|why| why.verdict)
         );
-    }
-    partitions.insert("scalar_vsharp_has_linear_layout");
+        Some(linear)
+    });
 }
 
 fn resource(kind: ResKind, dwords: Vec<Prov>) -> Resource {
@@ -282,7 +440,7 @@ impl Drop for FormatOffer {
     }
 }
 
-fn compute_predicates(watch: impl Watch, partitions: &mut Partitions) {
+fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     compute::witness_checks(watch);
     let _formats = FormatOffer::empty_extension_features();
     let mut memory = Memory::new();
@@ -344,36 +502,34 @@ fn compute_predicates(watch: impl Watch, partitions: &mut Partitions) {
         }
     }
 
-    // The two feature bits are exhaustive. For the integer image budget,
-    // only images <= max_sampled is read (one known image, zero samplers).
-    // Capacities 0, 1 and MAX cover below, equality and above.
-    for nonuniform_sampled in [false, true] {
-        for update_after_bind_sampled in [false, true] {
-            for cap in [0, 1, u32::MAX] {
-                let mut plan = Plan {
-                    resources: vec![table(vsharp(WORDS + 96, 32))],
-                    ..Default::default()
-                };
-                plan.table_grids.insert(4, 0);
-                let bindings = RecordedBindings::new(&plan);
-                let src =
-                    compute::table_source(&tainted, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
-                let offer = TableFacts {
-                    nonuniform_sampled,
-                    update_after_bind_sampled,
-                    ..test_offer(cap)
-                };
-                let result =
-                    compute::read_table_with_offer(&tainted, src, false, Some(d2), || Some(offer));
-                assert_eq!(
-                    result.is_ok(),
-                    nonuniform_sampled && update_after_bind_sampled && cap >= 1
-                );
-            }
-        }
-    }
-
-    partitions.insert("device_offer_accepts_table_descriptor_counts");
+    // A table requests images, with zero samplers. The two flags are
+    // exhaustive and the only numeric discriminator is images <= offered.
+    let offer_cases = [1, u64::from(rdna::translate::IMAGE_TABLE_MAX)]
+        .into_iter()
+        .flat_map(|images| {
+            windows(u64::from(u32::MAX), &[images, images + 1])
+                .into_iter()
+                .flat_map(move |limit| (0..4).map(move |bits| (images, limit, bits)))
+        });
+    partitions.prove(watch, TABLE_OFFER, offer_cases, |(images, limit, bits)| {
+        let offer = TableFacts {
+            nonuniform_sampled: bits & 1 != 0,
+            update_after_bind_sampled: bits & 2 != 0,
+            max_sampled: limit as u32,
+            max_samplers: 0,
+        };
+        let actual = watch.predicate(TABLE_READER, || {
+            crate::gpu::native_frame::bindless::record_table_gate(images, 0, Some(offer), watch)
+                .unwrap()
+        });
+        let expected = bits == 3 && images <= limit;
+        assert_eq!(actual.is_ok(), expected);
+        assert_eq!(
+            actual,
+            crate::gpu::native_frame::bindless::table_gate_of(&offer, images, 0)
+        );
+        Some(expected)
+    });
 
     let mut stale = RangeSet::default();
     stale.add(WORDS, WORDS + 32);
@@ -430,9 +586,34 @@ fn compute_predicates(watch: impl Watch, partitions: &mut Partitions) {
             source.include_backing_with(&mut TableBackings::new(&plan), &plan, 0, watch);
         }
     }
-    // At a fixed independent view, translated reach is a u32 compared
-    // only to remaining bytes: below, equal, above, or absent.
-    partitions.insert("shader_reach_inside_table_view");
+    // A present shader reach is an unsigned bound. The independent V#
+    // only contributes its remaining size after the 5-bit byte residue.
+    let reach_cases = [32, 64, u32::MAX].into_iter().flat_map(|len| {
+        (0..32u8).flat_map(move |residue| {
+            let remaining = u64::from(len) - u64::from(residue);
+            windows(u64::from(u32::MAX), &[remaining, remaining + 1])
+                .into_iter()
+                .map(move |reach| (len, residue, reach))
+        })
+    });
+    partitions.prove(watch, TABLE_REACH, reach_cases, |(len, residue, reach)| {
+        let mut plan = Plan {
+            resources: vec![
+                Resource {
+                    proven_extent: Some(reach as u32),
+                    ..table(vec![Prov::Const(WORDS as u32), Prov::Const(0)])
+                },
+                resource(ResKind::Buffer, vsharp(WORDS, len)),
+            ],
+            ..Default::default()
+        };
+        plan.table_siblings.push((1, BackingReach::End(0)));
+        plan.table_grids.insert(4, residue);
+        plan.table_backings.push((0, 1, 0));
+        let bindings = RecordedBindings::new(&plan);
+        let _ = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ());
+        Some(reach <= u64::from(len) - u64::from(residue))
+    });
 
     let mut plan = Plan {
         resources: vec![
@@ -473,18 +654,28 @@ fn compute_predicates(watch: impl Watch, partitions: &mut Partitions) {
         assert!(compute::table_source(reader, &plan, 0, &bindings, &[], code, &mut ()).is_err());
     }
 
-    // Try both extremes and the neighbors of the maximum legal pointer
-    // bias. Canonical form is proved by GuestReader before the check here.
-    for (base, bias, valid) in [
-        (WORDS, 0, true),
-        (WORDS, u32::MAX, true),
-        (ranges::GUEST_END - 3, 4, false),
-        (ranges::GUEST_END - 64, 0, true),
-        (ranges::GUEST_END - 64, 64, false),
-    ] {
-        let base_aligned = base & !3;
+    // Guest canonical decoding precedes this decision. The resolved base
+    // is below GUEST_END and the bias is a u32. Thus addition has no u64
+    // wrap and the legal bias interval ends at GUEST_END - base - 1.
+    let pointer_cases = [
+        WORDS,
+        ranges::GUEST_END - u64::from(u32::MAX) - 4,
+        ranges::GUEST_END - 64,
+        ranges::GUEST_END - 4,
+    ]
+    .into_iter()
+    .flat_map(|base| {
+        let cut = ranges::GUEST_END - base;
+        windows(u64::from(u32::MAX), &[cut - 1, cut])
+            .into_iter()
+            .map(move |bias| (base, bias))
+    });
+    partitions.prove(watch, BIASED_POINTER, pointer_cases, |(base, bias)| {
         let ptr = Ptr::Pc(0);
-        let words = vec![Prov::PtrLo(ptr.clone(), bias), Prov::PtrHi(ptr, bias)];
+        let words = vec![
+            Prov::PtrLo(ptr.clone(), bias as u32),
+            Prov::PtrHi(ptr, bias as u32),
+        ];
         let mut plan = Plan {
             resources: vec![Resource {
                 proven_extent: Some(32),
@@ -494,112 +685,101 @@ fn compute_predicates(watch: impl Watch, partitions: &mut Partitions) {
         };
         plan.table_grids.insert(4, 0);
         let bindings = RecordedBindings::new(&plan);
-        let outcome =
-            compute::table_source(&guest, &plan, 0, &bindings, &[], base_aligned, &mut ());
-        assert_eq!(
-            outcome.is_ok(),
-            valid,
-            "{base_aligned:#x} + {bias}: {:?}",
-            outcome.err().map(|w| w.verdict)
-        );
-    }
-    partitions.insert("biased_table_base_in_guest_space");
+        let _ = compute::table_source(&guest, &plan, 0, &bindings, &[], base, &mut ());
+        Some(base + bias < ranges::GUEST_END)
+    });
 
-    // Complete rows alone count. The byte-length classes are bounded by
-    // 32 and by 32*(IMAGE_TABLE_MAX + 1); low five bits only round down.
-    let max_bytes = 32 * rdna::translate::IMAGE_TABLE_MAX;
-    for (len, valid) in [
-        (0, false),
-        (31, false),
-        (32, true),
-        (33, true),
-        (max_bytes - 1, true),
-        (max_bytes, true),
-        (max_bytes + 31, true),
-        (max_bytes + 32, false),
-        (u32::MAX, false),
-    ] {
-        let mut plan = Plan {
-            resources: vec![table(vsharp(WORDS, len))],
-            ..Default::default()
-        };
-        plan.table_grids.insert(4, 0);
-        let bindings = RecordedBindings::new(&plan);
-        assert_eq!(
-            compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).is_ok(),
-            valid
-        );
-    }
-    for len in [32, 35, 36, 37] {
-        let mut plan = Plan {
-            resources: vec![table(vsharp(WORDS, len))],
-            ..Default::default()
-        };
-        plan.table_grids.insert(4, 4);
-        let bindings = RecordedBindings::new(&plan);
-        let reached = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).is_ok();
-        assert_eq!(reached, len >= 36);
-    }
-    partitions.extend([
-        "declared_table_view_contains_a_row",
-        "remaining_table_span_contains_a_row",
-        "nonempty_table_fits_selector_capacity",
-    ]);
-
-    // The resolver carries an unsigned dword byte offset. Fixture calls
-    // both sides of the conversion, at depth zero, and the deepest prefix.
-    let chain = crate::gpu::native_frame::resolve::Chain {
-        base: WORDS,
-        ops: vec![],
+    // A V# declaration is checked before applying the residue. The span
+    // is checked after applying it. Floor division by 32 means there is
+    // exactly one capacity boundary at the start of the next whole row.
+    let over = 32 * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1);
+    let length_cases = || {
+        (0..32u8).flat_map(|residue| {
+            let shift = u64::from(residue);
+            windows(u64::from(u32::MAX), &[32, shift + 32, shift + over])
+                .into_iter()
+                .map(move |len| (residue, len))
+        })
     };
-    for off in [
-        0,
-        u64::from(u32::MAX) - 1,
-        u64::from(u32::MAX),
-        u64::from(u32::MAX) + 1,
-        u64::MAX,
-    ] {
-        assert_eq!(
-            compute::table_chain_word(&chain, off, watch).is_ok(),
-            u32::try_from(off).is_ok()
-        );
-    }
-    partitions.insert("table_chain_offset_fits_dword");
-
-    // A u32 add overflows exactly above MAX - residue. Bias classes are
-    // exercised under the same backing fold (residue 0 also has no fail).
-    for residue in [0, 1, 4, 31] {
-        for bias in [
-            0,
-            u32::MAX - residue,
-            (u32::MAX - residue).saturating_add(1),
-            u32::MAX,
-        ] {
+    for decision in [DECLARED_ROW, REMAINING_ROW, TABLE_CAPACITY] {
+        partitions.prove(watch, decision, length_cases(), |(residue, len)| {
             let mut plan = Plan {
-                resources: vec![
-                    Resource {
-                        proven_extent: Some(32),
-                        ..table(vec![Prov::Const(WORDS as u32), Prov::Const(0)])
-                    },
-                    resource(ResKind::Buffer, vsharp(WORDS, 96)),
-                ],
+                resources: vec![table(vsharp(WORDS, len as u32))],
                 ..Default::default()
             };
-            plan.table_grids.insert(4, residue as u8);
-            plan.table_siblings.push((1, BackingReach::End(0)));
-            plan.table_backings.push((0, 1, bias));
+            plan.table_grids.insert(4, residue);
             let bindings = RecordedBindings::new(&plan);
-            let source =
-                compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
-            source.include_backing_with(&mut TableBackings::new(&plan), &plan, 0, watch);
-        }
+            let actual = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ());
+            let left = len.saturating_sub(u64::from(residue));
+            assert_eq!(actual.is_ok(), (32..over).contains(&left));
+            match decision {
+                DECLARED_ROW => Some(len >= 32),
+                REMAINING_ROW => (len >= 32).then_some(left >= 32),
+                TABLE_CAPACITY => (left >= 32).then_some(left < over),
+                _ => unreachable!(),
+            }
+        });
     }
-    partitions.insert("table_backing_bias_checked_add");
+
+    // Once there is room for one more dereference, only the unsigned
+    // dword conversion affects the offset decision.
+    let depth_cases = [
+        0,
+        rdna::kernels::RESOLVE_MAX_OPS - 1,
+        rdna::kernels::RESOLVE_MAX_OPS,
+    ]
+    .into_iter()
+    .flat_map(|depth| {
+        windows(u64::MAX, &[u64::from(u32::MAX), 1 << 32])
+            .into_iter()
+            .map(move |off| (depth, off))
+    });
+    partitions.prove(watch, CHAIN_OFFSET, depth_cases, |(depth, off)| {
+        use crate::gpu::native_frame::resolve::{Chain, Op};
+        let chain = Chain {
+            base: WORDS,
+            ops: vec![Op::Deref32(0); depth],
+        };
+        let has_room = depth < rdna::kernels::RESOLVE_MAX_OPS;
+        let offset_fits = off < 1 << 32;
+        assert_eq!(
+            compute::table_chain_word(&chain, off, watch).is_ok(),
+            has_room && offset_fits
+        );
+        has_room.then_some(offset_fits)
+    });
+
+    // The analysed byte residue has 32 possible values. The sibling
+    // bias passes through u32::MAX - residue, inclusive, for each one.
+    let bias_cases = (0..32u32).flat_map(|residue| {
+        windows(u64::from(u32::MAX), &[u64::from(u32::MAX - residue) + 1])
+            .into_iter()
+            .map(move |bias| (residue, bias))
+    });
+    partitions.prove(watch, BACKING_BIAS, bias_cases, |(residue, bias)| {
+        let mut plan = Plan {
+            resources: vec![
+                Resource {
+                    proven_extent: Some(32),
+                    ..table(vec![Prov::Const(WORDS as u32), Prov::Const(0)])
+                },
+                resource(ResKind::Buffer, vsharp(WORDS, 96)),
+            ],
+            ..Default::default()
+        };
+        plan.table_grids.insert(4, residue as u8);
+        plan.table_siblings.push((1, BackingReach::End(0)));
+        plan.table_backings.push((0, 1, bias as u32));
+        let bindings = RecordedBindings::new(&plan);
+        let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
+        source.include_backing_with(&mut TableBackings::new(&plan), &plan, 0, watch);
+        Some(bias + u64::from(residue) <= u64::from(u32::MAX))
+    });
     row_domains(watch, partitions);
     swizzled_extent(watch, partitions);
 }
 
-fn row_domains(watch: impl Watch, partitions: &mut Partitions) {
+fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     let stale = RangeSet::default();
     let d2 = ResSpec::Image {
         dim: ImageDim::D2,
@@ -633,9 +813,11 @@ fn row_domains(watch: impl Watch, partitions: &mut Partitions) {
         plan.table_grids.insert(4, 0);
         let bindings = RecordedBindings::new(&plan);
         let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
+        watch.probe_row.set(Some(n - 1));
         let result = compute::read_table_with_offer(&guest, source, false, Some(spec), || {
             Some(test_offer(n as u32))
         });
+        watch.probe_row.set(None);
         let Ok(TableRead::Cpu(rows, gaps)) = result else {
             panic!("complete CPU table row")
         };
@@ -643,81 +825,165 @@ fn row_domains(watch: impl Watch, partitions: &mut Partitions) {
         rows.last().unwrap().is_some()
     };
 
-    // ISA Table 45 FORMAT uses nine bits. Traverse every encoding with
-    // the same Vulkan report. A row with known 2D shape and nonzero base
-    // then has a candidate exactly when the real format map supplies it.
-    for format in 0..512 {
-        let available = matches!(vkformat::what_if_resolve(format as u16), Ok(Some(_)));
+    // ISA Table 45 gives all nine FORMAT bits. The descriptor does not
+    // encode an offer. For each encoding the row must follow the native
+    // format resolver under the very same immutable device facts.
+    let format_cases = [false, true]
+        .into_iter()
+        .flat_map(|extensions| (0..512u32).map(move |format| (extensions, format)));
+    partitions.prove(watch, ROW_FORMAT, format_cases, |(extensions, format)| {
+        // The no-report unit-test resolver offers every feature. The
+        // explicit empty feature map drives the extension refusals.
+        if format == 0 {
+            vkformat::made_up_device((!extensions).then(|| (true, Default::default())));
+        }
+        let available = vkformat::resolve(format as u16).is_ok();
         assert_eq!(
             check(row(format, 9, 1), None, d2),
             available,
             "format {format}"
         );
-    }
-    // TYPE uses four bits. Only the cube encoding distinguishes depth
-    // <= 6 from > 6. With a first row, matching its resolved dimension
-    // decides the result and a mismatch does not reorder the table.
-    for ty in 0..16 {
-        for depth in [1, 6, 7, 8192] {
-            let dim = ImageDim::from_type(ty, depth);
-            assert_eq!(check(row(56, ty, depth), None, d2), dim.is_some());
-            assert_eq!(
-                check(row(56, ty, depth), Some(row(56, 9, 1)), d2),
-                dim == Some(ImageDim::D2)
-            );
-        }
-    }
-    // The store's type and component class are independent. Supplying
-    // the same known T# to each request drives the real spec guard.
-    for class in [
-        NumClass::Float,
-        NumClass::Sint,
-        NumClass::Uint,
-        NumClass::Any,
-    ] {
-        for depth in [false, true] {
-            for dim in [
-                ImageDim::D1,
-                ImageDim::D2,
-                ImageDim::D3,
-                ImageDim::Cube,
-                ImageDim::D1Array,
-                ImageDim::D2Array,
-                ImageDim::D2Msaa,
-                ImageDim::D2MsaaArray,
-                ImageDim::CubeArray,
-                ImageDim::D3OrD2,
-            ] {
-                assert!(check(
-                    row(56, 9, 1),
-                    None,
-                    ResSpec::Image { dim, class, depth }
-                ));
-            }
-        }
-    }
-    for spec in [
-        ResSpec::Global,
-        ResSpec::Sampler,
-        ResSpec::Buffer {
-            format: 0,
-            dst_sel: 0,
-        },
-    ] {
-        assert!(check(row(56, 9, 1), None, spec));
-    }
-    let cube_array = ResSpec::Image {
-        dim: ImageDim::CubeArray,
-        class: NumClass::Float,
-        depth: false,
+        Some(available)
+    });
+
+    // These are every TYPE class and both cube layer-count classes
+    // (ISA Table 45). Carry each possible first usable dimension as well
+    // as absence into the actual row traversal.
+    let dimension = |ty, depth| match ty {
+        8 => Some(ImageDim::D1),
+        9 => Some(ImageDim::D2),
+        10 => Some(ImageDim::D3),
+        11 if depth <= 6 => Some(ImageDim::Cube),
+        11 => Some(ImageDim::CubeArray),
+        12 => Some(ImageDim::D1Array),
+        13 => Some(ImageDim::D2Array),
+        14 => Some(ImageDim::D2Msaa),
+        15 => Some(ImageDim::D2MsaaArray),
+        _ => None,
     };
-    assert!(check(row(56, 11, 6), None, cube_array));
-    assert!(check(row(56, 11, 7), None, cube_array));
-    partitions.extend([
-        "table_format_resolves_under_device_offer",
-        "table_row_dimension_matches_first_usable_row",
-        "table_row_matches_stored_image_spec",
-    ]);
+    let first_rows = [
+        None,
+        Some((8, 1)),
+        Some((9, 1)),
+        Some((10, 1)),
+        Some((11, 6)),
+        Some((11, 7)),
+        Some((12, 1)),
+        Some((13, 1)),
+        Some((14, 1)),
+        Some((15, 1)),
+    ];
+    let row_forms = || (0..16u32).flat_map(|ty| [1, 6, 7, 8192].map(|depth| (ty, depth)));
+    let dimension_cases =
+        row_forms().flat_map(|(ty, depth)| first_rows.map(|first| (ty, depth, first)));
+    partitions.prove(
+        watch,
+        ROW_DIMENSION,
+        dimension_cases,
+        |(ty, depth, first)| {
+            let dim = dimension(ty, depth);
+            let fits = dim.is_some() && first.is_none_or(|(ty, depth)| dimension(ty, depth) == dim);
+            assert_eq!(
+                check(
+                    row(56, ty, depth),
+                    first.map(|(ty, depth)| row(56, ty, depth)),
+                    d2
+                ),
+                fits
+            );
+            Some(fits)
+        },
+    );
+
+    // The spec guard reads the dimension and number class decoded from the
+    // T#. Use every TYPE/depth class and the complete FORMAT field. The
+    // store's finite image dimensions, classes and depth flags are crossed
+    // with each resulting shape. Non-image specs all fail the kind test.
+    let dimensions = [
+        ImageDim::D1,
+        ImageDim::D2,
+        ImageDim::D3,
+        ImageDim::Cube,
+        ImageDim::D1Array,
+        ImageDim::D2Array,
+        ImageDim::D2Msaa,
+        ImageDim::D2MsaaArray,
+        ImageDim::CubeArray,
+        ImageDim::D3OrD2,
+    ];
+    let specs = dimensions
+        .into_iter()
+        .flat_map(|dim| {
+            [
+                NumClass::Float,
+                NumClass::Sint,
+                NumClass::Uint,
+                NumClass::Any,
+            ]
+            .into_iter()
+            .flat_map(move |class| [false, true].map(|depth| ResSpec::Image { dim, class, depth }))
+        })
+        .chain([
+            ResSpec::Global,
+            ResSpec::Sampler,
+            ResSpec::Buffer {
+                format: 0,
+                dst_sel: 0,
+            },
+        ])
+        .collect::<Vec<_>>();
+    let mut formats_by_class = Vec::new();
+    for raw_format in 0..512u32 {
+        // VkFormat's kind table maps FORMAT to a number class or a named
+        // refusal without reading any other T# field. Group equal results.
+        let class = compute::image_num_class(raw_format as u16);
+        if !formats_by_class.iter().any(|&(seen, _)| seen == class) {
+            formats_by_class.push((class, raw_format));
+        }
+    }
+    let formats = formats_by_class
+        .iter()
+        .map(|&(_, format)| format)
+        .collect::<Vec<_>>();
+    let spec_cases = row_forms().flat_map(|(ty, depth)| {
+        formats
+            .iter()
+            .copied()
+            .flat_map(|format| {
+                specs
+                    .iter()
+                    .copied()
+                    .map(move |want| (ty, depth, format, want))
+            })
+            .collect::<Vec<_>>()
+    });
+    partitions.prove(watch, ROW_SPEC, spec_cases, |(ty, depth, format, want)| {
+        let t = Tsharp::decode(&row(format, ty, depth));
+        let expected = match (
+            dimension(ty, depth),
+            compute::image_num_class(format as u16),
+            want,
+        ) {
+            (Some(have), Ok(kind), ResSpec::Image { dim, class, .. }) => {
+                let shape_fits =
+                    have == dim || (have == ImageDim::Cube && dim == ImageDim::CubeArray);
+                shape_fits && (class == kind || class == NumClass::Any)
+            }
+            _ => false,
+        };
+        let result = watch.predicate(TABLE_READER, || compute::table_entry_spec(&t, want, watch));
+        assert_eq!(result.is_ok(), expected, "{ty} {depth} {format} {want:?}");
+        assert_eq!(result, compute::table_entry_spec(&t, want, ()));
+        Some(expected)
+    });
+
+    // The replay row report traverses the same shared spec branch. The
+    // underlying candidate list keeps the row for the binding consumer.
+    for (want, edge) in [(d2, 0b10), (ResSpec::Sampler, 0b01)] {
+        let (candidate, taken) = watch.sample(ROW_SPEC, || check(row(56, 9, 1), None, want));
+        assert!(candidate);
+        assert_eq!(taken, edge);
+    }
 
     // Dropping one CPU dword refuses that position; all seven siblings
     // still run their reads. When a run-all writer supplied a value, the
@@ -794,106 +1060,221 @@ fn row_domains(watch: impl Watch, partitions: &mut Partitions) {
     );
 }
 
-fn swizzled_extent(watch: impl Watch, partitions: &mut Partitions) {
-    // Reuse the actual V# extent predicate for the Table 37 fields the walk uses.
-    let mut res = resource(ResKind::Buffer, vec![]);
+#[derive(Clone, Copy, Debug)]
+struct Swizzle {
+    swizzled: bool,
+    add_tid: bool,
+    wave64: bool,
+    group: u64,
+    stride: u64,
+    select: u32,
+}
+
+impl Swizzle {
+    fn index(self, index: u32) -> u64 {
+        u64::from(index)
+            + match (self.add_tid, self.wave64) {
+                (false, _) => 0,
+                (true, false) => 31,
+                (true, true) => 63,
+            }
+    }
+
+    // RDNA 2 ISA §8.1.5, Swizzled Buffer Addressing. Lay out a group of
+    // records as stripes of one dword from every record. Compute the
+    // address of the final byte, then advance one byte for the extent.
+    // SGPR offset shifts the address after swizzling.
+    fn end(self, index: u64, bytes: u64, scalar: u64) -> u64 {
+        if !self.swizzled {
+            return scalar + self.stride * index + bytes;
+        }
+        let group_start = (index - index % self.group) * self.stride;
+        let final_byte = (bytes.saturating_sub(1) & !3) | 3;
+        let stripe_start = (final_byte & !3) * self.group;
+        let dword_start = (index % self.group) << 2;
+        scalar + group_start + stripe_start + dword_start + (final_byte & 3) + 1
+    }
+
+    fn expected(
+        self,
+        count: u64,
+        reach: Option<(u32, u32, u32)>,
+    ) -> Result<Option<u64>, &'static str> {
+        use crate::gpu::native_frame::fmtbuf::refusal;
+        if self.swizzled && self.stride % 4 != 0 {
+            return Err(refusal::SWIZZLED_STRIDE);
+        }
+        if !self.swizzled && self.select == 3 {
+            return Err(refusal::ADD_TID_RAW_UNITS);
+        }
+        if count == 0 || (self.select == 0 && self.stride == 0) {
+            return Ok(Some(0));
+        }
+        // Table 35 supplies the index and offset limits. For select 0
+        // a permitted start offset can carry up to 16 bytes of payload.
+        let reach = reach.map(|(index, vector, scalar)| {
+            (self.index(index), u64::from(vector), u64::from(scalar))
+        });
+        match (self.select, reach) {
+            (0, None) => Ok(Some(self.end(count - 1, self.stride - 1 + 16, 0))),
+            (0, Some((index, vector, scalar))) => Ok(Some(self.end(
+                index.min(count - 1),
+                vector.min(self.stride - 1 + 16),
+                scalar,
+            ))),
+            (1, Some((index, vector, scalar))) => {
+                Ok(Some(self.end(index.min(count - 1), vector, scalar)))
+            }
+            (2, Some((index, vector, scalar))) => Ok(Some(self.end(index, vector, scalar))),
+            (1 | 2, None) => Ok(None),
+            (3, Some((index, vector, scalar))) => {
+                let end = self.end(index, vector, scalar);
+                let in_isa_bounds = if self.stride == 0 {
+                    vector + scalar <= count
+                } else {
+                    index < count && vector <= self.stride
+                };
+                // Keep the engine's conservative intersection with the
+                // GFX10 bound documented at fmtbuf::swizzled_bytes.
+                if in_isa_bounds && end <= count {
+                    Ok(Some(end))
+                } else {
+                    Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+                }
+            }
+            (3, None) => Err(refusal::SWIZZLED_BOUNDS_UNDECIDED),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
+    // Table 37: each layout and OOB_SELECT, INDEX_STRIDE and wave form.
+    // STRIDE has a zero case and four residue classes. Positive multiples
+    // of four include a single dword, multiple dwords and the field limit.
+    let mut layouts = Vec::new();
     for wave64 in [false, true] {
-        for oob in 0..4 {
-            for index_stride in 0..4 {
-                let group = 8u32 << index_stride;
-                for stride in [0u32, 1, 2, 3, 4, 8, 16380, 16381, 16382, 16383] {
-                    for (swizzle, add_tid) in [(false, true), (true, false), (true, true)] {
-                        let tid = if add_tid {
-                            if wave64 { 63 } else { 31 }
-                        } else {
-                            0
-                        };
-                        // The positive swizzled stride classes are its four
-                        // residues modulo four. OOB 3's remaining predicates
-                        // are i < records, byte reach <= stride, and physical
-                        // end <= records (stride zero uses v + s <= records).
-                        // Choose cases on both sides and at each threshold.
-                        for (index, voffset, soffset) in [
-                            (0, 1, 0),
-                            (0, 4, 0),
-                            (0, 5, 0),
-                            (group - 1, stride.saturating_sub(1), 0),
-                            (group, stride, 0),
-                            (group + 1, stride + 1, 0),
-                            (0, 1, 8),
-                            (1, 0, 0),
-                            (0, 0, u32::MAX),
-                            (u32::MAX, u32::MAX, u32::MAX),
-                        ] {
-                            let i = u64::from(index) + tid;
-                            let g = u64::from(group);
-                            let b = u64::from(voffset);
-                            let physical = u64::from(soffset)
-                                + (i / g) * u64::from(stride) * g
-                                + (i % g) * 4
-                                + (b.max(1) - 1) / 4 * 4 * g
-                                + 4;
-                            let mut counts = vec![0, 1, 32, u32::MAX];
-                            for threshold in [i + 1, physical, b + u64::from(soffset)] {
-                                for neighbor in
-                                    [threshold.saturating_sub(1), threshold, threshold + 1]
-                                {
-                                    if let Ok(records) = u32::try_from(neighbor) {
-                                        counts.push(records);
-                                    }
-                                }
-                            }
-                            counts.sort_unstable();
-                            counts.dedup();
-                            for records in counts {
-                                let raw = [
-                                    WORDS as u32,
-                                    (u32::from(swizzle) << 31) | (stride << 16),
-                                    records,
-                                    (oob << 28) | (index_stride << 21) | (u32::from(add_tid) << 23),
-                                ];
-                                let v = Vsharp::decode(&raw);
-                                for reach in [None, Some(32)] {
-                                    res.proven_extent = reach;
-                                    res.proven_index = index;
-                                    res.proven_voffset = voffset;
-                                    res.proven_soffset = soffset;
-                                    let observed =
-                                        compute::buffer_range_with(&v, &res, true, wave64, watch);
-                                    let nr = u64::from(records);
-                                    let isa = if stride == 0 {
-                                        b + u64::from(soffset) <= nr
-                                    } else {
-                                        i < nr && b <= u64::from(stride)
-                                    };
-                                    let expected = (!swizzle || stride % 4 == 0)
-                                        && (swizzle || oob != 3)
-                                        && (records == 0
-                                            || oob != 3
-                                            || (reach.is_some() && isa && physical <= nr));
-                                    assert_eq!(
-                                        observed.is_ok(),
-                                        expected,
-                                        "{raw:?} reach {reach:?} {index}/{voffset}/{soffset}"
-                                    );
-                                    assert_eq!(
-                                        observed,
-                                        compute::buffer_range(&v, &res, true, wave64)
-                                    );
-                                }
-                            }
-                        }
+        for select in 0..4 {
+            for index_stride in 0..4u32 {
+                let group = 8 << index_stride;
+                for stride in [0, 1, 2, 3, 4, 8, 16380, 16381, 16382, 16383] {
+                    for (swizzled, add_tid) in [(false, true), (true, false), (true, true)] {
+                        layouts.push((
+                            Swizzle {
+                                swizzled,
+                                add_tid,
+                                wave64,
+                                group,
+                                stride,
+                                select,
+                            },
+                            index_stride,
+                        ));
                     }
                 }
             }
         }
     }
-    let v = Vsharp::decode(&[WORDS as u32, (1 << 31) | (4 << 16), 16, 0]);
-    assert!(compute::buffer_range_with(&v, &res, false, true, watch).is_err());
-    partitions.insert("swizzled_bytes_result");
+
+    // The branch and its returned extent read only:
+    // - the effective index quotient/residue and its clamp at count - 1;
+    // - the vector byte quotient/residue and its select-0 clamp;
+    // - the scalar byte addend and the select-3 comparisons.
+    // The endpoints drive both sides of each group, dword and clamp.
+    // The count windows include both sides of *each* bound for the
+    // selected reach. They also work when a cut falls outside the u32
+    // count domain. Missing reach is a distinct case.
+    let cases = layouts.into_iter().flat_map(|(layout, index_stride)| {
+        let group = layout.group as u32;
+        let stride = layout.stride as u32;
+        let tid = layout.index(0) as u32;
+        let next_group = (tid / group + 1) * group - tid;
+        let mut case_list = Vec::new();
+        for reach in std::iter::once(None).chain(
+            [0, 1, next_group - 1, next_group, next_group + 1, u32::MAX]
+                .into_iter()
+                .flat_map(|index| {
+                    [
+                        0,
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        stride.saturating_sub(1),
+                        stride,
+                        stride + 1,
+                        stride + 14,
+                        stride + 15,
+                        stride + 16,
+                        u32::MAX,
+                    ]
+                    .into_iter()
+                    .flat_map(move |vector| {
+                        [0, 1, u32::MAX].map(|scalar| Some((index, vector, scalar)))
+                    })
+                }),
+        ) {
+            let mut cuts = vec![1, 2, layout.group, layout.group + 1];
+            if let Some((index, vector, scalar)) = reach {
+                let i = layout.index(index);
+                let b = u64::from(vector);
+                let s = u64::from(scalar);
+                let end = layout.end(i, b, s);
+                cuts.extend([i, i + 1, end, end + 1, b + s, b + s + 1]);
+            }
+            for count in windows(u64::from(u32::MAX), &cuts) {
+                case_list.push((layout, index_stride, count, reach));
+            }
+        }
+        case_list
+    });
+
+    let mut res = resource(ResKind::Buffer, vec![]);
+    partitions.prove(
+        watch,
+        BYTE_EXTENT,
+        cases,
+        |(layout, index_stride, count, reach)| {
+            let raw = [
+                WORDS as u32,
+                (u32::from(layout.swizzled) << 31) | ((layout.stride as u32) << 16),
+                count as u32,
+                (layout.select << 28) | (index_stride << 21) | (u32::from(layout.add_tid) << 23),
+            ];
+            let v = Vsharp::decode(&raw);
+            res.proven_extent = reach.map(|_| 32);
+            (res.proven_index, res.proven_voffset, res.proven_soffset) = reach.unwrap_or_default();
+            let actual = compute::buffer_range_with(&v, &res, true, layout.wave64, watch);
+            let expected = layout.expected(count, reach);
+            assert_eq!(actual, expected, "{raw:?} {layout:?} reach {reach:?}");
+            Some(expected.is_ok())
+        },
+    );
+
+    // A four-dword record in group 1, lane 2, second stripe, plus
+    // eight scalar bytes ends at 128 + 8 + 32 + 4 + 8 = 180.
+    let layout = Swizzle {
+        swizzled: true,
+        add_tid: false,
+        wave64: false,
+        group: 8,
+        stride: 16,
+        select: 2,
+    };
+    assert_eq!(layout.end(10, 8, 8), 180);
+    let v = Vsharp::decode(&[WORDS as u32, (1 << 31) | (16 << 16), 16, 2 << 28]);
+    res.proven_extent = Some(32);
+    (res.proven_index, res.proven_voffset, res.proven_soffset) = (10, 8, 8);
+    assert_eq!(compute::buffer_range(&v, &res, true, false), Ok(Some(180)));
+    assert_eq!(
+        compute::buffer_range_with(&v, &res, false, true, watch),
+        Err(crate::gpu::native_frame::fmtbuf::refusal::SWIZZLED_ADDRESSING)
+    );
 }
 
-fn survey_predicates(capture: &Capture<'_>, partitions: &mut Partitions) {
+fn survey_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
+    let capture = watch.capture;
     with_table_witness_dispatch(|compute, cx, dispatch, regs, program| {
         compute.binding_ranges_for_dispatch(&AT, dispatch, program, regs, cx, capture);
         let wrong_program = program ^ 1;
@@ -944,23 +1325,24 @@ fn survey_predicates(capture: &Capture<'_>, partitions: &mut Partitions) {
                 .is_err()
         );
 
-        // These checks compare length to one reported device limit or to
-        // the shader's u32 length. Zero takes the separate null route.
-        for (storage, limit) in [(false, u64::from(u32::MAX)), (true, 1 << 28)] {
-            for len in [1, limit - 1, limit, limit + 1] {
-                let expected = len <= limit;
-                assert_eq!(
-                    compute
-                        .place_with(&arena, range(0, len), storage, capture)
-                        .is_ok(),
-                    expected
-                );
-            }
+        // At this decision lengths are nonzero and the only scalar
+        // input to each comparison is the corresponding fixed limit.
+        // VUID-VkDescriptorBufferInfo-range-00342 and
+        // VUID-VkWriteDescriptorSet-descriptorType-00333 apply to storage.
+        for (decision, storage, limit) in [
+            (SHADER_LENGTH, false, u64::from(u32::MAX)),
+            (STORAGE_LENGTH, true, 1 << 28),
+        ] {
+            let lengths = windows(ranges::GUEST_END, &[1, limit, limit + 1]);
+            partitions.prove(watch, decision, lengths, |len| {
+                let result = compute.place_with(&arena, range(0, len), storage, watch);
+                let fits = len <= limit;
+                if len != 0 {
+                    assert_eq!(result.is_ok(), fits);
+                }
+                (len != 0).then_some(fits)
+            });
         }
-        partitions.extend([
-            "nonempty_storage_range_fits_device_limit",
-            "nonempty_buffer_length_fits_shader_dword",
-        ]);
 
         let mut plan = Plan {
             resources: vec![
@@ -972,6 +1354,14 @@ fn survey_predicates(capture: &Capture<'_>, partitions: &mut Partitions) {
                 resource(ResKind::Buffer, vsharp(WORDS, 32)),
                 resource(ResKind::Buffer, vsharp(WORDS, 32)),
                 resource(ResKind::Buffer, vsharp(WORDS, 32)),
+                resource(ResKind::Image, vec![Prov::Unknown; 8]),
+                resource(
+                    ResKind::Image,
+                    [1, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]
+                        .into_iter()
+                        .map(Prov::Const)
+                        .collect(),
+                ),
             ],
             ..Default::default()
         };
@@ -1020,9 +1410,83 @@ fn survey_predicates(capture: &Capture<'_>, partitions: &mut Partitions) {
             capture,
         );
 
-        // Buffer spec is selected by the analysed formatted bit. Each
-        // result is tested against both buffer forms and another kind.
-        partitions.insert("dispatch_buffer_spec_matches_stored_slot");
+        // The analysed bit selects either the raw or the native-format
+        // stored buffer spec. An arbitrary different FORMAT, DST_SEL
+        // or resource kind is a third equivalence class for equality.
+        let native = rdna::translate::FORMAT_NATIVE;
+        let spec_cases = [false, true].into_iter().flat_map(|formatted| {
+            [
+                ResSpec::Buffer {
+                    format: 0,
+                    dst_sel: 0,
+                },
+                ResSpec::Buffer {
+                    format: native,
+                    dst_sel: 0,
+                },
+                ResSpec::Buffer {
+                    format: 0,
+                    dst_sel: 1,
+                },
+                ResSpec::Buffer {
+                    format: native,
+                    dst_sel: 1,
+                },
+                ResSpec::Buffer {
+                    format: 1,
+                    dst_sel: 0,
+                },
+                ResSpec::Buffer {
+                    format: 1,
+                    dst_sel: 1,
+                },
+                ResSpec::Global,
+                ResSpec::Sampler,
+                ResSpec::Image {
+                    dim: ImageDim::D2,
+                    class: NumClass::Float,
+                    depth: false,
+                },
+            ]
+            .map(|spec| (formatted, spec))
+        });
+        partitions.prove(watch, BUFFER_SPEC, spec_cases, |(formatted, spec)| {
+            let mut res = resource(ResKind::Buffer, vsharp(WORDS, 32));
+            res.formatted = formatted;
+            let plan = Plan {
+                resources: vec![res],
+                ..Default::default()
+            };
+            let slots = compute::ComputeSlots {
+                res: vec![ResSlot { spec, ..slot(0, 0) }],
+                sgpr: 0,
+                watchdog: None,
+                bindings: 2,
+            };
+            compute.survey_resources::<true>(
+                &AT,
+                regs,
+                cx,
+                &plan,
+                &[],
+                &[],
+                Some(&slots),
+                &Ok(FormatPlan::default()),
+                0,
+                0,
+                Some(false),
+                true,
+                &mut Vec::new(),
+                Some(&mut Evidence::default()),
+                watch,
+            );
+            Some(
+                spec == ResSpec::Buffer {
+                    format: if formatted { native } else { 0 },
+                    dst_sel: 0,
+                },
+            )
+        });
 
         let source = WORDS + 128;
         let mut run_all_arena = Memory::new();
@@ -1138,11 +1602,30 @@ fn survey_predicates(capture: &Capture<'_>, partitions: &mut Partitions) {
 struct DecisionWatch<'a, 's> {
     capture: &'a Capture<'s>,
     producer: Cell<Option<&'static str>>,
+    probe: Cell<Option<Decision>>,
+    probe_edges: Cell<u8>,
+    probe_row: Cell<Option<u64>>,
+    row: Cell<Option<u64>>,
     seen: RefCell<BTreeSet<(&'static str, R, u8, &'static str, bool)>>,
+}
+
+impl DecisionWatch<'_, '_> {
+    fn sample<T>(&self, decision: Decision, exercise: impl FnOnce() -> T) -> (T, u8) {
+        assert!(self.probe.replace(Some(decision)).is_none());
+        self.probe_edges.set(0);
+        let expected = exercise();
+        self.probe.set(None);
+        (expected, self.probe_edges.get())
+    }
 }
 
 impl Watch for &DecisionWatch<'_, '_> {
     const ENABLED: bool = true;
+
+    fn row(self, row: u64) {
+        self.row.set(Some(row));
+        self.capture.row(row);
+    }
 
     fn predicate<T>(self, producer: &'static str, f: impl FnOnce() -> T) -> T {
         let previous = self.producer.replace(Some(producer));
@@ -1168,13 +1651,24 @@ impl Watch for &DecisionWatch<'_, '_> {
     ) {
         match outcome {
             Outcome::Selector { taken, route } if reason == Some("decisive_table_visit") => {
-                if let Some(producer) = self.producer.get()
-                    && self
+                if let Some(producer) = self.producer.get() {
+                    if part == 0
+                        && self.probe.get() == Some(Decision::new(producer, rule, route))
+                        && self
+                            .probe_row
+                            .get()
+                            .is_none_or(|row| Some(row) == self.row.get())
+                    {
+                        self.probe_edges
+                            .set(self.probe_edges.get() | (1 << u8::from(taken)));
+                    }
+                    if self
                         .seen
                         .borrow_mut()
                         .insert((producer, rule, part, route, taken))
-                {
-                    self.capture.record(rule, part, outcome, value, reason);
+                    {
+                        self.capture.record(rule, part, outcome, value, reason);
+                    }
                 }
             }
             Outcome::TaintedWord(_) => self.capture.record(rule, part, outcome, value, reason),
@@ -1211,41 +1705,99 @@ fn demonstrated(
     id: &str,
     mode: &str,
 ) -> bool {
-    let parts = if id == "table.read.word" {
-        8
-    } else if id == "guest.vsharp.word" {
-        4
-    } else {
-        1
+    use selector::{INDEX_DECISION, SLOT_DECISION};
+    let proven: &[Decision] = match (owner, id) {
+        (_, "guest.pointer.address_form") => &[POINTER_FORM],
+        (_, "guest.pointer.slot_aligned") => &[SLOT_ALIGNMENT],
+        (_, "guest.pointer.slot_fits") => &[SLOT_FITS],
+        (_, "descriptor.vsharp.scalar_linear") => &[SCALAR_LAYOUT],
+        (_, "descriptor.vsharp.byte_extent") => &[BYTE_EXTENT],
+        (_, "table.source.pointer") => &[BIASED_POINTER],
+        (_, "table.source.nonempty") => &[DECLARED_ROW, REMAINING_ROW],
+        (_, "table.source.inside_binding") => &[TABLE_REACH],
+        (_, "table.source.capacity") => &[TABLE_CAPACITY],
+        (_, "table.read.offer") => &[TABLE_OFFER],
+        (_, "table.read.chain_offset") => &[CHAIN_OFFSET],
+        (_, "table.read.row_dimension") => &[ROW_DIMENSION],
+        (_, "table.read.selected_slot") => &[SLOT_DECISION],
+        (_, "table.read.row_format") => &[ROW_FORMAT],
+        (_, "table.read.row_spec") => &[ROW_SPEC],
+        (_, "table.select.index_domain") => &[INDEX_DECISION],
+        (_, "table.backing.residue_bias") => &[BACKING_BIAS],
+        (_, "binding.resource.spec") => &[BUFFER_SPEC],
+        (_, "binding.resource.storage_length") => &[STORAGE_LENGTH],
+        (_, "binding.resource.shader_length") => &[SHADER_LENGTH],
+        _ => &[],
     };
-    if id == "table.source.nonempty" {
-        // The unshifted declaration and the remaining view can each
-        // refuse before the table is read. Both need independent edges.
-        return [
-            "declared_table_view_contains_a_row",
-            "remaining_table_span_contains_a_row",
-        ]
-        .into_iter()
-        .all(|branch| {
-            partitions.contains(branch)
-                && observed
-                    .iter()
-                    .any(|(&(producer, rule, decision, part), &edges)| {
-                        producer == owner
-                            && rule == id
-                            && decision == branch
-                            && part == 0
-                            && edges == (true, true)
-                    })
-        });
+    let has_edges = |branch, parts| {
+        (0..parts).all(|part| observed.get(&(owner, id, branch, part)) == Some(&(true, true)))
+    };
+    if mode == "V" {
+        return !proven.is_empty()
+            && proven.iter().all(|decision| {
+                decision.owner == owner
+                    && decision.rule.metadata().0 == id
+                    && partitions
+                        .0
+                        .get(decision)
+                        .is_some_and(|&(count, edges)| count > 1 && edges == 0b11)
+                    && has_edges(decision.branch, 1)
+            });
     }
-    observed.iter().any(|(&(producer, rule, branch, _), _)| {
-        owner == producer
-            && id == rule
-            && (mode != "V" || partitions.contains(branch))
-            && (0..parts)
-                .all(|part| observed.get(&(producer, rule, branch, part)) == Some(&(true, true)))
-    })
+
+    // Each catalogue row names its production decision. Matching arbitrary
+    // pass/fail markers under the producer cannot satisfy the row.
+    let (branch, parts) = match (owner, id) {
+        (_, "guest.word.writer") => ("ordered_read_has_no_unrun_writer", 1),
+        ("guest.rs::GuestReader::word_src", "guest.word.device") => {
+            ("table_word_uses_device_chain", 1)
+        }
+        (_, "guest.word.device") => ("ordered_read_uses_device_forwarding", 1),
+        (_, "guest.word.forward_depth") => ("guest_forwarding_has_depth_budget", 1),
+        (_, "guest.word.forward_source") => ("guest_forwarding_has_current_source", 1),
+        (_, "guest.word.save_contents") => ("guest_read_requires_saved_page_version", 1),
+        (_, "guest.word.contents_proved") => ("holed_word_has_proven_versioned_contents", 1),
+        (_, "guest.word.save_version") => ("ordered_read_found_saved_page_version", 1),
+        (_, "guest.word.arena_read") => ("arena_reads_current_guest_word", 1),
+        (_, "guest.word.value") => ("ordered_guest_read_supplied_word", 1),
+        (_, "guest.pointer.low_word") => ("pointer_user_low_word_available", 1),
+        ("guest.rs::GuestReader::ptr_addr", "guest.pointer.high_word") => {
+            ("guest_pointer_address_has_user_high_word", 1)
+        }
+        (_, "guest.pointer.high_word") => ("pointer_user_high_word_available", 1),
+        (_, "guest.pointer.pair_form") => ("pointer_pair_resolves", 1),
+        ("guest.rs::GuestReader::pointer_in_binding", "guest.pointer.device") => {
+            ("validated_pointer_slot_uses_device_chain", 1)
+        }
+        (_, "guest.pointer.device") => ("memory_pointer_uses_device_chain", 1),
+        (_, "guest.provenance.word") => ("word_provenance_supplied_value", 1),
+        (_, "guest.provenance.address") => ("memory_provenance_resolves", 1),
+        (_, "guest.vsharp.word") => ("descriptor_provenance_supplied_word", 4),
+        (_, "guest.vsharp.no_substitution") => ("vsharp_has_no_substituted_word", 1),
+        (_, "descriptor.vsharp.swizzled_addressed") => ("swizzled_buffer_has_device_address", 1),
+        (_, "table.source.form") => ("table_source_selects_pointer_or_vsharp", 1),
+        (_, "table.source.written") => ("table_source_is_read_only", 1),
+        (_, "table.source.no_substitution") => ("table_source_uses_authoritative_words", 1),
+        (_, "table.source.extent") => ("table_source_has_finite_extent", 1),
+        (_, "table.source.grid") => ("table_source_has_analysed_grid", 1),
+        (TABLE_SOURCE, "table.source.proof") => ("table_source_proof_result", 1),
+        (_, "table.source.proof") => ("dispatch_table_source_allows_row_traversal", 1),
+        (_, "table.read.device") => ("table_read_uses_device_resolver", 1),
+        (_, "table.read.chain_depth") => ("table_chain_has_room_for_dereference", 1),
+        (_, "table.read.word") => ("table_guest_read_supplied_word", 8),
+        (_, "table.read.row") => ("cpu_table_row_has_all_words", 1),
+        (_, "table.read.row_usable") => ("table_row_is_usable_candidate", 1),
+        (_, "table.backing.declared_view") => ("table_backing_has_declaration", 1),
+        (_, "binding.plan") => ("dispatch_program_plan_resolves", 1),
+        (_, "binding.resource.slot") => ("dispatch_resource_has_stored_slot", 1),
+        (_, "binding.resource.word") => ("dispatch_provenance_supplied_word", 8),
+        (_, "binding.resource.placement") => ("arena_places_proved_guest_range", 1),
+        (_, "binding.resource.null") => ("empty_resource_has_valid_storage_route", 1),
+        (_, "binding.sgpr.device") => ("known_sgpr_span_requires_device_load", 1),
+        (_, "binding.texel.route") => ("formatted_buffer_binding_route_available", 1),
+        _ => return false,
+    };
+    has_edges(branch, parts)
 }
 
 pub(super) fn audit() {
@@ -1275,17 +1827,34 @@ pub(super) fn audit() {
             None,
             None,
         );
-        compute::decisive_table_visit(&capture, R::GuestWriter, 0, "fake_pass", true, None);
-        compute::decisive_table_visit(&capture, R::GuestWriter, 0, "fake_fail", false, None);
+        compute::decisive_table_visit(
+            &capture,
+            R::GuestWriter,
+            0,
+            "ordered_read_has_no_unrun_writer",
+            true,
+            None,
+        );
+        for passed in [true, false] {
+            compute::decisive_table_visit(
+                &capture,
+                R::GuestWriter,
+                0,
+                "wrong_writer_decision",
+                passed,
+                None,
+            );
+        }
     });
     capture.predicate("compute.rs::buffer_range", || {
-        // Even matching pass/fail edges cannot prove a V row's domain.
+        // Even the registered branch with matching pass/fail edges
+        // cannot prove a V row's domain.
         for passed in [true, false] {
             compute::decisive_table_visit(
                 &capture,
                 R::BufferRange,
                 0,
-                "unproved_split",
+                BYTE_EXTENT.branch,
                 passed,
                 None,
             );
@@ -1315,7 +1884,7 @@ pub(super) fn audit() {
         );
     });
     let edges = observations(&scope);
-    let no_domains = Partitions::new();
+    let no_domains = Partitions::default();
     assert!(!demonstrated(
         &edges,
         &no_domains,
@@ -1338,17 +1907,24 @@ pub(super) fn audit() {
         "V"
     ));
 
+    assert_eq!(windows(9, &[3, 4, 4, 10]), [0, 2, 3, 4, 9]);
+    assert_eq!(windows(u64::MAX, &[u64::MAX]), [0, u64::MAX - 1, u64::MAX]);
+
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 11);
     let decision_watch = DecisionWatch {
         capture: &capture,
         producer: Cell::default(),
+        probe: Cell::default(),
+        probe_edges: Cell::default(),
+        probe_row: Cell::default(),
+        row: Cell::default(),
         seen: RefCell::default(),
     };
-    let mut partitions = Partitions::new();
+    let mut partitions = Partitions::default();
     guest_predicates(&decision_watch, &mut partitions);
     compute_predicates(&decision_watch, &mut partitions);
-    survey_predicates(&capture, &mut partitions);
+    survey_predicates(&decision_watch, &mut partitions);
     selector::exercise(&decision_watch, &mut partitions);
     assert!(scope.checks[&AT].iter().any(|check| {
         matches!(check.rule, super::Rule::Range(R::TableWord))

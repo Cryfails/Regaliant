@@ -2,7 +2,7 @@
 //! The fixture injects the byte offset where the translated scalar T# load
 //! writes it. It stops at the image array index, before descriptor access.
 
-use super::{Partitions, Watch};
+use super::{Decision, DecisionWatch, Partitions, Watch, windows};
 use crate::gpu::native_frame::bindless::TableLayout;
 use crate::gpu::native_frame::compute::decisive_table_visit;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule as R;
@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 const INDEX: &str = "translated_table_index_inside_bound_count";
 const SLOT: &str = "translated_table_selected_slot_nonzero";
 const OWNER: &str = "compute.rs::read_table";
+pub(super) const INDEX_DECISION: Decision = Decision::new(OWNER, R::TableRowIndex, INDEX);
+pub(super) const SLOT_DECISION: Decision = Decision::new(OWNER, R::TableSelection, SLOT);
 const BLOCK_ADDRESS: u64 = 1 << 32;
 
 fn translate_selector() -> (Plan, usize, Module) {
@@ -219,55 +221,70 @@ impl<'a> Selector<'a> {
     }
 }
 
-pub(super) fn exercise(watch: impl Watch, partitions: &mut Partitions) {
+pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     let (plan, table, code) = translate_selector();
     let program = Selector::of(&code);
     let layout = TableLayout::of(&plan, &[], table);
-    let fixed = tr::IMAGE_TABLE_LEN;
-    let max = tr::IMAGE_TABLE_MAX;
+    let fixed = u64::from(tr::IMAGE_TABLE_LEN);
+    let max = u64::from(tr::IMAGE_TABLE_MAX);
+    let max_index = u64::from(u32::MAX >> 5);
 
-    // The emitted shift drops the five low bits, so offsets partition into
-    // every residue and the ranges [0, fixed), [fixed, count), [count, 2^27).
-    // The first two classes use distinct storage, then test the full-width
-    // loaded value against zero. Outside count has no selected row, even
-    // when the clamped load from row zero returns a nonzero word.
-    for count in [0, 1, fixed - 1, fixed, fixed + 1, fixed + 2, max] {
-        let mut data =
-            vec![0u32; (tr::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4)];
-        let extent = layout.reserve(&mut data, count as usize);
-        let rows = layout.entries(extent);
-        for index in [
-            0,
-            1,
-            fixed - 1,
-            fixed,
-            fixed + 1,
-            count.saturating_sub(1),
-            count,
-            count + 1,
-            u32::MAX >> 5,
-        ] {
-            for residue in 0..32 {
-                let byte = index * 32 + residue;
-                for bound in [0, 1 + index, u32::MAX] {
-                    data[rows.at(0)] = 37;
-                    if index < count {
-                        data[rows.at(index as usize)] = bound;
-                    }
-                    let slot =
-                        watch.predicate(OWNER, || program.value(program.slot, byte, &data, watch));
-                    let in_range = program.value(program.in_range, byte, &data, ()) != 0;
-                    let taken = program.value(program.selected, byte, &data, ()) != 0;
-                    assert_eq!(in_range, index < count, "{count} {byte}");
-                    assert_eq!(taken, index < count && bound != 0, "{count} {byte} {bound}");
-                    assert_eq!(
-                        slot,
-                        if taken { u64::from(bound) } else { 0 },
-                        "{count} {byte} {bound}"
+    // Count's storage split is the fixed prefix versus the overflow
+    // tail. For each count, the emitted index comparison reads the
+    // unsigned quotient and the load route also tests the prefix limit.
+    // All low-bit residues, both storage intervals, the out-of-range
+    // interval, and the zero/nonzero classes of the full slot are tested.
+    let cases = || {
+        windows(max, &[1, fixed, fixed + 1])
+            .into_iter()
+            .flat_map(|count| {
+                windows(max_index, &[1, fixed, count, count + 1])
+                    .into_iter()
+                    .flat_map(move |index| {
+                        (0..32).flat_map(move |residue| {
+                            [0, 1 + index, u64::from(u32::MAX)]
+                                .map(|bound| (count, index, residue, bound))
+                        })
+                    })
+            })
+    };
+    for decision in [INDEX_DECISION, SLOT_DECISION] {
+        let mut data = Vec::new();
+        let mut table_data = None;
+        partitions.prove(
+            watch,
+            decision,
+            cases(),
+            |(count, index, residue, bound)| {
+                if !table_data.is_some_and(|(previous, _)| previous == count) {
+                    data.resize(
+                        (tr::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4),
+                        0,
                     );
+                    let extent = layout.reserve(&mut data, count as usize);
+                    table_data = Some((count, layout.entries(extent)));
                 }
-            }
-        }
+                let (_, rows) = table_data.unwrap();
+                let byte = (index * 32 + residue) as u32;
+                data[rows.at(0)] = 37;
+                if index < count {
+                    data[rows.at(index as usize)] = bound as u32;
+                }
+                let slot =
+                    watch.predicate(OWNER, || program.value(program.slot, byte, &data, watch));
+                let in_range = index < count;
+                let taken = in_range && bound != 0;
+                assert_eq!(
+                    slot,
+                    if taken { bound } else { 0 },
+                    "{count} {byte} {bound}"
+                );
+                Some(if decision == INDEX_DECISION {
+                    in_range
+                } else {
+                    taken
+                })
+            },
+        );
     }
-    partitions.extend([INDEX, SLOT]);
 }

@@ -859,13 +859,24 @@ pub fn table_sizes(sampled_budget: u64, storage_budget: u64) -> Vec<u32> {
 /// binding the array with update after bind needs `descriptorBindingSampledImageUpdateAfterBind`, which covers samplers too; a set
 /// holds at most `maxDescriptorSetUpdateAfterBind*` descriptors of a type). The first refusal by name.
 pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &'static str> {
-    if !f.nonuniform_sampled || !f.update_after_bind_sampled {
-        return Err(NONUNIFORM_MISSING);
-    }
-    if images > u64::from(f.max_sampled) || samplers > u64::from(f.max_samplers) {
-        return Err(TABLE_OVER_LIMIT);
-    }
-    Ok(())
+    table_gate_of_with(f, images, samplers, ())
+}
+
+#[inline]
+fn table_gate_of_with(
+    f: &TableFacts, images: u64, samplers: u64,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Result<(), &'static str> {
+    use super::issue::allwhy::what_if::wifrange::RangeRule as R;
+    let result = if !f.nonuniform_sampled || !f.update_after_bind_sampled {
+        Err(NONUNIFORM_MISSING)
+    } else if images > u64::from(f.max_sampled) || samplers > u64::from(f.max_samplers) {
+        Err(TABLE_OVER_LIMIT)
+    } else {
+        Ok(())
+    };
+    super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
+    result
 }
 
 /// The device's facts for `table_gate_of`, read once.
@@ -914,9 +925,8 @@ pub(super) fn record_table_gate(
     watch.exact(R::TableUpdate, offer.update_after_bind_sampled, None);
     watch.exact(R::TableImageLimit, images <= u64::from(offer.max_sampled), Some(images));
     watch.exact(R::TableSamplerLimit, samplers <= u64::from(offer.max_samplers), Some(samplers));
-    let result = table_gate_of(&offer, images, samplers);
+    let result = table_gate_of_with(&offer, images, samplers, watch);
     watch.result(R::TableGate, &result);
-    super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
     Some(result)
 }
 

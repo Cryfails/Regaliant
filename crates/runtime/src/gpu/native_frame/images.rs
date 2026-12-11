@@ -2200,6 +2200,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
     }
 
+    fn picture_what_if_visits(&mut self) -> Option<&mut issue::allwhy::what_if::wifimg::Visits> {
+        self.contents.ledger.diagnostics.what_if_visits()
+    }
+
     fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
         self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
     }
@@ -2452,6 +2456,18 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.release_staging();
         self.stand_begin_frame();
         self.begin_write_frame(f);
+        self.contents.ledger.diagnostics.what_if(|v| {
+            for (&base, entry) in &self.active.surfaces {
+                v.replay_planes.register_carried(base, entry);
+                Self::observe_saved_residency_layout(&self.sparse, base, entry, &mut v.replay_planes);
+            }
+            for (&base, parked) in &self.contents.parked {
+                for entry in parked.iter().filter(|entry| !entry.shadowed) {
+                    v.replay_planes.register_carried(base, &entry.e);
+                    Self::observe_saved_residency_layout(&self.sparse, base, &entry.e, &mut v.replay_planes);
+                }
+            }
+        });
         self.refills.fills.clear();
         self.refills.voided = RangeSet::default();
         self.refills.meta = metaclear::Pending::default();
@@ -2531,6 +2547,12 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 mod tests;
 #[cfg(test)]
 pub(super) use tests::witness_targets;
+
+#[cfg(test)]
+pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    tests::wifimg_fence_witnesses(witnesses);
+    sparse::wifimg_fence_witnesses(witnesses);
+}
 
 #[cfg(test)]
 pub(super) use tests::planes::fast_clear::with_depthfix_clear;

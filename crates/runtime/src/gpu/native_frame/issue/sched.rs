@@ -16,6 +16,7 @@ use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy}
 use super::allwhy::ReplayDiagnostics;
 use super::allwhy::what_if::{Outcome as ShadowOutcome, Policy as WhatIfPolicy, Rule as ShadowRule, Scope, wifcomp::{Check as CpCheck, Domain, NativePredicate}};
 use super::super::images::NoDiag;
+use super::super::ring::USE_KEYMISS_WORDS;
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
@@ -240,9 +241,6 @@ pub struct Consumers {
 
 /// Everything the walk touches, behind one lock. Fields are declared in drop order: the consumers (which may hold
 /// device objects) go before the recorder and the arena.
-/// RESEARCH PROBE: the USE code of a key-miss descriptor's words (the literal in `rdna::kernels::desc_resolve`).
-const USE_KEYMISS_WORDS: u32 = 100;
-
 pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> {
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
@@ -366,7 +364,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         if reads.resolver && *verdict != Verdict::Done {
             self.close_draw();
             let waited = self.submit_wait();
-            self.what_if_picture_wait(at, waited);
+            self.what_if_picture_wait(at, tainted, waited);
             if let Err(reason) = waited {
                 P::collecting(&mut self.prt_pictures).coverage_issue(at, reason);
             }
@@ -378,7 +376,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             if reads.resolver {
                 self.close_draw();
                 let waited = self.submit_wait();
-                self.what_if_picture_wait(at, waited);
+                self.what_if_picture_wait(at, tainted, waited);
                 match waited {
                     Ok(()) => {
                         for view in P::collecting(&mut self.prt_pictures).resolved_views(at, &mut self.rec) {
@@ -424,22 +422,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     }
 
     #[inline]
-    fn what_if_picture_wait(&mut self, at: At, waited: Result<(), &'static str>) {
+    fn what_if_picture_wait(&mut self, at: At, tainted: bool, waited: Result<(), &'static str>) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            use super::allwhy::what_if::{Outcome, wifimg as wi};
-            let scope = D::what_if(&mut self.allwhy);
-            scope.image_picture(at, wi::PICTURE_FENCE, 0, Outcome::Exact(waited.is_ok()), None, waited.err());
-            match waited {
-                Ok(()) => match self.rec.picture_descriptors().map(|ring| ring.drain_status()) {
-                    Some((pending, overflow, count)) => {
-                        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Exact(!pending), Some(count as u64), None);
-                        scope.image_picture(at, wi::PICTURE_DRAIN, 1, Outcome::Exact(!overflow), Some(count as u64),
-                            overflow.then_some("prt_picture_descriptor_ring_overflow"));
-                    }
-                    None => scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("picture_descriptor_ring"), None, None),
-                },
-                Err(_) => scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("successful_picture_fence"), None, None),
-            }
+            super::super::prtpics::descriptor::observe_fence_result(&mut self.rec, D::what_if(&mut self.allwhy), at, tainted, waited);
         }
     }
 
@@ -574,6 +559,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
+        let complete_uses = <D::WhatIf as WhatIfPolicy>::ENABLED
+            && found.last().is_none_or(|hole| hole.name != super::super::ring::RING_OVERFLOW);
         self.holes.0.extend(found);
         // The canonical pointers the resolver kernel took at their low 48 bits join the census row `pointer_canonical_high` (a count, not a read).
         crate::gpu::native_frame::guest::add_pointer_canonical_high(uses.iter().filter(|u| u.code == rdna::kernels::USE_POINTER_CANONICAL).count() as u64);
@@ -582,7 +569,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let checked = if D::ENABLED {
             let observed = D::collecting(&mut self.allwhy);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed);
+                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed, complete_uses);
                 visits.drain_to(D::what_if(&mut self.allwhy));
                 checked
             } else {

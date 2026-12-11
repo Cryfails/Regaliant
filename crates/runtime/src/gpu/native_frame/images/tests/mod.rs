@@ -15,7 +15,7 @@ mod upload;
 mod stagingretire;
 mod createinfo;
 mod formats;
-mod refill;
+pub(super) mod refill;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;
@@ -35,6 +35,11 @@ mod devsparse;
 mod msaasparse;
 mod joinall;
 pub(super) mod store_defaults;
+
+pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    refill::wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation(witnesses);
+    dense::wifimg_fence_dense_depth_intersection_and_msaa_storage_require_real_proofs(witnesses);
+}
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {

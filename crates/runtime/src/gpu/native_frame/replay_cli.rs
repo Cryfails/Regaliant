@@ -410,13 +410,13 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
             images.log_writers();
         }
         consumers.images = Box::new(images);
-        let mut lane = super::draw::DrawLane::<D::Census, P>::on_replay(shared.is_some(), registry.clone())
+        let mut lane = super::draw::DrawLane::<D::Census, P, D::WhatIf>::on_replay(shared.is_some(), registry.clone())
             .map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(RUN_ALL);
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
             consumers.shaders = Box::new(s.clone());
-            consumers.dispatch = Box::new(super::compute::SeamCompute::<D::Census, P>::on_device(s.clone()));
+            consumers.dispatch = Box::new(super::compute::SeamCompute::<D::Census, P, D::WhatIf>::on_device(s.clone()));
         }
     }
     // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory

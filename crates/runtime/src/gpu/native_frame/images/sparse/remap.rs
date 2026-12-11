@@ -17,6 +17,7 @@
 //! image. A combined image stages each remapped stencil level from its own guest layout and mask, in the same buffer and copy call. Per draw and dispatch:
 //! nothing more.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::{Visits, fence::{self as wf, CheckResult, Predicate}};
 use super::dense::{check_copy_depth_range, check_map_copy_queue, copy_aspect, copy_of};
 use super::feed::ImageChange;
 use super::host::StencilGuest;
@@ -24,6 +25,50 @@ use super::units::{self, LevelMask};
 use super::{FormatSparse, Part, Residency};
 use crate::gpu::native_frame::images::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn observe_remap_layout(
+    v: &mut Visits, base: u64, (levels, layers): (u32, u32), result: Result<(), &'static str>,
+    which: Option<DsPlane>, held_plane: impl FnOnce(DsPlane) -> Result<depth_layout::PlaneLayout, &'static str>,
+) {
+    v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Result(CheckResult::RemapLayout, result), Some(base), result.err());
+    let domain = match which {
+        None => Some(wf::Domain::RemapColour),
+        Some(_) if result.is_ok() => Some(wf::Domain::RemapLayout { matching_layout_possible: true }),
+        Some(which) => match held_plane(which) {
+            Err(_) => Some(wf::Domain::RemapLayout { matching_layout_possible: false }),
+            Ok(plane) => plane.remap_reference_layout().ok().filter(|candidate| {
+                plane.check_map_layout(which, base, candidate, levels, layers).is_ok()
+            }).map(|_| wf::Domain::RemapLayout { matching_layout_possible: true }),
+        },
+    };
+    if let Some(domain) = domain {
+        v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Domain(domain), Some(base), None);
+    } else {
+        wf::residual(v, wf::REMAP_LAYOUT, "matching_native_layout_candidate_unavailable", Some(base));
+    }
+}
+
+/// The only aspects a staged remap can write are colour, depth or stencil.
+fn copy_aspect_domain(graphics_queue: bool) -> wf::Domain {
+    let pass_bits = (0..8).filter(|&mask| check_map_copy_queue(vk::ImageAspectFlags::from_raw(mask), graphics_queue).is_ok())
+        .fold(0, |bits, mask| bits | (1 << mask));
+    wf::Domain::CopyAspects { graphics_queue, pass_bits }
+}
+
+/// A saved map generation does not identify the queue of the consuming
+/// submission. Test both branches of the real Vulkan copy predicate.
+pub(super) fn replay_copy_queues(aspects: vk::ImageAspectFlags) -> wf::Domain {
+    let pass_bits = [false, true].into_iter().enumerate()
+        .filter(|&(_, graphics)| check_map_copy_queue(aspects, graphics).is_ok())
+        .fold(0, |bits, (index, _)| bits | (1 << index));
+    wf::Domain::CopyQueues { aspects: aspects.as_raw(), pass_bits }
+}
+
+fn observe_remap_copies(v: &mut Visits, aspects: vk::ImageAspectFlags, graphics_queue: bool, result: Result<(), &'static str>) {
+    let mask = Some(u64::from(aspects.as_raw()));
+    v.native_check(wf::REMAP_COPIES, 0, Predicate::Result(CheckResult::RemapCopies, result), mask, result.err());
+    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(copy_aspect_domain(graphics_queue)), mask, None);
+}
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
@@ -94,6 +139,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let layout = match &e.layout {
                 Ok(l) => l.clone(),
                 Err(why) => {
+                    self.contents.ledger.diagnostics.what_if(|v| {
+                        // sparse_try requires Ok(Plan::layout), and creation
+                        // copies that layout into the entry assigned the ID.
+                        // Rebuilds assign a new ID and carry moves the whole
+                        // entry. No remap input can repair this invariant.
+                        v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Missing("registered_sparse_entry_missing_creation_layout"), Some(base), Some(why.name()));
+                        let domain = copy_aspect_domain(io.rec.graphics_queue());
+                        v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
+                        wf::residual(v, wf::REMAP_COPIES, "actual_regions_of_missing_native_layout", Some(base));
+                    });
                     if DsPlane::of_aspect(aspect).is_some() {
                         self.refuse_map_copy(io, base, why.name(), generations);
                     }
@@ -122,6 +177,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             let independent_stencil = (D::ENABLED && combined && primary_check.is_err()).then(&stencil_check);
             let layout_check = primary_check.and_then(|()| if combined { stencil_check() } else { Ok(()) });
+            self.contents.ledger.diagnostics.what_if(|v| {
+                let which = DsPlane::of_aspect(aspect);
+                observe_remap_layout(v, base, (rec.levels, rec.layers), layout_check, which, |which| {
+                    e.checked_plane(which, ch.image, (0, rec.levels), (0, rec.layers)).and_then(|plane| {
+                        if (!stencil_only && !plane.is_plain()) || (combined && stencil_check().is_err()) {
+                            return Err(which.layout_error());
+                        }
+                        Ok(plane)
+                    })
+                });
+                if layout_check.is_err() {
+                    let domain = copy_aspect_domain(io.rec.graphics_queue());
+                    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
+                    wf::residual(v, wf::REMAP_COPIES, "mapped_regions_and_copy_aspects", Some(base));
+                }
+            });
             if let Err(why) = layout_check {
                 if let Some(Err(stencil)) = independent_stencil {
                     self.observe_map_failure(base, Some(vk::ImageAspectFlags::STENCIL), stencil, generations);
@@ -182,6 +253,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             if upload.primary.is_empty() && upload.stencil.is_empty() {
+                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::REMAP_COPIES, 0,
+                    Predicate::Outside("no_native_remap_copies"), Some(base), None));
                 continue;
             }
             if layout.msaa.is_some() {
@@ -195,7 +268,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 continue;
             }
-            let copies = match upload.copies(aspect, io.rec.graphics_queue()) {
+            let copies = upload.copies(aspect, io.rec.graphics_queue());
+            self.contents.ledger.diagnostics.what_if(|v| {
+                observe_remap_copies(v, upload.copy_aspects(aspect), io.rec.graphics_queue(),
+                    copies.as_ref().map(|_| ()).map_err(|&why| why));
+            });
+            let copies = match copies {
                 Ok(copies) => copies,
                 Err(why) => {
                     self.refuse_map_copy(io, base, why, generations);
@@ -307,12 +385,16 @@ impl RemapUpload {
             &mut self.bytes, &mut self.stencil, &mut self.stencil_names);
     }
 
-    fn copies(&self, primary: vk::ImageAspectFlags, graphics_queue: bool) -> Result<Vec<vk::BufferImageCopy>, &'static str> {
+    fn copy_aspects(&self, primary: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
         let mut aspects = if self.primary.is_empty() { vk::ImageAspectFlags::empty() } else { primary };
         if !self.stencil.is_empty() {
             aspects |= vk::ImageAspectFlags::STENCIL;
         }
-        check_map_copy_queue(aspects, graphics_queue)?;
+        aspects
+    }
+
+    fn copies(&self, primary: vk::ImageAspectFlags, graphics_queue: bool) -> Result<Vec<vk::BufferImageCopy>, &'static str> {
+        check_map_copy_queue(self.copy_aspects(primary), graphics_queue)?;
         // Vulkan VUID-VkBufferImageCopy-aspectMask-09103: "The aspectMask member
         // of imageSubresource must only have a single bit set".
         Ok(self.primary.iter().map(|r| copy_of(r, primary))
@@ -323,11 +405,61 @@ impl RemapUpload {
 
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gpu::native_frame::images::sparse::{Tail, Unit};
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     use crate::gpu::native_frame::submit::family::graphics_for_slot;
+
+    pub(in crate::gpu::native_frame) fn wifimg_fence_layout_proof_checks_the_held_layer_count_and_layout(witnesses: &mut wf::Witnesses) {
+        let base = 0x20_0000;
+        let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 256, height: 128,
+            levels: 1, slices: 3, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let proof = depth_layout::PlaneLayout::from_native(base, desc, &layout, 1);
+        let rebuilt = proof.remap_reference_layout().unwrap();
+        assert!(proof.check_map_layout(DsPlane::Depth, base, &rebuilt, 1, 3).is_ok());
+        let mut visits = Visits::default();
+        for layers in [0, 1, 2, 3, 4, 17, u32::MAX] {
+            let result = proof.check_map_layout(DsPlane::Depth, base, &layout, 1, layers);
+            assert_eq!(result.is_ok(), layers == 3);
+            observe_remap_layout(&mut visits, base, (1, layers), result, Some(DsPlane::Depth), |_| Ok(proof));
+        }
+        witnesses.record(wf::REMAP_LAYOUT, &visits);
+        let wrong = NativeLayout::for_game(&SurfaceDesc { width: 257, ..desc }).unwrap();
+        assert!(proof.check_map_layout(DsPlane::Depth, base, &wrong, 1, 3).is_err());
+        assert_eq!(proof.check_map_layout(DsPlane::Depth, base + 256, &layout, 1, 3),
+            Err(DsPlane::Depth.layout_error()));
+        assert!(proof.check_map_layout(DsPlane::Depth, base, &layout, 1, 3).is_ok());
+    }
+
+    pub(in crate::gpu::native_frame) fn wifimg_fence_queue_domain_covers_every_plane_combination(witnesses: &mut wf::Witnesses) {
+        let mut visits = Visits::default();
+        for graphics in [false, true] {
+            // COLOR, DEPTH and STENCIL bits are 1, 2 and 4.
+            for mask in 0..8 {
+                let expected = graphics || mask & 6 == 0;
+                let aspects = vk::ImageAspectFlags::from_raw(mask);
+                let result = check_map_copy_queue(aspects, graphics);
+                assert_eq!(result.is_ok(), expected);
+                observe_remap_copies(&mut visits, aspects, graphics, result);
+                if mask != 0 {
+                    super::super::dense::observe_dense_copy_queue(&mut visits, aspects, graphics, false);
+                }
+            }
+        }
+        witnesses.record(wf::REMAP_COPIES, &visits);
+        witnesses.record(wf::DENSE_QUEUE, &visits);
+        let depth = vk::ImageAspectFlags::DEPTH;
+        let stencil = vk::ImageAspectFlags::STENCIL;
+        let region = Region { buffer_offset: 0, mip: 0, layer: 0, width: 8, height: 8, depth: 1 };
+        let mut upload = RemapUpload { stencil: vec![region], ..Default::default() };
+        assert_eq!(upload.copy_aspects(depth), stencil);
+        assert_eq!(upload.copies(depth, false).err(), Some(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE));
+        assert_eq!(upload.copies(depth, true).unwrap()[0].image_subresource.aspect_mask, stencil);
+        upload.stencil.clear();
+        assert!(upload.copies(depth, false).unwrap().is_empty());
+    }
 
     #[test]
     fn depthslice6_sparse_remap_stages_split_and_shared_aspects_in_separate_regions() {

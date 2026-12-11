@@ -159,7 +159,7 @@ fn tail_ranges(layout: &NativeLayout, from: u32, levels: u32) -> Option<Vec<(u64
 
 /// The state of a set of byte ranges (relative to `at`) against `spans`: Resident when no byte is non-resident, NonResident when every byte is,
 /// else the cut (None).
-fn state_of(spans: &[(u64, u64)], at: u64, ranges: &[(u64, u64)]) -> Option<Residency> {
+pub(in crate::gpu::native_frame) fn state_of(spans: &[(u64, u64)], at: u64, ranges: &[(u64, u64)]) -> Option<Residency> {
     let (mut any_res, mut any_non) = (false, false);
     for r in ranges {
         match cover(spans, at + r.0, at + r.1) {
@@ -550,6 +550,53 @@ pub fn units_of_planes(
         out.extend(meta_parts(m, layers).into_iter().map(|p| (p, Residency::Resident)));
     }
     Ok(out)
+}
+
+/// The byte sets used by the residency comparators, including the
+/// non-contiguous tail following its real mip offsets. This is read only by
+/// saved-map diagnostics. The live path visits the same pieces in units_of.
+pub(super) fn replay_unit_ranges(
+    input: &super::host::ImagePlanes, part: Part,
+) -> Option<Vec<(u64, u64)>> {
+    let p = &input.primary;
+    let ranges = |layout: &NativeLayout, base, fs: &FormatSparse, part, block_mode| match part {
+        Part::Tail(t) => {
+            let first = tail_first(fs, p.levels);
+            let levels = tail_ranges(layout, first, p.levels)?;
+            let layers = if fs.single_miptail() { 0..p.layers } else { t.layer..t.layer + 1 };
+            let mut out = Vec::new();
+            for layer in layers {
+                let base = base + u64::from(layer) * layout.slice_size;
+                out.extend(levels.iter().map(|&(lo, hi)| (base + lo, base + hi)));
+            }
+            Some(out)
+        }
+        _ => guest_extent(layout, base, p.levels, fs, block_mode, part).map(|r| vec![r]),
+    };
+    match part {
+        Part::Stencil(u) => {
+            let st = input.stencil.as_ref()?;
+            let fs = st.split.as_ref()?;
+            ranges(&st.layout, st.base, fs, Part::Unit(u), block_mode(&st.layout, fs))
+        }
+        Part::StencilTail(t) => {
+            let st = input.stencil.as_ref()?;
+            let fs = st.split.as_ref()?;
+            ranges(&st.layout, st.base, fs, Part::Tail(t), block_mode(&st.layout, fs))
+        }
+        Part::Meta(_) => None,
+        _ => {
+            let mut out = ranges(&p.layout, p.base, &p.fs, part, block_mode(&p.layout, &p.fs))?;
+            if let Some(st) = input.stencil.as_ref().filter(|s| s.split.is_none()) {
+                let part = match part {
+                    Part::Unit(u) => Part::Unit(Unit { block: None, ..u }),
+                    tail => tail,
+                };
+                out.extend(ranges(&st.layout, st.base, &p.fs, part, false)?);
+            }
+            Some(out)
+        }
+    }
 }
 
 impl Place {

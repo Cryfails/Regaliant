@@ -3113,8 +3113,8 @@ struct Group {
 }
 
 /// The draw consumer.
-pub struct DrawLane<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff> {
-    picture_policy: std::marker::PhantomData<P>,
+pub struct DrawLane<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff, W: allwhy::what_if::Policy = allwhy::what_if::Off> {
+    picture_policy: std::marker::PhantomData<(P, W)>,
     census: C::Rows,
     dev: Box<dyn DrawDevice>,
     stages: Box<dyn Stages>,
@@ -4408,7 +4408,7 @@ impl DrawLane {
 
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     fn with_census(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> Self {
         Self { picture_policy: std::marker::PhantomData, census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
     }
@@ -6483,7 +6483,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
-                resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
                     self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)
                 })?;
                 cb = cx.io.rec.cmd();
@@ -7438,7 +7438,7 @@ fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, visi
     program
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {
@@ -7597,7 +7597,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsumer for DrawLane<C, P, W> {
     fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { self.stages.take_table_census() }
 
     fn take_census_rows(&mut self) -> allwhy::CensusRows {
@@ -7659,7 +7659,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
 }
 
 #[cfg(feature = "loop-watchdog")]
-impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
         let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];

@@ -1,6 +1,7 @@
 //! Guest HTILE only proves the representation of ingested texels. Vulkan
 //! sparse metadata has its own lifetime and is never populated with these words.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, Subresources};
 use crate::gpu::native_frame::issue::seam::RetireGate;
@@ -97,7 +98,7 @@ fn same_allocation(old: DirectBacking, new: DirectBacking) -> bool {
         && new.exposure == old.exposure.saturating_add(1)
 }
 
-pub(super) fn depth_meets(e: &Entry, events: &[super::MapEvent]) -> bool {
+pub(in crate::gpu::native_frame::images) fn depth_meets(e: &Entry, events: &[super::MapEvent]) -> bool {
     e.backing_ranges().any(|(lo, len)| events.iter().any(|ev| ev.start < lo + len && lo < ev.end))
 }
 
@@ -664,13 +665,26 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     // The DB bind consumes pending fills using the register payload
                     // and slice coverage. Frame-start ingestion only handles already
                     // proved producers or raw words without a pending fill.
-                    if let Some((range, _)) = plane.raw_metadata(layer)? {
-                        if self.refills.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+                    if let Some((range, tiled_stencil)) = plane.raw_metadata(layer)? {
+                        let found = self.refills.meta.find(range.base, range.base + range.len);
+                        let pending = found != metaclear::Found::None;
+                        self.contents.ledger.diagnostics.what_if(|v| {
+                            observe_pending_htile(v, which, tiled_stencil, found, range.base);
+                        });
+                        if pending {
                             return Ok(());
                         }
+                    } else {
+                        self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::HTILE_FILL, 0,
+                            Predicate::Outside("plain_plane_has_no_htile"), Some(u64::from(layer)), None));
                     }
                     let before = upload.refused.len();
-                    self.ingest_incoming(io.arena, &mut cache, &mut upload, e, plane, &layout, r, (e.width, e.height), 1)?;
+                    let staged_before = if D::WHAT_IF { (upload.transfers.len(), upload.clears.len()) } else { (0, 0) };
+                    let ingest = self.ingest_incoming(io.arena, &mut cache, &mut upload, e, plane, &layout, r, (e.width, e.height), 1);
+                    self.contents.ledger.diagnostics.what_if(|v| {
+                        observe_single_sample_ingest(v, r, staged_before, &upload, before, ingest);
+                    });
+                    ingest?;
                     if upload.refused.len() == before {
                         completed.push((layer, plane_aspect(which)));
                     }
@@ -1167,7 +1181,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     }
 
     fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
-        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         if !upload.transfers.is_empty() {
             let queue = super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue());
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 7, &queue, Some(base)));
@@ -1182,7 +1196,16 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let clear = self.clear_regions_to_held(io, base, &upload.clears);
         self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 10, &clear, Some(base)));
         clear?;
+        if upload.refused.is_empty() {
+            self.contents.ledger.diagnostics.what_if(|v| {
+                v.native_check(wf::REFUSED_REGIONS, 0, Predicate::RefusedRegion(None), Some(base), None);
+            });
+        }
         for (r, why) in upload.refused {
+            self.contents.ledger.diagnostics.what_if(|v| {
+                let cell = (u64::from(r.layer) << 32) | u64::from(plane_aspect(r.plane).as_raw());
+                v.native_check(wf::REFUSED_REGIONS, 0, Predicate::RefusedRegion(Some(why)), Some(cell), Some(why));
+            });
             io.holes.hole(Hole { name: why.into(), addr: base, at: None, detail: None, span: None,
                 area: Some(Area { surface: base, x: r.rect.offset.x as u32, y: r.rect.offset.y as u32, w: r.rect.extent.width, h: r.rect.extent.height }) });
             if let Some(e) = self.active.surfaces.get_mut(&base) {
@@ -1341,9 +1364,82 @@ pub(in crate::gpu::native_frame::images) fn stage_rectangle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+
+    pub(in crate::gpu::native_frame) fn wifimg_fence_htile_and_refused_regions_witnesses(witnesses: &mut wf::Witnesses) {
+        use crate::gpu::native_frame::issue::{allwhy::what_if::Outcome, seam::fakes::{HoleList, NoteRecorder}};
+        let base = 0x20000;
+        let arena = OneRun { base, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut store = NativeImages::<WithImageWhatIf<ImageDiagnosticsOn>>::with_diagnostics();
+        for refused in [false, true] {
+            let mut upload = Incoming::default();
+            if refused {
+                upload.refused.push((Rectangle {
+                    plane: DsPlane::Stencil, layer: 17, level: 0,
+                    rect: vk::Rect2D { offset: vk::Offset2D { x: 4, y: 8 }, extent: vk::Extent2D { width: 3, height: 7 } },
+                }, SOURCE_UNPROVEN));
+            }
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            store.apply_incoming(&mut io, base, vk::Image::null(), vk::ImageAspectFlags::STENCIL, upload).unwrap();
+        }
+        assert_eq!(holes.0.len(), 1);
+        assert_eq!(holes.0[0].name, SOURCE_UNPROVEN);
+        let area = holes.0[0].area.as_ref().unwrap();
+        assert_eq!((area.surface, area.x, area.y, area.w, area.h), (base, 4, 8, 3, 7));
+        assert!(rec.0.is_empty());
+        let outcomes = store.picture_what_if_visits().unwrap().fence_outcomes(wf::REFUSED_REGIONS);
+        assert_eq!(outcomes, [true, false].map(|pass| wf::tainted(pass, "recorded_incoming_regions_and_refusals")));
+        witnesses.record(wf::REFUSED_REGIONS, store.picture_what_if_visits().unwrap());
+
+        use crate::gpu::native_frame::images::tests::{depthslice7::target_regs, refill::entry};
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits;
+        let mut regs = target_regs(0, 1, false, 24);
+        for (address, value) in [(0x28040, 1 | (24 << 4) | (1 << 29)), (0x28014, 0x4000), (0x28abc, 1 << 18)] {
+            regs.ctx[((address - 0x28000) / 4) as usize] = value;
+        }
+        let target = depth_target_spec(&regs).unwrap();
+        assert_eq!(target.samples, 1);
+        let bind = htile_bind(&regs, &target);
+        let proof = DepthLayout::for_target(&target, Some(&bind), None).unwrap();
+        let layout = proof.depth.raw_db_layout(DsPlane::Depth, false).unwrap();
+        let (htile, tiled_stencil) = proof.depth.raw_metadata(0).unwrap().unwrap();
+        let off = (htile.base - target.base) as usize;
+        let mut arena = OneRun { base: target.base, bytes: vec![0; off + htile.len as usize], save_holes: Vec::new() };
+        for word in arena.bytes[off..].chunks_exact_mut(4) { word.copy_from_slice(&0xfu32.to_le_bytes()); }
+        let e = entry(target.base, layout.clone(), target.format, Made::Depth, 1, target.layers);
+        let r = Rectangle { plane: DsPlane::Depth, layer: 0, level: 0,
+            rect: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: target.width, height: target.height } } };
+        for damaged in [false, true] {
+            if damaged {
+                let late = off + htile_offset(target.width, 1, 0, 64, 64).unwrap();
+                arena.bytes[late..late + 4].copy_from_slice(&0x10u32.to_le_bytes());
+            }
+            let mut upload = Incoming::default();
+            let result = store.ingest_incoming(&arena, &mut MetadataCache::default(), &mut upload, &e, proof.depth, &layout, r, (target.width, target.height), 1);
+            assert!(result.is_ok());
+            assert!(!upload.transfers.is_empty());
+            assert_eq!(!upload.refused.is_empty(), damaged);
+            let mut visits = Visits::default();
+            observe_single_sample_ingest(&mut visits, r, (0, 0), &upload, 0, result);
+            witnesses.record(wf::SINGLE_SAMPLE_INGEST, &visits);
+        }
+        let clear = metaclear::htile_word(0.0, tiled_stencil);
+        let mut fills = metaclear::Pending::default();
+        let mut visits = Visits::default();
+        let mut observe = |fills: &metaclear::Pending| observe_pending_htile(&mut visits, DsPlane::Depth, tiled_stencil,
+            fills.find(htile.base, htile.base + htile.len), htile.base);
+        observe(&fills);
+        fills.add(htile.base, htile.base + 4, clear);
+        observe(&fills);
+        fills.add(htile.base, htile.base + htile.len, clear);
+        observe(&fills);
+        assert!(visits.fence_outcomes(wf::SINGLE_SAMPLE_INGEST).contains(&Outcome::Unresolved("db_bind_clear_register_payload_missing_at_frame_start")));
+        witnesses.record(wf::HTILE_FILL, &visits);
+    }
 
     #[test]
     fn depthslice8_htile_aspects_are_independent_and_clear_payloads_are_required() {
@@ -1525,6 +1621,52 @@ pub(in crate::gpu::native_frame::images) fn classify_tile(word: u32, plane: DsPl
     match payload {
         Some((encoded, value)) if (encoded ^ word) & mask == 0 => TileSource::Clear(value),
         _ => TileSource::Unproven(CLEAR_VALUE_UNPROVEN),
+    }
+}
+
+fn observe_pending_htile(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
+    plane: DsPlane, tiled_stencil: bool, found: metaclear::Found, base: u64,
+) {
+    use metaclear::Found;
+    v.native_check(wf::HTILE_FILL, 0, Predicate::HtileFill { present: found != Found::None, proof: "metadata_fill_at_current_writer_epoch" }, Some(base), None);
+    let specimen = "pending_htile_fill_matches_observed_word_and_coverage";
+    match found {
+        Found::None => {}
+        Found::Partial(fill) => {
+            v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: Some(metaclear::name::EXTENT_UNPROVEN), specimen }, Some(u64::from(fill.word)), Some(metaclear::name::EXTENT_UNPROVEN));
+        }
+        Found::Whole(fill) => {
+            let value = Some(u64::from(fill.word));
+            match classify_tile(fill.word, plane, tiled_stencil, None) {
+                TileSource::Expanded => {
+                    v.native_check(wf::SINGLE_SAMPLE_INGEST, 1, Predicate::Ingest { refusal: None, specimen }, value, None);
+                    wf::residual(v, wf::SINGLE_SAMPLE_INGEST, "pending_htile_expanded_texel_bytes", Some(base));
+                }
+                TileSource::Unproven(CLEAR_VALUE_UNPROVEN) => {
+                    // Plan construction precedes the consuming DB bind. The
+                    // fill contains coverage and a word, but its quantized
+                    // encoding cannot recover DB_DEPTH_CLEAR/DB_STENCIL_CLEAR.
+                    wf::residual(v, wf::SINGLE_SAMPLE_INGEST, "db_bind_clear_register_payload_missing_at_frame_start", value);
+                }
+                TileSource::Unproven(why) => v.native_check(wf::SINGLE_SAMPLE_INGEST, 1, Predicate::Ingest { refusal: Some(why), specimen }, value, Some(why)),
+                TileSource::Clear(_) => unreachable!("classifying without a clear payload"),
+            }
+        }
+    }
+}
+
+fn observe_single_sample_ingest(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits, r: Rectangle,
+    staged_before: (usize, usize), upload: &Incoming, refused_before: usize, result: Result<(), &'static str>,
+) {
+    let cell = Some((u64::from(r.layer) << 32) | u64::from(plane_aspect(r.plane).as_raw()));
+    let specimen = "observed_htile_and_guest_bytes_at_ingest";
+    if staged_before != (upload.transfers.len(), upload.clears.len()) {
+        v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: None, specimen }, cell, None);
+    }
+    for why in result.err().into_iter().chain(upload.refused[refused_before..].iter().map(|(_, why)| *why)) {
+        v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: Some(why), specimen }, cell, Some(why));
     }
 }
 

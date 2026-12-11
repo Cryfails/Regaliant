@@ -46,6 +46,15 @@ pub mod host;
 mod pictures;
 pub mod remap;
 
+#[cfg(test)]
+pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    attempt::tests::wifimg_fence_sparse_creation_witnesses(witnesses);
+    feed::tests::wifimg_fence_feed_witnesses(witnesses);
+    remap::tests::wifimg_fence_layout_proof_checks_the_held_layer_count_and_layout(witnesses);
+    remap::tests::wifimg_fence_queue_domain_covers_every_plane_combination(witnesses);
+    depth_remap::tests::wifimg_fence_htile_and_refused_regions_witnesses(witnesses);
+}
+
 /// Names an image's sparse record (`Entry::sparse`). Handed out by the piece that creates sparse images (prtb2make); a plain index, never reused in a store's life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SparseId(pub u32);

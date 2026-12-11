@@ -255,7 +255,7 @@ fn bump_gen_gives_the_global_table_one_event_over_its_range_and_the_source_is_wi
     let (a, b) = (0x7e57_0000_0000u64, 0x7e57_0001_0000u64);
     let stamp = t.stamp();
     let before = t.latest();
-    bump_gen(a, b);
+    bump_gen(a, b, MapOperation::HostWrite);
     assert!(t.latest() > before, "one event numbered");
     assert!(t.changed_since(&[(a, b - a)], stamp));
     assert!(t.changed_since(&[(b - 1, 1)], stamp), "the last byte");
@@ -264,6 +264,6 @@ fn bump_gen_gives_the_global_table_one_event_over_its_range_and_the_source_is_wi
     assert!(!t.changed_since(&[(a - 0x1000, 0x1000)], stamp));
     // An empty change names nothing: it is a generation of the map but no event of the table.
     let stamp = t.stamp();
-    bump_gen(a, a);
+    bump_gen(a, a, MapOperation::HostWrite);
     assert!(!t.changed_since(&[(a, 0x1000)], stamp));
 }

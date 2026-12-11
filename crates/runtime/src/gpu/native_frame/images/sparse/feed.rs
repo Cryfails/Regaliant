@@ -43,6 +43,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+#[path = "feed_replay.rs"]
+mod replay;
+pub(in crate::gpu::native_frame) use replay::{ReplayPlanes, observe_saved_map_changes};
+
 /// The kernel's map change log as the feed reads it: the generation now (one atomic load) and the changes since a generation.
 pub trait MapLog {
     /// `mem::MAP_GEN` now.
@@ -695,7 +699,7 @@ impl SparseLane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Tail, Unit};
     use super::*;
     use ash::vk::Handle;
@@ -829,6 +833,10 @@ mod tests {
 
     fn all_resident(n: u32) -> Vec<(Part, Residency)> {
         (0..n).map(|l| (unit(l), Residency::Resident)).collect()
+    }
+
+    pub(in crate::gpu::native_frame) fn wifimg_fence_feed_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+        replay::tests::backing_witnesses(witnesses);
     }
 
     #[test]

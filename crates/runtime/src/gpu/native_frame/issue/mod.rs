@@ -353,6 +353,10 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             w.finish_dispatches();
             // Everything recorded is on the card before the arena goes.
             w.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                let planes = w.images.picture_what_if_visits().map(|v| std::mem::take(&mut v.replay_planes)).unwrap_or_default();
+                super::images::sparse::feed::observe_saved_map_changes(&save, frame, &planes, D::what_if(&mut w.allwhy));
+            }
             w.holes_after_fence();
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).

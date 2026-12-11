@@ -1181,7 +1181,8 @@ impl GpuArena {
         if self.cpur_versions > 0 {
             crate::info!("native-frame: frame {frame}: {} wait-release page versions in cpur-{frame}.bin (counted; reads after a CPU wait stay refused)", self.cpur_versions);
         }
-        self.uint_block_route = save.meta.format != super::super::file_host::FORMAT;
+        use super::super::file_host::{FORMAT_V1, FORMAT_V2};
+        self.uint_block_route = matches!(save.meta.format.as_str(), FORMAT_V1 | FORMAT_V2);
         // What wrote guest memory since the session started, besides the commands the image store records (`GpuCarry::memory`):
         // the frame before's device writes (`dirty`, which holds a write of unknown extent as the whole arena), the blocks whose
         // bytes changed, and the CPU's writes in this frame (every kind the save records).

@@ -44,6 +44,7 @@
 //! staging, each readable by the GPU by address, and one store-kernel dispatch per written layer over every sample plane (`msaa_store_layers`: one storage view
 //! made once, two barriers a call); the CPU work is the detile of each refilled layer, as for any image. Per draw and dispatch: nothing.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use super::super::*;
 use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
@@ -205,6 +206,12 @@ pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The residency decision common to dense remaps and the saved-map audit.
+pub(in crate::gpu::native_frame) fn layer_action(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> Option<Action> {
+    if was == now { return None; }
+    Some(if now == [range] { Action::Zero } else { Action::Refill })
+}
+
 /// The layers of `d` whose bytes the move from `d.spans` to `now` (the image's non-resident spans now) changed, with what each needs, in
 /// layer order. A layer that is now wholly unmapped is zeroed; any other changed layer (newly mapped, or its unmapped part moved) is
 /// refilled; a layer whose own unmapped parts are the same is not in the list. Cost: two cuts (binary search) per layer.
@@ -214,10 +221,9 @@ pub fn changes(d: &Dense, now: &[(u64, u64)]) -> Vec<(u32, Action)> {
         let (a, b) = d.interval(layer);
         let was = cut(&d.spans, a, b);
         let is = cut(now, a, b);
-        if was == is {
-            continue;
+        if let Some(action) = layer_action(&was, &is, (a, b)) {
+            out.push((layer, action));
         }
-        out.push((layer, if is.len() == 1 && is[0] == (a, b) { Action::Zero } else { Action::Refill }));
     }
     out
 }
@@ -344,6 +350,40 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
         .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
 }
 
+pub(in crate::gpu::native_frame::images) fn observe_dense_depth(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits, base: u64,
+    entry: &Entry, events: &[MapEvent],
+) {
+    let meets = super::depth_remap::depth_meets(entry, events);
+    v.native_check(wf::DENSE_DEPTH, 0, Predicate::DepthIntersection(meets), Some(base), None);
+    if entry.depth_layout.is_none() {
+        wf::residual(v, wf::DENSE_DEPTH, "untracked_depth_plane_and_metadata_ranges", Some(base));
+    }
+}
+
+pub(in crate::gpu::native_frame::images) fn observe_dense_msaa(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits, base: u64,
+    samples: u32, format: vk::Format, storage: bool,
+) {
+    let refusal = msaaimg::store_refusal_of(samples, format, storage);
+    v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(refusal), Some(base), refusal);
+}
+
+pub(super) fn observe_dense_copy_queue(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
+    aspect: vk::ImageAspectFlags, graphics_queue: bool, range_proven: bool,
+) {
+    note_dense_copy_queue(v, aspect, check_map_copy_queue(aspect, graphics_queue), range_proven);
+}
+
+fn note_dense_copy_queue(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
+    aspect: vk::ImageAspectFlags, result: Result<(), &'static str>, range_proven: bool,
+) {
+    v.native_check(wf::DENSE_QUEUE, 0, Predicate::DenseCopyQueue { result, range_proven },
+        Some(u64::from(aspect.as_raw())), result.err());
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_map_failure(&mut self, base: u64, aspect: Option<vk::ImageAspectFlags>, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
         use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
@@ -385,6 +425,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut dense = Dense::new(p, layout, fallback, spans);
         dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.register_dense(&dense));
         Some(dense)
     }
 
@@ -406,8 +447,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut depth = Vec::new();
         for (base, e) in self.active.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
-            if e.depth_layout.is_some() {
-                if super::depth_remap::depth_meets(e, events) {
+            let depth_image = e.depth_layout.is_some();
+            self.contents.ledger.diagnostics.what_if(|v| {
+                if depth_image || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+                    observe_dense_depth(v, *base, e, events);
+                }
+                if e.samples > 1 && e.layout.is_err() {
+                    observe_dense_msaa(v, *base, e.samples, e.format, e.msaa_storage && msaaimg::available());
+                }
+            });
+            if depth_image {
+                let meets = super::depth_remap::depth_meets(e, events);
+                if meets {
                     depth.push(*base);
                 }
                 continue;
@@ -452,7 +503,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let (mut staging, mut regions) = (Vec::new(), Vec::new());
             // A multisampled image: the kernels move its bytes, or the image says why they cannot (no layer is written, the layers keep what they held).
             if let Some(ms) = layout.msaa.as_deref() {
-                if let Some(why) = msaaimg::store_refusal(e) {
+                // VkPhysicalDeviceFeatures: shaderStorageImageMultisample "specifies whether
+                // multisampled storage images are supported".
+                let msaa_refusal = msaaimg::store_refusal(e);
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(msaa_refusal), Some(*base), msaa_refusal);
+                });
+                if let Some(why) = msaa_refusal {
                     let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
                     jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: 0, staging, refill: regions, refilled: 0, unread, spans: now, area: (e.width, e.height), ms: None });
                     continue;
@@ -466,15 +523,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let range = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps());
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 6, &range, Some(*base)));
             if let Err(why) = range {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    if !regions.is_empty() || (!zero.is_empty() && !zero_plan(layout, &d.mips, &zero).regions.is_empty()) {
+                        observe_dense_copy_queue(v, aspect, io.rec.graphics_queue(), false);
+                    } else {
+                        v.native_check(wf::DENSE_QUEUE, 0, Predicate::Outside("no_dense_copy_regions"), Some(*base), None);
+                    }
+                });
                 refused.push((*base, why));
                 continue;
             }
             let zero_plan = zero_plan(layout, &d.mips, &zero);
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
-                if let Err(why) = check_map_copy_queue(aspect, io.rec.graphics_queue()) {
+                let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
+                self.contents.ledger.diagnostics.what_if(|v| note_dense_copy_queue(v, aspect, queue, true));
+                if let Err(why) = queue {
                     refused.push((*base, why));
                     continue;
                 }
+            } else {
+                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::DENSE_QUEUE, 0,
+                    Predicate::Outside("no_dense_copy_regions"), Some(*base), None));
             }
             jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }

@@ -158,6 +158,8 @@ pub(crate) enum Outcome {
     Selector { taken: bool, route: &'static str },
     Assumed { pass: bool, proof: &'static str },
     Tainted { pass: bool, source: &'static str },
+    AssumedSelector { taken: bool, proof: &'static str, route: &'static str },
+    ImageFenceTainted { pass: bool, specimen: &'static str },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -173,6 +175,7 @@ pub(crate) enum Outcome {
     ImageDomain(wifimg::Domain),
     ImageValues { set: wifimg::wifimg_create::Set, actual: Option<bool> },
     ImageTainted { source: &'static str, pass: bool },
+    ImageFenceDomain(wifimg::fence::Domain),
     NotApplicable(&'static str),
     Unresolved(&'static str),
 }
@@ -198,6 +201,7 @@ struct Check {
     value: Option<u64>,
     reason: Option<&'static str>,
     guard: wifdraw::GuardId,
+    image_native: Option<wifimg::fence::NativePredicate>,
     blockers: Vec<Blocker>,
     #[cfg(test)]
     native_predicate: bool,
@@ -209,7 +213,7 @@ impl Check {
     ) -> Self {
         Self {
             rule, part, outcome, value, reason, blockers, guard: Default::default(),
-            compute_native: None, native: None, records: None, native_copy_predicate: false,
+            compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: true,
         }
@@ -258,6 +262,7 @@ pub(crate) struct Scope {
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     image_visits: Vec<wifimg::Visit>,
+    pub(in crate::gpu::native_frame) picture_what_if_cursor: usize,
 }
 
 struct Snapshot {
@@ -302,7 +307,7 @@ impl Scope {
             self.cp_completion.push((at, visits.len()));
         }
         visits.push(Check {
-            compute_native: None, native: None, records: None,
+            compute_native: None, image_native: None, native: None, records: None,
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
             reason: None, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
@@ -423,7 +428,7 @@ impl Scope {
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.checks.entry(at).or_default().push(Check {
-            rule, part, outcome, value, reason, guard: Default::default(), compute_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule, part, outcome, value, reason, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -447,7 +452,7 @@ impl Scope {
         reason: Option<&'static str>, predicate: wifcomp::NativePredicate,
     ) {
         self.checks.entry(at).or_default().push(Check {
-            compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
+            image_native: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -521,7 +526,7 @@ impl Scope {
             Outcome::ZeroDepends
         };
         checks.push(Check {
-            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), compute_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -646,6 +651,9 @@ impl Scope {
                 }
                 if check.compute_native.is_some() {
                     text.push_str(" predicate=native");
+                }
+                if let Some(native) = check.image_native {
+                    let _ = write!(text, " native_predicate=1{}", native.branch_suffix());
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
@@ -780,6 +788,8 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
         Outcome::Tainted { pass, source } => format!("mode=TAINTED source={source} outcome={} sample_only=true coverage=observed_sample reason={reason}", label(pass)),
+        Outcome::AssumedSelector { taken, proof, route } => format!("mode=ASSUMED({proof}) selector={route} taken={taken}"),
+        Outcome::ImageFenceTainted { pass, specimen } => format!("mode=ASSUMED({specimen}) outcome={} tainted=true sample_only=true reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -805,6 +815,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::ImageTainted { source, pass } => format!(
             "mode=ASSUMED(tainted:{source}) outcome={} sample_only=true repair_domain=unresolved reason={reason}", label(pass)),
 
+        Outcome::ImageFenceDomain(domain) => domain.template(reason),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
@@ -832,6 +843,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::ImageDomain(domain) if domain.depends() => Some(4),
         Outcome::ImageValues { set, .. } if set.has_failures() => Some(4),
         Outcome::ImageTainted { .. } => Some(8),
+        Outcome::ImageFenceDomain(domain) if domain.depends() => Some(4),
+        Outcome::ImageFenceDomain(domain) if domain.fails_for_all() => Some(2),
+        Outcome::ImageFenceTainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

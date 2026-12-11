@@ -1169,6 +1169,33 @@ fn summary(runs: &[Run], name: Option<&str>) {
 // The saved-frame tool: `save <dir> <n> [screen]` and `save-count <n>` (`native_frame::save`)
 // ---------------------------------------------------------------------------------------------
 
+use super::native_frame::savefmt::{MapPlane, PlaneChange};
+
+static MAP_PLANES_ARMED: AtomicBool = AtomicBool::new(false);
+static MAP_PLANES: Mutex<Vec<MapPlane>> = Mutex::new(Vec::new());
+
+pub(super) fn map_plane_capture_armed() -> bool {
+    MAP_PLANES_ARMED.load(Ordering::Relaxed)
+}
+
+/// Called only where the capture's image store publishes a new plane or
+/// changes its owner. No draw-time scan and no additional map-log event.
+pub(super) fn note_map_plane(image: u64, aspect: ash::vk::ImageAspectFlags, start: u64, end: Option<u64>, change: PlaneChange) {
+    if map_plane_capture_armed() {
+        let mut planes = MAP_PLANES.lock();
+        if MAP_PLANES_ARMED.load(Ordering::Relaxed) {
+            let generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
+            planes.push(MapPlane { generation, image, aspect: aspect.as_raw(), start, end, change });
+        }
+    }
+}
+
+fn take_map_planes() -> Vec<MapPlane> {
+    let mut planes = MAP_PLANES.lock();
+    MAP_PLANES_ARMED.store(false, Ordering::Relaxed);
+    std::mem::take(&mut *planes)
+}
+
 /// Arms the tool for `frames` consecutive frames from the next flip boundary. With a directory it writes an
 /// NFSAVE1 save (never over an existing one); with none it only prints, per frame, what a save would hold.
 /// The old core runs every frame as it does without the tool (the title is held at frame boundaries only).
@@ -1226,6 +1253,7 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
             SEEDING.store(false, Ordering::SeqCst);
             GPU_NOTING.store(false, Ordering::SeqCst);
             GPU_W.lock().clear();
+            take_map_planes();
             gpu_before_begin(None);
             // (The pages the tool's takes reset stay owed to the other callers: `mem` keeps that debt.)
             crate::mem::save_ww_arm(false);
@@ -1268,12 +1296,13 @@ struct FrameStart {
     resources: Vec<Registered>,
     /// The kernel's map table and the PRT apertures at this hold (a saved frame, not the lead frame).
     maps: Option<super::native_frame::save::FrameMaps>,
+    map_planes: Vec<MapPlane>,
     /// The pages the hold's reset take of the CPU's write marks found (`cpuh-<i>.pages`: sorted 4 KiB page addresses), when the list
     /// is complete: None for the lead frame, after an earlier attempt at the hold, or when another caller's failed query lost pages.
     cpuh: Option<Vec<u64>>,
     /// The mapping table's generation when the frame ended (the title still held) and the changes since the hold
     /// (`mem::changes_since`; None: the change log no longer reached back): set with `maps`, when the frame is recorded.
-    maps_end: Option<(u64, Option<(u64, Vec<(u64, u64, u64)>)>)>,
+    maps_end: Option<(u64, Option<(u64, Vec<crate::mem::MapChange>)>)>,
 }
 
 /// The registered resources at a hold: (handle, owner, owner name, address, size, kind, name).
@@ -1805,7 +1834,13 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             });
             // (Kept for a saved frame only; sorted and distinct: a few thousand pages, microseconds.)
             let cpuh = (images && hold_complete).then(|| super::native_frame::savefmt::normalise_pages(&hold_pages));
-            FrameStart { regs, copy, gimg, resources, maps, cpuh, maps_end: None }
+            let map_planes = maps.as_ref().map_or_else(Vec::new, |maps| {
+                take_map_planes();
+                let planes = crate::gpu::images::with(|im| im.save_map_planes(maps.generation));
+                MAP_PLANES_ARMED.store(true, Ordering::Release);
+                planes
+            });
+            FrameStart { regs, copy, gimg, resources, maps, map_planes, cpuh, maps_end: None }
         });
         let Some(start) = start else {
             RECORDING.store(false, Ordering::SeqCst);
@@ -1859,11 +1894,13 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         GPU_NOTING.store(false, Ordering::SeqCst);
         RECORDING.store(false, Ordering::SeqCst);
         FETCHING.store(false, Ordering::SeqCst);
+        let plane_changes = take_map_planes();
         if quiet {
             let mut start = start;
+            start.map_planes.extend(plane_changes);
             // (The frame's end, the title still held: what the mapping table did since the hold.)
             if let Some(m) = &start.maps {
-                start.maps_end = Some((crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::changes_since(m.generation)));
+                start.maps_end = Some((crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::map_changes_since(m.generation)));
             }
             return Some(start);
         }
@@ -1965,7 +2002,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
         let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes and {} wait releases, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.rel.len(), cpu.tail.len(), cpu_take_ms);
-        let (mut gimg, resources, frame_maps, maps_end, cpuh) = (start.gimg, start.resources, start.maps, start.maps_end, start.cpuh);
+        let (mut gimg, resources, frame_maps, maps_end, map_planes, cpuh) =
+            (start.gimg, start.resources, start.maps, start.maps_end, start.map_planes, start.cpuh);
         let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(start.copy), gpu_writes, gpu_before, cp_known, cpu: Some(Arc::new(cpu)), backed: std::mem::take(&mut gimg.backed), wrote: gimg.wrote.take() };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
@@ -2174,6 +2212,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     fm.maps = Some(w.maps);
                     fm.prt = w.prt;
                     fm.mapchg = w.mapchg;
+                    fm.map_planes = map_planes;
                 }
                 meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {

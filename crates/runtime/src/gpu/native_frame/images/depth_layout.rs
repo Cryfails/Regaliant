@@ -311,6 +311,14 @@ impl PlaneLayout {
         self.check(which, ask, (0, levels), (0, layers))?;
         Ok(())
     }
+
+    /// Candidate made solely from this held plane's normalized declaration.
+    /// The caller still checks the image, base and requested intervals.
+    pub(super) fn remap_reference_layout(self) -> Result<NativeLayout, &'static str> {
+        let desc = SurfaceDesc { slices: self.layers, ..self.desc };
+        if self.samples == 1 { NativeLayout::for_game(&desc) }
+        else { NativeLayout::for_game_msaa(&desc, self.samples) }.map_err(|r| r.name())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

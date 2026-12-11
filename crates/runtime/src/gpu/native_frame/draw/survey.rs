@@ -101,7 +101,7 @@ fn capture_mask(
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     /// Every reason the draw at `c` fails for on its own. `pair`: its stages when they prepared, else `prepare_err`: why not.
     /// `first`: the refusal the walk named.
     #[allow(clippy::too_many_arguments)]
@@ -621,7 +621,7 @@ const DRAW_RESOLVE_JOBS: DrawRule = DrawRule::new("draw.program.resolver_capacit
 const DRAW_RESOLVE_RING: DrawRule = DrawRule::new("draw.program.resolver_available", resolve::refusal::NO_RING, "actual native resolver ring");
 const MRT_CLASSES: DrawRule = DrawRule::new("draw.program.mrt_classes", "-", "Vulkan fragment output and attachment format compatibility");
 
-impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     pub(super) fn what_if_prefix(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, visit: &mut DrawVisit<'_>) {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         let words = draw_packet_words(c.opcode);

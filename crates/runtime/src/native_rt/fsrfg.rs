@@ -221,11 +221,11 @@ pub fn stage_for(ex: &mut Exec, f: u64, view: &DlssView, depth: Img, motion: Img
             v.pop_front();
         }
         let cam = view.camera;
-        // (DLSS's sample offset is the opposite of FSR's: the FSR upscaler's own here, as its
-        // `Eval` takes it; the vectors' scale is the same for both.)
+        // (The jitter as the image's shift, the same for DLSS's view and FSR's since
+        // 2026-12-11 (run -212509); the vectors' scale is the same for both.)
         v.push_back((f, View {
             render: size,
-            jitter: (-view.jitter.0, -view.jitter.1),
+            jitter: view.jitter,
             mv_scale: view.mv_scale,
             near: view.near,
             far: view.far,

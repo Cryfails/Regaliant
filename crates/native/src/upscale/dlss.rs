@@ -1275,7 +1275,7 @@ fn view_of(c: &Camera) -> M4 {
 /// read in its source 2.14.16: an image of any other format is described to DLSS without a
 /// format, and Streamline logs "Cannot have undefined format" for it at every evaluation).
 /// One frame's view as Streamline's constants take it (`constants`): the render size, the
-/// jitter in render pixels as the sample's offset, the motion vectors' scale to render pixels,
+/// jitter in render pixels as the image's shift, the motion vectors' scale to render pixels,
 /// the camera's planes and field of view, a cut, the camera.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -1477,11 +1477,12 @@ impl Dlss {
         let token = sl.token(f.index)?;
         let view = View {
             render: e.render,
-            // (DLSS's convention: the sample's offset in the motion vectors' direction, NVIDIA's
-            // guide 3.7.3: the opposite of the image's shift as drawn, which FSR is told. Told
-            // the image's shift, DLSS's picture was 1.1-2.9 dB further from native 4K on a still
-            // camera, NATIVE-TRIED.md 2026-12-11.)
-            jitter: (-e.jitter.0, -e.jitter.1),
+            // (The image's shift as drawn, as FSR and XeSS are told: with each frame told its
+            // own jitter, DLSS Quality's detail rose from 0.70 to 0.86 of the reference's
+            // standing and from 0.57 to 0.84 turning against the opposite sign, DLAA's from 0.80
+            // to 0.85 and 0.72 to 0.83; run -212509. The opposite sign kept until then came from
+            // a test made while every frame was told another frame's jitter.)
+            jitter: e.jitter,
             mv_scale: e.mv_scale,
             near: e.near,
             far: e.far,

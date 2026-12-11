@@ -1109,11 +1109,11 @@ fn fg_views(dev: &ash::Device, depth: Img, motion: Img) -> Result<(Img, Img), St
 }
 
 /// The view Streamline's constants take of this frame for frame generation: as DLSS's (the
-/// sample's offset the opposite of the image's shift), the title's vectors' scale.
+/// jitter as the image's shift), the title's vectors' scale.
 fn fg_view(render: (u32, u32), jitter: (f32, f32), reset: bool, cam: Option<crate::jitter::Cam>) -> ::native::upscale::dlss::View {
     ::native::upscale::dlss::View {
         render,
-        jitter: (-jitter.0, -jitter.1),
+        jitter,
         mv_scale: (-(render.0 as f32), -(render.1 as f32)),
         near: cam.map_or(0.1, |c| c.near),
         far: cam.map_or(3000.0, |c| c.far),
@@ -1138,8 +1138,14 @@ fn covers(i: &Img, size: (u32, u32)) -> bool {
 /// offset in clip units, its scale half a pixel's width or less, made pixels of the render
 /// size.
 fn jitter_px(j: Option<crate::jitter::Jitter>, render: (u32, u32)) -> (f32, f32) {
-    j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32))
+    let p = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
+    let s = AB_JIT_SIGN.load(Relaxed);
+    (if s & 1 != 0 { -p.0 } else { p.0 }, if s & 2 != 0 { -p.1 } else { p.1 })
 }
+
+/// Test (`native set jitsign <n>`): the jitter every upscaler and frame generation is told,
+/// negated in x (bit 0) and in y (bit 1) on top of each one's own convention.
+pub static AB_JIT_SIGN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The jitter of flip `flip`'s view where it is beyond half a pixel at its colour's size
 /// `render`: the view was made for another render size (the frame a change of size reaches

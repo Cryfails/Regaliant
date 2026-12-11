@@ -122,6 +122,30 @@ pub(super) fn first_lane_warning(lanes: u32, pc: u32) -> String {
     }
 }
 
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
+
+#[inline]
+fn within_32_covered<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, frame: super::SgFrame,
+) -> bool {
+    if frame.refusal().is_some() {
+        crate::decide!(P, evaluation, "wave.within_32.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.within_32.fail", false)
+    }
+}
+
+#[inline]
+fn unexchanged_covered<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, frame: super::SgFrame,
+) -> bool {
+    if frame.refusal().is_some() {
+        crate::decide!(P, evaluation, "wave.unexchanged.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "wave.unexchanged.fail", false)
+    }
+}
+
 use super::what_if::wave_checks::{OUTSIDE_EXCHANGE, WITHIN_32};
 
 /// The lane read `wave_read` makes when the workgroup exchange does not take it: a shuffle in the subgroup, with the route's warning.
@@ -129,24 +153,21 @@ pub(super) fn unexchanged_read<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v
     let u = tr.t.u32;
     let route = lane_read(tr.spec.wave64, tr.sg_waves, tr.spec.stage == Stage::Compute, tr.subgroup_lanes);
     // A frame the size refuses was named by `frame_site` at this form (`wave_read`): not named a second time.
-    let named = tr.frame.refusal().is_some();
     let mask = match route {
         LaneRead::Subgroup { mask } => mask,
         LaneRead::Within32 => {
-            if !named {
-                tr.lowering_branch(WITHIN_32, Some(ins.pc), false);
+            let covered = tr.sealed_lowering(WITHIN_32.id, Some(ins.pc), tr.frame,
+                within_32_covered::<Off>, within_32_covered::<On>);
+            if !covered {
                 tr.warn(format!("{:#x}: {WITHIN_32_WARNING}", ins.pc));
-            } else {
-                tr.lowering_branch(WITHIN_32, Some(ins.pc), true);
             }
             31
         }
         LaneRead::Refused(name) => {
-            if !named {
-                tr.lowering_branch(OUTSIDE_EXCHANGE, Some(ins.pc), false);
+            let covered = tr.sealed_lowering(OUTSIDE_EXCHANGE.id, Some(ins.pc), tr.frame,
+                unexchanged_covered::<Off>, unexchanged_covered::<On>);
+            if !covered {
                 tr.warn(format!("{name}: {:#x}: {UNEXCHANGED_WARNING} on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
-            } else {
-                tr.lowering_branch(OUTSIDE_EXCHANGE, Some(ins.pc), true);
             }
             31
         }

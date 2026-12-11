@@ -647,3 +647,103 @@ fn wave_reduction_domains() {
     let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &proofs).unwrap();
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }
+
+#[path = "translation_domains.rs"]
+mod translation_domains;
+
+#[test]
+fn translation_seal_domains() {
+    const CATALOGUE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.tsv");
+    let entries = translation_domains::entries();
+    let keys: BTreeSet<_> = entries.iter().map(|entry| entry.row).collect();
+    let sorted = [
+        "crates/rdna/src/vgprs.rs", "crates/rdna/src/analysis.rs",
+        "crates/rdna/src/translate/alu.rs", "crates/rdna/src/translate/sgframe.rs",
+        "crates/rdna/src/translate/wlane.rs",
+    ];
+    let rows: Vec<_> = catalogues::parse("wiftrans", CATALOGUE).unwrap().into_iter()
+        .filter(|row| row.key.owner.split_once("::").is_some_and(|(file, _)| sorted.contains(&file)))
+        .collect();
+    assert_eq!(rows.len(), 53);
+    assert_eq!(rows.iter().map(|row| row.key).collect::<BTreeSet<_>>(), keys);
+    let batches = translation_domains::collect(&entries);
+    let domains = translation_domains::domains(&entries);
+    let proofs = Proofs { domains: &domains, ..Proofs::default() };
+    let audit = verify(rows, &entries, &batches, AuditMode::UNIT, &proofs).unwrap();
+    eprint!("{}", audit.report());
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+}
+
+
+#[test]
+fn translation_replay_matches_consumed_native_wave_guards() {
+    use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+    use crate::gpu::offer_modes::Modes;
+    use rdna::translate::{self, SgFrame, Stage};
+
+    let mut capture = translation_replay::Capture::default();
+    let mut batch = WitnessBatch::default();
+    let device = Modes::NONE;
+    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
+    spec.wave64 = true;
+    let mut words = wave_reduction::REDUCTION;
+    for (version, valid) in [true, false].into_iter().enumerate() {
+        let at = capture.operands(12, 1, device.digest_bits(), "captured graphics specialization");
+        if !valid {
+            words[15] = 0x0001_3f12;
+        }
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+        let output = device.translate_sealed::<true>(&code, &plan, &spec, &mut batch, at, |_| {});
+        let off = translate::what_if::translate_for_replay(
+            &code, &plan, &spec, SgFrame::Exact32, device.gfx_lanes, device.pops_memory_model,
+        );
+        assert_eq!(output.map(|out| (out.spirv, out.warnings)), off.map(|out| (out.spirv, out.warnings)));
+        let branch = if valid { "wave.chain.accept" } else { "wave.chain.reject" };
+        assert!(batch.events().any(|(w, _, input)| {
+            w.branch() == branch && input.row.check == "site.39c132a1ef5b.1"
+                && input.occurrence.command == 12 && input.occurrence.version == version as u64
+                && input.occurrence.generation >> 56 == 1
+        }));
+    }
+    let mut report = String::new();
+    capture.report(&batch, &mut report);
+    assert!(report.contains("rejected=0"), "{report}");
+    assert!(!report.contains("exact_rows=0"), "{report}");
+}
+
+
+#[test]
+fn translation_replay_records_the_signature_pops_preparation_uses() {
+    use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+    use crate::gpu::offer_modes::Modes;
+    use rdna::translate::{self, SgFrame, Stage};
+
+    let mut capture = translation_replay::Capture::default();
+    let mut batch = WitnessBatch::default();
+    let device = Modes::NONE;
+    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
+    spec.cs_rsrc2 = translate::RSRC2_LOAD_COLLISION_WAVEID;
+    spec.vgprs = Some(rdna::vgprs::Allocation::of_field(0, false));
+    // A delivered collision slot makes native POPS validate every retained
+    // scalar read, even in a program without the ordered polling loop.
+    for (mnemonic, expected) in [("v_mov_b32", "vgpr.relative_sig.pass"), ("v_movrels_b32", "vgpr.relative_sig.fail")] {
+        let opcode = rdna::tables::VOP1.iter().find(|(_, name)| name.split('/').next() == Some(mnemonic)).unwrap().0;
+        let words = [0x7e02_0100 | u32::from(opcode) << 9, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+        let source = capture.operands(21, 1, device.digest_bits(), "captured graphics specialization");
+        let output = device.translate_sealed::<true>(&code, &plan, &spec, &mut batch, source, |_| {});
+        let native = translate::what_if::translate_for_replay(
+            &code, &plan, &spec, SgFrame::Exact32, device.gfx_lanes, device.pops_memory_model,
+        );
+        assert_eq!(output.map(|out| (out.spirv, out.warnings)), native.map(|out| (out.spirv, out.warnings)));
+        assert!(batch.events().any(|(w, _, input)| {
+            w.branch() == expected && input.row.check == "site.3d99c27cb0e9.1"
+        }), "{mnemonic}");
+    }
+    let mut report = String::new();
+    capture.report(&batch, &mut report);
+    assert!(report.contains("seal_translation_check=site.3d99c27cb0e9.1 branch=vgpr.relative_sig.fail"), "{report}");
+    assert!(report.contains("rejected=0"), "{report}");
+}

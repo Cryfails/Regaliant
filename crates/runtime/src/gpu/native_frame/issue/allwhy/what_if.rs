@@ -421,7 +421,8 @@ pub(crate) struct Scope {
     pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
-    sealed: rdna::seal::WitnessBatch,
+    pub(crate) sealed: rdna::seal::WitnessBatch,
+    pub(crate) translation_seal: crate::seal_audit::translation_replay::Capture,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -933,6 +934,7 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        self.translation_seal.report(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

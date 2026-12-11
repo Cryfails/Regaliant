@@ -475,7 +475,6 @@ pub(in crate::gpu::native_frame) fn dispatch(
         }
     };
     super::wiftrans_rdna::vgprs(scope, at, COMPUTE, &words, &code);
-    super::wiftrans_rdna::dpp(scope, at, COMPUTE, &code);
     super::wiftrans_rdna::pops_instructions(scope, at, COMPUTE, &words, &code, translate::Stage::Compute);
     let rsrc1 = captured.rsrc1;
     super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, Stage::Compute, rsrc1);
@@ -722,8 +721,20 @@ fn compute_lowering(
     let spec = native_store::specialization_spec(&regs, wave64, resources, bindless, false, code, plan, &modes.lod_offer());
     let result = scope.shader_checks.translation(TranslationRoute::ComputeLowering, hash, words, spec, |spec| {
         let mut lowering = Vec::new();
-        let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
-            .and_then(|_| native_store::translate_specialization_observed(words, hash, spec.clone(), &mut lowering));
+        let mut evidence = rdna::seal::WitnessBatch::default();
+        let result = native_store::lowering_lanes(code, &regs, wave64, threads, true).and_then(|_| {
+            native_store::specialize(spec.clone(), |spec| {
+                // A padded specialization replaces the preliminary module, its visits and its seal batch.
+                lowering.clear();
+                evidence = rdna::seal::WitnessBatch::default();
+                let path = if spec.lane_pad { "captured padded compute specialization" } else { "captured compute specialization" };
+                let source = scope.translation_seal.operands(at.cmd(), COMPUTE, modes.digest_bits(), path);
+                crate::gpu::shaders::translate_code_unkept_with_plan(words, hash, spec, true, |code, plan, spec| {
+                    modes.translate_sealed::<false>(code, plan, spec, &mut evidence, source, |row| lowering.push(row))
+                })
+            })
+        });
+        scope.translation_seal.adopt(evidence);
         match result {
             Ok((_, compiled)) => {
                 Translation { translated: true, offer: None, detail: compiled.out.warnings.into_iter().map(Into::into).collect(), visits: [None; 3], emission: lowering }
@@ -2005,8 +2016,8 @@ mod tests {
         scope.canonical(&Frame::new(0));
         let mut text = String::new();
         scope.report(0, &mut text, &mut Summary::default());
-        assert_eq!(text.matches("native_predicate=true reason=rdna_alu_unsupported branch=site.bed5f3f65497.1").count(), 1, "{text}");
-        assert!(text.contains("mode=EXACT outcome=PASS native_predicate=true reason=lane_mode_needs_32 branch=site.13ea251592b8.1"), "{text}");
+        assert!(text.contains("seal_translation_check=site.bed5f3f65497.1 branch=alu.unsupported.fail outcome=Fail occurrences=1"), "{text}");
+        assert!(text.contains("seal_translation_check=site.13ea251592b8.1 branch=wave.lane_mode.exact outcome=Pass occurrences=2"), "{text}");
         assert!(text.contains(reason), "{text}");
         assert!(text.contains(native_store::refusal::PARTIAL_GROUP), "{text}");
     }

@@ -528,6 +528,43 @@ pub(super) fn sealed_or_reads(
     or_reads_checked::<false, On>(code, pc, evaluation, |_| {})
 }
 
+/// Replay owns the prepared body so the normal lane-read emitter can
+/// evaluate only the reductions it actually needs. All native predicates
+/// receive the same block bounds and EXEC facts as the eager native walk.
+pub(super) struct PreparedReads {
+    code: Box<[Inst]>,
+    facts: Facts,
+    starts: BTreeSet<u32>,
+    indices: HashMap<u32, usize>,
+}
+
+impl PreparedReads {
+    pub(super) fn new(code: &[Inst]) -> Option<Self> {
+        let indices: HashMap<u32, usize> = code.iter().enumerate()
+            .filter(|(_, ins)| matches!(ins.const_lane_op(), Some((false, _, 31 | 63))))
+            .map(|(index, ins)| (ins.pc, index))
+            .collect();
+        if indices.is_empty() {
+            return None;
+        }
+        Some(Self { code: code.into(), facts: analyze(code)?, starts: block_starts(code), indices })
+    }
+
+    pub(super) fn has(&self, pc: u32) -> bool {
+        self.indices.contains_key(&pc)
+    }
+
+    pub(super) fn read<P: EvaluationPolicy>(
+        &self, pc: u32, evaluation: &mut Evaluation<'_, P>,
+    ) -> Option<OrRead> {
+        let &site = self.indices.get(&pc)?;
+        let (_, reg, lane) = self.code[site].const_lane_op().expect("prepared lane-read instruction");
+        let lo = (0..=site).rev().find(|&j| self.starts.contains(&self.code[j].pc)).unwrap_or(0);
+        let result = select_read::<false, P>(&self.code, &self.facts, lo, site, reg, lane, evaluation, |_, _, _| {});
+        read_route(result.ok(), evaluation)
+    }
+}
+
 fn or_reads_checked<const SURVEY: bool, P: EvaluationPolicy>(
     code: &[Inst],
     selected_pc: u32,
@@ -1028,9 +1065,9 @@ fn join_source<P: EvaluationPolicy>(
 /// recognizer's result. Until this point, candidates can still be discarded.
 #[inline]
 pub(super) fn read_route<P: EvaluationPolicy>(
-    reads: &HashMap<u32, OrRead>, pc: u32, evaluation: &mut Evaluation<'_, P>,
+    read: Option<OrRead>, evaluation: &mut Evaluation<'_, P>,
 ) -> Option<OrRead> {
-    crate::consume_decision!(P, evaluation, "wave.reduction.consume", reads.get(&pc).copied())
+    crate::consume_decision!(P, evaluation, "wave.reduction.consume", read)
 }
 
 #[inline]
@@ -1090,7 +1127,7 @@ mod tests {
                     specialization: "fragment-wave64-exact32",
                 });
                 let reads = sealed_or_reads(code, ins.pc, &mut evaluation);
-                let _ = read_route::<On>(&reads, ins.pc, &mut evaluation);
+                let _ = read_route::<On>(reads.get(&ins.pc).copied(), &mut evaluation);
             }
             for (event, _, _) in batch.events() {
                 let site = match event.predicate() {

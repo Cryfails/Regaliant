@@ -43,6 +43,7 @@
 use super::EmissionHook;
 use super::{e, Output, Plan, Spec, R, T};
 use crate::Inst;
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
 use rspirv::spirv::Word;
 
 /// What the translation does about the subgroup size of the stage it is made for.
@@ -176,28 +177,44 @@ impl<H: EmissionHook> T<'_, H> {
     /// A guest cross-lane form at `pc` (what it is, for the name): where the frame is `Refused` the translation warns, naming the
     /// refusal first. A warning is a refusal in the native store.
     pub(super) fn frame_site(&mut self, pc: u32, what: &str) {
-        if let Some(name) = self.frame.refusal() {
-            self.lowering_branch(FRAME_SITE, Some(pc), false);
+        let refusal = self.sealed_lowering(FRAME_SITE.id, Some(pc), self.frame, frame_refusal::<Off>, frame_refusal::<On>);
+        if let Some(name) = refusal {
             self.warn(format!("{name}: {pc:#x}: {what}{FRAME_WARNING}"));
-        } else {
-            self.lowering_branch(FRAME_SITE, Some(pc), true);
         }
+    }
+}
+
+#[inline]
+fn frame_refusal<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, frame: SgFrame) -> Option<&'static str> {
+    match frame.refusal() {
+        Some(name) => crate::decide!(P, evaluation, "wave.frame.fail", Some(name)),
+        None => crate::decide!(P, evaluation, "wave.frame.pass", None),
+    }
+}
+
+#[inline]
+fn lane_mode_refusal<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (frame, sg_waves, sg_used, spec): (SgFrame, bool, bool, &Spec),
+) -> Option<&'static str> {
+    if frame == SgFrame::Exact32 {
+        return crate::decide!(P, evaluation, "wave.lane_mode.exact", None);
+    }
+    match lane_mode(sg_waves, sg_used, spec) {
+        Some(mode) => crate::decide!(P, evaluation, "wave.lane_mode.fail", Some(mode)),
+        None => crate::decide!(P, evaluation, "wave.lane_mode.none", None),
     }
 }
 
 /// An old-core lane mode in use (they assume 32-lane subgroups, and none is set by the native store): a warning where the frame is
 /// not `Exact32`.
 pub(super) fn note_lane_modes<H: EmissionHook>(tr: &mut T<'_, H>) {
-    if tr.frame == SgFrame::Exact32 {
-        tr.lowering_branch(LANE_MODE, None, true);
-        return;
-    }
-    let sg_used = !(tr.sg.leaders.is_empty() && tr.sg.ballots.is_empty() && tr.sg.results.is_empty() && tr.sg.ranks.is_empty() && tr.sg.lane0.is_empty());
-    if let Some(m) = lane_mode(tr.sg_waves, sg_used, tr.spec) {
-        tr.lowering_branch(LANE_MODE, None, false);
-        tr.warn(format!("{}: {m} is written for 32-lane subgroups", refusal::LANE_MODE_NEEDS_32));
-    } else {
-        tr.lowering_branch(LANE_MODE, None, true);
+    let sg_used = tr.frame != SgFrame::Exact32
+        && !(tr.sg.leaders.is_empty() && tr.sg.ballots.is_empty() && tr.sg.results.is_empty()
+             && tr.sg.ranks.is_empty() && tr.sg.lane0.is_empty());
+    let refusal = tr.sealed_lowering(LANE_MODE.id, None, (tr.frame, tr.sg_waves, sg_used, tr.spec),
+        lane_mode_refusal::<Off>, lane_mode_refusal::<On>);
+    if let Some(mode) = refusal {
+        tr.warn(format!("{}: {mode} is written for 32-lane subgroups", refusal::LANE_MODE_NEEDS_32));
     }
 }
 

@@ -36,7 +36,7 @@ pub(super) mod emit_checks;
 pub use emit_checks::{EmissionInputs, NativeDecision, NativeEmission, NativeEmissionMode, append_proofs, emission, emission_candidate, emission_inputs, emission_inputs_with_builder, memory_segment};
 pub mod pops_checks;
 pub(crate) mod wave_checks;
-pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs};
+pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs, vgpr_sizing_inputs, vgpr_uniform_opcode};
 pub use wave_checks::{lowering_skipped, lowering_unavailable};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
@@ -390,9 +390,8 @@ pub fn position_layout(
 
 /// Standalone POPS terms which read only an established instruction and its
 /// command's stage. The remaining protocol proof requires the real Spec.
-pub fn pops_instructions(code: &[crate::Inst], stage: super::Stage, mut visit: impl FnMut(Visit)) {
-    super::pops::instruction_checks(code, stage == super::Stage::Fragment, &mut visit);
-    wave_checks::send_messages(code, stage, visit);
+pub fn pops_instructions(code: &[crate::Inst], stage: super::Stage, visit: impl FnMut(Visit)) {
+    super::pops::instruction_checks(code, stage == super::Stage::Fragment, visit);
 }
 
 pub fn pops_protocol(code: &[crate::Inst], spec: &super::Spec, visit: impl FnMut(Visit)) -> Option<u32> {

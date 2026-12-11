@@ -91,6 +91,11 @@ fn relative_name(name: &str) -> bool {
 // replay collector also walks later instructions after a refused extent.
 trait Observe {
     const CONTINUE_SPANS: bool = false;
+    const SEALED: bool = false;
+
+    fn evaluation(&mut self, _site: &'static Site) -> Option<Evaluation<'_, On>> {
+        None
+    }
     fn check(&mut self, _site: &'static Site, _pass: bool) {}
     fn opcode(&mut self, _site: &'static Site, _check: NativePredicate) {}
 }
@@ -127,6 +132,7 @@ impl<V: FnMut(&'static Site, Verdict)> Observe for Replay<V> {
     }
 }
 
+use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
 use crate::translate::what_if::{NativePredicate, Site, Verdict, Visit, wave_checks};
 
 const fn check(id: &'static str, refusal: &'static str, source: &'static str) -> Site {
@@ -174,16 +180,365 @@ const MEMORY_DWORDS: &Site = &check("site.5e0dc25434ee.2", "vgpr_mem_op_unlisted
 const MEMORY_WIDTH: &Site = &check("site.90abde098a42.2", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §§12.14–12.15 and 13.8, VMEM data widths");
 const IMAGE_OPCODE: &Site = &check("site.a9abe47d929b.1", "vgpr_mimg_op_unlisted", "AMD RDNA2 ISA §§12.16, 13.7.1, MIMG opcodes");
 
-#[inline]
-fn require(visit: &mut impl Observe, site: &'static Site, pass: bool) -> Result<(), &'static str> {
-    visit.check(site, pass);
-    pass.then_some(()).ok_or(site.refusal)
+struct SealedSizing<'a, F> {
+    pc: u32,
+    batch: &'a mut WitnessBatch,
+    provide: F,
 }
 
-#[inline]
-fn require_opcode(visit: &mut impl Observe, site: &'static Site, pass: bool) -> Result<(), &'static str> {
-    visit.opcode(site, NativePredicate::evaluated(pass));
-    pass.then_some(()).ok_or(site.refusal)
+impl<F: FnMut(u32, &'static str) -> Option<Input>> Observe for SealedSizing<'_, F> {
+    const SEALED: bool = true;
+
+    fn evaluation(&mut self, site: &'static Site) -> Option<Evaluation<'_, On>> {
+        let input = (self.provide)(self.pc, site.id)?;
+        assert_eq!(input.row.check, site.id, "VGPR input selected for a different check");
+        Some(Evaluation::begin(self.batch, || input))
+    }
+}
+
+type NativeCheck<P, A, R> = fn(&mut Evaluation<'_, P>, A) -> R;
+
+#[inline(always)]
+fn adopt_sizing<P: EvaluationPolicy, R>(evaluation: &mut Evaluation<'_, P>, admitted: R) -> R {
+    crate::consume_decision!(P, evaluation, "vgpr.sizing.consume", admitted)
+}
+
+#[inline(always)]
+fn sizing_guard<V: Observe, A, R>(
+    visit: &mut V,
+    site: &'static Site,
+    operand: A,
+    off: NativeCheck<Off, A, R>,
+    on: NativeCheck<On, A, R>,
+) -> R {
+    if V::SEALED && let Some(mut evaluation) = visit.evaluation(site) {
+        let admitted = on(&mut evaluation, operand);
+        return adopt_sizing(&mut evaluation, admitted);
+    }
+    off(&mut Evaluation::off(), operand)
+}
+
+#[inline(always)]
+fn require<V: Observe, A>(
+    visit: &mut V,
+    site: &'static Site,
+    operand: A,
+    off: NativeCheck<Off, A, bool>,
+    on: NativeCheck<On, A, bool>,
+) -> Result<(), &'static str> {
+    let admitted = sizing_guard(visit, site, operand, off, on);
+    visit.check(site, admitted);
+    admitted.then_some(()).ok_or(site.refusal)
+}
+
+#[inline(always)]
+fn require_opcode<V: Observe, A>(
+    visit: &mut V,
+    site: &'static Site,
+    operand: A,
+    off: NativeCheck<Off, A, bool>,
+    on: NativeCheck<On, A, bool>,
+) -> Result<(), &'static str> {
+    let admitted = sizing_guard(visit, site, operand, off, on);
+    visit.opcode(site, NativePredicate::evaluated(admitted));
+    admitted.then_some(()).ok_or(site.refusal)
+}
+
+#[inline(always)]
+fn unknown_opcode_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: Option<&str>) -> bool {
+    if name.is_some() {
+        crate::decide!(P, evaluation, "vgpr.unknown_opcode.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.unknown_opcode.fail", false)
+    }
+}
+
+#[inline(always)]
+fn relative_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
+    if !relative_name(name) {
+        crate::decide!(P, evaluation, "vgpr.relative_sig.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.relative_sig.fail", false)
+    }
+}
+
+#[inline(always)]
+fn interp_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
+    if !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16") {
+        crate::decide!(P, evaluation, "vgpr.interp_sig.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.interp_sig.fail", false)
+    }
+}
+
+#[inline(always)]
+fn cmp_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (wide, name): (bool, &str)) -> bool {
+    if wide || !name.contains("64") {
+        crate::decide!(P, evaluation, "vgpr.cmp_sig.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn wide_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
+    if !name.contains("64") && !name.contains("qsad") {
+        crate::decide!(P, evaluation, "vgpr.wide_sig.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn relative_extent_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, allow_relative: bool) -> bool {
+    if allow_relative {
+        crate::decide!(P, evaluation, "vgpr.relative_extent.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.relative_extent.fail", false)
+    }
+}
+
+#[inline(always)]
+fn ext_wide_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (wide, ext): (bool, Ext)) -> bool {
+    if !wide || ext == Ext::None {
+        crate::decide!(P, evaluation, "vgpr.ext_wide.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.ext_wide.fail", false)
+    }
+}
+
+#[inline(always)]
+fn scalar_slot_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, f: u16) -> bool {
+    if f < OP_VGPR0 {
+        crate::decide!(P, evaluation, "vgpr.scalar_slot.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.scalar_slot.fail", false)
+    }
+}
+
+#[inline(always)]
+fn interp_opcode_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, op: u16) -> bool {
+    if op <= 2 {
+        crate::decide!(P, evaluation, "vgpr.interp_opcode.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn export_en_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, en: u32) -> bool {
+    if matches!(en, 0 | 3 | 0xC | 0xF) {
+        crate::decide!(P, evaluation, "vgpr.export_en.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.export_en.fail", false)
+    }
+}
+
+#[inline(always)]
+fn ds_gds_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, first_token: &str) -> bool {
+    if !matches!(first_token, "gws" | "ordered") {
+        crate::decide!(P, evaluation, "vgpr.ds_gds.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.ds_gds.fail", false)
+    }
+}
+
+#[inline(always)]
+fn ds_src2_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
+    if !name.contains("src2") {
+        crate::decide!(P, evaluation, "vgpr.ds_src2.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.ds_src2.fail", false)
+    }
+}
+
+#[inline(always)]
+fn ds_cmpxchg_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, first_token: &str) -> bool {
+    if first_token != "condxchg32" {
+        crate::decide!(P, evaluation, "vgpr.ds_cmpxchg.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.ds_cmpxchg.fail", false)
+    }
+}
+
+#[inline(always)]
+fn ds_width_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, width: Option<u32>) -> bool {
+    if width.is_some() {
+        crate::decide!(P, evaluation, "vgpr.ds_width.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn buffer_lds_tfe_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, tfe: u32) -> bool {
+    if tfe == 0 {
+        crate::decide!(P, evaluation, "vgpr.buffer_lds_tfe.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.buffer_lds_tfe.fail", false)
+    }
+}
+
+#[inline(always)]
+fn buffer_store_tfe_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (tfe, kind): (u32, Kind)) -> bool {
+    if tfe == 0 || kind == Kind::Load {
+        crate::decide!(P, evaluation, "vgpr.buffer_store_tfe.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.buffer_store_tfe.fail", false)
+    }
+}
+
+#[inline(always)]
+fn scratch_saddr_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, saddr: u16) -> bool {
+    if !matches!(saddr, 125 | 127) {
+        crate::decide!(P, evaluation, "vgpr.scratch_saddr.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.scratch_saddr.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_msaa_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (dim, sampler): (u32, bool)) -> bool {
+    if dim < 6 || (!sampler && dim < 8) {
+        crate::decide!(P, evaluation, "vgpr.image_msaa.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_msaa.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_bvh_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
+    if !name.starts_with("image_bvh") {
+        crate::decide!(P, evaluation, "vgpr.image_bvh.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_bvh.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_lwe_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, lo: u32) -> bool {
+    if bits(lo, 17, 1) == 0 {
+        crate::decide!(P, evaluation, "vgpr.image_lwe.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_lwe.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_a16_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, inst: &Inst) -> bool {
+    if !inst.mimg_a16() {
+        crate::decide!(P, evaluation, "vgpr.image_a16.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_a16.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_opcode_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (sampler, load, store, atomic, resinfo): (bool, bool, bool, bool, bool)) -> bool {
+    if sampler || load || store || atomic || resinfo {
+        crate::decide!(P, evaluation, "vgpr.image_opcode.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_opcode.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_cd_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, modifier: &str) -> bool {
+    if modifier != "cd" {
+        crate::decide!(P, evaluation, "vgpr.image_cd.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_cd.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_g16_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, modifier: &str) -> bool {
+    if modifier != "g16" {
+        crate::decide!(P, evaluation, "vgpr.image_g16.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_g16.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_derivative_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, width: Option<u32>) -> bool {
+    if width.is_some() {
+        crate::decide!(P, evaluation, "vgpr.image_derivative.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_derivative.fail", false)
+    }
+}
+
+#[inline(always)]
+fn sample_dmask_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, components: u32) -> bool {
+    if components != 0 {
+        crate::decide!(P, evaluation, "vgpr.sample_dmask.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.sample_dmask.fail", false)
+    }
+}
+
+#[inline(always)]
+fn load_store_dmask_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, components: u32) -> bool {
+    if components != 0 {
+        crate::decide!(P, evaluation, "vgpr.load_store_dmask.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.load_store_dmask.fail", false)
+    }
+}
+
+#[inline(always)]
+fn atomic_dmask_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, components: u32) -> bool {
+    if components != 0 {
+        crate::decide!(P, evaluation, "vgpr.atomic_dmask.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.atomic_dmask.fail", false)
+    }
+}
+
+#[inline(always)]
+fn resinfo_dmask_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, components: u32) -> bool {
+    if components != 0 {
+        crate::decide!(P, evaluation, "vgpr.resinfo_dmask.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.resinfo_dmask.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_d16_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (d16, allowed): (bool, bool)) -> bool {
+    if !d16 || allowed {
+        crate::decide!(P, evaluation, "vgpr.image_d16.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_d16.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_store_tfe_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (tfe, is_load): (u32, bool)) -> bool {
+    if tfe == 0 || is_load {
+        crate::decide!(P, evaluation, "vgpr.image_store_tfe.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_store_tfe.fail", false)
+    }
+}
+
+#[inline(always)]
+fn image_nsa_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (addr_n, nsa): (u32, u32)) -> bool {
+    if addr_n <= 1 + 4 * nsa {
+        crate::decide!(P, evaluation, "vgpr.image_nsa.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.image_nsa.fail", false)
+    }
+}
+
+#[inline(always)]
+fn vgpr_span_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, (first, width): (u32, u32)) -> bool {
+    if first + width <= 256 {
+        crate::decide!(P, evaluation, "vgpr.vgpr_span.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "vgpr.vgpr_span.fail", false)
+    }
 }
 
 struct Acc<V> {
@@ -204,7 +559,8 @@ impl<V: Observe> Acc<V> {
         if width == 0 {
             return Ok(());
         }
-        let pass = first + width <= 256;
+        let pass = sizing_guard(&mut self.visit, VGPR_SPAN, (first, width),
+            vgpr_span_decision::<Off>, vgpr_span_decision::<On>);
         self.visit.check(VGPR_SPAN, pass);
         if !pass {
             return if V::CONTINUE_SPANS { Ok(()) } else { Err(VGPR_SPAN.refusal) };
@@ -219,11 +575,7 @@ impl<V: Observe> Acc<V> {
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    let mut acc = Acc { visit: Silent, extent: 0, allow_relative: false, relative: false, named: [0; 4] };
-    for i in code {
-        inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
-    }
-    Ok(acc.extent)
+    Ok(extent_with(code, false, Silent, |_, _| {})?.fixed)
 }
 
 /// What `vgpr_extent_bounded` found: the highest VGPR the instructions name explicitly plus one, and whether the program has an
@@ -241,8 +593,28 @@ pub struct Extent {
 /// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
 /// relative reach by the allocation (it cannot be bounded by the instructions).
 pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
-    let mut acc = Acc { visit: Silent, extent: 0, allow_relative: true, relative: false, named: [0; 4] };
+    extent_with(code, true, Silent, |_, _| {})
+}
+
+/// Run native sizing with the same refusal order and operand bounds as the cold path.
+/// The provider selects an instruction and catalogue row before its guard runs.
+pub fn vgpr_extent_sealed(
+    code: &[Inst],
+    allow_relative: bool,
+    batch: &mut WitnessBatch,
+    provide: impl FnMut(u32, &'static str) -> Option<Input>,
+) -> Result<Extent, VgprRefusal> {
+    let record = SealedSizing { pc: 0, batch, provide };
+    extent_with(code, allow_relative, record, |record, inst| { record.pc = inst.pc; })
+}
+
+#[inline]
+fn extent_with<V: Observe>(
+    code: &[Inst], allow_relative: bool, visit: V, mut enter: impl FnMut(&mut V, &Inst),
+) -> Result<Extent, VgprRefusal> {
+    let mut acc = Acc { visit, extent: 0, allow_relative, relative: false, named: [0; 4] };
     for i in code {
+        enter(&mut acc.visit, i);
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
     Ok(Extent { fixed: acc.extent, relative: acc.relative })
@@ -279,7 +651,7 @@ fn inst_extent(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => Ok(()),
         _ => {
             let name = i.base_name();
-            require(&mut acc.visit, UNKNOWN_OPCODE, name.is_some())?;
+            require(&mut acc.visit, UNKNOWN_OPCODE, name, unknown_opcode_decision::<Off>, unknown_opcode_decision::<On>)?;
             let name = name.unwrap();
             match i.enc {
                 Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => valu(i, name, acc),
@@ -411,20 +783,20 @@ fn vop3p_three_src(name: &str) -> bool {
 
 fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'static str> {
     // M0-relative indexing: RDNA2 ISA 12.8, VGPR Indexing table.
-    require_opcode(visit, RELATIVE_SIG, !relative_name(name))?;
+    require_opcode(visit, RELATIVE_SIG, name, relative_sig_decision::<Off>, relative_sig_decision::<On>)?;
     // No operands (RDNA2 ISA 12.8: V_NOP "do nothing", V_PIPEFLUSH, V_CLREXCP).
     if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(sig(Dst::None, Un, Un, Un));
     }
     // 16-bit interpolation in VOP3 overloads SRC0 (attr bit-fields) and SRC1 (the I/J VGPR): the ISA does not give the 9-bit
     // form of SRC1's VGPR number (10.4 "Parameter Interpolation on 16-bit data"), so it is not sized.
-    require_opcode(visit, INTERP_SIG, !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"))?;
+    require_opcode(visit, INTERP_SIG, name, interp_sig_decision::<Off>, interp_sig_decision::<On>)?;
     let kind = (i.enc == Enc::Vop3).then(|| crate::vop3_kind(i.op));
     let is_cmp = i.enc == Enc::Vopc || kind == Some(Vop3Kind::FromVopc);
     if is_cmp {
         // Compares write a mask (VCC, an SGPR pair or EXEC), never a VGPR. The operand type is the name's last token (12.9).
         let wide = name.ends_with("_f64") || name.ends_with("_i64") || name.ends_with("_u64");
-        require_opcode(visit, CMP_SIG, wide || !name.contains("64"))?;
+        require_opcode(visit, CMP_SIG, (wide, name), cmp_sig_decision::<Off>, cmp_sig_decision::<On>)?;
         let w = if wide { 2 } else { 1 };
         // V_CMP_CLASS_F64: S0 is the double, S1 is the 32-bit class mask.
         return Ok(if name.contains("_class_") { sig(Dst::None, Vc(w), Vc(1), Un) } else { sig(Dst::None, Vc(w), Vc(w), Un) });
@@ -432,7 +804,7 @@ fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'sta
     if let Some(s) = wide_sig(name) {
         return Ok(s);
     }
-    require_opcode(visit, WIDE_SIG, !name.contains("64") && !name.contains("qsad"))?;
+    require_opcode(visit, WIDE_SIG, name, wide_sig_decision::<Off>, wide_sig_decision::<On>)?;
     let one = Vc(1);
     // Scalar-slot forms. V_READLANE_B32 (D is an SGPR, S1 the lane select), V_READFIRSTLANE_B32, V_WRITELANE_B32 (S0 the scalar
     // value, S1 the lane select), V_PERMLANE16/X16 (S1, S2 the lane selects): RDNA2 ISA 12.12 and 12.8.
@@ -463,7 +835,19 @@ fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'sta
 
 /// Scalar source consumers share VALU instruction signatures with VGPR extent analysis.
 pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
-    Some(valu_sig(i, i.base_name()?, &mut Silent).ok()?.src.map(|src| match src {
+    source_widths(i, &mut Silent)
+}
+
+pub fn vgpr_source_widths_sealed(
+    inst: &Inst,
+    batch: &mut WitnessBatch,
+    provide: impl FnMut(u32, &'static str) -> Option<Input>,
+) -> Option<[u16; 3]> {
+    source_widths(inst, &mut SealedSizing { pc: inst.pc, batch, provide })
+}
+
+fn source_widths(i: &Inst, visit: &mut impl Observe) -> Option<[u16; 3]> {
+    Some(valu_sig(i, i.base_name()?, visit).ok()?.src.map(|src| match src {
         Src::Unused => 0,
         Src::Scalar => 1,
         Src::Vec(width) => u16::from(width),
@@ -473,7 +857,7 @@ pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
 fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     let s = if relative_name(name) {
         // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.
-        require_opcode(&mut acc.visit, RELATIVE_EXTENT, acc.allow_relative)?;
+        require_opcode(&mut acc.visit, RELATIVE_EXTENT, acc.allow_relative, relative_extent_decision::<Off>, relative_extent_decision::<On>)?;
         acc.relative = true;
         sig(Dv(1), Vc(1), Un, Un)
     } else {
@@ -487,7 +871,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc => {
             // SDWA and DPP operand sizing is known for 16 and 32 bits.
-            require(&mut acc.visit, EXT_WIDE, !wide || i.ext == Ext::None)?;
+            require(&mut acc.visit, EXT_WIDE, (wide, i.ext), ext_wide_decision::<Off>, ext_wide_decision::<On>)?;
             // SRC0: a VGPR when the field is 256 or more; a DPP source is the VGPR in the extension dword [7:0]; an SDWA source is
             // the register in [7:0] unless S0 [23] says SGPR or constant.
             let src0 = match i.ext {
@@ -519,7 +903,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
                         }
                     }
                     Src::Scalar => {
-                        require(&mut acc.visit, SCALAR_SLOT, f < OP_VGPR0)?;
+                        require(&mut acc.visit, SCALAR_SLOT, f, scalar_slot_decision::<Off>, scalar_slot_decision::<On>)?;
                     }
                 }
             }
@@ -531,7 +915,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
 /// VINTRP (RDNA2 ISA 10.4, Table 53): VDST (also a source of v_interp_p2_f32); VSRC is the I or J VGPR, except for
 /// v_interp_mov_f32 where it selects P0/P10/P20.
 fn vintrp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
-    require_opcode(&mut acc.visit, INTERP_OPCODE, i.op <= 2)?;
+    require_opcode(&mut acc.visit, INTERP_OPCODE, i.op, interp_opcode_decision::<Off>, interp_opcode_decision::<On>)?;
     match i.op {
         0 | 1 => {
             acc.name(u32::from(i.vdst()), 1)?;
@@ -547,7 +931,7 @@ fn vintrp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
 fn exp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     let en = i.exp_en();
     if i.exp_compr() {
-        require(&mut acc.visit, EXPORT_EN, matches!(en, 0 | 3 | 0xC | 0xF))?;
+        require(&mut acc.visit, EXPORT_EN, en, export_en_decision::<Off>, export_en_decision::<On>)?;
         for k in 0..2usize {
             if en >> (2 * k) & 3 != 0 {
                 acc.name(u32::from(i.exp_src(k)), 1)?;
@@ -581,8 +965,8 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
     let n = name.strip_prefix("ds_").unwrap_or(name);
     let toks: Vec<&str> = n.split('_').collect();
     // GDS-only operations (12.13.2) and the forms whose operand rules the ISA does not spell out are refused.
-    require(&mut acc.visit, DS_GDS, !matches!(toks[0], "gws" | "ordered"))?;
-    require(&mut acc.visit, DS_SRC2, !n.contains("src2"))?;
+    require(&mut acc.visit, DS_GDS, toks[0], ds_gds_decision::<Off>, ds_gds_decision::<On>)?;
+    require(&mut acc.visit, DS_SRC2, n, ds_src2_decision::<Off>, ds_src2_decision::<On>)?;
     // DS_{READ,WRITE}_ADDTID_B32: "no part of the address comes from a VGPR" (RDNA2 ISA 10.4.3, DS_{READ,WRITE}_ADD_TID
     // Addressing): the write names DATA0, the read VDST, one dword each.
     if n == "write_addtid_b32" {
@@ -591,7 +975,7 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
     if n == "read_addtid_b32" {
         return acc.name(u32::from(i.vdst()), 1);
     }
-    require(&mut acc.visit, DS_CMPXCHG, toks[0] != "condxchg32")?;
+    require(&mut acc.visit, DS_CMPXCHG, toks[0], ds_cmpxchg_decision::<Off>, ds_cmpxchg_decision::<On>)?;
     let (vdst, addr, d0, d1) = (u32::from(i.vdst()), u32::from(i.ds_addr()), u32::from(i.ds_data0()), u32::from(i.ds_data1()));
     match toks[0] {
         "nop" => return Ok(()),
@@ -610,22 +994,24 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
         _ => {}
     }
     let width = toks.iter().find_map(|t| ds_width(t));
-    require_opcode(&mut acc.visit, DS_WIDTH, width.is_some())?;
+    require_opcode(&mut acc.visit, DS_WIDTH, width, ds_width_decision::<Off>, ds_width_decision::<On>)?;
     let w = width.unwrap();
     let rtn = toks.contains(&"rtn");
     acc.name(addr, 1)?;
-    let admitted = match toks[0] {
+    let form = sizing_guard(&mut acc.visit, DS_FORM, toks[0], ds_form_decision::<Off>, ds_form_decision::<On>);
+    acc.visit.opcode(DS_FORM, NativePredicate::evaluated(form.is_ok()));
+    match form? {
         // DS_READ_*: RETURN_DATA is W dwords; DS_READ2_*: two values (RETURN_DATA[0], [1]).
-        "read" => acc.name(vdst, w),
-        "read2" | "read2st64" => acc.name(vdst, 2 * w),
-        "write" => acc.name(d0, w),
-        "write2" | "write2st64" => {
+        DsForm::Read => acc.name(vdst, w),
+        DsForm::Read2 => acc.name(vdst, 2 * w),
+        DsForm::Write => acc.name(d0, w),
+        DsForm::Write2 => {
             acc.name(d0, w)?;
             acc.name(d1, w)
         }
         // Two-data atomics: DATA0 and DATA1 (DS_CMPST `src = DATA2; cmp = DATA`, DS_MSKOR, DS_WRAP); DS_WRXCHG2 two values
         // exchanged, two results.
-        "mskor" | "cmpst" | "wrap" => {
+        DsForm::TwoData => {
             acc.name(d0, w)?;
             acc.name(d1, w)?;
             if rtn {
@@ -633,7 +1019,7 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
             }
             Ok(())
         }
-        "wrxchg2" | "wrxchg2st64" => {
+        DsForm::Exchange2 => {
             acc.name(d0, w)?;
             acc.name(d1, w)?;
             if rtn {
@@ -641,17 +1027,35 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
             }
             Ok(())
         }
-        "add" | "sub" | "rsub" | "inc" | "dec" | "min" | "max" | "and" | "or" | "xor" | "wrxchg" => {
+        DsForm::Atomic => {
             acc.name(d0, w)?;
             if rtn {
                 acc.name(vdst, w)?;
             }
             Ok(())
         }
-        _ => return require_opcode(&mut acc.visit, DS_FORM, false),
+    }
+}
+
+enum DsForm {
+    Read, Read2, Write, Write2, TwoData, Exchange2, Atomic,
+}
+
+#[inline]
+fn ds_form_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, op: &str,
+) -> Result<DsForm, &'static str> {
+    let form = match op {
+        "read" => DsForm::Read,
+        "read2" | "read2st64" => DsForm::Read2,
+        "write" => DsForm::Write,
+        "write2" | "write2st64" => DsForm::Write2,
+        "mskor" | "cmpst" | "wrap" => DsForm::TwoData,
+        "wrxchg2" | "wrxchg2st64" => DsForm::Exchange2,
+        "add" | "sub" | "rsub" | "inc" | "dec" | "min" | "max" | "and" | "or" | "xor" | "wrxchg" => DsForm::Atomic,
+        _ => return Err(DS_FORM.refusal),
     };
-    acc.visit.opcode(DS_FORM, NativePredicate::evaluated(true));
-    admitted
+    crate::decide!(P, evaluation, "vgpr.ds_form.pass", Ok(form))
 }
 
 // ---- memory data widths (MUBUF, MTBUF, FLAT, GLOBAL, SCRATCH) ----
@@ -669,6 +1073,17 @@ enum Kind {
 /// names are refused.
 fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'static str> {
     let toks: Vec<&str> = name.split('_').collect();
+    let kind = sizing_guard(visit, MEMORY_KIND, toks.as_slice(), memory_kind_decision::<Off>, memory_kind_decision::<On>);
+    visit.opcode(MEMORY_KIND, NativePredicate::evaluated(kind.is_ok()));
+    let kind = kind?;
+    let w = memory_width(visit, kind, &toks)?;
+    Ok((kind, w))
+}
+
+#[inline]
+fn memory_kind_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, toks: &[&str],
+) -> Result<Kind, &'static str> {
     let kind = if toks.contains(&"atomic") {
         Kind::Atomic
     } else if toks.contains(&"load") {
@@ -676,54 +1091,94 @@ fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'stat
     } else if toks.contains(&"store") {
         Kind::Store
     } else {
-        visit.opcode(MEMORY_KIND, NativePredicate::evaluated(false));
         return Err(MEMORY_KIND.refusal);
     };
-    visit.opcode(MEMORY_KIND, NativePredicate::evaluated(true));
-    let d16 = toks.contains(&"d16");
-    let w = if kind == Kind::Atomic {
+    crate::decide!(P, evaluation, "vgpr.memory_kind.pass", Ok(kind))
+}
+
+#[inline]
+fn memory_format_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, last: Option<&str>,
+) -> Result<u32, &'static str> {
+    let count = match last {
+        Some("x") => 1,
+        Some("xy") => 2,
+        Some("xyz") => 3,
+        Some("xyzw") => 4,
+        _ => return Err(MEMORY_FORMAT.refusal),
+    };
+    crate::decide!(P, evaluation, "vgpr.memory_format.pass", Ok(count))
+}
+
+#[inline]
+fn memory_dwords_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, token: &str,
+) -> Result<u32, &'static str> {
+    let count = match token {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx3" => 3,
+        "dwordx4" => 4,
+        _ => return Err(MEMORY_DWORDS.refusal),
+    };
+    crate::decide!(P, evaluation, "vgpr.memory_dwords.pass", Ok(count))
+}
+
+enum WidthRoute<'a> {
+    Atomic(u32),
+    Formatted { last: Option<&'a str>, d16: bool },
+    Narrow,
+    Dwords(&'a str),
+}
+
+#[inline]
+fn memory_width_decision<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (kind, toks): (Kind, &[&'a str]),
+) -> Result<WidthRoute<'a>, &'static str> {
+    let route = if kind == Kind::Atomic {
         let cmp = toks.contains(&"cmpswap") || toks.contains(&"fcmpswap");
         let x2 = toks.last() == Some(&"x2");
-        (if cmp { 2 } else { 1 }) * (if x2 { 2 } else { 1 })
+        WidthRoute::Atomic((if cmp { 2 } else { 1 }) * (if x2 { 2 } else { 1 }))
     } else if toks.contains(&"format") {
-        let comps: u32 = match toks.last() {
-            Some(&"x") => 1,
-            Some(&"xy") => 2,
-            Some(&"xyz") => 3,
-            Some(&"xyzw") => 4,
-            _ => {
-                visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(false));
-                return Err(MEMORY_FORMAT.refusal);
-            }
-        };
-        visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(true));
-        if d16 {
-            comps.div_ceil(2)
-        } else {
-            comps
-        }
+        WidthRoute::Formatted { last: toks.last().copied(), d16: toks.contains(&"d16") }
     } else if toks.iter().any(|t| matches!(*t, "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short")) {
-        1
-    } else if let Some(t) = toks.iter().find(|t| t.starts_with("dword")) {
-        let width = match *t {
-            "dword" => 1,
-            "dwordx2" => 2,
-            "dwordx3" => 3,
-            "dwordx4" => 4,
-            _ => {
-                visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(false));
-                return Err(MEMORY_DWORDS.refusal);
-            }
-        };
-        visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(true));
-        width
+        WidthRoute::Narrow
+    } else if let Some(&token) = toks.iter().find(|t| t.starts_with("dword")) {
+        WidthRoute::Dwords(token)
     } else {
-        visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(false));
         return Err(MEMORY_WIDTH.refusal);
     };
-    visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(true));
-    Ok((kind, w))
+    crate::decide!(P, evaluation, "vgpr.memory_width.pass", Ok(route))
 }
+
+#[inline]
+fn memory_width(
+    visit: &mut impl Observe, kind: Kind, toks: &[&str],
+) -> Result<u32, &'static str> {
+    let route = sizing_guard(visit, MEMORY_WIDTH, (kind, toks), memory_width_decision::<Off>, memory_width_decision::<On>);
+    let result = match route {
+        Ok(WidthRoute::Atomic(count)) => count,
+        Ok(WidthRoute::Formatted { last, d16 }) => {
+            let count = sizing_guard(visit, MEMORY_FORMAT, last, memory_format_decision::<Off>, memory_format_decision::<On>);
+            visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(count.is_ok()));
+            let count = count?;
+            if d16 { count.div_ceil(2) } else { count }
+        }
+        Ok(WidthRoute::Narrow) => 1,
+        Ok(WidthRoute::Dwords(token)) => {
+            let count = sizing_guard(visit, MEMORY_DWORDS, token, memory_dwords_decision::<Off>, memory_dwords_decision::<On>);
+            visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(count.is_ok()));
+            count?
+        }
+        Err(reason) => {
+            visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(false));
+            return Err(reason);
+        }
+    };
+    visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(true));
+    Ok(result)
+}
+
 
 /// MUBUF / MTBUF (RDNA2 ISA 8.1, 13.6): VADDR holds the index (IDXEN) and the offset (OFFEN), in that order, one VGPR each;
 /// VDATA is the first data VGPR; TFE [55] adds the status dword after the last data VGPR (8.2.1 TFE, "DST+1"); with LDS=1
@@ -738,10 +1193,10 @@ fn buffer(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'sta
     let tfe = bits(i.w1, 23, 1);
     let lds = i.enc == Enc::Mubuf && bits(i.w0, 16, 1) != 0;
     if lds {
-        return require(&mut acc.visit, BUFFER_LDS_TFE, tfe == 0);
+        return require(&mut acc.visit, BUFFER_LDS_TFE, tfe, buffer_lds_tfe_decision::<Off>, buffer_lds_tfe_decision::<On>);
     }
     // TFE is defined for fetches only ("a fetch returning a NACK").
-    require(&mut acc.visit, BUFFER_STORE_TFE, tfe == 0 || kind == Kind::Load)?;
+    require(&mut acc.visit, BUFFER_STORE_TFE, (tfe, kind), buffer_store_tfe_decision::<Off>, buffer_store_tfe_decision::<On>)?;
     acc.name(u32::from(i.vdst()), w + tfe)
 }
 
@@ -761,7 +1216,7 @@ fn flat(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
         Enc::Flat => acc.name(addr, 2)?,
         Enc::Global => acc.name(addr, if saddr_off { 2 } else { 1 })?,
         _ => {
-            require(&mut acc.visit, SCRATCH_SADDR, !saddr_off)?;
+            require(&mut acc.visit, SCRATCH_SADDR, i.flat_saddr(), scratch_saddr_decision::<Off>, scratch_saddr_decision::<On>)?;
             acc.name(addr, 1)?
         }
     }
@@ -789,7 +1244,7 @@ fn flat(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
 /// 1D array 2, 2D array 3; with no sampler 2D MSAA 3 (x, y, fragid) and 2D MSAA array 4. A sampler op on an MSAA dimension is
 /// not sized.
 fn mimg_coords(dim: u32, sampler: bool, visit: &mut impl Observe) -> Result<u32, &'static str> {
-    require(visit, IMAGE_MSAA, dim < 6 || (!sampler && dim < 8))?;
+    require(visit, IMAGE_MSAA, (dim, sampler), image_msaa_decision::<Off>, image_msaa_decision::<On>)?;
     Ok(match dim {
         0 => 1,
         1 | 4 => 2,
@@ -800,15 +1255,34 @@ fn mimg_coords(dim: u32, sampler: bool, visit: &mut impl Observe) -> Result<u32,
     })
 }
 
+enum ImageModifier {
+    ExtraWord,
+    LevelZero,
+    Derivatives,
+}
+
+#[inline]
+fn image_modifier_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, token: &str,
+) -> Result<ImageModifier, &'static str> {
+    let modifier = match token {
+        "o" | "b" | "c" | "l" | "cl" => ImageModifier::ExtraWord,
+        "lz" => ImageModifier::LevelZero,
+        "d" => ImageModifier::Derivatives,
+        _ => return Err(IMAGE_MODIFIER.refusal),
+    };
+    crate::decide!(P, evaluation, "vgpr.image_modifier.pass", Ok(modifier))
+}
+
 /// MIMG (RDNA2 ISA 8.2, 13.7). Data: DMASK counts the components (a gather returns four elements, image_get_lod two lod values;
 /// a D16 op packs two per VGPR; atomics send DMASK-many dwords); TFE [16] adds the status dword after the data (8.2.1). The
 /// address: `{offset}{bias}{z-compare}{derivatives}{body}` one dword each (8.2.5), with 2, 4 or 6 derivative dwords for 1D, 2D
 /// and 3D; contiguous from VADDR, or named one by one in the NSA form (8.2.2). A16, G16, LWE (no status location in the
 /// ISA), the BVH ops, and the forms the ISA gives no table for are refused.
 fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
-    require(&mut acc.visit, IMAGE_BVH, !name.starts_with("image_bvh"))?;
-    require(&mut acc.visit, IMAGE_LWE, bits(i.w0, 17, 1) == 0)?;
-    require(&mut acc.visit, IMAGE_A16, !i.mimg_a16())?;
+    require(&mut acc.visit, IMAGE_BVH, name, image_bvh_decision::<Off>, image_bvh_decision::<On>)?;
+    require(&mut acc.visit, IMAGE_LWE, i.w0, image_lwe_decision::<Off>, image_lwe_decision::<On>)?;
+    require(&mut acc.visit, IMAGE_A16, i, image_a16_decision::<Off>, image_a16_decision::<On>)?;
     let dmask = i.mimg_dmask();
     let n_dmask = dmask.count_ones();
     let d16 = i.mimg_d16();
@@ -819,22 +1293,22 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
     let store = name.starts_with("image_store");
     let atomic = name.starts_with("image_atomic_");
     let resinfo = name == "image_get_resinfo";
-    require(&mut acc.visit, IMAGE_OPCODE, sampler_op || load || store || atomic || resinfo)?;
+    require(&mut acc.visit, IMAGE_OPCODE, (sampler_op, load, store, atomic, resinfo), image_opcode_decision::<Off>, image_opcode_decision::<On>)?;
     // (data components returned or sent, whether the data is read (store/atomic) or written, whether the op may carry D16)
     let (comps, d16_ok, addr_n): (u32, bool, u32) = if sampler_op {
         let mods = name.strip_prefix("image_sample").or_else(|| name.strip_prefix("image_gather4")).unwrap_or("");
         let mut extra = 0;
         let mut deriv = false;
         for m in mods.split('_').filter(|m| !m.is_empty()) {
-            require(&mut acc.visit, IMAGE_CD, m != "cd")?;
-            require(&mut acc.visit, IMAGE_G16, m != "g16")?;
-            match m {
-                "o" | "b" | "c" | "l" | "cl" => extra += 1,
-                "lz" => {}
-                "d" => deriv = true,
-                _ => return require_opcode(&mut acc.visit, IMAGE_MODIFIER, false),
+            require(&mut acc.visit, IMAGE_CD, m, image_cd_decision::<Off>, image_cd_decision::<On>)?;
+            require(&mut acc.visit, IMAGE_G16, m, image_g16_decision::<Off>, image_g16_decision::<On>)?;
+            let modifier = sizing_guard(&mut acc.visit, IMAGE_MODIFIER, m, image_modifier_decision::<Off>, image_modifier_decision::<On>);
+            acc.visit.opcode(IMAGE_MODIFIER, NativePredicate::evaluated(modifier.is_ok()));
+            match modifier? {
+                ImageModifier::ExtraWord => extra += 1,
+                ImageModifier::LevelZero => {}
+                ImageModifier::Derivatives => deriv = true,
             }
-            acc.visit.opcode(IMAGE_MODIFIER, NativePredicate::evaluated(true));
         }
         let coords = mimg_coords(dim, true, &mut acc.visit)?;
         if deriv {
@@ -846,7 +1320,7 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
                 2 => Some(6),
                 _ => None,
             };
-            require(&mut acc.visit, IMAGE_DERIVATIVE, extra_dwords.is_some())?;
+            require(&mut acc.visit, IMAGE_DERIVATIVE, extra_dwords, image_derivative_decision::<Off>, image_derivative_decision::<On>)?;
             extra += extra_dwords.unwrap();
         }
         let comps = if name == "image_get_lod" {
@@ -854,33 +1328,33 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
         } else if name.starts_with("image_gather4") {
             4
         } else {
-            require(&mut acc.visit, SAMPLE_DMASK, n_dmask != 0)?;
+            require(&mut acc.visit, SAMPLE_DMASK, n_dmask, sample_dmask_decision::<Off>, sample_dmask_decision::<On>)?;
             n_dmask
         };
         (comps, name != "image_get_lod", coords + extra)
     } else if load || store {
-        require(&mut acc.visit, LOAD_STORE_DMASK, n_dmask != 0)?;
+        require(&mut acc.visit, LOAD_STORE_DMASK, n_dmask, load_store_dmask_decision::<Off>, load_store_dmask_decision::<On>)?;
         // 8.2.3 Table 42: load_mip and store_mip add the mip level; the pck forms are not D16 ops (13.7 D16 list).
         let mip = name.contains("_mip");
         let d16_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
         (n_dmask, d16_ok, mimg_coords(dim, false, &mut acc.visit)? + u32::from(mip))
     } else if atomic {
-        require(&mut acc.visit, ATOMIC_DMASK, n_dmask != 0)?;
+        require(&mut acc.visit, ATOMIC_DMASK, n_dmask, atomic_dmask_decision::<Off>, atomic_dmask_decision::<On>)?;
         (n_dmask, false, mimg_coords(dim, false, &mut acc.visit)?)
     } else {
         debug_assert!(resinfo);
-        require(&mut acc.visit, RESINFO_DMASK, n_dmask != 0)?;
+        require(&mut acc.visit, RESINFO_DMASK, n_dmask, resinfo_dmask_decision::<Off>, resinfo_dmask_decision::<On>)?;
         (n_dmask, false, 1)
     };
-    require(&mut acc.visit, IMAGE_D16, !d16 || d16_ok)?;
+    require(&mut acc.visit, IMAGE_D16, (d16, d16_ok), image_d16_decision::<Off>, image_d16_decision::<On>)?;
     let is_load = load || sampler_op || resinfo;
-    require(&mut acc.visit, IMAGE_STORE_TFE, tfe == 0 || is_load)?;
+    require(&mut acc.visit, IMAGE_STORE_TFE, (tfe, is_load), image_store_tfe_decision::<Off>, image_store_tfe_decision::<On>)?;
     // Address VGPRs.
     let nsa = bits(i.w0, 1, 2);
     if nsa == 0 {
         acc.name(bits(i.w1, 0, 8), addr_n)?;
     } else {
-        require(&mut acc.visit, IMAGE_NSA, addr_n <= 1 + 4 * nsa)?;
+        require(&mut acc.visit, IMAGE_NSA, (addr_n, nsa), image_nsa_decision::<Off>, image_nsa_decision::<On>)?;
         for k in 0..addr_n {
             acc.name(i.mimg_addr_vgpr(k), 1)?;
         }

@@ -13,7 +13,7 @@ const READ: usize = 14;
 
 // AMD RDNA2 ISA §§6.9, 6.10, 12.12: an EXEC save, four DPP16 row
 // shifts, a cross-row permute, an OR, then a V_READLANE at lane 31.
-const REDUCTION: [u32; 17] = [
+pub(super) const REDUCTION: [u32; 17] = [
     0xbeea_287e,
     0xd501_0011,
     0x01aa_1880,

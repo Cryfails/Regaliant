@@ -16,6 +16,11 @@ use rdna::translate::{
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
+    if crate::seal_audit::translation_replay::is_sealed_check(check.site.id)
+        && !matches!(check.verdict, Verdict::Residual(_) | Verdict::NotApplicable(_))
+    {
+        return;
+    }
     let outcome = match check.verdict {
         Verdict::Exact(pass) => Outcome::Exact(pass),
         Verdict::Native(check) => Outcome::RdnaNative(check),
@@ -97,9 +102,8 @@ pub(super) struct Programs {
 struct Program {
     words: Box<[u32]>,
     decoder: Arc<[Visit]>,
-    analysis: HashMap<(u16, u16, Seeds), (Arc<Plan>, Arc<[Visit]>)>,
-    vgprs: Option<Arc<[Visit]>>,
-    wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
+    analysis: HashMap<(u16, u16, Seeds), Arc<Plan>>,
+    vgprs: Option<Result<rdna::vgprs::Extent, rdna::vgprs::VgprRefusal>>,
     pops_instructions: [Option<Arc<[Visit]>>; 3],
     pops: Vec<(Spec, Arc<[Visit]>, Option<u32>)>,
     subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<[Arc<str>]>)>,
@@ -150,7 +154,6 @@ impl Programs {
             decoder: rows.into(),
             analysis: HashMap::new(),
             vgprs: None,
-            wave_or: Vec::new(),
             pops_instructions: [None, None, None],
             pops: Vec::new(),
             emission: Vec::new(),
@@ -278,28 +281,37 @@ pub(crate) fn analysis(
     user_sgprs: u16, user_base: u16, seeds: Seeds,
 ) -> Arc<Plan> {
     let program = scope.rdna_programs.program(words);
-    let (plan, rows) = program.analysis.entry((user_sgprs, user_base, seeds)).or_insert_with(|| {
-        let mut rows = Vec::new();
-        let plan = what_if::pops_checks::analyze(code, user_sgprs, user_base, &seeds, |row| rows.push(row));
-        (Arc::new(plan), rows.into())
-    });
-    let (plan, rows) = (Arc::clone(plan), Arc::clone(rows));
-    for &row in rows.iter() {
-        record(scope, at, part, row);
-    }
-    plan
+    Arc::clone(program.analysis.entry((user_sgprs, user_base, seeds)).or_insert_with(|| {
+        let source = scope.translation_seal.operands(at.cmd(), part, 0, "captured native resource analysis");
+        let plan = rdna::analysis::analyze_native_sealed(code, user_sgprs, user_base, &seeds,
+            &mut scope.sealed, |operand, check| source.check(check, operand));
+        if let Some(resource) = plan.resources.iter().position(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
+            // The flow rule depends on the program and instruction boundaries alone.
+            // A single real image consumer needs the same flow proof as its siblings.
+            let fetched = rdna::analysis::fetched_bits_sealed(
+                code, user_sgprs, user_base, &plan.inst_res, resource, &mut scope.sealed,
+                |operand, check| source.check(check, operand),
+            );
+            let detail = match fetched {
+                Ok(bits) => format!("fetched_image_bits resource={resource} used={:x?} sampled={} gathered={}",
+                    bits.bits, bits.sampled, bits.gathered),
+                Err(reason) => format!("fetched_image_bits resource={resource} refused={reason}"),
+            };
+            scope.shader_checks.detail(at, part, &[detail.into()]);
+        }
+        Arc::new(plan)
+    }))
 }
 
 pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {
     let program = scope.rdna_programs.program(words);
-    let rows = Arc::clone(program.vgprs.get_or_insert_with(|| {
-        let mut rows = Vec::new();
-        rdna::vgprs::what_if_bounded(insts, |row| rows.push(row));
-        rdna::vgprs::what_if_opcodes(insts, |row| rows.push(row));
-        rows.into()
-    }));
-    for &row in rows.iter() {
-        record(scope, at, part, row);
+    let extent = program.vgprs.get_or_insert_with(|| {
+        let source = scope.translation_seal.operands(at.cmd(), part, 0, "captured bounded VGPR operands");
+        rdna::vgprs::vgpr_extent_sealed(insts, true, &mut scope.sealed,
+            |pc, check| source.check(check, u64::from(pc)))
+    });
+    if let Err(refused) = extent {
+        scope.shader_checks.detail(at, part, &[format!("{} at {:#x}", refused.name, refused.pc).into()]);
     }
 }
 
@@ -354,60 +366,6 @@ pub(crate) fn pops_protocol(
     }
 }
 
-pub(crate) fn wave_or(
-    scope: &mut Scope,
-    at: At,
-    part: u8,
-    words: &[u32],
-    insts: &[rdna::Inst],
-    spec: &Spec,
-    frame: SgFrame,
-) {
-    if spec.stage != Stage::Fragment || !spec.wave64 || frame != SgFrame::Exact32 {
-        return;
-    }
-    let program = scope.rdna_programs.program(words);
-    let rows = if let Some((_, _, rows)) = program
-        .wave_or
-        .iter()
-        .find(|(key, mode, _)| key == spec && *mode == frame)
-    {
-        Arc::clone(rows)
-    } else {
-        let mut rows = Vec::new();
-        what_if::wave_or(insts, spec, frame, |row| rows.push(row));
-        let rows: Arc<[Visit]> = rows.into();
-        program
-            .wave_or
-            .push((spec.clone(), frame, Arc::clone(&rows)));
-        rows
-    };
-    for &row in rows.iter() {
-        // An insufficient optional optimization proof does not refuse the
-        // stage when the translator can lower the original instruction.
-        let outcome = match row.verdict {
-            Verdict::Exact(pass) => Outcome::Selector {
-                taken: pass,
-                route: "wave_or_proof",
-            },
-            Verdict::Native(check) => Outcome::RdnaWaveProof(check),
-            Verdict::Projected(domain) => Outcome::RdnaWaveProjection(domain),
-            Verdict::Masked(domain) => Outcome::RdnaWaveMasked(domain),
-            Verdict::Residual(reason) => Outcome::Unresolved(reason),
-            _ => unreachable!("wave-OR visit has no other outcomes"),
-        };
-        wiftrans::record(
-            scope,
-            at,
-            wiftrans::Check::Rdna(row.site),
-            part,
-            outcome,
-            row.operand,
-            row.site.refusal,
-        );
-    }
-}
-
 pub(crate) fn position_layout(
     scope: &mut Scope,
     at: At,
@@ -430,10 +388,6 @@ pub(crate) fn float_mode(
 ) {
     let mode = rsrc1.map(|word| FloatMode::from_rsrc1(stage, word));
     what_if::float_mode(insts, mode, |check| record(scope, at, part, check));
-}
-
-pub(crate) fn dpp(scope: &mut Scope, at: At, part: u8, code: &[rdna::Inst]) {
-    what_if::dpp(code, |row| record(scope, at, part, row));
 }
 
 pub(crate) fn semantics(scope: &mut Scope, at: At, part: u8, outputs: Option<&[u32]>, inputs: Option<&[u32]>) {
@@ -1135,6 +1089,12 @@ mod tests {
         assert_eq!(bad.errors.len(), 1);
         assert!(Arc::ptr_eq(&good, &reused));
 
+        let image = [0xf000_0f08, 4 << 8, 0xbf81_0000];
+        let image_code = rdna::decode_native_program(&image).unwrap();
+        let fetch_at = At { seq: 4, packet: 0x100c, ..at };
+        let image_plan = analysis(&mut scope, fetch_at, 1, &image, &image_code, 8, 0, Seeds::default());
+        assert!(image_plan.errors.is_empty());
+
         let words = [0xbf9e_0000];
         let code = rdna::decode_native_program(&words).unwrap();
         let spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
@@ -1149,12 +1109,14 @@ mod tests {
                 report.lines().find(|line| line.strip_prefix(id).is_some_and(|rest| rest.starts_with(' '))).unwrap()
             })
         };
-        assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=PASS")).count(), 2);
-        assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=FAIL")).count(), 1);
+        assert!(report.contains("seal_translation_check=site.2f1b0ac324d6.1 branch=analysis.scalar_base.pass outcome=Pass occurrences=1"), "{report}");
+        assert!(report.contains("seal_translation_check=site.2f1b0ac324d6.1 branch=analysis.scalar_base.fail outcome=Fail occurrences=1"), "{report}");
         assert!(templates("check=site.c46f020341c4.1 ").any(|line| {
             line.contains("outcome=PASSES-FOR-ALL native_predicate=true")
                 && line.contains("USER_SGPR_and_USER_SGPR_MSB_cover_0..63")
         }), "{report}");
+        assert!(report.contains("seal_translation_check=site.aeac9a67430f.1 branch=analysis.fetch_flow.pass"), "{report}");
+        assert!(report.contains("fetched_image_bits resource=0 used="), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }
 
@@ -1172,19 +1134,17 @@ mod tests {
         let code = rdna::decode_native_program(&words).unwrap();
         let spec = common_spec_of(&DeviceFacts::default(), Stage::Vertex);
         let plan = rdna::analysis::analyze(&code, 0, 0);
-        let mut visits = Vec::new();
-        what_if::translate_observed(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut visits).unwrap();
-        for visit in visits {
-            record(&mut scope, at, 1, visit);
-        }
+        let modes = crate::gpu::offer_modes::Modes::NONE;
+        let source = scope.translation_seal.operands(at.cmd(), 1, modes.digest_bits(), "captured graphics specialization");
+        modes.translate_sealed::<true>(&code, &plan, &spec, &mut scope.sealed, source, |_| {}).unwrap();
         what_if::lowering_unavailable(&code, "test_stage_unproved", |v| {
             record(&mut scope, At { seq: 3, ..at }, 1, v)
         });
         scope.canonical(&Frame::new(0));
         let mut text = String::new();
         scope.report(0, &mut text, &mut Summary::default());
-        assert!(text.contains("outcome=PASSES-FOR-ALL domain=VINTRP.OP:0..=0x3"), "{text}");
-        assert!(text.contains("outcome=FAILS-FOR-ALL domain=\"all callers of alu::unsupported"), "{text}");
+        assert!(text.contains("seal_translation_check=site.79b8bda6975c.1 branch=vgpr.interp_opcode.pass outcome=Pass occurrences=1"), "{text}");
+        assert!(text.contains("seal_translation_check=site.bed5f3f65497.1 branch=alu.unsupported.fail outcome=Fail occurrences=1"), "{text}");
         assert!(text.contains("test_stage_unproved"), "{text}");
         assert!(text.contains("visited_unregistered=0"), "{text}");
     }

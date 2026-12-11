@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
 pub(crate) mod catalogues;
+pub(crate) mod translation_replay;
 #[cfg(test)]
 mod tests;
 

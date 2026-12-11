@@ -18,8 +18,8 @@
 //! registry (the game's own object registrations, in the HLE port) and the guest's memory through
 //! `Host`.
 
-#[cfg(feature = "loop-watchdog")]
 use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
+#[cfg(feature = "loop-watchdog")]
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::Host;
 use super::bindless::{Key, Purpose, TableExtent, TableLayout, TableRow};

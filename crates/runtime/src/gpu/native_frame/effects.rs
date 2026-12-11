@@ -89,6 +89,8 @@ impl Words {
 pub trait Host: Send + Sync {
     /// Recorded replay only. Set and restored around the packet body, including nested IBs.
     fn replay_cp_packet(&self, _packet: Option<(super::compute::At, u32, bool)>) {}
+    /// Holds the CPU-mirror version consulted by a scalarized replay copy.
+    fn replay_cp_source(&self, _base: u64, _len: u64) {}
 
     /// The address range is inside the guest's address space.
     fn valid(&self, a: u64, len: u64) -> bool;
@@ -1110,6 +1112,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 if !self.before_cpu_read(src_v, if wide { 8 } else { 4 }) {
                     return;
                 }
+                if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED {
+                    self.host.replay_cp_source(src_v, if wide { 8 } else { 4 });
+                }
                 if wide {
                     self.cpu_rd64(src_v)
                 } else {
@@ -1325,6 +1330,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     for i in 0..dwords {
                         let s = if saic { src } else { src + 4 * i };
                         let d = if daic { dst } else { dst + 4 * i };
+                        if <D::WhatIf as Policy>::ENABLED {
+                            self.host.replay_cp_source(s, 4);
+                        }
                         let v = self.cpu_rd32(s);
                         self.host.wr32(d, v);
                     }

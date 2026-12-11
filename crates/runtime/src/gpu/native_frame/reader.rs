@@ -10,6 +10,9 @@
 //! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
 
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
+
+mod extent;
+use extent::{PacketExtent, packet_extent};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::pm4_min;
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
@@ -240,6 +243,7 @@ pub trait CommandHook: Send {
     fn what_if_tail(&mut self, _at: At, _end: Option<u128>, _name: &'static str) {}
     fn what_if_reader(&mut self, _at: At, _check: TranslationCheck, _outcome: WhatIfOutcome, _operand: Option<u64>, _reason: &'static str) {}
     fn what_if_reader_predicate(&mut self, _at: At, _visit: ReaderPredicateVisit) {}
+    fn with_what_if_reader_batch(&mut self, _evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {}
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
     fn replay_reader_finding(&mut self, _packet: Option<(At, u32, bool)>, _name: &'static str, _detail: u32) {}
     fn replay_reader_draw(&mut self, _at: At, _opcode: u32, _reason: Option<(&'static str, u32)>) {}
@@ -262,9 +266,6 @@ impl ReaderPredicateVisit {
 
     pub(crate) fn decisive_branch(self) -> Option<(&'static str, &'static str, bool)> {
         match (self.check, self.outcome) {
-            (TranslationCheck::StreamTail, WhatIfOutcome::Selector { route, taken }) => {
-                Some(("packet_extent", route, taken))
-            }
             (TranslationCheck::Site(site), WhatIfOutcome::Exact(pass)) if site == sites::WALK_IN_RANGE => {
                 Some(("packet_extent", if pass { "extent_fits" } else { "extent_truncated" }, pass))
             }
@@ -799,11 +800,24 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     #[inline(always)]
     fn check_packet_extent(&mut self, at: u64, dwords: Option<u64>, bytes: u64) -> PacketExtent {
-        let extent = packet_extent(dwords, bytes);
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            self.record_packet_extent(at, dwords, bytes, extent);
+            return self.observe_packet_extent(at, dwords, bytes);
         }
-        extent
+        packet_extent(dwords, bytes)
+    }
+
+    #[inline(never)]
+    fn observe_packet_extent(&mut self, at: u64, dwords: Option<u64>, bytes: u64) -> PacketExtent {
+        let command = self.reader_at(at);
+        let mut observed = None;
+        if let Some(hook) = self.hook.as_mut() {
+            hook.with_what_if_reader_batch(&mut |batch, run| {
+                observed = Some(extent::observe(batch, run, command, dwords, bytes));
+            });
+        }
+        let result = observed.unwrap_or_else(|| packet_extent(dwords, bytes));
+        self.record_packet_extent(at, dwords, bytes, result);
+        result
     }
 
     #[inline(never)]
@@ -816,12 +830,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if let Some(dwords) = dwords {
             self.reader_check(at, sites::WALK_IN_RANGE, taken, 4 * dwords, reason);
         }
-        self.emit_reader_visit(at, ReaderPredicateVisit {
-            check: TranslationCheck::StreamTail,
-            outcome: WhatIfOutcome::Selector { taken, route },
-            operand: bytes,
-            reason,
-        });
+        self.what_if_reader(at, TranslationCheck::StreamTail, WhatIfOutcome::Selector { taken, route }, Some(bytes), reason);
     }
 
     #[inline(always)]
@@ -2239,22 +2248,6 @@ impl<D: ReplayDiagnostics> Reader<D> {
 #[inline]
 fn branch_target_present(target: u64, size: u32) -> bool {
     target != 0 && size != 0
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PacketExtent {
-    Fits,
-    Truncated,
-    Unknown,
-}
-
-#[inline(always)]
-fn packet_extent(dwords: Option<u64>, bytes: u64) -> PacketExtent {
-    match dwords {
-        Some(dwords) if 4 * dwords <= bytes => PacketExtent::Fits,
-        Some(_) => PacketExtent::Truncated,
-        None => PacketExtent::Unknown,
-    }
 }
 
 #[inline(always)]

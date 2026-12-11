@@ -220,42 +220,112 @@ pub(super) fn evaluate<C: Census>(
 }
 
 #[cfg(test)]
-#[test]
-fn every_mrt_export_encoding_reaches_the_native_slot_gate() {
+use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+
+#[cfg(test)]
+const MRT_ROWS: [RowKey<'static>; 3] = [
+    RowKey {
+        family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with",
+        check: "stage.pixel.export_format", part: "0", prerequisite: "reached native MRT slot guard",
+    },
+    RowKey {
+        family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with",
+        check: "site.4dd2b2ad3ade.1", part: "0", prerequisite: "reader or stage operands available, or the named proof/value domain",
+    },
+    RowKey {
+        family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with",
+        check: "site.675ad07e1f12.1", part: "0", prerequisite: "reached native MRT slot guard",
+    },
+];
+
+#[cfg(test)]
+const MRT_CLASSES: [&str; 9] = [
+    "all_eight_accepted",
+    "first_refused_slot_0", "first_refused_slot_1", "first_refused_slot_2", "first_refused_slot_3",
+    "first_refused_slot_4", "first_refused_slot_5", "first_refused_slot_6", "first_refused_slot_7",
+];
+
+#[cfg(test)]
+fn observe_mrt<C: Census>(
+    stages: &NativeStages<C>, regs: &Regs, row: RowKey<'static>, class: usize,
+    batch: &mut WitnessBatch, run: Run, at: At,
+) -> Result<Spec, Refuse> {
+    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
+        row, scenario: "varied_color_export_word", class: MRT_CLASSES[class],
+        occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
+        run,
+        provenance: Provenance::Varied {
+            domain: "eight independent SPI_SHADER_COL_FORMAT nibbles, each 0 to 15",
+            representative: MRT_CLASSES[class],
+            preserved: "all other command-time stage registers and device facts",
+        },
+        // The selected gate only reads the color word; stage prerequisites
+        // still run with the current device and the unchanged register book.
+        device_offer: 0,
+        specialization: "native pixel specification through the color format guard",
+    });
+    stages.pixel_spec_with_exports::<false, false, _>(regs, crate::gpu::offer_modes::current(), &mut evaluation, |_, _, _| {}, || close_seal::adopt_census::<false, C, _>(&mut rdna::seal::Evaluation::off()))
+}
+
+#[cfg(test)]
+pub(crate) fn mrt_seal_fixtures() -> WitnessBatch {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let decoder: NativeStages = NativeStages::with_device(false, DeviceFacts::default());
     let baseline = iface_baseline().proven_for_test();
     let modes = &crate::gpu::offer_modes::Modes::NONE;
     let col_reg = (SPI_SHADER_COL_FORMAT - 0x28000) / 4;
-    for slot in 0..8 {
-        for format in 0..16 {
-            let mut regs = baseline.clone();
-            regs.set(Space::Ctx, col_reg, format << (4 * slot));
-            let mut branch = None;
-            let native = decoder.pixel_spec_observed::<false, true>(&regs, modes, |part, visit, value| {
-                if u32::from(part) == slot && let Some(marker) = visit.decisive_branch() {
-                    branch = Some((marker, value));
-                }
-            });
+    let runs = (0..8).flat_map(|slot| (0..16).map(move |format| (slot, format)))
+        .map(|(slot, format)| (format << (4 * slot), (format >= 10).then_some(slot), Some((slot, format))))
+        .chain([(0x9999_9999, None, None), (0xf00a_0000, Some(4), None)]);
+    let mut batch = WitnessBatch::default();
+    for (word, fail, field) in runs {
+        let mut regs = baseline.clone();
+        regs.set(Space::Ctx, col_reg, word);
+        let expected = if fail.is_some() { rdna::seal::Outcome::Fail } else { rdna::seal::Outcome::Pass };
+        let at = At { queue: 0, submit: 0, seq: u64::from(word), packet: 0 };
+        let off = decoder.pixel_spec_with(&regs, modes);
+        for row in MRT_ROWS {
+            let native = observe_mrt(&decoder, &regs, row, fail.map_or(0, |slot| slot + 1), &mut batch, Run::Fixture, at);
+            assert_eq!(native.as_ref().err().map(|e| e.detail), off.as_ref().err().map(|e| e.detail));
             match native {
-                Ok(spec) => assert_eq!(spec.mrt[slot as usize].export_format, format as u8),
-                Err(error) => assert_eq!(error.detail, "spi_col_format"),
+                Ok(spec) => {
+                    assert!(fail.is_none());
+                    if let Some((slot, format)) = field {
+                        assert_eq!(spec.mrt[slot].export_format, format as u8);
+                    }
+                }
+                Err(error) => {
+                    assert!(fail.is_some());
+                    assert_eq!(error.detail, "spi_col_format");
+                }
             }
-            assert_eq!(branch, Some(((
-                "pixel_export_format",
-                if format < 10 { "format_accepted" } else { "format_refused" },
-                format < 10,
-            ), Some(u64::from(format)))));
-            assert_eq!(evaluate(&decoder, &regs, false, None).outcome, Outcome::StageSpecDomain {
-                passes: format < 10,
-                fails: format >= 10,
-            });
-            regs.unprove_addr(SPI_SHADER_COL_FORMAT);
-            let domain = evaluate(&decoder, &regs, false, None);
-            assert_eq!(domain.outcome, Outcome::StageSpecDomain { passes: true, fails: true });
-            assert_eq!(domain.witness.unwrap().1.mrt[slot as usize].export_format, 0);
+            assert_eq!(batch.events().last().unwrap().0.outcome(), expected);
         }
+        let domain = evaluate(&decoder, &regs, false, None);
+        assert_eq!(domain.outcome, Outcome::StageSpecDomain { passes: fail.is_none(), fails: fail.is_some() });
     }
+    // The same field is present, but an earlier stage refusal means no
+    // format decision is reached. A projected invalid nibble earns nothing.
+    let mut earlier = baseline;
+    earlier.set(Space::Ctx, col_reg, 10);
+    earlier.set(Space::Ctx, (SPI_PS_IN_CONTROL - 0x28000) / 4, 33);
+    let prior = batch.events().count();
+    let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+    assert_eq!(observe_mrt(&decoder, &earlier, MRT_ROWS[0], 1, &mut batch, Run::Fixture, at).err().unwrap().detail, "ps_in_control_count");
+    assert_eq!(batch.events().count(), prior);
+    batch
+}
+
+#[cfg(test)]
+#[test]
+fn mrt_export_domain_seal() {
+    let batch = mrt_seal_fixtures();
+    let catalogue = crate::seal_audit::catalogues::Catalogue::in_tree(crate::seal_audit::catalogues::runtime_path(), "wiftrans").unwrap();
+    let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|entry| MRT_ROWS.contains(&entry.row)).collect();
+    assert_eq!(entries.len(), MRT_ROWS.len() * 9);
+    let rows = catalogue.catalogue_rows().unwrap().into_iter().filter(|row| MRT_ROWS.contains(&row.key));
+    let audit = crate::seal_audit::verify(rows, &entries, [&batch], crate::seal_audit::AuditMode::UNIT, &Default::default()).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }
 
 // The Boolean domain uses FIELDS for pinned and selectable masks and
@@ -579,18 +649,14 @@ pub(super) fn domain<C: Census>(
             &[],
             &clauses,
             false,
-            &mut |r| translation_input!(VertexSpec, stages.vertex_spec(r, instance), |_| {
-                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
-            }).is_ok(),
+            &mut |r| stages.vertex_spec_impl(r, instance).is_ok(),
             &mut pass,
             &mut fail,
         );
     } else {
-        let mut native = |r: &Regs| {
-            translation_input!(PixelSpec, stages.pixel_spec_impl::<false>(r, crate::gpu::offer_modes::current()), |_| {
-                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
-            }).is_ok()
-        };
+        let mut native = |r: &Regs| stages.pixel_spec_observed::<false, false>(
+            r, crate::gpu::offer_modes::current(), |_, _, _| {}, || false,
+        ).is_ok();
         let count = context(regs, SPI_PS_IN_CONTROL);
         if count.is_some_and(|word| pixel_input_count(word).is_none()) {
             fail = !native(regs);

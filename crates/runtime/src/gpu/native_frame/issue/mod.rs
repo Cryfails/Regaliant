@@ -198,9 +198,9 @@ pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<I
 }
 
 /// What a session keeps from one frame to the next.
-struct Parts<P: PicturePolicy> {
+struct Parts<P: PicturePolicy, F: allwhy::writer_log::WriterFence> {
     consumers: Consumers,
-    rec: VkRecorder<P>,
+    rec: VkRecorder<P, F>,
     arena: GpuArena,
 }
 
@@ -211,7 +211,7 @@ struct Parts<P: PicturePolicy> {
 /// `images.rs` `first_touch`).
 pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P: PicturePolicy = PicturesOff> {
     /// None only while a frame runs (a frame that failed ends the session).
-    parts: Option<Parts<P>>,
+    parts: Option<Parts<P, D::WriterFence>>,
     frames: Vec<usize>,
     /// Frames issued so far.
     done: usize,
@@ -245,7 +245,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             consumers.images.set_run_all(true);
         }
         let arena = GpuArena::build_run(host, frames)?;
-        let rec = VkRecorder::<P>::with_pictures(arena.buffers(), arena.written.clone())?;
+        let rec = VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())?;
         Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry })
     }
 
@@ -287,6 +287,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
         let mut diagnostics = D::start(&self.allwhy, frame);
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            D::what_if(&mut diagnostics).shader_checks.start_sealed_replay();
+        }
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
@@ -382,7 +385,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.
-        let (mut consumers, mut rec, arena, collected, pictures) = Shared::into_world(sh)?.into_parts();
+        let (mut consumers, mut rec, arena, mut collected, pictures) = Shared::into_world(sh)?.into_parts();
         P::finish(pictures, frame)?;
         let mut rows = allwhy::CensusRows::default();
         if <D::Census as Census>::ENABLED {
@@ -401,6 +404,15 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let cover_census = count_line(rows.cover);
         let pixel_census = count_line(rows.pixel_words);
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            let queue = &mut D::what_if(&mut collected).shader_probes;
+            if queue.uses_samplers() {
+                // Offline replay has one image store and one process-wide
+                // bindless table. The table owns exactly its null sampler.
+                let canonical = consumers.images.what_if_sampler_count();
+                queue.set_sampler_count(canonical.map(|count| count + usize::from(super::bindless::existing().is_some())));
+            }
+        }
         let allreasons_txt = D::finish(collected, &mut self.allwhy);
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.

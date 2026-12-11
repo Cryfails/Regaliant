@@ -327,14 +327,39 @@ pub(crate) fn record_stage(
             value,
             reason,
         );
-        scope
-            .checks
-            .get_mut(&at)
-            .unwrap()
-            .last_mut()
-            .unwrap()
-            .translation_native = Some(super::TranslationPredicate::Stage(visit));
+        if !stage_seal_owns(check.metadata().0) {
+            scope.checks.get_mut(&at).unwrap().last_mut().unwrap().translation_native =
+                Some(super::TranslationPredicate::Stage(visit));
+        }
     }
+}
+
+fn stage_seal_owns(id: &str) -> bool {
+    matches!(id,
+        "shader.probe" | "shader.translation.output" | "site.011f09ed1c94.1" | "site.0888d137f07f.1" | "site.0a65e2fa520a.1"
+        | "site.0ad7a1c40140.1" | "site.0cd1bb63ccc3.1" | "site.107b9798a078.1" | "site.107b9798a078.2" | "site.107b9798a078.3"
+        | "site.107b9798a078.4" | "site.107b9798a078.5" | "site.107b9798a078.6" | "site.107b9798a078.7" | "site.1bf537ab6850.1"
+        | "site.1ca5613b7342.1" | "site.1d55d6b1bb0e.1" | "site.1dc1b6550a45.1" | "site.1dc1b6550a45.2" | "site.1dc1b6550a45.3"
+        | "site.292cb97c3e04.1" | "site.2b49ed1e7fe5.1" | "site.2c6dcbcf3097.1" | "site.2eb979c4be29.1" | "site.302200e8c317.1"
+        | "site.33a0b824ce44.1" | "site.36a0bdc41c29.1" | "site.37346a6d50c8.1" | "site.3e7c7c092487.1" | "site.41ae13868221.1"
+        | "site.46c0302eea49.1" | "site.4a41153498a7.1" | "site.4c6266e028f1.1" | "site.4d092eec2244.1" | "site.5e6155cb608f.1"
+        | "site.62daf0982e2b.1" | "site.66ec0bdb564b.1" | "site.67fafe0f3920.1" | "site.6ef8caf1382c.1" | "site.6ef8caf1382c.2"
+        | "site.6ef8caf1382c.3" | "site.7002fa6227ce.1" | "site.75aa0ca0eaba.1" | "site.7b82e1ea889f.1" | "site.7f9e0e3a691a.1"
+        | "site.8398f5eb52ac.1" | "site.8fb6a63f63b4.1" | "site.a328b60732e3.1" | "site.a3fd7853eda3.1" | "site.a5aeb80fe119.1"
+        | "site.aab03c0340d9.1" | "site.aec204626de5.1" | "site.b18165fec6c5.1" | "site.b4d263650b42.1" | "site.c419b43ebd47.1"
+        | "site.c94506ca2482.1" | "site.c95f8de7e236.1" | "site.ca53407c26c5.1" | "site.cc16e4cd942b.1" | "site.ce30bf9c8bab.1"
+        | "site.d5f72c6890f1.1" | "site.d661de2999b5.1" | "site.d7bfeb832f9f.1" | "site.db38f6822cc3.1" | "site.dfe0db6c2345.1"
+        | "site.e33ec101c200.1" | "site.e892b4b39b54.1" | "site.f30ea49aa576.1" | "site.f6a96e4e43ce.1" | "stage.interface.choice"
+        | "stage.interface.pin" | "stage.pixel.enable" | "stage.pixel.input_bits" | "stage.pixel.input_count" | "stage.pixel.input_enable"
+        | "stage.pixel.input_offset" | "stage.pixel.input_wrap" | "stage.pixel.sample_coverage" | "stage.pixel.sample_mode" | "stage.pixel.sample_position"
+        | "stage.plan" | "stage.plan.format" | "stage.program.address" | "stage.program.changed" | "stage.program.registration"
+        | "stage.route" | "stage.vertex.legacy" | "stage.vertex.output" | "stage.spec" | "stage.pixel.export_format"
+        | "shader.translation.device_offer" | "site.675ad07e1f12.1"
+        | "stage.user_sgpr" | "site.c049fb21eae8.1" | "site.5a348f3303c8.1" | "site.cfad549d555e.1"
+        | "site.41880da2d790.1" | "site.76344439782b.1" | "site.60755f488d84.1" | "site.ba3a5a28ad92.1"
+        | "site.8a05363d59c6.1" | "site.497449ba4551.1" | "site.e0b6c2d747d7.1" | "site.57c7242be640.1"
+        | "site.da28c560f34c.1" | "site.8c015950d919.1"
+    )
 }
 
 /// Quantify exactly the field consumed by the predicate. `known` is a proved
@@ -352,6 +377,15 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
     }
 }
 
+pub(super) fn report_sealed(batch: &rdna::seal::WitnessBatch, text: &mut String) {
+    for (event, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wiftrans") {
+        let _ = writeln!(text,
+            "shader_seal check={} branch={} outcome={:?} class={} kind={} command={} version={} generation={:#x} offer={:#x} sequence={}",
+            input.row.check, event.branch(), event.outcome(), input.class, input.provenance.kind().code(),
+            input.occurrence.command, input.occurrence.version, input.occurrence.generation, input.device_offer, sequence);
+    }
+}
+
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {
     let mut registered = BTreeSet::new();
     let mut source_only = BTreeSet::new();
@@ -360,6 +394,8 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
         let fields = line.split('\t').collect::<Vec<_>>();
         if fields[5] == "visitor" || fields[5] == "disposition" || fields[5].starts_with("static:") || fields[5].starts_with("decision:") {
             registered.insert(fields[1]);
+        } else if fields[5] == "sealed" {
+            source_only.insert(fields[1]);
         } else if let Some(reason) = fields[5].strip_prefix("live-only:") {
             registered.insert(fields[1]);
             let _ = writeln!(text, "shader_catalogue_scope={} outcome=LIVE-ONLY reason={reason}", fields[1]);
@@ -400,6 +436,8 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
 
 #[derive(Default)]
 pub(crate) struct ShaderChecks {
+    run: Option<rdna::seal::Run>,
+    pub(in crate::gpu::native_frame) held_compute: Option<Result<crate::gpu::native_frame::issue::sched::held_compute::HeldComputeHeaders, &'static str>>,
     by_hash: HashMap<(u64, TranslationRoute), Vec<Cached>>,
     plan_domains: HashMap<(u64, u16), Vec<PlanDomain>>,
     headers: HashMap<(u64, Option<u32>), HeaderInspection>,
@@ -409,6 +447,7 @@ pub(crate) struct ShaderChecks {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) enum TranslationRoute {
     Graphics,
+    GraphicsExactOffer,
     StoredComputeLod,
     ComputeLowering,
 }
@@ -438,7 +477,32 @@ pub(crate) struct Translation {
     pub emission: Vec<rdna::translate::what_if::Visit>,
 }
 
+pub(crate) fn graphics_translation(
+    scope: &mut Scope, route: TranslationRoute, hash: u64, words: &[u32], spec: Spec,
+    build: impl FnOnce(&Spec, &mut rdna::seal::WitnessBatch) -> Translation,
+) -> Arc<Translation> {
+    let batch = &mut scope.sealed;
+    scope.shader_checks.translation(route, hash, words, spec, |spec| build(spec, batch))
+}
+
+pub(crate) fn graphics_plan_domain(
+    scope: &mut Scope, hash: u64, words: &[u32], base: u16,
+    evaluate: impl FnOnce(&mut rdna::seal::WitnessBatch) -> (u64, u64),
+) -> (u64, u64) {
+    let batch = &mut scope.sealed;
+    scope.shader_checks.plan_domain(hash, words, base, || evaluate(batch))
+}
+
 impl ShaderChecks {
+    pub(crate) fn start_sealed_replay(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CAPTURE: AtomicU64 = AtomicU64::new(1);
+        self.run = Some(rdna::seal::Run::Replay { capture: CAPTURE.fetch_add(1, Ordering::Relaxed) });
+    }
+
+    pub(crate) fn seal_run(&self) -> Option<rdna::seal::Run> {
+        self.run
+    }
     pub(crate) fn header(
         &mut self,
         addr: u64,
@@ -595,6 +659,10 @@ pub(super) mod tests {
             visit: crate::gpu::native_frame::reader::ReaderPredicateVisit,
         ) {
             record_reader(&mut self.0.lock().unwrap(), at, visit);
+        }
+
+        fn with_what_if_reader_batch(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+            evaluate(&mut self.0.lock().unwrap().sealed, rdna::seal::Run::Fixture);
         }
     }
 
@@ -978,8 +1046,8 @@ pub(super) mod tests {
         );
         assert!(out.contains("type2_filler"), "{out}");
         assert!(!out.contains("bytes=[0x1000,0x1010)"), "{out}");
-        assert!(out.lines().any(|line| line.starts_with("check=stream_tail ")
-            && line.contains("predicate=packet_extent branch=extent_undefined branch_pass=false")), "{out}");
+        assert_eq!(out.matches("shader_seal check=stream_tail ").count(), 1, "{out}");
+        assert!(out.contains("shader_seal check=stream_tail branch=translation.reader.extent.undefined outcome=Route(\"undefined\")"), "{out}");
         let unchanged = read(&[2 << 30, 0xffff_1000], 2, 0x2000);
         assert!(!unchanged.contains("stream_tail="), "{unchanged}");
         assert!(!unchanged.contains("check=stream_tail "), "{unchanged}");
@@ -1156,15 +1224,13 @@ pub(super) mod tests {
         check(&normal, sites::WALK_IN_RANGE, true);
         check(&normal, sites::WALK_PACKET_VALID, true);
         assert!(!normal.contains("stream_tail="));
-        assert!(normal.lines().any(|line| line.starts_with("check=stream_tail ")
-            && line.contains("predicate=packet_extent branch=extent_fits branch_pass=true")), "{normal}");
+        assert!(normal.contains("shader_seal check=stream_tail branch=translation.reader.extent.fits outcome=Pass"), "{normal}");
         assert!(outcome(&whole(&[0xffff_1000]), sites::WALK_NOP).contains("taken=true"));
         let truncated = [packet(op::NOP, 4), 0];
         for (limit, valid) in [(0x1008, false), (0x2000, true)] {
             let out = read(&truncated, 2, limit);
             check(&out, sites::WALK_IN_RANGE, false);
-            assert!(out.lines().any(|line| line.starts_with("check=stream_tail ")
-                && line.contains("predicate=packet_extent branch=extent_truncated branch_pass=false")), "{out}");
+            assert!(out.contains("shader_seal check=stream_tail branch=translation.reader.extent.truncated outcome=Fail"), "{out}");
             check(&out, sites::WALK_OVERRUN_VALID, valid);
             assert!(out.contains("bytes=[0x1000,0x1008)"));
             assert!(!out.contains("reader_flow="));

@@ -524,9 +524,9 @@ impl ShaderStore for Arc<SavedStore> {
     }
 
     fn what_if_compute_spec(
-        &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+        &self, id: &ComputeId, header: &DispatchHeader, rsrc1: u32, resources: Option<&WhatIfComputeResources>,
     ) -> Result<&str, &'static str> {
-        (**self).what_if_compute_spec(id, header, resources)
+        (**self).what_if_compute_spec(id, header, rsrc1, resources)
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
@@ -561,12 +561,10 @@ impl ShaderStore for SavedStore {
     }
 
     fn what_if_compute_spec(
-        &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+        &self, id: &ComputeId, header: &DispatchHeader, rsrc1: u32, resources: Option<&WhatIfComputeResources>,
     ) -> Result<&str, &'static str> {
-        let facts = match resources {
-            None => self.compute.facts_by_header(id, header),
-            Some(resources) => self.compute.facts_for_dispatch(id, header, resources),
-        }.map_err(|name| self.named_miss(id, name))?;
+        let facts = self.compute.facts_for_dispatch(id, header, rsrc1, resources)
+            .map_err(|name| self.named_miss(id, name))?;
         Ok(&facts.spec)
     }
 

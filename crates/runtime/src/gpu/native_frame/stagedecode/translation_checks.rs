@@ -61,9 +61,8 @@ impl Input {
     }
 }
 
-pub(super) const PROGRAM_WORDS: &str = "run_all_program_words";
-pub(super) const DESCRIPTOR_WORDS: &str = "run_all_descriptor_words";
-pub(super) const SCALAR_WORDS: &str = "run_all_scalar_words";
+const PROGRAM_WORDS: &str = "run_all_program_words";
+const SCALAR_WORDS: &str = "run_all_scalar_words";
 pub(super) const STAGE_FIELDS: &str = "native_stage_register_projection";
 pub(super) const SAVED_HEADER: &str = "proven_program_address_and_saved_header";
 const FORMAT_FIELDS: &str = "rdna2_formatted_access_lds_tfe_d16";
@@ -102,21 +101,12 @@ const ROWS: &[(&str, Decision, Input)] = &[
         Registration,
         Premise(SAVED_HEADER),
     ),
-    ("stage.program.bytes", Program, Tainted(PROGRAM_WORDS)),
     ("stage.plan.format", FormatPlan, Values(FORMAT_FIELDS)),
-    ("stage.spec", VertexSpec, Values(STAGE_FIELDS)),
-    ("stage.resources", Resources, Tainted(DESCRIPTOR_WORDS)),
     (
         "shader.translation.output",
         Lowered,
         Premise(LOWERING_PREMISE),
     ),
-    (
-        "shader.translation.device_offer",
-        DeviceOffer,
-        Exact(DEVICE_REPORT),
-    ),
-    ("stage.payload", Payload, Tainted(SCALAR_WORDS)),
     (
         "site.dfe0db6c2345.1",
         TableLayout,
@@ -930,15 +920,18 @@ pub(crate) fn translation_refusal_audit_visits_deciding_branches() -> Vec<String
         }) {
             missing.push(format!("{row}: expected catalogue mode {} and {check}", input.mode()));
         }
-        if row == "stage.spec" && !witness_pair(&seen, PixelSpec, input) {
-            missing.push(format!("{row}: missing pixel field-domain pair"));
-        }
         if !witness_pair(&seen, predicate, input) {
             let observed = seen.iter().filter(|w| w.hit.predicate == predicate).collect::<Vec<_>>();
             missing.push(format!("{row}: missing {predicate:?} branches with {input:?}; observed {observed:?}"));
         }
     }
     missing
+}
+
+#[test]
+fn graphics_descriptor_domain_reaches_both_resource_resolution_branches() {
+    let seen = capture(super::wiftrans::tests::graphics_descriptor_domain_fixtures);
+    assert!(witness_pair(&seen, Resources, Values("graphics_descriptor_checked_fields_domain")));
 }
 
 #[test]

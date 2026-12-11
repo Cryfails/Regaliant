@@ -1141,6 +1141,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // Vulkan Clear Commands: “the same value is written to all samples”.
                         let value = vk::ClearColorValue { uint32: clear.bits };
                         unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                        if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
+                            self.publish_color_clear(&mut log, &clear, None);
+                        }
                         self.take_color_clear(&clear);
                         self.complete_color_clear(clear, None);
                     }
@@ -1350,6 +1353,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.after_meta_clear(base, Some(if all { (0, 0) } else { clear.layers }));
         self.contents.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
         self.refill_cleared(base, 0, 0, clear.layers);
+    }
+
+    pub(super) fn publish_color_clear(&self, log: &mut super::super::issue::allwhy::writer_log::RecordedWrites<'_>,
+        clear: &ColorClearJob, area: Option<super::CoverRect>,
+    ) {
+        let Some(e) = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else { return };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: if area.is_some() { 1 } else { e.levels },
+            base_array_layer: clear.layers.0,
+            layer_count: clear.layers.1,
+        };
+        let origin = super::writer_spans::buffer_origin(log, clear.range.0, clear.range.1);
+        super::writer_spans::resident(log, e, super::ImageWrite {
+            range, area, channels: None, strength: super::super::issue::allwhy::writer_log::Strength::Definite,
+        }, origin);
     }
 }
 

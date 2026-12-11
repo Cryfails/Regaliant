@@ -273,7 +273,7 @@ fn alpha_text(channels: u32, lo: u8, hi: u8) -> String {
 
 /// Dumps what `plan` names, for frame `frame`, after the frame's final submit. Returns the files written. Needs the
 /// recorder idle (nothing recorded and unsubmitted) and no rendering instance open.
-pub fn run<P: super::prtpics::policy::Policy>(plan: &DumpPlan, frame: usize, display: Option<Display>, images: &dyn ImageStore, rec: &mut VkRecorder<P>, unrun: &Unrun) -> Result<Vec<PathBuf>, String> {
+pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(plan: &DumpPlan, frame: usize, display: Option<Display>, images: &dyn ImageStore, rec: &mut VkRecorder<P, F>, unrun: &Unrun) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for what in &plan.what {
         let (base, level, layer, shown) = match (*what, display) {
@@ -312,7 +312,7 @@ pub fn run<P: super::prtpics::policy::Policy>(plan: &DumpPlan, frame: usize, dis
 
 /// The facts, the ledger's state and (when the format is drawn) the copy and conversion of one image. Returns the PNG.
 #[allow(clippy::too_many_arguments)]
-fn one<P: super::prtpics::policy::Policy>(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _images: &dyn ImageStore, rec: &mut VkRecorder<P>, unrun: &Unrun) -> Result<Option<Vec<u8>>, String> {
+fn one<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _images: &dyn ImageStore, rec: &mut VkRecorder<P, F>, unrun: &Unrun) -> Result<Option<Vec<u8>>, String> {
     let (lw, lh) = ((f.width >> level.min(31)).max(1), (f.height >> level.min(31)).max(1));
     txt.push_str(&format!("format {:?}\nsize {lw}x{lh} (level {level} of {}x{}; {} levels, {} layers{})\n", f.format, f.width, f.height, f.levels, f.layers, if f.volume_depth > 0 { format!(", volume of {} slices: slice 0 copied", f.volume_depth) } else { String::new() }));
     // The ledger's state of the level and layer.

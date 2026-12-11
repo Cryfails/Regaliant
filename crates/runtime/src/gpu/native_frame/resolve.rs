@@ -1120,6 +1120,15 @@ static MARKS: Mutex<Option<HashMap<(u32, u64), Mark>>> = Mutex::new(None);
 type ImageEvidence = HashMap<(u32, u32), std::sync::Arc<super::issue::allwhy::Evidence>>;
 static OBSERVED_USES: Mutex<Option<HashMap<(u32, u64), ImageEvidence>>> = Mutex::new(None);
 
+/// Hold the replay-only writer cutoff beside the original deferred resolver mark.
+/// Selected by the caller's static WhatIf policy before constructing any evidence.
+pub(super) fn note_writer_prefix(cx: &Ctx<'_>, at: &At, opcode: u32, command: Option<&super::issue::allwhy::Evidence>) {
+    if let Some(command) = command {
+        use super::issue::allwhy::writer_log::WriterOwner;
+        command.mark_resolver_writer_read(cx.unrun.what_if_replay_book(), WriterOwner { at: *at, opcode });
+    }
+}
+
 /// A command with `jobs` was recorded in a replay: what the CPU's books say now, for the strict check after the fence. Only an
 /// image job needs the image store's proof of every live slot's surface (the device picks the slot); a buffer or a load needs the
 /// unrun log's length.

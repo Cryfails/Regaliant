@@ -84,6 +84,55 @@ pub(crate) fn audit_reader_fixtures() {
     reservation_failure_and_replay_live_boundaries();
 }
 
+pub(crate) fn sealed_packet_extent_fixtures() -> rdna::seal::WitnessBatch {
+    use std::sync::Mutex;
+    use rdna::seal::{Run, WitnessBatch};
+
+    struct SealCapture(Arc<Mutex<WitnessBatch>>);
+    impl CommandHook for SealCapture {
+        fn command(&mut self, _: &CommandCtx<'_>) {}
+
+        fn with_what_if_reader_batch(&mut self, evaluate: &mut dyn FnMut(&mut WitnessBatch, Run)) {
+            evaluate(&mut self.0.lock().unwrap(), Run::Fixture);
+        }
+    }
+
+    let batch = Arc::new(Mutex::new(WitnessBatch::default()));
+    let fitting = packet(op::NOP, &[0]);
+    let truncated = packet(op::NOP, &[0, 0]);
+    let undefined = [1 << 30];
+    let filler = [2 << 30];
+    let short_nop = [(3 << 30) | (0x3fff << 16) | (op::NOP << 8)];
+    for words in [&fitting[..], &truncated[..1], &undefined, &filler, &short_nop] {
+        let mut on = reader(words, false, &[]);
+        on.hook = Some(Box::new(SealCapture(batch.clone())));
+        on.run(COMMAND, words.len() as u32);
+        let mut off = Reader::<StrictCensus>::with_diagnostics("extent-off", 0, true, on.host.clone(), Default::default());
+        off.hook = Some(Box::new(SealCapture(batch.clone())));
+        off.run(COMMAND, words.len() as u32);
+        assert_eq!(off.stops, on.stops);
+        assert_eq!(off.counts.packets, on.counts.packets);
+    }
+    Arc::try_unwrap(batch).ok().unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn recorded_packet_extent_seal() {
+    let batch = sealed_packet_extent_fixtures();
+    let branches: Vec<_> = batch.events().map(|(event, _, _)| (event.branch(), event.outcome())).collect();
+    assert_eq!(branches, [
+        ("translation.reader.extent.fits", rdna::seal::Outcome::Pass),
+        ("translation.reader.extent.truncated", rdna::seal::Outcome::Fail),
+        ("translation.reader.extent.undefined", rdna::seal::Outcome::Route("undefined")),
+    ]);
+    let catalogue = crate::seal_audit::catalogues::Catalogue::in_tree(crate::seal_audit::catalogues::runtime_path(), "wiftrans").unwrap();
+    let rows = catalogue.catalogue_rows().unwrap();
+    let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|entry| entry.row == extent::ROW).collect();
+    let audit = crate::seal_audit::verify(rows.into_iter().filter(|row| row.key == extent::ROW), &entries,
+        [&batch], crate::seal_audit::AuditMode::UNIT, &Default::default()).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+}
+
 #[test]
 fn packet_extent_partition_covers_every_type_and_count() {
     for bytes in [0, 3, 4, 7, 8, 19, 65535, 65536, 65540] {
@@ -229,6 +278,61 @@ fn argument_view_partition() {
         );
         assert_eq!(value, expected);
     }
+}
+
+pub(crate) fn live_only_reader_proofs() -> [crate::seal_audit::LiveOnlyProof<'static>; 6] {
+    use crate::seal_audit::LiveOnlyProof;
+    use rdna::seal::{RowKey, registry::SiteOwner};
+
+    [
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::walk",
+                check: "site.13f3f62bcea3.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::walk" },
+            reason: "submission spine is installed by the live executor; the saved queue attaches only its replay hook",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::walk",
+                check: "site.ecd73d46cce7.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::walk" },
+            reason: "submission spine is installed by the live executor; the saved queue attaches only its replay hook",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::walk",
+                check: "site.8281ea86ed55.2", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::walk" },
+            reason: "submission spine is installed by the live executor; the saved queue attaches only its replay hook",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::private",
+                check: "site.ca416b50f30f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::private" },
+            reason: "live LOD recorder owns the interval counters; the saved reader never installs that recorder",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::private",
+                check: "site.70ee72f235b5.1", part: "0", prerequisite: "reader or stage operands available, or the named proof/value domain" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::private" },
+            reason: "live LOD recorder owns the interval counters; the saved reader never installs that recorder",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+        LiveOnlyProof {
+            row: RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::private",
+                check: "site.c5ed6594f086.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+            boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::private" },
+            reason: "live LOD recorder owns the interval counters; the saved reader never installs that recorder",
+            reference: "reader::with_diagnostics and issue::sched::queue_thread; saved_queue_has_no_live_spine_or_lod_recorder",
+        },
+    ]
+}
+
+#[test]
+fn saved_queue_has_no_live_spine_or_lod_recorder() {
+    reservation_failure_and_replay_live_boundaries();
 }
 
 fn reservation_failure_and_replay_live_boundaries() {

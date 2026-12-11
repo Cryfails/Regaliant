@@ -51,11 +51,14 @@ mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::what_if_target_extent_witnesses;
 mod tsharp;
+mod writer_spans;
+pub(crate) use writer_spans::ImageWrite;
 #[cfg(test)]
 #[path = "images/tests/parity_pictures.rs"]
 mod parity_pictures;
 
 use create::{createinfo, memplace};
+pub(super) use createinfo::{CUBE_EXTENT_NOT_SQUARE, image_create_shape_violation};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;
@@ -1426,6 +1429,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
+    fn publish_image_write(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, surface: Surface, write: ImageWrite) {
+        if D::WHAT_IF {
+            if let Some(e) = self.active.surfaces.get(&surface.base).filter(|e| e.image == surface.image) {
+                writer_spans::resident(log, e, write, None);
+            } else {
+                log.unknown();
+            }
+        }
+    }
+
+    fn publish_pass_clears(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, clears: &[ColorClearJob],
+        depth: Option<&DepthClearJob>, area: CoverRect,
+    ) {
+        if D::WHAT_IF {
+            for clear in clears {
+                self.publish_color_clear(log, clear, Some(area));
+            }
+            if let Some(clear) = depth {
+                use issue::allwhy::writer_log::Strength;
+                if let Some(e) = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) {
+                    let mut aspects = vk::ImageAspectFlags::DEPTH;
+                    if clear.value.stencil.is_some() {
+                        aspects |= vk::ImageAspectFlags::STENCIL;
+                    }
+                    let mut write = ImageWrite::new(aspects, 0, clear.slices, Strength::Definite);
+                    write.area = Some(area);
+                    let origin = writer_spans::buffer_origin(log, clear.fill.lo, clear.fill.hi);
+                    writer_spans::resident(log, e, write, origin);
+                }
+            }
+        }
+    }
     fn held_bytes(&self) -> u64 {
         self.transfers.staging_bytes
     }
@@ -1824,6 +1859,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                         continue;
                     }
                     unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
+                    if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
+                        let origin = writer_spans::buffer_origin(&mut log, lo, hi);
+                        writer_spans::resident(&mut log, e, ImageWrite {
+                            range: full_range(e.aspect, e.levels, e.layers), area: None, channels: None,
+                            strength: issue::allwhy::writer_log::Strength::Definite,
+                        }, origin);
+                    }
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
                     e.deferred.clear();
@@ -2367,6 +2409,84 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn held(&self, base: u64) -> Option<Surface> {
         self.active.surfaces.get(&base).and_then(|e| e.last)
+    }
+
+    fn what_if_sampler_count(&self) -> Option<usize> {
+        Some(self.sampler_cache.sampler_states.len())
+    }
+
+    fn what_if_color_source(&self, spec: &TextureSpec) -> Option<Result<vk::Image, &'static str>> {
+        let base = spec.t.base;
+        let entry = self.active.surfaces.get(&base)?;
+        let mips = (spec.base_level, spec.t.last_level);
+        let layers = (spec.base_layer, spec.view_layers);
+        Some(if entry.aspect != vk::ImageAspectFlags::COLOR || family_of(entry) != family_of_spec(spec)
+            || entry.layers < spec.layers || entry.samples != 1 || entry.sparse.is_some() || !entry.device_value.is_empty()
+        {
+            Err("probe_held_image_copy_shape_unproved")
+        } else if entry.stale || spec.dcc && self.dcc_meta_touched(spec)
+            || self.refill_view_owed(base, mips, layers) || self.unproven_view(base, base, mips.0, mips.1, layers).is_some()
+        {
+            Err("probe_held_image_copy_contents_unproved")
+        } else {
+            Ok(entry.image)
+        })
+    }
+
+    fn what_if_image_source(&self, arena: &dyn Arena, spec: &TextureSpec) -> Option<Result<super::issue::seam::ProbeImageSource, &'static str>> {
+        use super::issue::seam::ProbeImageSource;
+        let base = spec.t.base;
+        let owner = self.canon(base);
+        let entry = self.active.surfaces.get(&owner)?;
+        let color = vk::ImageAspectFlags::COLOR;
+        let layers = (spec.base_layer, spec.view_layers);
+        let levels = (spec.base_level, spec.view_levels);
+        Some((|| {
+            if entry.sparse.is_some() || !entry.device_value.is_empty() || entry.stale
+                || entry.samples != spec.samples || entry.volume
+                || entry.width != spec.t.width || entry.height != spec.t.height
+                || entry.levels < spec.levels || entry.layers < spec.layers
+            {
+                return Err("probe_held_image_copy_shape_unproved");
+            }
+            let aspect = if entry.aspect == color {
+                if family_of(entry) != family_of_spec(spec) || entry.format != spec.format {
+                    return Err("probe_held_image_copy_shape_unproved");
+                }
+                if spec.dcc && self.dcc_meta_touched(spec)
+                    || self.refill_view_owed(base, (levels.0, levels.0 + levels.1 - 1), layers)
+                    || self.unproven_view(base, base, levels.0, levels.0 + levels.1 - 1, layers).is_some()
+                {
+                    return Err("probe_held_image_copy_contents_unproved");
+                }
+                color
+            } else {
+                let which = if owner == base { DsPlane::Depth } else { DsPlane::Stencil };
+                if which == DsPlane::Depth {
+                    if !self.facts(owner).is_some_and(|facts| reads_depth_plane(&facts, spec)) {
+                        return Err("probe_held_image_depth_plane_unproved");
+                    }
+                    self.check_sampled_depth(entry, spec)?;
+                    if entry.depth_layout.is_some_and(|layout| arena.gpu_written(layout.depth.range())) {
+                        return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+                    }
+                } else {
+                    entry.check_texture_plane(which, spec, false)?;
+                    entry.check_stencil_read(arena, entry.image, levels, layers)?;
+                }
+                if self.contents.ledger.unproven_of(owner, base, levels.0, levels.0 + levels.1 - 1,
+                    layers, entry.holes_for_plane(which, layers), entry.incomplete).is_some()
+                {
+                    return Err("probe_held_image_copy_contents_unproved");
+                }
+                if which == DsPlane::Depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::STENCIL }
+            };
+            Ok(ProbeImageSource { image: entry.image, format: entry.format, aspect, image_aspect: entry.aspect })
+        })())
+    }
+
+    fn what_if_buffer_readable(&self, arena: &dyn Arena, range: GuestRange) -> bool {
+        !self.guest_sync_state(arena, range).1
     }
 
     fn held_ranges(&self) -> Vec<(u64, u64)> {

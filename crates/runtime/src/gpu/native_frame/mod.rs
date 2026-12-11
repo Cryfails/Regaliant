@@ -76,6 +76,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod forms;
 pub mod stagedecode;
+mod probe_seal;
 pub mod savedstore;
 pub mod setpool;
 pub mod sgprring;

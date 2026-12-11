@@ -368,7 +368,33 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    use crate::gpu::native_frame::{draw, reader, stagedecode};
+    use crate::gpu::native_frame::issue::allwhy::what_if::shader_probe;
+    let translation_runtime = [
+        reader::wiftrans4b1::sealed_packet_extent_fixtures(),
+        stagedecode::mrt_seal_fixtures(),
+        stagedecode::device_offer_seal_fixtures(),
+        stagedecode::stage_register_seal_fixtures(),
+        stagedecode::stage_close_fixtures(),
+        stagedecode::stage_writer_attribution_fixtures(),
+        draw::fixtrreadc::stage_route_fixtures(),
+        stagedecode::fixtrreadc::stage_field_fixtures(),
+        stagedecode::fixtrreadc::stage_plan_fixtures(),
+        stagedecode::fixtrreadc::stage_flow_fixtures(),
+        stagedecode::fixtrreadc::stage_lowering_fixtures(),
+        stagedecode::fixtrreadc::stage_outcome_fixtures(),
+        stagedecode::fixtrreadc::stage_resource_fixtures(),
+        stagedecode::fixtrreadc::stage_survey_fixtures(),
+        shader_probe::fixtrreadc::private_dispatch_seal_fixtures(),
+    ];
+    let live_only = reader::wiftrans4b1::live_only_reader_proofs();
+    let mut domains = stagedecode::fixtrreadc::stage_domain_proofs().into_iter().collect::<Vec<_>>();
+    domains.push(stagedecode::census_domain_proof());
+    let audit = verify(rows, &entries, &translation_runtime, AuditMode::UNIT, &Proofs {
+        domains: &domains,
+        live_only: &live_only,
+        ..Proofs::default()
+    }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

@@ -72,6 +72,8 @@ use ash::vk;
 use rdna::translate::fmtplan::Form;
 use rdna::translate::{self as tr, BindingKind};
 
+mod writer_spans;
+
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
 pub mod refusal {
@@ -5192,6 +5194,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         begin_resolve_pass::<OBSERVE>(cx.images, &loads, area, clears, &mut |_| self.dev.begin_rendering(cb, &views),
             shadow.as_deref_mut())?;
         self.dev.end_rendering(cb);
+        if W::ENABLED && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book()))) {
+            use allwhy::writer_log::Strength;
+            use super::images::ImageWrite;
+            cx.images.publish_pass_clears(&mut log, clears, None, area);
+            if load == ColorLoad::Diagnostic {
+                writer_spans::diagnostic_clear(&mut log, &*cx.images, src, source_layers, area);
+            }
+            // Vulkan Render Pass Multisample Resolve Operations: "Fixed-function
+            // resolve operations only update values within the defined render area".
+            let strength = if load == ColorLoad::Diagnostic { Strength::May } else { Strength::Definite };
+            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.slices.0, 1), strength);
+            write.area = Some(area);
+            cx.images.publish_image_write(&mut log, dst, write);
+        }
         if !clears.is_empty() {
             cx.images.finish_color_clears(clears, None);
         }
@@ -6524,6 +6540,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             cx.io.rec.read_unbounded();
             if uses {
+                if W::ENABLED {
+                    resolve::note_writer_prefix(cx, at, c.opcode, evidence.as_deref());
+                }
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
         }
@@ -6636,6 +6655,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
+        if W::ENABLED && writer_spans::possible_work(issue, c.num_instances)
+            && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book())))
+        {
+            let pixel = pair.pixel.as_ref().filter(|_| !rasterizer_discard);
+            writer_spans::shader(&mut log, &*cx.images, group, [(Some(&pair.vertex), &v_items), (pixel, &p_items)]);
+            if !rasterizer_discard {
+                writer_spans::attachments(&mut log, &*cx.images, group, regs, tgt, sel, facts,
+                    rect_to_taint(scissor), overwrites.as_ref(), proved, cx.unrun.tainted_now());
+            }
+        }
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
                 let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), s))?;
@@ -7161,6 +7190,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             views.depth_load = depth_load;
             self.dev.begin_tracked_rendering(g.cb, &views, end.as_ref());
         })?;
+        if W::ENABLED && (!clears.is_empty() || g.depth_clear.is_some()
+            || views.colors.iter().flatten().any(|(_, load)| *load == ColorLoad::Diagnostic))
+            && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book())))
+        {
+            cx.images.publish_pass_clears(&mut log, &clears, g.depth_clear.as_ref(), area);
+            for (read, color) in reads.iter().zip(&views.colors) {
+                if let (Some(read), Some((_, ColorLoad::Diagnostic))) = (read, color) {
+                    writer_spans::diagnostic_clear(&mut log, &*cx.images, read.surface, read.layers, area);
+                }
+            }
+        }
         let clear = g.depth_clear.take();
         g.color_clears.fill(None);
         g.color_end = end;
@@ -7558,7 +7598,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Verdict::Skip(s.name);
                 }
                 // Fixed CB resolve does not prepare stages, including after an early failure.
-                if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
+                if !adopt_stage_route(&mut rdna::seal::Evaluation::off(), targets::cb_mode(c.regs)) {
                     let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
                     Self::note_unproven_resolve(cx, c.regs);
                     report_writers(cx, shadow);
@@ -7638,16 +7678,68 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 }
 
+#[inline]
+fn check_stage_route<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32) -> bool {
+    if targets::is_cb_resolve_mode(mode) {
+        return rdna::decide!(P, evaluation, "translation.stage.route.resolve", false);
+    }
+    rdna::decide!(P, evaluation, "translation.stage.route.geometry", true)
+}
+
+#[inline]
+fn adopt_stage_route<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32) -> bool {
+    let geometry = check_stage_route(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "translation.stage.route.consume", geometry)
+}
+
+const STAGE_ROUTE_CLASSES: [&str; 8] = ["mode_0", "mode_1", "mode_2", "mode_3", "mode_4", "mode_5", "mode_6", "mode_7"];
+
+fn trial_stage_route(batch: &mut rdna::seal::WitnessBatch, run: rdna::seal::Run, at: At, mode: u32, exact: bool) -> bool {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey};
+    let class = STAGE_ROUTE_CLASSES[mode as usize];
+    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
+        row: RowKey {
+            family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/draw.rs::what_if_stages",
+            check: "stage.route", part: "0", prerequisite: "CB_COLOR_CONTROL known or conditional",
+        },
+        scenario: "color_control_mode", class, run,
+        occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
+        provenance: if exact {
+            Provenance::Exact { facts: "proven CB_COLOR_CONTROL.MODE" }
+        } else {
+            Provenance::Varied {
+                domain: "all eight encodings of the three-bit CB_COLOR_CONTROL.MODE field",
+                representative: class, preserved: "draw packet, other register fields and device offer",
+            }
+        },
+        device_offer: 0, specialization: "draw_stage_route",
+    });
+    adopt_stage_route(&mut evaluation, mode)
+}
+
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsumer for DrawLane<C, P, W> {
-    fn what_if_stages(&self, at: At, c: &CommandCtx<'_>, cx: &Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
+    fn what_if_stages(&mut self, at: At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
         use allwhy::what_if::{Outcome, wiftrans::{Check, record}};
         let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
-        if mode == Some(targets::CB_MODE_RESOLVE) {
+        let run = scope.shader_checks.seal_run();
+        let mut geometry = |mode, exact| {
+            use allwhy::what_if::{On, Policy};
+            if let Some(run) = run {
+                trial_stage_route(On::seal_batch(scope), run, at, mode, exact)
+            } else {
+                adopt_stage_route(&mut rdna::seal::Evaluation::off(), mode)
+            }
+        };
+        if mode.is_some_and(|mode| !geometry(mode, true)) {
             record(scope, at, Check::Route, 0, Outcome::NotApplicable("fixed_color_resolve"), mode.map(u64::from), "-");
             return;
         }
-        let route = mode.map_or(Outcome::Finite { encodings: 8, pass_bits: !(1 << targets::CB_MODE_RESOLVE) & 0xff },
-            |_| Outcome::Selector { taken: true, route: "geometry" });
+        let route = if mode.is_some() {
+            Outcome::Selector { taken: true, route: "geometry" }
+        } else {
+            let pass_bits = (0..8).filter(|&mode| geometry(mode, false)).fold(0, |bits, mode| bits | 1 << mode);
+            Outcome::Finite { encodings: 8, pass_bits }
+        };
         record(scope, at, Check::Route, 0, route, mode.map(u64::from), "-");
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
         let instance_table = c.instance_ids.is_some_and(|table| table != 0);
@@ -7663,6 +7755,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
             scope.guarded(at, "draw_predicate_passes", visit_route);
         } else {
             visit_route(scope);
+        }
+        if scope.shader_probes.needs_capture(at) {
+            self.close(cx);
+            allwhy::what_if::shader_probe::Queue::capture_graphics_descriptors(scope, at, cx);
+            scope.shader_probes.capture_graphics(at, cx.io.rec);
         }
     }
 
@@ -7770,6 +7867,8 @@ pub(in crate::gpu::native_frame) mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;
+#[cfg(test)]
+pub(crate) mod fixtrreadc;
 #[cfg(test)]
 pub(super) use tests::witness_storage_binding;
 

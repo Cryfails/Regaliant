@@ -323,7 +323,7 @@ fn direct_read<D: ReplayDiagnostics, P: PicturePolicy>(
     w.prt_reads(at, false, &Verdict::Done, false);
 }
 
-fn seed_canonical_ring<P: PicturePolicy>(rec: &VkRecorder<P>) -> Vec<u32> {
+fn seed_canonical_ring<P: PicturePolicy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(rec: &VkRecorder<P, F>) -> Vec<u32> {
     // A two-entry logical ring makes every later resolver append overflow.
     // Both records address entry zero but their console queues differ.
     let mut words = vec![2, 2, 0, 0];
@@ -452,7 +452,7 @@ impl allwhy::ParityFixture for Fixture {
         fs::create_dir(&out).unwrap();
         let host = Arc::new(FileHost::new(self.save.clone(), 0).unwrap());
         let arena = GpuArena::build(&host, 0).unwrap();
-        let mut rec = VkRecorder::<P>::with_pictures(Vec::new(), arena.written.clone()).unwrap();
+        let mut rec = VkRecorder::<P, D::WriterFence>::with_writer_fences(Vec::new(), arena.written.clone()).unwrap();
         let mut images = NativeImages::<WithPictures<D::Images, P>>::with_diagnostics();
         images.set_run_all(run_all);
         if D::ENABLED {
@@ -479,7 +479,7 @@ impl allwhy::ParityFixture for Fixture {
         assert_eq!(resolved_slot.binding, other_slot.binding);
         assert_ne!(resolved_slot.index, other_slot.index);
         assert!(resolved_slot.index > 0 && other_slot.index > 0);
-        let copy = |rec: &mut VkRecorder<P>| {
+        let copy = |rec: &mut VkRecorder<P, D::WriterFence>| {
             rec.read_image(
                 direct.image,
                 direct.aspect,

@@ -60,6 +60,25 @@ macro_rules! translation_input {
 pub(crate) mod translation_checks;
 mod wiftrans;
 mod predicate;
+mod offer_seal;
+mod register_seal;
+#[cfg(test)]
+pub(crate) use register_seal::stage_register_seal_fixtures;
+#[cfg(test)]
+pub(crate) use offer_seal::device_offer_seal_fixtures;
+#[cfg(test)]
+pub(crate) use wiftrans::mrt_seal_fixtures;
+mod field_seal;
+mod outcome_seal;
+mod close_seal;
+mod writer_seal;
+#[cfg(test)]
+pub(crate) use writer_seal::stage_writer_attribution_fixtures;
+#[cfg(test)]
+pub(crate) use close_seal::{census_domain_proof, stage_close_fixtures};
+pub(super) mod lowering_seal;
+#[cfg(test)]
+pub(crate) mod fixtrreadc;
 pub use predicate::StagePredicateVisit;
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
@@ -773,18 +792,14 @@ fn choice_accepts(choice: &Choice, value: u32) -> bool {
 }
 
 fn pixel_mrt_class(info: u32) -> u8 {
-    let class = match (info >> 8) & 7 {
-        4 => 2,
-        5 => 1,
-        _ => 0,
-    };
+    let class = outcome_seal::adopt_mrt_class(&mut rdna::seal::Evaluation::off(), info);
     #[cfg(test)]
     translation_checks::observe_mrt(class);
     class
 }
 
 fn stage_atomic(inst: &rdna::Inst) -> bool {
-    predicate::atomic(inst).passes()
+    close_seal::adopt_atomic(&mut rdna::seal::Evaluation::off(), inst)
 }
 
 fn vertex_legacy_stages(stages: u32) -> bool {
@@ -881,16 +896,12 @@ fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option
 }
 
 fn survey_sample_mode(regs: &Regs) -> Option<bool> {
-    match regs.proven_addr(0x28be0).then(|| super::msaa::log2_samples(regs)) {
-        Some(Ok(0) | Err(_)) => Some(false),
-        Some(Ok(_)) => regs.proven_addr(0x28804).then(|| (targets::ctx(regs, 0x28804) >> 4) & 7 != 0),
-        None => None,
-    }
+    outcome_seal::adopt_survey_mode(&mut rdna::seal::Evaluation::off(), regs)
 }
 
 fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
     let f = folded();
-    let ctx = |addr| predicate::context_proof(regs, addr).passes().then(|| targets::ctx(regs, addr));
+    let ctx = |addr| close_seal::adopt_context(&mut rdna::seal::Evaluation::off(), regs, addr);
     observe_stage_rule(LEGACY_STAGE_ENABLED, "vgt_shader_stages_en", ctx(VGT_SHADER_STAGES_EN).map(vertex_legacy_stages), evidence);
     observe_interface(regs, &f.vertex, &f.vertex_choices, Some(false), evidence);
     if !predicate::program_proof(regs, PS_PGM_LO).passes() {
@@ -926,7 +937,7 @@ fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Eviden
         observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
         if predicate::survey_barycentric(barycentric).passes() {
             observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
-                word.and_then(|word| predicate::survey_wrap(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
+                word.and_then(|word| predicate::survey_wrap::<false>(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
         }
     }
 }
@@ -978,26 +989,28 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 ///   class its use gives (`one_form_images` or `table_form`). A dimension that is not one is a named refusal.
 #[inline]
 fn pixel_pops(shader: u32, interlock: bool) -> Result<targets::PopsForm, &'static str> {
-    translation_decision!(PopsOffer, targets::pops_form(shader, interlock), Result::is_ok)
+    translation_decision!(PopsOffer, outcome_seal::adopt_pops_form(
+        &mut rdna::seal::Evaluation::off(), shader, interlock,
+    ), Result::is_ok)
 }
 
 #[inline]
 fn pops_precedence(insts: &[rdna::Inst], spec: &Spec) -> Option<Refuse> {
     translation_decision!(PopsPrecedence,
-        translate::pops::delivery_mask(insts, spec).err().as_deref().and_then(pops_translation_refusal),
+        close_seal::adopt_pops(&mut rdna::seal::Evaluation::off(), insts, spec),
         Option::is_none)
 }
 
 #[inline]
 fn uses_empty_table(stood: &[StandIn]) -> bool {
     translation_decision!(EmptyTable,
-        stood.iter().any(|s| s.hole == cs_refusal::IMAGE_TABLE_EXTENT),
+        field_seal::native_field(field_seal::Field::EmptyTable(stood)),
         |v: &bool| *v)
 }
 
 #[inline]
 fn stage_payload(result: Result<SgprBlock, Refuse>) -> Result<SgprBlock, Refuse> {
-    translation_decision!(Payload, result, Result::is_ok)
+    translation_decision!(Payload, outcome_seal::adopt_payload(&mut rdna::seal::Evaluation::off(), result), Result::is_ok)
 }
 
 #[inline]
@@ -1006,8 +1019,15 @@ fn stage_program<T, E>(result: Result<T, E>) -> Result<T, E> {
 }
 
 #[inline]
+fn stage_program_sealed(result: Result<Arc<Code>, Refuse>) -> Result<Arc<Code>, Refuse> {
+    translation_decision!(Program, outcome_seal::adopt_program(&mut rdna::seal::Evaluation::off(), result), Result::is_ok)
+}
+
+#[inline]
 fn stage_resource_spec(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), Refuse> {
-    translation_decision!(ResourceSpec, native_specs(planned, facts, spec), Result::is_ok).map_err(failed)
+    translation_decision!(ResourceSpec, outcome_seal::adopt_resource_spec(
+        &mut rdna::seal::Evaluation::off(), planned, facts, spec,
+    ), Result::is_ok).map_err(failed)
 }
 
 fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
@@ -1237,11 +1257,23 @@ fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
 }
 
+#[inline(always)]
+fn native_pixel_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
+    predicate::interface(regs, pins, choices, free, false).0
+}
+
 /// The vertex stage's output layout (`Spec::vs_out`): the register under its mask when the program exports after POS0, else none (its
 /// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
 /// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
 pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    predicate::vertex_output(insts, word, device).0
+    use rdna::translate::posexport::{Layout, spec_word};
+    spec_word(insts, word).map(|word| {
+        let layout = Layout::of(word);
+        layout.check()?;
+        // The two base Z planes already consume clip-distance budget.
+        layout.check_offer(&device.vs_out, 2)?;
+        Ok(word)
+    }).transpose().map_err(failed)
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -1614,7 +1646,7 @@ pub trait StageObjects: Send + Sync {
     fn inspect(&self, _addr: u64) -> Option<(StageObject, Lookup)> {
         None
     }
-    /// Replay-only second read of a located header using the command's held bytes.
+    /// Replay-only search and decode using the command's held bytes.
     fn inspect_held_header(&self, _addr: u64, _read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
         None
     }
@@ -2477,7 +2509,8 @@ impl<C: Census> NativeStages<C> {
         // The replay survey has the currently captured words. A cache hit
         // is evidence only if it names exactly these instruction bytes.
         translation_decision!(DecodeCache,
-            self.decoded.get(&hash).filter(|known| known.words == words), Option::is_some)
+            outcome_seal::adopt_decode_cache(&mut rdna::seal::Evaluation::off(), &self.decoded, hash, words),
+            Option::is_some)
     }
 
     fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
@@ -2490,25 +2523,34 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn finish_plan_checked(code: &Code, user_base: u16, plan: Arc<Plan>) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
-        let accepted = predicate::analysis(&plan);
+        Self::finish_plan_with(code, user_base, plan, field_seal::native_field)
+    }
+
+    #[inline]
+    fn finish_plan_with(
+        code: &Code, user_base: u16, plan: Arc<Plan>,
+        mut field: impl FnMut(field_seal::Field<'_>) -> bool,
+    ) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
+        use field_seal::Field;
+        let accepted = predicate::analysis_visit(field(Field::PlanErrors(&plan)));
         let result = if accepted.passes() {
-            let formats = if has_buffer_resources(&plan) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
+            let formats = if field(Field::PlanBuffers(&plan)) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
-            let (images, table_images): (Vec<_>, Vec<_>) = if has_image_resources(&plan) {
+            let (images, table_images): (Vec<_>, Vec<_>) = if field(Field::PlanImages(&plan)) {
                 rdna::translate::mimg_facts(&code.insts, &plan).into_iter().partition(|(i, _)| plan.resources[*i].kind == ResKind::Image)
             } else {
                 (Vec::new(), Vec::new())
             };
-            let table_layouts = if translation_decision!(TableLayout, predicate::table_layouts(&table_images).passes(), |v: &bool| *v) {
+            let table_layouts = if translation_decision!(TableLayout, field(Field::PlanLayouts(&table_images)), |v: &bool| *v) {
                 let pairs = translate::sampler_pairs(&plan);
                 plan.resources.iter().enumerate().map(|(res, r)| {
-                    translation_decision!(TableResource, image_table(r.kind), |v: &bool| *v)
+                    translation_decision!(TableResource, field(Field::PlanTable(r.kind)), |v: &bool| *v)
                         .then(|| super::bindless::TableLayout::of(&plan, &pairs, res))
                 }).collect()
             } else {
                 Arc::from([])
             };
-            let fmt = if predicate::formats(formats).passes() {
+            let fmt = if field(Field::PlanFormats(formats)) {
                 translation_decision!(FormatPlan,
                     translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE),
                     Result::is_ok).map(Arc::new)
@@ -2529,14 +2571,30 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn vertex_spec_impl(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.adopt_vertex_registers(regs, base_instance, &mut evaluation)
+    }
+
+    #[inline]
+    fn adopt_vertex_registers<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Spec, Refuse> {
+        let result = self.check_vertex_registers(regs, base_instance, evaluation);
+        rdna::consume_decision!(P, evaluation, "translation.stage.registers.vertex.consume", result)
+    }
+
+    fn check_vertex_registers<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Spec, Refuse> {
         let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
         // The NGG stage only: no LS, HS, ES, GS or legacy VS stage on and NGG primitive generation on (`FIELDS`, `Gated`).
         if vertex_legacy_stages(stages) {
-            return Err(failed(LEGACY_STAGE_ENABLED));
+            return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.legacy", Err(failed(LEGACY_STAGE_ENABLED)));
         }
         let f = folded();
         if let (Some(d), _) = predicate::interface(regs, &f.vertex, &f.vertex_choices, &[], true) {
-            return Err(failed(d));
+            return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.interface", Err(failed(d)));
         }
         let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
@@ -2547,7 +2605,7 @@ impl<C: Census> NativeStages<C> {
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
-        Ok(spec)
+        rdna::decide!(P, evaluation, "translation.stage.registers.vertex.accept", Ok(spec))
     }
 
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
@@ -2563,12 +2621,48 @@ impl<C: Census> NativeStages<C> {
 
     #[inline]
     fn pixel_spec_impl<const COUNT: bool>(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
-        translation_decision!(PixelSpec, self.pixel_spec_observed::<COUNT, false>(regs, modes, |_, _, _| {}), Result::is_ok)
+        translation_decision!(PixelSpec, self.pixel_spec_observed::<COUNT, false>(regs, modes, |_, _, _| {}, || close_seal::adopt_census::<COUNT, C, _>(&mut rdna::seal::Evaluation::off())), Result::is_ok)
     }
 
     fn pixel_spec_observed<const COUNT: bool, const OBSERVE: bool>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+        census: impl FnOnce() -> bool,
+    ) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.pixel_spec_with_exports::<COUNT, OBSERVE, _>(regs, modes, &mut evaluation, visit, census)
+    }
+
+    fn pixel_spec_with_exports<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+        census: impl FnOnce() -> bool,
+    ) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut registers = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.adopt_pixel_registers::<COUNT, OBSERVE, P, _>(regs, modes, evaluation, &mut registers, native_pixel_interface, visit, census)
+    }
+
+    #[inline]
+    fn adopt_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+        census: impl FnOnce() -> bool,
+    ) -> Result<Spec, Refuse> {
+        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, interface, visit, census);
+        rdna::consume_decision!(Q, registers, "translation.stage.registers.pixel.consume", result)
+    }
+
+    fn check_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
         mut visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+        census: impl FnOnce() -> bool,
     ) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
@@ -2581,30 +2675,30 @@ impl<C: Census> NativeStages<C> {
         let (mode, sampled) = predicate::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
         let per_sample = sampled.passes();
         let free = pixel_free_fields(per_sample);
-        if let (Some(d), _) = predicate::interface(regs, &f.pixel, &f.pixel_choices, free, false) {
-            return Err(failed(d));
+        if let Some(d) = interface(regs, &f.pixel, &f.pixel_choices, free) {
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
         }
         if per_sample {
             // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
             // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
             // to the sample), so the value a program would read is not the one Vulkan offers.
             if sample_position_bad(ctx(SPI_BARYC_CNTL)) {
-                return Err(failed("ps_per_sample_pos_float_location"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.sample_position", Err(failed("ps_per_sample_pos_float_location")));
             }
             if sample_coverage_bad(ctx(SPI_PS_INPUT_ADDR)) {
-                return Err(failed("ps_per_sample_coverage"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.sample_coverage", Err(failed("ps_per_sample_coverage")));
             }
         }
         // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
         if !pixel_input_layout_matches(ctx(SPI_PS_INPUT_ENA), ctx(SPI_PS_INPUT_ADDR)) {
-            return Err(failed("ps_input_ena"));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_layout", Err(failed("ps_input_ena")));
         }
         let Some(input_count) = pixel_input_count(in_control) else {
-            return Err(failed("ps_in_control_count"));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed("ps_in_control_count")));
         };
         let col = ctx(SPI_SHADER_COL_FORMAT);
-        if predicate::export_formats_refused::<OBSERVE>(col, &mut visit) {
-            return Err(failed("spi_col_format"));
+        if predicate::adopt_export_formats::<OBSERVE, P>(exports, col, &mut visit).is_some() {
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.mrt", Err(failed("spi_col_format")));
         }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
@@ -2626,23 +2720,23 @@ impl<C: Census> NativeStages<C> {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
             if !pixel_control_valid(c, f.cntl_mask) {
-                return Err(failed("ps_input_control_bits"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_bits", Err(failed("ps_input_control_bits")));
             }
             controls.push(c);
             // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
             // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
             // FLAT_SHADE): the translator has no passthrough form.
             if pixel_input_offset_bad(c) {
-                return Err(failed("ps_input_offset"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_offset", Err(failed("ps_input_offset")));
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
         }
         spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
         // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
         if !pixel_wrap_supported(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
-            return Err(failed(translate::CYL_WRAP_UNOFFERED));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_wrap", Err(failed(translate::CYL_WRAP_UNOFFERED)));
         }
-        let count_words = translation_decision!(PixelCensus, COUNT && C::ENABLED, |value: &bool| *value);
+        let count_words = translation_decision!(PixelCensus, census(), |value: &bool| *value);
         if OBSERVE {
             use super::issue::allwhy::what_if::{Outcome, wiftrans::Check, wiftrans_stage as site};
             visit(0, StagePredicateVisit::new(Outcome::Policy { pass: count_words }, &[Check::Site(site::PS_CENSUS)]), None);
@@ -2664,9 +2758,11 @@ impl<C: Census> NativeStages<C> {
         // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
         // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
         spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
-        spec.pops_interlock = pixel_pops(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock)
-            .map_err(|name| Refuse { name, detail: name, addr: None })? == targets::PopsForm::Interlock;
-        Ok(spec)
+        spec.pops_interlock = match pixel_pops(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock) {
+            Ok(form) => form == targets::PopsForm::Interlock,
+            Err(name) => return rdna::decide!(Q, registers, "translation.stage.registers.pixel.pops", Err(Refuse { name, detail: name, addr: None })),
+        };
+        rdna::decide!(Q, registers, "translation.stage.registers.pixel.accept", Ok(spec))
     }
 
     /// The fields every graphics stage's spec has from the engine's options and the device alone.
@@ -2684,7 +2780,7 @@ impl<C: Census> NativeStages<C> {
             (predicate::initial_spec(self.pixel_spec(regs), false).0?, PS_USER_DATA)
         };
         let user = stage_user(regs, user_data, spec.user_sgprs);
-        let code = stage_program(self.program(mem, addr))?;
+        let code = stage_program_sealed(self.program(mem, addr))?;
         // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
         // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
@@ -2712,7 +2808,12 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn declare_stage(&self, regs: &Regs, code: &Code, spec: &mut Spec) {
-        if predicate::fragment(spec.stage).passes() {
+        self.declare_stage_with(regs, code, spec, field_seal::native_field);
+    }
+
+    #[inline]
+    fn declare_stage_with(&self, regs: &Regs, code: &Code, spec: &mut Spec, field: impl FnOnce(field_seal::Field<'_>) -> bool) {
+        if field(field_seal::Field::StageFragment(spec.stage)) {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
         }
     }
@@ -2722,11 +2823,45 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn finish_stage_spec_observed<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str)) -> Result<(), Refuse> {
+        self.finish_stage_spec_with::<OBSERVE>(code, planned, spec, field_seal::native_field,
+            |spec| self.finish_vertex_output(regs, &code.insts, spec, &mut rdna::seal::Evaluation::off()),
+            |resources, images, compared| outcome_seal::adopt_image_form(
+                &mut rdna::seal::Evaluation::off(), resources, images, compared,
+            ), visit)
+    }
+
+    #[inline(always)]
+    fn check_vertex_output<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, insts: &[rdna::Inst], evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Option<u32>, Refuse> {
+        match vs_out_spec(insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
+            Ok(word) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.accepted", Ok(word)),
+            Err(reason) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.refused", Err(reason)),
+        }
+    }
+
+    #[inline(always)]
+    fn finish_vertex_output<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, insts: &[rdna::Inst], spec: &mut Spec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Option<u32>, Refuse> {
+        spec.clip_planes = true;
+        let result = self.check_vertex_output(regs, insts, evaluation);
+        if let Ok(word) = result {
+            spec.vs_out = word;
+        }
+        rdna::consume_decision!(P, evaluation, "translation.stage.vertex_output.consume", result)
+    }
+
+    fn finish_stage_spec_with<const OBSERVE: bool>(&self, code: &Code, planned: &Planned, spec: &mut Spec,
+        field: impl FnOnce(field_seal::Field<'_>) -> bool,
+        vertex_output: impl FnOnce(&mut Spec) -> Result<Option<u32>, Refuse>,
+        image_form: impl FnOnce(&mut [ResSpec], &[(usize, translate::MimgFacts)], u64) -> Result<(), &'static str>,
+        visit: impl FnOnce(StagePredicateVisit, &'static str),
+    ) -> Result<(), Refuse> {
         use super::issue::allwhy::what_if::wiftrans_stage as site;
 
-        if predicate::finish_kind(spec.stage).passes() {
-            spec.clip_planes = true;
-            spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
+        if field(field_seal::Field::FinishVertex(spec.stage)) {
+            vertex_output(spec)?;
         } else {
             one_form_mrt(&mut spec.mrt, &code.insts);
         }
@@ -2734,7 +2869,9 @@ impl<C: Census> NativeStages<C> {
         // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
         // says the same: one function, `lod_stats_under`).
         spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
-        let (result, marker) = predicate::result(translation_decision!(ImageForm, one_form_images(&mut spec.resources, &planned.images, planned.compared), Result::is_ok), site::PRE_ONE_FORM_IMAGES);
+        let (result, marker) = predicate::result(translation_decision!(ImageForm, image_form(
+            &mut spec.resources, &planned.images, planned.compared,
+        ), Result::is_ok), site::PRE_ONE_FORM_IMAGES);
         if OBSERVE {
             visit(marker, result.as_ref().err().copied().unwrap_or("-"));
         }
@@ -2841,7 +2978,7 @@ impl<C: Census> NativeStages<C> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch: () };
             let mut stood = Vec::new();
             let (spec_resources, resources, gpu) = translation_decision!(Resources,
-                self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None, None),
+                close_seal::adopt_resources(&mut rdna::seal::Evaluation::off(), self, &guest, planned, user, addr, &mut table_extents, &mut stood),
                 Result::is_ok)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -2904,7 +3041,11 @@ impl<C: Census> NativeStages<C> {
                         stood.push(compute::empty_image_table(e.addr.unwrap_or(addr), e.verdict));
                         Ok(None)
                     }
-                    Err(e) => return Err(refused(e)),
+                    Err(e) => {
+                        #[cfg(test)]
+                        translation_checks::observe(translation_checks::Decision::Resources, false);
+                        return Err(refused(e));
+                    }
                 };
                 if let Ok(Some(source)) = &source {
                     source.include_backing_with(&mut table_backings, plan, i, watch);
@@ -3162,9 +3303,15 @@ impl<C: Census> NativeStages<C> {
                     stage_failure(error, format_args!("{stage}:resource:{i}"), evidence);
                     evidence.unevaluated(format!("{stage}_stage_resource:{i}:dependent_binding"));
                 }
-            } else {
-                result?;
+            } else if let Err(error) = result {
+                #[cfg(test)]
+                translation_checks::observe(translation_checks::Decision::Resources, false);
+                return Err(error);
             }
+        }
+        #[cfg(test)]
+        if !OBSERVE {
+            translation_checks::observe(translation_checks::Decision::Resources, true);
         }
         Ok((specs, resources, gpu))
     }
@@ -3184,7 +3331,15 @@ impl<C: Census> NativeStages<C> {
         // slot per entry class. LOD feedback belongs to the stored module. Keep the spec as given for the key.
         let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
-        let out = lower_stage(&code.insts, plan, &plain).map_err(|e| {
+        let inputs = lowering_seal::Inputs { modes: crate::gpu::offer_modes::current(), code: &code.insts, plan, spec: &plain };
+        let out = translation_decision!(Lowered, close_seal::adopt_post(
+            &mut rdna::seal::Evaluation::off(), inputs, None::<fn(translate::what_if::Visit)>,
+            || (crate::gpu::offer::shader_current(), crate::gpu::offer::current()),
+        ), |result: &Result<_, _>| !matches!(result, Err(close_seal::PostRefusal::Lowering(_)))).map_err(|reason| {
+            let e = match reason {
+                close_seal::PostRefusal::Offer { reason, .. } => return reason,
+                close_seal::PostRefusal::Lowering(reason) => reason,
+            };
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
@@ -3203,9 +3358,6 @@ impl<C: Census> NativeStages<C> {
             }
             failed("translate_failed")
         })?;
-        // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
-        // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
-        stage_translation_offer(&out.spirv, spec.stage, plan, crate::gpu::offer::shader_current(), crate::gpu::offer::current())?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -3521,7 +3673,8 @@ impl<C: Census> NativeStages<C> {
                 watch.record(R::ResourcePlan, 0, RangeOutcome::NotApplicable("pixel_stage_disabled"), None, None);
                 continue;
             }
-            let Some((object, lookup)) = self.inspect_object(addr) else {
+            let object = outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), self.inspect_object(addr));
+            let Some((object, lookup)) = object else {
                 watch.unknown(R::ResourcePlan, "stage_program_registration_unproved");
                 evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
                 continue;
@@ -3530,9 +3683,10 @@ impl<C: Census> NativeStages<C> {
                 evidence.failure(name);
                 evidence.detail(name, format!("{stage}:shader_object"));
             }
-            let code = match self.observe_program(mem, addr, lookup) {
+            let code = match stage_program_sealed(self.observe_program(mem, addr, lookup).map_err(failed)) {
                 Ok(code) => code,
-                Err(name) => {
+                Err(error) => {
+                    let name = error.detail;
                     watch.predicate("NativeStages::program_words").assumed(R::ResourcePlan, 0, false,
                         "prepared_stage_program_registration", Some(addr), Some(name));
                     stage_failure(failed(name), stage, evidence);
@@ -3576,7 +3730,7 @@ impl<C: Census> NativeStages<C> {
                 let mask = (0..u32::from(count)).filter(|&i| sh_proof(data + i)).fold(0, |mask, i| mask | (1 << i));
                 watch.user_mask(mask);
             }
-            if !watch.enabled() && (data..data + u32::from(count)).any(|reg| !sh_proof(reg)) {
+            if !watch.enabled() && !predicate::user_words(regs, data, count).passes() {
                 evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
                 continue;
             }
@@ -3717,9 +3871,12 @@ fn sh(regs: &Regs, i: u32) -> u32 {
 
 /// The stage refusal of a module the device does not offer something for (`Offer::module_missing`): `stage_prepare_failed` with the
 /// stable name and, for a capability or subgroup operation, what is missing: `capability_not_offered(StencilExportEXT)`.
-#[inline]
+#[cfg(test)]
 fn lower_stage(insts: &[rdna::Inst], plan: &Plan, spec: &Spec) -> Result<Output, String> {
-    translation_decision!(Lowered, crate::gpu::offer_modes::translate_stage(insts, plan, spec), Result::is_ok)
+    let inputs = lowering_seal::Inputs { modes: crate::gpu::offer_modes::current(), code: insts, plan, spec };
+    translation_decision!(Lowered, lowering_seal::adopt_lowering(
+        &mut rdna::seal::Evaluation::off(), inputs, None::<fn(translate::what_if::Visit)>, |_| {},
+    ), Result::is_ok)
 }
 
 #[inline]
@@ -3730,18 +3887,7 @@ fn stage_translation_offer(
     shader: Option<&crate::gpu::offer::Offer>,
     physical: Option<&crate::gpu::offer::Offer>,
 ) -> Result<(), Refuse> {
-    let result = (|| {
-        if let Some(refused) = shader.and_then(|offer| offer_refusal(offer, spirv)) {
-            return Err(refused);
-        }
-        if let Some(name) = physical.and_then(|offer| offer.stage_stores_refusal(
-            stage == StageKind::Vertex, stage == StageKind::Fragment,
-            plan.resources.iter().any(|resource| resource.written),
-        )) {
-            return Err(failed(name));
-        }
-        Ok(())
-    })();
+    let result = offer_seal::off(spirv, stage, plan, shader, || physical);
     // An engine without a recorded device report has no offer witness.
     #[cfg(test)]
     if shader.is_some() && physical.is_some() {
@@ -3764,19 +3910,7 @@ fn translation_offer<'a>(
     stage: StageKind,
     plan: &Plan,
 ) -> (Result<(), Refuse>, StagePredicateVisit) {
-    let checked = (|| {
-        if let Some(refused) = module_offer.and_then(|offer| offer_refusal(offer, spirv)) {
-            return Err(refused);
-        }
-        if let Some(name) = stage_offer().and_then(|offer| offer.stage_stores_refusal(
-            stage == StageKind::Vertex,
-            stage == StageKind::Fragment,
-            plan.resources.iter().any(|resource| resource.written),
-        )) {
-            return Err(failed(name));
-        }
-        Ok(())
-    })();
+    let checked = offer_seal::off(spirv, stage, plan, module_offer, stage_offer);
     predicate::offer(checked)
 }
 
@@ -5383,6 +5517,56 @@ mod r8_tests {
     /// A pixel stage's spec, or the refusal's detail.
     fn pixel(lane: &NativeStages, regs: &Regs) -> Result<Spec, &'static str> {
         lane.pixel_spec(regs).map_err(|e| e.detail)
+    }
+
+    #[test]
+    fn pops_collision_slot_range_is_one_sided_on_native_pixel_inputs() {
+        use crate::gpu::native_frame::regs::Space;
+        use rdna::translate::{
+            RSRC2_LOAD_COLLISION_WAVEID as WAVE, RSRC2_LOAD_INTRAWAVE_COLLISION as QUAD,
+            what_if::{self, Verdict},
+        };
+        const RANGE: &str = "site.c46f020341c4.1";
+        let lane = lane();
+        let mut regs = iface_baseline();
+        let ordinary_end = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
+        let ordered_end = rdna::decode_native_program(&[0xbf9e_0000]).unwrap();
+
+        // Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS: low five count bits, one high bit,
+        // and independent collision enables. Native pixel decode refuses WAVE_CNT_EN
+        // and caps the count at 32 from s0. AMD RDNA2 ISA §3.12.2 packs the enabled
+        // slots after one system word, so the greatest possible slot is s34.
+        for wave64 in [false, true] {
+            assert!(regs.set(Space::Ctx, (SPI_PS_IN_CONTROL - 0x28000) / 4, u32::from(!wave64) << 15));
+            for count in 0..64u32 {
+                for loads in [0, WAVE, QUAD, WAVE | QUAD] {
+                    let rsrc2 = (count & 31) << 1 | (count >> 5) << 27 | loads;
+                    assert!(regs.set(Space::Sh, PS_RSRC2, rsrc2));
+                    let spec = lane.pixel_spec_with(&regs, &crate::gpu::offer_modes::Modes::NONE)
+                        .map_err(|reason| reason.detail).unwrap();
+                    assert_eq!((spec.user_base, spec.user_sgprs, spec.wave64), (0, count.min(32) as u16, wave64));
+                    let (wave, quad) = translate::ps_collision_sgprs(&spec);
+                    let first = count.min(32) + 1;
+                    assert_eq!(wave, (loads & WAVE != 0).then_some(first));
+                    assert_eq!(quad, (loads & QUAD != 0).then_some(first + u32::from(wave.is_some())));
+                    for (code, reaches) in [(&ordinary_end, loads != 0), (&ordered_end, true)] {
+                        let mut decisions = 0;
+                        what_if::pops_protocol(code, &spec, |row| {
+                            if row.site.id == RANGE && let Verdict::Native(witness) = row.verdict {
+                                assert_eq!(witness.branch_id(), Some(RANGE));
+                                assert!(witness.passed() && witness.uniform_domain());
+                                decisions += 1;
+                            }
+                        });
+                        assert_eq!(decisions, usize::from(reaches));
+                    }
+                }
+            }
+        }
+
+        assert!(regs.set(Space::Sh, PS_RSRC2, 1 << 7));
+        assert_eq!(lane.pixel_spec_with(&regs, &crate::gpu::offer_modes::Modes::NONE).err().map(|why| why.detail),
+            Some("ps_rsrc_bits"));
     }
 
     fn vertex(lane: &NativeStages, regs: &Regs) -> Result<Spec, &'static str> {

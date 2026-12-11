@@ -732,6 +732,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.bury(entry);
             return Err(why);
         }
+        if D::WHAT_IF && filled_with.is_some() && p.dcc_clear.is_none() {
+            let mut clear = full_range(aspect, p.levels, p.layers);
+            clear.base_array_layer = p.skip_layers;
+            clear.layer_count -= p.skip_layers;
+            let source = entry.range.and_then(|(base, len)| {
+                let first = if p.skip_layers == 0 { base } else { base.checked_add(u64::from(p.skip_layers).checked_mul(entry.slice?)?)? };
+                Some((first, base.checked_add(len)?))
+            });
+            writer_spans::transfer_clear(io.rec, &entry, clear, source);
+        }
         if !depth && !carry_dirty {
             uploaded_cells.extend(msaa_fills.iter().map(|f| (0, f.layer)));
             // This sparse route requires residencyNonResidentStrict. Vulkan

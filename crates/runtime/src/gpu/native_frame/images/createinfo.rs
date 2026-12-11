@@ -276,6 +276,12 @@ pub(in crate::gpu::native_frame::images) fn decide_msaa(req: &Request, usage: vk
 /// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the
 /// engine's plans are checked where they are decoded); the tests hold every spec `decide` makes to it.
 pub(in crate::gpu::native_frame::images) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
+    image_create_shape_violation(&s.info())
+}
+
+pub(in crate::gpu::native_frame) const CUBE_EXTENT_NOT_SQUARE: &str = "CUBE_COMPATIBLE needs equal width and height";
+
+pub(in crate::gpu::native_frame) fn image_create_shape_violation(s: &vk::ImageCreateInfo<'_>) -> Option<&'static str> {
     if s.extent.width == 0 || s.extent.height == 0 || s.extent.depth == 0 || s.mip_levels == 0 || s.array_layers == 0 {
         return Some("an extent, mipLevels or arrayLayers is 0");
     }
@@ -292,8 +298,14 @@ pub(in crate::gpu::native_frame::images) fn valid_usage_violation(s: &CreateSpec
     if s.initial_layout != vk::ImageLayout::UNDEFINED && s.initial_layout != vk::ImageLayout::PREINITIALIZED {
         return Some("initialLayout is neither UNDEFINED nor PREINITIALIZED");
     }
-    if s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && (s.image_type != vk::ImageType::TYPE_2D || s.extent.width != s.extent.height || s.array_layers < 6) {
-        return Some("CUBE_COMPATIBLE needs a square 2D image of at least 6 layers");
+    if s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) {
+        // VUID-VkImageCreateInfo-flags-08865: "extent.width and extent.height must be equal".
+        if s.extent.width != s.extent.height {
+            return Some(CUBE_EXTENT_NOT_SQUARE);
+        }
+        if s.image_type != vk::ImageType::TYPE_2D || s.array_layers < 6 {
+            return Some("CUBE_COMPATIBLE needs a 2D image of at least 6 layers");
+        }
     }
     if s.samples != vk::SampleCountFlags::TYPE_1 && (s.image_type != vk::ImageType::TYPE_2D || s.mip_levels != 1 || s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE)) {
         return Some("a multisampled image must be 2D, one level, not cube compatible");

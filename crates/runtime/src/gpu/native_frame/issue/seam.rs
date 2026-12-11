@@ -508,6 +508,9 @@ impl ImageUse {
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
 /// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
+    /// The executed-write index exists only on the WhatIf replay recorder.
+    fn writer_log(&self) -> Option<&super::allwhy::writer_log::WriterFences> { None }
+
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
     /// A number that is another one each time the command buffer is begun again (after a submit): what a command buffer's
@@ -1066,7 +1069,7 @@ impl<'a> UnrunBook<'a> {
         }
     }
 
-    pub(super) fn what_if_replay_book(&self) -> &Unrun {
+    pub(in crate::gpu::native_frame) fn what_if_replay_book(&self) -> &Unrun {
         match &self.0 {
             Kind::Replay(book) => book,
             _ => unreachable!("WhatIf is selected only for saved replay"),
@@ -1294,6 +1297,15 @@ pub struct Surface {
     pub aspect: vk::ImageAspectFlags,
     /// Every aspect of the image behind the view. The recorder keeps one layout per image, so a barrier or a layout
     /// change covers all of them (`DEPTH | STENCIL` for a depth and stencil image, whatever plane the view reads).
+    pub image_aspect: vk::ImageAspectFlags,
+}
+
+/// The resident image and aspect selected by a private replay probe.
+#[derive(Clone, Copy)]
+pub struct ProbeImageSource {
+    pub image: vk::Image,
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
     pub image_aspect: vk::ImageAspectFlags,
 }
 
@@ -1641,6 +1653,11 @@ impl Span {
 }
 
 pub trait ImageStore {
+    fn publish_image_write(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: Surface, _: super::super::images::ImageWrite) {}
+
+    fn publish_pass_clears(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: &[super::super::images::ColorClearJob],
+        _: Option<&super::super::images::DepthClearJob>, _: super::super::images::CoverRect,
+    ) {}
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
     /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource
@@ -1781,6 +1798,25 @@ pub trait ImageStore {
     /// none (a texture made now is a colour image from its T#). The default knows no more than `written`.
     fn held(&self, base: u64) -> Option<Surface> {
         self.written(base)
+    }
+    /// Diagnostic replay only. An exact, filled colour source for the T# view,
+    /// or the reason the current image cannot stand for those subresources.
+    /// Sampler objects owned by the canonical native replay image store.
+    fn what_if_sampler_count(&self) -> Option<usize> { None }
+
+    fn what_if_color_source(&self, _spec: &super::super::images::TextureSpec) -> Option<Result<vk::Image, &'static str>> {
+        None
+    }
+    fn what_if_image_source(&self, _arena: &dyn Arena, spec: &super::super::images::TextureSpec) -> Option<Result<ProbeImageSource, &'static str>> {
+        self.what_if_color_source(spec).map(|source| source.map(|image| ProbeImageSource {
+            image, format: spec.format, aspect: vk::ImageAspectFlags::COLOR,
+            image_aspect: vk::ImageAspectFlags::COLOR,
+        }))
+    }
+    /// Same ownership check as a buffer reader, without booking an actual
+    /// reader in the native image store.
+    fn what_if_buffer_readable(&self, _arena: &dyn Arena, _range: GuestRange) -> bool {
+        true
     }
     /// How many times the store made an image larger in layers (`NativeImages::grow`). A command that fetches several
     /// surfaces and sees this change between its first and last fetch may hold a handle of the image that was
@@ -2365,7 +2401,7 @@ pub trait ShaderStore: ComputeStore {
     /// The serialized specialization for this header and, when supplied, the
     /// dispatch's resource facts. WhatIf needs no driver object to read it.
     fn what_if_compute_spec(
-        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader,
+        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader, _rsrc1: u32,
         _resources: Option<&super::super::compute::WhatIfComputeResources>,
     ) -> Result<&str, &'static str> {
         Err(super::super::compute::refusal::STORE_MISS)
@@ -2443,7 +2479,7 @@ pub trait DrawConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> super::allwhy::CensusRows { Default::default() }
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
-    fn what_if_stages(&self, _at: At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
+    fn what_if_stages(&mut self, _at: At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
     }

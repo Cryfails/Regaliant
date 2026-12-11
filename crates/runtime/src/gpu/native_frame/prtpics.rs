@@ -242,7 +242,7 @@ impl FramePictures {
     /// A device resolver USE_IMAGE entry names the actual binding and slot,
     /// including all successfully decoded entries of a shader-indexed table.
     /// The caller has closed rendering and waited for the ring's host barrier.
-    pub fn resolved_views<P: policy::Policy>(&mut self, at: At, rec: &mut VkRecorder<P>) -> Vec<ViewInfo> {
+    pub fn resolved_views<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(&mut self, at: At, rec: &mut VkRecorder<P, F>) -> Vec<ViewInfo> {
         let Some(ring) = rec.picture_descriptors() else {
             self.coverage_issue(at, super::resolve::refusal::NO_RING);
             return Vec::new();
@@ -273,12 +273,12 @@ impl FramePictures {
         );
     }
 
-    pub fn capture<P: policy::Policy>(
+    pub fn capture<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
         &mut self,
         key: ImageKey,
         facts: Facts,
         timing: ReferenceTiming,
-        rec: &mut VkRecorder<P>,
+        rec: &mut VkRecorder<P, F>,
         observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
     ) {
         let picture = self.pictures.get_mut(&key).expect("noted PRT read");
@@ -705,7 +705,7 @@ fn readback_route(
     }
 }
 
-fn render<P: policy::Policy>(
+fn render<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
     folder: &Path,
     save: &Save,
     frame: usize,
@@ -713,7 +713,7 @@ fn render<P: policy::Policy>(
     facts: &Facts,
     timing: ReferenceTiming,
     decoder: &mut gpu::Decoder,
-    rec: &mut VkRecorder<P>,
+    rec: &mut VkRecorder<P, F>,
     mut observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
 ) -> Result<String, String> {
     let aspect = vk::ImageAspectFlags::from_raw(key.aspect);

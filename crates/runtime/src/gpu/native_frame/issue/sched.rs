@@ -19,6 +19,7 @@ use super::super::images::NoDiag;
 use super::super::ring::USE_KEYMISS_WORDS;
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
+use super::allwhy::writer_log::{ExecutedWrite, Extent, Origin, Predication, ReadVersion, Reservation, Resource, Strength, WriterFence, WriterOwner};
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
@@ -35,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+pub(in crate::gpu::native_frame) mod held_compute;
 
 // ---------------------------------------------------------------------------------------------
 // The baton
@@ -246,7 +249,7 @@ pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> 
     pub shaders: Box<dyn ShaderStore>,
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
-    pub rec: VkRecorder<P>,
+    pub rec: VkRecorder<P, D::WriterFence>,
     // The recorder waits for submitted work on drop, before private readback
     // memory is freed after an aborted frame.
     pub(super) allwhy: D::Frame,
@@ -310,7 +313,10 @@ impl World {
 }
 
 impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
-    pub(super) fn with_diagnostics(arena: GpuArena, rec: VkRecorder<P>, c: Consumers, allwhy: D::Frame, prt_pictures: P::Frame) -> Self {
+    pub(super) fn with_diagnostics(arena: GpuArena, mut rec: VkRecorder<P, D::WriterFence>, c: Consumers, mut allwhy: D::Frame, prt_pictures: P::Frame) -> Self {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            rec.writer_fence.attach(D::collecting(&mut allwhy));
+        }
         Self { allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), prt_pictures, tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, pending_cp_writes: Default::default(), arena }
     }
 
@@ -330,6 +336,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         } else {
             self.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
         }
+    }
+
+    fn writer_command(&mut self, at: Option<(At, u32)>) {
+        let (owner, predication) = at.map_or((None, Predication::Unknown), |(at, opcode)| {
+            let scope = D::what_if(&mut self.allwhy);
+            (Some(scope.writer_owner(at).unwrap_or(WriterOwner { at, opcode })), scope.writer_predication(at))
+        });
+        self.rec.writer_fence.command(owner, predication, &self.unrun);
     }
 
     fn with_ctx_and_diagnostics<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame) -> R) -> R {
@@ -479,6 +493,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         }
         let (result, predicate) = NativePredicate::evaluate(|| self.cp_op(r, |rec, b| rec.cp_write(b, &words)));
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::collecting(&mut self.allwhy).finish_cp_writes(result.is_ok());
             let shadow = D::what_if(&mut self.allwhy);
             for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
                 what_if_cp_record_native(shadow, span.at, !words.is_empty(), &result, Some(predicate));
@@ -499,12 +514,15 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             // The run is not on the device: what a later command reads of this range is not what the CP wrote.
             self.unrun.cmd = Unrun::NO_CMD;
             self.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                self.observe_writer_notes(None);
+            }
         }
     }
 
     /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
     /// and notes the bytes as written only after `op` succeeded.
-    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P>, BufRef) -> Result<(), &'static str>) -> Result<bool, CpFailure> {
+    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P, D::WriterFence>, BufRef) -> Result<(), &'static str>) -> Result<bool, CpFailure> {
         // Whatever becomes of the write, a fill proven earlier no longer holds over it.
         self.images.memory_written(r);
         let (b, added) = self.arena.cp_target(r).map_err(|name| CpFailure { name, placed: false })?;
@@ -537,7 +555,29 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
     fn observe_writers(&mut self) {
-        D::collecting(&mut self.allwhy).update_writes(&self.unrun.log);
+        D::collecting(&mut self.allwhy).checkpoint_writers::<D::WhatIf>(&self.unrun.log);
+    }
+
+    fn observe_writer_notes(&mut self, owner: Option<WriterOwner>) {
+        D::collecting(&mut self.allwhy).import_writer_notes(&self.unrun, owner);
+    }
+
+    fn observe_early_dispatch_notes(&mut self, at: At) {
+        let owner = D::what_if(&mut self.allwhy).writer_owner(at);
+        self.observe_writer_notes(owner);
+    }
+
+    fn reserve_cp_writer(&mut self, packet: Option<(At, u32)>, range: GuestRange, source: Option<GuestRange>, queued: bool) -> Option<Reservation> {
+        let extent = Extent::exact(range)?;
+        let owner = packet.map(|(at, opcode)| WriterOwner { at, opcode });
+        let predication = owner.map_or(Predication::Unknown, |owner| D::what_if(&mut self.allwhy).writer_predication(owner.at));
+        let scalar_source = owner.and_then(|owner| D::what_if(&mut self.allwhy).take_writer_source(owner.at));
+        let frame = D::collecting(&mut self.allwhy);
+        let origin = source.map(|source| Origin {
+            prefix: frame.writer_read_prefix(&self.unrun, owner), read: ReadVersion::Ordered(Resource::Buffer), source,
+        }).or(scalar_source);
+        let write = ExecutedWrite { owner, strength: Strength::Definite, resource: Resource::Buffer, predication, origin };
+        frame.reserve_writer(&self.unrun, extent, write, queued)
     }
 
     pub fn holes_after_fence(&mut self) {
@@ -588,8 +628,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
     /// read before this).
-    pub(super) fn into_parts(self) -> (Consumers, VkRecorder<P>, GpuArena, D::Frame, P::Frame) {
-        let World { images, shaders, draw, dispatch, rec, arena, allwhy, prt_pictures, .. } = self;
+    pub(super) fn into_parts(self) -> (Consumers, VkRecorder<P, D::WriterFence>, GpuArena, D::Frame, P::Frame) {
+        let World { images, shaders, draw, dispatch, mut rec, arena, allwhy, prt_pictures, .. } = self;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            rec.writer_fence.detach();
+        }
         (Consumers { images, shaders, draw, dispatch }, rec, arena, allwhy, prt_pictures)
     }
     /// Notes a CP write at its place in the stream, holding adjacent dwords back as one run.
@@ -597,6 +640,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let joins = self.pending.as_ref().is_some_and(|(a, w)| *a + 4 * w.len() as u64 == addr);
         if !joins {
             self.flush_pending();
+        }
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let span = GuestRange { base: addr, len: 4 * words.len() as u64 };
+            self.reserve_cp_writer(packet, span, None, true);
         }
         if D::ENABLED && let Some((at, opcode)) = packet {
             let span = GuestRange { base: addr, len: 4 * words.len() as u64 };
@@ -711,6 +758,16 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         }
     }
 
+    fn replay_cp_source(&self, base: u64, len: u64) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, opcode)) = self.cp_packet() {
+            let w = &mut *self.sh.world();
+            let owner = WriterOwner { at, opcode };
+            let prefix = D::collecting(&mut w.allwhy).writer_read_prefix(&w.unrun, Some(owner));
+            let origin = Origin { prefix, read: ReadVersion::CpuMirror(Resource::Buffer), source: GuestRange { base, len } };
+            D::what_if(&mut w.allwhy).writer_source = Some((at, origin));
+        }
+    }
+
     fn valid(&self, a: u64, len: u64) -> bool {
         self.sh.host.valid(a, len)
     }
@@ -802,7 +859,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 shadow.check(at, ShadowRule::FillAlignment, 0, ShadowOutcome::NotApplicable("empty_fill"), None);
             }
         }
+        let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.reserve_cp_writer(self.cp_packet(), r, None, false)
+        } else { None };
         let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(r, |rec, b| rec.cp_fill(b, v)));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
+        }
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
             what_if_cp_record_native(D::what_if(&mut w.allwhy), at, r.len != 0, &result, Some(predicate));
         }
@@ -813,6 +876,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.holes.hole(Hole::new(failure.name, a));
             w.unrun.cmd = Unrun::NO_CMD;
             w.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(self.cp_packet().map(|(at, opcode)| WriterOwner { at, opcode }));
+            }
         }
     }
 
@@ -847,7 +913,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 true
             }
             Ok(s) => {
+                let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    w.reserve_cp_writer(self.cp_packet(), target, Some(source), false)
+                } else { None };
                 let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(target, |rec, d| rec.cp_copy(s, d)));
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
+                }
                 if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
                     what_if_cp_record_native(D::what_if(&mut w.allwhy), at, true, &result, Some(predicate));
                 }
@@ -867,6 +939,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.unrun.cmd = Unrun::NO_CMD;
             let r = GuestRange { base: dst, len: bytes };
             w.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(self.cp_packet().map(|(at, opcode)| WriterOwner { at, opcode }));
+            }
             w.images.memory_written(r);
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
@@ -1247,10 +1322,21 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         }
     }
 
+    fn with_what_if_reader_batch(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut world = self.sh.world();
+            let scope = D::what_if(&mut world.allwhy);
+            if let Some(run) = scope.shader_checks.seal_run() {
+                evaluate(<rdna::seal::On as WhatIfPolicy>::seal_batch(scope), run);
+            }
+        }
+    }
+
     fn what_if_packet_end(&mut self, at: At, flow: super::super::reader::Flow, private_opcode: Option<u32>) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
             D::what_if(&mut w.allwhy).packet_end(at, flow, private_opcode);
+            w.observe_writer_notes(None);
         }
     }
 
@@ -1275,15 +1361,27 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
             w.images.observe_image_command(at);
             let verdict = if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
+                w.writer_command(Some((at, opcode)));
+                let verdict = w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
                     let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
                     draw.what_if_binding_ranges(&at, c, cx, &capture);
-                    draw.what_if_stages(at, c, cx, D::what_if(collected));
+                    let stage_writers = D::collecting(collected).writer_read_view(
+                        cx.unrun.what_if_replay_book(), Some(WriterOwner { at, opcode }),
+                    );
+                    let scope = D::what_if(collected);
+                    scope.stage_writers = Some(stage_writers);
+                    draw.what_if_stages(at, c, cx, scope);
+                    scope.stage_writers = None;
                     draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected))
-                })
+                });
+                w.writer_command(None);
+                verdict
             } else {
                 w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence))
             };
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(Some(WriterOwner { at, opcode }));
+            }
             let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);
@@ -1385,6 +1483,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             std::mem::take(D::collecting(&mut w.allwhy).start(*at, opcode))
         });
         let mut start = 0;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.writer_command(Some((*at, opcode)));
+        }
         let v = w.with_ctx_and_diagnostics(|cx, draw, dispatch, collected| {
             draw.close(cx);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
@@ -1424,6 +1525,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             }
             dispatch.dispatch(at, d, program, regs, cx)
         });
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.writer_command(None);
+            w.observe_writer_notes(Some(WriterOwner { at: *at, opcode }));
+        }
         let tainted = w.unrun.taint.is_tainted(at.cmd());
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
@@ -1476,6 +1581,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.observe_early_dispatch_notes(*at);
+        }
         if D::ENABLED {
             finish_early_dispatch(&mut w, *at, why, "dispatch_launch:packet");
         }
@@ -1492,10 +1600,35 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         }
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(addr) = addr
+            && matches!(why, super::super::compute::refusal::PGM_UNREGISTERED | refusal::SHADER_HEADER_UNREAD)
+        {
+            w.with_ctx_and_diagnostics(|cx, _, _, frame| {
+                use super::allwhy::what_if::wiftrans::{Check, record};
+                let scope = D::what_if(frame);
+                let index = scope.shader_checks.held_compute.get_or_insert_with(|| held_compute::HeldComputeHeaders::scan(&self.sh.host));
+                let lookup = match index {
+                    Ok(index) => index.resolve(addr, |base, out| held_compute::read_versioned(cx, *at, base, out)),
+                    Err(reason) => Err(*reason),
+                };
+                let (outcome, reason) = match lookup {
+                    Ok(header) => {
+                        scope.shader_checks.detail(*at, 2, &[format!("held_compute_header={:#x} code_base={:#x} entry_extent={}",
+                            header.header, header.base, header.size).into()]);
+                        (ShadowOutcome::Exact(true), "held_compute_header_and_program_pair")
+                    }
+                    Err(reason) => (ShadowOutcome::Unresolved(reason), reason),
+                };
+                record(scope, *at, Check::Registration, 2, outcome, Some(addr), reason);
+            });
+        }
         w.with_ctx(|cx, _, dispatch| match addr {
             Some(addr) => dispatch.skipped_before(at, addr, regs, why, cx),
             None => cx.unrun.raise(why),
         });
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.observe_early_dispatch_notes(*at);
+        }
         if D::ENABLED {
             let missing = if addr.is_some() { "dispatch_shader:registry" } else { "dispatch_shader:register_proof" };
             finish_early_dispatch(&mut w, *at, why, missing);
@@ -1813,6 +1946,52 @@ impl SavedRegistry {
         if incomplete { Err(refusal::SHADER_HEADER_UNREAD) } else { Ok(None) }
     }
 
+    /// A candidate in the replay's held bytes. `sceAgcCreateShader` records CODE
+    /// before rebasing the stage's adjacent PGM_LO/PGM_HI pair. The program can
+    /// start after CODE, so use CODE for placement and the pair for identity.
+    fn held_header_at(v: &impl HeaderBytes, addr: u64, h: u64) -> Result<Option<StageObject>, &'static str> {
+        use crate::hle::libs::agc::shader::*;
+        if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
+            return Ok(None);
+        }
+        let unread = refusal::SHADER_HEADER_UNREAD;
+        let code = v.rd64(h + CODE).ok_or(unread)?;
+        let size = u64::from(v.rd32(h + SHADER_SIZE).ok_or(unread)?);
+        if code == 0 || code & 255 != 0 || code > addr || code.checked_add((size + 255) & !255) != Some(h) {
+            return Ok(None);
+        }
+        let kind = v.rd8(h + TYPE).ok_or(unread)?;
+        let Some(lo_reg) = program_register(kind) else { return Ok(None) };
+        let regs = v.rd64(h + SH_REGS).ok_or(unread)?;
+        let n = u64::from(v.rd8(h + NUM_SH).ok_or(unread)?);
+        if regs.checked_add(8 * n).is_none() {
+            return Ok(None);
+        }
+        for i in 0..n.saturating_sub(1) {
+            let e = regs + 8 * i;
+            if v.rd32(e).ok_or(unread)? != lo_reg || v.rd32(e + 8).ok_or(unread)? != lo_reg + 1 {
+                continue;
+            }
+            let lo = v.rd32(e + 4).ok_or(unread)?;
+            let hi = v.rd32(e + 12).ok_or(unread)?;
+            let program = (u64::from(lo) << 8) | (u64::from(hi & 0xff) << 40);
+            if program != addr {
+                return Ok(None);
+            }
+            // AGC registers the bytes from the programmed entry to CODE + SHADER_SIZE.
+            if let Err(name) = registered_size((code + size).saturating_sub(program)) {
+                return Ok(Some(StageObject::Hole(name)));
+            }
+            return Ok(Some(StageObject::Found {
+                header: h,
+                kind,
+                instance: instance_of_header(h, kind, &|a| v.rd32(a)),
+                slot_check: instance_slot_with(h, |a, out| v.read(a, out)),
+            }));
+        }
+        Ok(None)
+    }
+
     /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it. That function reads the
     /// header's words from mapped memory; here a word the saved blocks do not hold is a named refusal (`SHADER_HEADER_UNREAD`), never
     /// an absent: the type byte, the SH register array, its count and every register pair up to the program register's.
@@ -1963,17 +2142,28 @@ impl StageObjects for SavedRegistry {
     }
 
     fn inspect_held_header(&self, addr: u64, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
-        use crate::hle::libs::agc::shader::{SHADER_SIZE, TYPE};
-        let h = self.with_view(|v| Self::header_after(&HeaderView::<false> { listed: v, extra: None }, addr)).ok().flatten()?.at;
-        let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
-        let (Some(magic), Some(version), Some(size)) = (read.rd32(h), read.rd32(h + 4), read.rd32(h + SHADER_SIZE)) else {
-            return Some(unread);
-        };
-        if magic != HEADER_MAGIC || version != HEADER_VERSION || addr + ((u64::from(size) + 255) & !255) != h {
-            return Some(StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
+        // CODE and the programmed entry are both 256-byte aligned. The header's
+        // distance from the entry is the padded remaining size, even when the
+        // whole code allocation is larger. Probe all sizes the registry holds,
+        // including the 1 MiB boundary that registered_size refuses by name.
+        if addr & 255 != 0 || addr >> 48 != 0 {
+            return Some(StageObject::Absent);
         }
-        let header = Header { at: h, kind: read.rd8(h + TYPE), size };
-        Some(Self::decode_stage(&read, addr, header).object)
+        let mut unread = None;
+        for k in 1..=HEADER_SEARCH_STEPS {
+            let h = addr + 256 * k;
+            match Self::held_header_at(&read, addr, h) {
+                Ok(Some(object)) => return Some(object),
+                Ok(None) => {}
+                Err(_) => { unread.get_or_insert(h); }
+            }
+        }
+        // Later probes can miss unrelated memory. Recheck the incomplete
+        // candidate so the observer receives its missing byte range.
+        unread.map_or(Some(StageObject::Absent), |h| match Self::held_header_at(&read, addr, h) {
+            Ok(object) => Some(object.unwrap_or(StageObject::Absent)),
+            Err(name) => Some(StageObject::Hole(name)),
+        })
     }
 
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
@@ -2269,13 +2459,16 @@ mod tests {
     /// `regs`, its specials at `specials` (0: none) with the draw modifier `modifier`.
     #[allow(clippy::too_many_arguments)]
     fn put_header(mem: &mut [u8], base: u64, h: u64, kind: u8, program: u64, code_bytes: u32, regs: u64, specials: u64, modifier: u64) {
+        use crate::hle::libs::agc::shader::{CODE, MAGIC, VERSION};
         fn put(mem: &mut [u8], at: usize, bytes: &[u8]) {
             mem[at..at + bytes.len()].copy_from_slice(bytes);
         }
         let (lo_reg, hi_reg) = match kind { 0 => (0x20Cu32, 0x20Du32), 1 => (0x8, 0x9), 3 => (0x148, 0x149), 6 => (0x88, 0x89), 7 => (0x108, 0x109), _ => (0xC8, 0xC9) };
         let at = |a: u64| (a - base) as usize;
-        put(mem, at(h), &crate::hle::libs::agc::shader::MAGIC.to_le_bytes());
-        put(mem, at(h + 4), &crate::hle::libs::agc::shader::VERSION.to_le_bytes());
+        put(mem, at(h), &MAGIC.to_le_bytes());
+        put(mem, at(h + 4), &VERSION.to_le_bytes());
+        let code = h - ((u64::from(code_bytes) + 255) & !255);
+        put(mem, at(h + CODE), &code.to_le_bytes());
         put(mem, at(h + 0x44), &code_bytes.to_le_bytes());
         put(mem, at(h + 0x40), &0x200u32.to_le_bytes());
         put(mem, at(h + 0x58), &0x30u32.to_le_bytes());
@@ -2459,6 +2652,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replay_header_scans_held_blocks_for_out_of_line_compute_registration() {
+        use crate::hle::libs::agc::shader::CODE;
+        let entry = OB + 0x100;
+        let header = OB + 0x1_0000 + 0x140;
+        let mut mem = vec![0u8; 0x2_0000];
+        put_header(&mut mem, OB, header, 0, entry, 0x161, header + 0x60, 0, 0);
+        let code_field = (header + CODE - OB) as usize;
+        mem[code_field..code_field + 8].copy_from_slice(&OB.to_le_bytes());
+        let (host, registry) = cut_rig("held-compute-index", &mem, vec![(OB, 0x200)]);
+        let original = registry.lookup(entry);
+        assert_eq!(original, Lookup::Absent);
+        let index = held_compute::HeldComputeHeaders::scan(&host).unwrap();
+        let resolved = index.resolve(entry, |addr, out| host.what_if_metadata(addr, out)).unwrap();
+        assert_eq!((resolved.header, resolved.base, resolved.size), (header, OB, 0x61));
+        assert_eq!(registry.lookup(entry), original);
+        assert!(host.holes().is_empty());
+    }
+
     pub(crate) fn replay_shader_header_fixtures() -> [StageObject; 2] {
         use crate::gpu::native_frame::issue::seam::fakes::OneRun;
         use crate::hle::libs::agc::shader::{NUM_SH, SHADER_SIZE, TYPE};
@@ -2500,20 +2712,125 @@ mod tests {
     }
 
     #[test]
-    fn replay_header_rechecks_the_saved_bytes_outside_the_live_table() {
-        let h = OB + 0x100;
+    fn replay_header_searches_beyond_the_registry_and_rechecks_registration_bytes() {
+        let h = OB + 0x200;
+        let regs = h + 0x60;
         let mut mem = vec![0; 0x1_0000];
-        put_header(&mut mem, OB, h, 2, OB, 0x100, OB + 0x160, 0, 0);
-        let (host, reg) = cut_rig("reg-held-header", &mem, vec![(OB, h + 0x5a - OB)]);
+        put_header(&mut mem, OB, h, 2, OB, 0x101, regs, 0, 0);
+        mem[0x100..0x104].copy_from_slice(&HEADER_MAGIC.to_le_bytes()); // an earlier magic hit with the wrong version
         let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
-        assert_eq!(reg.object(OB), unread);
-        let recovered = reg.inspect_held_header(OB, &|addr, out| host.read_for_what_if(addr, out).ok());
-        assert!(matches!(recovered, Some(StageObject::Found { header, kind: 2, .. }) if header == h));
-        assert_eq!(reg.inspect_held_header(OB, &|addr, out| {
-            (addr != OB + 0x160 + 12).then(|| host.read_for_what_if(addr, out).ok()).flatten()
-        }), Some(unread));
-        assert_eq!(reg.object(OB), unread);
-        assert!(host.holes().is_empty());
+        for (table_end, strict) in [(h, StageObject::Absent), (h + 0x5a, unread)] {
+            let (host, reg) = cut_rig("reg-held-header", &mem, vec![(OB, table_end - OB)]);
+            assert_eq!(reg.object(OB), strict);
+            let recovered = reg.inspect_held_header(OB, &|addr, out| host.read_for_what_if(addr, out).ok());
+            assert!(matches!(recovered, Some(StageObject::Found { header, kind: 2, .. }) if header == h));
+            assert_eq!(reg.inspect_held_header(OB, &|addr, out| {
+                (addr != regs + 12).then(|| host.read_for_what_if(addr, out).ok()).flatten()
+            }), Some(unread));
+            assert_eq!(reg.object(OB), strict);
+            assert!(host.holes().is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_header_finds_offset_entries_after_incomplete_and_mismatching_candidates() {
+        use crate::hle::libs::agc::shader::{CODE, NUM_SH, SH_REGS};
+        // Nonzero address bits in PGM_HI and unrelated bits above them.
+        let code = OB | (0xabu64 << 40);
+        let entry = code + 0x100;
+        let h = code + 0x500;
+        let (_, reg) = cut_rig("reg-held-offset", &vec![0; 0x1_0000], vec![(OB, 256)]);
+        for kind in [0, 1, 2, 3, 6, 7] {
+            let mut mem = [0; 0x600];
+            let put = |mem: &mut [u8], at: u64, value: &[u8]| {
+                let at = (at - code) as usize;
+                mem[at..at + value.len()].copy_from_slice(value);
+            };
+            // An incomplete header, a pair naming another entry, and a pair
+            // that names this entry but whose recorded base doesn't fit.
+            put_header(&mut mem, code, code + 0x200, kind, entry, 0x200, code + 0x260, 0, 0);
+            put_header(&mut mem, code, code + 0x300, kind, entry + 0x100, 0x300, code + 0x360, 0, 0);
+            put_header(&mut mem, code, code + 0x400, kind, entry, 0x400, code + 0x460, 0, 0);
+            put(&mut mem, code + 0x400 + CODE, &entry.to_le_bytes());
+            let regs = h + 0x70;
+            put_header(&mut mem, code, h, kind, entry, 0x401, regs, 0, 0);
+            // An unrelated row can precede the adjacent register pair.
+            put(&mut mem, h + SH_REGS, &(regs - 8).to_le_bytes());
+            put(&mut mem, h + NUM_SH, &[3]);
+            put(&mut mem, regs + 12, &0xface_00abu32.to_le_bytes());
+            let read = |at: u64, out: &mut [u8]| {
+                if at == code + 0x26c { return None; }
+                let at = usize::try_from(at.checked_sub(code)?).ok()?;
+                out.copy_from_slice(mem.get(at..at.checked_add(out.len())?)?);
+                Some(())
+            };
+            // This is the predecessor's held lookup predicate and is still
+            // the strict path's lookup predicate.
+            assert!(reg.with_view(|listed| SavedRegistry::header_after(
+                &HeaderView::<false> { listed, extra: None }, entry,
+            )).unwrap().is_none());
+            assert!(matches!(reg.inspect_held_header(entry, &read),
+                Some(StageObject::Found { header, kind: found, .. }) if header == h && found == kind));
+        }
+    }
+
+    #[test]
+    fn replay_header_does_not_credit_wrong_entry_or_register_pair() {
+        let h = OB + 0x300;
+        let entry = OB + 0x100;
+        let regs = h + 0x60;
+        for (lo, hi_reg, hi) in [
+            ((OB >> 8) as u32, 0xc9u32, 0u32), // wrong low address
+            ((entry >> 8) as u32, 0xc9, 1), // wrong high address
+            ((entry >> 8) as u32, 0xca, 0), // matching values without the high register
+        ] {
+            let mut mem = vec![0; 0x1_0000];
+            put_header(&mut mem, OB, h, 2, entry, 0x201, regs, 0, 0);
+            let values = [lo, hi_reg, hi];
+            for (i, value) in values.into_iter().enumerate() {
+                let at = (regs + 4 - OB) as usize + i * 4;
+                mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let (host, reg) = cut_rig("reg-held-wrong-pair", &mem, vec![(OB, 0x1_0000)]);
+            assert_eq!(reg.inspect_held_header(entry, &|at, out| host.read_for_what_if(at, out).ok()), Some(StageObject::Absent));
+            assert_eq!(reg.object(entry), StageObject::Absent);
+            assert!(host.holes().is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_header_checks_every_candidate_up_to_the_registration_limit() {
+        use crate::hle::libs::agc::shader::CODE;
+        let mem = vec![0; 0x1_0000];
+        let (_, reg) = cut_rig("reg-held-header-limit", &mem, vec![(OB, 256)]);
+        for (prefix, remaining, want) in [
+            (0, 0, Some(StageObject::Absent)),
+            (0, 1 << 20, Some(StageObject::Hole(refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE))),
+            (0x200, (1 << 20) - 1, None),
+        ] {
+            let entry = OB + prefix;
+            let limit = entry + 256 * HEADER_SEARCH_STEPS;
+            let mut header = [0; 0x100];
+            if remaining != 0 {
+                put_header(&mut header, limit, limit, 2, entry, remaining + prefix as u32, limit + 0x60, 0, 0);
+                assert_eq!(&header[CODE as usize..CODE as usize + 8], &OB.to_le_bytes());
+            }
+            let probes = std::cell::Cell::new(0);
+            let result = reg.inspect_held_header(entry, &|addr, out| {
+                if out.len() == 4 && addr & 255 == 0 {
+                    probes.set(probes.get() + 1);
+                }
+                let at = usize::try_from(addr.checked_sub(limit)?).ok()?;
+                out.copy_from_slice(header.get(at..at.checked_add(out.len())?)?);
+                Some(())
+            });
+            assert_eq!(probes.get(), HEADER_SEARCH_STEPS);
+            assert_eq!(result, want.or(Some(StageObject::Found {
+                header: limit, kind: 2, instance: crate::gpu::native_frame::draw::Instance::Unread,
+                slot_check: Err("header_specials_absent"),
+            })));
+            assert_eq!(reg.object(entry), StageObject::Absent);
+        }
     }
 
     #[test]
@@ -2652,3 +2969,219 @@ mod tests {
 #[cfg(test)]
 #[path = "allwhy/parity_picture_tests.rs"]
 mod parity_pictures;
+
+#[cfg(test)]
+mod writer_log_tests {
+    use super::*;
+    use crate::gpu::native_frame::file_host::testsave::{self, Deflate, TestFrame};
+    use crate::gpu::native_frame::issue::allwhy::{Collect, CollectWithWhatIf, StrictCensus, WriterView};
+    use crate::gpu::native_frame::issue::allwhy::writer_log::{Attribution, Unrecorded};
+    use crate::gpu::native_frame::prtpics::policy::Off;
+
+    const BASE: u64 = 0x4_0000_0000;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self(testsave::temp_dir("writer-log"));
+            testsave::write(&fixture.0, "writer-log", &[TestFrame {
+                flip: 1, display: testsave::display(), trace: Vec::new(), blocks: vec![(BASE, vec![0; 0x10000])],
+            }], Deflate::Zlib);
+            fixture
+        }
+
+        fn world<D: ReplayDiagnostics>(&self, queues: usize) -> Arc<Shared<D, Off>> {
+            let save = Arc::new(super::super::super::file_host::Save::open(&self.0).unwrap());
+            let host = Arc::new(FileHost::new(save, 0).unwrap());
+            let arena = GpuArena::build(&host, 0).unwrap();
+            let rec = VkRecorder::<Off, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone()).unwrap();
+            let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
+            let mut world = World::<D, Off>::with_diagnostics(arena, rec, Consumers::not_drawn_yet(), D::start(&Default::default(), 0), ());
+            world.unrun.run_all = true;
+            Shared::new(world, host, queues, registry)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for file in ["frame-0.blocks", "cmd-0.nftrace", "picture-0.png", "blocks.bin", "blocks.idx", "meta.txt"] {
+                let _ = std::fs::remove_file(self.0.join(file));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    fn packet(opcode: u32, payload: &[u32]) -> Vec<u32> {
+        let mut words = vec![(3 << 30) | ((payload.len() as u32 - 1) << 16) | (opcode << 8)];
+        words.extend_from_slice(payload);
+        words
+    }
+
+    fn capture(w: &mut World<CollectWithWhatIf, Off>) -> WriterView {
+        CollectWithWhatIf::collecting(&mut w.allwhy).writer_read_view(&w.unrun, None)
+    }
+
+    fn checked_owner(view: &WriterView, base: u64, len: u64) -> Result<WriterOwner, Unrecorded> {
+        let mut result = None;
+        view.visit_attribution(base..base + len, ReadVersion::Ordered(Resource::Buffer), |part| {
+            let owner = match part.result {
+                Attribution::Known(owner, _) => Ok(owner),
+                Attribution::Unrecorded(reason) => Err(reason),
+                Attribution::Candidates { .. } => panic!("CP writes must have an exact extent"),
+            };
+            assert!(result.is_none_or(|previous| previous == owner));
+            result = Some(owner);
+        }).unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn writer_log_batches_follow_baton_order_and_keep_record_and_fence_failures_separate() {
+        let _one = super::super::super::bindless::one_stream();
+        if let Err(error) = crate::gpu::vk::init() {
+            eprintln!("writer log device fixture unavailable: {error}");
+            return;
+        }
+        let fixture = Fixture::new();
+        let sh = fixture.world::<CollectWithWhatIf>(2);
+        let a = At { queue: 28, submit: 3, packet: BASE, seq: 12 };
+        let b = At { queue: 2, submit: 7, packet: BASE, seq: 1 };
+        let c = At { queue: 28, submit: 3, packet: BASE, seq: 13 };
+        let b_prefix = Mutex::new(None);
+        // The high-numbered queue yields without writing, then queues its next write
+        // after the low-numbered queue. Packet addresses repeat across both queues.
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                sh.baton.start(0);
+                let host = QueueHost::witness_host(sh.clone(), 0);
+                host.replay_cp_packet(Some((a, op::WRITE_DATA, true)));
+                host.wr32(BASE + 0x100, 1);
+                host.pause(0);
+                host.replay_cp_packet(Some((c, op::WRITE_DATA, true)));
+                host.wr32(BASE + 0x104, 3);
+                sh.baton.finish(0);
+            });
+            threads.spawn(|| {
+                sh.baton.start(1);
+                let host = QueueHost::witness_host(sh.clone(), 1);
+                host.replay_cp_packet(Some((b, op::RELEASE_MEM, true)));
+                host.wr32(BASE + 0x100, 2);
+                let view = capture(&mut sh.world());
+                assert_eq!(checked_owner(&view, BASE + 0x100, 4), Err(Unrecorded::PendingRecord));
+                *b_prefix.lock() = Some(view);
+                sh.baton.finish(1);
+            });
+        });
+        let view_before_neighbor = b_prefix.into_inner().unwrap();
+        let mut w = sh.world();
+        let view = capture(&mut w);
+        w.flush_pending();
+        assert_eq!(checked_owner(&view, BASE + 0x104, 4), Err(Unrecorded::PendingFence));
+        w.submit_wait().unwrap();
+        assert_eq!(checked_owner(&view, BASE + 0x100, 4).unwrap().at, b);
+        assert_eq!(checked_owner(&view, BASE + 0x104, 4).unwrap().at, c);
+        assert_eq!(checked_owner(&view_before_neighbor, BASE + 0x104, 4), Err(Unrecorded::NoWriter));
+        let refused = At { queue: 0, submit: 3, packet: BASE + 0x300, seq: 1 };
+        drop(w);
+        DispatchAdapter::<CollectWithWhatIf, Off> { sh: sh.clone() }.packet_refused(&refused, refused.packet, BASE, &Regs::new(), "writer_log_fixture_early_refusal");
+        let mut w = sh.world();
+        w.cp_write(BASE + 0x101, &[19], None);
+        let unrecorded = capture(&mut w);
+        assert_eq!(checked_owner(&unrecorded, BASE + 0x101, 3), Err(Unrecorded::PendingRecord));
+        w.flush_pending();
+        assert_eq!(checked_owner(&unrecorded, BASE + 0x101, 3).unwrap().at, b);
+        assert!(w.unrun.log.iter().any(|&(start, end, cmd, _)| (start, end, cmd) == (BASE + 0x101, BASE + 0x105, Unrun::NO_CMD)));
+        assert!(w.holes.holes().iter().any(|hole| hole.name == "writer_log_fixture_early_refusal"));
+        w.cp_write(BASE + 0x100, &[4], Some((c, op::WRITE_DATA)));
+        w.flush_pending();
+        w.rec.fail_next_cp_wait();
+        assert!(w.submit_wait().is_err());
+        let failed = capture(&mut w);
+        assert_eq!(checked_owner(&failed, BASE + 0x100, 4), Err(Unrecorded::FailedFence));
+        assert_eq!(checked_owner(&view, BASE + 0x100, 4).unwrap().at, b);
+    }
+
+    #[test]
+    fn writer_log_cp_packet_forms_and_what_if_off_parity() {
+        let _one = super::super::super::bindless::one_stream();
+        if let Err(error) = crate::gpu::vk::init() {
+            eprintln!("writer log device fixture unavailable: {error}");
+            return;
+        }
+        // PAL WRITE_DATA, COPY_DATA, DMA_DATA and RELEASE_MEM encodings match
+        // the production packet decoders in effects.rs and the CP4 fixture.
+        let hi = (BASE >> 32) as u32;
+        let mut predicated = packet(op::WRITE_DATA, &[1 << 8, 0x144, hi, 11]);
+        predicated[0] |= 1;
+        let packets = [
+            (packet(op::WRITE_DATA, &[5 << 8, 0x100, hi, 1, 2]), Some((0x100, 8))),
+            (packet(op::WRITE_DATA, &[(5 << 8) | (1 << 16), 0x108, hi, 3, 4]), Some((0x108, 4))),
+            (packet(op::COPY_DATA, &[5 | (5 << 8), 5, 0, 0x10c, hi]), Some((0x10c, 4))),
+            (packet(op::COPY_DATA, &[2 | (5 << 8) | (1 << 16), 0x100, hi, 0x110, hi]), Some((0x110, 8))),
+            (packet(op::DMA_DATA, &[2 << 29, 7, 0, 0x118, hi, 8]), Some((0x118, 8))),
+            (packet(op::DMA_DATA, &[0, 0x118, hi, 0x120, hi, 8]), Some((0x120, 8))),
+            (packet(op::DMA_DATA, &[0, 0x108, hi, 0x128, hi, (1 << 28) | 8]), Some((0x128, 8))),
+            (packet(op::RELEASE_MEM, &[5 << 8, 2 << 29, 0x130, hi, 8, 9, 0]), Some((0x130, 8))),
+            (packet(op::RELEASE_MEM, &[6 << 8, 1 << 29, 0x138, hi, 10, 0, 0]), Some((0x138, 4))),
+            (packet(op::RELEASE_MEM, &[5 << 8, 3 << 29, 0x13c, hi, 0, 0, 0]), None),
+            (packet(op::DMA_DATA, &[0, 0x118, hi, 0x140, hi, 0]), None),
+            (packet(op::WRITE_DATA, &[0, 0x1000, 0, 7]), None),
+            (packet(op::SET_PREDICATION, &[4 << 16, 0x500, hi]), None),
+            (predicated, Some((0x144, 4))),
+        ];
+        let fixture = Fixture::new();
+        fn run<D: ReplayDiagnostics>(fixture: &Fixture, packets: &[(Vec<u32>, Option<(u64, u64)>)]) -> (Vec<u8>, u64, Vec<(u64,u64,u64,bool)>, Vec<String>) {
+            let sh = fixture.world::<D>(1);
+            let host = Arc::new(QueueHost::witness_host(sh.clone(), 0));
+            let mut reader = Reader::<D>::with_diagnostics("writer-log", crate::gpu::GFX, false, host, sh.book.clone());
+            reader.hook = Some(Box::new(Hook { sh: sh.clone() }));
+            let mut addr = BASE + 0x1000;
+            for (words, _) in packets {
+                sh.host.put(addr, words);
+                reader.run(addr, words.len() as u32);
+                addr += 4 * words.len() as u64;
+            }
+            let mut w = sh.world();
+            w.flush_pending();
+            let buf = w.arena.locate(GuestRange { base: BASE + 0x100, len: 0x48 }).unwrap();
+            let mut bytes = vec![0u8; buf.len as usize];
+            w.rec.read_back(buf, &mut bytes).unwrap();
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let w = &mut *w;
+                let view = D::collecting(&mut w.allwhy).writer_read_view(&w.unrun, None);
+                let mut packet_addr = BASE + 0x1000;
+                for (seq, (words, range)) in packets.iter().enumerate() {
+                    if let Some((base, len)) = range {
+                        let owner = checked_owner(&view, BASE + base, *len).unwrap();
+                        assert_eq!(owner.at.packet, packet_addr);
+                        assert_eq!(owner.at.seq, seq as u64 + 1);
+                        assert_eq!(owner.opcode, (words[0] >> 8) & 0xff);
+                    }
+                    packet_addr += 4 * words.len() as u64;
+                }
+                assert_eq!(checked_owner(&view, BASE + 0x13c, 8), Err(Unrecorded::NoWriter));
+                let mut origin = None;
+                view.visit_attribution(BASE + 0x120..BASE + 0x128, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    origin = part.base.and_then(|base| base.origin);
+                }).unwrap();
+                assert_eq!(origin.unwrap().source, GuestRange { base: BASE + 0x118, len: 8 });
+                view.visit_attribution(BASE + 0x110..BASE + 0x118, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    let origin = part.base.unwrap().origin.unwrap();
+                    assert_eq!(origin.read, ReadVersion::CpuMirror(Resource::Buffer));
+                    assert_eq!(origin.source, GuestRange { base: BASE + 0x100, len: 8 });
+                }).unwrap();
+                view.visit_attribution(BASE + 0x144..BASE + 0x148, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    assert_eq!(part.base.unwrap().predication, Predication::Unproved);
+                }).unwrap();
+            }
+            (bytes, w.rec.submits, w.unrun.log.clone(), w.holes.holes().iter().map(ToString::to_string).collect())
+        }
+        let ordinary = run::<Collect>(&fixture, &packets);
+        assert_eq!(ordinary, run::<CollectWithWhatIf>(&fixture, &packets));
+        assert_eq!(ordinary, run::<NoDiag>(&fixture, &packets));
+        assert_eq!(ordinary, run::<StrictCensus>(&fixture, &packets));
+        assert_eq!(&ordinary.0[8..12], &4u32.to_le_bytes());
+        assert_eq!(&ordinary.0[0x20..0x28], &[7, 0, 0, 0, 7, 0, 0, 0]);
+    }
+}

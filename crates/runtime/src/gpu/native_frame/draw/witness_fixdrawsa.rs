@@ -784,8 +784,7 @@ fn items(visit: &mut DrawVisit<'_>) {
     }
 }
 
-/// The stage's descriptor bytes were written by an executed command of the
-/// frame: the decision is made under the ordered writer log's answer.
+/// The empty buffer decision, exact and under the ordered writer log.
 fn empty_buffers(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     // The made-up device reports are the rig's null-descriptor offer, read through the lane's own device.
@@ -906,6 +905,8 @@ fn table_extents(visit: &mut DrawVisit<'_>) {
     crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
 }
 
+/// The stage's descriptor bytes were written by an executed command of the
+/// frame: the decision is made under the ordered writer log's answer.
 fn ordered_items(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     let mut io = stage();

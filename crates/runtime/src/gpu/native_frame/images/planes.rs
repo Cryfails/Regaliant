@@ -1,8 +1,27 @@
 use crate::gpu::native_frame::images::*;
 use super::predicate::ImagePredicate;
-use super::super::issue::allwhy::what_if::wifdraw::{DrawRule, Visit};
+use super::super::issue::allwhy::what_if::{wifdraw::{DrawRule, Visit}, wifimg as wi};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 
 const IMPORT_PREFLIGHT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
+
+pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/planes.rs::observe_preflight_imports", check: "image.depth.import",
+    part: "0|1", prerequisite: "target and source plane applicability", ..wi::HOST_STAGING_ROW
+};
+
+struct ImportDecision {
+    arm: &'static str,
+    result: Result<(), &'static str>,
+}
+
+impl ImportDecision {
+    #[inline(always)]
+    const fn pass(arm: &'static str) -> Self { Self { arm, result: Ok(()) } }
+
+    #[inline(always)]
+    const fn refuse(arm: &'static str, why: &'static str) -> Self { Self { arm, result: Err(why) } }
+}
 
 
 fn grow_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, layers: u32, width: u32, height: u32) -> Vec<vk::ImageCopy> {
@@ -237,35 +256,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Copies"). Cost: once per plane when the depth image is first bound over a written plane image, one device-local
     /// buffer of the plane's bytes and two transfer commands; a carried frame pays nothing.
     pub(in crate::gpu::native_frame::images) fn preflight_imports(&self, t: &TargetSpec, proof: DepthLayout) -> Result<(), &'static str> {
-        self.preflight_imports_with::<false>(t, proof, |_, _, _, _| {})
-    }
-
-    #[inline(always)]
-    fn preflight_imports_with<const MARK: bool>(
-        &self, t: &TargetSpec, proof: DepthLayout,
-        mut record: impl FnMut(DsPlane, u64, ImagePredicate, Result<(), &'static str>),
-    ) -> Result<(), &'static str> {
-        self.preflight_import::<MARK>(t, proof, t.base, DsPlane::Depth, &mut record)?;
+        self.preflight_import(t, proof, t.base, DsPlane::Depth)?;
         if t.stencil {
-            self.preflight_import::<MARK>(t, proof, t.stencil_base, DsPlane::Stencil, &mut record)?;
+            self.preflight_import(t, proof, t.stencil_base, DsPlane::Stencil)?;
         }
         Ok(())
     }
 
-    #[inline]
-    fn preflight_import<const MARK: bool>(
-        &self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
-        mut record: impl FnMut(DsPlane, u64, ImagePredicate, Result<(), &'static str>),
-    ) -> Result<(), &'static str> {
-        let mut finish = |arm, result: Result<(), &'static str>| {
-            if MARK {
-                ImagePredicate::legacy_branch::<MARK>(IMPORT_PREFLIGHT.id(), result.is_ok(), arm, arm, |marker| {
-                    record(which, base, marker, result);
-                });
-            }
-            result
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn preflight_import(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane) -> Result<(), &'static str> {
+        wi::with_image_evaluation_in(
+            &self.contents.ledger.diagnostics, PLANE_IMPORT_ROW, PLANE_IMPORT_ROW.prerequisite,
+            match which { DsPlane::Depth => "depth import", DsPlane::Stencil => "stencil import" },
+            |eval| self.take_import(eval, t, proof, base, which),
+            || self.take_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which),
+        ).result
+    }
+
+    #[inline(always)]
+    fn take_import<P: EvaluationPolicy>(
+        &self, evaluation: &mut Evaluation<'_, P>, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
+    ) -> ImportDecision {
+        let import = self.decide_import(evaluation, t, proof, base, which);
+        rdna::consume_decision!(P, evaluation, "image.depth.import.consume", import)
+    }
+
+    #[inline(always)]
+    fn decide_import<P: EvaluationPolicy>(
+        &self, evaluation: &mut Evaluation<'_, P>, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
+    ) -> ImportDecision {
+        let Some(f) = self.facts(base) else {
+            return rdna::decide!(P, evaluation, "image.depth.import.source_absent", ImportDecision::pass("source_absent"));
         };
-        let Some(f) = self.facts(base) else { return finish("source_absent", Ok(())); };
         let matches = match which {
             DsPlane::Depth => holds_depth_plane(&f, t),
             DsPlane::Stencil => holds_stencil_plane(&f, t),
@@ -273,35 +295,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !matches {
             if which == DsPlane::Stencil {
                 if self.depth_bindings.stencil_of.get(&base) != Some(&t.base) {
-                    return finish("foreign_stencil_incarnation", Err(name::SURFACE_ALIAS));
+                    return rdna::decide!(P, evaluation, "image.depth.import.foreign_stencil",
+                        ImportDecision::refuse("foreign_stencil_incarnation", name::SURFACE_ALIAS));
                 }
-                return finish("owned_stencil_incarnation", Ok(()));
+                return rdna::decide!(P, evaluation, "image.depth.import.owned_stencil", ImportDecision::pass("owned_stencil_incarnation"));
             }
-            return finish("depth_source_is_not_a_plane", Ok(()));
+            return rdna::decide!(P, evaluation, "image.depth.import.depth_alias", ImportDecision::pass("depth_source_is_not_a_plane"));
         }
         let e = &self.active.surfaces[&base];
         if e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
-            return finish("source_bound_for_current_write", Err(name::SURFACE_ALIAS));
+            return rdna::decide!(P, evaluation, "image.depth.import.bound",
+                ImportDecision::refuse("source_bound_for_current_write", name::SURFACE_ALIAS));
         }
-        if self.wrote(base, e) {
-            if t.samples != 1 {
-                return finish("written_multisample_source", Err(name::IMAGE_MSAA_COPY));
-            }
-            // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
-            // packed 32-bit float, and the stencil plane is S8_UINT.
-            if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
-                return finish("depth_range_offer_missing", Err(IMAGE_REFILL_DEPTH_RANGE));
-            }
-            let plane = proof.plane(which).map_err(|why| {
-                let _ = finish("plane_layout_missing", Err(why));
-                why
-            })?;
-            return match plane.colour_source(which, base, e) {
-                Ok(()) => finish("written_plane_layout_proved", Ok(())),
-                Err(why) => finish(why, Err(why)),
-            };
+        if !self.wrote(base, e) {
+            return rdna::decide!(P, evaluation, "image.depth.import.unwritten", ImportDecision::pass("unwritten_plane"));
         }
-        finish("unwritten_plane", Ok(()))
+        if t.samples != 1 {
+            return rdna::decide!(P, evaluation, "image.depth.import.multisample",
+                ImportDecision::refuse("written_multisample_source", name::IMAGE_MSAA_COPY));
+        }
+        // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
+        // packed 32-bit float, and the stencil plane is S8_UINT.
+        if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
+            return rdna::decide!(P, evaluation, "image.depth.import.depth_range",
+                ImportDecision::refuse("depth_range_offer_missing", IMAGE_REFILL_DEPTH_RANGE));
+        }
+        // A target's required stencil plane was checked by DepthLayout::for_target,
+        // so the failure below is a guard on externally invalid layout state.
+        let plane = match proof.plane(which) {
+            Ok(plane) => plane,
+            Err(why) => return ImportDecision::refuse("plane_layout_missing", why),
+        };
+        match plane.colour_source(which, base, e) {
+            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass("written_plane_layout_proved")),
+            Err(why) => rdna::decide!(P, evaluation, "image.depth.import.written_incompatible", ImportDecision::refuse(why, why)),
+        }
     }
 
     pub(in crate::gpu::native_frame::images) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence,
@@ -311,18 +339,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_IMPORT, DsPlane::Stencil as u8,
                 Outcome::NotApplicable("target_has_no_stencil"), Some(t.stencil_base), None));
         }
-        let _ = self.preflight_imports_with::<true>(t, proof, |which, base, marker, result| {
+        for (which, base) in [(DsPlane::Depth, t.base), (DsPlane::Stencil, t.stencil_base)] {
+            if which == DsPlane::Stencil && !t.stencil { break; }
+            let ImportDecision { arm, result } = self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which);
             if let Some(visit) = &mut shadow {
                 let part = u8::from(which == DsPlane::Stencil);
-                visit.image_predicate(IMPORT_PREFLIGHT, part, Some(base), result.err().unwrap_or("-"), marker);
+                ImagePredicate::legacy_branch::<true>(IMPORT_PREFLIGHT.id(), result.is_ok(), arm, arm, |marker| {
+                    visit.image_predicate(IMPORT_PREFLIGHT, part, Some(base), result.err().unwrap_or("-"), marker);
+                });
             }
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_IMPORT, which as u8, &result, Some(base)));
             if let Err(why) = result {
                 evidence.failure(why);
                 evidence.detail(why, format!("{which:?} import base={base:#x}"));
                 evidence.unevaluated(format!("{which:?} import:source and transfer prerequisites"));
+                break;
             }
-        });
+        }
     }
 
     pub(in crate::gpu::native_frame::images) fn import_planes(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>) -> Result<(), &'static str> {

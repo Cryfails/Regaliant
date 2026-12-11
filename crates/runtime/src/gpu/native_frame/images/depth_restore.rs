@@ -686,6 +686,24 @@ fn subresource(layer: u32) -> Subresources {
 }
 
 #[inline(always)]
+fn decide_restore_setup<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cache: &'a Pipelines, pattern: Result<Held, &'static str>,
+) -> Result<(&'a Pipelines, Held), &'static str> {
+    match pattern {
+        Ok(pattern) => rdna::decide!(P, evaluation, "image.depth.restore.setup.ready", Ok((cache, pattern))),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.setup.pattern_refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_restore_setup<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, cache: &'a Pipelines, pattern: Result<Held, &'static str>,
+) -> Result<(&'a Pipelines, Held), &'static str> {
+    let setup = decide_restore_setup(evaluation, cache, pattern);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.setup.consume", setup)
+}
+
+#[inline(always)]
 fn decide_restore_route<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> bool {
     if samples == 1 {
         return rdna::decide!(P, evaluation, "image.depth.restore.route.single", true);
@@ -1313,7 +1331,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let cache = with_depth_evaluation(diag, SEAL_SETUP, &PIPELINES, take_held_pipelines, take_held_pipelines)?;
             let pattern = depth_pattern(&self.contents.ledger.diagnostics, wi::DEPTH_PATTERN, 0, e, io.rec,
                 self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern), p.base);
-            Ok((cache, pattern?))
+            with_depth_evaluation(diag, SEAL_SETUP, (cache, pattern),
+                |eval, (cache, pattern)| take_restore_setup(eval, cache, pattern),
+                |eval, (cache, pattern)| take_restore_setup(eval, cache, pattern))
         };
         let setup = guard();
         self.contents.ledger.diagnostics.what_if(|v| {

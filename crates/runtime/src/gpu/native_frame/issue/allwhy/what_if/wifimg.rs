@@ -113,7 +113,9 @@ fn catalogue() -> &'static Catalogue {
                 let known = catalogue.parts.entry(id).or_default();
                 known.extend(parts.split('|').map(|p| p.parse::<u8>().expect("wifimg catalogue part")));
                 if owner.starts_with("images/create.rs::") || owner.starts_with("images/memplace.rs::")
-                    || owner.starts_with("images/refill.rs::")
+                    || owner.starts_with("images/refill.rs::") || owner.starts_with("images/depth_restore.rs::")
+                    || owner.starts_with("images/depth_layout.rs::") || owner.starts_with("images/planes.rs::")
+                    || owner.starts_with("images/sparse/depth_remap.rs::") || owner.starts_with("images/createinfo.rs::")
                 {
                     for part in parts.split('|') {
                         catalogue.rows.insert((id, part.parse().expect("image shadow part")), rdna::seal::RowKey {
@@ -251,7 +253,7 @@ pub(crate) struct Visits {
     shadows: rdna::seal::Shadows,
     seal_capture: Option<u64>,
     #[cfg(test)]
-    staging_fixture: bool,
+    staging_fixture: &'static [rdna::seal::RowKey<'static>],
     #[cfg(test)]
     fiximga_fixture: Option<rdna::seal::Input>,
     offers: wifimg_create::ImageOffers,
@@ -283,7 +285,7 @@ impl Visits {
             });
         }
         #[cfg(test)]
-        if self.staging_fixture && STAGING_FIXTURE_ROWS.contains(&row) {
+        if self.staging_fixture.contains(&row) {
             return Some(Evaluation::begin(&mut self.sealed, || Input {
                 row, scenario: "image_fixture", class: "native_input",
                 occurrence: Occurrence { command: 0, version: 0, generation: 0 }, run: Run::Fixture,
@@ -303,7 +305,12 @@ impl Visits {
     }
 
     #[cfg(test)]
-    pub(crate) fn staging_fixture(&mut self) { self.staging_fixture = true; }
+    pub(crate) fn staging_fixture(&mut self) { self.staging_fixture_for(STAGING_FIXTURE_ROWS); }
+
+    #[cfg(test)]
+    pub(crate) fn staging_fixture_for(&mut self, rows: &'static [rdna::seal::RowKey<'static>]) {
+        self.staging_fixture = rows;
+    }
 
     #[cfg(test)]
     pub(crate) fn fiximga_fixture(&mut self, input: rdna::seal::Input) {

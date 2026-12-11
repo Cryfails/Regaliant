@@ -174,8 +174,11 @@ pub(crate) fn fiximga_witnesses() -> WitnessBatch {
     placement_inputs(diag);
     carve_inputs(diag);
     create_inputs(diag);
-    query_inputs(&images);
+    varied(diag, STENCIL_VALUE_ROW, "s8_uint_words", "all bit patterns of the Vulkan S8_UINT aspect");
+    assert!(all_stencil_payloads(diag));
+    query_inputs(&mut images);
     refill_inputs(&mut images);
+    plane_import_inputs(&mut images);
     let diag = &images.contents.ledger.diagnostics;
     let mut batch = None;
     diag.what_if(|visits| batch = Some(visits.take_sealed()));
@@ -230,11 +233,12 @@ fn create_recording(diag: &Diagnostics) {
     recorder.settle().unwrap();
 }
 
-fn query_inputs(images: &NativeImages<Diagnostics>) {
+fn query_inputs(images: &mut NativeImages<Diagnostics>) {
     let diag = &images.contents.ledger.diagnostics;
     let mut reported = crate::gpu::offer::Report::nothing();
     reported.limits.max_image_dimension_2d = 8192;
     reported.limits.max_image_dimension_cube = 4096;
+    reported.limits.max_image_dimension_3d = 2048;
     reported.limits.max_image_array_layers = 256;
     let device = crate::gpu::offer::Offer::from_report(reported);
     let format = vk::Format::R8G8B8A8_UNORM;
@@ -290,19 +294,16 @@ fn query_inputs(images: &NativeImages<Diagnostics>) {
         ("ordinary_image_fits", request(8192, 8191, 256, 14, false, format), true, None),
         ("cube_compatible_image_fits", request(4096, 4096, 6, 13, true, format), true, None),
     ];
-    for (class, req, general, refusal) in cases {
-        varied(diag, CUBE_EXTENT_ROW, class, "effective image type, flags and the independently reported format and device bounds");
+    for (_, req, general, refusal) in cases {
         let evidence = observe(req, 1, general);
         assert_eq!(evidence.has_failure(), refusal.is_some());
         if let Some(why) = refusal { assert!(evidence.contains(why)); }
     }
-    premise(diag, CUBE_CACHE_ROW);
     let before = evaluations.get();
     assert!(!observe(request(4096, 4096, 6, 13, true, format), 1, true).has_failure());
     assert!(observe(request(4097, 4097, 6, 13, true, format), 1, true).contains(name::IMAGE_CUBE_UNSUPPORTED));
     assert_eq!(evaluations.get(), before, "reuse the same format and flags report for a changed extent");
 
-    premise(diag, MSAA_CACHE_ROW);
     for samples in [2, 4, 8, 16, 32, 64] {
         let req = request(16, 16, 1, 1, false, format);
         let observed = observe(req, samples, true);
@@ -311,6 +312,193 @@ fn query_inputs(images: &NativeImages<Diagnostics>) {
         let _ = observe(req, samples, true);
         assert_eq!(evaluations.get(), queried);
     }
+
+    let native_cube_report = createinfo::CubeLimits { extent: 4096, layers: 256, mips: 13 };
+    for row in [CUBE_CACHE_ROW, createinfo::CREATE_CUBE_ROW] {
+        for (class, req, result) in [
+            ("supported_cube", request(16, 16, 6, 1, true, format), Ok(true)),
+            ("unavailable_required_cube", request(4097, 4097, 6, 1, true, format), Err(name::IMAGE_CUBE_UNSUPPORTED)),
+            ("unavailable_optional_cube", request(4097, 4097, 6, 1, false, format), Ok(false)),
+            ("shape_excludes_cube", request(9, 8, 1, 1, false, format), Ok(false)),
+        ] {
+            let diag = &images.contents.ledger.diagnostics;
+            if row == CUBE_CACHE_ROW {
+                premise(diag, row);
+            } else {
+                varied(diag, row, class, "mandatory cube descriptor, optional cube-shaped array or plain image against the cached Vulkan limits");
+            }
+            let measured = images.create_spec_with_offer(&req, features, |_| Some(native_cube_report));
+            assert_eq!(measured.map(|spec| spec.cube_ok), result);
+        }
+    }
+
+    let diag = &images.contents.ledger.diagnostics;
+    premise(diag, MSAA_CACHE_ROW);
+    for samples in [2, 4, 8] {
+        let count = msaaimg::count_flag(samples).unwrap();
+        for offered in [false, true] {
+            let result = create_msaa_shape(diag, samples, false, false, true, false, false, |_, _| {
+                if offered { count } else { vk::SampleCountFlags::empty() }
+            });
+            assert_eq!(result.map(|shape| shape.offer.flag), if offered { Ok(count) } else { Err(name::IMAGE_MSAA_SAMPLES) });
+        }
+    }
+
+    let req = request(16, 8, 2, 1, false, format);
+    for samples in [2, 4, 8] {
+        let count = msaaimg::count_flag(samples).unwrap();
+        let cases = [
+            ("shape_offered_first", true, true, false, false, Ok(count)),
+            ("shape_offered_without_storage", false, true, false, false, Ok(count)),
+            ("count_unavailable", false, false, false, false, Err(name::IMAGE_MSAA_SAMPLES)),
+            ("locations_unavailable", false, false, true, true, Err(name::IMAGE_DEPTH_LOCATIONS)),
+        ];
+        for (class, extended_offer, base_offer, depth, locations, expected) in cases {
+            varied(diag, CREATE_MSAA_ROW, class, "ordered storage and base image format offers for each native sample count");
+            let result = create_msaa_shape(diag, samples, depth, locations, true, true, true, |_, flags| {
+                let offered = if flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE) { extended_offer } else { base_offer };
+                if offered { count } else { vk::SampleCountFlags::empty() }
+            });
+            assert_eq!(result.map(|shape| shape.offer.flag), expected);
+        }
+    }
+    supply(diag, createinfo::FORWARD_MSAA_ROW, "admitted_shape", Provenance::Premise {
+        missing: "a sample count offered for the exact MSAA usage and flags",
+        preserved: "the native image shape from the Vulkan report",
+    });
+    assert!(check_msaa_spec_forward(diag, &req));
+
+    use vk::FormatFeatureFlags as Feature;
+    let depth_req = Request { format: vk::Format::D16_UNORM, ..req };
+    let msaa = create_msaa_shape(&NoDiag::default(), 4, false, false, true, true, true,
+        |_, _| vk::SampleCountFlags::TYPE_4).unwrap();
+    let msaa = createinfo::create_msaa_spec(&NoDiag::default(), &req, &msaa);
+    for (class, spec, offer, accepted) in [
+        ("single_sample_supported", createinfo::decide(&req, features, |_| None).unwrap(), features, true),
+        ("sampled_missing", createinfo::decide(&req, Feature::empty(), |_| None).unwrap(), Feature::empty(), false),
+        ("depth_attachment_missing", createinfo::decide(&depth_req, Feature::SAMPLED_IMAGE, |_| None).unwrap(), Feature::SAMPLED_IMAGE, false),
+        ("depth_attachment_supported", createinfo::decide(&depth_req, Feature::SAMPLED_IMAGE | Feature::DEPTH_STENCIL_ATTACHMENT, |_| None).unwrap(),
+            Feature::SAMPLED_IMAGE | Feature::DEPTH_STENCIL_ATTACHMENT, true),
+        ("msaa_storage_missing", msaa, features, false),
+        ("msaa_storage_supported", msaa, features | Feature::STORAGE_IMAGE, true),
+    ] {
+        varied(diag, CREATE_USAGE_ROW, class, "features required by the usage selected for the exact native image create specification");
+        assert_eq!(create_usage(diag, spec, offer), if accepted { Ok(spec) } else { Err(name::IMAGE_FORMAT_USAGE) });
+    }
+
+    premise(diag, CREATE_FORMAT_ROW);
+    for (format, result) in [
+        (vk::Format::UNDEFINED, Err(name::IMAGE_FORMAT_USAGE)),
+        (format, Ok(vk::ImageAspectFlags::COLOR)),
+        (vk::Format::D32_SFLOAT, Ok(vk::ImageAspectFlags::DEPTH)),
+        (vk::Format::D32_SFLOAT_S8_UINT, Ok(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)),
+    ] {
+        assert_eq!(create_aspects(diag, format, 1), result);
+    }
+
+    for (class, width, height, depth, layers, cube, fits) in [
+        ("plain_2d_fits", 8192, 8192, 1, 256, false, true),
+        ("plain_2d_exceeds", 8193, 8192, 1, 256, false, false),
+        ("plain_2d_exceeds", 8192, 8193, 1, 256, false, false),
+        ("plain_2d_exceeds", 8192, 8192, 1, 257, false, false),
+        ("cube_fits", 4096, 4096, 1, 6, true, true),
+        ("cube_exceeds", 4097, 4097, 1, 6, true, false),
+        ("volume_fits", 2048, 2048, 2048, 1, false, true),
+        ("volume_exceeds", 2049, 2048, 2048, 1, false, false),
+        ("volume_exceeds", 2048, 2049, 2048, 1, false, false),
+        ("volume_exceeds", 2048, 2048, 2049, 1, false, false),
+    ] {
+        varied(diag, CREATE_EXTENT_ROW, class, "the selected Vulkan image type and cube flag determine the applicable limits");
+        let req = Request { width, height, depth, layers, volume: depth > 1,
+            ..request(width, height, layers, 1, cube, format) };
+        assert_eq!(create_extent(diag, &req, &device, cube), fits);
+    }
+}
+
+fn check_msaa_spec_forward(diag: &impl ImageDiagnostics, req: &Request) -> bool {
+    for samples in [2, 4, 8] {
+        let flag = msaaimg::count_flag(samples).unwrap();
+        for (depth, locations, storage) in [(false, false, true), (false, false, false), (true, true, false), (true, false, false)] {
+            let shape = create_msaa_shape(&NoDiag::default(), samples, depth, locations, true, storage, storage, |_, _| flag).unwrap();
+            let req = Request { format: if depth { vk::Format::D16_UNORM } else { req.format }, ..*req };
+            let spec = createinfo::create_msaa_spec(diag, &req, &shape);
+            assert_eq!(spec.image_type, vk::ImageType::TYPE_2D);
+            assert_eq!(spec.extent, vk::Extent3D { width: req.width, height: req.height, depth: req.depth });
+            assert_eq!((spec.array_layers, spec.mip_levels, spec.format), (req.layers, req.levels, req.format));
+            assert_eq!((spec.samples, spec.flags, spec.usage), (flag, shape.flags, shape.usage));
+            assert_eq!((spec.tiling, spec.initial_layout, spec.cube_ok), (vk::ImageTiling::OPTIMAL, vk::ImageLayout::UNDEFINED, false));
+        }
+    }
+    true
+}
+
+fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
+    use super::super::planes::PLANE_IMPORT_ROW;
+    use super::super::tests::refill::entry;
+
+    let target = TargetSpec {
+        base: REFILL_BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64,
+        layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false,
+        stencil: true, stencil_base: REFILL_BASE * 2, stencil_tiled: false, stencil_sw_mode: 24,
+        samples: 1,
+    };
+    #[derive(Clone, Copy)]
+    enum Source { Missing, Foreign, Owned, Bound, Unwritten, Multisample, Restricted, Compatible, Compressed }
+    let cases = [
+        (DsPlane::Depth, "depth_absent", Source::Missing, Ok(())),
+        (DsPlane::Stencil, "stencil_absent", Source::Missing, Ok(())),
+        (DsPlane::Depth, "depth_alias", Source::Foreign, Ok(())),
+        (DsPlane::Stencil, "stencil_foreign", Source::Foreign, Err(name::SURFACE_ALIAS)),
+        (DsPlane::Stencil, "stencil_owned", Source::Owned, Ok(())),
+        (DsPlane::Depth, "depth_bound", Source::Bound, Err(name::SURFACE_ALIAS)),
+        (DsPlane::Stencil, "stencil_bound", Source::Bound, Err(name::SURFACE_ALIAS)),
+        (DsPlane::Depth, "depth_unwritten", Source::Unwritten, Ok(())),
+        (DsPlane::Stencil, "stencil_unwritten", Source::Unwritten, Ok(())),
+        (DsPlane::Depth, "depth_multisample", Source::Multisample, Err(name::IMAGE_MSAA_COPY)),
+        (DsPlane::Stencil, "stencil_multisample", Source::Multisample, Err(name::IMAGE_MSAA_COPY)),
+        (DsPlane::Depth, "depth_restricted", Source::Restricted, Err(IMAGE_REFILL_DEPTH_RANGE)),
+        (DsPlane::Depth, "depth_written_compatible", Source::Compatible, Ok(())),
+        (DsPlane::Stencil, "stencil_written_compatible", Source::Compatible, Ok(())),
+        (DsPlane::Depth, "depth_written_incompatible", Source::Compressed, Err(DsPlane::Depth.storage_error())),
+        (DsPlane::Stencil, "stencil_written_incompatible", Source::Compressed, Err(DsPlane::Stencil.storage_error())),
+    ];
+    for (which, class, source, expected) in cases {
+        images.active.surfaces.clear();
+        images.depth_bindings.stencil_of.clear();
+        images.refills.transfer_caps = Some(TransferCaps::of_device(!matches!(source, Source::Restricted)));
+        let t = TargetSpec { samples: if matches!(source, Source::Multisample) { 2 } else { 1 }, ..target };
+        let stencil = stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap();
+        let proof = DepthLayout::for_target(&t, None, Some(stencil)).unwrap();
+        let plane = proof.plane(which).unwrap();
+        let base = plane.range().base;
+        if !matches!(source, Source::Missing) {
+            let format = match (which, source) {
+                (DsPlane::Depth, Source::Foreign | Source::Owned) => vk::Format::R32_UINT,
+                (DsPlane::Stencil, Source::Foreign | Source::Owned) => vk::Format::R8_UNORM,
+                (DsPlane::Depth, _) => vk::Format::R32_SFLOAT,
+                (DsPlane::Stencil, _) => vk::Format::R8_UINT,
+            };
+            let mut held = entry(base, plane.remap_reference_layout().unwrap(), format, Made::Texture, 1, 1);
+            held.samples = t.samples;
+            held.native_made = matches!(source, Source::Multisample | Source::Restricted | Source::Compatible | Source::Compressed);
+            held.dcc = matches!(source, Source::Compressed);
+            if matches!(source, Source::Bound) {
+                held.bound_writer = Some((images.contents.frame_no, images.contents.ledger.cmd));
+            }
+            if matches!(source, Source::Owned) {
+                images.depth_bindings.stencil_of.insert(base, t.base);
+            }
+            images.active.surfaces.insert(base, held);
+        }
+        let diag = &images.contents.ledger.diagnostics;
+        supply(diag, PLANE_IMPORT_ROW, class, Provenance::Premise {
+            missing: PLANE_IMPORT_ROW.prerequisite,
+            preserved: "target layout, held plane incarnation, and Vulkan transfer capabilities",
+        });
+        assert_eq!(images.preflight_import(&t, proof, base, which), expected, "{class}");
+    }
+    images.active.surfaces.clear();
+    images.depth_bindings.stencil_of.clear();
 }
 
 fn color_plan(samples: u32) -> Plan {
@@ -533,19 +721,27 @@ fn refill_inputs(images: &mut NativeImages<Diagnostics>) {
     let base = REFILL_BASE;
     let full = (1, 1);
     let layer = (0, 1);
-    let observe = |images: &NativeImages<Diagnostics>, levels, layers, write| {
-        let mut evidence = Evidence::default();
-        images.observe_refill_view(&arena, base, levels, layers, write, &mut evidence);
-        evidence
-    };
     let plan = |images: &NativeImages<Diagnostics>, levels, layers| {
         images.refill_plan(&arena, base, levels, layers, caps, &|| panic!("CPU arena has no device-write cell"))
     };
 
     premise(&images.contents.ledger.diagnostics, REFILL_CURRENT_ROW);
-    assert!(!observe(images, full, layer, false).has_failure());
+    assert!(!images.refill_current(base));
     hold_refill_surface(images, color(), 1);
-    assert!(!observe(images, full, layer, false).has_failure());
+    assert!(images.refill_current(base));
+    let surface = images.active.surfaces.get_mut(&base).unwrap();
+    surface.image = vk::Image::from_raw(1);
+    assert!(!images.refill_current(base));
+    let mut held = color();
+    held.image = vk::Image::from_raw(2);
+    hold_refill_surface(images, held, 1);
+    images.active.surfaces.get_mut(&base).unwrap().image = vk::Image::from_raw(3);
+    images.contents.grown += 1;
+    assert!(images.refill_current(base));
+    assert!(images.refill_will_serve(base));
+    // These test handles were supplied to the decision and never allocated.
+    images.active.surfaces.get_mut(&base).unwrap().image = vk::Image::null();
+    hold_refill_surface(images, color(), 1);
 
     premise(&images.contents.ledger.diagnostics, CELL_LEDGER_ROW);
     assert!(plan(images, full, layer).unwrap().is_some());
@@ -566,15 +762,16 @@ fn refill_inputs(images: &mut NativeImages<Diagnostics>) {
     for (samples, class) in [(1, "single_sample"), (2, "multisample"), (4, "multisample"), (8, "multisample")] {
         images.active.surfaces.get_mut(&base).unwrap().samples = samples;
         varied(&images.contents.ledger.diagnostics, REFILL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
-        assert_eq!(observe(images, full, layer, true).contains(name::IMAGE_MSAA_COPY), samples > 1);
+        let result = images.refill_plan_for_use(&arena, base, full, layer, caps, &|| false, true);
+        assert_eq!(result.err(), (samples > 1).then_some(name::IMAGE_MSAA_COPY));
         varied(&images.contents.ledger.diagnostics, CELL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
         assert_eq!(plan(images, full, layer).err(), (samples > 1).then_some(name::IMAGE_MSAA_COPY));
     }
     premise(&images.contents.ledger.diagnostics, REFILL_PLAN_ROW);
-    assert!(observe(images, full, layer, false).contains(name::IMAGE_MSAA_COPY));
+    assert_eq!(plan(images, full, layer).unwrap_err(), name::IMAGE_MSAA_COPY);
     images.active.surfaces.get_mut(&base).unwrap().samples = 1;
-    assert!(!observe(images, full, layer, false).has_failure());
-    assert!(!observe(images, (0, 0), layer, false).has_failure());
+    assert!(plan(images, full, layer).unwrap().is_some());
+    assert!(plan(images, (0, 0), layer).unwrap().is_none());
 
     // The same arming inputs as the storage bind: a full rectangle for mip 1,
     // layer 0. Mip 0 still owes its bytes.
@@ -890,10 +1087,108 @@ fn requirements_proof(classes: &[(&str, &str)], premises: &str) -> bool {
     classes == [("image_fixture", "valid_created_image")] && premises == QUERY_PREMISES
 }
 
-pub(crate) fn fiximga_domains() -> [DomainProof<'static>; 6] {
+const MSAA_SPEC_PREMISES: &str = "an admitted multisample request and the exact shape selected for it by msaaimg::shape";
+
+fn msaa_spec_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    if classes != [("image_fixture", "admitted_shape")] || premises != MSAA_SPEC_PREMISES {
+        return false;
+    }
+    let req = Request {
+        format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false,
+        width: 16, height: 8, depth: 1, levels: 1, layers: 6,
+    };
+    check_msaa_spec_forward(&NoDiag::default(), &req)
+}
+
+const STENCIL_VALUE_PREMISES: &str = "an exact resident S8_UINT packed plane selected by select_saved_plane";
+
+fn all_stencil_payloads(diag: &impl ImageDiagnostics) -> bool {
+    let record = SavedTexels {
+        base: REFILL_BASE, vkformat: vk::Format::R8_UINT.as_raw(), width: 16, height: 16, depth: 1, layers: 1, levels: 1,
+        data: (0..=u8::MAX).collect(),
+    };
+    let plane = depth_layout::SavedPlane { texels: &record, from_consumer: false };
+    let mut staging = Vec::new();
+    let mut regions = Vec::new();
+    upload_saved_layers_in(stencil_payload(diag, plane), 0..=0, 0..1, None, &mut staging, &mut regions);
+    staging == record.data && regions.len() == 1
+}
+
+fn stencil_value_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == [("image_fixture", "s8_uint_words")] && premises == STENCIL_VALUE_PREMISES
+        && all_stencil_payloads(&NoDiag::default())
+}
+
+const REFILL_REACH_PREMISES: &str =
+    "a legal held image range, positive matched slice stride, and a cell selected by the native mip and layer clamp";
+
+fn refill_reach_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    if classes != [("image_fixture", "contained_span")] || premises != REFILL_REACH_PREMISES {
+        return false;
+    }
+    let entry = refill_surface(vk::Format::R8G8B8A8_UNORM, 56);
+    let slice = entry.slice.unwrap();
+    let off = &mut Evaluation::<SealOff>::off();
+    for layer in 0..entry.layers {
+        for level in 0..entry.levels {
+            let layer_base = REFILL_BASE + u64::from(layer) * slice;
+            let Some((lo, hi)) = super::super::refill::take_reach(off, &entry, level, layer, layer_base, slice) else {
+                return false;
+            };
+            if !(lo < hi && hi <= slice) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn fiximga_domains() -> [DomainProof<'static>; 9] {
     use memplace::*;
 
     [
+        DomainProof {
+            row: STENCIL_VALUE_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.fill.stencil_payload",
+            branch: "image.fill.stencil_payload.copy",
+            source: "Vulkan Depth/Stencil Aspect Copy S8_UINT",
+            premises: STENCIL_VALUE_PREMISES,
+            classes: &[("image_fixture", "s8_uint_words")],
+            exclusion: "every S8_UINT value is represented by one byte; the selected region copies that byte without inspection, conversion, or a value-dependent refusal",
+            test: "fiximga_witnesses",
+            executable: stencil_value_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: super::super::refill::CELL_REACH_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.refill.reach",
+            branch: "image.seal.refill.reach.window",
+            source: "native Entry::reach and layer range",
+            premises: REFILL_REACH_PREMISES,
+            classes: &[("image_fixture", "contained_span")],
+            exclusion: "the clamped level and layer are in bounds. Entry::level_span returns either a strictly increasing interval ending at or before slice_size, or the entire positive slice. Entry::reach offsets that interval by the held layer base and visits exactly one layer. Legal held ranges fit in u64",
+            test: "fiximga_witnesses",
+            executable: refill_reach_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: createinfo::FORWARD_MSAA_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.create.msaa_spec",
+            branch: "image.create.msaa_spec.constructed",
+            source: "VkImageCreateInfo-samples-02257; image.create.msaa",
+            premises: MSAA_SPEC_PREMISES,
+            classes: &[("image_fixture", "admitted_shape")],
+            exclusion: "the constructor is total: it copies the caller's geometry and the selected usage, flags and count, and its remaining fields are Vulkan constants. Validation and refusal occur before the constructor",
+            test: "fiximga_witnesses",
+            executable: msaa_spec_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
         DomainProof {
             row: DEVICE_LOCAL_ROW,
             direction: Direction::PassesForAll,

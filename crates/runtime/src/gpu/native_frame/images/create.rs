@@ -158,29 +158,110 @@ fn format_extent_fits(req: &Request, info: vk::ImageFormatProperties) -> bool {
         && req.layers <= info.max_array_layers && req.levels <= info.max_mip_levels
 }
 
-const CUBE_EXTENT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
-    owner: "images/create.rs::observe_create_request", check: "image.create.cube_extent_selector",
-    part: "0", prerequisite: "effective image type, flags, usage and reported extent limits", ..w::HOST_STAGING_ROW
+const CREATE_FORMAT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::observe_request_with", check: "image.create.format",
+    part: "0", prerequisite: "plain request and decoded format", ..w::HOST_STAGING_ROW
 };
 
 #[inline(always)]
-fn decide_image_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
-    // VkImageFormatProperties: maxExtent gives the maximum image dimensions.
-    match (general, offer) {
-        (Some(false), _) => rdna::decide!(P, evaluation, "image.seal.create.image.extent.device_limit", ExtentCheck::OverLimit),
-        (_, Some(None)) if !cube => rdna::decide!(P, evaluation, "image.seal.create.image.extent.format_unsupported", ExtentCheck::FormatUnsupported),
-        (_, Some(Some(info))) if !format_extent_fits(req, info) => {
-            rdna::decide!(P, evaluation, "image.seal.create.image.extent.format_limit", ExtentCheck::OverLimit)
-        }
-        (Some(true), Some(Some(_))) => rdna::decide!(P, evaluation, "image.seal.create.image.extent.fits", ExtentCheck::Fits),
-        _ => ExtentCheck::Missing,
+fn decide_create_aspects<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, format: vk::Format,
+) -> Result<vk::ImageAspectFlags, &'static str> {
+    // VkImageCreateInfo::format supplies the format whose aspects the engine binds.
+    match format_table::aspects(format) {
+        Some(aspects) => rdna::decide!(P, evaluation, "image.create.format.known", Ok(aspects)),
+        None => rdna::decide!(P, evaluation, "image.create.format.unknown", Err(name::IMAGE_FORMAT_USAGE)),
     }
 }
 
 #[inline(always)]
-fn take_image_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
-    let result = decide_image_extent(evaluation, req, cube, general, offer);
-    rdna::consume_decision!(P, evaluation, "image.seal.create.image.extent.consume", result)
+fn adopt_create_aspects<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, format: vk::Format,
+) -> Result<vk::ImageAspectFlags, &'static str> {
+    let aspects = decide_create_aspects(evaluation, format);
+    rdna::consume_decision!(P, evaluation, "image.create.format.consume", aspects)
+}
+
+#[inline(always)]
+fn create_aspects<D: ImageDiagnostics>(diag: &D, format: vk::Format, samples: u32) -> Result<vk::ImageAspectFlags, &'static str> {
+    if D::WHAT_IF && samples <= 1 {
+        w::with_image_evaluation(diag, CREATE_FORMAT_ROW, CREATE_FORMAT_ROW.prerequisite,
+            |evaluation| adopt_create_aspects(evaluation, format),
+            || adopt_create_aspects(&mut Evaluation::<SealOff>::off(), format))
+    } else {
+        adopt_create_aspects(&mut Evaluation::<SealOff>::off(), format)
+    }
+}
+
+const CREATE_EXTENT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::observe_extent", check: "image.create.extent",
+    part: "0", prerequisite: "route and device limits known", ..w::HOST_STAGING_ROW
+};
+
+const STENCIL_VALUE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.value",
+    part: "1", prerequisite: "missing stencil payload", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_stencil_payload<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, source: depth_layout::SavedPlane<'a>,
+) -> &'a SavedTexels {
+    // Vulkan Depth/Stencil Aspect Copy: S8_UINT is an 8-bit unsigned
+    // integer; every payload bit pattern goes unchanged to the copy.
+    rdna::decide!(P, evaluation, "image.fill.stencil_payload.copy", source.texels)
+}
+
+#[inline(always)]
+fn take_stencil_payload<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, source: depth_layout::SavedPlane<'a>,
+) -> &'a SavedTexels {
+    let texels = decide_stencil_payload(evaluation, source);
+    rdna::consume_decision!(P, evaluation, "image.fill.stencil_payload.consume", texels)
+}
+
+#[inline(always)]
+fn stencil_payload<'a>(diag: &impl ImageDiagnostics, source: depth_layout::SavedPlane<'a>) -> &'a SavedTexels {
+    w::with_image_evaluation(diag, STENCIL_VALUE_ROW, STENCIL_VALUE_ROW.prerequisite,
+        |evaluation| take_stencil_payload(evaluation, source),
+        || take_stencil_payload(&mut Evaluation::<SealOff>::off(), source))
+}
+
+#[inline(always)]
+fn decide_create_extent<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+) -> bool {
+    // VkPhysicalDeviceLimits: select the dimension limit of the actual image type and flags.
+    if target_extent_fits::<false>(req, offer, cube, None) {
+        rdna::decide!(P, evaluation, "image.create.extent.within_limits", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.create.extent.exceeds_limits", false)
+    }
+}
+
+#[inline(always)]
+fn adopt_create_extent<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+) -> bool {
+    let fits = decide_create_extent(evaluation, req, offer, cube);
+    rdna::consume_decision!(P, evaluation, "image.create.extent.consume", fits)
+}
+
+#[inline(always)]
+fn create_extent(diag: &impl ImageDiagnostics, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool) -> bool {
+    w::with_image_evaluation(diag, CREATE_EXTENT_ROW, CREATE_EXTENT_ROW.prerequisite,
+        |evaluation| adopt_create_extent(evaluation, req, offer, cube),
+        || adopt_create_extent(&mut Evaluation::<SealOff>::off(), req, offer, cube))
+}
+
+fn surveyed_image_extent(req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
+    match (general, offer) {
+        (Some(false), _) => ExtentCheck::OverLimit,
+        (_, Some(None)) if !cube => ExtentCheck::FormatUnsupported,
+        (_, Some(Some(info))) if !format_extent_fits(req, info) => ExtentCheck::OverLimit,
+        (Some(true), Some(Some(_))) => ExtentCheck::Fits,
+        _ => ExtentCheck::Missing,
+    }
 }
 
 const CUBE_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -192,6 +273,44 @@ const MSAA_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     check: "image.create.msaa_offer_cache", prerequisite: "cached query matched by format, usage and flags",
     ..CUBE_CACHE_ROW
 };
+
+const CREATE_MSAA_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::observe_request_with", check: "image.create.msaa",
+    part: "0", prerequisite: "multisample route or sample-count offer", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_msaa_create<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, shape: Result<msaaimg::Shape, &'static str>,
+) -> Result<msaaimg::Shape, &'static str> {
+    match shape {
+        Ok(shape) => rdna::decide!(P, evaluation, "image.create.msaa.use_shape", Ok(shape)),
+        Err(why) => rdna::decide!(P, evaluation, "image.create.msaa.stop", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_msaa_create<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, shape: Result<msaaimg::Shape, &'static str>,
+) -> Result<msaaimg::Shape, &'static str> {
+    let shape = decide_msaa_create(evaluation, shape);
+    rdna::consume_decision!(P, evaluation, "image.create.msaa.consume", shape)
+}
+
+#[inline(always)]
+fn create_msaa_shape(
+    diag: &impl ImageDiagnostics, samples: u32, depth: bool, locations: bool, attach: bool, storage: bool, uint: bool,
+    counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
+) -> Result<msaaimg::Shape, &'static str> {
+    let shape = msaaimg::shape_with_offer(samples, depth, locations, attach, storage, uint, counts, |samples, depth, report| {
+        w::with_image_evaluation(diag, MSAA_CACHE_ROW, MSAA_CACHE_ROW.prerequisite,
+            |evaluation| msaaimg::take_sample_offer(evaluation, samples, depth, report),
+            || msaaimg::offer(samples, depth, report))
+    });
+    w::with_image_evaluation(diag, CREATE_MSAA_ROW, CREATE_MSAA_ROW.prerequisite,
+        |evaluation| take_msaa_create(evaluation, shape),
+        || take_msaa_create(&mut Evaluation::<SealOff>::off(), shape))
+}
 
 #[inline(always)]
 fn decide_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
@@ -215,10 +334,7 @@ fn observe_extent_offer(v: &mut w::Visits, req: &Request, cube: bool, general: O
     // vkGetPhysicalDeviceImageFormatProperties (also the *2 form): when the
     // combination "is not supported for images", it returns VK_ERROR_FORMAT_NOT_SUPPORTED.
     // Other failures do not establish a format offer.
-    let extent = match v.image_evaluation(CUBE_EXTENT_ROW, CUBE_EXTENT_ROW.prerequisite) {
-        Some(mut evaluation) => take_image_extent(&mut evaluation, req, cube, general, offer),
-        None => take_image_extent(&mut Evaluation::<SealOff>::off(), req, cube, general, offer),
-    };
+    let extent = surveyed_image_extent(req, cube, general, offer);
     let operand = Some(u64::from(cube));
     let (fits, reason) = match extent {
         ExtentCheck::Fits => (true, None),
@@ -607,6 +723,44 @@ fn take_msaa_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, wh
     rdna::consume_decision!(P, evaluation, "image.seal.create.msaa.pattern.consume", result)
 }
 
+const CREATE_USAGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/createinfo.rs::observe_request_with", check: "image.create.usage",
+    part: "0", prerequisite: "known create usage (also after rejected mandatory cube)", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_usage_spec<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, spec: CreateSpec, refusal: Option<&'static str>,
+) -> Result<CreateSpec, &'static str> {
+    // VkFormatProperties::optimalTilingFeatures is the offer that constrains
+    // the usage in the VkImageCreateInfo actually used below.
+    match refusal {
+        Some(why) => rdna::decide!(P, evaluation, "image.create.usage.refused", Err(why)),
+        None => rdna::decide!(P, evaluation, "image.create.usage.accepted", Ok(spec)),
+    }
+}
+
+#[inline(always)]
+fn take_usage_spec<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, spec: CreateSpec, refusal: Option<&'static str>,
+) -> Result<CreateSpec, &'static str> {
+    let spec = decide_usage_spec(evaluation, spec, refusal);
+    rdna::consume_decision!(P, evaluation, "image.create.usage.consume", spec)
+}
+
+#[inline(always)]
+fn create_usage(
+    diag: &impl ImageDiagnostics, spec: CreateSpec, features: vk::FormatFeatureFlags,
+) -> Result<CreateSpec, &'static str> {
+    let refusal = w::with_image_evaluation(diag, FORMAT_USAGE_ROW, FORMAT_USAGE_ROW.prerequisite,
+        |evaluation| take_format_usage(evaluation, spec.usage, features),
+        || take_format_usage(&mut Evaluation::<SealOff>::off(), spec.usage, features));
+    diag.what_if(|v| v.check(w::CREATE_USAGE, 0, Outcome::Exact(refusal.is_none()), Some(u64::from(spec.usage.as_raw())), refusal));
+    w::with_image_evaluation(diag, CREATE_USAGE_ROW, CREATE_USAGE_ROW.prerequisite,
+        |evaluation| take_usage_spec(evaluation, spec, refusal),
+        || take_usage_spec(&mut Evaluation::<SealOff>::off(), spec, refusal))
+}
+
 const FORMAT_USAGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     owner: "images/create.rs::observe_create_request", check: "image.create.format_offer",
     part: "0", prerequisite: "matching optimal-tiling features queried or cached in run-all", ..w::HOST_STAGING_ROW
@@ -919,7 +1073,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
         let c = ctx();
         let store_only = std::mem::take(&mut self.active.store_only_maker);
-        let aspect = format_table::aspects(p.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
+        let aspect = create_aspects(&self.contents.ledger.diagnostics, p.format, p.samples)?;
         let depth = aspect != vk::ImageAspectFlags::COLOR;
         let caps = if depth { self.transfer_caps() } else { TransferCaps::default() };
         // The create info is a pure function of the plan and the device's offer (`createinfo.rs`): usage by the format's features, no
@@ -933,7 +1087,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
             let uint = format_table::color(p.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
-            let shape = msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f));
+            let shape = create_msaa_shape(&self.contents.ledger.diagnostics, p.samples, depth, p.locations, attach,
+                c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f));
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::CREATE_MSAA, 0, &shape, Some(u64::from(p.samples))));
             Some(shape?)
         } else {
@@ -943,7 +1098,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // never cube compatible); every other image is made as `create_spec` decides, as before.
         let req = Request::of(p);
         let spec = match &ms {
-            Some(m) => createinfo::decide_msaa(&req, m.usage, m.flags, m.offer.flag),
+            Some(m) => createinfo::create_msaa_spec(&self.contents.ledger.diagnostics, &req, m),
             None => self.create_spec(&req)?,
         };
         let cube_ok = spec.cube_ok;
@@ -952,7 +1107,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         #[cfg(test)]
         let offer = self.active.create_offer.as_ref().or(offer);
         if let Some(o) = offer {
-            let fits = target_extent_fits::<false>(&req, o, cube_ok, None);
+            let fits = create_extent(&self.contents.ledger.diagnostics, &req, o, cube_ok);
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_EXTENT, 0, Outcome::Exact(fits), None, None));
             if !fits {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
@@ -963,19 +1118,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The format's features against the usage (`Offer::image_usage_refusal`); the spec has already left out what they lack, except the
         // sampled usage every image asks for.
-        {
+        let spec = {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
-            let refusal = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_USAGE_ROW, FORMAT_USAGE_ROW.prerequisite,
-            |evaluation| take_format_usage(evaluation, spec.usage, features),
-            || take_format_usage(&mut Evaluation::<SealOff>::off(), spec.usage, features));
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_USAGE, 0, Outcome::Exact(refusal.is_none()), Some(u64::from(spec.usage.as_raw())), refusal));
-            if let Some(refusal) = refusal {
-                crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
-                debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
-                return Err(name::IMAGE_FORMAT_USAGE);
+            match create_usage(&self.contents.ledger.diagnostics, spec, features) {
+                Ok(spec) => spec,
+                Err(refusal) => {
+                    crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
+                    debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
+                    return Err(name::IMAGE_FORMAT_USAGE);
+                }
             }
-        }
+        };
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.
@@ -1495,7 +1649,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         });
         if let Some(t) = stencil {
             let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
-            upload_saved_layers_in(t.texels, first..=last, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
+            let texels = stencil_payload(&self.contents.ledger.diagnostics, t);
+            upload_saved_layers_in(texels, first..=last, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
         }
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
@@ -1962,7 +2117,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let depth = vkformat::is_depth_stencil(req.format);
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(req.format);
             let uint = format_table::color(req.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
-            msaaimg::shape_with_offer(samples, depth, locations, attach, storage_msaa(), uint, |usage, flags| {
+            msaaimg::shape(samples, depth, locations, attach, storage_msaa(), uint, |usage, flags| {
                 let mut counts = if D::WHAT_IF { None } else { msaaimg::observed_sample_counts(req.format, usage, flags) };
                 diag.what_if(|v| {
                     let query = ImageOfferQuery { format: req.format, kind: vk::ImageType::TYPE_2D, usage, flags, twin: None };
@@ -1976,13 +2131,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     missing_sample_offer.set(true);
                     vk::SampleCountFlags::empty()
                 })
-            }, |samples, depth, report| {
-                if missing_sample_offer.get() {
-                    return msaaimg::offer(samples, depth, report);
-                }
-                w::with_image_evaluation(diag, MSAA_CACHE_ROW, MSAA_CACHE_ROW.prerequisite,
-                    |evaluation| msaaimg::take_sample_offer(evaluation, samples, depth, report),
-                    || msaaimg::offer(samples, depth, report))
             })
         });
         let (usage, msaa_flags) = ms.as_ref().and_then(|shape| shape.as_ref().ok())
@@ -2007,12 +2155,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     flags: vk::ImageCreateFlags::CUBE_COMPATIBLE, twin: None };
                 limits = cached_image_offer(v, query, &query_offer).map(|report| report.map(reported_cube_limits));
                 cube_offer(v, req, usage, limits);
-                if let Some(report) = limits {
-                    limits = Some(match v.image_evaluation(CUBE_CACHE_ROW, CUBE_CACHE_ROW.prerequisite) {
-                        Some(mut evaluation) => take_cube_offer(&mut evaluation, req, report),
-                        None => take_cube_offer(&mut Evaluation::<SealOff>::off(), req, report),
-                    });
-                }
             });
             let Some(limits) = limits else {
                 visit(w::CREATE_CUBE, Outcome::Unresolved("observed_cube_limits"), None);

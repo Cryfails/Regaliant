@@ -28,6 +28,51 @@ pub(in crate::gpu::native_frame::images) const MAP_COPY_RECORD: rdna::seal::RowK
     prerequisite: "queue permits transfer",
 };
 
+pub(in crate::gpu::native_frame::images) const MAP_QUEUE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    part: "7", prerequisite: "nonempty transfer list", ..MAP_COPY_RECORD
+};
+
+pub(in crate::gpu::native_frame::images) const MAP_RESTORE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    part: "9", prerequisite: "sample jobs and held state", ..MAP_COPY_RECORD
+};
+
+#[inline(always)]
+fn decide_map_queue<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics: bool,
+) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyBufferToImage-commandBuffer-07739 applies to depth and stencil on this recorder.
+    match super::dense::check_map_copy_queue(aspects, graphics) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.sparse.depth_map_queue.offered", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.sparse.depth_map_queue.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_map_queue<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, aspects: vk::ImageAspectFlags, graphics: bool,
+) -> Result<(), &'static str> {
+    let queue = decide_map_queue(evaluation, aspects, graphics);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_queue.consume", queue)
+}
+
+#[inline(always)]
+fn decide_map_restore<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, restore: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    match restore {
+        Ok(()) => rdna::decide!(P, evaluation, "image.sparse.depth_map_restore.applied", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.sparse.depth_map_restore.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_map_restore<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, restore: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let restore = decide_map_restore(evaluation, restore);
+    rdna::consume_decision!(P, evaluation, "image.sparse.depth_map_restore.consume", restore)
+}
+
 pub(in crate::gpu::native_frame::images) const MAP_CLEAR: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     part: "10",
     prerequisite: "clear jobs and held state",
@@ -1276,7 +1321,10 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         if !upload.transfers.is_empty() {
-            let queue = super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue());
+            let graphics = io.rec.graphics_queue();
+            let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_QUEUE, MAP_QUEUE.prerequisite,
+                |evaluation| take_map_queue(evaluation, aspects, graphics),
+                || take_map_queue(&mut Evaluation::<SealOff>::off(), aspects, graphics));
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 7, &queue, Some(base)));
             queue?;
             let recorded = self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers, MAP_COPY_RECORD);
@@ -1284,6 +1332,9 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             recorded?;
         }
         let restore = self.restore_samples_to_held(io, base, &upload.staged, &upload.multisample);
+        let restore = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_RESTORE, MAP_RESTORE.prerequisite,
+            |evaluation| take_map_restore(evaluation, restore),
+            || take_map_restore(&mut Evaluation::<SealOff>::off(), restore));
         self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 9, &restore, Some(base)));
         restore?;
         let clear = self.clear_regions_to_held(io, base, &upload.clears);

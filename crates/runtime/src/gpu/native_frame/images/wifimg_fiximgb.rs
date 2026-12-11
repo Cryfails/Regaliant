@@ -948,7 +948,7 @@ fn published_contents() -> WitnessBatch {
     let mut entry = depth_entry(target, layout);
     let contents = entry.depth_contents.as_mut().unwrap();
     let diag = WithImageWhatIf::<NoDiag>::default();
-    diag.what_if(w::Visits::staging_fixture);
+    diag.what_if(|visits| visits.staging_fixture_for(&[SEAL_MUTATION]));
     publish_restored(&diag, contents, &[]);
     assert!(contents.missing(DsPlane::Stencil, (1, 1)));
     publish_restored(&diag, contents, &[(1, vk::ImageAspectFlags::STENCIL)]);
@@ -958,6 +958,18 @@ fn published_contents() -> WitnessBatch {
     let mut batch = WitnessBatch::default();
     diag.what_if(|v| batch = v.take_sealed());
     batch
+}
+
+fn map_queue(batch: &mut WitnessBatch) {
+    use sparse::depth_remap::{MAP_QUEUE, take_map_queue};
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let stencil = vk::ImageAspectFlags::STENCIL;
+    for aspects in [depth, stencil, depth | stencil] {
+        for graphics in [false, true] {
+            let check = take_map_queue(&mut premise(batch, MAP_QUEUE, "native_input"), aspects, graphics);
+            assert_eq!(check, if graphics { Ok(()) } else { Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE) });
+        }
+    }
 }
 
 fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
@@ -1018,6 +1030,18 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
             Err(name::IMAGE_MSAA_SAMPLES)
         );
         entry.samples = 4;
+    }
+    let pipelines = cache();
+    let absent = NoteRecorder::default();
+    for (class, requested) in [("pattern_accepted", Some(standard)), ("pattern_absent", None), ("pattern_incompatible", Some(wrong))] {
+        // A device fixture may admit the standard locations or refuse them
+        // through its own report. It never mints the expectation.
+        if class == "pattern_accepted" && c.limits.standard_sample_locations != vk::TRUE {
+            continue;
+        }
+        let selected = selected_pattern(&entry, &absent, requested);
+        let setup = take_restore_setup(&mut premise(batch, SEAL_SETUP, class), &pipelines, selected);
+        assert_eq!(setup.map(|(_, pattern)| pattern), selected);
     }
     let stencil = layout.stencil.unwrap().range();
     if c.device_addresses {
@@ -1087,7 +1111,10 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
             .contents
             .ledger
             .diagnostics
-            .what_if(w::Visits::staging_fixture);
+            .what_if(|visits| visits.staging_fixture_for(&[
+                w::DEVICE_STAGE_ROW, w::DEPTH_DETILE_ROW, SEAL_BATCH, SEAL_STAGE,
+                SEAL_DEVICE_RECORD, SEAL_HELD_RECORD,
+            ]));
         images.depth_bindings.depth_pattern = Some((pattern, false));
         let mut io = Io {
             arena: &arena,
@@ -1120,6 +1147,10 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
             let restored = images.restore_samples_to_held(&mut io, base, &bytes, &[job]);
             assert_eq!(restored, Ok(()));
             let e = images.active.surfaces.get_mut(&base).unwrap();
+            use sparse::depth_remap::{MAP_RESTORE, take_map_restore};
+            for restore in [restored, expect] {
+                assert_eq!(take_map_restore(&mut premise(batch, MAP_RESTORE, "native_input"), restore), restore);
+            }
             batch_order(batch, e, job, restored, expect);
             let draws = [draws_with(e, base, job, pipes, Some(&bytes), |_, _| {}).unwrap()];
             assert_eq!(
@@ -1168,6 +1199,7 @@ pub(crate) fn fiximgb_native_decisions() -> Vec<WitnessBatch> {
     held_layout(&mut local);
     held_batch(&mut local);
     restore_setup(&mut local);
+    map_queue(&mut local);
     uint_scratch_domains(&mut local);
     let mut batches = device_restore(&mut local);
     batches.push(local);
@@ -1435,7 +1467,7 @@ fn single_sample_recording() -> WitnessBatch {
         .contents
         .ledger
         .diagnostics
-        .what_if(w::Visits::staging_fixture);
+        .what_if(|visits| visits.staging_fixture_for(&[MAP_COPY_RECORD, SINGLE_BATCH, MAP_CLEAR, SEAL_BATCH]));
     let base = target.base;
     let mut io = Io {
         arena: &arena,

@@ -372,8 +372,8 @@ fn all_five_catalogues_use_one_audit() {
     let fiximga = crate::gpu::native_frame::images::fiximga_witnesses();
     let mut batches = fiximgb::fiximgb_native_decisions();
     batches.push(fiximga);
-    let mut domains = crate::gpu::native_frame::images::fiximga_domains();
-    domains.extend_from_slice(&fiximgb::DOMAINS);
+    let mut domains = Vec::from(crate::gpu::native_frame::images::fiximga_domains());
+    domains.extend(fiximgb::DOMAINS);
     let proofs = Proofs { domains: &domains, ..Proofs::default() };
     let audit = verify(rows, &entries, &batches, AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.

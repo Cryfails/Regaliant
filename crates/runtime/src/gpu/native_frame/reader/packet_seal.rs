@@ -375,16 +375,16 @@ impl Decision for PrivateMarker {
 
 pub(super) struct PrivateContext;
 impl Decision for PrivateContext {
-    type Operand = bool;
+    type Operand = (bool, u32);
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.f56876dd0d6d.1", REACHED);
     const FACTS: &'static str = "enabled recorded packet context and decoded AGC private operation";
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        private_draw: Self::Operand,
+        (diagnostics, operation): Self::Operand,
     ) -> bool {
-        if private_draw {
+        if diagnostics && operation == super::pop::DRAW_INDEX_MULTI_INSTANCED {
             rdna::decide!(
                 P,
                 evaluation,
@@ -540,16 +540,16 @@ impl Decision for UconfigIndexReserved {
 
 pub(super) struct WriteInstances;
 impl Decision for WriteInstances {
-    type Operand = bool;
+    type Operand = (bool, u64);
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.aeaa07d80e73.1", REACHED);
     const FACTS: &'static str = "UCONFIG register-write result and decoded packet extent";
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        written: Self::Operand,
+        (written, payload_words): Self::Operand,
     ) -> bool {
-        if written {
+        if written && payload_words >= 2 {
             rdna::decide!(
                 P,
                 evaluation,
@@ -801,16 +801,16 @@ impl Decision for StreamoutEvent {
 
 pub(super) struct EventIndex;
 impl Decision for EventIndex {
-    type Operand = bool;
+    type Operand = (u32, u32);
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.6612a5252324.1", OPERANDS);
     const FACTS: &'static str = "unnamed EVENT_WRITE type and its event index";
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        valid: Self::Operand,
+        (event, index): Self::Operand,
     ) -> bool {
-        if valid {
+        if index == 0 || index == 4 || super::event_address_index(event) == Some(index) {
             rdna::decide!(
                 P,
                 evaluation,
@@ -1030,28 +1030,32 @@ impl Decision for ComputeBase {
 
 pub(super) struct DmaSource;
 impl Decision for DmaSource {
-    type Operand = bool;
-    type Output = bool;
+    type Operand = (u32, u32);
+    type Output = Result<(), u32>;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.dc39121351cd.1", OPERANDS);
     const FACTS: &'static str = "native DMA_DATA source-field admission from ordinals 2 and 7";
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        defined: Self::Operand,
-    ) -> bool {
-        if defined {
+        (control, command): Self::Operand,
+    ) -> Self::Output {
+        // PAL PM4_ME_DMA_DATA ordinal 2 src_sel (30:29) and ordinal 7 sas
+        // (26). The AGC emitter sets them independently. GDS has no source
+        // address space. The other forms still enter the DMA handler.
+        let source = (control >> 29) & 3;
+        if (command >> 26) & 1 != 0 && source == 1 {
             rdna::decide!(
                 P,
                 evaluation,
-                "translation.reader.packet.dma_source.yes",
-                true
+                "translation.reader.packet.dma_source.no",
+                Err(source)
             )
         } else {
             rdna::decide!(
                 P,
                 evaluation,
-                "translation.reader.packet.dma_source.no",
-                false
+                "translation.reader.packet.dma_source.yes",
+                Ok(())
             )
         }
     }
@@ -1165,16 +1169,16 @@ impl Decision for IndirectChain {
 
 pub(super) struct RewindValid;
 impl Decision for RewindValid {
-    type Operand = bool;
+    type Operand = u32;
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.eddbbd8d50ed.1", OPERANDS);
     const FACTS: &'static str = "REWIND valid bit from the fetched command";
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        valid: Self::Operand,
+        control: Self::Operand,
     ) -> bool {
-        if valid {
+        if control & (1 << 31) != 0 {
             rdna::decide!(
                 P,
                 evaluation,

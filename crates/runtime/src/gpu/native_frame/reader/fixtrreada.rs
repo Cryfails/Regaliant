@@ -13,18 +13,29 @@ const DATA: u32 = 0x2000;
 
 type Findings = Arc<Mutex<Vec<(At, &'static str, u32)>>>;
 type CondReports = Arc<Mutex<Vec<(TranslationCheck, WhatIfOutcome)>>>;
+type DmaReports = Arc<Mutex<Vec<DmaReport>>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum DmaReport {
+    Source(bool),
+    Refusal(u32),
+}
 
 struct Capture {
     batch: Arc<Mutex<WitnessBatch>>,
     findings: Findings,
     supplied_short_finding: bool,
     cond_reports: CondReports,
+    dma_reports: DmaReports,
+    collect_witnesses: bool,
 }
 impl CommandHook for Capture {
     fn command(&mut self, _: &CommandCtx<'_>) {}
 
     fn with_what_if_packet_decisions(&mut self, evaluate: &mut dyn FnMut(&mut WitnessBatch, Run)) {
-        evaluate(&mut self.batch.lock().unwrap(), Run::Fixture);
+        if self.collect_witnesses {
+            evaluate(&mut self.batch.lock().unwrap(), Run::Fixture);
+        }
     }
 
     fn supplies_short_packet_finding(&self) -> bool {
@@ -39,6 +50,11 @@ impl CommandHook for Capture {
         _: Option<u64>,
         _: &'static str,
     ) {
+        if let (TranslationCheck::Site(site), WhatIfOutcome::Exact(pass)) = (check, outcome)
+            && site.id == sites::DMA_SOURCE.id
+        {
+            self.dma_reports.lock().unwrap().push(DmaReport::Source(pass));
+        }
         if matches!(outcome, WhatIfOutcome::Assumed { .. } | WhatIfOutcome::MaskEqual { .. }) {
             self.cond_reports.lock().unwrap().push((check, outcome));
         }
@@ -50,6 +66,9 @@ impl CommandHook for Capture {
         why: &'static str,
         detail: u32,
     ) {
+        if why == DMA_DATA_SRC_SEL_SAS_UNMODELLED {
+            self.dma_reports.lock().unwrap().push(DmaReport::Refusal(detail));
+        }
         if why == name::PACKET_PAYLOAD_SHORT
             && let Some((at, opcode, _)) = packet
             && opcode == detail
@@ -150,6 +169,7 @@ struct Readers {
     off: Reader<StrictCensus>,
     findings: Findings,
     cond_reports: CondReports,
+    dma_reports: DmaReports,
 }
 
 impl Readers {
@@ -158,11 +178,14 @@ impl Readers {
             Reader::with_diagnostics("packet-seal", 0, true, make_host(), Default::default());
         let findings = Findings::default();
         let cond_reports = CondReports::default();
+        let dma_reports = DmaReports::default();
         on.hook = Some(Box::new(Capture {
             batch: batch.clone(),
             findings: findings.clone(),
             supplied_short_finding: true,
             cond_reports: cond_reports.clone(),
+            dma_reports: dma_reports.clone(),
+            collect_witnesses: true,
         }));
         let mut off =
             Reader::with_diagnostics("packet-off", 0, true, make_host(), Default::default());
@@ -171,8 +194,10 @@ impl Readers {
             findings: findings.clone(),
             supplied_short_finding: false,
             cond_reports: CondReports::default(),
+            dma_reports: DmaReports::default(),
+            collect_witnesses: true,
         }));
-        Self { on, off, findings, cond_reports }
+        Self { on, off, findings, cond_reports, dma_reports }
     }
 
     fn packet(&mut self, opcode: u32, flags: u32, words: &[u32]) -> Flow {
@@ -374,6 +399,8 @@ fn prove_exit_domain(classes: &[(&str, &str)], premises: &str) -> bool {
             findings: readers.findings.clone(),
             supplied_short_finding: false,
             cond_reports: CondReports::default(),
+            dma_reports: DmaReports::default(),
+            collect_witnesses: true,
         }));
         assert_eq!(readers.packet(op::SET_BASE, 0, &[1]), Flow::Next);
         // Removing the hook preserves the short packet refusal.
@@ -931,6 +958,118 @@ fn opcode_witness_uses_the_selected_header_and_handler() {
         .map(|(index, route)| (index as u64 + 1, Outcome::Route(route)))
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn dma_source_guard_owns_the_refusal_across_all_pal_source_fields() {
+    use rdna::seal::Outcome;
+
+    for source in 0..4 {
+        for sas in 0..2 {
+            let batch = Arc::new(Mutex::new(WitnessBatch::default()));
+            let mut readers = Readers::new(&batch, || host(0x8765_4321, 0, true, None));
+            let control = source << 29 | 1 << 20; // GDS destination also refuses if reached.
+            let command = sas << 26 | 4;
+            assert_eq!(readers.packet(op::DMA_DATA, 0, &[control, DATA, 0, DATA, 0, command]), Flow::Next);
+            readers.assert_same_state();
+
+            let refused = source == 1 && sas == 1;
+            let reports = readers.dma_reports.lock().unwrap();
+            let (branch, outcome) = if refused {
+                assert_eq!(*reports, [DmaReport::Source(false), DmaReport::Refusal(1)]);
+                ("translation.reader.packet.dma_source.no", Outcome::Fail)
+            } else {
+                assert_eq!(*reports, [DmaReport::Source(true)]);
+                ("translation.reader.packet.dma_source.yes", Outcome::Pass)
+            };
+            for (skips, count, word) in [
+                (&readers.on.skips, readers.on.counts.dma_data, readers.on.host.rd32(DATA.into())),
+                (&readers.off.skips, readers.off.counts.dma_data, readers.off.host.rd32(DATA.into())),
+            ] {
+                assert_eq!(count, 1);
+                assert_eq!(word, 0x8765_4321);
+                assert_eq!(skips.count(DMA_DATA_SRC_SEL_SAS_UNMODELLED), u64::from(refused));
+                assert_eq!(skips.count(name::DMA_DATA_DST_REGISTER_OR_GDS), u64::from(!refused));
+            }
+
+            let batch = batch.lock().unwrap();
+            let sealed: Vec<_> = batch.events()
+                .filter(|(_, _, input)| input.row == packet_seal::DmaSource::ROW)
+                .map(|(witness, _, input)| (witness.branch(), witness.outcome(), input.occurrence.command))
+                .collect();
+            assert_eq!(sealed, [(branch, outcome, 1)]);
+        }
+    }
+}
+
+#[test]
+fn dma_reports_and_discarded_source_decisions_do_not_earn_credit() {
+    let batch = Arc::new(Mutex::new(WitnessBatch::default()));
+    let mut readers = Readers::new(&batch, || host(0, 0, true, None));
+    readers.on.hook = Some(Box::new(Capture {
+        batch: batch.clone(),
+        findings: readers.findings.clone(),
+        supplied_short_finding: false,
+        cond_reports: CondReports::default(),
+        dma_reports: readers.dma_reports.clone(),
+        collect_witnesses: false,
+    }));
+    assert_eq!(readers.packet(op::DMA_DATA, 0, &[0; 6]), Flow::Next);
+    assert_eq!(readers.packet(op::DMA_DATA, 0, &[1 << 29, 0, 0, 0, 0, 1 << 26]), Flow::Next);
+    assert_eq!(*readers.dma_reports.lock().unwrap(), [
+        DmaReport::Source(true), DmaReport::Source(false), DmaReport::Refusal(1),
+    ]);
+
+    let mut batch = batch.lock().unwrap();
+    for (words, expected) in [((0, 0), Ok(())), ((1 << 29, 1 << 26), Err(1))] {
+        let (pending, result) = evaluate::<SealOn, packet_seal::DmaSource>(
+            &mut batch, Some(Run::Fixture), || readers.on.reader_at(COMMAND), words,
+        );
+        assert_eq!(result, expected);
+        drop(pending);
+    }
+    assert_eq!(batch.events().count(), 0);
+}
+
+#[test]
+fn packet_exit_reports_cannot_credit_unreached_handlers() {
+    let batch = Arc::new(Mutex::new(WitnessBatch::default()));
+    let mut readers = Readers::new(&batch, || host(0, 0, true, None));
+    assert_eq!(readers.packet(op::DMA_DATA, 0, &[1 << 29]), Flow::Next);
+    assert_eq!(readers.packet(op::INDIRECT_BUFFER, 0, &[DATA, 0, 1 << 24 | 1 << 30 | 1 << 20]), Flow::Next);
+    assert_eq!(readers.packet(op::INDIRECT_BUFFER, 0, &[DATA, 0, 1 << 30 | 1 << 20]), Flow::Next);
+    assert_eq!(readers.packet(op::INDIRECT_BUFFER, 0, &[DATA, 0, 0]), Flow::Next);
+    readers.on.depth = MAX_DEPTH + 1;
+    readers.off.depth = MAX_DEPTH + 1;
+    assert_eq!(readers.packet(op::INDIRECT_BUFFER, 0, &[DATA, 0, 1]), Flow::Next);
+    assert_eq!(readers.packet(op::REWIND, 0, &[1 << 31]), Flow::Next);
+    assert_eq!(readers.packet(op::REWIND, 0, &[0]), Flow::Stop);
+    assert_eq!(readers.packet(op::SET_BASE, 0, &[1, DATA, 0]), Flow::Next);
+    assert_eq!(readers.packet(op::SET_BASE, 0, &[7, DATA, 0]), Flow::Next);
+    readers.assert_same_state();
+
+    let batch = batch.lock().unwrap();
+    for (row, commands) in [
+        (packet_seal::DmaSource::ROW, &[][..]),
+        (packet_seal::ShortPacketReturn::ROW, &[1][..]),
+        (packet_seal::IndirectVmidReturn::ROW, &[2][..]),
+        (packet_seal::IndirectResumeReturn::ROW, &[3][..]),
+        (packet_seal::IndirectChainReturn::ROW, &[][..]),
+        (packet_seal::NestedEmptyReturn::ROW, &[4][..]),
+        (packet_seal::NestedDepthReturn::ROW, &[5][..]),
+        (packet_seal::RewindTimeoutReturn::ROW, &[7][..]),
+        (packet_seal::RewindInterruptedReturn::ROW, &[][..]),
+        (packet_seal::UnknownBases::ROW, &[9][..]),
+    ] {
+        let actual: Vec<_> = batch.events()
+            .filter(|(_, _, input)| input.row == row)
+            .map(|(_, _, input)| input.occurrence.command)
+            .collect();
+        assert_eq!(actual, commands, "{}", row.check);
+    }
+    assert!(batch.events().all(|(witness, _, input)|
+        input.occurrence.command != 1 || witness.predicate() != "translation.reader.packet.opcode"
+    ));
 }
 
 #[test]

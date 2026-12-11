@@ -31,7 +31,7 @@ fn translate_selector() -> (Plan, usize, Module) {
         )
     };
     use rdna::tables::{MIMG, SOP2};
-    let scalar = |name, inline| {
+    let scalar = |name, inline: u32| {
         (0b10 << 30) | (op(SOP2, name) << 23) | (2 << 16) | ((128 + inline) << 8) | 2
     };
     // s_and_b32; s_lshl_b32; s_load_dwordx8 from the pointer plus

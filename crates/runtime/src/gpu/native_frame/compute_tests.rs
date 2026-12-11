@@ -1348,6 +1348,7 @@ mod seam_consumer {
     };
     use super::*;
     use ash::vk::{self, Handle};
+    use crate::gpu::native_frame::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
     use crate::gpu::native_pass::rres_sampler::SampleUses;
     use rdna::translate as tr;
     use rdna::translate::{ImageDim, NumClass, ResSpec};

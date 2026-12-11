@@ -951,6 +951,7 @@ mod tests {
 
     #[test]
     fn allwhy_restore_keeps_both_attempted_errors_at_their_origin_and_preserves_the_first() {
+        use crate::gpu::native_frame::compute::Verdict;
         use crate::gpu::native_frame::issue::allwhy::{Collect, ReplayDiagnostics};
         use crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
 

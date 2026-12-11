@@ -176,6 +176,7 @@ impl DecisiveWitness {
 struct CommittedEvaluation {
     sequence: u64,
     input: Input,
+    related: Vec<Input>,
     events: Range<usize>,
 }
 
@@ -188,10 +189,34 @@ pub struct WitnessBatch {
 
 impl WitnessBatch {
     pub fn events(&self) -> impl Iterator<Item = (&DecisiveWitness, u64, &Input)> {
-        self.events.iter().map(|event| {
+        self.events.iter().flat_map(|event| {
             let evaluation = &self.evaluations[event.evaluation];
-            (event, evaluation.sequence, &evaluation.input)
+            std::iter::once(&evaluation.input)
+                .chain(&evaluation.related)
+                .map(move |input| (event, evaluation.sequence, input))
         })
+    }
+
+    /// Join completed evaluations made while the replay collector was borrowed
+    /// by a native command. Keep their original inputs, branch and cache links.
+    pub fn append(&mut self, mut other: Self) {
+        let sequence_base = self.next;
+        let event_base = self.events.len();
+        let evaluation_base = self.evaluations.len();
+        let next = sequence_base
+            .checked_add(other.next)
+            .expect("seal evaluation sequence exhausted");
+        for evaluation in &mut other.evaluations {
+            evaluation.sequence += sequence_base;
+            evaluation.events = evaluation.events.start + event_base..evaluation.events.end + event_base;
+        }
+        for event in &mut other.events {
+            event.evaluation += evaluation_base;
+            event.origin = event.origin.map(|origin| origin + sequence_base);
+        }
+        self.evaluations.append(&mut other.evaluations);
+        self.events.append(&mut other.events);
+        self.next = next;
     }
 }
 
@@ -292,6 +317,26 @@ impl<'a, P: EvaluationPolicy> Evaluation<'a, P> {
 }
 
 impl Evaluation<'_, On> {
+    /// Bind other catalogue obligations of this same native operation before it
+    /// runs. Each describes the same operands at the same command occurrence.
+    pub fn with_related_inputs(mut self, related: Vec<Input>) -> Self {
+        let (first, _, input) = self.pending.candidate.as_ref().expect("pending evaluation");
+        assert_eq!(*first, self.pending.batch.events.len());
+        for (index, other) in related.iter().enumerate() {
+            assert!(
+                other.occurrence == input.occurrence
+                    && other.run == input.run
+                    && other.device_offer == input.device_offer
+                    && other.specialization == input.specialization
+                    && other.row != input.row
+                    && !related[..index].iter().any(|prior| prior.row == other.row),
+                "related seal input must describe the same occurrence and a distinct row"
+            );
+        }
+        self.pending.related = related;
+        self
+    }
+
     /// Stage a previously consumed decision of this submission. The current
     /// consumer must still adopt it at the original registered consumption
     /// point. Input equality includes capture, command and writer generations,
@@ -309,7 +354,7 @@ impl Evaluation<'_, On> {
             return false;
         };
         let record = &evaluations[index];
-        if &record.input != input {
+        if &record.input != input || record.related != pending.related {
             return false;
         }
         for index in record.events.clone() {
@@ -352,6 +397,7 @@ impl private::Sealed for Off {
 pub struct Pending<'a> {
     batch: &'a mut WitnessBatch,
     candidate: Option<(usize, u64, Input)>,
+    related: Vec<Input>,
 }
 
 impl Drop for Pending<'_> {
@@ -374,7 +420,7 @@ impl EvaluationPolicy for On {
             .checked_add(1)
             .expect("seal evaluation sequence exhausted");
         let candidate = Some((batch.events.len(), sequence, input));
-        Pending { batch, candidate }
+        Pending { batch, candidate, related: Vec::new() }
     }
 }
 
@@ -408,6 +454,7 @@ impl private::Sealed for On {
             pending.batch.evaluations.push(CommittedEvaluation {
                 sequence,
                 input,
+                related: std::mem::take(&mut pending.related),
                 events: first..pending.batch.events.len(),
             });
         }

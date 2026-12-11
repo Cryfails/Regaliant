@@ -1,7 +1,7 @@
 //! Descriptor fixtures for the normal what-if catalogue gate.
 
 use super::super::descriptor_decisions::{self, Branch, Decision};
-use super::{AT, CATALOGUE, Capture, Memory, Outcome, Rule, Scope, Watch, Witness, missing};
+use super::{AT, CATALOGUE, Capture, Memory, Outcome, Rule, Scope, Watch, DescriptorWitness, missing_descriptor};
 use crate::gpu::{
     desc::Vsharp,
     native_frame::{
@@ -407,8 +407,8 @@ fn pairs(decisions: &[Decision]) -> BTreeMap<&'static str, usize> {
     paired
 }
 
-fn report_modes(scope: &Scope) -> BTreeMap<&'static str, Witness> {
-    let mut registered = BTreeMap::<_, Witness>::new();
+fn report_modes(scope: &Scope) -> BTreeMap<&'static str, DescriptorWitness> {
+    let mut registered = BTreeMap::<_, DescriptorWitness>::new();
     for check in scope.checks.values().flatten() {
         registered.entry(check.rule.metadata().0).or_default()
             .mark(check.outcome, check.assumption.is_some());
@@ -423,7 +423,7 @@ fn report_modes(scope: &Scope) -> BTreeMap<&'static str, Witness> {
     registered
 }
 
-pub(super) fn coverage() -> BTreeMap<&'static str, Witness> {
+pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 11);
     // Only the direct producer drivers belong inside this capture. Replay
@@ -499,7 +499,7 @@ fn descriptor_catalogue_rejects_scripted_passes_and_inventory_gaps() {
     assert!(pairs(&decisions).is_empty());
     assert_eq!(CATALOGUE.lines().skip(1).filter(|line| owns(line.split('\t').next().unwrap())).count(), 47);
     let bad = "owner\tid\tprerequisite\tmode\tsource\nfmtbuf.rs::producer\tmissing\tp\tV\tISA";
-    assert_eq!(missing(bad, &report).len(), 1);
+    assert_eq!(missing_descriptor(bad, &report).len(), 1);
 }
 
 #[test]

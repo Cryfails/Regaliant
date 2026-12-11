@@ -754,7 +754,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         offer.observe(trace, resource, len, offset);
                     }
                     let placement = self.place_with::<WHAT_IF>(cx.io.arena, resource_range, !addressed,
-                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)));
+                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)), (), ());
                     if descriptor_known {
                         trace.native_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {
@@ -946,7 +946,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut backings = super::super::ranges::TableBackings::new(plan);
         let tables = plan.resources.iter().enumerate().filter(|(_, res)| res.kind == ResKind::ImageTable).map(|(i, _)| {
             watch.resource(i);
-            let source = super::prove_table_source::<OBSERVE, ()>(&guest, plan, i, &recorded, &user, code_base);
+            let source = super::table_source(&guest, plan, i, &recorded, &user, code_base, &mut ());
             if let Ok(source) = &source {
                 source.include_backing_with(&mut backings, plan, i, watch);
             }
@@ -974,7 +974,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let mut w = [0u32; 8];
             let mut known = [None; 8];
             let mut readable = true;
-            let table_bytes = match backings.bytes_with(i, watch) {
+            // Only the native global-binding route consumes a sibling span.
+            let folded = if watch.enabled() && res.kind != ResKind::Global { backings.bytes(i) } else { backings.bytes_with(i, watch) };
+            let table_bytes = match folded {
                 Ok(bytes) => bytes,
                 Err(name) => {
                     out.push(Reason::own(name));
@@ -1006,9 +1008,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     ResKind::Buffer => {
                         super::super::fmtbuf::observe_vsharp_fields(known[3], watch);
                         if res.scalar {
-                            super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            if !readable {
+                                super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            }
                         } else {
                             super::super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
+                            if !readable {
+                                super::super::ranges::observe_partial_vector_range(res, [known[0], known[1], known[2], known[3]], watch);
+                            }
                         }
                         if res.formatted { super::super::fmtbuf::observe_vsharp_format(known[3], watch); }
                     }
@@ -1071,13 +1078,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                         }
                     };
-                    super::super::ranges::observe_required_bytes(size, res.kind, watch);
-                    let len = match super::super::ranges::require_bytes(size, res.kind) {
+                    let len = match super::super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) => {
                             if watch.enabled() && addressed != Some(true) {
                                 watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
-                                    super::super::ranges::observe_unplaced_storage(self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+                                    super::super::ranges::observe_unplaced_storage(None, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
                                 });
                             }
                             out.push(Reason::own(name));
@@ -1086,6 +1092,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     let range = super::GuestRange { base, len };
                     if watch.enabled() && addressed.is_none() {
+                        // Only the formatted-buffer observer uses these placements.
+                        if res.kind != ResKind::Buffer || !res.formatted { continue; }
                         for (proof, storage) in [("store_uses_storage_buffer_descriptor", true), ("store_uses_buffer_device_address", false)] {
                             watch.under_proof(proof, || {
                                 if let Ok(placed) = self.place_watched(cx.io.arena, range, storage, watch) {

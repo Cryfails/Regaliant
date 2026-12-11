@@ -1,7 +1,7 @@
 //! Check the catalogue against observations from the owning predicates.
 //! Reading a name from the catalogue never registers an observation.
 
-use super::{At, Capture, Outcome, RangeRule as R, Rule, Scope, Watch};
+use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch};
 use crate::gpu::native_frame::{
     bindless, compute, fmtbuf,
     guest::GuestReader,
@@ -10,11 +10,10 @@ use crate::gpu::native_frame::{
         arena::RangeSet,
         seam::{Arena, BufRef, ImageUses, hole},
     },
-    ranges,
 };
 use crate::gpu::native_pass::rres_sampler;
 use ash::vk;
-use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::analysis::{Prov, Ptr};
 use std::{cell::RefCell, collections::BTreeMap};
 
 #[path = "witness_descriptors.rs"] mod witness_descriptors;
@@ -102,6 +101,10 @@ impl Arena for Memory {
             .is_some()
     }
 
+    fn forwarded(&self, range: compute::GuestRange) -> bool {
+        (range.base..range.base + range.len).step_by(4).all(|addr| self.forwarded.contains_key(&addr))
+    }
+
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.forwarded.get(&addr).copied()
     }
@@ -185,36 +188,6 @@ fn guest_checks(watch: impl Watch) {
         assert_eq!(guest.scalar_binding(&words, &user, 0).is_ok(), valid);
     }
     assert!(guest.scalar_binding(&words, &[0], 0).is_err());
-}
-
-fn range_checks(watch: impl Watch) {
-    for (base, len) in [
-        (0, 0),
-        (ranges::GUEST_END - 1, 1),
-        (ranges::GUEST_END - 1, 2),
-        (ranges::GUEST_END, 0),
-    ] {
-        ranges::observe_guest_range(Some(base), Some(len), watch);
-    }
-    for kind in [ResKind::Global, ResKind::Buffer] {
-        for size in [None, Some(0), Some(17)] {
-            ranges::observe_required_bytes(size, kind, watch);
-        }
-    }
-    ranges::observe_guest_range(None, None, watch);
-    for (offset, len, align, cap) in [
-        (0, 0, 16, 16),
-        (9, 7, 16, 16),
-        (9, 8, 16, 16),
-        (u64::MAX - 1, 3, 16, u64::MAX),
-        (1 << 32, 5, 1 << 33, u64::MAX),
-        (3, u64::MAX, 16, u64::MAX),
-    ] {
-        assert_eq!(
-            ranges::storage_window_with(offset, len, align, cap, watch),
-            ranges::storage_window(offset, len, align, cap)
-        );
-    }
 }
 
 fn descriptor_checks(watch: impl Watch) {
@@ -329,7 +302,129 @@ fn table_checks(watch: impl Watch) {
 }
 
 #[derive(Default)]
+struct Edges {
+    pass: bool,
+    fail: bool,
+    conditional: bool,
+    partition: bool,
+}
+
+#[derive(Default)]
 struct Witness {
+    predicates: BTreeMap<&'static str, Edges>,
+    probe: bool,
+    residual: bool,
+    invalid: bool,
+}
+
+fn outcome_edge(outcome: Outcome) -> Option<PredicateEdge> {
+    match outcome {
+        Outcome::Exact(pass) | Outcome::Assumed { pass, .. }
+        | Outcome::Selector { taken: pass, .. } | Outcome::Tainted { pass, .. } => Some(PredicateEdge::of(pass)),
+        Outcome::TaintedWord(_) => Some(PredicateEdge::Pass),
+        _ => None,
+    }
+}
+
+impl Witness {
+    fn mark(&mut self, evidence: PredicateVisit, outcome: Outcome, conditional: bool) {
+        match evidence {
+            PredicateVisit::Branch { id, edge } | PredicateVisit::StorageBinding { id, edge }
+            if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
+                let reached = self.predicates.entry(id).or_default();
+                reached.conditional |= conditional || matches!(outcome, Outcome::Assumed { .. });
+                match edge {
+                    PredicateEdge::Pass => reached.pass = true,
+                    PredicateEdge::Fail => reached.fail = true,
+                }
+            }
+            PredicateVisit::Probe { id, edge } if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
+                self.probe = true;
+            }
+            PredicateVisit::Partition { id, proof } if !id.is_empty() && !proof.is_empty() => {
+                // A covering partition can be uniform. Even an Exact result
+                // from the partition never counts as a decisive branch.
+                self.predicates.entry(id).or_default().partition |= matches!(outcome,
+                    Outcome::Exact(_) | Outcome::Interval { .. } | Outcome::MaskedInterval { .. }
+                    | Outcome::UnsignedWindow { .. } | Outcome::U32EdgeWindows { .. }
+                    | Outcome::PrefixOrMultiple { .. } | Outcome::Relation { .. } | Outcome::Finite { .. }
+                    | Outcome::MaskEqual { .. } | Outcome::ZeroDepends);
+                self.invalid |= matches!(outcome, Outcome::Unresolved(_));
+            }
+            _ => self.invalid = true,
+        }
+    }
+}
+
+fn coverage() -> BTreeMap<&'static str, Witness> {
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    guest_checks(&capture);
+    descriptor_checks(&capture);
+    table_checks(&capture);
+    super::witness_ranges::run(&capture);
+    compute::witness_checks(&capture);
+    registered(&scope)
+}
+
+fn storage_predicate(rule: Rule) -> Option<&'static str> {
+    use crate::gpu::native_frame::ranges::{STORAGE_BIAS, STORAGE_END, STORAGE_LIMIT, STORAGE_POSITIVE, STORAGE_SUM};
+
+    match rule {
+        Rule::Range(R::StorageSum) => Some(STORAGE_SUM),
+        Rule::Range(R::StorageBias) => Some(STORAGE_BIAS),
+        Rule::Range(R::StoragePositive) => Some(STORAGE_POSITIVE),
+        Rule::Range(R::StorageLimit) => Some(STORAGE_LIMIT),
+        Rule::Range(R::StorageEnd) => Some(STORAGE_END),
+        _ => None,
+    }
+}
+
+fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
+    use crate::gpu::native_frame::ranges::{BACKING_REACH, GLOBAL_POINTER, TARGET_LINEAR};
+
+    let mut registered = BTreeMap::<_, Witness>::new();
+    for check in scope.checks.values().flatten() {
+        let id = check.rule.metadata().0;
+        let storage = storage_predicate(check.rule);
+        if storage.is_some() && matches!(check.predicate, None | Some(PredicateVisit::Branch { .. })) {
+            registered.entry(id).or_default().invalid = true;
+            continue;
+        }
+        if let Some(predicate) = check.predicate {
+            let witness = registered.entry(id).or_default();
+            let required_id = match check.rule {
+                Rule::Range(R::GlobalPointer) => Some(GLOBAL_POINTER),
+                Rule::Range(R::TargetLinear) => Some(TARGET_LINEAR),
+                Rule::Range(R::BackingReach) => Some(BACKING_REACH),
+                _ => storage,
+            };
+            let (id, part) = match predicate {
+                PredicateVisit::Branch { id, .. } | PredicateVisit::Probe { id, .. } | PredicateVisit::StorageBinding { id, .. } => (id, 0),
+                PredicateVisit::Partition { id, .. } => (id, 1),
+            };
+            if check.part != part || required_id.is_some_and(|required| required != id)
+                || (storage.is_none() && matches!(predicate, PredicateVisit::StorageBinding { .. })) {
+                witness.invalid = true;
+            } else if !(check.rule == Rule::Range(R::GlobalPointer)
+                && matches!(predicate, PredicateVisit::Branch { .. }) && matches!(check.outcome, Outcome::Tainted { .. })) {
+                // A stand-in can drive later checks but cannot prove pointer resolution.
+                witness.mark(predicate, check.outcome, check.assumption.is_some());
+            }
+        }
+        // Keep the two named driver allocation results in their own sites.
+        // A generic unresolved or arbitrary residual cannot close a row.
+        if matches!((check.rule, check.part, check.outcome),
+            (Rule::Range(R::RegisterAllocation), 1, Outcome::Residual("texel_view_allocation_requires_vkCreateBufferView_and_slot_result"))
+            | (Rule::Range(R::ImageSpec), 8, Outcome::Residual("image_view_allocation_requires_vkCreateImageView_result"))) {
+            registered.entry(id).or_default().residual = true;
+        }
+    }
+    registered
+}
+
+#[derive(Default)]
+struct DescriptorWitness {
     pass: bool,
     fail: bool,
     residual: Option<&'static str>,
@@ -339,7 +434,7 @@ struct Witness {
     quantified: bool,
 }
 
-impl Witness {
+impl DescriptorWitness {
     fn mark(&mut self, outcome: Outcome, conditional: bool) {
         self.assumed |= conditional;
         match outcome {
@@ -378,28 +473,7 @@ impl Witness {
     }
 }
 
-fn coverage() -> BTreeMap<&'static str, Witness> {
-    let mut scope = Scope::default();
-    let capture = Capture::new(AT, &mut scope, 11);
-    guest_checks(&capture);
-    range_checks(&capture);
-    descriptor_checks(&capture);
-    table_checks(&capture);
-    ranges::witness_checks(&capture);
-    compute::witness_checks(&capture);
-    let mut registered = BTreeMap::<_, Witness>::new();
-    for check in scope.checks.values().flatten() {
-        registered
-            .entry(check.rule.metadata().0)
-            .or_default()
-            .mark(check.outcome, check.assumption.is_some());
-    }
-    registered
-}
-
-const CATALOGUE: &str = include_str!("../../catalogue/wifrange.tsv");
-
-fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String> {
+fn missing_descriptor(catalogue: &str, registered: &BTreeMap<&str, DescriptorWitness>) -> Vec<String> {
     let mut missing = Vec::new();
     for (line, row) in catalogue.lines().enumerate().skip(1) {
         let fields: Vec<_> = row.split('\t').collect();
@@ -410,71 +484,112 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String>
         if !matches!(*mode, "P" | "T" | "V" | "G" | "E") || source.is_empty() {
             missing.push(format!("{} {id} {owner}: evaluation mode/source", line + 1));
         }
-        let unavailable = Witness::default();
+        let unavailable = DescriptorWitness::default();
         let witness = registered.get(id).unwrap_or(&unavailable);
         // A residual names an input no replay producer gave the check. A
         // missing fixture for a decidable branch never counts as a residual.
-        if matches!((*id, witness.residual),
-            ("binding.register.allocation", Some("hypothetical_texel_registration_has_no_vkCreateBufferView_status_or_bindless_slot_assignment"))
-            if witness.assumed && witness.pass && witness.fail)
-            || matches!((*id, witness.residual),
-                ("table.select.null_selected", Some("successful_invocation_table_slot_from_translated_shader_is_not_read_back"))
-                if witness.exact && witness.fail)
-        {
+        if witness.residual {
             continue;
         }
-        let evaluated = match *mode {
-            "E" | "G" => witness.exact,
-            "P" => witness.assumed,
-            "T" => witness.tainted || witness.quantified,
-            "V" => witness.quantified,
-            _ => false,
-        };
-        if !(evaluated && witness.pass && witness.fail) {
-            let proof = if evaluated {
-                ""
+        // The catalogue's stand-in kind identifies the input source. V
+        // varies missing operands and T reads ordered writer output, which
+        // can itself be absent. P assumes a proof with known operands.
+        let needs_partition = matches!(*mode, "T" | "V");
+        let complete = witness.predicates.values().any(|edges| {
+            edges.pass && edges.fail
+                && (*mode != "P" || edges.conditional)
+                && (!needs_partition || edges.partition)
+        });
+        if witness.invalid || !complete {
+            let reason = if witness.invalid {
+                "invalid predicate evidence"
+            } else if !witness.predicates.values().any(|edges| edges.pass && edges.fail) {
+                if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
+                else { "missing pass and fail branches from the same predicate" }
+            } else if needs_partition {
+                "missing proved shadow partition from the deciding predicate"
             } else {
-                "evaluation mode unexercised; "
+                "conditional predicate unexercised"
             };
-            missing.push(format!(
-                "{} {id} {owner}: {proof}{}",
-                line + 1,
-                match (witness.pass, witness.fail) {
-                    (true, false) => "missing fail witness",
-                    (false, true) => "missing pass witness",
-                    (false, false) => "missing pass and fail witnesses",
-                    (true, true) => "pass and fail present",
-                }
-            ));
+            missing.push(format!("{} {id} {owner}: {reason}", line + 1));
         }
     }
     missing
 }
 
+pub(in crate::gpu::native_frame) fn assert_no_stage_span_branches(scope: &Scope) {
+    let marked = scope.checks.values().flatten().filter_map(|check| match check.predicate {
+        Some(PredicateVisit::Branch { id, edge }) if matches!(check.rule,
+            Rule::Range(R::GuestAddress | R::GuestLength | R::ScalarSpan | R::VectorReach | R::LinearReach | R::RequiredBytes))
+        => Some((check.rule.metadata().0, id, edge)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert!(marked.is_empty(), "the stage did not consume these decisions: {marked:?}");
+}
+
 #[test]
 fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
+    const ROW: &str = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA";
+    let rule = R::GuestAddress;
+    let id = "guest_base_fits";
+    let mark = |capture: &Capture<'_>, predicate, outcome| {
+        let part = u8::from(matches!(predicate, PredicateVisit::Partition { .. }));
+        capture.record_check(rule, part, outcome, None, None, Some(predicate));
+    };
+    let pass = PredicateVisit::Branch { id, edge: PredicateEdge::Pass };
+    let fail = PredicateVisit::Branch { id, edge: PredicateEdge::Fail };
+    let window = PredicateVisit::Partition { id, proof: "one unsigned bound on base" };
+
+    let fixture = |evidence: &[(PredicateVisit, Outcome)]| {
+        let mut scope = Scope::default();
+        let capture = Capture::new(AT, &mut scope, 11);
+        capture.exact(rule, true, None);
+        capture.exact(rule, false, None);
+        for &(predicate, outcome) in evidence {
+            mark(&capture, predicate, outcome);
+        }
+        missing(ROW, &registered(&scope), None)
+    };
+    let encoding = PredicateVisit::Branch { id: "pointer_encoding", edge: PredicateEdge::Fail };
+    let unrelated_window = PredicateVisit::Partition { id: "pointer_encoding", proof: "encoding width" };
+    let a = Outcome::Exact(true);
+    let b = Outcome::Exact(false);
+    let p = Outcome::Finite { encodings: 2, pass_bits: 1 };
+    for evidence in [
+        vec![],
+        vec![(window, p)],
+        vec![(window, a), (window, b)],
+        vec![(pass, a), (window, b)],
+        vec![(pass, a), (fail, a), (window, p)],
+        vec![(pass, a), (encoding, b), (window, p)],
+        vec![(pass, a), (fail, b), (unrelated_window, p)],
+    ] {
+        assert_eq!(fixture(&evidence).len(), 1, "{evidence:?}");
+    }
+    assert!(fixture(&[(pass, a), (fail, b), (window, p)]).is_empty());
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 0);
+    for (edge, outcome) in [(PredicateEdge::Pass, a), (PredicateEdge::Fail, b)] {
+        capture.record_check(R::GlobalPointer, 0, outcome, None, None,
+            Some(PredicateVisit::Branch { id: "pointer_encoding", edge }));
+    }
+    let pointer = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.global.pointer\tp\tT\tISA";
+    assert_eq!(missing(pointer, &registered(&scope), None).len(), 1);
     let registered = coverage();
-    let known = registered.get(R::GuestAddress.metadata().0).unwrap();
-    assert!(known.pass && known.fail);
     let test = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA\nplace\tunknown\tp\tobserved\tISA";
-    let issues = missing(test, &registered);
+    let issues = missing(test, &registered, None);
     assert_eq!(issues.len(), 2, "{issues:?}");
     assert!(issues.iter().all(|issue| issue.contains("unknown")));
-    let rows = CATALOGUE.lines().count() - 1;
-    eprintln!("catalogue coverage: {} of {rows} rows with the supplied witnesses",
-        rows - missing(CATALOGUE, &registered).len());
+    assert_eq!(CATALOGUE.lines().count(), 152);
 }
 
 #[path = "witness_tables.rs"] mod witness_tables;
 
 #[test]
 fn wifrange_every_catalogue_row_has_registered_witnesses() {
-    let registered = witness_descriptors::coverage();
-    let mut lines = CATALOGUE.lines();
-    let catalogue = std::iter::once(lines.next().unwrap())
-        .chain(lines.filter(|line| witness_descriptors::owns(line.split('\t').next().unwrap())))
-        .collect::<Vec<_>>().join("\n");
-    let missing = missing(&catalogue, &registered);
+    const OWNER: &str = "ranges.rs::";
+    assert_eq!(CATALOGUE.lines().filter(|row| row.starts_with(OWNER)).count(), 42);
+    let missing = missing(CATALOGUE, &coverage(), Some(OWNER));
     assert!(
         missing.is_empty(),
         "missing {} catalogue obligations:\n{}",
@@ -482,4 +597,39 @@ fn wifrange_every_catalogue_row_has_registered_witnesses() {
         missing.join("\n")
     );
     witness_tables::audit();
+}
+
+#[test]
+fn wifrange_descriptor_catalogue_has_registered_witnesses() {
+    let registered = witness_descriptors::coverage();
+    let mut lines = CATALOGUE.lines();
+    let catalogue = std::iter::once(lines.next().unwrap())
+        .chain(lines.filter(|line| witness_descriptors::owns(line.split('\t').next().unwrap())))
+        .collect::<Vec<_>>().join("\n");
+    let missing = missing_descriptor(&catalogue, &registered);
+    assert!(missing.is_empty(), "missing {} descriptor obligations:\n{}", missing.len(), missing.join("\n"));
+}
+
+#[test]
+fn wifrange_every_value_or_writer_row_requires_its_own_partition() {
+    const OWNER: &str = "ranges.rs::";
+    let mut coverage = coverage();
+    let required = CATALOGUE.lines().filter(|row| row.starts_with(OWNER)).filter_map(|row| {
+        let mut columns = row.split('\t');
+        let id = columns.nth(1).unwrap();
+        matches!(columns.nth(1), Some("V" | "T")).then_some(id)
+    }).collect::<Vec<_>>();
+    for id in &required {
+        let witness = coverage.get_mut(id).unwrap();
+        assert!(witness.predicates.values().any(|edges| edges.partition), "{id}");
+        for edges in witness.predicates.values_mut() {
+            edges.partition = false;
+        }
+    }
+    let failures = missing(CATALOGUE, &coverage, Some(OWNER));
+    assert_eq!(failures.len(), required.len(), "{failures:?}");
+    for (id, failure) in required.iter().zip(failures) {
+        assert!(failure.contains(&format!(" {id} ")), "{failure}");
+        assert!(failure.ends_with("missing proved shadow partition from the deciding predicate"), "{failure}");
+    }
 }

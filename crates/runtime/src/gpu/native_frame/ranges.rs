@@ -1,6 +1,6 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
-use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
+use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch}};
 use super::compute::GuestRange;
 use super::draw::refusal;
 use super::guest::{Addr, GuestReader, Why};
@@ -11,87 +11,418 @@ use std::collections::HashMap;
 
 pub(super) const GUEST_END: u64 = 1 << 48;
 
+/// A visit records a native outcome or a separate proof over missing inputs.
+pub(crate) struct NativeRangeVisit {
+    rule: R,
+    outcome: RangeOutcome,
+    value: Option<u64>,
+    predicate: PredicateVisit,
+}
+
+impl NativeRangeVisit {
+    pub(crate) fn into_parts(self) -> (R, u8, RangeOutcome, Option<u64>, Option<&'static str>, PredicateVisit) {
+        let part = u8::from(matches!(self.predicate, PredicateVisit::Partition { .. }));
+        (self.rule, part, self.outcome, self.value, None, self.predicate)
+    }
+}
+
+/// The numeric checks reached while preparing one storage descriptor. A
+/// binder publishes them when it takes the window or refuses on its error.
+pub(super) struct StorageWindowVisits<W> {
+    watch: W,
+    visits: RefCell<[Option<NativeRangeVisit>; 5]>,
+}
+
+impl<W: Watch> StorageWindowVisits<W> {
+    pub(super) fn new(watch: W) -> Self {
+        Self { watch, visits: RefCell::new([const { None }; 5]) }
+    }
+
+    pub(super) fn binding_decision(self) {
+        if W::ENABLED {
+            for mut visit in self.visits.into_inner().into_iter().flatten() {
+                let PredicateVisit::Branch { id, edge } = visit.predicate else { unreachable!() };
+                visit.predicate = PredicateVisit::StorageBinding { id, edge };
+                self.watch.range_predicate(visit);
+            }
+        }
+    }
+}
+
+impl<W: Watch> Watch for &StorageWindowVisits<W> {
+    const ENABLED: bool = W::ENABLED;
+
+    fn record(self, _: R, _: u8, _: RangeOutcome, _: Option<u64>, _: Option<&'static str>) {
+        unreachable!("storage windows emit only native predicate visits");
+    }
+
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let index = match visit.rule {
+            R::StorageSum => 0,
+            R::StorageBias => 1,
+            R::StoragePositive => 2,
+            R::StorageLimit => 3,
+            R::StorageEnd => 4,
+            _ => unreachable!("unrelated predicate in a storage window"),
+        };
+        self.visits.borrow_mut()[index] = Some(visit);
+    }
+}
+
+#[inline(always)]
+fn branch(watch: impl Watch, rule: R, id: &'static str, pass: bool, outcome: RangeOutcome, value: Option<u64>) -> bool {
+    if watch.enabled() {
+        watch.range_predicate(NativeRangeVisit {
+            rule, outcome, value, predicate: PredicateVisit::Branch { id, edge: PredicateEdge::of(pass) },
+        });
+    }
+    pass
+}
+
+#[inline(always)]
+fn exact(watch: impl Watch, rule: R, id: &'static str, pass: bool, value: Option<u64>) -> bool {
+    branch(watch, rule, id, pass, RangeOutcome::Exact(pass), value)
+}
+
+#[inline(always)]
+fn route(watch: impl Watch, rule: R, id: &'static str, taken: bool) -> bool {
+    branch(watch, rule, id, taken, RangeOutcome::Selector { taken, route: id }, None)
+}
+
+fn partition(watch: impl Watch, rule: R, id: &'static str, outcome: RangeOutcome, proof: &'static str) {
+    watch.range_predicate(NativeRangeVisit {
+        rule, outcome, value: None, predicate: PredicateVisit::Partition { id, proof },
+    });
+}
+
+fn finite_partition<const N: usize>(
+    watch: impl Watch, rule: R, id: &'static str, outcomes: [bool; N], proof: &'static str,
+) {
+    let pass_bits = outcomes.into_iter().enumerate().fold(0, |bits, (i, pass)| bits | (u64::from(pass) << i));
+    partition(watch, rule, id, RangeOutcome::Finite { encodings: N as u8, pass_bits }, proof);
+}
+
+fn relation_partition(
+    watch: impl Watch, rule: R, id: &'static str, edges_agree: bool,
+    domain: &'static str, passes_if: &'static str, proof: &'static str,
+) {
+    let outcome = if edges_agree {
+        RangeOutcome::Relation { domain, passes_if }
+    } else {
+        RangeOutcome::Unresolved("shadow_partition_disagrees_with_native_predicate")
+    };
+    partition(watch, rule, id, outcome, proof);
+}
+
+/// A covering partition of a monotone predicate over a closed unsigned
+/// domain. Evaluate the endpoints of every nonempty class in the predicate.
+fn prefix(max: u64, last: Option<u64>, passes: impl Fn(u64) -> bool) -> RangeOutcome {
+    let last = last.map(|last| last.min(max));
+    let valid = match last {
+        None => !passes(0) && !passes(max),
+        Some(last) => passes(0) && passes(last) && (last == max || (!passes(last + 1) && !passes(max))),
+    };
+    if !valid {
+        return RangeOutcome::Unresolved("shadow_partition_disagrees_with_native_predicate");
+    }
+    match last {
+        Some(hi) => RangeOutcome::UnsignedWindow { lo: 0, hi, max },
+        None => RangeOutcome::UnsignedWindow { lo: 1, hi: 0, max },
+    }
+}
+
 pub(super) fn guest_range(base: u64, len: u64) -> Result<GuestRange, &'static str> {
-    if !guest_base_fits(base) || !guest_length_fits(base, len) {
+    guest_range_with(base, len, ())
+}
+
+pub(super) fn guest_range_with(base: u64, len: u64, watch: impl Watch) -> Result<GuestRange, &'static str> {
+    if !guest_address(base, watch) || !guest_length(base, len, watch) {
         return Err("buffer_range_out_of_address_space");
     }
     Ok(GuestRange { base, len })
 }
 
+const GUEST_ADDRESS: &str = "guest_base_fits";
+const GUEST_LENGTH: &str = "guest_length_fits";
+
 fn guest_base_fits(base: u64) -> bool { base < GUEST_END }
+
+fn guest_address(base: u64, watch: impl Watch) -> bool {
+    exact(watch, R::GuestAddress, GUEST_ADDRESS, guest_base_fits(base), Some(base))
+}
 
 fn guest_length_fits(base: u64, len: u64) -> bool { len <= GUEST_END - base }
 
+fn guest_length(base: u64, len: u64, watch: impl Watch) -> bool {
+    exact(watch, R::GuestLength, GUEST_LENGTH, guest_length_fits(base, len), Some(len))
+}
+
 pub(super) fn observe_guest_range(base: Option<u64>, len: Option<u64>, watch: impl Watch) {
-    use RangeOutcome as O;
-    let base_result = base.map_or(O::UnsignedWindow { lo: 0, hi: GUEST_END - 1, max: u64::MAX }, |b| O::Exact(guest_base_fits(b)));
-    watch.record(R::GuestAddress, 0, base_result, base, None);
-    let length_result = match (base, len) {
-        (Some(base), _) if !guest_base_fits(base) => O::NotApplicable("invalid_guest_base"),
-        (Some(base), Some(len)) => O::Exact(guest_length_fits(base, len)),
-        (Some(base), None) => O::UnsignedWindow { lo: 0, hi: GUEST_END - base, max: u64::MAX },
-        (None, Some(len)) if len > GUEST_END => O::UnsignedWindow { lo: 1, hi: 0, max: GUEST_END - 1 },
-        (None, Some(len)) => O::UnsignedWindow { lo: 0, hi: (GUEST_END - len).min(GUEST_END - 1), max: GUEST_END - 1 },
-        (None, None) => O::Relation { domain: "base in 0..=2^48-1, len in u64", passes_if: "len <= 2^48 - base" },
-    };
-    watch.record(R::GuestLength, 0, length_result, len, None);
+    if !watch.enabled() { return; }
+    match (base, len) {
+        (Some(base), Some(len)) => {
+            // This survey observes the outcome without applying the range.
+            let fits = guest_base_fits(base);
+            watch.exact(R::GuestAddress, fits, Some(base));
+            if fits {
+                watch.exact(R::GuestLength, guest_length_fits(base, len), Some(len));
+            }
+        }
+        (Some(base), None) if guest_base_fits(base) => {
+            let lengths = prefix(u64::MAX, Some(GUEST_END - base), |len| guest_length_fits(base, len));
+            partition(watch, R::GuestLength, GUEST_LENGTH, lengths, "fixed_valid_base_reduces_length_to_a_single_unsigned_cut");
+        }
+        (Some(base), None) => watch.exact(R::GuestAddress, false, Some(base)),
+        (None, len) => {
+            let bases = prefix(u64::MAX, Some(GUEST_END - 1), guest_base_fits);
+            partition(watch, R::GuestAddress, GUEST_ADDRESS, bases, "all_u64_bases_below_2^48_or_at_or_above_it");
+            watch.under_proof("guest_base_is_below_2^48", || {
+                // For each valid base the same length cut covers all u64
+                // lengths. With a fixed length apply the check across bases.
+                let lengths = match len {
+                    Some(len) => prefix(GUEST_END - 1, GUEST_END.checked_sub(len), |base| guest_length_fits(base, len)),
+                    None => {
+                        let extremes = [0, GUEST_END - 1].map(|base| {
+                            prefix(u64::MAX, Some(GUEST_END - base), |len| guest_length_fits(base, len))
+                        });
+                        if extremes.iter().all(|end| matches!(end, RangeOutcome::UnsignedWindow { .. })) {
+                            RangeOutcome::Relation {
+                                domain: "base in 0..=2^48-1, len in u64",
+                                passes_if: "len <= 2^48 - base",
+                            }
+                        } else {
+                            RangeOutcome::Unresolved("guest_length_partition_disagrees_with_native_predicate")
+                        }
+                    }
+                };
+                partition(watch, R::GuestLength, GUEST_LENGTH, lengths,
+                    "for_every_valid_base_the_length_cut_decreases_by_one_per_base");
+            });
+        }
+    }
 }
 
 /// RDNA2 ISA §7.2.1 and Table 37: SMEM does not use vector OOB_SELECT.
 pub(super) fn scalar_span(v: &Vsharp) -> GuestRange {
-    GuestRange { base: v.base & !3, len: u64::from(v.num_records) * u64::from(v.stride.max(1)) }
+    scalar_descriptor_span(v.base, v.num_records, v.stride)
+}
+
+fn scalar_descriptor_span(base: u64, records: u32, stride: u32) -> GuestRange {
+    GuestRange { base: base & !3, len: u64::from(records) * u64::from(stride.max(1)) }
+}
+
+const SCALAR_SPAN: &str = "scalar_descriptor_span_fits";
+
+fn scalar_span_fits(range: GuestRange) -> bool {
+    guest_range(range.base, range.len).is_ok()
+}
+
+pub(super) fn checked_scalar_span(v: &Vsharp, watch: impl Watch) -> Option<GuestRange> {
+    let range = scalar_span(v);
+    let checked = guest_range_with(range.base, range.len, watch).ok();
+    exact(watch, R::ScalarSpan, SCALAR_SPAN, checked.is_some(), Some(range.len));
+    checked
 }
 
 pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
-    use RangeOutcome as O;
-    // RDNA2 ISA 7.2.1 and Table 37. SMEM masks the low two address
-    // bits, has a 48-bit base and scales NUM_RECORDS by max(1, STRIDE).
-    let low_min = u64::from(words[0].unwrap_or(0) & !3);
-    let low_max = u64::from(words[0].unwrap_or(u32::MAX) & !3);
-    let high_min = u64::from(words[1].unwrap_or(0) & 0xffff) << 32;
-    let high_max = u64::from(words[1].unwrap_or(0xffff) & 0xffff) << 32;
-    let max_base = high_max | low_max;
-    let min_base = high_min | low_min;
-    let stride = words[1].map(|w| ((w >> 16) & 0x3fff).max(1));
-    let (min_records, max_records) = (u64::from(words[2].unwrap_or(0)), u64::from(words[2].unwrap_or(u32::MAX)));
-    let fail = min_records * u64::from(stride.unwrap_or(1)) > GUEST_END - min_base;
-    let pass = max_records * u64::from(stride.unwrap_or(0x3fff)) <= GUEST_END - max_base;
-    let outcome = if let (Some(count), Some(stride), true) = (words[2], stride, max_base == min_base) {
-        O::Exact(guest_length_fits(min_base, u64::from(count) * u64::from(stride)))
-    } else if pass || fail {
-        O::Finite { encodings: 1, pass_bits: u64::from(pass) }
+    // Table 37: BASE_ADDRESS and STRIDE occupy disjoint bits of word 1.
+    // Clearing two low address bits preserves monotonicity. Each free
+    // field independently increases base or length. The extrema detect
+    // uniform classes; otherwise there is one count cut per base/stride.
+    if !watch.enabled() { return; }
+    let linear = linear_field_outcome(words[1], words[3]);
+    watch.record(R::BufferScalar, 0, linear, None, None);
+    if !may_admit_descriptor(words[3]) || matches!(linear, RangeOutcome::Exact(false)) {
+        return;
+    }
+    let min_base = (u64::from(words[1].unwrap_or(0) & 0xffff) << 32) | u64::from(words[0].unwrap_or(0) & !3);
+    let max_base = (u64::from(words[1].unwrap_or(0xffff) & 0xffff) << 32) | u64::from(words[0].unwrap_or(u32::MAX) & !3);
+    let stride = words[1].map(|word| (word >> 16) & 0x3fff);
+    let fits = |base, count, stride| scalar_span_fits(scalar_descriptor_span(base, count, stride));
+    let any = fits(min_base, words[2].unwrap_or(0), stride.unwrap_or(0));
+    let all = fits(max_base, words[2].unwrap_or(u32::MAX), stride.unwrap_or(0x3fff));
+    let outcome = if any == all {
+        RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(all) }
     } else if let (Some(stride), true) = (stride, max_base == min_base) {
-        O::UnsignedWindow { lo: 0, hi: (GUEST_END - min_base) / u64::from(stride), max: u64::from(u32::MAX) }
+        prefix(u32::MAX.into(), Some((GUEST_END - min_base) / u64::from(stride.max(1))),
+            |count| fits(min_base, count as u32, stride))
     } else {
-        O::Relation {
-            domain: "unknown V# base bits in 48-bit BASE_ADDRESS, STRIDE in 0..=16383 and NUM_RECORDS in u32, retaining known descriptor words",
+        RangeOutcome::Relation {
+            domain: "available V# words fixed, missing BASE_ADDRESS bits, STRIDE in 0..=16383, NUM_RECORDS in u32",
             passes_if: "NUM_RECORDS * max(1, STRIDE) <= 2^48 - (BASE_ADDRESS & ~3)",
         }
     };
-    watch.record(R::ScalarSpan, 0, outcome, words[2].map(u64::from), None);
-    // Table 37 SWIZZLE_ENABLE and ADD_TID_ENABLE determine this linear
-    // scalar route even when the rest of the V# cannot be decoded.
-    let swizzle = words[1].map(|w| w >> 31 != 0);
-    let add_tid = words[3].map(|w| w & (1 << 23) != 0);
-    let scalar = match (swizzle, add_tid) {
-        (Some(true), _) | (_, Some(true)) => O::Exact(false),
-        (Some(false), Some(false)) => O::Exact(true),
-        (None, None) => O::Finite { encodings: 4, pass_bits: 1 },
-        _ => O::Finite { encodings: 2, pass_bits: 1 },
-    };
-    watch.record(R::BufferScalar, 0, scalar, None, None);
+    watch.under_proof("descriptor_words_pass_type_reserved_and_scalar_linear_checks", || {
+        partition(watch, R::ScalarSpan, SCALAR_SPAN, outcome, "span_is_monotone_in_independent_base_stride_and_record_count");
+    });
+}
+
+pub(in crate::gpu::native_frame) const TARGET_LINEAR: &str = "declared_linear_range";
+const TARGET_NONEMPTY: &str = "nonempty_declared_range";
+const TARGET_WORDS: &str = "vsharp_word_count";
+const TARGET_DECODED: &str = "current_descriptor_words_proved";
+const TARGET_PREFIX: &str = "remaining_span_can_intersect";
+const TARGET_MEMBERSHIP: &str = "span_contains_address";
+const TARGET_REMAINING: &str = "declared_bytes_remaining";
+
+fn vsharp_word_count(len: usize) -> bool { len == 4 }
+
+fn decoded_target<T, E>(binding: &Result<T, E>) -> bool { binding.is_ok() }
+
+fn before_end(base: u64, end: u64) -> bool { base < end }
+
+fn declared_remaining(range: GuestRange, base: u64) -> Option<u64> {
+    range.len.checked_sub(base.checked_sub(range.base)?)
+}
+
+fn observe_target_search(watch: impl Watch) {
+    // The sorted index visits only candidates starting at or below the
+    // query. Its prefix end includes the current candidate's own end.
+    watch.under_proof("nonempty_checked_candidate_starts_at_or_below_query", || {
+        relation_partition(watch, R::TargetPrefix, TARGET_PREFIX,
+            before_end(0, 1) && !before_end(1, 1),
+            "candidate.base <= query < 2^48; candidate.end <= prefix_end <= 2^48",
+            "query < prefix_end",
+            "no_remaining_candidate_can_intersect_at_or_above_the_maximum_end_of_the_search_prefix");
+    });
+    watch.under_proof("candidate_is_in_search_prefix_and_query_is_below_prefix_end", || {
+        relation_partition(watch, R::TargetMembership, TARGET_MEMBERSHIP,
+            before_end(0, 1) && !before_end(1, 1),
+            "candidate.base <= query < prefix_end; candidate.base < candidate.end <= prefix_end",
+            "query < candidate.end",
+            "the_index_proves_the_lower_bound_and_a_nonempty_span_excludes_its_end");
+    });
+    watch.under_proof("checked_candidate_contains_query_and_selection_succeeds", || {
+        // Once selection succeeds, the query is inside the chosen view.
+        let range = GuestRange { base: 0, len: 1 };
+        finite_partition(watch, R::TargetRemaining, TARGET_REMAINING,
+            [declared_remaining(range, 0).is_some()],
+            "selection_proves_base_le_query_lt_end_so_both_subtractions_are_defined");
+    });
+}
+
+/// RDNA2 ISA Table 37's SWIZZLE_ENABLE and ADD_TID_ENABLE select the layout.
+#[inline]
+pub(super) fn descriptor_linear(v: &Vsharp) -> bool { !super::fmtbuf::swizzled(v) }
+
+fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome {
+    // Only SWIZZLE_ENABLE and ADD_TID_ENABLE reach the linear test.
+    // Every possible encoding is in one of the four bit pairs.
+    let mut bits = 0;
+    let mut classes = 0;
+    for swizzle in [0, 1 << 31] {
+        if word1.is_some_and(|word| word & (1 << 31) != swizzle) { continue; }
+        for add_tid in [0, 1 << 23] {
+            if word3.is_some_and(|word| word & (1 << 23) != add_tid) { continue; }
+            let v = Vsharp::decode(&[0, swizzle, 0, add_tid]);
+            bits |= u64::from(descriptor_linear(&v)) << classes;
+            classes += 1;
+        }
+    }
+    if bits == 0 || classes == 1 {
+        RangeOutcome::Exact(bits != 0)
+    } else {
+        RangeOutcome::Finite { encodings: classes, pass_bits: bits }
+    }
+}
+
+fn may_admit_descriptor(control: Option<u32>) -> bool {
+    control.is_none_or(|word| Vsharp::decode(&[0, 0, 0, word]).unmapped_field().is_none())
+}
+
+fn nonempty_declaration(range: Option<GuestRange>) -> bool {
+    range.is_some_and(|r| r.len != 0)
+}
+
+fn observe_target_descriptor(words: [Option<u32>; 4], scalar: bool, watch: impl Watch) {
+    if scalar && !may_admit_descriptor(words[3]) {
+        return;
+    }
+    let input = if scalar { "descriptor_words_are_available_and_admit_scalar_linear_check" }
+        else { "descriptor_source_supplies_all_four_dwords" };
+    watch.under_proof(input, || {
+        let linear = linear_field_outcome(words[1], words[3]);
+        partition(watch, R::TargetLinear, TARGET_LINEAR, linear, "four_swizzle_and_add_tid_bit_pairs_cover_every_word_encoding");
+        if matches!(linear, RangeOutcome::Exact(false)) || !may_admit_descriptor(words[3]) {
+            return;
+        }
+        watch.under_proof("descriptor_is_valid_and_linear", || {
+            // The range calculation yields None, a span of length zero,
+            // or a span of positive length. Only the length's zero test
+            // reaches this predicate, so it is uniform on these classes.
+            let empty = nonempty_declaration(None);
+            let zero = nonempty_declaration(Some(GuestRange { base: 0, len: 0 }));
+            let positive = nonempty_declaration(Some(GuestRange { base: 0, len: 1 }));
+            let outcome = if words[2] == Some(0)
+                || (!scalar && words[3].is_some_and(|word| matches!((word >> 28) & 3, 1 | 2))) {
+                RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(empty || zero) }
+            } else if !empty && !zero && positive {
+                RangeOutcome::Relation {
+                    domain: "completed V# words consistent with available inputs and admitted by type and linear checks",
+                    passes_if: "the scalar or vector span is checked and its byte length is nonzero",
+                }
+            } else {
+                RangeOutcome::Unresolved("declaration_partition_disagrees_with_native_predicate")
+            };
+            partition(watch, R::TargetNonempty, TARGET_NONEMPTY, outcome,
+                "checked_range_yields_no_span_zero_span_or_positive_span_and_each_class_has_a_fixed_outcome");
+        });
+    });
 }
 
 /// RDNA2 ISA §8.1.5 Table 35: selects 1 and 2 cannot bound a nonempty
 /// linear byte range. A complete program access proof can supply that range.
 pub(super) fn linear_bytes(v: &Vsharp, access: Option<(u32, u32)>) -> Option<u64> {
-    v.isa_bytes().or_else(|| {
-        access.map(|(end, index)| u64::from(end) + u64::from(index) * u64::from(v.stride))
-    })
+    linear_bytes_with(v, || access, ())
+}
+
+pub(super) fn linear_bytes_with(v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch) -> Option<u64> {
+    let bytes = v.isa_bytes().or_else(|| {
+        access().map(|(end, index)| u64::from(end) + u64::from(index) * u64::from(v.stride))
+    });
+    exact(watch, R::LinearReach, "linear_bytes", bytes.is_some(), bytes);
+    bytes
+}
+
+/// Table 35 reads two bits of OOB_SELECT and only distinguishes zero from
+/// nonzero NUM_RECORDS for byte extent. The independent shader reach, when
+/// finite, supplies the other route for every stride and count.
+pub(super) fn observe_linear_reach(records: Option<u32>, control: Option<u32>, access: Option<(u32, u32)>, watch: impl Watch) {
+    let mut pass_bits = 0;
+    let mut encodings = 0;
+    for count in [0, 1] {
+        if records.is_some_and(|n| (n != 0) != (count != 0)) { continue; }
+        for select in 0..4 {
+            if control.is_some_and(|word| (word >> 28) & 3 != select) { continue; }
+            let v = Vsharp::decode(&[0, 0, count, select << 28]);
+            if linear_bytes(&v, access).is_some() {
+                pass_bits |= 1 << encodings;
+            }
+            encodings += 1;
+        }
+    }
+    partition(watch, R::LinearReach, "linear_bytes", RangeOutcome::Finite { encodings, pass_bits },
+        "table_35_selects_0_through_3_cross_zero_or_nonzero_records_with_fixed_shader_reach");
 }
 
 pub(super) fn vector_access(res: &Resource) -> Option<(u32, u32)> {
     res.proven_extent.map(|end| (end, res.proven_index))
+}
+
+pub(super) fn vector_access_with(res: &Resource, watch: impl Watch) -> Option<(u32, u32)> {
+    let extent = vector_access(res);
+    route(watch, R::VectorReach, "finite_shader_access", extent.is_some());
+    extent
+}
+
+pub(super) fn observe_partial_vector_range(res: &Resource, words: [Option<u32>; 4], watch: impl Watch) {
+    if !may_admit_descriptor(words[3]) || matches!(linear_field_outcome(words[1], words[3]), RangeOutcome::Exact(false)) {
+        return;
+    }
+    let extent = vector_access(res);
+    watch.under_proof("completed_vector_descriptor_is_valid_and_linear", || {
+        observe_linear_reach(words[2], words[3], extent, watch);
+    });
 }
 
 /// A typed view from the current command's shader bindings. The resource
@@ -104,7 +435,13 @@ pub(super) struct RecordedBuffer {
 
 impl RecordedBuffer {
     pub(super) fn remaining(self, base: u64) -> Option<u64> {
-        self.range.len.checked_sub(base.checked_sub(self.range.base)?)
+        declared_remaining(self.range, base)
+    }
+
+    fn remaining_with(self, base: u64, watch: impl Watch) -> Option<u64> {
+        let remaining = self.remaining(base);
+        exact(watch, R::TargetRemaining, TARGET_REMAINING, remaining.is_some(), Some(base));
+        remaining
     }
 }
 
@@ -116,6 +453,10 @@ pub(super) struct RecordedBindings<'a> {
     sources: RefCell<HashMap<&'a [Prov; 4], Result<GuestRange, Why>>>,
     pointers: RefCell<HashMap<(&'a [Prov; 4], u32), Result<Addr, Why>>>,
     targets: OnceCell<Vec<(RecordedBuffer, u64)>>,
+}
+
+pub(super) fn earliest_slot_with(slot: usize, prior_slot: Option<usize>, watch: impl Watch) -> bool {
+    route(watch, R::TargetSelected, "earliest_equivalent_declaration", prior_slot.is_none_or(|prior| slot < prior))
 }
 
 impl<'a> RecordedBindings<'a> {
@@ -135,22 +476,22 @@ impl<'a> RecordedBindings<'a> {
         &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
     ) -> Result<(Addr, u32), Why> {
         let source = Self::source(prov);
-        guest.watch.route(R::SourcePair, source.is_some(), "matching_buffer_provenance");
+        route(guest.watch, R::SourcePair, "matching_buffer_provenance", source.is_some());
         if let Some((words, offset, bias)) = source {
             let mut pointers = self.pointers.borrow_mut();
             let addr = pointers.entry((words, offset)).or_insert_with(|| {
                 let before = guest.lax.map(|l| l.borrow().len());
-                let range = self.sources.borrow_mut().entry(words)
-                    .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone()?;
-                let addr = guest.pointer_in_binding(range, offset)?;
-                let untouched = before == guest.lax.map(|l| l.borrow().len());
-                guest.watch.exact(R::SourceProof, untouched, Some(range.base));
-                if !untouched {
-                    return Err(Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset)));
-                }
-                Ok(addr)
-            }).clone()?;
-            return Ok((addr, bias));
+                self.sources.borrow_mut().entry(words)
+                    .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone().and_then(|range| {
+                        let addr = guest.pointer_in_binding(range, offset)?;
+                        if before != guest.lax.map(|l| l.borrow().len()) {
+                            return Err(Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset)));
+                        }
+                        Ok(addr)
+                    })
+            }).clone();
+            exact(guest.watch, R::SourceProof, "buffer_pointer_slot_proved", addr.is_ok(), None);
+            return addr.map(|addr| (addr, bias));
         }
         guest.pair_addr(prov, user, code_base)
     }
@@ -158,34 +499,54 @@ impl<'a> RecordedBindings<'a> {
     fn record_targets<const OBSERVE: bool>(&self, guest: &GuestReader<'_, OBSERVE, impl Watch>, user: &[u32], code_base: u64) -> Vec<(RecordedBuffer, u64)> {
         // A substituted word cannot declare a view. Guest still records attempted reads for stage memo invalidation.
         let guest = GuestReader { lax: None, ..*guest };
+        let watch = guest.watch;
         let mut targets = Vec::new();
         for (slot, res) in self.plan.resources.iter().enumerate() {
             let compatible = matches!(res.kind, ResKind::Buffer | ResKind::ImageTable);
-            guest.watch.route(R::TargetKind, compatible, "buffer_or_table_declaration");
-            if !compatible {
+            if !route(watch, R::TargetKind, "buffer_or_table_declaration", compatible) {
                 continue;
             }
-            let words = <&[Prov; 4]>::try_from(res.dwords.as_slice());
-            guest.watch.route(R::TargetWords, words.is_ok(), "vsharp_word_count");
-            let Ok(words) = words else { continue };
-            let binding = guest.binding_vsharp(words, user, code_base);
-            guest.watch.exact(R::TargetDecoded, binding.is_ok(), None);
+            let count = res.dwords.len();
+            if !route(watch, R::TargetWords, TARGET_WORDS, vsharp_word_count(count)) {
+                continue;
+            }
+            let words = <&[Prov; 4]>::try_from(res.dwords.as_slice()).expect("four descriptor words");
+            let scalar = res.scalar || res.kind == ResKind::ImageTable;
+            let binding = guest.binding_vsharp_with(words, user, code_base, |known| {
+                if watch.enabled() {
+                    // The command plan fixes the form even when the writer
+                    // has not supplied its data. The decode consumes the
+                    // ordered read result: complete or still unavailable.
+                    finite_partition(watch, R::TargetWords, TARGET_WORDS, [vsharp_word_count(count)],
+                        "the_shader_plan_fixes_the_number_of_words_independently_of_their_contents");
+                    finite_partition(watch, R::TargetDecoded, TARGET_DECODED,
+                        [decoded_target(&Ok::<(), ()>(())), decoded_target(&Err::<(), ()>(()))],
+                        "each_completion_of_the_ordered_reads_either_resolves_all_four_words_or_leaves_at_least_one_unproved");
+                    if scalar {
+                        observe_scalar_span(known, watch);
+                    }
+                    observe_target_descriptor(known, scalar, watch);
+                    observe_target_search(watch);
+                }
+            });
+            exact(watch, R::TargetDecoded, TARGET_DECODED, decoded_target(&binding), None);
             let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
-            let range = if res.scalar || res.kind == ResKind::ImageTable {
-                super::guest::scalar_vsharp_range_with(&v, guest.watch).ok()
+            let range = if scalar {
+                super::guest::scalar_vsharp_range_deciding(&v, watch, |linear| {
+                    route(watch, R::TargetLinear, TARGET_LINEAR, linear);
+                }).ok()
             } else if {
-                let linear = !super::fmtbuf::swizzled(&v);
-                guest.watch.route(R::TargetLinear, linear, "declared_linear_range");
-                linear && super::fmtbuf::v_sharp_fields(&v).is_ok()
+                route(watch, R::TargetLinear, TARGET_LINEAR, descriptor_linear(&v))
+                    && super::fmtbuf::v_sharp_fields(&v).is_ok()
             } {
-                v.isa_bytes().and_then(|len| guest_range(v.base, len).ok())
+                v.isa_bytes().and_then(|len| guest_range_with(v.base, len, watch).ok())
             } else {
                 None
             };
-            let range = range.filter(|r| r.len != 0);
-            guest.watch.route(R::TargetNonempty, range.is_some(), "nonempty_declared_range");
-            if let Some(range) = range {
+            let nonempty = range.filter(|r| nonempty_declaration(Some(*r)));
+            route(watch, R::TargetNonempty, TARGET_NONEMPTY, nonempty.is_some());
+            if let Some(range) = nonempty {
                 targets.push((RecordedBuffer { slot, range }, 0));
             }
         }
@@ -205,41 +566,33 @@ impl<'a> RecordedBindings<'a> {
         let through = targets.partition_point(|(view, _)| view.range.base <= base);
         let mut target: Option<RecordedBuffer> = None;
         let watch = guest.watch;
-        let mut ambiguous = false;
         for &(view, prefix_end) in targets[..through].iter().rev() {
-            watch.route(R::TargetPrefix, base < prefix_end, "remaining_span_can_intersect");
-            if base >= prefix_end {
+            if !route(watch, R::TargetPrefix, TARGET_PREFIX, before_end(base, prefix_end)) {
                 break;
             }
             let words = self.plan.resources[view.slot].dwords.as_slice();
-            let intersects = base < view.range.base + view.range.len;
+            let intersects = before_end(base, view.range.base + view.range.len);
             let independent = || !prov.iter().any(|half| match half {
                 Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
                 _ => false,
             });
-            watch.route(R::TargetMembership, intersects, "span_contains_address");
-            if watch.enabled() {
-                watch.route(R::TargetIndependent, independent(), "not_the_pointer_source");
-            }
-            if !intersects || !independent() {
+            if !route(watch, R::TargetMembership, TARGET_MEMBERSHIP, intersects)
+                || !route(watch, R::TargetIndependent, "not_the_pointer_source", independent()) {
                 continue;
             }
             if let Some(prior) = target {
                 let same = prior.range == view.range && self.plan.resources[prior.slot].dwords == words;
-                watch.exact(R::TargetIdentity, same, Some(view.slot as u64));
-                if !same {
-                    if !watch.enabled() { return None; }
-                    ambiguous = true;
+                if !exact(watch, R::TargetIdentity, "matching_declaration_identity", same, Some(view.slot as u64)) {
+                    return None;
                 }
             }
             // The same provenance and span can appear in multiple uses (for example, scalar and vector).
-            let earlier = target.is_none_or(|prior| view.slot < prior.slot);
-            watch.route(R::TargetSelected, earlier, "earliest_equivalent_declaration");
+            let earlier = earliest_slot_with(view.slot, target.map(|prior| prior.slot), watch);
             if earlier {
                 target = Some(view);
             }
         }
-        if ambiguous { None } else { target }
+        target
     }
 
     pub(super) fn global_range<const OBSERVE: bool>(
@@ -247,45 +600,191 @@ impl<'a> RecordedBindings<'a> {
     ) -> Result<(u64, Option<u64>), Why> {
         let watch = guest.watch;
         let empty = table_bytes == Some(Some(0));
-        watch.route(R::GlobalEmptyTable, empty, "empty_backing");
-        if empty {
+        if route(watch, R::GlobalEmptyTable, "empty_backing", empty) {
             return Ok((0, Some(0)));
         }
         let before = guest.lax.map(|l| l.borrow().len());
-        let (addr, bias) = self.pointer(guest, &res.dwords, user, code_base)?;
-        watch.exact(R::GlobalPointer, matches!(addr, Addr::Known(_)), None);
-        let addr = match addr {
-            Addr::Known(addr) => addr,
-            Addr::Gpu(chain) => return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base)),
+        let pointer = self.pointer(guest, &res.dwords, user, code_base);
+        let (addr, bias) = match pointer {
+            Ok((Addr::Known(addr), bias)) => {
+                if watch.enabled() {
+                    let resolved = GlobalResolution::Known.passes();
+                    let outcome = if before == guest.lax.map(|log| log.borrow().len()) {
+                        RangeOutcome::Exact(resolved)
+                    } else {
+                        observe_missing_global(bias, res, table_bytes.is_some(), watch);
+                        RangeOutcome::Tainted { pass: resolved }
+                    };
+                    branch(watch, R::GlobalPointer, GLOBAL_POINTER, resolved, outcome, Some(addr));
+                }
+                (addr, bias)
+            }
+            Ok((Addr::Gpu(chain), bias)) => {
+                exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Device.passes(), Some(chain.base));
+                if watch.enabled() {
+                    observe_missing_global(bias, res, table_bytes.is_some(), watch);
+                }
+                return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base));
+            }
+            Err(why) => {
+                exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Unavailable.passes(), why.addr);
+                if watch.enabled() && matches!(why.verdict, super::compute::refusal::DESC_GPU_WRITTEN_LOAD
+                    | super::compute::refusal::UNRUN_WRITER_READ | super::compute::refusal::DESC_NOT_PROVEN
+                    | super::issue::seam::hole::ARENA_GAP)
+                {
+                    let bias = match res.dwords.as_slice() {
+                        [Prov::PtrLo(lo, bias), Prov::PtrHi(hi, other)] if lo == hi && bias == other => *bias,
+                        _ => 0, // GuestReader::pair_addr uses zero bias for its other forms.
+                    };
+                    observe_missing_global(bias, res, table_bytes.is_some(), watch);
+                }
+                return Err(why);
+            }
         };
-        let base = addr.checked_add(u64::from(bias)).filter(|&base| guest_base_fits(base));
-        watch.exact(R::GlobalBias, base.is_some(), Some(u64::from(bias)));
+        let base = biased_address(addr, bias);
+        exact(watch, R::GlobalBias, GLOBAL_BIAS, base.is_some(), Some(addr));
         let base = base.ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
-        let align = res.scalar || table_bytes.is_some();
-        watch.route(R::GlobalAligned, align, "scalar_or_table");
+        let align = route(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, align_global(res.scalar, table_bytes.is_some()));
         let base = if align { base & !3 } else { base };
-        watch.route(R::GlobalTable, table_bytes.is_some(), "folded_table_span");
+        route(watch, R::GlobalTable, "folded_table_span", table_bytes.is_some());
         if let Some(bytes) = table_bytes {
             return Ok((base, bytes));
         }
         let proof = super::compute::global_extent(res);
         let untouched = before == guest.lax.map(|l| l.borrow().len());
-        watch.exact(R::GlobalProof, untouched, Some(base));
-        let declared = if untouched {
-            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| {
-                let remaining = view.remaining(base);
-                watch.exact(R::TargetRemaining, remaining.is_some(), remaining);
-                remaining
-            })
+        let declared = if exact(watch, R::GlobalProof, "pointer_read_without_substitution", untouched, Some(base)) {
+            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining_with(base, watch))
         } else {
             None
         };
-        let exceeds = proof.zip(declared).is_some_and(|(reach, len)| reach > len);
-        watch.exact(R::GlobalExtent, !exceeds, proof);
-        if exceeds {
+        if !exact(watch, R::GlobalExtent, GLOBAL_EXTENT, global_extent_fits(proof, declared), proof) {
             return Err(Why::at("buffer_access_outside_binding", base));
         }
         Ok((base, proof.or(declared)))
+    }
+}
+
+pub(in crate::gpu::native_frame) const GLOBAL_POINTER: &str = "resolved_guest_pointer";
+const GLOBAL_BIAS: &str = "biased_guest_address_fits";
+const GLOBAL_ALIGNMENT: &str = "scalar_or_table";
+const GLOBAL_EXTENT: &str = "proved_reach_fits_declaration";
+
+fn biased_address(addr: u64, bias: u32) -> Option<u64> {
+    addr.checked_add(u64::from(bias)).filter(|&base| guest_base_fits(base))
+}
+
+fn align_global(scalar: bool, table: bool) -> bool { scalar || table }
+
+fn global_extent_fits(reach: Option<u64>, declared: Option<u64>) -> bool {
+    reach.zip(declared).is_none_or(|(reach, len)| reach <= len)
+}
+
+#[derive(Clone, Copy)]
+enum GlobalResolution { Known, Device, Unavailable }
+
+impl GlobalResolution {
+    fn passes(self) -> bool { matches!(self, Self::Known) }
+}
+
+fn observe_missing_global(bias: u32, res: &Resource, table: bool, watch: impl Watch) {
+    // These are the result classes of the ordered reader, independent of
+    // the bit patterns in unresolved pointer words. The actual fail edge
+    // above still returns its original refusal.
+    finite_partition(watch, R::GlobalPointer, GLOBAL_POINTER,
+        [GlobalResolution::Known, GlobalResolution::Device, GlobalResolution::Unavailable].map(GlobalResolution::passes),
+        "ordered_guest_resolution_returns_a_known_address_or_it_returns_a_deferred_chain_or_a_refusal");
+    watch.under_proof("device_pointer_resolves_to_guest_address", || {
+        let bases = prefix(GUEST_END - 1, Some(GUEST_END - 1 - u64::from(bias)),
+            |addr| biased_address(addr, bias).is_some());
+        partition(watch, R::GlobalBias, GLOBAL_BIAS, bases,
+            "fixed_bias_moves_every_resolved_address_monotonically_toward_the_48_bit_limit");
+        finite_partition(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, [align_global(res.scalar, table)],
+            "the_fixed_scalar_and_table_selectors_choose_alignment_independently_of_the_missing_address_after_bias_fits");
+        if !table {
+            observe_target_search(watch);
+            watch.under_proof("pointer_is_unsubstituted_and_target_lookup_has_completed", || {
+                let reach = super::compute::global_extent(res);
+                if let Some(at) = reach.filter(|&at| at > 1) {
+                    relation_partition(watch, R::GlobalExtent, GLOBAL_EXTENT,
+                        global_extent_fits(reach, None) && global_extent_fits(reach, Some(at))
+                            && !global_extent_fits(reach, Some(at - 1)),
+                        "no independent declaration or a positive remaining length in a checked guest declaration",
+                        "declaration absent or remaining length >= the fixed shader reach",
+                        "selection_proves_a_positive_remaining_length_and_fixed_finite_reach_cuts_that_domain_once");
+                } else {
+                    finite_partition(watch, R::GlobalExtent, GLOBAL_EXTENT, [global_extent_fits(reach, Some(1))],
+                        "no_finite_reach_or_reach_at_most_one_byte_fits_every_positive_remaining_length_or_absent_declaration");
+                }
+            });
+        }
+    });
+}
+
+const BACKING_EMPTY: &str = "empty_table";
+const BACKING_WIDTH: &str = "bounded_fold_width";
+const BACKING_ORIGIN: &str = "origin_does_not_underflow";
+const BACKING_MEMBERSHIP: &str = "origin_in_view";
+const BACKING_TABLE_FITS: &str = "table_end_fits";
+const BACKING_REACH_FITS: &str = "sibling_reach_fits";
+pub(in crate::gpu::native_frame) const BACKING_REACH: &str = "bounded_siblings";
+
+fn empty_backing(entries: u64) -> bool { entries == 0 }
+
+fn backing_end(entries: u64, bias: u32) -> u64 {
+    entries.saturating_mul(32).saturating_add(u64::from(bias))
+}
+
+fn bounded_backing(end: u64) -> Option<u32> { u32::try_from(end).ok() }
+
+fn backing_origin(base: u64, bias: u64) -> Option<u64> { base.checked_sub(bias) }
+
+fn reach_fits(bytes: u64, declared: Option<u64>) -> bool { declared.is_none_or(|len| bytes <= len) }
+
+/// The table source was missing. Evaluate the downstream range domains
+/// conditional on the real source and declaration guards succeeding.
+pub(super) fn observe_missing_backing(watch: impl Watch) {
+    if !watch.enabled() { return; }
+    finite_partition(watch, R::BackingEmpty, BACKING_EMPTY, [0, 1].map(empty_backing),
+        "the_fold_distinguishes_only_zero_entries_from_positive_entries");
+    watch.under_proof("nonempty_table_contributes_to_sibling_backing", || {
+        let max_entries = u64::from(u32::MAX) / 32;
+        relation_partition(watch, R::BackingByteWidth, BACKING_WIDTH,
+            bounded_backing(backing_end(max_entries, 31)).is_some()
+                && bounded_backing(backing_end(max_entries, 32)).is_none()
+                && bounded_backing(backing_end(u64::MAX, 0)).is_none(),
+            "positive entry count and u32 bias accepted by the source route, including the unbounded fold input",
+            "entries <= (u32::MAX - bias) / 32",
+            "scaled_entry_count_is_monotone_and_any_saturated_end_exceeds_u32_width");
+    });
+    watch.under_proof("table_source_supplies_an_independent_declaration", || {
+        relation_partition(watch, R::BackingOrigin, BACKING_ORIGIN,
+            backing_origin(32, 32).is_some() && backing_origin(31, 32).is_none(),
+            "table base and bias admitted by the source",
+            "base >= bias",
+            "checked_sub_is_defined_exactly_when_the_subtrahend_does_not_exceed_the_base");
+        watch.under_proof("table_origin_subtraction_succeeds_and_declaration_is_checked", || {
+            let first = GuestRange { base: 1, len: 1 };
+            let agrees = [0, 1, 2, 3].map(|origin| declared_remaining(first, origin).is_some())
+                == [false, true, true, false];
+            for (rule, id) in [(R::TargetRemaining, TARGET_REMAINING), (R::BackingMembership, BACKING_MEMBERSHIP)] {
+                relation_partition(watch, rule, id, agrees,
+                    "nonnegative origin with a checked declaration",
+                    "declaration.base <= origin <= declaration.end",
+                    "the_lower_subtraction_excludes_earlier_origins_and_the_upper_subtraction_excludes_only_origins_past_the_end");
+            }
+        });
+    });
+    for (rule, id, premise) in [
+        (R::BackingTableFits, BACKING_TABLE_FITS, "backing_exists_and_declarations_do_not_conflict"),
+        (R::BackingReachFits, BACKING_REACH_FITS, "backing_exists_declarations_do_not_conflict_table_fits_and_sibling_reach_is_finite"),
+    ] {
+        watch.under_proof(premise, || {
+            relation_partition(watch, rule, id,
+                reach_fits(u64::MAX, None) && reach_fits(1, Some(1)) && !reach_fits(2, Some(1)),
+                "folded extent and optional checked declaration length after preceding fold guards",
+                "no declaration or extent <= declaration length",
+                "without_a_declaration_the_check_is_uniform_and_with_one_the_unsigned_comparison_has_one_cut");
+        });
     }
 }
 
@@ -320,22 +819,24 @@ impl TableBackings {
     }
 
     pub(super) fn include_with(&mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch) {
-        let empty = entries == 0;
-        watch.route(R::BackingEmpty, empty, "empty_table");
-        if empty {
+        if route(watch, R::BackingEmpty, BACKING_EMPTY, empty_backing(entries)) {
             return;
         }
         let view = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-        let end = entries.saturating_mul(32).saturating_add(u64::from(bias));
+        let end = backing_end(entries, bias);
         view.table_end = view.table_end.max(end);
-        let bytes = u32::try_from(end).ok();
-        watch.route(R::BackingByteWidth, bytes.is_some(), "bounded_fold_width");
+        let bytes = bounded_backing(end);
         view.reach = match (view.reach, bytes) {
-            (BackingReach::Unknown, _) | (_, None) => BackingReach::Unknown,
-            (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
-            (_, Some(end)) => BackingReach::End(end),
+            (BackingReach::Unknown, _) => BackingReach::Unknown,
+            (reach, bytes) => {
+                route(watch, R::BackingByteWidth, BACKING_WIDTH, bytes.is_some());
+                match (reach, bytes) {
+                    (_, None) => BackingReach::Unknown,
+                    (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
+                    (_, Some(end)) => BackingReach::End(end),
+                }
+            }
         };
-        watch.route(R::BackingReach, !matches!(view.reach, BackingReach::Unknown), "bounded_siblings");
     }
 
     pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer) {
@@ -343,16 +844,15 @@ impl TableBackings {
     }
 
     pub(super) fn declare_with(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer, watch: impl Watch) {
-        let origin = base.checked_sub(table_bias);
-        watch.route(R::BackingOrigin, origin.is_some(), "origin_does_not_underflow");
+        let origin = backing_origin(base, table_bias);
+        route(watch, R::BackingOrigin, BACKING_ORIGIN, origin.is_some());
         let Some(origin) = origin else { return };
-        let remaining = view.remaining(origin);
-        watch.route(R::BackingMembership, remaining.is_some(), "origin_in_view");
+        let remaining = view.remaining_with(origin, watch);
+        route(watch, R::BackingMembership, BACKING_MEMBERSHIP, remaining.is_some());
         if let Some(remaining) = remaining {
             let backing = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
             let same = backing.declared.is_none_or(|prior| prior == (view, remaining));
-            watch.exact(R::BackingDeclare, same, Some(remaining));
-            if !same {
+            if !exact(watch, R::BackingDeclare, "declarations_match", same, Some(remaining)) {
                 backing.conflicting = true;
             }
             backing.declared = Some((view, remaining));
@@ -366,8 +866,33 @@ impl TableBackings {
 
     pub(super) fn bytes_with(&self, resource: usize, watch: impl Watch) -> Result<Option<Option<u64>>, &'static str> {
         let view = self.views.get(resource).copied().flatten();
-        watch.route(R::BackingPresent, view.is_some(), "table_sibling_backing");
+        route(watch, R::BackingPresent, "table_sibling_backing", view.is_some());
         let Some(view) = view else { return Ok(None) };
+        if !exact(watch, R::BackingConflict, "no_conflicting_declaration", !view.conflicting, Some(resource as u64)) {
+            return Err("buffer_binding_ambiguous");
+        }
+        let fits = |bytes| reach_fits(bytes, view.declared.map(|(_, len)| len));
+        if !exact(watch, R::BackingTableFits, BACKING_TABLE_FITS, fits(view.table_end), Some(view.table_end)) {
+            return Err("buffer_access_outside_binding");
+        }
+        let bytes = match view.reach {
+            BackingReach::Empty => {
+                route(watch, R::BackingReach, BACKING_REACH, true);
+                Some(0)
+            }
+            BackingReach::End(bytes) => {
+                route(watch, R::BackingReach, BACKING_REACH, true);
+                let bytes = u64::from(bytes);
+                if !exact(watch, R::BackingReachFits, BACKING_REACH_FITS, fits(bytes), Some(bytes)) {
+                    return Err("buffer_access_outside_binding");
+                }
+                Some(bytes)
+            }
+            BackingReach::Unknown => {
+                route(watch, R::BackingReach, BACKING_REACH, false);
+                view.declared.map(|(_, len)| len)
+            }
+        };
         if watch.enabled() {
             let route = match (view.reach, view.declared) {
                 (BackingReach::Empty, _) => "empty_sibling_reach",
@@ -375,178 +900,207 @@ impl TableBackings {
                 (BackingReach::Unknown, Some(_)) => "independent_declaration_extent",
                 (BackingReach::Unknown, None) => "no_proved_backing_extent",
             };
-            watch.route(R::BackingExtent, !matches!((view.reach, view.declared), (BackingReach::Unknown, None)), route);
+            let taken = bytes.is_some();
+            branch(watch, R::BackingExtent, "backing_extent_proved", taken, RangeOutcome::Selector { taken, route }, None);
         }
-        let table_fits = || view.declared.is_none_or(|(_, len)| view.table_end <= len);
-        let reach_fits = |bytes| view.declared.is_none_or(|(_, len)| bytes <= len);
-        if watch.enabled() {
-            watch.exact(R::BackingConflict, !view.conflicting, Some(resource as u64));
-            if view.conflicting {
-                // This candidate has concrete endpoints. Testing it does not
-                // choose this declaration or discard the competing view.
-                watch.assumed(R::BackingTableFits, 0, table_fits(), "current_declaration_is_the_selected_backing_view",
-                    Some(view.table_end), None);
-                if let BackingReach::End(bytes) = view.reach {
-                    watch.assumed(R::BackingReachFits, 0, reach_fits(u64::from(bytes)),
-                        "current_declaration_is_the_selected_backing_view", Some(u64::from(bytes)), None);
-                }
-            } else {
-                watch.exact(R::BackingTableFits, table_fits(), Some(view.table_end));
-                if let BackingReach::End(bytes) = view.reach {
-                    watch.exact(R::BackingReachFits, reach_fits(u64::from(bytes)), Some(u64::from(bytes)));
-                } else {
-                    watch.record(R::BackingReachFits, 0, RangeOutcome::NotApplicable("no_finite_sibling_reach"), None, None);
-                }
-            }
-        }
-        if view.conflicting {
-            return Err("buffer_binding_ambiguous");
-        }
-        if !table_fits() {
-            return Err("buffer_access_outside_binding");
-        }
-        let bytes = match view.reach {
-            BackingReach::Empty => Some(0),
-            BackingReach::End(bytes) => {
-                let bytes = u64::from(bytes);
-                if !reach_fits(bytes) {
-                    return Err("buffer_access_outside_binding");
-                }
-                Some(bytes)
-            }
-            BackingReach::Unknown => view.declared.map(|(_, len)| len),
-        };
         Ok(Some(bytes))
     }
 }
 
-pub(super) fn require_bytes(size: Option<u64>, kind: rdna::analysis::ResKind) -> Result<u64, &'static str> {
-    size.ok_or(match kind {
-        rdna::analysis::ResKind::Global => refusal::BUFFER_UNBOUNDED_GLOBAL,
+pub(super) fn require_bytes(size: Option<u64>, kind: ResKind) -> Result<u64, &'static str> {
+    require_bytes_with(size, kind, ())
+}
+
+pub(super) fn require_bytes_with(size: Option<u64>, kind: ResKind, watch: impl Watch) -> Result<u64, &'static str> {
+    let result = size.ok_or(match kind {
+        ResKind::Global => refusal::BUFFER_UNBOUNDED_GLOBAL,
         _ => refusal::BUFFER_UNBOUNDED,
+    });
+    exact(watch, R::RequiredBytes, "finite_byte_span_required", result.is_ok(), size);
+    result
+}
+
+pub(super) const STORAGE_SUM: &str = "storage_prefix_sum_fits_u64";
+pub(super) const STORAGE_BIAS: &str = "storage_prefix_fits_shader_width";
+pub(super) const STORAGE_POSITIVE: &str = "storage_range_is_positive";
+pub(super) const STORAGE_LIMIT: &str = "storage_range_fits_device_limit";
+pub(super) const STORAGE_END: &str = "storage_end_fits_u64";
+
+fn storage_prefix(offset: u64, align: u64) -> (u64, u64) {
+    let aligned = offset & !(align - 1);
+    (aligned, offset - aligned)
+}
+
+fn storage_sum(bias: u64, len: u64) -> Option<u64> { bias.checked_add(len) }
+fn storage_bias(bias: u64) -> Result<u32, std::num::TryFromIntError> { u32::try_from(bias) }
+fn storage_positive(range: u64) -> bool { range != 0 }
+fn storage_limit(range: u64, max: u64) -> bool { range <= max }
+fn storage_end(offset: u64, len: u64) -> bool { offset.checked_add(len).is_some() }
+
+/// Rebase the end check by the aligned part of the offset. If q is the
+/// aligned offset, b the bias and s = b + len, offset + len is q + s.
+/// Every q (0, align, ..., last_aligned) admits the same interval of s:
+/// fixed len leaves b in 0..=min(align-1, u32::MAX, max-len), with s=0
+/// removed. With unknown len, b=0 realizes every s in 1..=max.
+fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOutcome> {
+    let (last_aligned, largest_bias) = storage_prefix(u64::MAX, align);
+    let smallest_sum = len.unwrap_or(0).max(1);
+    let largest_sum = match len {
+        Some(len) => len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?),
+        None => max,
+    };
+    if smallest_sum > largest_sum {
+        return None;
+    }
+    let passes = |aligned, sum| match len {
+        Some(len) => storage_end(aligned + (sum - len), len),
+        None => storage_end(aligned, sum),
+    };
+    // For each q, the surviving sums are contiguous. Intersect the sum
+    // threshold with that interval and test both endpoints of each class.
+    let cuts = [0, last_aligned].map(|aligned| {
+        prefix(largest_sum - smallest_sum, (u64::MAX - aligned).checked_sub(smallest_sum),
+            |delta| passes(aligned, smallest_sum + delta))
+    });
+    Some(if cuts.iter().any(|cut| matches!(cut, RangeOutcome::Unresolved(_))) {
+        RangeOutcome::Unresolved("storage_end_partition_disagrees_with_native_predicate")
+    } else if passes(last_aligned, largest_sum) {
+        RangeOutcome::Finite { encodings: 1, pass_bits: 1 }
+    } else {
+        // q=0 passes for every surviving sum. The final block contains a
+        // failing class if its largest sum exceeds MAX - last_aligned.
+        RangeOutcome::Relation {
+            domain: "q any aligned offset; s in max(1,len)..=len+min(align-1,u32::MAX,max-len) for fixed len<=max, or 1..=max for unknown len",
+            passes_if: "s <= u64::MAX - q, with q = offset - bias and s = bias + len",
+        }
     })
 }
 
-pub(super) fn observe_required_bytes(size: Option<u64>, kind: ResKind, watch: impl Watch) {
-    if watch.enabled() {
-        watch.result(R::RequiredBytes, &require_bytes(size, kind));
+/// No placed buffer was available. Work in the numeric predicate's input
+/// domain only, conditional on placement. The offered alignment is a power
+/// of two (VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment), so its
+/// low bits give every bias exactly once per alignment block.
+pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, watch: impl Watch) {
+    if !watch.enabled() { return; }
+    use RangeOutcome as O;
+    let largest_bias = storage_prefix(u64::MAX, align).1;
+    let sums = match len {
+        Some(len) => prefix(largest_bias, Some(u64::MAX - len), |bias| storage_sum_fits(bias, len)),
+        None => sum_partition(largest_bias, "alignment bias and len in u64", storage_sum_fits),
+    };
+    partition(watch, R::StorageSum, STORAGE_SUM, sums, "checked_add_is_defined_exactly_through_max_minus_the_other_addend");
+
+    let bias_after_sum = largest_bias.min(u64::MAX - len.unwrap_or(0));
+    watch.under_proof("prefix_sum_exists", || {
+        let widths = prefix(bias_after_sum, Some(u32::MAX.into()), |bias| storage_bias(bias).is_ok());
+        partition(watch, R::StorageBias, STORAGE_BIAS, widths,
+            "power_of_two_alignment_yields_every_residue_and_fitting_sum_clips_the_prefix");
+    });
+    watch.under_proof("prefix_sum_exists_and_prefix_fits_shader_width", || {
+        // The earlier sum emits a u64. Length plus bias can be zero
+        // exactly when both are zero; every positive sum is uniform here.
+        let zero_possible = len.is_none_or(|len| len == 0);
+        let largest_bias = bias_after_sum.min(u64::from(u32::MAX));
+        let lo = len.unwrap_or(0);
+        let hi = len.map_or(u64::MAX, |len| len.saturating_add(largest_bias));
+        let positive = if !zero_possible || hi == 0 {
+            O::Finite { encodings: 1, pass_bits: u64::from(storage_positive(hi)) }
+        } else {
+            O::Finite { encodings: 2, pass_bits: u64::from(storage_positive(0)) | u64::from(storage_positive(1)) << 1 }
+        };
+        partition(watch, R::StoragePositive, STORAGE_POSITIVE, positive,
+            "every_representable_prefix_sum_is_zero_or_positive");
+        if hi != 0 {
+            watch.under_proof("prefix_sum_is_positive", || {
+                // Reachable sums form one closed interval: when len is
+                // fixed, the permitted biases start at zero and increment
+                // by one. When len is unknown, bias zero reaches all sums.
+                let lo = lo.max(1);
+                let ranges = prefix(hi - lo, max.checked_sub(lo), |delta| storage_limit(lo + delta, max));
+                partition(watch, R::StorageLimit, STORAGE_LIMIT, ranges,
+                    "positive_prefix_sums_are_contiguous_and_bounded_by_the_offered_limit_after_rebasing_to_the_minimum");
+            });
+        }
+    });
+    if let Some(ends) = guarded_storage_end(len, align, max) {
+        watch.under_proof("prefix_sum_exists_and_prefix_fits_shader_width_and_range_is_positive_and_within_limit", || {
+            partition(watch, R::StorageEnd, STORAGE_END, ends,
+                "each_aligned_block_admits_the_same_contiguous_guarded_sums_and_end_is_checked_add_of_aligned_offset_and_sum");
+        });
     }
 }
 
-/// When the logical length or placement is missing, quantify the numeric
-/// tests behind a storage-buffer binding without visiting invented addresses.
-pub(super) fn observe_unplaced_storage(align: u64, max: u64, watch: impl Watch) {
-    use RangeOutcome as O;
-    // The same aligned prefix storage_window computes. Vulkan guarantees a
-    // power-of-two alignment. Every bias 0..align-1 occurs in the offset
-    // domain, but bias and offset are coupled at the final overflow check.
-    watch.record(R::StorageBias, 0, O::UnsignedWindow { lo: 0, hi: u32::MAX.into(), max: align - 1 }, None, None);
-    for (rule, passes_if, operand) in [
-        (R::StorageSum, "len <= u64::MAX - (offset % alignment)", align),
-        (R::StoragePositive, "len != 0 or offset % alignment != 0", align),
-        (R::StorageLimit, "len + (offset % alignment) <= maxStorageBufferRange", max),
-        (R::StorageEnd, "len <= u64::MAX - offset", 0),
-    ] {
-        watch.record(rule, 0, O::Relation {
-            domain: "offset and len in u64; storage alignment and range limit from fixed device report",
-            passes_if,
-        }, Some(operand), None);
+fn sum_partition(bound: u64, domain: &'static str, fits: impl Fn(u64, u64) -> bool) -> RangeOutcome {
+    if bound == 0 {
+        return RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(fits(0, u64::MAX)) };
+    }
+    // For any first addend, the addition is monotone in the second.
+    // These edge classes verify the two extreme cuts of that relation.
+    let extremes = [0, bound].map(|first| prefix(u64::MAX, Some(u64::MAX - first), |second| fits(first, second)));
+    if extremes.iter().all(|end| matches!(end, RangeOutcome::UnsignedWindow { .. })) {
+        RangeOutcome::Relation { domain, passes_if: "len <= u64::MAX minus the first addend" }
+    } else {
+        RangeOutcome::Unresolved("storage_sum_partition_disagrees_with_native_predicate")
     }
 }
+
+fn storage_sum_fits(bias: u64, len: u64) -> bool { storage_sum(bias, len).is_some() }
 
 /// Vulkan VUID-VkDescriptorBufferInfo-offset-00340 and range-00342: the
-/// range must fit within the buffer after offset. 00341 requires a positive
+/// range is at most "the size of buffer minus offset". 00341 requires a positive
 /// range. The shader's logical length stays separate from the aligned prefix.
-/// VUID-VkWriteDescriptorSet-descriptorType-00333 adds maxStorageBufferRange.
+/// VUID-VkWriteDescriptorSet-descriptorType-00328 requires "a multiple of"
+/// the offered alignment. The engine uses the maxStorageBufferRange bound
+/// from VUID-VkWriteDescriptorSet-descriptorType-00333 for this route.
+#[cfg(test)]
 pub(super) fn storage_window(offset: u64, len: u64, align: u64, max: u64) -> Result<(u64, u64, u32), &'static str> {
     storage_window_with(offset, len, align, max, ())
 }
 
 pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) -> Result<(u64, u64, u32), &'static str> {
-    let aligned = offset & !(align - 1);
-    let bias = offset - aligned;
-    let range = bias.checked_add(len);
-    let narrow_bias = u32::try_from(bias);
-    if watch.enabled() {
-        // VkDescriptorBufferInfo: "range must be greater than 0" (00341).
-        // VkWriteDescriptorSet: "range member ... must be less than or equal
-        // to maxStorageBufferRange" (00333). The aligned prefix is included.
-        watch.exact(R::StorageSum, range.is_some(), Some(bias));
-        watch.exact(R::StorageBias, narrow_bias.is_ok(), Some(bias));
-        if let Some(range) = range {
-            watch.exact(R::StoragePositive, range != 0, Some(range));
-            watch.exact(R::StorageLimit, range <= max, Some(max));
-        } else {
-            // On overflow the mathematical sum is positive and above any
-            // VkDeviceSize limit. Its conversion failure remains the first
-            // refusal and no descriptor is constructed.
-            watch.exact(R::StoragePositive, true, None);
-            watch.exact(R::StorageLimit, false, Some(max));
-        }
-        watch.exact(R::StorageEnd, offset.checked_add(len).is_some(), Some(offset));
-    }
-    let range = range.ok_or("buffer_over_device_range")?;
-    let bias = narrow_bias.map_err(|_| "buffer_over_device_range")?;
-    if range == 0 || range > max || offset.checked_add(len).is_none() {
-        return Err("buffer_over_device_range");
+    const OVER: &str = "buffer_over_device_range";
+    let (aligned, bias) = storage_prefix(offset, align);
+    let range = storage_sum(bias, len);
+    exact(watch, R::StorageSum, STORAGE_SUM, range.is_some(), Some(bias));
+    let range = range.ok_or(OVER)?;
+    let bias = storage_bias(bias);
+    exact(watch, R::StorageBias, STORAGE_BIAS, bias.is_ok(), Some(offset - aligned));
+    let bias = bias.map_err(|_| OVER)?;
+    if !exact(watch, R::StoragePositive, STORAGE_POSITIVE, storage_positive(range), Some(range))
+        || !exact(watch, R::StorageLimit, STORAGE_LIMIT, storage_limit(range, max), Some(max))
+        || !exact(watch, R::StorageEnd, STORAGE_END, storage_end(offset, len), Some(offset)) {
+        return Err(OVER);
     }
     Ok((aligned, range, bias))
 }
 
+/// Diagnose the window behind an earlier placement guard. The hypothetical
+/// window cannot be returned to the binding, so its checks are probes.
 #[cfg(test)]
-pub(super) fn witness_checks(watch: impl Watch) {
-    use super::issue::{allwhy::what_if::wifrange::witnesses::{Memory, WORDS}, arena::RangeSet};
-    let consts = |base, size, control| [Prov::Const(base), Prov::Const(0), Prov::Const(size), Prov::Const(control)];
-    let source = consts(WORDS as u32, 64, 3 << 28);
-    let ptr = Ptr::Buffer(Box::new(source.clone()), 0);
-    let p = vec![Prov::PtrLo(ptr.clone(), 0), Prov::PtrHi(ptr, 0)];
-    let buffer = |dwords, scalar| Resource { kind: ResKind::Buffer, dwords, scalar, read: true, written: false,
-        formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0,
-        proven_voffset: 0, proven_soffset: 0 };
-    let malformed = buffer(vec![Prov::Const(0)], true);
-    let first = buffer(source.to_vec(), true);
-    let bad_bits = buffer(consts(0x4000, 32, 1 << 31).to_vec(), false);
-    let contained = buffer(consts(0x3000, 256, 3 << 28).to_vec(), false);
-    let empty = buffer(consts(0x3000, 0, 3 << 28).to_vec(), false);
-    let short = buffer(consts(0x3020, 8, 3 << 28).to_vec(), false);
-    let other = buffer(vec![Prov::Unknown; 4], true);
-    let global = Resource { kind: ResKind::Global, proven_extent: Some(15), dwords: p.clone(), ..first.clone() };
-    let plan = Plan { resources: vec![malformed, first, empty, contained.clone(), contained,
-        short, bad_bits, other, global], table_siblings: vec![(8, BackingReach::End(31))], ..Default::default() };
-    let mut memory = Memory::new();
-    memory.put(WORDS, &[0x3000, 0]);
-    let stale = RangeSet::default();
-    let guest = GuestReader::<true, _> { arena: &memory, stale: &stale, unrun: None, blanket: false,
-        log: None, sub: None, lax: None, watch };
-    let recorded = RecordedBindings::new(&plan);
-    assert_eq!(recorded.global_range(&guest, &plan.resources[8], &[], 0, None).unwrap(), (0x3000, Some(15)));
-    assert_eq!(recorded.global_range(&guest, &plan.resources[8], &[], 0, Some(Some(0))).unwrap(), (0, Some(0)));
-    assert_eq!(recorded.global_range(&guest, &plan.resources[8], &[], 0, Some(Some(17))).unwrap(), (0x3000, Some(17)));
-    for base in [0x3022, 0x3030, 0x3100, WORDS, WORDS + 64] {
-        let _ = recorded.target(&guest, &p, &[], 0, base);
-    }
-    let _ = recorded.pointer(&guest, &[Prov::User(0), Prov::User(1)], &[1, 0], 0);
-    let _ = recorded.global_range(&guest, &plan.resources[8], &[], 0, Some(None));
-
-    let mut backing = TableBackings::new(&plan);
-    backing.include_with(8, 0, 0, watch);
-    assert_eq!(backing.bytes_with(0, watch), Ok(None));
-    assert_eq!(backing.bytes_with(8, watch), Ok(Some(Some(31))));
-    backing.include_with(8, 0, 1, watch);
-    let view = |slot, len| RecordedBuffer { slot, range: GuestRange { base: 0x3000, len } };
-    backing.declare_with(8, 0x3010, 0x3011, view(3, 64), watch);
-    backing.declare_with(8, 0x3010, 0x11, view(3, 64), watch);
-    backing.declare_with(8, 0x3000, 0, view(3, 64), watch);
-    backing.declare_with(8, 0x3000, 0, view(3, 64), watch);
-    assert_eq!(backing.bytes_with(8, watch), Ok(Some(Some(32))));
-    backing.declare_with(8, 0x3000, 0, view(4, 16), watch);
-    assert_eq!(backing.bytes_with(8, watch), Err("buffer_binding_ambiguous"));
-
-    let mut backup = TableBackings::new(&plan);
-    backup.include_with(8, 1, u64::MAX, watch);
-    assert_eq!(backup.bytes_with(8, watch), Ok(Some(None)));
+pub(super) fn probe_storage_window(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) {
+    let _ = storage_window_with(offset, len, align, max, Probe(watch));
 }
 
+#[derive(Clone, Copy)]
+#[cfg(test)]
+struct Probe<W>(W);
+
+#[cfg(test)]
+impl<W: Watch> Watch for Probe<W> {
+    const ENABLED: bool = W::ENABLED;
+
+    fn record(self, rule: R, part: u8, outcome: RangeOutcome, value: Option<u64>, reason: Option<&'static str>) {
+        self.0.record(rule, part, outcome, value, reason);
+    }
+
+    fn record_predicate(self, rule: R, part: u8, outcome: RangeOutcome, value: Option<u64>, reason: Option<&'static str>, predicate: PredicateVisit) {
+        let predicate = match predicate {
+            PredicateVisit::Branch { id, edge } => PredicateVisit::Probe { id, edge },
+            other => other,
+        };
+        self.0.record_predicate(rule, part, outcome, value, reason, predicate);
+    }
+}
 
 #[cfg(test)]
 mod tests {

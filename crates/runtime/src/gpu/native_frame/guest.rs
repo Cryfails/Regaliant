@@ -18,15 +18,15 @@ pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
 }
 
 pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result<GuestRange, Why> {
-    let swizzled = || super::fmtbuf::swizzled(v);
+    scalar_vsharp_range_deciding(v, watch, |_| {})
+}
+
+pub(super) fn scalar_vsharp_range_deciding<W: Watch>(v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool)) -> Result<GuestRange, Why> {
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
-        let range = super::ranges::scalar_span(v);
-        super::ranges::observe_scalar_span(v.raw.map(Some), watch);
-        super::ranges::observe_guest_range(Some(range.base), Some(range.len), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    let linear = !swizzled();
+    let linear = super::ranges::descriptor_linear(v);
     if W::ENABLED {
         watch.under_predicate("guest.rs::scalar_vsharp_range", || {
             watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
@@ -40,10 +40,12 @@ pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result
         });
     }
     if !linear {
+        on_linearity(false);
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
-    let range = super::ranges::scalar_span(v);
-    super::ranges::guest_range(range.base, range.len).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, range.base))
+    on_linearity(true);
+    super::ranges::checked_scalar_span(v, watch)
+        .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, v.base & !3))
 }
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -657,17 +659,21 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
         let descriptor = self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || {
-            self.read_binding_vsharp(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"))
+            self.read_binding_vsharp(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"), |known| super::ranges::observe_scalar_span(known, self.watch))
         });
         scalar_vsharp_range_with(&descriptor?, self.watch)
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
-        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None))
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None, |_| {}))
+    }
+
+    pub(super) fn binding_vsharp_with(&self, words: &[Prov; 4], user: &[u32], code_base: u64, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None, missing))
     }
 
     #[inline]
-    fn read_binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64, caller: Option<&'static str>) -> Result<Vsharp, Why> {
+    fn read_binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64, caller: Option<&'static str>, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         let mut known = [None; 4];
@@ -703,7 +709,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         }
         if let Some(why) = first {
             if W::ENABLED {
-                super::ranges::observe_scalar_span(known, self.watch);
+                missing(known);
             }
             return Err(why);
         }

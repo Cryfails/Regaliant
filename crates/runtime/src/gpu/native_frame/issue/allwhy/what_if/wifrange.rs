@@ -1,7 +1,7 @@
 //! Command-time observations of guest ranges and resource descriptors.
 
 use super::{At, Blocker, GuestRange, NativePredicate, Outcome, Rule, Scope, Unrun};
-use crate::gpu::native_frame::issue::seam::BookRef;
+use crate::gpu::native_frame::{issue::seam::BookRef, ranges::NativeRangeVisit};
 use std::cell::{Cell, RefCell};
 
 pub(in crate::gpu::native_frame) mod selection;
@@ -9,6 +9,9 @@ pub(in crate::gpu::native_frame) mod table_probe;
 
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod witnesses;
+#[cfg(test)]
+#[path = "wifrange/witness_ranges.rs"]
+mod witness_ranges;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
@@ -139,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn wifrange_length_and_storage_checks_match_native_at_edges_and_after_an_early_failure() {
+    fn wifrange_length_and_storage_checks_match_native_at_edges_and_short_circuit() {
         use ranges::GUEST_END;
         let mut scope = Scope::default();
         ranges::observe_guest_range(Some(GUEST_END - 47), None, &Capture::new(at(), &mut scope, 0));
@@ -153,7 +156,8 @@ mod tests {
             let watched = ranges::storage_window_with(17, len, 16, 16, &Capture::new(at(), &mut scope, 0));
             assert_eq!(watched, ranges::storage_window(17, len, 16, 16));
             assert_eq!(watched.is_ok(), len <= 15);
-            assert_eq!(observed(&scope, RangeRule::StorageEnd), Outcome::Exact(len != u64::MAX));
+            let end = scope.checks[&at()].iter().find(|check| check.rule == Rule::Range(RangeRule::StorageEnd));
+            assert_eq!(end.map(|check| check.outcome), (len <= 15).then_some(Outcome::Exact(true)));
         }
     }
 
@@ -480,6 +484,35 @@ rules! {
     SamplerLod => ("descriptor.ssharp.lod_range", "rres_sampler_bits_unmapped", SSHARP),
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum PredicateEdge {
+    Pass,
+    Fail,
+}
+
+impl PredicateEdge {
+    pub(crate) fn of(pass: bool) -> Self {
+        if pass { Self::Pass } else { Self::Fail }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PredicateVisit {
+    Branch { id: &'static str, edge: PredicateEdge },
+    /// The storage descriptor preparation took the window or its refusal.
+    StorageBinding { id: &'static str, edge: PredicateEdge },
+    /// A check evaluated for diagnostics with no effect on the native decision.
+    Probe { id: &'static str, edge: PredicateEdge },
+    Partition { id: &'static str, proof: &'static str },
+}
+
 pub(crate) trait Watch: Copy {
     const ENABLED: bool;
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>);
@@ -491,8 +524,21 @@ pub(crate) trait Watch: Copy {
     }
 
     #[inline(always)]
-    fn record_predicate(self, _: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
+    fn record_location(self, _: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
         value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        self.record(rule, part, result, value, reason);
+    }
+
+    #[inline(always)]
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let (rule, part, result, value, reason, predicate) = visit.into_parts();
+        self.record_predicate(rule, part, result, value, reason, predicate);
+    }
+
+    #[inline(always)]
+    fn record_predicate(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>,
+        reason: Option<&'static str>, _: PredicateVisit,
     ) {
         self.record(rule, part, result, value, reason);
     }
@@ -657,7 +703,7 @@ impl<W: Watch> Watch for PredicateWatch<W> {
 
     #[inline(always)]
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.0.record_predicate(self.1, rule, part, result, value, reason);
+        self.0.record_location(self.1, rule, part, result, value, reason);
     }
 
     fn texture_components(self, words: Option<u16>) { self.0.texture_components(words); }
@@ -723,6 +769,10 @@ impl<'a> Capture<'a> {
     fn visit_site(&self) -> Site {
         Site { predicate: self.predicate.get(), ..self.site.get() }
     }
+
+    fn record_check(&self, rule: RangeRule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>, predicate: Option<PredicateVisit>) {
+        self.push_check(rule, part, outcome, value, reason, None, predicate);
+    }
 }
 
 impl Watch for &Capture<'_> {
@@ -760,13 +810,30 @@ impl Watch for &Capture<'_> {
     }
 
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.push_check(rule, part, result, value, reason, None);
+        self.push_check(rule, part, result, value, reason, None, None);
     }
 
-    fn record_predicate(self, predicate: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let (rule, part, result, value, reason, predicate) = visit.into_parts();
+        self.record_check(rule, part, result, value, reason, Some(predicate));
+    }
+
+    fn record_predicate(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>,
+        reason: Option<&'static str>, predicate: PredicateVisit,
+    ) {
+        // A replay observer may describe a branch it measured, but only
+        // the native range producer can supply a deciding branch visit.
+        let predicate = match predicate {
+            PredicateVisit::Branch { id, edge } | PredicateVisit::StorageBinding { id, edge } => PredicateVisit::Probe { id, edge },
+            other => other,
+        };
+        self.record_check(rule, part, result, value, reason, Some(predicate));
+    }
+
+    fn record_location(self, predicate: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
         value: Option<u64>, reason: Option<&'static str>,
     ) {
-        self.push_check(rule, part, result, value, reason, Some(predicate));
+        self.push_check(rule, part, result, value, reason, Some(predicate), None);
     }
 
     fn writer(self, blocked: bool, range: GuestRange, book: Option<BookRef<'_>>, blanket: bool) {
@@ -805,7 +872,7 @@ impl Watch for &Capture<'_> {
         let checks = scope.checks.entry(self.at).or_default();
         let blockers = checks.last().filter(|c| c.rule == Rule::Range(RangeRule::GuestWriter)).map(|c| c.blockers.clone()).unwrap_or_default();
         checks.push(super::Check {
-            rule: Rule::Range(RangeRule::GuestContents), part: 0, value: Some(address), reason: None,
+            rule: Rule::Range(RangeRule::GuestContents), predicate: None, part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
             guard: Default::default(), range_guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.visit_site()), range_native: None, blockers,
             compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
@@ -817,14 +884,14 @@ impl Watch for &Capture<'_> {
 
 impl Capture<'_> {
     fn push_check(&self, rule: RangeRule, part: u8, outcome: Outcome, value: Option<u64>,
-        reason: Option<&'static str>, native_predicate: Option<NativePredicate>,
+        reason: Option<&'static str>, native_predicate: Option<NativePredicate>, predicate: Option<PredicateVisit>,
     ) {
         let outcome = match (self.taint.get(), outcome) {
             (Some(source), Outcome::Exact(pass)) => Outcome::TaintedPredicate { pass, source },
             (_, outcome) => outcome,
         };
         self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
-            rule: Rule::Range(rule), part, outcome, value, reason, range_native: native_predicate,
+            rule: Rule::Range(rule), part, outcome, value, reason, range_native: native_predicate, predicate,
             compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,

@@ -2188,10 +2188,10 @@ impl StageIo {
 
     #[inline]
     fn buffer_decision<const OBSERVE: bool>(&self, res: usize) -> DrawDecision<(GuestRange, u32, u32)> {
-        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, self.resolve_buffer(res))
+        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, self.buffer_with(res, ()))
     }
 
-    fn resolve_buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+    fn buffer_with(&self, res: usize, watch: impl RangeWatch) -> Result<(GuestRange, u32, u32), &'static str> {
         // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
         // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
         // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
@@ -2222,7 +2222,14 @@ impl StageIo {
             }
             Some(Resolved::Buffer(v)) => (
                 v.base,
-                swz_size.unwrap_or_else(|| v.isa_bytes().or_else(|| self.proven_reach(res, v))),
+                swz_size.unwrap_or_else(|| {
+                    if watch.enabled() && self.null_reads.contains(&res) {
+                        // The replay substitute below supplies the length.
+                        None
+                    } else {
+                        super::ranges::linear_bytes_with(v, || self.reach.get(res).copied().flatten(), watch)
+                    }
+                }),
                 v.stride,
                 v.index_limit(),
                 rdna::analysis::ResKind::Buffer,
@@ -2230,9 +2237,9 @@ impl StageIo {
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, rdna::analysis::ResKind::Global),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
-        let len = if self.null_reads.contains(&res) { 0 } else { super::ranges::require_bytes(size, kind)? };
+        let len = if self.null_reads.contains(&res) { 0 } else { super::ranges::require_bytes_with(size, kind, watch)? };
         u32::try_from(len).map_err(|_| "buffer_over_shader_range")?;
-        Ok((super::ranges::guest_range(base, len)?, stride, limit))
+        Ok((super::ranges::guest_range_with(base, len, watch)?, stride, limit))
     }
 
     fn texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
@@ -4956,7 +4963,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         result
     }
 
-    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
+    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Result<Drawn, Skip> {
         self.start_draw::<OBSERVE>(shadow.as_deref_mut())?;
         if !draw_opcode_supported(c.opcode) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
@@ -5093,7 +5100,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence, shadow)
+        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence, shadow, watch)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
@@ -5287,7 +5294,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     fn issue<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
-        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
+        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
@@ -5352,7 +5359,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             (pair, &program)
         };
-        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow) {
+        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow, watch) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -5439,7 +5446,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
+        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
@@ -5623,12 +5630,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
         let mut needs: Vec<UseKey> = Vec::new();
-        for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
+        for (stage, io, items) in [("vertex", Some(&pair.vertex), &v_items), ("pixel", pair.pixel.as_ref(), &p_items)] {
             let Some(io) = io else { continue };
+            watch.stage(stage);
             for item in items {
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
-                        let (r, ..) = io.buffer(res)?;
+                        watch.resource(res);
+                        let range = io.buffer_with(res, watch);
+                        if watch.enabled() && matches!(*item, Item::Buffer { .. })
+                            && matches!(range, Err(refusal::BUFFER_UNBOUNDED | refusal::BUFFER_UNBOUNDED_GLOBAL)) {
+                            watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
+                                super::ranges::observe_unplaced_storage(None, self.dev.min_storage_alignment(), self.dev.max_storage_range(), watch);
+                            });
+                        }
+                        let (r, ..) = range?;
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
                     Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
@@ -5791,7 +5807,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut());
+            let begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
@@ -5882,6 +5898,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut sgpr_addrs = [0u64; 2];
         for (si, (io, items, stage)) in [(Some(&pair.vertex), &v_items, GfxStage::Vertex), (pair.pixel.as_ref(), &p_items, GfxStage::Pixel)].into_iter().enumerate() {
             let Some(io) = io else { continue };
+            watch.stage(if si == 0 { "vertex" } else { "pixel" });
             let mut data = io.sgpr_data.clone();
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
@@ -6076,7 +6093,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if r.len == 0 && !self.dev.null_storage() {
                             return Err("buffer_null_descriptor_unavailable");
                         }
-                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), self.dev.max_storage_range(), stride, limit, &mut data)?;
+                        watch.resource(res);
+                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), self.dev.max_storage_range(), stride, limit, &mut data, watch)?;
                         stage_writes.push(DescWrite::Buffer { binding, uniform: false, buffer, offset, range });
                     }
                     Item::Image { binding, res } => {
@@ -6794,7 +6812,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn prepare_group<const OBSERVE: bool>(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, bindless: bool, depth_draw: Option<DepthDraw>, area: super::images::CoverRect,
-        evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
+        evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // The image uses this resolve asks for are kept with the group (`Group::refill`).
@@ -6862,11 +6880,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
             }
         }
-        for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+        for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
+            watch.stage(stage);
             for item in items {
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
+                        watch.resource(res);
                         let (r, ..) = io.buffer(res)?;
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
@@ -6885,7 +6905,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             if io.is_read(res) {
                                 self.serve_images(cx, r)?;
                             }
-                            draw_range_placement::<false>(cx.io.arena, r).result?
+                            let placed = draw_range_placement::<false>(cx.io.arena, r).result;
+                            if watch.enabled() && placed.is_err() && matches!(*item, Item::Buffer { .. }) {
+                                watch.under_proof("storage_descriptor_has_placed_buffer", || {
+                                    super::ranges::observe_unplaced_storage(Some(r.len), self.dev.min_storage_alignment(), self.dev.max_storage_range(), watch);
+                                });
+                            }
+                            placed?
                         };
                         g.buffers.push(((r.base, r.len), placed));
                     }
@@ -7307,6 +7333,7 @@ fn is_null_buffer(b: &BufRef) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
+    watch: impl RangeWatch,
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
     // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
     if is_null_buffer(&placed) {
@@ -7314,15 +7341,24 @@ fn place_buffer(
         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
     }
-    let (off, range, bias) = super::ranges::storage_window(placed.offset, size, align, max)?;
+    let window = super::ranges::StorageWindowVisits::new(watch);
+    let (off, range, bias) = match super::ranges::storage_window_with(placed.offset, size, align, max, &window) {
+        Ok(window) => window,
+        Err(name) => {
+            window.binding_decision();
+            return Err(name);
+        }
+    };
     let bytes = u32::try_from(size).map_err(|_| "buffer_over_shader_range")?;
     let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
     let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
     block.copy_from_slice(&[bias, stride, bytes, limit]);
+    window.binding_decision();
     Ok((placed.buffer, off, range))
 }
 
 use super::issue::allwhy;
+use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
 use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, Visit as DrawVisit, decide};
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
@@ -7443,7 +7479,7 @@ fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, visi
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
-    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Verdict {
+    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {
             self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
@@ -7451,7 +7487,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
-        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut());
+        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
         if OBSERVE && let Some(visit) = &mut shadow {
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
             let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
@@ -7616,18 +7652,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        self.draw_with::<false>(at, c, cx, None, None)
+        self.draw_with::<false>(at, c, cx, None, None, ())
     }
 
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.draw_with::<true>(at, c, cx, Some(evidence), None)
+        self.draw_with::<true>(at, c, cx, Some(evidence), None, ())
     }
 
     fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, scope: &mut allwhy::what_if::Scope) -> Verdict {
         what_if_packet(*at, c, scope);
         let mut visit = DrawVisit { at: *at, scope };
         self.what_if_prefix(c, cx, &mut visit);
-        self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit))
+        let mut range_scope = allwhy::what_if::Scope::default();
+        let capture = allwhy::what_if::wifrange::Capture::new(*at, &mut range_scope, cx.io.rec.write_epoch());
+        capture.set_context("draw_reaches_resource_binding");
+        let verdict = self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit), &capture);
+        scope.append_range_checks(*at, range_scope);
+        verdict
     }
 
     fn what_if_binding_ranges(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, capture: &allwhy::what_if::wifrange::Capture<'_>) {
@@ -7701,6 +7742,8 @@ pub(in crate::gpu::native_frame) mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;
+#[cfg(test)]
+pub(super) use tests::witness_storage_binding;
 
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {

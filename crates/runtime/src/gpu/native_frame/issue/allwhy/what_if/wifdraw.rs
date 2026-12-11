@@ -506,7 +506,7 @@ impl Visit<'_> {
         if let Some(outcome) = outcome {
             let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
             self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
                 rule, part, records: None, native: Some(native), outcome, value, reason,
@@ -539,7 +539,7 @@ impl Visit<'_> {
         assert!(native.agrees(rule));
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
         self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule, part, records: None, native: Some(native), value, reason: None,
@@ -573,7 +573,7 @@ impl Visit<'_> {
             DecisionForm::Tainted(evidence) => Outcome::DrawTainted { pass: passed, evidence },
         };
         self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule, part, records: None, native: Some(native), outcome, value, reason,
@@ -591,7 +591,7 @@ impl Visit<'_> {
         };
         let id = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
         self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule: id, part, records: None, native: Some(NativePredicate::partition(rule, classes)),
@@ -616,7 +616,7 @@ impl Visit<'_> {
         let rule = yes.rule();
         let (id, reason, source) = rule.metadata_with_draw(&self.scope.draw_rules);
         self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule, part: yes.part(), records: None, native: Some(NativePredicate::partition(DrawRule::new(id, reason, source), classes)),
@@ -729,7 +729,7 @@ impl Visit<'_> {
         }
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
         self.scope.checks.entry(self.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule, part, records: None, native: Some(native),
@@ -776,7 +776,7 @@ impl WriterMark {
         let count = blockers.len() as u64;
         let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
         visit.scope.checks.entry(visit.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             rule, part: 0, records: None, native: Some(bounded), outcome: Outcome::Exact(bounded.passed()), value: Some(count),
@@ -789,7 +789,7 @@ impl WriterMark {
         if !destination.passed() {
             let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(UNKNOWN_DESTINATION));
             visit.scope.checks.entry(visit.at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
+            range_guard: None, assumption: None, site: None, range_native: None, predicate: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
                 rule, part: 0, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: None }),

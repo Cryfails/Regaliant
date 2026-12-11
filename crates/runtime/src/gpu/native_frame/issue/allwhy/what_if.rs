@@ -312,7 +312,9 @@ impl NativePredicate {
 #[derive(Clone, Debug)]
 struct Check {
     compute_native: Option<wifcomp::NativePredicate>,
+    predicate: Option<wifrange::PredicateVisit>,
     rule: Rule,
+    predicate: Option<wifrange::PredicateVisit>,
     part: u8,
     records: Option<wifdraw::RecordSet>,
     native: Option<wifdraw::NativePredicate>,
@@ -338,7 +340,7 @@ impl Check {
         Self {
             rule, part, outcome, value, reason, blockers, guard: Default::default(),
             range_guard: None, assumption: None, site: None, range_native: None,
-            compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
+            predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: true,
         }
@@ -436,7 +438,7 @@ impl Scope {
         }
         visits.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            compute_native: None, image_native: None, native: None, records: None,
+            predicate: None, compute_native: None, image_native: None, native: None, records: None,
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
             reason: None, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
@@ -500,7 +502,7 @@ impl Scope {
             rule: Rule::Range(wifrange::RangeRule::TableNullSelected), part: 2, outcome,
             value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
             site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None, predicate: None }),
-            range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+            range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
         });
     }
 
@@ -539,9 +541,15 @@ impl Scope {
                     rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
                     value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
                     site: Some(wifrange::Site { stage, resource: Some(resource), row: None, predicate: None }),
-                    range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                    range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
                 });
             }
+        }
+    }
+
+    pub(crate) fn append_range_checks(&mut self, at: At, mut source: Scope) {
+        if let Some(mut checks) = source.checks.remove(&at) {
+            self.checks.entry(at).or_default().append(&mut checks);
         }
     }
 
@@ -563,7 +571,7 @@ impl Scope {
                     let mut visit = |rule, part, outcome, value| checks.push(Check {
                         rule: Rule::Range(rule), part, outcome, value, reason: None,
                         guard: Default::default(), range_guard: None, assumption: None, site: None,
-                        range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                        range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
                     });
                     for entry in entries {
                         match entry {
@@ -660,13 +668,13 @@ impl Scope {
         value: Option<u64>, predicate: &'static str,
     ) {
         self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason: None,
-            guard: Default::default(), range_guard: None, assumption: None, site: None, range_native: Some(NativePredicate::here(predicate)), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new() });
+            guard: Default::default(), range_guard: None, assumption: None, site: None, range_native: Some(NativePredicate::here(predicate)), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new() });
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.checks.entry(at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            rule, part, outcome, value, reason, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule, part, outcome, value, reason, guard: Default::default(), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -691,7 +699,7 @@ impl Scope {
     ) {
         self.checks.entry(at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            image_native: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
+            image_native: None, predicate: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -766,7 +774,7 @@ impl Scope {
         };
         checks.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -907,6 +915,21 @@ impl Scope {
                 }
                 if let Some(native) = check.image_native {
                     let _ = write!(text, " native_predicate=1{}", native.branch_suffix());
+                }
+                match check.predicate {
+                    Some(wifrange::PredicateVisit::Branch { id, edge }) => {
+                        let _ = write!(text, " predicate={id} branch={}", edge.name());
+                    }
+                    Some(wifrange::PredicateVisit::StorageBinding { id, edge }) => {
+                        let _ = write!(text, " predicate={id} branch={} binding=storage_buffer", edge.name());
+                    }
+                    Some(wifrange::PredicateVisit::Probe { id, edge }) => {
+                        let _ = write!(text, " predicate={id} probe={}", edge.name());
+                    }
+                    Some(wifrange::PredicateVisit::Partition { id, proof }) => {
+                        let _ = write!(text, " predicate={id} partition={proof}");
+                    }
+                    None => {}
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");

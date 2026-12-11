@@ -2080,43 +2080,29 @@ pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
 }
 
-/// Scalar and vector instructions use distinct native resource entries.
-pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
-    if res.scalar {
-        Some(super::ranges::scalar_span(v).len)
-    } else if !super::fmtbuf::swizzled(v) {
-        super::ranges::linear_bytes(v, super::ranges::vector_access(res))
-    } else {
-        v.isa_bytes()
-    }
-}
 /// Size of a validated V# in the layout the selected translation implements.
 pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> Result<Option<u64>, &'static str> {
     buffer_range_watched(v, res, addressed, wave64, ())
 }
 
 pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
-    let swizzled = || super::fmtbuf::swizzled(v);
+    super::fmtbuf::v_sharp_fields(v)?;
+    let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
-            watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
-        } else {
-            let extent = super::ranges::vector_access(res);
-            watch.route(R::VectorReach, extent.is_some(), "finite_shader_access");
-            let len = super::ranges::linear_bytes(v, extent);
-            if !swizzled() {
-                watch.exact(R::LinearReach, len.is_some(), len);
-            }
+            watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
         }
-        if swizzled() {
+        if !linear {
             watch.under_predicate("compute.rs::buffer_range", || {
                 watch.exact(R::BufferAddressed, addressed, None);
             });
         }
     }
-    super::fmtbuf::v_sharp_fields(v)?;
-    if !swizzled() {
-        return Ok(buffer_bytes(v, res));
+    if linear {
+        if res.scalar {
+            return Ok(Some(super::ranges::scalar_span(v).len));
+        }
+        return Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch));
     }
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
@@ -2647,6 +2633,13 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
     user: &[u32], code_base: u64, counts: &mut S,
 ) -> Result<TableSource<S::Proof>, Why> {
     let result = prove_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
+    if guest.watch.enabled() && result.as_ref().is_err_and(|why| matches!(why.verdict,
+        refusal::IMAGE_TABLE_EXTENT | refusal::IMAGE_TABLE_GRID | refusal::DESC_GPU_WRITTEN_TABLE_STORE
+        | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ | refusal::DESC_NOT_PROVEN | hole::ARENA_GAP))
+        && plan.table_backings.iter().any(|row| row.0 == index)
+    {
+        super::ranges::observe_missing_backing(guest.watch);
+    }
     if S::ENABLED {
         counts.note(result.as_ref().map(|source| &source.proof).map_err(|why| why.verdict));
     }
@@ -2833,10 +2826,7 @@ fn check_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         None => shader.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?,
     };
     if matches!(addr, Addr::Known(_)) {
-        if watch.enabled() {
-            super::ranges::observe_guest_range(Some(base), Some(bytes), watch);
-        }
-        super::ranges::guest_range(base, bytes).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
+        super::ranges::guest_range_with(base, bytes, watch).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
     let entries = table_entries(ptr_form, false, Some(bytes));
     let whole_rows = bytes / 32;
@@ -3819,21 +3809,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
-        self.place_with::<false>(arena, range, storage, None, ())
+        self.place_with::<false>(arena, range, storage, None, (), ())
     }
 
     pub(super) fn place_watched(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
-        watch.under_predicate("compute.rs::SeamCompute::place", || self.place_with::<false>(arena, range, storage, None, watch))
+        watch.under_predicate("compute.rs::SeamCompute::place", || self.place_with::<false>(arena, range, storage, None, watch, ()))
     }
 
     fn place_with<const WHAT_IF: bool>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
     ) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
+        let validated = super::ranges::guest_range_with(base, len, watch);
         if watch.enabled() {
-            super::ranges::observe_guest_range(Some(base), Some(len), watch);
             if len == 0 {
                 watch.exact(R::ResourceNull, !storage || self.gpu.null_storage(), Some(base));
             } else {
@@ -3852,18 +3842,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 watch.record(R::ResourceShaderLength, 1, RangeOutcome::UnsignedWindow {
                     lo: 0, hi: u64::from(u32::MAX) - 1, max: u64::MAX - 1,
                 }, None, Some("nonempty_range_bytes_minus_one"));
-                if !(storage_fits && shader_fits) && super::ranges::guest_range(base, len).is_ok() {
+                if !(storage_fits && shader_fits) && validated.is_ok() {
                     watch.under_proof("resource_size_limits_allow_placement", || {
                         let placed = arena.locate(range);
                         watch.result(R::ResourcePlace, &placed);
-                        if storage && let Ok(buf) = placed {
-                            let _ = super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
-                        }
                     });
                 }
             }
         }
-        super::ranges::guest_range(base, len).map_err(|name| Why::at(name, base))?;
+        validated.map_err(|name| Why::at(name, base))?;
         if len == 0 {
             let allowed = !storage || self.gpu.null_storage();
             decisive_table_visit(watch, R::ResourceNull, 0, "empty_resource_has_valid_storage_route", allowed, Some(base));
@@ -3893,10 +3880,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         watch.result(R::ResourcePlace, &located);
         decisive_table_visit(watch, R::ResourcePlace, 0, "arena_places_proved_guest_range", located.is_ok(), Some(base));
+        if watch.enabled() && storage && located.is_err() {
+            watch.under_proof("storage_descriptor_has_placed_buffer", || {
+                super::ranges::observe_unplaced_storage(Some(len), self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+            });
+        }
         let buf = located.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
-            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, watch)
+            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, window)
                 .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?
         } else {
             (buf.offset, len, 0)
@@ -3982,7 +3974,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         Ok((specs, addresses))
     }
 
-    fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>) -> Result<(), Why> {
+    fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
@@ -4336,6 +4328,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        let mut storage_windows = Vec::new();
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
         let mut probe_requests = Vec::new();
@@ -4494,8 +4487,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         Err(name) => return Err(Why::at(name, base)),
                     };
-                    let placed = self.place_with::<WHAT_IF>(cx.io.arena, GuestRange { base, len }, !addressed,
-                        (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64)), ())?;
+                    let range = GuestRange { base, len };
+                    let window = (watch.enabled() && !addressed).then(|| super::ranges::StorageWindowVisits::new(watch));
+                    let pointer = (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64));
+                    let placed = if let Some(window) = window.as_ref() {
+                        self.place_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window)
+                    } else {
+                        self.place_with::<WHAT_IF>(cx.io.arena, range, !addressed, pointer, (), ())
+                    };
+                    let placed = match placed {
+                        Ok(placed) => placed,
+                        Err(why) => {
+                            if let Some(window) = window {
+                                watch.resource(i);
+                                window.binding_decision();
+                            }
+                            return Err(why);
+                        }
+                    };
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -4642,6 +4651,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         block[info + 1] = stride;
                         block[info + 2] = count;
                         block[info + 3] = limit;
+                    }
+                    // Keep the window until the storage binding builds its descriptor.
+                    if texel.is_none() && let Some(window) = window {
+                        storage_windows.push(window);
                     }
                     bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, count, back: texel_back, written: res.written, texel });
                 }
@@ -5351,18 +5364,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
         // constants, below) and every other resource is a bindless element or read by address.
         let mut descs = if bindless { Vec::new() } else { vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }] };
+        let mut storage_windows = storage_windows.into_iter();
         for b in &bound {
             descs.push(match b {
                 // Read by address: no descriptor.
                 Bound::Buffer { .. } if addressed => continue,
                 // A texel buffer view is an element of the bindless table.
                 Bound::Buffer { texel: Some(_), .. } => continue,
-                Bound::Buffer { binding, placed, .. } => Desc::Storage {
-                    binding: *binding,
-                    buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
-                    offset: placed.offset,
-                    range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
-                },
+                Bound::Buffer { res, binding, placed, .. } => {
+                    let desc = Desc::Storage {
+                        binding: *binding,
+                        buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
+                        offset: placed.offset,
+                        range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
+                    };
+                    if watch.enabled() {
+                        watch.resource(*res);
+                        storage_windows.next().expect("visit for each storage binding in resource order").binding_decision();
+                    }
+                    desc
+                }
                 // Their indices are in the SGPR block.
                 Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
                 Bound::Table { .. } => continue,
@@ -5685,14 +5706,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
-    fn dispatch_with<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, shadow: Option<&mut ShadowScope>) -> Verdict {
+    fn dispatch_with<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, shadow: Option<&mut ShadowScope>, watch: impl Watch) -> Verdict {
         let mut trace = ShadowTrace::<WHAT_IF>::new(shadow, *at);
         if ALL_WHY {
             self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"), &mut trace);
         }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
-        let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace);
+        let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace, watch);
         if WHAT_IF {
             let route = if shader_en_clear_noop(d.initiator) && !d.predicated {
                 Some("shader_enable_clear")
@@ -5758,15 +5779,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
     }
 
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
-        self.dispatch_with::<false, false>(at, d, program, regs, cx, None, None)
+        self.dispatch_with::<false, false>(at, d, program, regs, cx, None, None, ())
     }
 
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.dispatch_with::<true, false>(at, d, program, regs, cx, Some(evidence), None)
+        self.dispatch_with::<true, false>(at, d, program, regs, cx, Some(evidence), None, ())
     }
 
     fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, shadow: &mut ShadowScope) -> Verdict {
-        self.dispatch_with::<true, true>(at, d, program, regs, cx, Some(evidence), Some(shadow))
+        let mut range_scope = ShadowScope::default();
+        let capture = allwhy::what_if::wifrange::Capture::new(*at, &mut range_scope, cx.io.rec.write_epoch());
+        capture.stage("compute");
+        let verdict = self.dispatch_with::<true, true>(at, d, program, regs, cx, Some(evidence), Some(shadow), &capture);
+        shadow.append_range_checks(*at, range_scope);
+        verdict
     }
 
     fn what_if_binding_ranges(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, capture: &allwhy::what_if::wifrange::Capture<'_>) {

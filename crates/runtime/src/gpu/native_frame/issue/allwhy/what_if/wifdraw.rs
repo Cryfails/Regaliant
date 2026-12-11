@@ -2029,7 +2029,7 @@ mod tests {
             return;
         }
 
-        use crate::gpu::native_frame::{draw, regs::regvalid};
+        use crate::gpu::native_frame::draw;
         // Target fixtures initialize Vulkan before the native recorder is
         // constructed. Request the shader-object device first in this child.
         crate::gpu::native_pass::direct::device::enable_tool();

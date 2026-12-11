@@ -6671,7 +6671,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
         // register is read as 0 for a value the game never gave.
-        let proof = super::regs::regvalid::draw(c.regs, c.opcode)?;
+        let proof = if W::ENABLED && OBSERVE && let Some(visit) = &mut shadow {
+            super::regs::regvalid::draw_observed(c.regs, c.opcode, visit.at, visit.scope)?
+        } else {
+            super::regs::regvalid::draw(c.regs, c.opcode)?
+        };
         instance_count_proof::<false>(c).result?;
         // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
         if proof.is_resolve() {

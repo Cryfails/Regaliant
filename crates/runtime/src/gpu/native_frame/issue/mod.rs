@@ -288,7 +288,11 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let seeds = save.regs(frame)?;
         let mut diagnostics = D::start(&self.allwhy, frame);
         if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_SEAL_CAPTURE: AtomicU64 = AtomicU64::new(0);
+            let capture = NEXT_SEAL_CAPTURE.fetch_add(1, Ordering::Relaxed);
             D::what_if(&mut diagnostics).shader_checks.start_sealed_replay();
+            D::what_if(&mut diagnostics).seal_replay = Some((capture, frame as u64));
         }
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;

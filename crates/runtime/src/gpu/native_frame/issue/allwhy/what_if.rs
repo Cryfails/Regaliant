@@ -464,6 +464,7 @@ pub(crate) struct Scope {
     translation_selections: translation_seal::Selections,
     sealed_run: Option<rdna::seal::Run>,
     draw_shadows: rdna::seal::Shadows,
+    pub(crate) seal_replay: Option<(u64, u64)>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,

@@ -209,10 +209,10 @@ impl Check {
             Self::SamplerView => ("dispatch.resource.sampler_view", "-", "AMD RDNA2 ISA sampler table 46 and Vulkan sampler compare"),
             Self::SamplerBinding => ("dispatch.resource.sampler_binding", "-", "AMD RDNA2 ISA sampler table 46 and store comparison binding"),
             Self::TableExtent => ("dispatch.resource.table_extent", "-", "AMD RDNA2 ISA T# table 45 and native table_gate"),
-            Self::TableAddress => ("dispatch.resource.table_address", "-", "Native Addr and GuestReader"),
-            Self::TableWords => ("dispatch.resource.table_words", "-", "Replay GuestReader ordered version"),
+            Self::TableAddress => ("dispatch.resource.table_address", "-", "Native guest pointer and resolver dereference"),
+            Self::TableWords => ("dispatch.resource.table_words", "-", "AMD RDNA2 ISA T# table 45 and native resolver"),
             Self::TableWord => ("dispatch.resource.table_word", "-", "AMD RDNA2 ISA T# table 45"),
-            Self::TableSelection => ("dispatch.resource.table_selection", "-", "Vulkan VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT"),
+            Self::TableSelection => ("dispatch.resource.table_selection", "-", "Native shader table lookup and Vulkan VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT"),
             Self::PacketDecode => ("dispatch.packet_decode", "-", "AMD PAL PM4 DISPATCH_DIRECT/DISPATCH_INDIRECT"),
             Self::PartialEnable => ("dispatch.partial_enable", "-", "Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN and RADV dispatch parameters"),
             Self::UserSgprs => ("dispatch.user_sgpr_count", "-", "Mesa gfx103 COMPUTE_PGM_RSRC2.USER_SGPR"),
@@ -492,6 +492,14 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
             .is_some_and(|checks| checks.iter().any(|check| check.rule == rule.rule() && check.outcome == outcome))
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_native_branch(&self, rule: Check, part: u8, taken: bool, route: &'static str) -> bool {
+        self.scope.as_ref().and_then(|scope| scope.checks.get(&self.at)).is_some_and(|visits| {
+            visits.iter().any(|visit| visit.native_predicate && visit.rule == rule.rule()
+                && visit.part == part && visit.outcome == (Outcome::Selector { taken, route }))
+        })
+    }
+
     pub(crate) fn scope(&mut self) -> Option<&mut Scope> {
         if ENABLED { self.scope.as_deref_mut() } else { None }
     }
@@ -690,6 +698,7 @@ pub(crate) enum Domain {
     StorageMipSpan,
     BufferSpec(bool),
     BufferRecords { zero: bool, first: Option<u32> },
+    BufferJointRange { known: u8, sources: [u8; 4], pass: bool, fail: bool },
     DirectEmpty { missing: u8, dim: [u32; 3], can_be_empty: bool },
     IndirectCountAndLocal { known_mask: u32, known_value: u32, limit: u32 },
     DirectBaseLocals { dim: u32, limit: u32, start: Option<u32>, needs_positive_start: bool },
@@ -758,6 +767,7 @@ impl Domain {
             Self::StartAndLocal | Self::StorageMipSpan => true,
             Self::BufferSpec(_) => false,
             Self::BufferRecords { zero, first } => (zero || first.is_some()) && !(zero && first == Some(1)),
+            Self::BufferJointRange { pass, fail, .. } => pass && fail,
             Self::DirectBaseLocals { .. } => self.direct_base_partition() == (true, true),
             Self::DirectEmpty { can_be_empty, .. } => can_be_empty,
             Self::IndirectCountAndLocal { .. } => self.indirect_count_partition() == (true, true),
@@ -768,7 +778,8 @@ impl Domain {
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         match self {
-            Self::FillFormats(0) | Self::BufferSpec(false) | Self::BufferRecords { zero: false, first: None } =>
+            Self::FillFormats(0) | Self::BufferSpec(false) | Self::BufferRecords { zero: false, first: None }
+                | Self::BufferJointRange { pass: false, fail: true, .. } =>
                 Some(if conditional { 2 } else { 1 }),
             Self::DirectBaseLocals { .. } => match self.direct_base_partition() {
                 (true, true) => Some(4),
@@ -839,6 +850,10 @@ impl Domain {
                     |first| format!("({zero}&&NUM_RECORDS==0)||NUM_RECORDS>={first}"));
                 let kind = if self.varies() { "DEPENDS" } else if zero { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
                 return format!("mode=OVER-VALUES outcome={kind} domain=Vsharp_NUM_RECORDS:u32 pass_if={pass} fail_if=!({pass}) coverage=exact_partition reason={reason}");
+            }
+            Self::BufferJointRange { known, sources, pass, fail } => {
+                let kind = if pass && fail { "DEPENDS" } else if pass { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
+                return format!("mode=OVER-VALUES outcome={kind} domain=Vsharp(held_mask={known:#x},equal_word_sources={sources:?}) pass_if=native_buffer_range_accepts fail_if=native_buffer_range_refuses coverage=exact_partition reason={reason}");
             }
             Self::StorageMipSpan => ("Tsharp_BASE_LEVEL:u4,LAST_LEVEL:u4", format!("base<=last&&last-base<{}", rdna::translate::MIP_VIEWS),
                 format!("last<base||last-base>={}", rdna::translate::MIP_VIEWS)),

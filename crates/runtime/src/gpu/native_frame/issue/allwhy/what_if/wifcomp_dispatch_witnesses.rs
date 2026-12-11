@@ -16,6 +16,7 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     sampler_view_witnesses(&mut visit);
     argument_witnesses(&mut visit);
     snapshot_witnesses(&mut visit);
+    crate::gpu::native_frame::issue::allwhy::what_if::shader_probe::tests::table_readback_witnesses(&mut visit);
     compute::overwrite::tests::overwrite_witnesses(visit);
 }
 
@@ -368,6 +369,22 @@ fn resource_witnesses(visit: &mut impl FnMut(&Scope)) {
     b.dwords = words;
     let plan = Plan { resources: vec![b.clone()], ..Default::default() };
     observe_resources(&mut t, &plan, &unknown_count, Some(&slots), visit);
+    let mut unknown = unknown_count.clone();
+    unknown.unprove_addr(0xb000 + 4 * (REG_USER_DATA + 1));
+    for (sources, shape) in [([0, 1, 1], [0, 1, 1, 3]), ([0, 0, 1], [0, 0, 2, 3]), ([0, 1, 2], [0, 1, 2, 3])] {
+        unknown.unprove_addr(0xb000 + 4 * (REG_USER_DATA + 2));
+        let mut range = b.clone();
+        range.dwords = vec![Prov::User(sources[0]), Prov::User(sources[1]), Prov::User(sources[2]), Prov::Const(3 << 28)];
+        let plan = Plan { resources: vec![range], ..Default::default() };
+        observe_resources(&mut t, &plan, &unknown, Some(&slots), &mut |scope| {
+            let got = scope.native_outcomes(Check::BufferRange.rule(), 0).find_map(|outcome| match outcome {
+                Outcome::WifComp(Domain::BufferJointRange { known, sources, pass, fail }) => Some((known, sources, pass, fail)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(got, (8, shape, true, true));
+            visit(scope);
+        });
+    }
     // GFX10 select 3 under swizzling must pass the Mesa byte limit
     // and the RDNA2 record limit. This reach ends on its first dword.
     let mut swizzled = vsharp(BUFFER, 0);
@@ -388,6 +405,25 @@ fn resource_witnesses(visit: &mut impl FnMut(&Scope)) {
         b.dwords = constants(&vsharp(address, 64));
         let plan = Plan { resources: vec![b.clone()], ..Default::default() };
         observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+    }
+    for address in [BUFFER, MEM + 0x5000, 1u64 << 48] {
+        let regs = regs_for(READER_AT, address);
+        let mut global = resource(ResKind::Global, vec![Prov::User(0), Prov::User(1)]);
+        global.proven_extent = Some(4);
+        let plan = Plan { resources: vec![global], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), &mut |scope| {
+            let reached = scope.native_outcomes(Check::BufferPlace.rule(), 1).next();
+            if address == 1u64 << 48 {
+                assert!(reached.is_none(), "an encoding refusal must not witness memory placement");
+            } else {
+                let mapped = address == BUFFER;
+                let route = if mapped { "global_pointer_mapped" } else { "global_pointer_unmapped" };
+                assert!(matches!(reached,
+                    Some(Outcome::Selector { taken, route: actual }) if taken == mapped && actual == route)
+                    || reached == Some(Outcome::Assumed { pass: mapped, proof: "command_entry_descriptor_sources" }));
+            }
+            visit(scope);
+        });
     }
     t.unrun.note(GuestRange { base: BUFFER, len: 4 });
     b.dwords = constants(&vsharp(BUFFER, 64));

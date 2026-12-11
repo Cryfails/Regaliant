@@ -2356,6 +2356,8 @@ pub(crate) struct T<'a> {
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
+    /// Private replay observation address. Ordinary translations never declare or load it.
+    table_probe: Option<Word>,
     /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
     /// no gate (every lane then appends, as the ring's contract had it before the claim).
     pub ring_gate: Option<u32>,
@@ -4481,6 +4483,30 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
+    translate_with_table_probe(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, false)
+}
+
+/// Replay-only compute module. Uses the same stage translator, descriptor
+/// layout and device offer as the stored compute module.
+pub fn translate_table_probe(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
+) -> R<Output> {
+    if !spec.bindless || spec.stage != Stage::Compute {
+        return Err("table probe requires a bindless compute module".into());
+    }
+    translate_with_table_probe(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, true)
+}
+
+pub const TABLE_PROBE_MAX_JOBS: usize = 8;
+pub const TABLE_PROBE_ENTRY_BYTES: u64 = 68;
+pub const TABLE_PROBE_SUCCESS: u32 = 1;
+pub const TABLE_PROBE_NULL: u32 = 2;
+pub const TABLE_PROBE_OUTSIDE: u32 = 4;
+
+fn translate_with_table_probe(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool,
+    pops_memory_model: bool, probe_table: bool,
+) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4727,6 +4753,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         ring_push: None,
+        table_probe: None,
         ring_queue: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
@@ -5354,7 +5381,9 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
-        if ring_writes {
+        if probe_table {
+            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64, tr.t.u64]);
+        } else if ring_writes {
             tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64]);
         } else {
             tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
@@ -5365,8 +5394,13 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_QUEUE)]);
         tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
         tr.b.member_decorate(st, 4, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
-        if ring_writes {
-            tr.b.member_decorate(st, 5, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_GATE)]);
+        if ring_writes || probe_table {
+            tr.b.member_decorate(st, if probe_table { 6 } else { 5 }, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_GATE)]);
+        }
+        // The ordinary compute block uses offsets 24 and 40. Offset 32
+        // is the fragment stage's own address and is unused by compute.
+        if probe_table {
+            tr.b.member_decorate(st, 5, Decoration::Offset, [Operand::LiteralBit32(32)]);
         }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
@@ -5379,10 +5413,15 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         }
         let p = e(tr.b.access_chain(p64, None, var, [four]))?;
         tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if probe_table {
+            let field = tr.u(5);
+            let p = e(tr.b.access_chain(p64, None, var, [field]))?;
+            tr.table_probe = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        }
         if ring_writes {
             tr.ring_push = Some((var, 1, 3));
             tr.ring_queue = Some(2);
-            tr.ring_gate = Some(5);
+            tr.ring_gate = Some(if probe_table { 6 } else { 5 });
         }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and

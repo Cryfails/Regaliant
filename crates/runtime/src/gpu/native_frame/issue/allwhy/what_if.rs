@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(in crate::gpu::native_frame) mod shader_probe;
 pub(crate) mod wifcomp;
 
 pub(crate) struct Off;
@@ -221,6 +222,7 @@ pub(crate) struct Scope {
     transfer_unavailable: Option<&'static str>,
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
+    pub(in crate::gpu::native_frame) shader_probe: shader_probe::Probe,
     cp_completion: Vec<(At, usize)>,
     pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
@@ -235,6 +237,14 @@ struct Snapshot {
 }
 
 impl Scope {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn native_outcomes(
+        &self, rule: Rule, part: u8,
+    ) -> impl Iterator<Item = Outcome> + '_ {
+        self.checks.values().flatten().filter(move |visit| visit.native_predicate
+            && visit.rule == rule && visit.part == part).map(|visit| visit.outcome)
+    }
+
     pub(crate) fn packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
         let previous = self.packets.insert(at, Packet { opcode, header, words, predicated, end: None });
         debug_assert!(previous.is_none());
@@ -288,6 +298,9 @@ impl Scope {
 
     pub(crate) fn fence(&mut self) {
         self.fenced = true;
+        let mut shader_probe = std::mem::take(&mut self.shader_probe);
+        shader_probe.after_fence(self);
+        self.shader_probe = shader_probe;
         for snap in std::mem::take(&mut self.snapshots) {
             let Some(words) = self.transfer.as_ref().and_then(|b| b.words_after_fence(snap.slot)) else {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
@@ -517,6 +530,7 @@ impl Scope {
 
     fn report(self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
+        self.shader_probe.report(text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

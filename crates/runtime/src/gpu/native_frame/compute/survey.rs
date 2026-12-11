@@ -540,12 +540,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     let matches = buffer_spec_of_form(res.formatted) == slot.spec;
                     trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::WifComp(ShadowDomain::BufferSpec(matches)), Some(refusal::SPEC_DIFFERS));
                 }
-                // Holding the other observed words keeps any equality they
-                // share with NUM_RECORDS fixed. Vary the record field only if
-                // none of those words has the same source.
                 if only_buffer_records_unseen(unseen, res) {
                     let domain = buffer_record_domain(&Vsharp::decode(&w), res, addressed, wave64);
                     trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                } else {
+                    trace.native(ShadowCheck::BufferRange, resource, 0,
+                        joint_buffer_range(&w, unseen, res, addressed, wave64), None);
                 }
             }
             if WHAT_IF && !matches!(res.kind, ResKind::ImageTable | ResKind::Global) {
@@ -576,12 +576,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        let range = super::buffer_range(&v, res, addressed, wave64);
-                        if descriptor_known {
-                            trace.native_result(ShadowCheck::BufferRange, resource, 0, &range);
-                        } else if !only_buffer_records_unseen(unseen, res) {
-                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("descriptor_operands_unproved"), None);
-                        }
+                        let range = if WHAT_IF && descriptor_known {
+                            super::buffer_range_with(&v, res, addressed, wave64, resource, trace)
+                        } else {
+                            super::buffer_range(&v, res, addressed, wave64)
+                        };
                         match range {
                             Ok(size) => (if res.scalar { v.base & !3 } else { v.base }, size),
                             Err(name) => {
@@ -629,7 +628,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         let offset = if len == 0 { None } else { cx.io.arena.locate(resource_range).ok().map(|buf| buf.offset) };
                         offer.observe(trace, resource, len, offset);
                     }
-                    let placement = self.place(cx.io.arena, resource_range, !addressed);
+                    let placement = self.place_with::<WHAT_IF>(cx.io.arena, resource_range, !addressed,
+                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)));
                     if descriptor_known {
                         trace.native_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {
@@ -777,7 +777,186 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
 
 fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -> bool {
     unseen == 1 << 2 && resource.dwords.len() == 4
+        && matches!(resource.dwords[2], rdna::analysis::Prov::Unknown | rdna::analysis::Prov::User(_))
         && [0, 1, 3].into_iter().all(|i| resource.dwords[i] != resource.dwords[2])
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeldBits {
+    mask: u32,
+    bits: u32,
+}
+
+impl HeldBits {
+    fn hold(&mut self, mask: u32, bits: u32) -> Option<()> {
+        if (self.bits ^ bits) & self.mask & mask != 0 {
+            return None;
+        }
+        self.mask |= mask;
+        self.bits |= bits & mask;
+        Some(())
+    }
+}
+
+/// Partition raw V# words, preserving every held word and shared source.
+/// RDNA2 ISA 8.1.5 and Table 37 give these fields. The range producer does
+/// not read the base (placement has its own predicate). Base bits can still
+/// constrain the stride or count when their source is shared.
+fn joint_buffer_range(
+    words: &[u32; 8], unseen: u8, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
+) -> ShadowOutcome {
+    use rdna::analysis::{Prov, Ptr};
+    if res.dwords.len() != 4 {
+        return ShadowOutcome::Unresolved("buffer_descriptor_word_count_unproved");
+    }
+    let same_source = |a: &Prov, b: &Prov| {
+        a == b && matches!(a, Prov::Const(_) | Prov::User(_) | Prov::Mem(Ptr::User(_) | Ptr::Pc(_), _))
+    };
+    let sources: [u8; 4] = std::array::from_fn(|i| {
+        (0..i).find(|&j| same_source(&res.dwords[i], &res.dwords[j])).unwrap_or(i) as u8
+    });
+    // Unknown means the analysis has no source, not that two unknowns are
+    // equal. A pointer-expression result has extra arithmetic constraints
+    // that the whole-word equality model cannot recover.
+    if res.dwords.iter().enumerate().any(|(i, p)| unseen & (1 << i) != 0
+        && matches!(p, Prov::PtrLo(..) | Prov::PtrHi(..) | Prov::Table(..) | Prov::Mem(Ptr::Mem(..) | Ptr::Buffer(..), _)))
+    {
+        return ShadowOutcome::Unresolved("buffer_descriptor_source_relation_unproved");
+    }
+    let mut held = [HeldBits::default(); 4];
+    for (i, &source) in sources.iter().enumerate() {
+        if unseen & (1 << i) == 0 && held[source as usize].hold(u32::MAX, words[i]).is_none() {
+            return ShadowOutcome::Unresolved("buffer_descriptor_source_versions_disagree");
+        }
+    }
+    let (pass, fail) = joint_range_outcomes(held, sources, |v| super::buffer_range(v, res, addressed, wave64).is_ok());
+    ShadowOutcome::WifComp(ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail })
+}
+
+fn joint_range_outcomes(
+    held: [HeldBits; 4], sources: [u8; 4], mut accepts: impl FnMut(&Vsharp) -> bool,
+) -> (bool, bool) {
+    use crate::gpu::desc::V_UNMAPPED_WORD3;
+    const TYPE: u32 = 3 << 30;
+    const SWIZZLE: u32 = 1 << 31;
+    const STRIDE: u32 = 0x3fff << 16;
+    const ADD_TID: u32 = 1 << 23;
+    const SELECT: u32 = 3 << 28;
+    const INDEX_STRIDE: u32 = 3 << 21;
+    let [_, w1, w2, w3] = sources.map(usize::from);
+    let (mut pass, mut fail) = (false, false);
+    let mut probe = |field: [HeldBits; 4], count: u32| {
+        let mut words = sources.map(|i| field[i as usize].bits);
+        for (i, source) in sources.into_iter().enumerate() {
+            if usize::from(source) == w2 {
+                words[i] = count;
+            }
+        }
+        if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
+        pass && fail
+    };
+
+    // First set bit partitions nonzero TYPE and reserved fields. Their
+    // result is independent of every other bit, even if those bits alias.
+    let bad = TYPE | V_UNMAPPED_WORD3;
+    let mut prior = 0;
+    for bit in (0..32).map(|i| 1 << i).filter(|bit| bad & bit != 0) {
+        let mut field = held;
+        if field[w3].hold(prior | bit, bit).is_some() && probe(field, field[w2].bits) {
+            return (true, true);
+        }
+        prior |= bit;
+    }
+
+    // On a valid word 3 the flags exhaust the inputs the range predicate
+    // reads. Hold them first, so a shared word 1/2/3 cannot be varied
+    // independently. With fixed stride the only varying acceptance check
+    // is select 3: zero is special and nonzero records have a monotone
+    // lower bound. Both feasible nonzero extremes suffice even for a sparse
+    // mask left by correlations. Other selects only need stride mod 4.
+    for sw in [0, SWIZZLE] {
+        for tid in [0, ADD_TID] {
+            for select in 0..4 {
+                for index_stride in 0..4 {
+                    let mut flags = held;
+                    if flags[w3].hold(bad | ADD_TID | SELECT | INDEX_STRIDE, tid | select << 28 | index_stride << 21).is_none()
+                        || flags[w1].hold(SWIZZLE, sw).is_none()
+                    {
+                        continue;
+                    }
+                    let stride_classes = if sw == 0 { 1 } else if select == 3 { 1 << 14 } else { 4 };
+                    let mask = match stride_classes { 1 => 0, 4 => 3 << 16, _ => STRIDE };
+                    let stride_classes = if flags[w1].mask & mask == mask {
+                        let stride = (flags[w1].bits & mask) >> 16;
+                        stride..stride + 1
+                    } else {
+                        0..stride_classes
+                    };
+                    for stride in stride_classes {
+                        let mut field = flags;
+                        if field[w1].hold(mask, stride << 16).is_none() {
+                            continue;
+                        }
+                        let HeldBits { mask, bits } = field[w2];
+                        if probe(field, bits) { return (true, true); }
+                        let free = !mask;
+                        if bits == 0 && free != 0 && probe(field, 1 << free.trailing_zeros()) {
+                            return (true, true);
+                        }
+                        if free != 0 && probe(field, bits | free) { return (true, true); }
+                    }
+                }
+            }
+        }
+    }
+    (pass, fail)
+}
+
+#[cfg(test)]
+#[test]
+fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
+    use rdna::analysis::{Prov, ResKind, Resource};
+    let res = Resource { kind: ResKind::Buffer, dwords: (0..4).map(Prov::User).collect(),
+        written: false, read: true, formatted: false, atomic: false, table: None, extent: None,
+        proven_extent: Some(4), proven_index: 0, proven_voffset: 4, proven_soffset: 0, scalar: false };
+    let accepts = |v: &Vsharp| super::buffer_range(v, &res, true, false).is_ok();
+    // When a swizzled stride word also supplies NUM_RECORDS, the
+    // SWIZZLE_ENABLE bit is a lower bound on the raw count. An independent
+    // count of one would trigger a refusal, but cannot occur in that case.
+    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000 };
+    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28 };
+    let held = [HeldBits::default(), sw, HeldBits::default(), select3];
+    assert_eq!(joint_range_outcomes(held, [0, 1, 1, 3], accepts), (true, false));
+    assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, true));
+
+    // Compare with brute force on all completions of several sparse
+    // masks. Take every select, index-stride, TYPE and ADD_TID value,
+    // including jointly unproved count/stride and every stride residue.
+    for swizzle in 0..=1 {
+        for tid in 0..=1 {
+            for select in 0..4 {
+                for index_stride in 0..4 {
+                    for typ in 0..4 {
+                        let word3 = typ << 30 | select << 28 | tid << 23 | index_stride << 21;
+                        let base = swizzle << 31 | 0x40000;
+                        let mut expected = (false, false);
+                        for stride_low in 0..4 {
+                            for count in 0..=7 {
+                                let word1 = base | stride_low << 16;
+                                let result = accepts(&Vsharp::decode(&[u32::MAX, word1, count, word3]));
+                                expected.0 |= result;
+                                expected.1 |= !result;
+                            }
+                        }
+                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX },
+                            HeldBits { mask: !(3 << 16), bits: base }, HeldBits { mask: !7, bits: 0 },
+                            HeldBits { mask: u32::MAX, bits: word3 }];
+                        assert_eq!(joint_range_outcomes(fields, [0, 1, 2, 3], accepts), expected);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(

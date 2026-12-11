@@ -103,12 +103,16 @@ struct NativeSamples {
     assumed_fail: bool,
     tainted_pass: bool,
     tainted_fail: bool,
+    branches: BTreeSet<(bool, &'static str)>,
 }
 
 impl NativeSamples {
     fn observe(&mut self, visit: &super::super::Check) {
         if !visit.native_predicate {
             return;
+        }
+        if let Outcome::Selector { taken, route } = visit.outcome {
+            self.branches.insert((taken, route));
         }
         match visit.outcome {
             Outcome::Exact(true) | Outcome::Selector { taken: true, .. } => self.pass = true,
@@ -160,13 +164,26 @@ fn dispatch_native_predicate_audit() {
                 let satisfies = entry.is_some_and(|s| {
                     let pair = s.pass && s.fail;
                     let tainted_pair = s.tainted_pass && s.tainted_fail;
+                    let reached = |pass, fail| s.branches.contains(&(true, pass)) && s.branches.contains(&(false, fail));
+                    match row.id {
+                        "dispatch.resource.table_address" => return reached("table_address_resolved", "table_address_refused"),
+                        "dispatch.resource.table_words" => return reached("table_words_read", "table_word_read_refused"),
+                        "dispatch.resource.table_selection" => return reached("table_selected_binding", "table_selected_null")
+                            && s.branches.contains(&(false, "table_selected_outside_extent")),
+                        "dispatch.resource.buffer_range" => return s.domain && reached("buffer_range_accepted", "buffer_range_refused"),
+                        "dispatch.resource.buffer_place" => return reached("global_pointer_mapped", "global_pointer_unmapped"),
+                        "dispatch.overwrite.rectangles" => return reached("overwrite_level_has_rectangles", "overwrite_level_has_no_rectangles"),
+                        "dispatch.overwrite.whole" => return reached("overwrite_whole_origin_launch", "overwrite_launch_refused"),
+                        "dispatch.overwrite.arm" | "dispatch.overwrite.done" => return reached("overwrite_notify", "overwrite_skip_notify"),
+                        _ => {}
+                    }
                     match row.mode {
                         "T" => tainted_pair,
                         "T/V" => pair && tainted_pair && s.domain,
                         // These V predicates have full finite or proved partitions
                         // exercised in the named fixture. The other V rules also
                         // emit an interval, mask or finite-domain replay visit.
-                        "V" if matches!(row.id, "dispatch.partial_enable" | "dispatch.overwrite.rectangles") => pair,
+                        "V" if row.id == "dispatch.partial_enable" => pair,
                         "V" => pair && s.domain,
                         "P" if matches!(row.id, "dispatch.packet_decode" | "dispatch.indirect.placement"
                             | "dispatch.indirect.writer" | "dispatch.resource.sampler_view") => pair,

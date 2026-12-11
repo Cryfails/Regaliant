@@ -433,6 +433,7 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
 
 use super::issue::allwhy;
 use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
+use allwhy::what_if::shader_probe;
 
 const fn sh_address(index: u32) -> u32 {
     0xb000 + 4 * index
@@ -1734,6 +1735,11 @@ pub(crate) enum ComputeLookup<'a> {
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
 
+    /// Request an ephemeral diagnostic form of the already selected store variant.
+    fn what_if_table_shader(&self, _id: &ComputeId, _shader: vk::ShaderEXT, _code: &[rdna::Inst]) -> Result<vk::ShaderEXT, &'static str> {
+        Err("table_probe_stored_spec_unavailable")
+    }
+
     /// `compute`, choosing among several stored programs of one id by the dispatch's own resource specs. The default
     /// ignores them. A store that holds one id under several resource specs overrides it: exactly one match, else a
     /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`). `addresses`: a buffer's V# is written by a shader of
@@ -2078,6 +2084,21 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
     super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 })
 }
 
+fn buffer_range_with<const WHAT_IF: bool>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
+    resource: u64, trace: &mut ShadowTrace<'_, WHAT_IF>,
+) -> Result<Option<u64>, &'static str> {
+    let range = buffer_range(v, res, addressed, wave64);
+    if WHAT_IF {
+        let (taken, route, reason) = match range {
+            Ok(_) => (true, "buffer_range_accepted", None),
+            Err(reason) => (false, "buffer_range_refused", Some(reason)),
+        };
+        trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Selector { taken, route }, reason);
+    }
+    range
+}
+
 /// V# NUM_RECORDS is free, with its other words and the program held.
 /// For a nonzero count only the swizzled select-3 route can change whether
 /// the range predicate accepts. Its two upper-bound comparisons are
@@ -2259,6 +2280,11 @@ pub trait CsGpu {
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
+        Err("table_probe_resolver_unavailable")
+    }
+
+    fn push_table_probe(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _address: u64) {}
     /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
     /// by the kernel when its batch's dispatch executes (possibly before this command's place in the stream: an update recorded
     /// in the stream would overwrite what the kernel wrote).
@@ -2781,6 +2807,32 @@ fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>
         })
 }
 
+fn table_probe_requests<const WHAT_IF: bool>(
+    trace: &mut ShadowTrace<'_, WHAT_IF>, requests: &mut Vec<shader_probe::Request>, capacity: usize,
+    table: usize, entries: usize, first_job: Option<usize>, known_base: Option<u64>, block_word: impl Fn(usize) -> usize,
+) {
+    // A zero-length row can still be selected out of range. Its fixed
+    // column 0 provides an identity for that refusal, never a read of a T#.
+    let wanted = entries.max(1);
+    let captured = wanted.min(capacity - requests.len());
+    for entry in 0..captured {
+        requests.push(shader_probe::Request {
+            table, entry, block_word: block_word(entry), resolver_job: first_job.map(|first| first + entry), known_base,
+        });
+    }
+    if captured < wanted {
+        let outcome = ShadowOutcome::Unresolved(shader_probe::OVERFLOW);
+        let first_omitted = (table as u64) << 32 | captured as u64;
+        trace.indexed(ShadowCheck::TableSelection, first_omitted, 0, outcome, None);
+        if first_job.is_some() {
+            trace.indexed(ShadowCheck::TableWords, first_omitted, 0, outcome, None);
+            if captured == 0 && known_base.is_none() {
+                trace.indexed(ShadowCheck::TableAddress, table as u64, 0, outcome, None);
+            }
+        }
+    }
+}
+
 /// The mip block row of one storage image bound per level (`rdna::translate::mip_block_offset`): the bindless index of the storage view
 /// of each level from the T#'s base level, `views` in level order (the views past the T#'s last level repeat the last; the
 /// translation clamps the level to the row). Each view's entry is keyed by the T# words of its level (the T#'s base level field set to
@@ -3137,6 +3189,13 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
+        self.place_with::<false>(arena, range, storage, None)
+    }
+
+    fn place_with<const WHAT_IF: bool>(
+        &self, arena: &dyn Arena, range: GuestRange, storage: bool,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>,
+    ) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
         super::ranges::guest_range(base, len).map_err(|name| Why::at(name, base))?;
@@ -3152,7 +3211,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         if u32::try_from(len).is_err() {
             return Err(Why::at("buffer_over_shader_range", base));
         }
-        let buf = arena.locate(range).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
+        let located = arena.locate(range);
+        if WHAT_IF && let Some((trace, resource)) = pointer {
+            let (taken, route) = match located {
+                Ok(_) => (true, "global_pointer_mapped"),
+                Err(_) => (false, "global_pointer_unmapped"),
+            };
+            trace.native(ShadowCheck::BufferPlace, resource, 1, ShadowOutcome::Selector { taken, route },
+                located.as_ref().err().copied());
+        }
+        let buf = located.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
             super::ranges::storage_window(buf.offset, len, self.gpu.storage_align().max(4), max)
@@ -3443,7 +3511,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
         // The launch is whole groups from the origin (a fill proof needs it): no start offset, no arguments, and a
         // thread count that is not rounded up to a group.
-        let whole_groups = start == [0, 0, 0] && args.is_none() && whole_threads;
+        let whole_groups = overwrite::whole_groups(start, args.is_some(), whole_threads);
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
@@ -3597,6 +3665,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
+        let mut probe_requests = Vec::new();
+        let probe_capacity = if WHAT_IF && run_all && bindless {
+            trace.scope().map(|scope| scope.shader_probe.remaining())
+        } else {
+            None
+        };
         // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
         // key purpose of their views (`Purpose::srgb_of`) and the proof a force-degamma sampler needs (`sampler_uses`).
         let mut srgb_res = vec![false; plan.resources.len()];
@@ -3728,7 +3802,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        let size = buffer_range(&v, res, addressed, wave64).map_err(|n| Why::at(n, v.base))?;
+                        let size = buffer_range_with(&v, res, addressed, wave64, i as u64, trace).map_err(|n| Why::at(n, v.base))?;
                         if res.scalar {
                             (v.base & !3, size, 0, u32::MAX)
                         } else {
@@ -3747,7 +3821,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         }
                         Err(name) => return Err(Why::at(name, base)),
                     };
-                    let placed = self.place(cx.io.arena, GuestRange { base, len }, !addressed)?;
+                    let placed = self.place_with::<WHAT_IF>(cx.io.arena, GuestRange { base, len }, !addressed,
+                        (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64)))?;
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -3996,6 +4071,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
                     // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
                     let source = table_sources.next().expect("one source per image table");
+                    let probe_base = if probe_capacity.is_some() {
+                        source.as_ref().and_then(|s| matches!(s.addr, Addr::Known(_)).then_some(s.base))
+                    } else { None };
                     let read = match source {
                         Some(source) => read_table(&guest, source, false)?,
                         // Run-all exposes a zero-length table. The translated bounds check sends
@@ -4011,6 +4089,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             }
                             super::lodfeed::compute_gpu_resolved(false, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod, &mut |why| self.gpu.lod_note(why, lod_at));
                             let extent = layout.reserve(&mut block, entries.len());
+                            if let Some(capacity) = probe_capacity {
+                                let row = layout.entries(extent);
+                                table_probe_requests(trace, &mut probe_requests, capacity, i, entries.len(),
+                                    (!entries.is_empty()).then_some(jobs.len()), probe_base, |k| row.at(k));
+                            }
                             jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
                             continue;
                         }
@@ -4062,7 +4145,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // The table of a program with a descriptor set of its own is the set's array of `IMAGE_TABLE_LEN` elements; the fixed layout's
                     // is as long as the table (`TableLayout::reserve`).
                     if bindless {
-                        layout.reserve(&mut block, read.len());
+                        let extent = layout.reserve(&mut block, read.len());
+                        if let Some(capacity) = probe_capacity {
+                            let row = layout.entries(extent);
+                            table_probe_requests(trace, &mut probe_requests, capacity, i, read.len(),
+                                None, probe_base, |k| row.at(k));
+                        }
                     } else if read.len() > tr::IMAGE_TABLE_LEN as usize {
                         return Err(Why::at(refusal::IMAGE_TABLE_OVER, at.packet));
                     }
@@ -4529,6 +4617,25 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
+        let (probe_ticket, probe_shader) = if WHAT_IF && !probe_requests.is_empty() && let Some(scope) = trace.scope() {
+            match scope.shader_probe.begin(*at, cb, probe_requests, &block) {
+                Ok(mut ticket) => {
+                    let shader = scope.shader_probe.shader(prog.object.shader, || {
+                        let insts = Self::decode_program(cx.io.arena, program, code_base)?;
+                        cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
+                    });
+                    ticket.selection(shader.map(|_| ()));
+                    (Some(ticket), shader.ok())
+                }
+                Err(name) => {
+                    for check in [ShadowCheck::TableAddress, ShadowCheck::TableWords, ShadowCheck::TableSelection] {
+                        scope.check(*at, check.rule(), 0, ShadowOutcome::Unresolved(name), None);
+                    }
+                    (None, None)
+                }
+            }
+        } else { (None, None) };
+        let probe_outputs = probe_ticket.as_ref().map_or_else(Vec::new, shader_probe::Ticket::resolver_outputs);
         if let Some(runs) = &runs {
             let uses = cx.unrun.records_uses();
             let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == super::resolve::Kind::Image) {
@@ -4540,13 +4647,29 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
+                let mut first = 0;
                 super::resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                    if WHAT_IF && !probe_outputs.is_empty() {
+                        let end = first + chunk.len();
+                        let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
+                            .map(|&(i, addr)| (i - first, addr)).collect();
+                        first = end;
+                        if !outputs.is_empty() && let Ok(recorded) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
+                            at.queue, ring, runs, uses, Some(picture_ring), &outputs)
+                        {
+                            return Ok(recorded);
+                        }
+                    }
                     self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-                self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                let probed = WHAT_IF && !probe_outputs.is_empty()
+                    && self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs).is_ok();
+                if !probed {
+                    self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                }
             }
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
@@ -4614,9 +4737,17 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
-        let recorded = self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        let recorded = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
+            self.gpu.push_table_probe(cb, &prog.object, ticket.address());
+            self.gpu.dispatch(cb, &ComputeObject { shader, ..prog.object }, &descs, launch)
+        } else {
+            self.gpu.dispatch(cb, &prog.object, &descs, launch)
+        };
         if WHAT_IF { trace.record(2, &recorded); }
         recorded.map_err(Why::new)?;
+        if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
+            scope.shader_probe.copy(cb, ticket);
+        }
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
         }
@@ -5281,6 +5412,14 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs)?;
+        if recorded {
+            self.table_in = None;
+        }
+        Ok(recorded)
+    }
+
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let c = crate::gpu::vk::ctx();
         if self.host_ring.is_none() {
@@ -5348,6 +5487,13 @@ impl CsGpu for VkGpu {
         bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+    }
+
+    fn push_table_probe(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, address: u64) {
+        unsafe {
+            crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout,
+                super::bindless::PUSH_RANGE[0].stage_flags, 32, &address.to_le_bytes());
+        }
     }
 
     fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {

@@ -26,7 +26,21 @@ pub(super) struct Launch<'a> {
     pub whole_groups: bool,
 }
 
+#[inline]
+pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool) -> bool {
+    start == [0; 3] && !indirect && whole_threads
+}
+
 use super::{ShadowCheck, ShadowOutcome, ShadowTrace};
+
+fn branch<const WHAT_IF: bool>(
+    trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, check: ShadowCheck,
+    instance: u64, part: u8, taken: bool, pass: &'static str, fail: &'static str,
+) {
+    if WHAT_IF && let Some(trace) = trace {
+        trace.native(check, instance, part, ShadowOutcome::Selector { taken, route: if taken { pass } else { fail } }, None);
+    }
+}
 
 /// Run the real store gate; only the replay specialization observes the operands.
 fn stores_only<'a, const WHAT_IF: bool>(
@@ -40,8 +54,6 @@ fn stores_only<'a, const WHAT_IF: bool>(
             trace.native(ShadowCheck::OverwriteWriteOnly, instance, part * 4 + field as u8,
                 ShadowOutcome::Selector { taken: flag, route: "overwrite_resource_flag" }, None);
         }
-        trace.native(ShadowCheck::OverwriteEligible, instance, part,
-            ShadowOutcome::Selector { taken: shapes.is_some(), route: "overwrite_resource_and_shape" }, None);
         let shape = if !write_only_image(res) {
             ShadowOutcome::NotApplicable("resource_not_storage_write_only")
         } else if let Some(stores) = stores {
@@ -51,6 +63,8 @@ fn stores_only<'a, const WHAT_IF: bool>(
         };
         trace.native(ShadowCheck::OverwriteShape, instance, part, shape, stores.and_then(|s| s.as_ref().err().copied()));
     }
+    branch(trace, ShadowCheck::OverwriteEligible, instance, part, shapes.is_some(),
+        "overwrite_store_shapes_available", "overwrite_no_usable_store_shape");
     shapes
 }
 
@@ -76,16 +90,16 @@ fn apply<const WHAT_IF: bool>(
     let instance = (resource as u64) << 32 | u64::from(rel);
     let shapes = stores_only(res, stores, &mut trace, instance, part);
     let accepted = shapes.is_some() && launch.whole_groups;
-    if WHAT_IF && let Some(trace) = &mut trace {
-        if shapes.is_some() {
-            trace.native(ShadowCheck::OverwriteWhole, instance, part,
-                ShadowOutcome::Selector { taken: launch.whole_groups, route: "overwrite_launch_whole_groups" }, None);
-        }
-        let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
-        trace.native(stage, instance, 0,
-            ShadowOutcome::Selector { taken: accepted, route: "overwrite_proof_delivered" }, None);
+    if WHAT_IF && shapes.is_some() {
+        branch(&mut trace, ShadowCheck::OverwriteWhole, instance, part, launch.whole_groups,
+            "overwrite_whole_origin_launch", "overwrite_launch_refused");
     }
-    let Some(shapes) = shapes.filter(|_| accepted) else { return };
+    let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
+    let Some(shapes) = shapes.filter(|_| accepted) else {
+        branch(&mut trace, stage, instance, 0, false, "overwrite_notify", "overwrite_skip_notify");
+        return;
+    };
+    branch(&mut trace, stage, instance, 0, true, "overwrite_notify", "overwrite_skip_notify");
     let layers = crate::gpu::native_frame::images::texture_layers(words);
     let count = std::cell::Cell::new(None);
     notify(&|| {
@@ -93,13 +107,13 @@ fn apply<const WHAT_IF: bool>(
         if WHAT_IF { count.set(Some(rectangles.len())); }
         rectangles
     });
-    if WHAT_IF && let Some(trace) = trace {
-        let count = count.get();
-        trace.native(ShadowCheck::OverwriteRequest, instance, part,
-            ShadowOutcome::Selector { taken: count.is_some(), route: "image_store_requested_rectangles" }, None);
-        if let Some(n) = count {
-            trace.native(ShadowCheck::OverwriteRects, instance, part,
-                ShadowOutcome::Selector { taken: n != 0, route: "proved_overwrite_rectangles" }, None);
+    if WHAT_IF {
+        let requested = count.get();
+        branch(&mut trace, ShadowCheck::OverwriteRequest, instance, part, requested.is_some(),
+            "overwrite_rectangles_requested", "overwrite_rectangles_not_requested");
+        if let Some(n) = requested {
+            branch(&mut trace, ShadowCheck::OverwriteRects, instance, part, n != 0,
+                "overwrite_level_has_rectangles", "overwrite_level_has_no_rectangles");
         }
     }
 }
@@ -138,7 +152,7 @@ pub(in crate::gpu::native_frame) mod tests {
     use super::*;
     use crate::gpu::native_frame::issue::seam::{Io, Surface};
     use crate::gpu::native_frame::regs::Regs;
-    use crate::gpu::native_frame::storeproof::{Grid, Level, Slice};
+    use crate::gpu::native_frame::storeproof::{Bound, Grid, Level, Slice};
 
     /// A store that answers nothing and notes the two calls of this module.
     #[derive(Default)]
@@ -238,7 +252,7 @@ pub(in crate::gpu::native_frame) mod tests {
     }
 
     pub(in crate::gpu::native_frame) fn overwrite_witnesses(
-        mut witness: impl FnMut(&crate::gpu::native_frame::issue::allwhy::what_if::Scope),
+        mut witness: impl FnMut(&ShadowScope),
     ) {
         use crate::gpu::native_frame::issue::allwhy::what_if::Scope;
         let shape = plane(Level::Base, Slice::Plane);
@@ -273,12 +287,124 @@ pub(in crate::gpu::native_frame) mod tests {
                 assert_eq!(observed.done.len(), usize::from(accepted));
                 if accepted && !skip_rectangles {
                     assert!(trace.has_outcome(ShadowCheck::OverwriteRects, ShadowOutcome::Selector {
-                        taken: rel == 0, route: "proved_overwrite_rectangles",
+                        taken: rel == 0,
+                        route: if rel == 0 { "overwrite_level_has_rectangles" } else { "overwrite_level_has_no_rectangles" },
                     }));
                 }
                 witness(&scope);
             }
         }
+        launch_shape_witnesses(at, &mut witness);
+    }
+
+    fn launch_shape_witnesses(at: At, witness: &mut impl FnMut(&ShadowScope)) {
+        // StoreShape::prove supports 1D, 2D, and 2D-array stores. These
+        // are all its constructors: axis permutations, optional Y, plane
+        // or constant/user/group slice, base/constant/user mip, and each
+        // coordinate's absent/constant/user bound. A group's other axes
+        // are independent, so use each mask of axes with count > 1.
+        // Nonempty group counts and matching powers of two are equivalent
+        // for coverage until a bound clamps, a grid misses, or the 24-bit
+        // coordinate limit is crossed (guard witnesses below).
+        let image = res(ResKind::Image, true, false, false);
+        let user = [2, 1, 3];
+        let array = [1, 0, 0, 13 << 28, 3, 0, 0, 0];
+        for multi_axes in 0..8 {
+            let groups: [u32; 3] = std::array::from_fn(|axis| 1 + ((multi_axes >> axis) & 1));
+            let local = [2, 4, 8];
+            let limits = [16; 3];
+            let threads = std::array::from_fn(|axis| groups[axis] * local[axis]);
+            // Direct group counts and aligned thread counts reach the
+            // same branch. Rounded thread dimensions, dispatch base and
+            // indirect arguments each fail the native whole-launch gate.
+            let mut partial = threads;
+            partial[0] -= 1;
+            let launches = [
+                (direct_launch(groups, [0; 3], 0, local, limits).unwrap(), false, true),
+                (direct_launch(threads, [0; 3], INITIATOR_USE_THREAD_DIMENSIONS, local, limits).unwrap(), false, true),
+                (direct_launch(partial, [0; 3], INITIATOR_USE_THREAD_DIMENSIONS, local, limits).unwrap(), false, false),
+                (direct_launch(groups.map(|n| n + 1), [1; 3], 0, local, limits).unwrap(), false, false),
+                // The indirect path holds no host-known group counts.
+                (DirectLaunch { base: [0; 3], end: [0; 3], count: [0; 3], whole_threads: true, past_end: false }, true, false),
+            ];
+            for x in 0..3 {
+                let grid = |axis: u8, bound| Grid { axis, shift: u32::from(axis) + 1, bound };
+                for y in (0..3).filter(|&y| y != x) {
+                    let z = 3 - x - y;
+                    let kinds = [(None, Slice::Plane), (Some(y), Slice::Plane), (Some(y), Slice::Const(1)),
+                        (Some(y), Slice::User(1)), (Some(y), Slice::Group(z))];
+                    for (y, slice) in kinds {
+                        let words = if slice == Slice::Plane { &W } else { &array };
+                        for (level, mip) in [(Level::Base, 0), (Level::Const(4), 4), (Level::User(2), user[2])] {
+                            for x_bound in [None, Some(Bound::Const(1)), Some(Bound::User(0))] {
+                                for y_bound in [None, Some(Bound::Const(1)), Some(Bound::User(0))] {
+                                    if y.is_none() && y_bound.is_some() { continue; }
+                                    let shape = StoreShape { x: grid(x, x_bound), y: y.map(|y| grid(y, y_bound)), slice, level };
+                                    for (geometry, indirect, eligible) in &launches {
+                                        let launch = Launch { user: &user, groups: geometry.end, local,
+                                            whole_groups: whole_groups(geometry.base, *indirect, geometry.whole_threads) };
+                                        audit_shape(at, &image, words, shape, &launch, mip, *eligible, witness);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Numeric branch boundaries independent of shape constructors.
+        for (groups, local, bound, expected) in [
+            (0, 2, None, false), (1, 1, None, false), (1, 3, None, false),
+            (1, 2, Some(Bound::Const(0)), false), (1, 2, Some(Bound::User(3)), false),
+            (1 << 23, 2, None, true), ((1 << 23) + 1, 2, None, false),
+            ((1 << 23) + 1, 2, Some(Bound::Const(4)), true),
+        ] {
+            let shape = StoreShape { x: Grid { axis: 0, shift: 1, bound }, y: None, slice: Slice::Plane, level: Level::Base };
+            let launch = Launch { user: &user, groups: [groups, 1, 1], local: [local, 1, 1], whole_groups: true };
+            audit_rectangles(at, &image, &W, shape, &launch, 0, expected, witness);
+        }
+    }
+
+    fn audit_shape(at: At, image: &Resource, words: &[u32; 8], shape: StoreShape, launch: &Launch<'_>,
+        mip: u32, eligible: bool, witness: &mut impl FnMut(&ShadowScope)) {
+        if eligible {
+            // Both branches must reach the rectangle predicate with the
+            // same shape and launch. Only the requested mip changes.
+            audit_rectangles(at, image, words, shape, launch, mip, true, witness);
+            audit_rectangles(at, image, words, shape, launch, (mip + 1) % 16, false, witness);
+        } else {
+            audit_rectangles(at, image, words, shape, launch, mip, false, witness);
+        }
+    }
+
+    fn audit_rectangles(at: At, image: &Resource, words: &[u32; 8], shape: StoreShape, launch: &Launch<'_>,
+        mip: u32, has_rects: bool, witness: &mut impl FnMut(&ShadowScope)) {
+        let mut observed = Note::default();
+        let mut canonical = Note::default();
+        let store = Ok(vec![shape]);
+        let mut scope = ShadowScope::default();
+        let mut trace = ShadowTrace::<true>::new(Some(&mut scope), at);
+        arm_with(&mut observed, image, Some(&store), words, mip, launch, 0, Some(&mut trace));
+        done_with(&mut observed, image, Some(&store), 1, mip, words, mip, launch, 0, Some(&mut trace));
+        arm(&mut canonical, image, Some(&store), words, mip, launch);
+        done(&mut canonical, image, Some(&store), 1, mip, words, mip, launch);
+        assert_eq!(observed.armed, canonical.armed);
+        assert_eq!(observed.done, canonical.done);
+        for part in 0..2 {
+            let whole = launch.whole_groups;
+            let whole_route = if whole { "overwrite_whole_origin_launch" } else { "overwrite_launch_refused" };
+            assert!(trace.has_native_branch(ShadowCheck::OverwriteWhole, part, whole, whole_route));
+            let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
+            let notify = if whole { "overwrite_notify" } else { "overwrite_skip_notify" };
+            assert!(trace.has_native_branch(stage, 0, whole, notify));
+            if whole {
+                let branch = if has_rects { "overwrite_level_has_rectangles" } else { "overwrite_level_has_no_rectangles" };
+                assert!(trace.has_native_branch(ShadowCheck::OverwriteRects, part, has_rects, branch));
+            }
+        }
+        assert_eq!(observed.armed.first().is_some_and(|(_, rects)| !rects.is_empty()), has_rects);
+        assert_eq!(observed.done.first().is_some_and(|(_, _, rects)| !rects.is_empty()), has_rects);
+        witness(&scope);
     }
 
     #[test]

@@ -529,10 +529,17 @@ struct Pipe {
     layout: vk::PipelineLayout,
 }
 
-fn pipe<const PICTURES: bool>() -> Result<&'static Pipe, &'static str> {
+fn pipe<const PICTURES: bool, const TABLE_PROBE: bool>() -> Result<&'static Pipe, &'static str> {
     static PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
     static PICTURE_PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
-    let pipe = if PICTURES { &PICTURE_PIPE } else { &PIPE };
+    static PROBE_PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    static PICTURE_PROBE_PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    let pipe = match (PICTURES, TABLE_PROBE) {
+        (false, false) => &PIPE,
+        (true, false) => &PICTURE_PIPE,
+        (false, true) => &PROBE_PIPE,
+        (true, true) => &PICTURE_PROBE_PIPE,
+    };
     pipe.get_or_init(|| {
         let c = ctx();
         if !c.device_addresses {
@@ -541,7 +548,9 @@ fn pipe<const PICTURES: bool>() -> Result<&'static Pipe, &'static str> {
         unsafe {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::RESOLVE_PC_DWORDS }];
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("desc resolve layout: {e}"))?;
-            let code = if PICTURES {
+            let code = if TABLE_PROBE {
+                rdna::kernels::desc_resolve_table_probe::<PICTURES>()
+            } else if PICTURES {
                 rdna::kernels::desc_resolve_pictures()
             } else {
                 rdna::kernels::desc_resolve()
@@ -572,7 +581,7 @@ pub(super) fn picture_pipeline() -> Result<(), &'static str> {
     if !picture_push_fits(ctx().limits.max_push_constants_size) {
         return Err("prt_picture_descriptor_push_limit");
     }
-    pipe::<true>().map(|_| ()).map_err(|_| "prt_picture_descriptor_pipeline_unavailable")
+    pipe::<true, false>().map(|_| ()).map_err(|_| "prt_picture_descriptor_pipeline_unavailable")
 }
 
 #[test]
@@ -584,7 +593,7 @@ fn picture_resolver_uses_the_ordinary_push_range() {
 
 /// Whether the resolver kernel can run on this device (buffer addresses and its pipeline).
 pub fn available() -> bool {
-    pipe::<false>().is_ok()
+    pipe::<false, false>().is_ok()
 }
 
 type Buf = (vk::Buffer, vk::DeviceMemory, u64);
@@ -799,30 +808,52 @@ impl Resolver {
     /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
-        self.record_variant::<false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0)
+        self.record_variant::<false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[])
     }
 
     pub(super) fn record_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.record_variant::<true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring)
+        self.record_variant::<true, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[])
     }
 
-    fn record_variant<const PICTURES: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64) -> Result<bool, &'static str> {
+    pub(super) fn record_table_probe(
+        &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
+        ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],
+    ) -> Result<bool, &'static str> {
+        if let Some(pictures) = picture_ring {
+            self.record_variant::<true, true>(cb, jobs, stamp, seq, queue, ring, runs, true, pictures, probe)
+        } else {
+            self.record_variant::<false, true>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, probe)
+        }
+    }
+
+    fn record_variant<const PICTURES: bool, const TABLE_PROBE: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)]) -> Result<bool, &'static str> {
         if jobs.is_empty() {
             return Ok(false);
         }
         if ring == 0 {
             return Err(refusal::NO_RING);
         }
-        let pipe = pipe::<PICTURES>()?;
+        let pipe = pipe::<PICTURES, TABLE_PROBE>()?;
         let c = ctx();
         let mut words: Vec<u32> = Vec::with_capacity(jobs.len() * rdna::kernels::RESOLVE_JOB_DWORDS as usize);
         for j in jobs {
             let block_addr = c.buffer_address(j.block.0) + j.block.1;
             words.extend(encode(j, block_addr, seq, queue)?);
         }
+        if TABLE_PROBE {
+            for &(index, address) in probe {
+                let job = jobs.get(index).ok_or(refusal::REFUSED)?;
+                if job.kind != Kind::Image || job.flags & rdna::kernels::JOB_FLAG_TABLE_ENTRY == 0 {
+                    return Err(refusal::REFUSED);
+                }
+                let offset = index * rdna::kernels::RESOLVE_JOB_DWORDS as usize;
+                words[offset + 14] = address as u32;
+                words[offset + 15] = (address >> 32) as u32;
+            }
+        }
         let bytes = words.len() as u64 * 4;
         let (buffer, base, ptr) = self.job_area()?;
-        let joined = !PICTURES && self.joins(cb, stamp, jobs.len(), ring, runs, uses);
+        let joined = !PICTURES && !TABLE_PROBE && self.joins(cb, stamp, jobs.len(), ring, runs, uses);
         let header_words = if PICTURES { rdna::kernels::RESOLVE_PICTURE_HEADER_DWORDS } else { rdna::kernels::RESOLVE_HEADER_DWORDS };
         let header_bytes = 4 * u64::from(header_words);
         if joined {
@@ -926,7 +957,7 @@ impl Resolver {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
         self.at = header + header_bytes + bytes;
-        self.batch = (!PICTURES).then_some(Batch {
+        self.batch = (!PICTURES && !TABLE_PROBE).then_some(Batch {
             cb,
             recording: stamp.recording,
             epoch: stamp.now,

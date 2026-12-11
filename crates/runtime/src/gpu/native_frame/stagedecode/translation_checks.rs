@@ -942,6 +942,12 @@ pub(crate) fn translation_refusal_audit_visits_deciding_branches() -> Vec<String
 }
 
 #[test]
+fn graphics_descriptor_domain_reaches_both_resource_resolution_branches() {
+    let seen = capture(super::wiftrans::tests::graphics_descriptor_domain_fixtures);
+    assert!(witness_pair(&seen, Resources, Values("graphics_descriptor_checked_fields_domain")));
+}
+
+#[test]
 fn translation_audit_requires_the_same_decision_and_prescribed_source_on_each_branch() {
     let input = Tainted(PROGRAM_WORDS);
     let seen = capture(|| {

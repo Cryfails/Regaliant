@@ -2904,7 +2904,11 @@ impl<C: Census> NativeStages<C> {
                         stood.push(compute::empty_image_table(e.addr.unwrap_or(addr), e.verdict));
                         Ok(None)
                     }
-                    Err(e) => return Err(refused(e)),
+                    Err(e) => {
+                        #[cfg(test)]
+                        translation_checks::observe(translation_checks::Decision::Resources, false);
+                        return Err(refused(e));
+                    }
                 };
                 if let Ok(Some(source)) = &source {
                     source.include_backing_with(&mut table_backings, plan, i, watch);
@@ -3162,9 +3166,15 @@ impl<C: Census> NativeStages<C> {
                     stage_failure(error, format_args!("{stage}:resource:{i}"), evidence);
                     evidence.unevaluated(format!("{stage}_stage_resource:{i}:dependent_binding"));
                 }
-            } else {
-                result?;
+            } else if let Err(error) = result {
+                #[cfg(test)]
+                translation_checks::observe(translation_checks::Decision::Resources, false);
+                return Err(error);
             }
+        }
+        #[cfg(test)]
+        if !OBSERVE {
+            translation_checks::observe(translation_checks::Decision::Resources, true);
         }
         Ok((specs, resources, gpu))
     }

@@ -7639,7 +7639,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsumer for DrawLane<C, P, W> {
-    fn what_if_stages(&self, at: At, c: &CommandCtx<'_>, cx: &Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
+    fn what_if_stages(&mut self, at: At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
         use allwhy::what_if::{Outcome, wiftrans::{Check, record}};
         let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
         if mode == Some(targets::CB_MODE_RESOLVE) {
@@ -7663,6 +7663,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
             scope.guarded(at, "draw_predicate_passes", visit_route);
         } else {
             visit_route(scope);
+        }
+        if scope.shader_probes.needs_capture(at) {
+            self.close(cx);
+            scope.shader_probes.capture_graphics(at, cx.io.rec);
         }
     }
 

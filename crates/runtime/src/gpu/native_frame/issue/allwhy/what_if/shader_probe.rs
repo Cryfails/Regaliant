@@ -38,11 +38,15 @@ use std::{
     time::Instant,
 };
 
+mod descriptor_snapshot;
 mod readback;
+pub(in crate::gpu::native_frame) use readback::GraphicsInputs;
+use readback::{Bound, Descriptor};
 
 const COMPUTE: u8 = 2;
-pub(in crate::gpu::native_frame) const MAX_DESCRIPTOR_ROWS: u64 = readback::MAX_ROWS;
+pub(in crate::gpu::native_frame) const MAX_DESCRIPTOR_ROWS: u64 = descriptor_snapshot::MAX_ROWS;
 const MAX_JOBS: usize = 8;
+const MAX_GRAPHICS_INPUT_CHECKS: usize = 32;
 const MAX_GROUP_INVOCATIONS: u32 = 64;
 const MAX_LOOP_TRIPS: u32 = 32;
 const INPUT_WORDS: usize = 16;
@@ -59,8 +63,9 @@ static UNCONFIRMED_BATCH: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub(crate) struct Queue {
     jobs: Vec<(Job, Vec<At>)>,
-    readback: readback::Probe,
+    readback: descriptor_snapshot::Probe,
     descriptors: Vec<PendingEmission>,
+    graphics_input_checks: usize,
 }
 
 struct PendingEmission {
@@ -70,7 +75,7 @@ struct PendingEmission {
     plan: Plan,
     regs: ComputeRegs,
     wave64: bool,
-    resources: Vec<readback::Resource>,
+    resources: Vec<descriptor_snapshot::Resource>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -97,6 +102,7 @@ struct Job {
     groups: [u32; 3],
     draw: Draw,
     missing_users: u32,
+    graphics: Option<GraphicsInputs>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -251,6 +257,10 @@ fn bounded_loop(code: &[Inst], branch: usize, header: usize) -> bool {
 }
 
 fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Result<PrivateProbe, &'static str> {
+    execution_envelope(code, spec, plan, None)
+}
+
+fn execution_envelope(code: &[Inst], spec: &Spec, plan: &Plan, inputs: Option<&GraphicsInputs>) -> Result<PrivateProbe, &'static str> {
     let (last, body) = code.split_last().ok_or("probe_instruction_bytes_absent")?;
     if last.name() != Some("s_endpgm") || body.is_empty() {
         return Err("probe_ordinary_end_or_observation_point_absent");
@@ -261,12 +271,12 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Result<PrivateProbe, &'s
     if !plan.loads.is_empty() {
         return Err("probe_scalar_load_payload_has_no_private_binding");
     }
-    if plan.resources.len() > 1 {
+    if inputs.is_none() && plan.resources.len() > 1 {
         return Err("probe_multiple_resources_have_no_private_bindings");
     }
-    // RDNA2 ISA §§7–9 classify the sources the native plan found.
-    // Only the read-only raw V# class below has a private allocation.
-    if let Some(resource) = plan.resources.first() {
+    // Without captured resources the original synthetic envelope admits
+    // only a single read-only raw V# (RDNA2 ISA §§7–9).
+    if let Some(resource) = plan.resources.first().filter(|_| inputs.is_none()) {
         match resource.kind {
             ResKind::Image => return Err("probe_image_has_no_private_view"),
             ResKind::ImageTable => return Err("probe_image_table_has_no_private_extent"),
@@ -297,7 +307,7 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Result<PrivateProbe, &'s
             {
                 Some(256 + u32::from(ins.sdst()))
             }
-            (Enc::Vop1, Some("v_mov_b32")) if ins.vdst() == 0 && read(ins, ins.src(0)) => Some(0),
+            (Enc::Vop1, Some("v_mov_b32")) if (ins.vdst() == 0 || inputs.is_some()) && read(ins, ins.src(0)) => Some(u32::from(ins.vdst())),
             (Enc::Sop2, Some("s_add_u32"))
                 if users.contains(&u16::from(ins.sdst()))
                     && read(ins, ins.ssrc0())
@@ -325,6 +335,9 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Result<PrivateProbe, &'s
             // RDNA2 ISA 8.1.5 and MUBUF opcode 12. In the plain native
             // translation, a descriptor-backed read with no index, VGPR
             // offset, or SOFFSET reads precisely this private byte offset.
+            (Enc::Mubuf | Enc::Mtbuf | Enc::Mimg, _) if let Some(inputs) = inputs => {
+                Some(inputs.instruction(ins, &body[..i], plan)?)
+            }
             (Enc::Mubuf, Some("buffer_load_dword"))
                 if !ins.buf_idxen()
                     && !ins.buf_offen()
@@ -509,7 +522,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
         && rsrc1.is_some()
         && regs.user_sgprs() <= compute::MAX_USER_SGPRS
         && emission_geometry(regs).is_some()
-        && resources.iter().any(|r| matches!(r, ReplayResourceSpec::Device(rows) if rows.iter().any(readback::has_chains)))
+        && resources.iter().any(|r| matches!(r, ReplayResourceSpec::Device(rows) if rows.iter().any(descriptor_snapshot::has_chains)))
     {
         match scope.shader_probes.readback.record(cx, &resources) {
             Ok(resources) => {
@@ -522,7 +535,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
             Err(reason) => {
                 for resource in &mut resources {
                     if let ReplayResourceSpec::Device(rows) = resource {
-                        *resource = ReplayResourceSpec::Captured(rows.iter().map(|row| readback::cpu_words(row, reason)).collect());
+                        *resource = ReplayResourceSpec::Captured(rows.iter().map(|row| descriptor_snapshot::cpu_words(row, reason)).collect());
                     }
                 }
             }
@@ -850,7 +863,7 @@ fn replay_specialization(
             Unavailable(reason) => (Outcome::Unresolved(reason), "compute_descriptor_readback", Vec::new(), false),
             Captured(rows) => captured_domain(table, rows),
             Device(rows) => captured_domain(table, &rows.iter()
-                .map(|row| readback::cpu_words(row, "descriptor_snapshot_not_evaluated")).collect::<Vec<_>>()),
+                .map(|row| descriptor_snapshot::cpu_words(row, "descriptor_snapshot_not_evaluated")).collect::<Vec<_>>()),
             EmptyTable => (Outcome::Exact(true), "compute_image_table_empty", Vec::new(), true),
             Missing(reason) if table || resource.kind == ResKind::Image => captured_domain(table, &[[Err(reason); 8]]),
             Missing(reason) => (Outcome::Unresolved(reason), "compute_native_shader_specialization", Vec::new(), false),
@@ -875,11 +888,11 @@ fn replay_specialization(
 }
 
 impl PendingEmission {
-    fn finish(self, scope: &mut Scope, probe: &readback::Probe, fenced: bool) {
+    fn finish(self, scope: &mut Scope, probe: &descriptor_snapshot::Probe, fenced: bool) {
         let resources: Vec<_> = self.resources.into_iter().map(|resource| {
             match resource {
-                readback::Resource::Observed(spec) => spec,
-                readback::Resource::Device(rows) => ReplayResourceSpec::Captured(rows.into_iter()
+                descriptor_snapshot::Resource::Observed(spec) => spec,
+                descriptor_snapshot::Resource::Device(rows) => ReplayResourceSpec::Captured(rows.into_iter()
                     .map(|row| probe.words(fenced, row)).collect()),
             }
         }).collect();
@@ -1098,6 +1111,7 @@ fn capture(
             groups,
             draw: Draw::SINGLE,
             missing_users: 0,
+            graphics: None,
         })
         .collect())
 }
@@ -1130,9 +1144,10 @@ pub(in crate::gpu::native_frame) fn graphics(
     words: &[u32],
     code: &[Inst],
     plan: &Plan,
-    mut spec: Spec,
+    spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
     missing_users: u32,
+    inputs: Option<GraphicsInputs>,
 ) {
     let part = stage_part(spec.stage);
     // Each exclusion identifies the missing private Vulkan state. The
@@ -1157,18 +1172,13 @@ pub(in crate::gpu::native_frame) fn graphics(
         residual(scope, at, part, reason);
         return;
     }
-    let probe = match envelope(code, &spec, plan) {
+    let probe = match execution_envelope(code, &spec, plan, inputs.as_ref()) {
         Ok(probe) => probe,
         Err(reason) => {
             residual(scope, at, part, reason);
             return;
         }
     };
-    // The envelope proved that any resource is a raw load at a bounded,
-    // aligned byte offset. It gets a private storage descriptor, with bias
-    // zero, under the same layout as the compute probe. The raw instruction
-    // consumes neither FORMAT nor DST_SEL (RDNA2 ISA 8.1.5, MUBUF opcode 12).
-    spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
     if !scope.shader_probes.enqueue(
         Job {
             code: code.to_vec(),
@@ -1180,6 +1190,7 @@ pub(in crate::gpu::native_frame) fn graphics(
             groups: [1; 3],
             draw: Draw::SINGLE,
             missing_users,
+            graphics: inputs,
         },
         at,
     ) {
@@ -1187,10 +1198,41 @@ pub(in crate::gpu::native_frame) fn graphics(
     }
 }
 
+pub(in crate::gpu::native_frame) fn resource_candidate(words: &[u32], code: &[Inst], plan: &Plan) -> bool {
+    words.len() <= MAX_WORDS && plan.loads.is_empty() && plan.errors.is_empty()
+        && code.iter().all(|i| matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopp | Enc::Vop1 | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg))
+}
+
 impl Queue {
+    pub(in crate::gpu::native_frame) fn has_room(&self) -> bool {
+        self.jobs.len() < MAX_JOBS
+    }
+
+    pub(in crate::gpu::native_frame) fn admit_graphics_inputs(&mut self) -> bool {
+        if self.graphics_input_checks == MAX_GRAPHICS_INPUT_CHECKS { return false; }
+        self.graphics_input_checks += 1;
+        true
+    }
+
+    pub(in crate::gpu::native_frame) fn needs_capture(&self, at: At) -> bool {
+        self.jobs.iter().any(|(job, waiters)| {
+            waiters.first() == Some(&at) && job.graphics.as_ref().is_some_and(GraphicsInputs::needs_capture)
+        })
+    }
+
+    pub(in crate::gpu::native_frame) fn capture_graphics(&mut self, at: At, rec: &mut dyn crate::gpu::native_frame::issue::seam::Recorder) {
+        for (job, waiters) in &mut self.jobs {
+            if waiters.first() == Some(&at) && let Some(inputs) = &mut job.graphics {
+                inputs.record(rec);
+            }
+        }
+    }
+
     fn enqueue(&mut self, job: Job, at: At) -> bool {
         if let Some((_, entries)) = self.jobs.iter_mut().find(|(cached, _)| {
-            cached.words == job.words
+            cached.graphics.is_none()
+                && job.graphics.is_none()
+                && cached.words == job.words
                 && cached.spec == job.spec
                 && cached.user == job.user
                 && cached.groups == job.groups
@@ -1223,11 +1265,14 @@ impl Queue {
             pending.finish(scope, &self.readback, fenced);
         }
         let mut jobs = Vec::new();
-        for (job, waiters) in self.jobs {
+        for (mut job, waiters) in self.jobs {
             let part = stage_part(job.spec.stage);
             match if fenced {
                 prepare(job)
             } else {
+                if let Some(inputs) = job.graphics.take() {
+                    inputs.abandon_unfenced_copies();
+                }
                 Err("probe_canonical_fence_unobserved")
             } {
                 Ok(prepared) => jobs.push((prepared, waiters)),
@@ -1264,6 +1309,18 @@ impl Queue {
                                     (row.hits != 0).then_some(u64::from(row.value)),
                                     "private_shader_execution",
                                 );
+                            }
+                            if rows.first().is_some_and(|row| row.hits != 0) {
+                                for (range, bytes) in job.assets.iter().filter_map(Bound::written_bytes) {
+                                    // Report the readback of the private binding,
+                                    // including bytes outside the observed store.
+                                    let digest = bytes.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+                                        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+                                    });
+                                    scope.shader_checks.detail(at, stage_part(job.stage), &[format!(
+                                        "private_writable_buffer={:#x}+{:#x},fnv1a64={digest:016x}", range.base, range.len,
+                                    ).into()]);
+                                }
                             }
                             residual(
                                 scope,
@@ -1367,7 +1424,24 @@ fn compute_probe_fits(local: [u32; 3], groups: [u32; 3], limits: &vk::PhysicalDe
     })
 }
 
-fn prepare(job: Job) -> Result<Prepared, &'static str> {
+fn descriptors_fit(limits: &vk::PhysicalDeviceLimits, bindings: &[(u32, Descriptor)]) -> bool {
+    // Vulkan VkPhysicalDeviceLimits includes texel views in the sampled
+    // image and storage image descriptor limits, respectively.
+    let count = |types: &[vk::DescriptorType]| bindings.iter().filter(|(_, d)| types.contains(&d.ty())).count() as u32;
+    use vk::DescriptorType as Ty;
+    let samplers = count(&[Ty::SAMPLER]);
+    let sampled = count(&[Ty::SAMPLED_IMAGE, Ty::UNIFORM_TEXEL_BUFFER]);
+    let storage = count(&[Ty::STORAGE_IMAGE, Ty::STORAGE_TEXEL_BUFFER]);
+    let buffers = count(&[Ty::STORAGE_BUFFER]);
+    bindings.len() as u32 <= limits.max_per_stage_resources
+        && samplers <= limits.max_per_stage_descriptor_samplers.min(limits.max_descriptor_set_samplers)
+        && sampled <= limits.max_per_stage_descriptor_sampled_images.min(limits.max_descriptor_set_sampled_images)
+        && storage <= limits.max_per_stage_descriptor_storage_images.min(limits.max_descriptor_set_storage_images)
+        && buffers <= limits.max_per_stage_descriptor_storage_buffers.min(limits.max_descriptor_set_storage_buffers)
+        && bindings.iter().all(|(_, d)| !matches!(d, Descriptor::Buffer(ty, b) if *ty == Ty::STORAGE_BUFFER && b.range > u64::from(limits.max_storage_buffer_range)))
+}
+
+fn prepare(mut job: Job) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
     let stage = job.spec.stage;
     if stage == Stage::Compute {
@@ -1384,7 +1458,7 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
         Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS),
         Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS),
     };
-    let storage = 1 + job.plan.resources.len() as u32;
+    let storage = if job.graphics.is_none() { 1 + job.plan.resources.len() as u32 } else { 1 };
     let storage_bytes = if storage == 2 { result_bytes.max(INPUT_BYTES) } else { result_bytes };
     let sgpr_bytes = u64::from(translate::sgpr_data_dwords(&job.plan).next_multiple_of(4)) * 4;
     if hostlife::is_lost()
@@ -1416,13 +1490,15 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
         return Err("probe_stage_storage_unoffered");
     }
     let modes = offer_modes::current();
-    let out = translate::translate_private_probe(
+    let classes = job.graphics.as_ref().map(GraphicsInputs::texel_classes).unwrap_or_default();
+    let out = translate::translate_private_probe_with_texels(
         &job.code,
         &job.plan,
         &job.spec,
         modes.frame(flags),
         modes.stage_lanes(flags),
         job.probe,
+        &classes,
     )
     .map_err(|_| "probe_translation_refused")?;
     if !out.warnings.is_empty()
@@ -1431,31 +1507,29 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
     {
         return Err("probe_translation_or_offer_refused");
     }
-    let mut bindings = [None; 3];
+    let mut bindings = Vec::with_capacity(out.bindings.len());
     for binding in &out.bindings {
-        let index = match binding.kind {
-            BindingKind::SgprUniform => 0,
-            BindingKind::Debug => 1,
-            BindingKind::Buffer(0) if storage == 2 => 2,
-            _ => return Err("probe_private_bindings_unproved"),
-        };
-        if bindings[index].replace(binding.binding).is_some() {
+        if bindings.iter().any(|&(slot, _)| slot == binding.binding) {
             return Err("probe_private_bindings_unproved");
         }
+        bindings.push((binding.binding, binding.kind));
     }
-    let [Some(uniform), Some(debug), input] = bindings else {
-        return Err("probe_private_bindings_unproved");
-    };
-    if input.is_some() != (storage == 2) {
+    if !bindings.iter().any(|&(_, kind)| kind == BindingKind::SgprUniform)
+        || !bindings.iter().any(|&(_, kind)| kind == BindingKind::Debug) {
         return Err("probe_private_bindings_unproved");
     }
+    let mut uniform = vec![0; sgpr_bytes as usize / 4];
+    uniform[..job.user.len()].copy_from_slice(&job.user);
+    let assets = job.graphics.take().map(|inputs| inputs.prepare(c, &mut uniform, &job.plan)).transpose()?.unwrap_or_default();
     Prepared::create(
         c,
         &out.spirv,
-        [Some(uniform), Some(debug), input],
-        sgpr_bytes,
+        &bindings,
+        uniform,
         result_bytes,
         job,
+        assets,
+        storage == 2,
     )
 }
 
@@ -1464,6 +1538,7 @@ struct Prepared {
     uniform: Buffer,
     debug: Buffer,
     input: Option<Buffer>,
+    assets: Vec<Bound>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -1496,11 +1571,14 @@ impl Prepared {
     fn create(
         c: &'static device::Ctx,
         spirv: &[u32],
-        slots: [Option<u32>; 3],
-        sgpr_bytes: u64,
+        slots: &[(u32, BindingKind)],
+        data: Vec<u32>,
         result_bytes: u64,
         job: Job,
+        assets: Vec<Bound>,
+        synthetic_input: bool,
     ) -> Result<Self, &'static str> {
+        let sgpr_bytes = (data.len() * 4) as u64;
         let uniform = Buffer::private(
             sgpr_bytes,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -1513,8 +1591,8 @@ impl Prepared {
             MAX_ALLOCATION,
         )
         .map_err(|_| "probe_result_allocation_unavailable")?;
-        let input = slots[2]
-            .map(|_| {
+        let input = synthetic_input
+            .then(|| {
                 Buffer::private(
                     INPUT_BYTES,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -1528,6 +1606,7 @@ impl Prepared {
             uniform,
             debug,
             input,
+            assets,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
@@ -1552,38 +1631,36 @@ impl Prepared {
             Stage::Vertex => vk::ShaderStageFlags::VERTEX,
             Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         };
-        let types = [
-            vk::DescriptorType::UNIFORM_BUFFER,
-            vk::DescriptorType::STORAGE_BUFFER,
-            vk::DescriptorType::STORAGE_BUFFER,
-        ];
-        let layouts = slots
-            .iter()
-            .zip(types)
-            .filter_map(|(&slot, ty)| {
-                Some(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(slot?)
-                        .descriptor_type(ty)
-                        .descriptor_count(1)
-                        .stage_flags(flags),
-                )
-            })
-            .collect::<Vec<_>>();
-        let pools = [
-            vk::DescriptorPoolSize::default()
-                .ty(types[0])
-                .descriptor_count(1),
-            vk::DescriptorPoolSize::default()
-                .ty(types[1])
-                .descriptor_count(if made.input.is_some() { 2 } else { 1 }),
-        ];
+        let descriptors = slots.iter().map(|&(slot, kind)| {
+            let buffer = |ty, buffer: &Buffer, range| Descriptor::Buffer(ty, vk::DescriptorBufferInfo::default().buffer(buffer.handle()).range(range));
+            let storage = vk::DescriptorType::STORAGE_BUFFER;
+            let desc = match kind {
+                BindingKind::SgprUniform => buffer(vk::DescriptorType::UNIFORM_BUFFER, &made.uniform, sgpr_bytes),
+                BindingKind::Debug => buffer(storage, &made.debug, result_bytes),
+                BindingKind::Buffer(0) if let Some(input) = &made.input => buffer(storage, input, INPUT_BYTES),
+                BindingKind::Buffer(i) | BindingKind::TexelBuffer(i) | BindingKind::Image(i) | BindingKind::Sampler(i) => {
+                    made.assets.get(i).ok_or("probe_private_resource_binding_absent")?.descriptor(kind)?
+                }
+                _ => return Err("probe_private_bindings_unproved"),
+            };
+            Ok((slot, desc))
+        }).collect::<Result<Vec<_>, &'static str>>()?;
+        if !descriptors_fit(&c.limits, &descriptors) { return Err("probe_private_descriptor_offer_unavailable"); }
+        let mut pool_counts = std::collections::BTreeMap::new();
+        let layouts = descriptors.iter().map(|(slot, desc)| {
+            let ty = desc.ty();
+            *pool_counts.entry(ty.as_raw()).or_insert(0) += 1;
+            vk::DescriptorSetLayoutBinding::default().binding(*slot).descriptor_type(ty).descriptor_count(1).stage_flags(flags)
+        }).collect::<Vec<_>>();
+        let pools = pool_counts.into_iter().map(|(ty, count)| {
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::from_raw(ty)).descriptor_count(count)
+        }).collect::<Vec<_>>();
         let d = made.device;
         unsafe {
             made.uniform
                 .mapped()
                 .cast::<u32>()
-                .copy_from_nonoverlapping(job.user.as_ptr(), job.user.len());
+                .copy_from_nonoverlapping(data.as_ptr(), data.len());
             if let Some(input) = &made.input {
                 for i in 0..INPUT_WORDS {
                     input.mapped().cast::<u32>().add(i).write(input_word(i));
@@ -1614,34 +1691,7 @@ impl Prepared {
                 )
                 .map_err(vk_lost("vkAllocateDescriptorSets"))
                 .map_err(|_| "probe_descriptor_set_failed")?[0];
-            let ranges = [
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(made.uniform.handle())
-                    .range(sgpr_bytes)],
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(made.debug.handle())
-                    .range(result_bytes)],
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(
-                        made.input
-                            .as_ref()
-                            .map_or(vk::Buffer::null(), Buffer::handle),
-                    )
-                    .range(INPUT_BYTES)],
-            ];
-            let writes = slots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &slot)| {
-                    Some(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(made.set)
-                            .dst_binding(slot?)
-                            .descriptor_type(types[i])
-                            .buffer_info(&ranges[i]),
-                    )
-                })
-                .collect::<Vec<_>>();
+            let writes = descriptors.iter().map(|(slot, desc)| desc.write(made.set, *slot)).collect::<Vec<_>>();
             d.update_descriptor_sets(&writes, &[]);
             made.pipeline_layout = d
                 .create_pipeline_layout(
@@ -1908,6 +1958,10 @@ impl Batch {
                     stages |= vk::PipelineStageFlags2::COMPUTE_SHADER;
                 } else {
                     let point = vk::PipelineBindPoint::GRAPHICS;
+                    let stage = if job.stage == Stage::Vertex { vk::PipelineStageFlags2::VERTEX_SHADER } else { vk::PipelineStageFlags2::FRAGMENT_SHADER };
+                    for asset in &job.assets {
+                        asset.record_upload(cmd, stage);
+                    }
                     d.cmd_begin_rendering(
                         cmd,
                         &vk::RenderingInfo::default()
@@ -1918,16 +1972,13 @@ impl Batch {
                     d.cmd_bind_descriptor_sets(cmd, point, job.pipeline_layout, 0, &[job.set], &[]);
                     d.cmd_draw(cmd, 3, job.draw.instances, 0, 0);
                     d.cmd_end_rendering(cmd);
-                    stages |= if job.stage == Stage::Vertex {
-                        vk::PipelineStageFlags2::VERTEX_SHADER
-                    } else {
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER
-                    };
+                    stages |= stage;
                 }
             }
             // Vulkan Synchronization and Cache Control: "A memory barrier or
             // other memory dependency must be used" for host visibility after
-            // a fence. The only storage writes target private result buffers.
+            // a fence. Only the result buffers and private writable bindings
+            // can receive storage writes.
             let after = [vk::MemoryBarrier2::default()
                 .src_stage_mask(stages)
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
@@ -1964,6 +2015,7 @@ impl Batch {
                     job.uniform.allocation
                         + job.debug.allocation
                         + job.input.as_ref().map_or(0, |b| b.allocation)
+                        + job.assets.iter().map(Bound::bytes).sum::<u64>()
                 })
                 .sum();
             if d.wait_for_fences(&[self.fence], true, u64::MAX)
@@ -2851,6 +2903,7 @@ mod tests {
             groups,
             draw: Draw::SINGLE,
             missing_users: 0,
+            graphics: None,
         })
     }
 
@@ -2933,6 +2986,188 @@ mod tests {
     }
 
     #[test]
+    fn private_graphics_descriptor_limits_include_texel_buffer_views() {
+        let image = |ty| Descriptor::Image(ty, vk::DescriptorImageInfo::default());
+        let texel = |ty| Descriptor::Texel(ty, vk::BufferView::null());
+        let bindings = [
+            (0, image(vk::DescriptorType::SAMPLER)),
+            (1, image(vk::DescriptorType::SAMPLED_IMAGE)),
+            (2, texel(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)),
+            (3, texel(vk::DescriptorType::STORAGE_TEXEL_BUFFER)),
+        ];
+        let good = vk::PhysicalDeviceLimits {
+            max_per_stage_resources: 4,
+            max_per_stage_descriptor_samplers: 1,
+            max_descriptor_set_samplers: 1,
+            max_per_stage_descriptor_sampled_images: 2,
+            max_descriptor_set_sampled_images: 2,
+            max_per_stage_descriptor_storage_images: 1,
+            max_descriptor_set_storage_images: 1,
+            ..Default::default()
+        };
+        assert!(descriptors_fit(&good, &bindings));
+        for limits in [
+            vk::PhysicalDeviceLimits { max_per_stage_resources: 3, ..good },
+            vk::PhysicalDeviceLimits { max_descriptor_set_sampled_images: 1, ..good },
+            vk::PhysicalDeviceLimits { max_per_stage_descriptor_storage_images: 0, ..good },
+            vk::PhysicalDeviceLimits { max_descriptor_set_samplers: 0, ..good },
+        ] {
+            assert!(!descriptors_fit(&limits, &bindings));
+        }
+    }
+
+    #[test]
+    fn private_graphics_uses_saved_texels_and_buffer_bytes_and_keeps_stores_private() {
+        use crate::gpu::{desc::{Resolved, Tsharp, Vsharp}, native_frame::{
+            draw::StageMem,
+            images::NativeImages,
+            issue::{arena::Written, barrier::VkRecorder, seam::{Arena, BufRef, ImageStore, ImageUses, Io, Recorder, Use, fakes::{HoleList, NoImages}}},
+            savefmt::SavedTexels,
+        }};
+        use std::io::Write;
+
+        const V_BASE: u64 = 0x10000;
+        const T_BASE: u64 = 0x20000;
+        const BEFORE: [u32; 4] = [0xbf40_0000, 2, 3, 4];
+        const STORE: u32 = 0x8134_5678;
+        struct Memory {
+            held: Option<vk::Buffer>,
+            image: SavedTexels,
+        }
+        impl Arena for Memory {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                if r.base != V_BASE || r.len != 16 { return Err("fixture_out_of_range"); }
+                Ok(BufRef { buffer: self.held.unwrap_or_default(), offset: 0, len: r.len })
+            }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                self.locate(r)?;
+                for (out, word) in out.chunks_exact_mut(4).zip(BEFORE) { out.copy_from_slice(&word.to_le_bytes()); }
+                Ok(())
+            }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn gpu_written(&self, r: GuestRange) -> bool { r.base == V_BASE && self.held.is_some() }
+            fn gpu_image(&self, base: u64) -> Option<&SavedTexels> { (base == T_BASE).then_some(&self.image) }
+        }
+
+        let _lock = crate::gpu::native_frame::bindless::one_stream();
+        if device::init().is_err() { eprintln!("private graphics fixture device unavailable"); return; }
+        let image = SavedTexels { base: T_BASE, vkformat: vk::Format::R32_SFLOAT.as_raw(), width: 2, height: 1,
+            layers: 1, depth: 1, levels: 1, data: [0.25f32, 0.75].into_iter().flat_map(f32::to_le_bytes).collect() };
+        let buffers = |format: u32| Vsharp::decode(&[V_BASE as u32, 0, 16, (3 << 28) | (format << 12) | 0xfac]);
+        let raw = ResSpec::Buffer { format: 0, dst_sel: 0 };
+        let formatted = ResSpec::Buffer { format: translate::FORMAT_NATIVE, dst_sel: 0 };
+        // RDNA2 ISA MUBUF stores/loads, and MIMG SAMPLE_LZ with v0/v1
+        // holding x/y, v2 the result, s[0:7] T# and s[8:11] S#.
+        let raw_store = [0x7e00_02ff, STORE, 0xe070_000c, 0x8000_0000, 0xbf81_0000];
+        let typed_read = [0xe000_0000, 0x8000_0000, 0xbf81_0000];
+        let typed_store = [0x7e00_02ff, STORE, 0xe010_000c, 0x8000_0000, 0xbf81_0000];
+        let image_sample = [0x7e00_02ff, 0.5f32.to_bits(), 0x7e02_02ff, 0.5f32.to_bits(),
+            (0x3c << 26) | (0x27 << 18) | (1 << 8) | (1 << 3), (2 << 21) | (2 << 8), 0xbf81_0000];
+        let texture = Tsharp::decode(&[(T_BASE >> 8) as u32, (22 << 20) | (1 << 30), 0, (9 << 28) | 0xfac, 0, 0, 0, 0]);
+        let image_spec = ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Float, depth: false };
+        // RDNA2 ISA Table 46: XY_MAG_FILTER and XY_MIN_FILTER 1 are linear.
+        let sampled = || vec![Resolved::Image(texture), Resolved::Sampler([0, 0, (1 << 20) | (1 << 22), 0])];
+        let cases = [
+            (&LOAD[..], vec![raw], vec![Resolved::Buffer(buffers(0))], Some(4), false),
+            (&raw_store[..], vec![raw], vec![Resolved::Buffer(buffers(0))], Some(STORE), true),
+            (&typed_read[..], vec![formatted], vec![Resolved::Buffer(buffers(20))], Some(BEFORE[0]), false),
+            (&typed_store[..], vec![formatted], vec![Resolved::Buffer(buffers(20))], Some(STORE), true),
+            (&image_sample[..], vec![image_spec, ResSpec::Sampler], sampled(), Some(0.5f32.to_bits()), false),
+            (&typed_read[..], vec![formatted], vec![Resolved::Buffer(buffers(21))], Some(BEFORE[0]), false),
+            (&typed_read[..], vec![formatted], vec![Resolved::Buffer(buffers(22))], Some(BEFORE[0]), false),
+            (&image_sample[..], vec![image_spec, ResSpec::Sampler], sampled(), Some(0.625f32.to_bits()), false),
+        ];
+        let source = match Buffer::private(16, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, MAX_ALLOCATION) {
+            Ok(source) => source,
+            Err(why) => { eprintln!("private graphics fixture heap unavailable: {why}"); return; }
+        };
+        let mut rec = VkRecorder::new(vec![(source.handle(), V_BASE, 16)], std::sync::Arc::new(Written::default())).unwrap();
+        let src = BufRef { buffer: source.handle(), offset: 0, len: 16 };
+        rec.cp_write(src, &BEFORE).unwrap();
+        let mut images = NativeImages::new();
+        let mut holes = HoleList::default();
+        let image_memory = Memory { held: None, image: image.clone() };
+        let surface = images.texture_used(&mut Io { arena: &image_memory, rec: &mut rec, holes: &mut holes }, &texture.raw,
+            false, ImageUses { sample: true, ..Default::default() }).expect("canonical test image");
+        let clear_image = |rec: &mut VkRecorder, value| {
+            let aspect = vk::ImageAspectFlags::COLOR;
+            rec.image_use(surface.image, aspect, Use::TransferDst);
+            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+            unsafe {
+                device::ctx().device.cmd_clear_color_image(rec.cmd(), surface.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [value; 4] }, &[range]);
+            }
+        };
+        clear_image(&mut rec, 0.625);
+        let mut scope = Scope::default();
+        let mut expected = Vec::new();
+        for (index, (words, resources, resolved, value, written)) in cases.into_iter().enumerate() {
+            let at = At { queue: 0, submit: 0, seq: index as u64, packet: 0 };
+            let code = rdna::decode_native_program(words).unwrap();
+            let users = if resolved.len() == 2 { 12 } else { 4 };
+            let regs = ComputeRegs { rsrc1: 0, rsrc2: users << 1, num_thread: [1; 3] };
+            let plan = analysis::analyze_native(&code, users as u16, 0, &regs.seeds());
+            let mut spec = native_spec(&regs, false, resources);
+            spec.stage = Stage::Fragment;
+            let memory = Memory { held: (index == 0).then_some(source.handle()), image: image.clone() };
+            let store: &dyn ImageStore = if index == 7 { &images } else { &NoImages };
+            let mem = StageMem { arena: &memory, images: store, sub: None, shaders: None };
+            let input = match GraphicsInputs::inputs(&code, &plan, &spec, &resolved, &mem, None) {
+                Ok(input) => input,
+                Err(missing) if matches!(missing.reason, "probe_formatted_buffer_requires_addressed_view_fallback" | "probe_storage_texel_formatless_access_unoffered" | "probe_sampled_image_linear_filter_unoffered") => {
+                    eprintln!("private graphics case {index} unavailable: {missing:?}");
+                    continue;
+                }
+                Err(why) => panic!("private graphics case {index}: {why:?}"),
+            };
+            let count = scope.shader_probes.0.len();
+            graphics(&mut scope, at, words, &code, &plan, spec, [0; 32], 0, Some(input));
+            assert_eq!(scope.shader_probes.0.len(), count + 1, "{:?}", scope.shader_test_rows(at, Check::Probe).collect::<Vec<_>>());
+            assert_eq!(scope.shader_probes.needs_capture(at), index == 0 || index == 7);
+            scope.shader_probes.capture_graphics(at, &mut rec);
+            expected.push((index, value, written));
+        }
+        rec.cp_write(src, &[8, 9, 10, 11]).unwrap();
+        clear_image(&mut rec, 0.875);
+        rec.submit_wait().unwrap();
+        let mut jobs = Vec::new();
+        let mut observed = Vec::new();
+        for ((job, waiters), expect) in scope.shader_probes.0.into_iter().zip(expected) {
+            match prepare(job) {
+                Ok(job) => { jobs.push((job, waiters)); observed.push(expect); }
+                Err(why @ ("probe_stage_storage_unoffered" | "probe_stage_offer_unavailable" | "probe_translation_or_offer_refused" | "probe_sampled_image_format_usage_unoffered" | "probe_sampled_image_offer_limits")) => {
+                    eprintln!("private graphics case {} unavailable: {why}", expect.0);
+                }
+                Err(why) => panic!("private graphics case {}: {why}", expect.0),
+            }
+        }
+        if jobs.is_empty() { return; }
+        let mut cost = Cost::default();
+        Batch::create(device::ctx()).unwrap().run(&jobs, &mut cost).unwrap();
+        assert_eq!((cost.jobs, cost.submits), (jobs.len(), 1));
+        for ((job, _), (index, value, written)) in jobs.iter().zip(&observed) {
+            let Observations::Complete(rows) = job.witness().unwrap() else { panic!("fixture unexpectedly overflowed"); };
+            assert_eq!(rows[0].hits, 1, "case {index}");
+            assert_eq!(Some(rows[0].value), *value, "case {index}");
+            let writes: Vec<_> = job.assets.iter().filter_map(Bound::written_bytes).collect();
+            if *written {
+                assert!(rows[1..].iter().all(|row| row.hits == 0));
+                let [(_, out)] = writes.as_slice() else { panic!("missing writable readback"); };
+                let mut expected = BEFORE;
+                expected[3] = STORE;
+                assert_eq!(*out, expected.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(), "case {index}");
+            } else {
+                assert!(writes.is_empty());
+            }
+        }
+        let mut original = [0u8; 16];
+        rec.read_back(src, &mut original).unwrap();
+        assert_eq!(original, [8u32, 9, 10, 11].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>().as_slice());
+        let covered: Vec<_> = observed.iter().map(|case| case.0).collect();
+        let _ = writeln!(std::io::stdout().lock(), "private graphics Vulkan cases (#0 GPU buffer, #1 raw write, #2 uint texel, #3 texel write, #4 saved image + linear sampler, #5 sint texel, #6 float texel, #7 GPU image): {covered:?}");
+    }
+
+    #[test]
     fn private_probe_reports_distinct_compute_vertex_and_pixel_invocations_and_overflow() {
         use std::io::Write;
 
@@ -2968,7 +3203,7 @@ mod tests {
             if stage != Stage::Compute && words == LOAD {
                 let mut scope = Scope::default();
                 let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
-                graphics(&mut scope, at, words, &job.code, &job.plan, job.spec.clone(), job.user, 0);
+                graphics(&mut scope, at, words, &job.code, &job.plan, job.spec.clone(), job.user, 0, None);
                 let [(mut admitted, _)] = scope.shader_probes.jobs.try_into().ok().expect("one admitted resource-backed probe");
                 admitted.draw = job.draw;
                 job = admitted;

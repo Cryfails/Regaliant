@@ -4596,7 +4596,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
@@ -4607,7 +4607,7 @@ pub fn translate_table_probe(
     if !spec.bindless || spec.stage != Stage::Compute {
         return Err("table probe requires a bindless compute module".into());
     }
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
@@ -4691,12 +4691,19 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
 /// result buffer. The probe configuration never enters `Spec` or store keys.
 pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, probe: PrivateProbe) -> R<Output> {
+    translate_private_probe_with_texels(code, plan, spec, frame, subgroup_lanes, probe, &[])
+}
+
+/// The private set already has a view of one known numeric class. Use that
+/// class for its texel variable, leaving the regular translator's bind word
+/// and plain interface discovery unchanged.
+pub fn translate_private_probe_with_texels(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, probe: PrivateProbe, texel_classes: &[Option<NumClass>]) -> R<Output> {
     if spec.bindless || spec.batched || spec.addresses || spec.dump.is_some()
         || spec.pops_interlock || spec.outlier.is_some() || spec.probe.is_some()
         || !(1..=PRIVATE_PROBE_MAX_SLOTS).contains(&probe.slots)
@@ -4704,7 +4711,7 @@ pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: S
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), texel_classes, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 struct EmissionModes {
@@ -4759,7 +4766,7 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
 }
 
 fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, emission: H) -> R<Output> {
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission, &mut Observer(|_| {}))
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, &[], emission, &mut Observer(|_| {}))
 }
 
 pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
@@ -4768,13 +4775,14 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
     translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops,
-        pops_memory_model, None, false, None, emission, observer)
+        pops_memory_model, None, false, None, &[], emission, observer)
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
     strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, probe_table: bool,
     private_probe: Option<PrivateProbe>,
+    texel_classes: &[Option<NumClass>],
     mut emission: H,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
@@ -5549,6 +5557,15 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
                 continue;
             }
             let (class, storage) = access?;
+            let class = if PRIVATE_PROBE {
+                let declared = texel_classes.get(res).copied().flatten().ok_or("private_texel_view_class_unproved")?;
+                if declared == NumClass::Any || (class != NumClass::Any && class != declared) {
+                    return Err("private_texel_view_class_mismatch".into());
+                }
+                declared
+            } else {
+                class
+            };
             // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
             // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
             let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
@@ -5877,6 +5894,23 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     // Body.
     if PRIVATE_PROBE {
         reserve_private_probe_slot(&mut tr, private_probe.expect("private probe translation"))?;
+        if spec.stage != Stage::Compute && plan.resources.iter().any(|r| r.written || r.atomic) {
+            // Vulkan Shader Memory Access Ordering permits repeated vertex
+            // and fragment invocations. Execute a writable diagnostic body
+            // only for the invocation whose atomic reservation got slot 0.
+            // The runtime admits only lane-local code for this experiment.
+            let slot = tr.private_probe_slot.unwrap();
+            let first = e(tr.b.load(tr.t.u32, None, slot, None, []))?;
+            let one = tr.u(1);
+            let leave = e(tr.b.i_not_equal(tr.t.bool_, None, first, one))?;
+            let ret = tr.b.id();
+            let body = tr.b.id();
+            ok(tr.b.selection_merge(body, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(leave, ret, body, []))?;
+            e(tr.b.begin_block(Some(ret)))?;
+            ok(tr.b.ret())?;
+            e(tr.b.begin_block(Some(body)))?;
+        }
     }
     #[cfg(test)]
     H::before_body(&mut tr)?;

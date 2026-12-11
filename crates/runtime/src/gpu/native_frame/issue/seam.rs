@@ -1782,6 +1782,16 @@ pub trait ImageStore {
     fn held(&self, base: u64) -> Option<Surface> {
         self.written(base)
     }
+    /// Diagnostic replay only. An exact, filled colour source for the T# view,
+    /// or the reason the current image cannot stand for those subresources.
+    fn what_if_color_source(&self, _spec: &super::super::images::TextureSpec) -> Option<Result<vk::Image, &'static str>> {
+        None
+    }
+    /// Same ownership check as a buffer reader, without booking an actual
+    /// reader in the native image store.
+    fn what_if_buffer_readable(&self, _arena: &dyn Arena, _range: GuestRange) -> bool {
+        true
+    }
     /// How many times the store made an image larger in layers (`NativeImages::grow`). A command that fetches several
     /// surfaces and sees this change between its first and last fetch may hold a handle of the image that was
     /// replaced, and refuses. Zero by default.
@@ -2443,7 +2453,7 @@ pub trait DrawConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> super::allwhy::CensusRows { Default::default() }
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
-    fn what_if_stages(&self, _at: At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
+    fn what_if_stages(&mut self, _at: At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
     }

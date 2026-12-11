@@ -811,6 +811,35 @@ pub(super) mod tests {
         assert!(has(&absent, Check::StagePayload, Outcome::Unresolved("no_command_version_scalar_words")));
     }
 
+    pub(crate) fn graphics_descriptor_domain_fixtures() {
+        use rdna::analysis::{Prov, Ptr};
+        // RDNA2 ISA MIMG SAMPLE_LZ; a T# and S# are independent bindings.
+        let words = vec![(0x3c << 26) | (0x27 << 18) | (1 << 8) | (1 << 3), 2 << 21, 0xbf81_0000];
+        let code = NativeStages::<NoDiag>::decode_words(words.clone(), content_hash(&words)).unwrap();
+        let mut planned = NativeStages::<NoDiag>::make_plan(&code, 12, 0).unwrap();
+        let planned = Arc::get_mut(&mut planned).expect("fresh plan");
+        let plan = Arc::make_mut(&mut planned.plan);
+        assert_eq!(plan.resources.len(), 2);
+        for resource in &mut plan.resources {
+            let offset = match resource.kind { ResKind::Image => 0, ResKind::Sampler => 32, _ => unreachable!() };
+            for (i, word) in resource.dwords.iter_mut().enumerate() { *word = Prov::Mem(Ptr::User(0), offset + 4 * i as u32); }
+        }
+        let stages = NativeStages::<NoDiag>::with_device(false, DeviceFacts::default());
+        let mut data = [0u32; 12];
+        data[1] = 22 << 20; // RDNA2 ISA Table 47 R32_FLOAT.
+        data[3] = 9 << 28; // RDNA2 ISA Table 45 TYPE 2D.
+        for (offset, len, failure_possible) in [(32, 16, false), (4, 4, true), (12, 4, true)] {
+            let arena = OneRun {
+                base: ADDR, bytes: data.into_iter().flat_map(u32::to_le_bytes).collect(),
+                save_holes: vec![(GuestRange { base: ADDR + offset, len }, "cpu_write_during_frame".to_string())],
+            };
+            let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+            let guest = Guest { arena: &arena, stale: &Default::default(), unrun: None, blanket: false, log: None, sub: None, lax: None };
+            assert_eq!(writer_domain::descriptor_resources(&stages, &guest, &mem, &planned, &[ADDR as u32, 0], ADDR),
+                Some(Outcome::InterfaceDomain { success_possible: true, failure_possible }));
+        }
+    }
+
     #[test]
     fn stage_source_sites_share_pixel_register_domains_and_last_slot_witness() {
         let lane = NativeStages::with_device(false, DeviceFacts::default());
@@ -3000,13 +3029,17 @@ impl Visit<'_, '_> {
             resolved.as_ref().err().map_or("-", |error| error.detail),
         );
         if origin.is_none() && stage_data_unproved(resolved.as_ref().err()) {
-            if let Some(domain) = writer_domain::buffer_resources(stages, &guest, self.mem, planned, user, addr) {
-                self.check(stage, Check::Resources, domain, None, "buffer_descriptor_type_and_unmapped_field_domain");
+            if let Some(domain) = writer_domain::descriptor_resources(stages, &guest, self.mem, planned, user, addr) {
+                self.check(stage, Check::Resources, domain, None, "graphics_descriptor_checked_fields_domain");
             } else {
                 self.residual(stage, Check::Resources, "no_command_version_descriptor_words");
             }
             if let Some(variant) = &spec {
-                self.graphics_probe(stages, stage, code, planned, variant, stand_in, 0);
+                if planned.plan.resources.is_empty() {
+                    self.graphics_probe(stages, stage, code, planned, variant, stand_in, 0);
+                } else {
+                    self.probe_descriptor_bytes(stage, &guest, planned, user, addr);
+                }
             }
         }
         if origin.is_none() && resolved.is_err() || payload_origin.is_none() && sgpr.is_err() {
@@ -3075,7 +3108,72 @@ impl Visit<'_, '_> {
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
+        if result.is_ok() && !planned.plan.resources.is_empty() && stand_in.is_none() {
+            use crate::gpu::native_frame::issue::allwhy::what_if::shader_probe::{self, GraphicsInputs};
+            if origin.is_some() || empty_table || !facts.gpu.is_empty() {
+                self.probe_descriptor_bytes(stage, &guest, planned, user, addr);
+            } else if !self.scope.shader_probes.has_room() {
+                self.residual(stage, Check::Probe, "probe_frame_budget");
+            } else if !shader_probe::resource_candidate(&code.words, &code.insts, &planned.plan) {
+                self.residual(stage, Check::Probe, "probe_graphics_program_outside_execution_envelope");
+            } else if !self.scope.shader_probes.admit_graphics_inputs() {
+                self.residual(stage, Check::Probe, "probe_graphics_input_check_budget");
+            } else {
+                let mut private = plain_spec(&spec);
+                // These descriptors have already resolved. The private set
+                // uses the translator's plain descriptor form and its own
+                // resource info block, without the canonical address block.
+                private.addresses = false;
+                let mut user_words = [0; translate::SGPR_DATA_USER as usize];
+                user_words[..user.len()].copy_from_slice(user);
+                match GraphicsInputs::inputs(&code.insts, &planned.plan, &private, &facts.resources, self.mem, self.unrun) {
+                    Ok(inputs) => shader_probe::graphics(self.scope, self.at, &code.words, &code.insts, &planned.plan, private,
+                        user_words, 0, Some(inputs)),
+                    Err(missing) => {
+                        if let Some(range) = missing.bytes {
+                            self.probe_bytes(stage, missing.reason, range);
+                        } else {
+                            self.residual(stage, Check::Probe, missing.reason);
+                        }
+                    }
+                }
+            }
+        }
         result.ok().map(|()| (spec, origin.or(empty_table.then_some("run_all_empty_image_table"))))
+    }
+
+    fn probe_bytes(&mut self, stage: Stage, reason: &'static str, range: GuestRange) {
+        self.scope.shader_checks.detail(self.at, stage.part, &[format!("{reason}={:#x}+{:#x}", range.base, range.len).into()]);
+        self.residual(stage, Check::Probe, reason);
+    }
+
+    fn probe_descriptor_bytes(&mut self, stage: Stage, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64) {
+        for resource in &planned.plan.resources {
+            let reason = match resource.kind {
+                ResKind::Buffer => "probe_command_version_vsharp_dword_absent",
+                ResKind::Image => "probe_command_version_tsharp_dword_absent",
+                ResKind::Sampler => "probe_command_version_ssharp_dword_absent",
+                ResKind::ImageTable => "probe_command_version_tsharp_table_absent",
+                ResKind::Global => "probe_command_version_global_pointer_absent",
+            };
+            let mut unlocated = resource.dwords.is_empty();
+            for (i, word) in resource.dwords.iter().enumerate() {
+                match guest.chain_prov(word, user, addr) {
+                    Ok(Val::Known(_)) => {}
+                    Ok(Val::Gpu(chain)) => {
+                        self.scope.shader_checks.detail(self.at, stage.part, &[format!(
+                            "{reason}[{i}]=first:{:#x}+0x4, chain:{:?}", chain.base, chain.ops,
+                        ).into()]);
+                        self.residual(stage, Check::Probe, reason);
+                    }
+                    Err(error) => match error.addr {
+                        Some(base) => self.probe_bytes(stage, reason, GuestRange { base, len: 4 }),
+                        None => unlocated = true,
+                    },
+                }
+            }
+            if unlocated { self.residual(stage, Check::Probe, reason); }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3089,6 +3187,10 @@ impl Visit<'_, '_> {
         user: [u32; translate::SGPR_DATA_USER as usize],
         missing_users: u32,
     ) {
+        if !planned.plan.resources.is_empty() {
+            self.residual(stage, Check::Probe, "probe_graphics_descriptor_user_words_absent");
+            return;
+        }
         let mut spec = variant.spec.clone();
         if variant.stand_in.is_some() || usize::from(spec.user_sgprs) > user.len() {
             self.residual(stage, Check::Probe, "probe_graphics_spec_unproved");
@@ -3100,7 +3202,7 @@ impl Visit<'_, '_> {
             return;
         }
         crate::gpu::native_frame::issue::allwhy::what_if::shader_probe::graphics(
-            self.scope, self.at, &code.words, &code.insts, &planned.plan, plain_spec(&spec), user, missing_users,
+            self.scope, self.at, &code.words, &code.insts, &planned.plan, plain_spec(&spec), user, missing_users, None,
         );
     }
 

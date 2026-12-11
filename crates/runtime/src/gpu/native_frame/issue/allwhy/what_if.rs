@@ -506,6 +506,7 @@ pub(crate) struct Scope {
     pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
     translation_shadows: translation_seal::ShadowReports,
     translation_selections: translation_seal::Selections,
+    target_sealed: Vec<(rdna::seal::RowKey<'static>, Option<rdna::seal::WitnessBatch>)>,
     sealed_run: Option<rdna::seal::Run>,
     draw_shadows: rdna::seal::Shadows,
     pub(crate) seal_replay: Option<(u64, u64)>,
@@ -701,6 +702,14 @@ impl Scope {
             row, premises,
             outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_target_sealed(&mut self) -> Vec<rdna::seal::WitnessBatch> {
+        let mut batches: Vec<_> = std::mem::take(&mut self.target_sealed).into_iter()
+            .map(|(_, batch)| batch.expect("target evaluations complete")).collect();
+        batches.push(self.take_sealed());
+        batches
     }
 
     #[cfg(test)]
@@ -1252,7 +1261,9 @@ impl Scope {
         self.translation_shadows.report(text);
         self.shader_probe.report(text);
         self.translation_seal.report(&self.sealed, text);
-        wifdraw::report_sealed_draw(&self.sealed, text);
+        for batch in self.image_witness_batches() {
+            wifdraw::report_sealed_draw(batch, text);
+        }
         let mut consumed = BTreeMap::new();
         for (witness, _, input) in std::iter::once(&self.sealed).chain(&self.range_call_batches).flat_map(|batch| batch.events()) {
             if wifrange::registered_event(witness, input) {
@@ -1292,9 +1303,9 @@ impl Scope {
             for carry in &self.draw_carry {
                 let (base, level, layer) = carry.key;
                 let cause = carry.verdict.err().unwrap_or("-");
-                let result = if carry.verdict.is_ok() { "PASS" } else { "FAIL" };
-                let _ = writeln!(text, "frame_check={} base={base:#x} mip={level} layer={layer} incarnation={} mode=EXACT outcome={result} reason={cause}", rule.id, carry.incarnation);
-                classified += 1;
+                let candidate = if carry.verdict.is_ok() { "retained" } else { "discarded" };
+                let _ = writeln!(text, "frame_visit={} base={base:#x} mip={level} layer={layer} incarnation={} mode=SURVEY candidate={candidate} reason={cause}", rule.id, carry.incarnation);
+                unresolved += 1;
             }
         }
         let mut open = self.tails.len() + self.events.len() + image_open;

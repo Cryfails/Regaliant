@@ -1370,7 +1370,11 @@ fn creation(record: &mut dyn FnMut(&Scope)) {
                 assert_eq!(result.err(), Some(name::IMAGE_OVER_LIMIT));
             }
         });
-        assert_verdict(&scope, "draw.target.create_attempt", pass);
+        if pass {
+            assert_verdict(&scope, "draw.target.create_attempt", true);
+        } else {
+            assert!(test_checks(&scope, AT, "draw.target.create_attempt").is_empty());
+        }
         assert_verdict(&scope, "draw.target.create_or_restore", pass);
         record(&scope);
     }

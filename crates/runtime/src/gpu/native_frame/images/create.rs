@@ -260,11 +260,17 @@ fn stencil_payload<'a>(diag: &impl ImageDiagnostics, source: depth_layout::Saved
 }
 
 #[inline(always)]
-fn decide_create_extent<P: EvaluationPolicy>(
+fn decide_create_extent<const MARK: bool, P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+    target: Option<(u8, u64, &mut Visit<'_>)>,
 ) -> bool {
     // VkPhysicalDeviceLimits: select the dimension limit of the actual image type and flags.
-    if target_extent_fits::<false>(req, offer, cube, None) {
+    let fits = if MARK {
+        target_extent_fits::<true>(req, offer, cube, target)
+    } else {
+        target_extent_fits::<false>(req, offer, cube, None)
+    };
+    if fits {
         rdna::decide!(P, evaluation, "image.create.extent.within_limits", true)
     } else {
         rdna::decide!(P, evaluation, "image.create.extent.exceeds_limits", false)
@@ -272,18 +278,26 @@ fn decide_create_extent<P: EvaluationPolicy>(
 }
 
 #[inline(always)]
-fn adopt_create_extent<P: EvaluationPolicy>(
+fn adopt_create_extent<const MARK: bool, P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+    target: Option<(u8, u64, &mut Visit<'_>)>,
 ) -> bool {
-    let fits = decide_create_extent(evaluation, req, offer, cube);
+    let fits = decide_create_extent::<MARK, P>(evaluation, req, offer, cube, target);
     rdna::consume_decision!(P, evaluation, "image.create.extent.consume", fits)
 }
 
 #[inline(always)]
-fn create_extent(diag: &impl ImageDiagnostics, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool) -> bool {
-    w::with_image_evaluation(diag, CREATE_EXTENT_ROW, CREATE_EXTENT_ROW.prerequisite,
-        |evaluation| adopt_create_extent(evaluation, req, offer, cube),
-        || adopt_create_extent(&mut Evaluation::<SealOff>::off(), req, offer, cube))
+fn create_extent<const MARK: bool>(diag: &impl ImageDiagnostics, req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+    target: Option<(u8, u64, &mut Visit<'_>)>,
+) -> bool {
+    let mut target = target;
+    let mut fits = None;
+    diag.what_if(|visits| {
+        if let Some(mut evaluation) = visits.image_evaluation(CREATE_EXTENT_ROW, CREATE_EXTENT_ROW.prerequisite) {
+            fits = Some(adopt_create_extent::<MARK, _>(&mut evaluation, req, offer, cube, target.take()));
+        }
+    });
+    fits.unwrap_or_else(|| adopt_create_extent::<MARK, _>(&mut Evaluation::<SealOff>::off(), req, offer, cube, target))
 }
 
 fn surveyed_image_extent(req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
@@ -300,6 +314,34 @@ const CUBE_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     owner: "images/create.rs::observe_create_request", check: "image.create.cube_offer_cache",
     part: "0", prerequisite: "cached query matched by format and usage", ..w::HOST_STAGING_ROW
 };
+
+const CUBE_EXTENT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.create.cube_extent_selector",
+    prerequisite: "effective image type, flags, usage and reported extent limits",
+    ..CUBE_CACHE_ROW
+};
+
+#[inline(always)]
+fn cube_extent_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    req: &Request, report: Option<createinfo::CubeLimits>,
+) -> Option<createinfo::CubeLimits> {
+    // VkImageFormatProperties: maxExtent, maxMipLevels and maxArrayLayers are
+    // bounds for this format, image type, tiling, usage and creation flags.
+    match report {
+        Some(limits) if limits.fits(req.width, req.height, req.layers, req.levels) =>
+            rdna::decide!(P, evaluation, "image.create.cube_extent.within", Some(limits)),
+        Some(_) => rdna::decide!(P, evaluation, "image.create.cube_extent.exceeds", None),
+        None => rdna::decide!(P, evaluation, "image.create.cube_extent.unoffered", None),
+    }
+}
+
+#[inline(always)]
+fn take_cube_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    req: &Request, report: Option<createinfo::CubeLimits>,
+) -> Option<createinfo::CubeLimits> {
+    let limits = cube_extent_predicate(evaluation, req, report);
+    rdna::consume_decision!(P, evaluation, "image.create.cube_extent.consume", limits)
+}
 
 const MSAA_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     check: "image.create.msaa_offer_cache", prerequisite: "cached query matched by format, usage and flags",
@@ -345,9 +387,9 @@ fn create_msaa_shape(
 }
 
 #[inline(always)]
-fn decide_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
+fn decide_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
     match limits {
-        Some(limits) if limits.fits(req.width, req.height, req.layers, req.levels) => {
+        Some(limits) => {
             rdna::decide!(P, evaluation, "image.seal.create.cube.offer.offered", Some(limits))
         }
         _ => rdna::decide!(P, evaluation, "image.seal.create.cube.offer.unavailable", None),
@@ -355,8 +397,8 @@ fn decide_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, re
 }
 
 #[inline(always)]
-fn take_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
-    let result = decide_cube_offer(evaluation, req, limits);
+fn take_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
+    let result = decide_cube_offer(evaluation, limits);
     rdna::consume_decision!(P, evaluation, "image.seal.create.cube.offer.consume", result)
 }
 
@@ -381,7 +423,7 @@ fn observe_extent_offer(v: &mut w::Visits, req: &Request, cube: bool, general: O
         set: wi::Set::Encodings { domain: "proved_effective_cube_flag", count: 1, passing: u64::from(fits) },
         actual: Some(fits),
     };
-    wi::native(v, CreateProof(()), wi::CUBE_EXTENT_SELECTOR, 0, outcome, operand, reason);
+    v.image_shadow(wi::CUBE_EXTENT_SELECTOR, 0, outcome, operand, reason);
     extent
 }
 
@@ -1006,6 +1048,11 @@ fn msaa_pattern<D: ImageDiagnostics>(diag: &D, whole: bool, format: vk::Format, 
     needed
 }
 
+const TARGET_CREATE_ATTEMPT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind", check: "draw.target.create_attempt",
+    part: "slot or 8", prerequisite: "target requires allocation and binding",
+};
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The families a new image is `CONCURRENT` over (`imagelife::sharing_families`; None: `EXCLUSIVE`), counted as made (`imagelife::note_made`).
     /// The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more than one
@@ -1027,7 +1074,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.make_image_with(spec, srgb_pair, sharing, |_, _, _| {})
     }
 
-    fn make_image_with(&mut self, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>, sharing: &Option<Vec<u32>>,
+    #[inline(always)]
+    fn make_image_with(&mut self, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>,
+        sharing: &Option<Vec<u32>>, failure: impl FnMut(&mut D, CreateStage, vk::Image),
+    ) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
+        self.admit_image_allocation(&mut Evaluation::off(), spec, srgb_pair, sharing, failure)
+    }
+
+    #[inline(always)]
+    fn admit_image_allocation<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, spec: &createinfo::CreateSpec,
+        srgb_pair: Option<vk::Format>, sharing: &Option<Vec<u32>>, failure: impl FnMut(&mut D, CreateStage, vk::Image),
+    ) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
+        let placed = self.make_image_predicate(evaluation, spec, srgb_pair, sharing, failure);
+        rdna::consume_decision!(P, evaluation, "draw.target.create_attempt.consume", placed)
+    }
+
+    fn make_image_predicate<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>, sharing: &Option<Vec<u32>>,
         mut failure: impl FnMut(&mut D, CreateStage, vk::Image)) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
         let c = ctx();
         let srgb_pair = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_LIST_ROW, FORMAT_LIST_ROW.prerequisite,
@@ -1057,11 +1119,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         });
-        let image = image.map_err(|e| {
-            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
-            failure(&mut self.contents.ledger.diagnostics, CreateStage::Image, vk::Image::null());
-            failure_name(CreateStage::Image)
-        })?;
+        let image = match image {
+            Ok(image) => image,
+            Err(why) => {
+                crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {why}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
+                failure(&mut self.contents.ledger.diagnostics, CreateStage::Image, vk::Image::null());
+                return rdna::decide!(P, evaluation, "draw.target.create_attempt.image_refused", Err(failure_name(CreateStage::Image)));
+            }
+        };
         let diagnostics = &mut self.contents.ledger.diagnostics;
         match self.active.placer.bind_on_with(c, image, diagnostics, |diagnostics, stage, pass| {
             diagnostics.what_if(|v| {
@@ -1073,11 +1138,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             if !pass { failure(diagnostics, stage, image); }
         }) {
-            Ok(m) => Ok((image, m)),
-            Err(e) => {
-                crate::warn!("native images: image memory: {e}");
+            Ok(memory) => rdna::decide!(P, evaluation, "draw.target.create_attempt.bound", Ok((image, memory))),
+            Err(why) => {
+                crate::warn!("native images: image memory: {why}");
                 unsafe { bindless::destroy_owned_image(&c.device, image) };
-                Err(failure_name(CreateStage::Memory))
+                rdna::decide!(P, evaluation, "draw.target.create_attempt.placement_refused", Err(failure_name(CreateStage::Memory)))
             }
         }
     }
@@ -1086,7 +1151,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
-        let (entry, cleared, _, uploaded) = self.build(io, &p, true)?;
+        self.create_with_target::<false>(io, p, None)
+    }
+
+    pub(super) fn create_with_target<const MARK: bool>(&mut self, io: &mut Io<'_>, p: Plan, target: Option<(u8, &mut Visit<'_>)>) -> Result<(), &'static str> {
+        let (entry, cleared, _, uploaded) = self.build_with_target::<MARK>(io, &p, true, target)?;
         // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
         if !entry.volume && entry.samples == 1 {
             io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
@@ -1109,6 +1178,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>, Vec<(u32, u32)>), &'static str> {
+        self.build_with_target::<false>(io, p, name_holes, None)
+    }
+
+    fn build_with_target<const MARK: bool>(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool, mut target: Option<(u8, &mut Visit<'_>)>)
+        -> Result<(Entry, bool, Vec<String>, Vec<(u32, u32)>), &'static str> {
         use super::super::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
         let stencil = if p.stencil_hole && p.depth_layout.and_then(|d| d.stencil).is_some()
             && matches!(io.arena.save_hole_at(p.stencil_plane.map_or(0, |s| s.0)), Some(GPU_IMAGE_HOLE | "target_stencil"))
@@ -1172,7 +1246,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         #[cfg(test)]
         let offer = self.active.create_offer.as_ref().or(offer);
         if let Some(o) = offer {
-            let fits = create_extent(&self.contents.ledger.diagnostics, &req, o, cube_ok);
+            let draw = if MARK { target.as_mut().map(|(part, visit)| (*part, p.base, &mut **visit)) } else { None };
+            let fits = create_extent::<MARK>(&self.contents.ledger.diagnostics, &req, o, cube_ok, draw);
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_EXTENT, 0, Outcome::Exact(fits), None, None));
             if !fits {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
@@ -1181,6 +1256,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_EXTENT, 0, Outcome::Unresolved("device_extent_limits"), None, None));
         }
+        let target_offer = if MARK {
+            offer.map_or(0, |o| u64::from(o.report.limits.max_image_array_layers) << 32
+                | u64::from(o.report.limits.max_image_dimension_2d))
+        } else {
+            0
+        };
         // The format's features against the usage (`Offer::image_usage_refusal`); the spec has already left out what they lack, except the
         // sampled usage every image asks for.
         let spec = {
@@ -1217,23 +1298,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             sparse::attempt::Made::Refused(why) => return Err(why),
         };
         let srgb_pair = if sparse_made.is_some() { None } else { srgb_pair };
-        let (image, memory) = match &sparse_made {
-            Some(m) => (m.image, vk::DeviceMemory::null()),
-            None if D::ENABLED && name_holes => self.make_image_with(&spec, srgb_pair, &sharing, |diagnostics, stage, image| {
-                diagnostics.record(|out| {
-                    let region: Option<ImageRegion> = Some(initial_region(p, image, aspect));
-                    let observed = match stage {
-                        CreateStage::Image => ImageStage::CreateImage,
-                        CreateStage::Memory => ImageStage::PlaceImageMemory,
-                        CreateStage::Bind => ImageStage::BindImageMemory,
-                    };
-                    out.image_finding(observed, region, ImageResult::Failed(failure_name(stage)));
-                    if stage != CreateStage::Bind {
-                        out.image_finding(ImageStage::BindImageMemory, region, ImageResult::Blocked(observed));
-                    }
-                });
-            })?,
-            None => self.make_image(&spec, srgb_pair, &sharing)?,
+        let (image, memory) = if let Some(made) = &sparse_made {
+            (made.image, vk::DeviceMemory::null())
+        } else {
+            let failure = |diagnostics: &mut D, stage, image| {
+                if D::ENABLED && name_holes {
+                    diagnostics.record(|out| {
+                        let region: Option<ImageRegion> = Some(initial_region(p, image, aspect));
+                        let observed = match stage {
+                            CreateStage::Image => ImageStage::CreateImage,
+                            CreateStage::Memory => ImageStage::PlaceImageMemory,
+                            CreateStage::Bind => ImageStage::BindImageMemory,
+                        };
+                        out.image_finding(observed, region, ImageResult::Failed(failure_name(stage)));
+                        if stage != CreateStage::Bind {
+                            out.image_finding(ImageStage::BindImageMemory, region, ImageResult::Blocked(observed));
+                        }
+                    });
+                }
+            };
+            let mut off = Evaluation::off();
+            if MARK && let Some((part, visit)) = target {
+                let observed = if let Some(mut evaluation) = visit.evaluation(TARGET_CREATE_ATTEMPT_ROW,
+                    "target_create", super::target_spec::target_slot(part),
+                    rdna::seal::Provenance::Device { offer: target_offer, observation: "actual Vulkan image creation and placement" },
+                    target_offer, "draw_target") {
+                    self.admit_image_allocation(&mut evaluation, &spec, srgb_pair, &sharing, failure)
+                } else {
+                    self.admit_image_allocation(&mut off, &spec, srgb_pair, &sharing, failure)
+                };
+                visit.named(super::target_spec::CREATE, part, Outcome::Exact(observed.is_ok()), Some(p.base),
+                    observed.as_ref().err().copied().unwrap_or("-"));
+                observed?
+            } else {
+                self.admit_image_allocation(&mut off, &spec, srgb_pair, &sharing, failure)?
+            }
         };
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
@@ -2332,4 +2431,4 @@ pub(in crate::gpu::native_frame) use witnesses::wifimg_create_witnesses;
 #[path = "fiximga_witnesses.rs"]
 mod fiximga;
 #[cfg(test)]
-pub(crate) use fiximga::{fiximga_domains, fiximga_witnesses};
+pub(crate) use fiximga::{cube_extent_domains, fiximga_domains, fiximga_witnesses};

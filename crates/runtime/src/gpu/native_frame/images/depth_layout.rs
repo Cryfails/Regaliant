@@ -700,10 +700,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn preflight_growth_with(&self, base: u64, layers: u32, locations: bool, rec: &dyn Recorder,
         has_pattern: impl FnOnce() -> bool) -> Result<Option<DepthLayout>, &'static str> {
+        self.admit_preflight_growth(&mut Evaluation::off(), base, layers, locations, rec, has_pattern)
+    }
+
+    #[inline(always)]
+    pub(super) fn admit_preflight_growth<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        base: u64, layers: u32, locations: bool, rec: &dyn Recorder, has_pattern: impl FnOnce() -> bool,
+    ) -> Result<Option<DepthLayout>, &'static str> {
+        let resize = self.preflight_growth_predicate(evaluation, base, layers, locations, rec, has_pattern);
+        rdna::consume_decision!(P, evaluation, "draw.depth.resize_preflight.consume", resize)
+    }
+
+    fn preflight_growth_predicate<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        base: u64, layers: u32, locations: bool, rec: &dyn Recorder, has_pattern: impl FnOnce() -> bool,
+    ) -> Result<Option<DepthLayout>, &'static str> {
+        // The target only requests resize for an already held depth image.
         let Some(e) = self.active.surfaces.get(&base) else { return Ok(None) };
         if !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
             return Ok(None);
         }
+        // A target reaching this preflight passed target_bound_plane for
+        // each enabled aspect. Target images have one mip, so that check
+        // proved these same subresources. Other callers still check here.
         e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (0, e.layers))?;
         if e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
             e.checked_plane(DsPlane::Stencil, e.image, (0, e.levels), (0, e.layers))?;
@@ -715,13 +733,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let missing_history = e.locations && rec.depth_image_initial(e.image).is_none();
             let unproved_remake = locations && !has_pattern();
             if missing_history || unproved_remake {
-                return Err(name::IMAGE_DEPTH_LOCATIONS);
+                return rdna::decide!(P, evaluation, "draw.depth.resize_preflight.locations", Err(name::IMAGE_DEPTH_LOCATIONS));
             }
         }
         if layers < e.layers {
+            // A draw resize asks for max(requested layers, held layers).
+            // Preserve the refusal for other callers of this preflight.
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
-        e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.resized(layers).map(Some)
+        match e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED).and_then(|layout| layout.resized(layers)) {
+            Ok(layout) => rdna::decide!(P, evaluation, "draw.depth.resize_preflight.resized", Ok(Some(layout))),
+            // Target rebind retained the plane geometry. The requested
+            // growth was checked by target_import_layout already, or a
+            // sample-location remake retains the held, checked layer count.
+            Err(why) => Err(why),
+        }
     }
 
     #[inline(always)]

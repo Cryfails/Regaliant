@@ -448,7 +448,9 @@ fn all_five_catalogues_use_one_audit() {
     draw_batches.push(fixdrawsb::depth_import_preflight());
     draw_batches.push(fixdrawsb::depth_target_layouts());
     draw_batches.push(fixdrawsb::target_refill_plans());
-    draw_batches.push(fixdrawsb::target_materialization_routes());
+    draw_batches.push(fixdrawsb::target_alias_routes());
+    draw_batches.push(fixdrawsb::target_resize_routes());
+    draw_batches.extend(fixdrawsb::target_materialization_routes());
 
     let (register_batch, register_domain) = crate::gpu::native_frame::regs::regvalid::seal_fixtures();
     draw_batches.push(register_batch);
@@ -473,6 +475,7 @@ fn all_five_catalogues_use_one_audit() {
 
     let mut image_batches_inner = fiximgb::fiximgb_native_decisions();
     image_batches_inner.push(crate::gpu::native_frame::images::fiximga_witnesses());
+    image_batches_inner.push(crate::gpu::native_frame::images::cube_extent_domains());
     let image_feed = crate::gpu::native_frame::images::sparse::feed::tests::feed_census_batch();
     use crate::gpu::native_frame::images::sparse::dense::fiximgk_witnesses as dense_witnesses;
     let image_dense = dense_witnesses::dense_batch();

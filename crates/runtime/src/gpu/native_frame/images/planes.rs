@@ -290,12 +290,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let offer = offered.map_or(0, |available| u64::from(available) + 1);
                 let result = if let Some(mut evaluation) = visit.resource_evaluation(row, scenario, class, provenance, generation, offer, "depth_plane_import") {
                     self.take_import(&mut evaluation, t, proof, base, which).result
+                } else if conditional {
+                    self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which).result
                 } else {
                     self.preflight_import(t, proof, base, which)
                 };
                 let part = u8::from(which == DsPlane::Stencil);
                 visit.named(IMPORT_PREFLIGHT, part, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
                 result
+            } else if conditional {
+                self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which).result
             } else {
                 self.preflight_import(t, proof, base, which)
             };

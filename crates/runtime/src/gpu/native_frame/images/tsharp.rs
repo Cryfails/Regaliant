@@ -1387,6 +1387,24 @@ pub(super) fn cube_compatible(p: &Plan) -> bool {
     super::createinfo::cube_shape(p.cube, p.volume, p.depth, p.layers, p.width, p.height)
 }
 
+#[inline(always)]
+fn device_view_result<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    create_view: impl FnOnce() -> Result<vk::ImageView, vk::Result>,
+) -> Result<vk::ImageView, vk::Result> {
+    match create_view().map_err(vk_lost("vkCreateImageView")) {
+        Ok(view) => rdna::decide!(P, evaluation, "draw.target.device_view.created", Ok(view)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.device_view.failed", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_device_view<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    create_view: impl FnOnce() -> Result<vk::ImageView, vk::Result>,
+) -> Result<vk::ImageView, vk::Result> {
+    let result = device_view_result(evaluation, create_view);
+    rdna::consume_decision!(P, evaluation, "draw.target.device_view.consume", result)
+}
+
 fn view_region(base: u64, image: vk::Image, key: ViewKey) -> super::super::issue::allwhy::ImageRegion {
     super::super::issue::allwhy::ImageRegion { base, image, aspect: key.aspect, levels: key.levels,
         layers: key.layers, rect: None, samples: None }
@@ -1504,6 +1522,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
+        self.admit_target_view(&mut rdna::seal::Evaluation::off(), &mut rdna::seal::Evaluation::off(), base, key)
+    }
+
+    #[inline(always)]
+    pub(super) fn admit_target_view<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(&mut self,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>,
+        base: u64, key: ViewKey,
+    ) -> Result<vk::ImageView, &'static str> {
+        let view = self.view_predicate(evaluation, device, base, key);
+        rdna::consume_decision!(P, evaluation, "draw.target.view_creation.consume", view)
+    }
+
+    #[inline(always)]
+    fn view_predicate<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(&mut self,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>,
+        base: u64, key: ViewKey,
+    ) -> Result<vk::ImageView, &'static str> {
         use super::super::issue::allwhy::{ImageResult, ImageStage};
         let Some(e) = self.active.surfaces.get_mut(&base) else {
             self.contents.ledger.diagnostics.record(|out| {
@@ -1513,31 +1548,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             return Err(name::IMAGE_CREATE);
         };
-        Self::view_recorded(e, base, key, &mut self.contents.ledger.diagnostics)
+        Self::view_recorded_with(evaluation, device, e, base, key, &mut self.contents.ledger.diagnostics)
     }
 
     pub(super) fn view_recorded(e: &mut Entry, base: u64, key: ViewKey, diagnostics: &mut D) -> Result<vk::ImageView, &'static str> {
+        Self::view_recorded_with(&mut rdna::seal::Evaluation::off(), &mut rdna::seal::Evaluation::off(), e, base, key, diagnostics)
+    }
+
+    #[inline(always)]
+    fn view_recorded_with<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>,
+        e: &mut Entry, base: u64, key: ViewKey, diagnostics: &mut D,
+    ) -> Result<vk::ImageView, &'static str> {
         use super::super::issue::allwhy::ImageResult;
         if D::ENABLED {
-            Self::view_in_with::<true>(e, base, key, |stage, why, image| {
+            Self::view_in_with::<true, P, Q>(evaluation, device, e, base, key, |stage, why, image| {
                 diagnostics.record(|out| {
                     out.image_finding(stage, Some(view_region(base, image, key)), ImageResult::Failed(why));
                 });
             })
         } else {
-            Self::view_in(e, base, key)
+            Self::view_in_with::<false, P, Q>(evaluation, device, e, base, key, |_, _, _| {})
         }
     }
 
     /// The view `key` of an entry's image, made once.
     pub(super) fn view_in(e: &mut Entry, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
-        Self::view_in_with::<false>(e, base, key, |_, _, _| {})
+        Self::view_in_with::<false, _, _>(&mut rdna::seal::Evaluation::off(), &mut rdna::seal::Evaluation::off(), e, base, key, |_, _, _| {})
     }
 
-    fn view_in_with<const OBSERVE: bool>(e: &mut Entry, base: u64, key: ViewKey, mut failure: impl FnMut(super::super::issue::allwhy::ImageStage, &'static str, vk::Image)) -> Result<vk::ImageView, &'static str> {
+    fn view_in_with<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, device: &mut rdna::seal::Evaluation<'_, Q>, e: &mut Entry, base: u64, key: ViewKey, mut failure: impl FnMut(super::super::issue::allwhy::ImageStage, &'static str, vk::Image)) -> Result<vk::ImageView, &'static str> {
         use super::super::issue::allwhy::ImageStage;
         if let Some(&v) = e.views.get(&key) {
-            return Ok(v);
+            return rdna::decide!(P, evaluation, "draw.target.view_creation.cached", Ok(v));
         }
         // Vulkan spec, VkImageViewCreateInfo valid usage: a `CUBE` or `CUBE_ARRAY` view needs an image created with
         // `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`.
@@ -1583,21 +1627,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
         let create_view = || {
             #[cfg(test)]
-            if key.purpose == Purpose::Depth
-                && let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::DepthAttachmentView)
             {
-                return Err(error);
+                use crate::gpu::vk::test_failure::{Call, take};
+                let injected = match key.purpose {
+                    Purpose::Depth => take(Call::DepthAttachmentView),
+                    Purpose::Color => take(Call::ColorAttachmentView),
+                    _ => None,
+                };
+                if let Some(why) = injected { return Err(why); }
             }
             unsafe { ctx().device.create_image_view(&ci, None) }
         };
-        let v = create_view().map_err(vk_lost("vkCreateImageView")).map_err(|er| {
-            crate::warn!("native images: vkCreateImageView {key:?}: {er}");
-            if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
-            name::IMAGE_CREATE
-        })?;
-        e.views.insert(key, v);
-        super::bindless::note_view(v, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers, aspect: key.aspect });
-        Ok(v)
+        // vkCreateImageView returns a view on VK_SUCCESS. Publish it only after
+        // the native cache owns it. A failed call leaves that cache untouched.
+        match take_device_view(device, create_view) {
+            Ok(view) => {
+                e.views.insert(key, view);
+                super::bindless::note_view(view, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers, aspect: key.aspect });
+                rdna::decide!(P, evaluation, "draw.target.view_creation.created", Ok(view))
+            }
+            Err(why) => {
+                crate::warn!("native images: vkCreateImageView {key:?}: {why}");
+                if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
+                rdna::decide!(P, evaluation, "draw.target.view_creation.failed", Err(name::IMAGE_CREATE))
+            }
+        }
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].

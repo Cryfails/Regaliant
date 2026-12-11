@@ -498,10 +498,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 query_cube(usage).map(|l| (l.extent, l.layers, l.mips))
             });
             let limits = limits.map(|(extent, layers, mips)| CubeLimits { extent, layers, mips });
+            let row = super::CUBE_EXTENT_ROW;
+            let limits = w::with_image_evaluation(diag, row, row.prerequisite,
+                |evaluation| super::take_cube_extent(evaluation, req, limits),
+                || super::take_cube_extent(&mut Evaluation::<SealOff>::off(), req, limits));
             let row = super::CUBE_CACHE_ROW;
             w::with_image_evaluation(diag, row, row.prerequisite,
-                |evaluation| super::take_cube_offer(evaluation, req, limits),
-                || super::take_cube_offer(&mut Evaluation::<SealOff>::off(), req, limits)).is_some()
+                |evaluation| super::take_cube_offer(evaluation, limits),
+                || super::take_cube_offer(&mut Evaluation::<SealOff>::off(), limits)).is_some()
         }, |required, cube_ok| {
             w::with_image_evaluation(diag, CREATE_CUBE_ROW, CREATE_CUBE_ROW.prerequisite,
                 |evaluation| cube_flags(evaluation, required, cube_ok),

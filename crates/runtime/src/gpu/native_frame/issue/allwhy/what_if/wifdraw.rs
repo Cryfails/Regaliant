@@ -467,16 +467,6 @@ pub(crate) struct CarryCheck {
     /// Active is 0. Parked entries are numbered by their slot at this base.
     pub(crate) incarnation: usize,
     pub(crate) verdict: Result<(), &'static str>,
-    #[cfg(test)]
-    image_branch: crate::gpu::native_frame::images::predicate::ImageBranch,
-}
-
-impl CarryCheck {
-    pub(crate) fn from_image_predicate(key: (u64, u32, u32), incarnation: usize, verdict: Result<(), &'static str>,
-        predicate: crate::gpu::native_frame::images::predicate::ImagePredicate) -> Self {
-        debug_assert_eq!((predicate.id(), predicate.passed()), (CARRY.id, verdict.is_ok()));
-        Self { key, incarnation, verdict, #[cfg(test)] image_branch: predicate.branch() }
-    }
 }
 
 #[cfg(test)]
@@ -1270,6 +1260,34 @@ impl Visit<'_> {
         }))
     }
 
+    /// A target bind can consume other sealed decisions before it returns.
+    /// Give its outstanding evaluation a separate batch so nested decisions keep
+    /// their original inputs and consumers without borrowing the outer batch.
+    pub(crate) fn with_target_evaluation<T, I>(
+        &mut self, row: RowKey<'static>, scenario: &'static str, class: &'static str,
+        provenance: Provenance, generation: u64, device_offer: u64,
+        input: I,
+        on: impl FnOnce(&mut Evaluation<'_, On>, &mut Self, I) -> T,
+        off: impl FnOnce(&mut Self, I) -> T,
+    ) -> T {
+        let Some(run) = self.scope.sealed_run else { return off(self, input); };
+        let at = self.at;
+        let index = self.scope.target_sealed.iter().position(|(held, _)| *held == row).unwrap_or_else(|| {
+            self.scope.target_sealed.push((row, Some(rdna::seal::WitnessBatch::default())));
+            self.scope.target_sealed.len() - 1
+        });
+        let mut batch = self.scope.target_sealed[index].1.take().expect("one active evaluation per target rule");
+        let result = {
+            let mut evaluation = Evaluation::begin(&mut batch, || Input {
+                row, scenario, class, occurrence: Occurrence { command: at.cmd(), version: at.seq, generation },
+                run, provenance, device_offer, specialization: "draw_target",
+            });
+            on(&mut evaluation, self, input)
+        };
+        self.scope.target_sealed[index].1 = Some(batch);
+        result
+    }
+
     pub(crate) fn replay_target_evaluation(&mut self, row: RowKey<'static>, scenario: &'static str,
         class: &'static str, generation: u64, device_offer: u64, facts: &'static str,
     ) -> Option<Evaluation<'_, On>> {
@@ -1898,9 +1916,6 @@ mod tests {
 
         fn observe(&mut self, scope: &Scope, native_inputs: bool) {
             self.scopes += 1;
-            for carry in &scope.draw_carry {
-                self.insert_image(CARRY.id, 0, carry.verdict.is_ok(), carry.image_branch);
-            }
             for (at, checks) in &scope.checks {
                 for (ordinal, check) in checks.iter().enumerate() {
                     let id = check.rule.metadata_with_draw(&scope.draw_rules).0;

@@ -39,7 +39,7 @@ pub(crate) use create::{CreateProof, memplace::PlacementProof};
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use create::wifimg_create_witnesses;
 #[cfg(test)]
-pub(crate) use create::{fiximga_domains, fiximga_witnesses};
+pub(crate) use create::{cube_extent_domains, fiximga_domains, fiximga_witnesses};
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;

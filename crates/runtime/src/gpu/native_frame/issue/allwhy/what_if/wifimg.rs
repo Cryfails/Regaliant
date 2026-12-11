@@ -433,7 +433,7 @@ impl Visits {
         self.image_shadow(rule, part, shadow, value, reason);
     }
 
-    pub(super) fn image_shadow(&mut self, rule: Rule, part: u8, outcome: Outcome,
+    pub(in crate::gpu::native_frame) fn image_shadow(&mut self, rule: Rule, part: u8, outcome: Outcome,
         value: Option<u64>, reason: Option<&'static str>,
     ) {
         use rdna::seal::{Estimate, Outcome as SealedOutcome, PartitionVisit, SurveyVisit};
@@ -504,7 +504,7 @@ impl Scope {
     }
 
     pub(crate) fn image_witness_batches(&self) -> impl Iterator<Item = &rdna::seal::WitnessBatch> {
-        std::iter::once(&self.sealed).chain(&self.image_sealed)
+        std::iter::once(&self.sealed).chain(&self.image_sealed).chain(self.target_sealed.iter().filter_map(|(_, batch)| batch.as_ref()))
     }
 
     pub(crate) fn image_picture(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {

@@ -1,5 +1,4 @@
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
-use super::predicate::ImagePredicate;
 use super::*;
 
 #[path = "alias.rs"]
@@ -1439,23 +1438,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the base hold the image the request needs (see [`reshape_of`]): `Ok(Some(unproven))` when a new image is to be
     /// made now (the base holds none; the caller makes it and calls [`NativeImages::unprove`] when `unproven`).
     pub(super) fn reshape(&mut self, base: u64, ask: &AskedShape) -> Result<Option<bool>, &'static str> {
+        self.admit_reshape(&mut rdna::seal::Evaluation::off(), base, ask)
+    }
+
+    #[inline(always)]
+    pub(super) fn admit_reshape<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        base: u64, ask: &AskedShape,
+    ) -> Result<Option<bool>, &'static str> {
+        let reshape = self.reshape_predicate(evaluation, base, ask);
+        rdna::consume_decision!(P, evaluation, "draw.target.reshape_alias.consume", reshape)
+    }
+
+    #[inline]
+    fn reshape_predicate<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        base: u64, ask: &AskedShape,
+    ) -> Result<Option<bool>, &'static str> {
         let Some(e) = self.active.surfaces.get(&base) else {
             if self.contents.parked.get(&base).is_some_and(|parked| parked.iter().any(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
-                return Err(name::SURFACE_ALIAS);
+                return rdna::decide!(P, evaluation, "draw.target.reshape_alias.parked_writer", Err(name::SURFACE_ALIAS));
             }
-            return Ok(None);
+            return rdna::decide!(P, evaluation, "draw.target.reshape_alias.new_base", Ok(None));
         };
         if family_of(e) == ask.family || (ask.plane_of_held && !ask.write) {
-            return Ok(None);
+            return rdna::decide!(P, evaluation, "draw.target.reshape_alias.same_family", Ok(None));
         }
         // Two shapes bound for writing by one command would both report their writes to the same ledger row.
         if ask.write && e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
-            return Err(name::SURFACE_ALIAS);
+            return rdna::decide!(P, evaluation, "draw.target.reshape_alias.bound_writer", Err(name::SURFACE_ALIAS));
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
         let verdict = reshape_of(&held, ask, &parked);
         match verdict {
-            Reshape::Keep => Ok(None),
+            Reshape::Keep => rdna::decide!(P, evaluation, "draw.target.reshape_alias.keep", Ok(None)),
+            // reshape_of only returns Refuse for read-only shapes. Target
+            // binding passes write = true on every reshape request.
             Reshape::Refuse => Err(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
             Reshape::Restore(i) => {
                 let p = self.contents.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
@@ -1463,7 +1479,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.park_current(base);
                 self.contents.ledger.put_rows(base, p.rows);
                 self.surf_insert(base, p.e);
-                Ok(None)
+                rdna::decide!(P, evaluation, "draw.target.reshape_alias.restored", Ok(None))
             }
             Reshape::Replace(i) => {
                 if let Some(p) = self.contents.parked.get_mut(&base).map(|v| v.remove(i)) {
@@ -1471,34 +1487,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 self.contents.ledger.log_removal(base, "reshape Replace: park_current took the held image's rows (the new image is unproven)".to_string());
                 self.park_current(base);
-                Ok(Some(true))
+                rdna::decide!(P, evaluation, "draw.target.reshape_alias.replaced", Ok(Some(true)))
             }
             Reshape::New { unproven } => {
                 self.contents.ledger.log_removal(base, format!("reshape New (unproven {unproven}): park_current took the held image's rows"));
                 self.park_current(base);
-                Ok(Some(unproven))
+                rdna::decide!(P, evaluation, "draw.target.reshape_alias.parked", Ok(Some(unproven)))
             }
         }
     }
 
     /// Create a new interpretation. If Vulkan creation fails, put back the image and write rows the reshape parked.
     pub(super) fn create_reshaped(&mut self, io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>) -> Result<(), &'static str> {
-        self.admit_create_reshaped(&mut rdna::seal::Evaluation::off(), io, plan, reshaped)
+        self.admit_create_reshaped::<false, _>(&mut rdna::seal::Evaluation::off(), io, plan, reshaped, None)
     }
 
     #[inline(always)]
-    pub(super) fn admit_create_reshaped<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    pub(super) fn admit_create_reshaped<const MARK: bool, P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
         io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+        target: Option<(u8, &mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>)>,
     ) -> Result<(), &'static str> {
-        let result = self.create_reshaped_predicate(evaluation, io, plan, reshaped);
+        let result = self.create_reshaped_predicate::<MARK, P>(evaluation, io, plan, reshaped, target);
         rdna::consume_decision!(P, evaluation, "draw.target.create_reshape.admission", result)
     }
 
-    fn create_reshaped_predicate<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    fn create_reshaped_predicate<const MARK: bool, P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
         io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+        target: Option<(u8, &mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>)>,
     ) -> Result<(), &'static str> {
         let base = plan.base;
-        if let Err(why) = self.create(io, plan) {
+        if let Err(why) = self.create_with_target::<MARK>(io, plan, target) {
             if reshaped.is_some() {
                 if let Some(p) = self.contents.parked.get_mut(&base).and_then(Vec::pop) {
                     self.contents.ledger.put_rows(base, p.rows);
@@ -1581,17 +1599,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn visit_carried_cover(&self, f: &FrameStart, scope: &mut super::super::issue::allwhy::what_if::Scope) {
         use super::super::issue::allwhy::what_if::wifdraw::CarryCheck;
         for &key in self.contents.ledger.cover.keys() {
-            let _ = carried_cover_cell::<true>(self.active.surfaces.get(&key.0), false, key, f,
-                || self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending),
-                |verdict, marker| scope.draw_carry.push(CarryCheck::from_image_predicate(key, 0, verdict, marker)));
+            let verdict = carried_cover_cell(self.active.surfaces.get(&key.0), false, key, f,
+                || self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending));
+            scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict });
         }
         for list in self.contents.parked.values() {
             for (i, p) in list.iter().enumerate() {
                 for (key, _) in &p.rows.cover {
                     let key = *key;
-                    let _ = carried_cover_cell::<true>(Some(&p.e), p.shadowed, key, f,
-                        || p.rows.color_stores.iter().any(|(k, store)| *k == key && store.pending()),
-                        |verdict, marker| scope.draw_carry.push(CarryCheck::from_image_predicate(key, i + 1, verdict, marker)));
+                    let verdict = carried_cover_cell(Some(&p.e), p.shadowed, key, f,
+                        || p.rows.color_stores.iter().any(|(k, store)| *k == key && store.pending()));
+                    scope.draw_carry.push(CarryCheck { key, incarnation: i + 1, verdict });
                 }
             }
         }
@@ -1642,8 +1660,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let mut cover = std::mem::take(&mut p.rows.cover);
                 let mut color_stores = std::mem::take(&mut p.rows.color_stores);
-                cover.retain(|(key, _)| carried_cover_cell::<false>(Some(&p.e), p.shadowed, *key, f,
-                    || color_stores.iter().any(|(k, store)| k == key && store.pending()), |_, _| {}).is_ok());
+                cover.retain(|(key, _)| carried_cover_cell(Some(&p.e), p.shadowed, *key, f,
+                    || color_stores.iter().any(|(k, store)| k == key && store.pending())).is_ok());
                 color_stores.retain(|(key, store)| !store.pending() && !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
                 let mut rows = Rows { cover, color_stores, ..Rows::default() };
                 if D::ENABLED && !p.shadowed {
@@ -1667,8 +1685,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // retained colour image survives independently of its write stamps and attempted writes.
         let mut cover = std::mem::take(&mut self.contents.ledger.cover);
         let mut color_stores = std::mem::take(&mut self.contents.ledger.color_stores);
-        cover.retain(|key, _| carried_cover_cell::<false>(self.active.surfaces.get(&key.0), false, *key, f,
-            || color_stores.get(key).is_some_and(ColorStore::pending), |_, _| {}).is_ok());
+        cover.retain(|key, _| carried_cover_cell(self.active.surfaces.get(&key.0), false, *key, f,
+            || color_stores.get(key).is_some_and(ColorStore::pending)).is_ok());
         color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
         let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
@@ -1767,19 +1785,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 
 #[inline(always)]
-fn carried_cover_cell<const MARK: bool>(entry: Option<&Entry>, shadowed: bool, key: (u64, u32, u32), frame: &FrameStart,
-    pending: impl FnOnce() -> bool, mark: impl FnOnce(Result<(), &'static str>, super::predicate::ImagePredicate)) -> Result<(), &'static str> {
-    let verdict = if shadowed {
-        Err("carried_cover_parked_incarnation_shadowed")
-    } else {
-        entry.ok_or("carried_cover_active_image_missing").and_then(|e| attachment::cover_carry(e, key, frame))
-    }.and_then(|()| {
-        if pending() { Err("carried_cover_store_pending") } else { Ok(()) }
-    });
-    if ImagePredicate::legacy_branch::<MARK>("draw.attachment.carried_cover", verdict.is_ok(), "retained", "discarded",
-        |marker| mark(verdict, marker)) {
-        Ok(())
-    } else {
-        verdict
+fn carried_cover_cell(entry: Option<&Entry>, shadowed: bool, key: (u64, u32, u32), frame: &FrameStart,
+    pending: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if shadowed {
+        return Err("carried_cover_parked_incarnation_shadowed");
     }
+    let entry = entry.ok_or("carried_cover_active_image_missing")?;
+    attachment::admit_carried_cover(&mut rdna::seal::Evaluation::off(), entry, key, frame)?;
+    if pending() { Err("carried_cover_store_pending") } else { Ok(()) }
 }

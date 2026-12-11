@@ -20,6 +20,7 @@ pub(crate) enum Call {
     BufferView(vk::Format),
     DepthScratchView,
     DepthAttachmentView,
+    ColorAttachmentView,
 }
 
 thread_local! {

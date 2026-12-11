@@ -521,13 +521,17 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
         let mut regs = regs_with_depth(COLOR_BASE, zctl(7) | u32::from(stencil), stencil);
         set(&mut regs, 0x28040, format);
         let select = ColorSelect::of(&regs, 1);
-        let scope = target_scope(|visit| {
-            targets::what_if_targets(&regs, op::DRAW_INDEX_AUTO, Some(select), &modes, visit)
-        });
+        let mut scope = Scope::seal_fixture();
+        targets::what_if_targets(&regs, op::DRAW_INDEX_AUTO, Some(select), &modes,
+            &mut DrawVisit { at: AT, scope: &mut scope });
         let selected = format != 0 || stencil;
         expect_report(&scope, AT, "draw.depth.attachment_selected", 8, selected);
         if selected {
-            expect_report(&scope, AT, "draw.depth.attachment_form", 8, format != 2);
+            // The incoming target seal replaced the legacy native stamp.
+            let expected = if format == 2 { rdna::seal::Outcome::Fail } else { rdna::seal::Outcome::Pass };
+            assert!(scope.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
+                .any(|(event, _, input)| input.row == targets::DEPTH_FORM_ROW && input.occurrence.command == AT.cmd()
+                    && event.predicate() == "draw.depth.form" && event.outcome() == expected));
         }
         record(&scope);
     }

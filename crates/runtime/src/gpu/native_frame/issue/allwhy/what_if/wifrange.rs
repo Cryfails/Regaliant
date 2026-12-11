@@ -503,6 +503,8 @@ impl PredicateEdge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PredicateVisit {
     Branch { id: &'static str, edge: PredicateEdge },
+    /// A check evaluated for diagnostics with no effect on the native decision.
+    Probe { id: &'static str, edge: PredicateEdge },
     Partition { id: &'static str, proof: &'static str },
 }
 
@@ -657,9 +659,20 @@ impl Watch for &Capture<'_> {
         self.record_check(rule, part, result, value, reason, None);
     }
 
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let (rule, part, result, value, reason, predicate) = visit.into_parts();
+        self.record_check(rule, part, result, value, reason, Some(predicate));
+    }
+
     fn record_predicate(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>,
         reason: Option<&'static str>, predicate: PredicateVisit,
     ) {
+        // A replay observer may describe a branch it measured, but only
+        // the native range producer can supply a deciding branch visit.
+        let predicate = match predicate {
+            PredicateVisit::Branch { id, edge } => PredicateVisit::Probe { id, edge },
+            other => other,
+        };
         self.record_check(rule, part, result, value, reason, Some(predicate));
     }
 

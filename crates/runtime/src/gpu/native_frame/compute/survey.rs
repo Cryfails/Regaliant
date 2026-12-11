@@ -428,7 +428,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let mut w = [0u32; 8];
             let mut known = [None; 8];
             let mut readable = true;
-            let table_bytes = match backings.bytes_with(i, watch) {
+            // Only the native global-binding route consumes a sibling span.
+            let folded = if watch.enabled() && res.kind != ResKind::Global { backings.bytes(i) } else { backings.bytes_with(i, watch) };
+            let table_bytes = match folded {
                 Ok(bytes) => bytes,
                 Err(name) => {
                     out.push(Reason::own(name));

@@ -3308,7 +3308,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         let placed = arena.locate(range);
                         watch.result(R::ResourcePlace, &placed);
                         if storage && let Ok(buf) = placed {
-                            let _ = super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+                            super::ranges::probe_storage_window(buf.offset, len, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
                         }
                     });
                 }

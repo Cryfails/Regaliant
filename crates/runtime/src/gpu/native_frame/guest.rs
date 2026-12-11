@@ -18,17 +18,23 @@ pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
 }
 
 pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result<GuestRange, Why> {
+    scalar_vsharp_range_deciding(v, watch, |_| {})
+}
+
+pub(super) fn scalar_vsharp_range_deciding<W: Watch>(v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool)) -> Result<GuestRange, Why> {
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    let linear = !super::fmtbuf::swizzled(v);
+    let linear = super::ranges::descriptor_linear(v);
     if W::ENABLED {
         watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
     }
     if !linear {
+        on_linearity(false);
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
+    on_linearity(true);
     super::ranges::checked_scalar_span(v, watch)
         .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, v.base & !3))
 }

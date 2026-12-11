@@ -1,6 +1,6 @@
 //! Inputs for the real range and backing producers. The fixtures never record outcomes.
 
-use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch, witnesses::{Memory, WORDS}};
+use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch, witnesses::{Memory, WORDS, audit_row}};
 use crate::gpu::{desc::Vsharp, native_frame::{
     guest::{Addr, GuestReader, scalar_vsharp_range, scalar_vsharp_range_with},
     issue::arena::RangeSet,
@@ -79,10 +79,8 @@ fn vector_spans(watch: impl Watch) {
         for select in 0..4 {
             for records in [0, 1, 0x5555_5555, 0xaaaa_aaaa, u32::MAX] {
                 let v = Vsharp::decode(&[TARGET as u32, 0x3fff << 16, records, select << 28]);
-                let access = ranges::vector_access_with(&res, watch);
-                assert_eq!(access, ranges::vector_access(&res));
-                let bytes = ranges::linear_bytes_with(&v, || access, watch);
-                assert_eq!(bytes, ranges::linear_bytes(&v, access));
+                let bytes = ranges::linear_bytes_with(&v, || ranges::vector_access_with(&res, watch), watch);
+                assert_eq!(bytes, ranges::linear_bytes(&v, ranges::vector_access(&res)));
                 assert_eq!(bytes.is_some(), proof.is_some() || records == 0 || matches!(select, 0 | 3));
                 for (count, control) in [(None, Some(v.raw[3])), (Some(records), None), (None, None)] {
                     ranges::observe_partial_vector_range(&res, [Some(v.raw[0]), Some(v.raw[1]), count, control], watch);
@@ -119,6 +117,8 @@ fn bindings_and_backings(watch: impl Watch) {
         buffer(TARGET, 0), buffer(TARGET + 32, 8), long.clone(), long, buffer(OTHER, 64),
     ], ..Default::default() };
     let backing = plan.resources.len();
+    plan.resources.push(resource(ResKind::Global, p.clone(), true, Some(15)));
+    let no_backing = plan.resources.len();
     plan.resources.push(resource(ResKind::Global, p.clone(), true, Some(15)));
     plan.table_siblings = vec![(backing, BackingReach::End(31))];
     let watched = RecordedBindings::new(&plan);
@@ -176,7 +176,7 @@ fn bindings_and_backings(watch: impl Watch) {
     let other = watched.target(&guest, &p, &[], 0, OTHER).unwrap();
     let mut fold = TableBackings::new(&plan);
     fold.include_with(backing, 0, 0, watch);
-    assert_eq!(fold.bytes_with(0, watch), Ok(None));
+    assert_eq!(fold.bytes_with(no_backing, watch), Ok(None));
     assert_eq!(fold.bytes_with(backing, watch), Ok(Some(Some(31))));
     fold.include_with(backing, 0, 1, watch);
     fold.declare_with(backing, TARGET, TARGET + 1, view, watch);
@@ -259,6 +259,149 @@ pub(super) fn run(watch: impl Watch) {
     });
     storage_windows(watch);
     missing_table_source(watch);
+}
+
+#[test]
+fn wifrange_scalar_target_linearity_rejects_a_precheck() {
+    use ranges::TARGET_LINEAR;
+
+    let at = At { queue: 3, submit: 5, packet: 0x110, seq: 11 };
+    let memory = Memory::new();
+    let stale = RangeSet::default();
+    let strict = reader::<false, _>(&memory, &stale, ());
+    let mut scope = Scope::default();
+    let capture = Capture::new(at, &mut scope, 0);
+    let guest = reader::<true, _>(&memory, &stale, &capture);
+
+    let mut partial = buffer(TARGET, 8);
+    partial.scalar = true;
+    partial.dwords[1] = Prov::Unknown;
+    partial.dwords[3] = Prov::Unknown;
+    let plan = Plan { resources: vec![partial], ..Default::default() };
+    assert_eq!(RecordedBindings::new(&plan).target(&guest, &[], &[], 0, TARGET), None);
+    // This precheck tries to stand in for both consuming edges, using the
+    // right predicate ID and the real covering partition from the missing V#.
+    for pass in [true, false] {
+        capture.record_predicate(R::TargetLinear, 0, Outcome::Exact(pass), None, None,
+            PredicateVisit::Branch { id: TARGET_LINEAR, edge: PredicateEdge::of(pass) });
+    }
+    let checks = &scope.checks[&at];
+    assert!(checks.iter().any(|check| check.rule == Rule::Range(R::TargetLinear)
+        && matches!(check.predicate, Some(PredicateVisit::Partition { id: TARGET_LINEAR, .. }))
+        && check.outcome == Outcome::Finite { encodings: 4, pass_bits: 1 }));
+    let rejection = audit_row(&scope, R::TargetLinear);
+    assert_eq!(rejection.len(), 1);
+    assert!(rejection[0].contains("diagnostic probes cannot supply"));
+
+    for (kind, scalar) in [(ResKind::Buffer, true), (ResKind::ImageTable, false)] {
+        for swizzle in [0, 1 << 31] {
+            for tid in [0, 1 << 23] {
+                for ty in 0..4 {
+                    for reserved in 0..8 {
+                        // Table 37 places the three unmapped bits in word 3 at 19, 20 and 25.
+                        let control = (ty << 30) | (3 << 28) | tid | ((reserved & 3) << 19) | ((reserved & 4) << 23);
+                        let mut dwords = words(TARGET, 8, control);
+                        dwords[1] = Prov::Const(swizzle);
+                        let plan = Plan { resources: vec![resource(kind, dwords.to_vec(), scalar, None)], ..Default::default() };
+                        let mut scope = Scope::default();
+                        let capture = Capture::new(at, &mut scope, 0);
+                        let guest = reader::<true, _>(&memory, &stale, &capture);
+                        let actual = RecordedBindings::new(&plan).target(&guest, &[], &[], 0, TARGET);
+                        assert_eq!(actual, RecordedBindings::new(&plan).target(&strict, &[], &[], 0, TARGET));
+                        let valid = ty == 0 && reserved == 0;
+                        let linear = swizzle == 0 && tid == 0;
+                        assert_eq!(actual.is_some(), valid && linear);
+                        let checks = &scope.checks[&at];
+                        let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));
+                        let scalar_check = checks.iter().position(|check| check.rule == Rule::Range(R::BufferScalar));
+                        assert_eq!(branch.is_some(), valid);
+                        assert_eq!(scalar_check.is_some(), valid);
+                        if let Some(branch) = branch {
+                            assert!(scalar_check.unwrap() < branch, "the scalar decoder must own the guard");
+                            assert_eq!(checks[branch].predicate, Some(PredicateVisit::Branch {
+                                id: TARGET_LINEAR, edge: PredicateEdge::of(linear),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wifrange_backing_reach_requires_the_consumer() {
+    use ranges::BACKING_REACH;
+
+    let at = At { queue: 3, submit: 5, packet: 0x114, seq: 12 };
+    let mut scope = Scope::default();
+    let capture = Capture::new(at, &mut scope, 0);
+    capture.under_proof("table_source_admits_fold", || {
+        for (reach, entries) in [(BackingReach::Empty, 1), (BackingReach::Unknown, 1), (BackingReach::End(8), u64::MAX)] {
+            let plan = Plan { table_siblings: vec![(0, reach)], resources: vec![resource(ResKind::Global, vec![], true, None)], ..Default::default() };
+            TableBackings::new(&plan).include_with(0, 0, entries, &capture);
+        }
+    });
+    assert!(scope.checks[&at].iter().all(|check| check.rule != Rule::Range(R::BackingReach)));
+    assert_eq!(audit_row(&scope, R::BackingReach).len(), 1);
+
+    let memory = Memory::new();
+    let stale = RangeSet::default();
+    let strict = reader::<false, _>(&memory, &stale, ());
+    for (reach, entries, declared, bounded, expected) in [
+        (BackingReach::Empty, 0, false, true, Some(0)),
+        (BackingReach::Empty, 1, false, true, Some(32)),
+        (BackingReach::End(64), 1, true, true, Some(64)),
+        (BackingReach::End(64), u64::MAX, false, false, None),
+        (BackingReach::Unknown, 0, false, false, None),
+        (BackingReach::Unknown, 1, true, false, Some(64)),
+    ] {
+        let global = resource(ResKind::Global, vec![], true, None);
+        let plan = Plan { table_siblings: vec![(0, reach)], resources: vec![global, buffer(TARGET, 64)], ..Default::default() };
+        let mut fold = TableBackings::new(&plan);
+        fold.include(0, 0, entries);
+        if declared {
+            let view = RecordedBindings::new(&plan).target(&strict, &[], &[], 0, TARGET).unwrap();
+            fold.declare(0, TARGET, 0, view);
+        }
+        let mut observed = Scope::default();
+        let capture = Capture::new(at, &mut observed, 0);
+        let actual = fold.bytes_with(0, &capture);
+        assert_eq!(actual, Ok(Some(expected)));
+        assert_eq!(actual, fold.bytes(0));
+        let branch = observed.checks[&at].iter().find(|check| check.rule == Rule::Range(R::BackingReach)).unwrap();
+        assert_eq!(branch.predicate, Some(PredicateVisit::Branch {
+            id: BACKING_REACH, edge: PredicateEdge::of(bounded),
+        }));
+    }
+}
+
+#[test]
+fn wifrange_storage_probe_cannot_supply_discarded_window_branches() {
+    let at = At { queue: 3, submit: 5, packet: 0x118, seq: 13 };
+    let mut scope = Scope::default();
+    let capture = Capture::new(at, &mut scope, 0);
+    ranges::observe_unplaced_storage(None, 16, 16, &capture);
+    // The window probe sees both sides of the range limit. The rejected
+    // placement cannot use either calculation as its descriptor window.
+    for len in [15, 16] {
+        ranges::probe_storage_window(1, len, 16, 16, &capture);
+    }
+    let edges = scope.checks[&at].iter().filter_map(|check| match check.predicate {
+        Some(PredicateVisit::Probe { edge, .. }) if check.rule == Rule::Range(R::StorageLimit) => Some(edge),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(edges, [PredicateEdge::Pass, PredicateEdge::Fail]);
+    let rejection = audit_row(&scope, R::StorageLimit);
+    assert_eq!(rejection.len(), 1);
+    assert!(rejection[0].contains("diagnostic probes cannot supply"));
+
+    let capture = Capture::new(at, &mut scope, 0);
+    for len in [15, 16] {
+        let actual = ranges::storage_window_with(1, len, 16, 16, &capture);
+        assert_eq!(actual, ranges::storage_window(1, len, 16, 16));
+    }
+    assert!(audit_row(&scope, R::StorageLimit).is_empty());
 }
 
 #[test]

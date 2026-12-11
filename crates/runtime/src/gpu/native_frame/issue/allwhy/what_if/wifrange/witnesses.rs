@@ -310,6 +310,7 @@ struct Edges {
 #[derive(Default)]
 struct Witness {
     predicates: BTreeMap<&'static str, Edges>,
+    probe: bool,
     residual: bool,
     invalid: bool,
 }
@@ -333,6 +334,9 @@ impl Witness {
                     PredicateEdge::Pass => reached.pass = true,
                     PredicateEdge::Fail => reached.fail = true,
                 }
+            }
+            PredicateVisit::Probe { id, edge } if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
+                self.probe = true;
             }
             PredicateVisit::Partition { id, proof } if !id.is_empty() && !proof.is_empty() => {
                 // A covering partition can be uniform. Even an Exact result
@@ -361,22 +365,29 @@ fn coverage() -> BTreeMap<&'static str, Witness> {
 }
 
 fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
+    use crate::gpu::native_frame::ranges::{BACKING_REACH, GLOBAL_POINTER, TARGET_LINEAR};
+
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
         let id = check.rule.metadata().0;
         if let Some(predicate) = check.predicate {
             let witness = registered.entry(id).or_default();
-            match (check.rule, predicate, check.outcome) {
-                (Rule::Range(R::GlobalPointer), PredicateVisit::Branch { id, .. }, outcome) => {
-                    if id != crate::gpu::native_frame::ranges::GLOBAL_POINTER {
-                        witness.invalid = true;
-                    } else if !matches!(outcome, Outcome::Tainted { .. }) {
-                        // A stand-in can drive later replay checks, but it
-                        // supplies no witness of true pointer resolution.
-                        witness.mark(predicate, outcome, check.assumption.is_some());
-                    }
-                }
-                _ => witness.mark(predicate, check.outcome, check.assumption.is_some()),
+            let required_id = match check.rule {
+                Rule::Range(R::GlobalPointer) => Some(GLOBAL_POINTER),
+                Rule::Range(R::TargetLinear) => Some(TARGET_LINEAR),
+                Rule::Range(R::BackingReach) => Some(BACKING_REACH),
+                _ => None,
+            };
+            let (id, part) = match predicate {
+                PredicateVisit::Branch { id, .. } | PredicateVisit::Probe { id, .. } => (id, 0),
+                PredicateVisit::Partition { id, .. } => (id, 1),
+            };
+            if check.part != part || required_id.is_some_and(|required| required != id) {
+                witness.invalid = true;
+            } else if !(check.rule == Rule::Range(R::GlobalPointer)
+                && matches!(predicate, PredicateVisit::Branch { .. }) && matches!(check.outcome, Outcome::Tainted { .. })) {
+                // A stand-in can drive later checks but cannot prove pointer resolution.
+                witness.mark(predicate, check.outcome, check.assumption.is_some());
             }
         }
         // Keep the two named driver allocation results in their own sites.
@@ -391,6 +402,13 @@ fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
 }
 
 const CATALOGUE: &str = include_str!("../../catalogue/wifrange.tsv");
+
+pub(super) fn audit_row(scope: &Scope, rule: R) -> Vec<String> {
+    let id = rule.metadata().0;
+    let row = CATALOGUE.lines().skip(1).find(|row| row.split('\t').nth(1) == Some(id)).unwrap();
+    let catalogue = format!("{}\n{row}", CATALOGUE.lines().next().unwrap());
+    missing(&catalogue, &registered(scope), None)
+}
 
 fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: Option<&str>) -> Vec<String> {
     let mut missing = Vec::new();
@@ -426,7 +444,8 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
             let reason = if witness.invalid {
                 "invalid predicate evidence"
             } else if !witness.predicates.values().any(|edges| edges.pass && edges.fail) {
-                "missing pass and fail branches from the same predicate"
+                if witness.probe { "diagnostic probes cannot supply the missing consuming branches" }
+                else { "missing pass and fail branches from the same predicate" }
             } else if needs_partition {
                 "missing proved shadow partition from the deciding predicate"
             } else {
@@ -454,7 +473,8 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     let rule = R::GuestAddress;
     let id = "guest_base_fits";
     let mark = |capture: &Capture<'_>, predicate, outcome| {
-        capture.record_predicate(rule, 0, outcome, None, None, predicate);
+        let part = u8::from(matches!(predicate, PredicateVisit::Partition { .. }));
+        capture.record_check(rule, part, outcome, None, None, Some(predicate));
     };
     let pass = PredicateVisit::Branch { id, edge: PredicateEdge::Pass };
     let fail = PredicateVisit::Branch { id, edge: PredicateEdge::Fail };
@@ -490,8 +510,8 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 0);
     for (edge, outcome) in [(PredicateEdge::Pass, a), (PredicateEdge::Fail, b)] {
-        capture.record_predicate(R::GlobalPointer, 0, outcome, None, None,
-            PredicateVisit::Branch { id: "pointer_encoding", edge });
+        capture.record_check(R::GlobalPointer, 0, outcome, None, None,
+            Some(PredicateVisit::Branch { id: "pointer_encoding", edge }));
     }
     let pointer = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.global.pointer\tp\tT\tISA";
     assert_eq!(missing(pointer, &registered(&scope), None).len(), 1);

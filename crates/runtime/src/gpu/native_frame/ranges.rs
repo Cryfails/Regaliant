@@ -214,7 +214,7 @@ pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
     });
 }
 
-const TARGET_LINEAR: &str = "declared_linear_range";
+pub(in crate::gpu::native_frame) const TARGET_LINEAR: &str = "declared_linear_range";
 const TARGET_NONEMPTY: &str = "nonempty_declared_range";
 const TARGET_WORDS: &str = "vsharp_word_count";
 const TARGET_DECODED: &str = "current_descriptor_words_proved";
@@ -258,6 +258,10 @@ fn observe_target_search(watch: impl Watch) {
     });
 }
 
+/// RDNA2 ISA Table 37's SWIZZLE_ENABLE and ADD_TID_ENABLE select the layout.
+#[inline]
+pub(super) fn descriptor_linear(v: &Vsharp) -> bool { !super::fmtbuf::swizzled(v) }
+
 fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome {
     // Only SWIZZLE_ENABLE and ADD_TID_ENABLE reach the linear test.
     // Every possible encoding is in one of the four bit pairs.
@@ -268,7 +272,7 @@ fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome 
         for add_tid in [0, 1 << 23] {
             if word3.is_some_and(|word| word & (1 << 23) != add_tid) { continue; }
             let v = Vsharp::decode(&[0, swizzle, 0, add_tid]);
-            bits |= u64::from(!super::fmtbuf::swizzled(&v)) << classes;
+            bits |= u64::from(descriptor_linear(&v)) << classes;
             classes += 1;
         }
     }
@@ -486,17 +490,11 @@ impl<'a> RecordedBindings<'a> {
             let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if scalar {
-                // The scalar range decoder owns this guard. Mark its
-                // branch here only if it decides whether to call it.
-                if watch.enabled() && super::fmtbuf::v_sharp_fields(&v).is_ok()
-                    && !route(watch, R::TargetLinear, TARGET_LINEAR, !super::fmtbuf::swizzled(&v))
-                {
-                    None
-                } else {
-                    super::guest::scalar_vsharp_range_with(&v, watch).ok()
-                }
+                super::guest::scalar_vsharp_range_deciding(&v, watch, |linear| {
+                    route(watch, R::TargetLinear, TARGET_LINEAR, linear);
+                }).ok()
             } else if {
-                route(watch, R::TargetLinear, TARGET_LINEAR, !super::fmtbuf::swizzled(&v))
+                route(watch, R::TargetLinear, TARGET_LINEAR, descriptor_linear(&v))
                     && super::fmtbuf::v_sharp_fields(&v).is_ok()
             } {
                 v.isa_bytes().and_then(|len| guest_range_with(v.base, len, watch).ok())
@@ -685,6 +683,7 @@ const BACKING_ORIGIN: &str = "origin_does_not_underflow";
 const BACKING_MEMBERSHIP: &str = "origin_in_view";
 const BACKING_TABLE_FITS: &str = "table_end_fits";
 const BACKING_REACH_FITS: &str = "sibling_reach_fits";
+pub(in crate::gpu::native_frame) const BACKING_REACH: &str = "bounded_siblings";
 
 fn empty_backing(entries: u64) -> bool { entries == 0 }
 
@@ -795,7 +794,6 @@ impl TableBackings {
                 }
             }
         };
-        route(watch, R::BackingReach, "bounded_siblings", !matches!(view.reach, BackingReach::Unknown));
     }
 
     pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer) {
@@ -835,15 +833,22 @@ impl TableBackings {
             return Err("buffer_access_outside_binding");
         }
         let bytes = match view.reach {
-            BackingReach::Empty => Some(0),
+            BackingReach::Empty => {
+                route(watch, R::BackingReach, BACKING_REACH, true);
+                Some(0)
+            }
             BackingReach::End(bytes) => {
+                route(watch, R::BackingReach, BACKING_REACH, true);
                 let bytes = u64::from(bytes);
                 if !exact(watch, R::BackingReachFits, BACKING_REACH_FITS, fits(bytes), Some(bytes)) {
                     return Err("buffer_access_outside_binding");
                 }
                 Some(bytes)
             }
-            BackingReach::Unknown => view.declared.map(|(_, len)| len),
+            BackingReach::Unknown => {
+                route(watch, R::BackingReach, BACKING_REACH, false);
+                view.declared.map(|(_, len)| len)
+            }
         };
         if watch.enabled() {
             let route = match (view.reach, view.declared) {
@@ -1024,6 +1029,31 @@ pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, w
         return Err(OVER);
     }
     Ok((aligned, range, bias))
+}
+
+/// Diagnose the window behind an earlier placement guard. The hypothetical
+/// window cannot be returned to the binding, so its checks are probes.
+pub(super) fn probe_storage_window(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) {
+    let _ = storage_window_with(offset, len, align, max, Probe(watch));
+}
+
+#[derive(Clone, Copy)]
+struct Probe<W>(W);
+
+impl<W: Watch> Watch for Probe<W> {
+    const ENABLED: bool = W::ENABLED;
+
+    fn record(self, rule: R, part: u8, outcome: RangeOutcome, value: Option<u64>, reason: Option<&'static str>) {
+        self.0.record(rule, part, outcome, value, reason);
+    }
+
+    fn record_predicate(self, rule: R, part: u8, outcome: RangeOutcome, value: Option<u64>, reason: Option<&'static str>, predicate: PredicateVisit) {
+        let predicate = match predicate {
+            PredicateVisit::Branch { id, edge } => PredicateVisit::Probe { id, edge },
+            other => other,
+        };
+        self.0.record_predicate(rule, part, outcome, value, reason, predicate);
+    }
 }
 
 #[cfg(test)]

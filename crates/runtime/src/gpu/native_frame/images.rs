@@ -33,6 +33,10 @@
 
 mod create;
 #[cfg(test)]
+#[path = "images/wifimg_fixture.rs"]
+mod wifimg_fixture;
+pub(crate) use create::{CreateProof, memplace::PlacementProof};
+#[cfg(test)]
 pub(in crate::gpu::native_frame) use create::wifimg_create_witnesses;
 mod diagnostics;
 pub(super) mod depth_layout;
@@ -49,6 +53,7 @@ mod tsharp;
 use create::{createinfo, memplace};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
+pub(crate) use depth_layout::depth_restore::RestoreProof;
 use diagnostics::{sheet, standin};
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]
@@ -2122,7 +2127,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
             let volume = spec.dim == Dim::D3;
             let format = self.observed_texture_format(&spec, write, uses);
-            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers }, spec.samples, false, work, evidence);
+            let wants_twin = D::WHAT_IF && ((uses.degamma && !uses.no_degamma && !write) || self.srgb_views.srgb_family.contains(&spec.t.base));
+            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers },
+                spec.samples, false, wants_twin, work, evidence);
             if !write || uses.fetch || uses.sample || uses.gather || uses.other {
                 evidence.image_pending(work, ImageCheck::TextureInitialContents);
             }

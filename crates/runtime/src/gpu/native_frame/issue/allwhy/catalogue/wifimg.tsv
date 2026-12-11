@@ -5,8 +5,8 @@ images/createinfo.rs::observe_request_with	image.create.msaa	0	multisample route
 images/createinfo.rs::observe_request_with	image.create.usage	0	known create usage (also after rejected mandatory cube)	V	VkFormatProperties.optimalTilingFeatures
 images/createinfo.rs::observe_extent	image.create.extent	0	route and device limits known	V	VkImageFormatProperties.maxExtent and device image limits
 images/createinfo.rs::decide_msaa	forward:decide_msaa	-	shape from msaaimg::shape; pure CreateSpec constructor	P	VkImageCreateInfo-samples-02257; image.create.msaa
-images/create.rs::observe_create_request	image.create.format_offer	0	matching format features previously observed	P	VkFormatProperties.optimalTilingFeatures
-images/create.rs::observe_create_request	image.create.cube_extent_selector	0	otherwise compatible arrays with different limits for effective flags	V	VkImageFormatProperties.maxExtent
+images/create.rs::observe_create_request	image.create.format_offer	0	matching optimal-tiling features queried or cached in run-all	P	VkFormatProperties.optimalTilingFeatures
+images/create.rs::observe_create_request	image.create.cube_extent_selector	0	effective image type, flags, usage and reported extent limits	V	VkImageFormatProperties.maxExtent
 images/create.rs::observe_create_request	image.create.cube_offer_cache	0	cached query matched by format and usage	P	vkGetPhysicalDeviceImageFormatProperties
 images/create.rs::observe_create_request	image.create.msaa_offer_cache	0	cached query matched by format, usage and flags	P	vkGetPhysicalDeviceImageFormatProperties
 images/create.rs::make_image_with	image.create.mutable_format_list	0	sRGB twin offered	V	VkImageFormatListCreateInfo

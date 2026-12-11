@@ -31,6 +31,13 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::{self as w, wifimg_create as wi};
+
+// The constructor is local to the producer. Ordinary diagnostic visits carry no proof.
+pub(crate) struct PlacementProof(());
+#[cfg(test)]
+impl PlacementProof {
+    pub(crate) const SOURCE: &'static str = file!();
+}
 use ash::vk::Handle;
 use parking_lot::Mutex;
 use std::sync::LazyLock;
@@ -80,7 +87,7 @@ pub(in crate::gpu::native_frame::images) struct Req {
 
 fn budget_check(v: &mut w::Visits, rule: w::Rule, count: u32, policy: Policy) {
     // Vulkan maxMemoryAllocationCount is a device limit; Policy reserves half for images.
-    wi::threshold(v, rule, 0, "image_allocation_count", u64::from(u32::MAX),
+    wi::threshold(v, PlacementProof(()), rule, 0, "image_allocation_count", u64::from(u32::MAX),
         Some(u64::from(policy.budget - 1)), u64::from(count));
 }
 
@@ -88,24 +95,41 @@ fn allocation_check(v: &mut w::Visits, rule: w::Rule, result: Option<bool>, size
     let proof = if rule == wi::DEDICATED_ALLOCATION { "dedicated_route_and_allocation_slot" }
         else if rule == wi::ALLOCATE_BLOCK { "no_reusable_block_and_allocation_slot" }
         else { "block_allocation_failed_and_request_is_smaller" };
-    wi::attempt(v, rule, 0, proof, result, Some(size),
+    wi::attempt(v, PlacementProof(()), rule, 0, proof, result, Some(size),
         (!result.unwrap_or(false)).then_some(if result.is_some() { "image_create_failed" } else { "unattempted_vkAllocateMemory_return" }));
 }
 
-fn memory_report(v: &mut w::Visits, r: vk::MemoryRequirements, p: &vk::PhysicalDeviceMemoryProperties, actual: bool) {
-    let possible = u32::MAX.checked_shr(32 - p.memory_type_count.min(32)).unwrap_or(0);
-    let local = p.memory_types.iter().take(p.memory_type_count as usize).enumerate()
-        .filter(|(_, t)| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-        .fold(0u32, |mask, (i, _)| mask | (1 << i));
-    // VkMemoryRequirements: "Bit i is set if and only if the memory type i ... is supported for the resource."
-    // A returned record supplies the size and alignment. Those have no extra native admission check here.
-    let available = r.memory_type_bits & possible;
-    wi::values(v, wi::MEMORY_REQUIREMENTS, 0, wi::Set::Intersects {
-        field: "returned_memoryTypeBits", possible, required: possible,
-    }, Some(available != 0), Some(u64::from(r.memory_type_bits)));
-    wi::values(v, wi::DEVICE_LOCAL_TYPE, 0, wi::Set::Intersects {
-        field: "memoryTypeBits", possible, required: local,
-    }, Some(actual), Some(u64::from(r.memory_type_bits)));
+fn place_allocation<D: ImageDiagnostics>(dev: &mut dyn Device, diag: &D, rule: w::Rule, ty: u32,
+    size: u64, dedicated: Option<vk::Image>,
+) -> Result<vk::DeviceMemory, String> {
+    if !D::WHAT_IF {
+        return dev.allocate(ty, size, dedicated);
+    }
+    let (result, vulkan_attempted) = dev.allocate_observed(ty, size, dedicated);
+    diag.what_if(|v| allocation_check(v, rule, vulkan_attempted.then(|| result.is_ok()), size));
+    result
+}
+
+fn device_local_type<D: ImageDiagnostics>(diag: &D, r: vk::MemoryRequirements,
+    p: &vk::PhysicalDeviceMemoryProperties,
+) -> Option<u32> {
+    let ty = (0..p.memory_type_count).find(|&i| r.memory_type_bits & (1 << i) != 0
+        && p.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+    diag.what_if(|v| {
+        let possible = u32::MAX.checked_shr(32 - p.memory_type_count.min(32)).unwrap_or(0);
+        let local = p.memory_types.iter().take(p.memory_type_count as usize).enumerate()
+            .filter(|(_, t)| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .fold(0u32, |mask, (i, _)| mask | (1 << i));
+        // VkMemoryRequirements: "Bit i is set if and only if the memory type i ... is supported for the resource."
+        let available = r.memory_type_bits & possible;
+        wi::values(v, PlacementProof(()), wi::MEMORY_REQUIREMENTS, 0, wi::Set::Intersects {
+            field: "returned_memoryTypeBits", possible, required: possible,
+        }, Some(available != 0), Some(u64::from(r.memory_type_bits)));
+        wi::values(v, PlacementProof(()), wi::DEVICE_LOCAL_TYPE, 0, wi::Set::Intersects {
+            field: "memoryTypeBits", possible, required: local,
+        }, Some(ty.is_some()), Some(u64::from(r.memory_type_bits)));
+    });
+    ty
 }
 
 /// What the placer needs of the device: its allocation count limit, a heap's size, and allocating and freeing memory.
@@ -114,6 +138,13 @@ pub(in crate::gpu::native_frame::images) trait Device {
     fn heap_size(&self, ty: u32) -> u64;
     /// One `vkAllocateMemory` of `size` bytes in type `ty`, with a `VkMemoryDedicatedAllocateInfo` naming `dedicated` if given.
     fn allocate(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>) -> Result<vk::DeviceMemory, String>;
+    /// The second field confirms a real Vulkan call, independently of the
+    /// placer accepting the result. Software budget stops and model devices
+    /// have no Vulkan result to report.
+    fn allocate_observed(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>)
+        -> (Result<vk::DeviceMemory, String>, bool) {
+        (self.allocate(ty, size, dedicated), false)
+    }
     fn free(&mut self, memory: vk::DeviceMemory);
 }
 
@@ -159,18 +190,18 @@ impl Block {
     fn carve<D: ImageDiagnostics>(&mut self, size: u64, align: u64, diag: &D) -> Option<u64> {
         let enough = self.free_total >= size;
         diag.what_if(|v| {
-            wi::threshold(v, wi::FREE_TOTAL, 0, "allocation_size", u64::MAX, Some(self.free_total), size);
+            wi::threshold(v, PlacementProof(()), wi::FREE_TOTAL, 0, "allocation_size", u64::MAX, Some(self.free_total), size);
             for (&off, &len) in &self.free {
                 let aligned = off.checked_next_multiple_of(align.max(1));
                 // For a positive alignment, its greatest representable multiple is the upper endpoint.
                 let limit = u64::MAX - u64::MAX % align.max(1);
-                wi::threshold(v, wi::ALIGN_OVERFLOW, 0, "free_range_offset", u64::MAX, Some(limit), off);
+                wi::threshold(v, PlacementProof(()), wi::ALIGN_OVERFLOW, 0, "free_range_offset", u64::MAX, Some(limit), off);
                 if let Some(at) = aligned {
-                    wi::threshold(v, wi::EXTENT_OVERFLOW, 0, "allocation_size", u64::MAX, Some(u64::MAX - at), size);
+                    wi::threshold(v, PlacementProof(()), wi::EXTENT_OVERFLOW, 0, "allocation_size", u64::MAX, Some(u64::MAX - at), size);
                     if (off + len).checked_sub(at).is_some_and(|room| size <= room) {
-                        wi::partition(v, wi::RETAINED_PREFIX, 0, "successful_carve", "aligned_start>range_start",
+                        wi::partition(v, PlacementProof(()), wi::RETAINED_PREFIX, 0, "successful_carve", "aligned_start>range_start",
                             "aligned_start=range_start", at > off, Some(at - off));
-                        wi::partition(v, wi::RETAINED_SUFFIX, 0, "successful_carve", "aligned_start+size<range_end",
+                        wi::partition(v, PlacementProof(()), wi::RETAINED_SUFFIX, 0, "successful_carve", "aligned_start+size<range_end",
                             "aligned_start+size=range_end", at + size < off + len, Some(off + len - at - size));
                     } else {
                         wi::na(v, &[wi::RETAINED_PREFIX, wi::RETAINED_SUFFIX], "carve_does_not_fit");
@@ -279,7 +310,7 @@ impl Placer {
     pub(in crate::gpu::native_frame::images) fn place_with<D: ImageDiagnostics>(&mut self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req, diag: &D) -> Result<Placed, Refusal> {
         let pol = Policy::new(dev.max_allocations(), dev.heap_size(ty));
         let dedicated = pol.dedicated(req.size, req.requires_dedicated, req.prefers_dedicated);
-        diag.what_if(|v| wi::partition(v, wi::DEDICATED_ROUTE, 0, "requires,prefers,size,block",
+        diag.what_if(|v| wi::partition(v, PlacementProof(()), wi::DEDICATED_ROUTE, 0, "requires,prefers,size,block",
             "requires||size>block||(prefers&&size>=block/8)",
             "!requires&&size<=block&&(!prefers||size<block/8)", dedicated, Some(req.size)));
         if dedicated {
@@ -294,9 +325,8 @@ impl Placer {
             if !budget {
                 return Err(Refusal::CountSpent);
             }
-            let memory = dev.allocate(ty, req.size, Some(image)).map_err(Refusal::DeviceFull);
-            diag.what_if(|v| allocation_check(v, wi::DEDICATED_ALLOCATION, Some(memory.is_ok()), req.size));
-            let memory = memory?;
+            let memory = place_allocation(dev, diag, wi::DEDICATED_ALLOCATION, ty, req.size, Some(image))
+                .map_err(Refusal::DeviceFull)?;
             self.count += 1;
             self.owned.insert(image.as_raw(), Owned::Dedicated { ty, memory, size: req.size });
             return Ok(Placed { memory, offset: 0 });
@@ -308,7 +338,7 @@ impl Placer {
             let capacity = blocks.iter().flat_map(|b| b.free.iter()).filter_map(|(&off, &len)| {
                 (off + len).checked_sub(off.checked_next_multiple_of(align)?)
             }).max();
-            wi::threshold(v, wi::REUSE_BLOCK, 0, "allocation_size", u64::MAX, capacity, req.size);
+            wi::threshold(v, PlacementProof(()), wi::REUSE_BLOCK, 0, "allocation_size", u64::MAX, capacity, req.size);
         });
         for b in blocks.iter_mut() {
             if let Some(offset) = b.carve(req.size, req.alignment, diag) {
@@ -333,9 +363,8 @@ impl Placer {
             return Err(Refusal::CountSpent);
         }
         // A new block; where the device cannot give a whole block, one of this image's size (the least that holds it).
-        let allocated = dev.allocate(ty, pol.block, None);
+        let allocated = place_allocation(dev, diag, wi::ALLOCATE_BLOCK, ty, pol.block, None);
         diag.what_if(|v| {
-            allocation_check(v, wi::ALLOCATE_BLOCK, Some(allocated.is_ok()), pol.block);
             if allocated.is_ok() || req.size >= pol.block {
                 wi::na(v, &[wi::TRY_MINIMUM_BLOCK], "no_smaller_retry_needed");
             }
@@ -343,9 +372,9 @@ impl Placer {
         let (memory, size) = match allocated {
             Ok(m) => (m, pol.block),
             Err(_) if req.size < pol.block => {
-                let minimum = dev.allocate(ty, req.size, None).map_err(Refusal::DeviceFull);
-                diag.what_if(|v| allocation_check(v, wi::TRY_MINIMUM_BLOCK, Some(minimum.is_ok()), req.size));
-                (minimum?, req.size)
+                let minimum = place_allocation(dev, diag, wi::TRY_MINIMUM_BLOCK, ty, req.size, None)
+                    .map_err(Refusal::DeviceFull)?;
+                (minimum, req.size)
             }
             Err(e) => return Err(Refusal::DeviceFull(e)),
         };
@@ -575,9 +604,8 @@ impl SharedPlacer {
         unsafe { c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2) };
         let r = req2.memory_requirements;
         let (requires, prefers) = (ded.requires_dedicated_allocation != 0, ded.prefers_dedicated_allocation != 0);
-        let ty = c.memory_type(r.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let ty = device_local_type(diag, r, &c.mem_props);
         diag.what_if(|v| {
-            memory_report(v, r, &c.mem_props, ty.is_some());
             if ty.is_none() {
                 wi::blocked(v, &wi::PLACEMENT_RULES[2..], "device_local_memory_type");
             }
@@ -640,9 +668,14 @@ impl Device for CtxDevice<'_> {
     }
 
     fn allocate(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>) -> Result<vk::DeviceMemory, String> {
+        self.allocate_observed(ty, size, dedicated).0
+    }
+
+    fn allocate_observed(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>)
+        -> (Result<vk::DeviceMemory, String>, bool) {
         let c = self.0;
         if c.refuse_alloc(ty, size) {
-            return Err(format!("vkAllocateMemory({size}): {} (refused: video memory ran out recently, or DS_SIM_VRAM_MIB)", crate::gpu::vk::SIM_OOM));
+            return (Err(format!("vkAllocateMemory({size}): {} (refused: video memory ran out recently, or DS_SIM_VRAM_MIB)", crate::gpu::vk::SIM_OOM)), false);
         }
         let mut di = vk::MemoryDedicatedAllocateInfo::default();
         let mut ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
@@ -656,7 +689,7 @@ impl Device for CtxDevice<'_> {
             format!("vkAllocateMemory({size}): {e}")
         });
         crate::gpu::vk::note_alloc("image memory", size, t0);
-        r
+        (r, true)
     }
 
     fn free(&mut self, memory: vk::DeviceMemory) {
@@ -738,14 +771,33 @@ pub(super) fn wifimg_memory_witnesses(witness: &mut wi::Witnesses) {
         assert_eq!((replay.free, replay.free_total), (strict.free, strict.free_total));
         witness.producer(&diag);
     }
-    witness.inputs(|v| {
-        for mask in [0, 1, 1 << 16, 1 << 31] {
-            let r = vk::MemoryRequirements { size: 4096, alignment: 256, memory_type_bits: mask };
-            for local in [0, 16, 31] {
-                let mut report = vk::PhysicalDeviceMemoryProperties { memory_type_count: 32, ..Default::default() };
-                report.memory_types[local].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-                memory_report(v, r, &report, mask & (1 << local) != 0);
-            }
+    let diag = WithImageWhatIf::<NoDiag>::default();
+    for mask in [0, 1, 1 << 16, 1 << 31] {
+        let r = vk::MemoryRequirements { size: 4096, alignment: 256, memory_type_bits: mask };
+        for local in [0, 16, 31] {
+            let mut report = vk::PhysicalDeviceMemoryProperties { memory_type_count: 32, ..Default::default() };
+            report.memory_types[local].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            assert_eq!(device_local_type(&diag, r, &report), (mask & (1 << local) != 0).then_some(local as u32));
         }
-    });
+    }
+    witness.producer(&diag);
+    if let Some(c) = crate::gpu::vk::try_ctx() {
+        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM).extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+            .mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::SAMPLED);
+        let image = unsafe { c.device.create_image(&info, None) }.expect("allocation witness image");
+        let memory = unsafe { c.device.get_image_memory_requirements(image) };
+        let ty = c.memory_type(memory.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+        let mut placer = Placer::default();
+        let mut device = CtxDevice(c);
+        let chosen = Req { size: memory.size, alignment: memory.alignment, requires_dedicated: true, prefers_dedicated: false };
+        // Vulkan permits requesting an image's dedicated memory even if the
+        // driver did not mandate it. Use its real requirements and type bits.
+        let dedicated = placer.place_with(&mut device, image, ty, chosen, &diag);
+        unsafe { c.device.destroy_image(image, None) };
+        if dedicated.is_ok() { assert!(placer.release(&mut device, image)); }
+        assert!(dedicated.is_ok(), "{dedicated:?}");
+        witness.producer(&diag);
+    }
 }

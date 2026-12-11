@@ -1507,7 +1507,7 @@ fn expanded(word: u32, plane: DsPlane, tiled_stencil: bool) -> bool {
     }
 }
 
-fn classify_tile(word: u32, plane: DsPlane, tiled_stencil: bool, payload: Option<(u32, u32)>) -> TileSource {
+pub(in crate::gpu::native_frame::images) fn classify_tile(word: u32, plane: DsPlane, tiled_stencil: bool, payload: Option<(u32, u32)>) -> TileSource {
     if expanded(word, plane, tiled_stencil) {
         return TileSource::Expanded;
     }

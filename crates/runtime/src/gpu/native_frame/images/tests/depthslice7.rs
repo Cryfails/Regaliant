@@ -9,7 +9,7 @@ const STENCIL: u64 = BASE + 0x20_0000;
 const W: u32 = 65;
 const H: u32 = 67;
 
-pub(super) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
+pub(in crate::gpu::native_frame::images) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
     let mut regs = Regs::new();
     for (address, value) in [
         (0x28008, 1 << 13), (0x2801c, ((H - 1) << 16) | (W - 1)),
@@ -23,7 +23,7 @@ pub(super) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) ->
     regs
 }
 
-pub(super) fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
+pub(in crate::gpu::native_frame::images) fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
     let desc = target_desc(&t, true).unwrap();
     Plan {
         base: t.base, format: t.format, width: t.width, height: t.height, levels: 1, layers: t.layers,
@@ -35,7 +35,7 @@ pub(super) fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
     }
 }
 
-pub(super) fn proof(t: &TargetSpec, regs: &Regs) -> DepthLayout {
+pub(in crate::gpu::native_frame::images) fn proof(t: &TargetSpec, regs: &Regs) -> DepthLayout {
     let s = t.stencil.then(|| stencil_bytes(t, ctx_reg(regs, 0x28044), t.stencil_base).unwrap());
     DepthLayout::for_target(t, None, s).unwrap()
 }
@@ -98,7 +98,7 @@ pub(super) fn pattern(layer: u32, x: u32, y: u32, sample: u32) -> (u32, u8) {
     (((n % 251 + 1) as f32 / 256.0).to_bits(), n as u8)
 }
 
-pub(super) fn sample_arena(d: DepthLayout, samples: u32) -> OneRun {
+pub(in crate::gpu::native_frame::images) fn sample_arena(d: DepthLayout, samples: u32) -> OneRun {
     let stencil = d.stencil.unwrap().range();
     let mut arena = OneRun { base: BASE, bytes: vec![0; (stencil.base + stencil.len - BASE) as usize], save_holes: Vec::new() };
     for plane in [DsPlane::Depth, DsPlane::Stencil] {

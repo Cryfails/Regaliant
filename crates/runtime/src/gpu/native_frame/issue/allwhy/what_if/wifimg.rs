@@ -145,12 +145,14 @@ pub(crate) struct Visit {
     outcome: Outcome,
     value: Option<u64>,
     reason: Option<&'static str>,
+    predicate: Option<wifimg_create::Predicate>,
 }
 
 #[derive(Default)]
 pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
+    offers: wifimg_create::ImageOffers,
 }
 
 impl Visits {
@@ -159,7 +161,7 @@ impl Visits {
     pub(crate) fn check(&mut self, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.items.push(Visit {
             origin: self.owner.map_or(Origin::Frame, Origin::Command),
-            rule, part, outcome, value, reason,
+            rule, part, outcome, value, reason, predicate: None,
         });
     }
 
@@ -168,7 +170,7 @@ impl Visits {
     }
 
     pub(crate) fn ring(&mut self, queue: u32, seq: u32, rule: Rule, outcome: Outcome, value: u64, reason: Option<&'static str>) {
-        self.items.push(Visit { origin: Origin::Ring { queue, seq }, rule, part: 0, outcome, value: Some(value), reason });
+        self.items.push(Visit { origin: Origin::Ring { queue, seq }, rule, part: 0, outcome, value: Some(value), reason, predicate: None });
     }
 
     pub(crate) fn drain_to(&mut self, scope: &mut Scope) {
@@ -186,7 +188,7 @@ impl Scope {
         outcome: Outcome, value: Option<u64>, reason: Option<&'static str>,
     ) {
         let origin = command.map_or(Origin::Frame, |(queue, seq)| Origin::Ring { queue, seq });
-        self.image_visits.push(Visit { origin, rule, part, outcome, value, reason });
+        self.image_visits.push(Visit { origin, rule, part, outcome, value, reason, predicate: None });
     }
 
     pub(super) fn finish_image_visits(&mut self, frame: &super::Frame) {

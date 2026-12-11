@@ -2,6 +2,101 @@
 
 use super::{Rule, Visits};
 use super::super::Outcome;
+use ash::vk;
+use crate::gpu::native_frame::images::{CreateProof, PlacementProof, RestoreProof};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Predicate(Producer);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Producer {
+    Create,
+    Placement,
+    Restore,
+}
+
+impl From<CreateProof> for Predicate {
+    fn from(_: CreateProof) -> Self { Self(Producer::Create) }
+}
+impl From<PlacementProof> for Predicate {
+    fn from(_: PlacementProof) -> Self { Self(Producer::Placement) }
+}
+impl From<RestoreProof> for Predicate {
+    fn from(_: RestoreProof) -> Self { Self(Producer::Restore) }
+}
+
+#[cfg_attr(test, track_caller)]
+pub(crate) fn native(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, part: u8, outcome: Outcome,
+    value: Option<u64>, reason: Option<&'static str>,
+) {
+    let predicate = proof.into();
+    #[cfg(test)]
+    {
+        let source = match predicate.0 {
+            Producer::Create => CreateProof::SOURCE,
+            Producer::Placement => PlacementProof::SOURCE,
+            Producer::Restore => RestoreProof::SOURCE,
+        };
+        // Protect the audit even when a fixture is a Rust child module with
+        // access to its parent's private token constructor.
+        if std::panic::Location::caller().file() != source {
+            v.check(rule, part, outcome, value, reason);
+            return;
+        }
+    }
+    v.items.push(super::Visit {
+        origin: v.owner.map_or(super::Origin::Frame, super::Origin::Command),
+        rule, part, outcome, value, reason, predicate: Some(predicate),
+    });
+}
+
+/// This cache belongs to a single diagnostic image store on the selected
+/// physical device. A failed operational query may be retried on a later visit.
+#[derive(Default)]
+pub(super) struct ImageOffers {
+    features: HashMap<vk::Format, vk::FormatFeatureFlags>,
+    images: HashMap<ImageOfferKey, Option<vk::ImageFormatProperties>>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) struct ImageOfferKey {
+    pub format: vk::Format,
+    pub kind: vk::ImageType,
+    pub usage: vk::ImageUsageFlags,
+    pub flags: vk::ImageCreateFlags,
+    pub twin: Option<vk::Format>,
+}
+
+pub(crate) fn cached_features(v: &mut Visits, format: vk::Format,
+    query: impl FnOnce() -> Option<vk::FormatFeatureFlags>,
+) -> Option<vk::FormatFeatureFlags> {
+    if let Some(&features) = v.offers.features.get(&format) {
+        return Some(features);
+    }
+    let features = query()?;
+    v.offers.features.insert(format, features);
+    Some(features)
+}
+
+pub(crate) fn cached_image_offer(
+    v: &mut Visits, key: ImageOfferKey, query: impl FnOnce() -> Result<vk::ImageFormatProperties, vk::Result>,
+) -> Result<Option<vk::ImageFormatProperties>, vk::Result> {
+    use std::collections::hash_map::Entry;
+    match v.offers.images.entry(key) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => {
+            let offer = match query() {
+                Ok(properties) => Some(properties),
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
+                Err(why) => return Err(why),
+            };
+            entry.insert(offer);
+            Ok(offer)
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Set {
@@ -63,41 +158,47 @@ impl Set {
     }
 }
 
-pub(crate) fn values(v: &mut Visits, rule: Rule, part: u8, set: Set, actual: Option<bool>, operand: Option<u64>) {
-    v.check(rule, part, Outcome::ImageValues { set, actual }, operand, None);
+#[cfg_attr(test, track_caller)]
+pub(crate) fn values(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, part: u8, set: Set, actual: Option<bool>, operand: Option<u64>) {
+    native(v, proof, rule, part, Outcome::ImageValues { set, actual }, operand, None);
 }
 
-pub(crate) fn partition(v: &mut Visits, rule: Rule, part: u8, domain: &'static str, pass: &'static str,
+#[cfg_attr(test, track_caller)]
+pub(crate) fn partition(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, part: u8, domain: &'static str, pass: &'static str,
     fail: &'static str, actual: bool, operand: Option<u64>,
 ) {
-    values(v, rule, part, Set::Relation { domain, pass, fail }, Some(actual), operand);
+    values(v, proof, rule, part, Set::Relation { domain, pass, fail }, Some(actual), operand);
 }
 
-pub(crate) fn threshold(v: &mut Visits, rule: Rule, part: u8, field: &'static str, max: u64, limit: Option<u64>, actual: u64) {
-    values(v, rule, part, Set::AtMost { field, max, limit }, Some(limit.is_some_and(|n| actual <= n)), Some(actual));
+#[cfg_attr(test, track_caller)]
+pub(crate) fn threshold(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, part: u8, field: &'static str, max: u64, limit: Option<u64>, actual: u64) {
+    values(v, proof, rule, part, Set::AtMost { field, max, limit }, Some(limit.is_some_and(|n| actual <= n)), Some(actual));
 }
 
-pub(crate) fn assumed(v: &mut Visits, rule: Rule, part: u8, proof: &'static str, pass: bool, operand: Option<u64>,
+#[cfg_attr(test, track_caller)]
+pub(crate) fn assumed(v: &mut Visits, marker: impl Into<Predicate>, rule: Rule, part: u8, proof: &'static str, pass: bool, operand: Option<u64>,
     reason: Option<&'static str>,
 ) {
-    v.check(rule, part, Outcome::Assumed { pass, proof }, operand, reason);
+    native(v, marker, rule, part, Outcome::Assumed { pass, proof }, operand, reason);
 }
 
 /// Only a supplied or attempted operation gives a driver/recorder result.
 /// A missing proof never fabricates a handle, an allocation, or an API result.
-pub(crate) fn attempt(v: &mut Visits, rule: Rule, part: u8, proof: &'static str, actual: Option<bool>, operand: Option<u64>,
+#[cfg_attr(test, track_caller)]
+pub(crate) fn attempt(v: &mut Visits, marker: impl Into<Predicate>, rule: Rule, part: u8, proof: &'static str, actual: Option<bool>, operand: Option<u64>,
     reason: Option<&'static str>,
 ) {
     match actual {
-        Some(pass) => assumed(v, rule, part, proof, pass, operand, reason),
+        Some(pass) => assumed(v, marker, rule, part, proof, pass, operand, reason),
         None => v.check(rule, part, Outcome::Unresolved(proof), operand, reason),
     }
 }
 
-pub(crate) fn tainted(v: &mut Visits, rule: Rule, part: u8, source: &'static str, pass: bool, operand: u64,
+#[cfg_attr(test, track_caller)]
+pub(crate) fn tainted(v: &mut Visits, marker: impl Into<Predicate>, rule: Rule, part: u8, source: &'static str, pass: bool, operand: u64,
     reason: Option<&'static str>,
 ) {
-    v.check(rule, part, Outcome::ImageTainted { source, pass }, Some(operand), reason);
+    native(v, marker, rule, part, Outcome::ImageTainted { source, pass }, Some(operand), reason);
 }
 
 pub(crate) fn na(v: &mut Visits, rules: &[Rule], selector: &'static str) {
@@ -196,31 +297,54 @@ pub(crate) fn outcomes<D: crate::gpu::native_frame::images::ImageDiagnostics>(
 #[cfg(test)]
 pub(crate) struct Witnesses {
     visits: Visits,
+    residuals: std::collections::BTreeMap<Rule, &'static str>,
+}
+
+#[cfg(test)]
+fn observed_pass(mode: &str, outcome: Outcome) -> Option<bool> {
+    match (mode, outcome) {
+        ("P", Outcome::Assumed { pass, .. })
+        | ("T", Outcome::ImageTainted { pass, .. })
+        | ("V", Outcome::ImageValues { actual: Some(pass), .. }) => Some(pass),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 impl Witnesses {
-    pub(crate) fn new() -> Self { Self { visits: Visits::default() } }
-
-    pub(crate) fn inputs(&mut self, visit: impl FnOnce(&mut Visits)) { visit(&mut self.visits); }
+    fn new() -> Self { Self { visits: Visits::default(), residuals: Default::default() } }
 
     pub(crate) fn producer<D: crate::gpu::native_frame::images::ImageDiagnostics>(&mut self, diagnostics: &D) {
         diagnostics.what_if(|v| self.visits.items.append(&mut v.items));
     }
 
-    fn pair(&self, rule: Rule, mode: &str) -> bool {
-        let mut have = [false; 2];
-        for v in self.visits.items.iter().filter(|v| v.rule == rule) {
-            let actual = match (mode, v.outcome) {
-                ("P", Outcome::Assumed { pass, .. }) => pass,
-                ("T", Outcome::ImageTainted { pass, .. }) => pass,
-                ("V", Outcome::ImageValues { actual: Some(pass), .. }) => pass,
-                _ => continue,
-            };
-            have[usize::from(actual)] = true;
-        }
-        have == [true, true]
+    pub(crate) fn residual(&mut self, rule: Rule, missing: &'static str) {
+        self.residuals.insert(rule, missing);
     }
+
+    fn sides(&self, rule: Rule, mode: &str, expected: Predicate, part: Option<u8>) -> [bool; 2] {
+        let mut have = [false; 2];
+        for v in self.visits.items.iter().filter(|v| v.rule == rule && part.is_none_or(|p| p == v.part)) {
+            if v.predicate == Some(expected) {
+                if let Some(pass) = observed_pass(mode, v.outcome) {
+                    have[usize::from(pass)] = true;
+                }
+            }
+        }
+        have
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wifimg_create_catalogue_rejects_unmarked_pass_and_fail() {
+    let mut witnesses = Witnesses::new();
+    for pass in [true, false] {
+        witnesses.visits.check(FORMAT_OFFER, 0, Outcome::Assumed { pass, proof: "scripted" }, None, None);
+        native(&mut witnesses.visits, Predicate(Producer::Create), FORMAT_OFFER, 0,
+            Outcome::Assumed { pass, proof: "scripted" }, None, None);
+    }
+    assert_eq!(witnesses.sides(FORMAT_OFFER, "P", Predicate(Producer::Create), None), [false, false]);
 }
 
 #[cfg(test)]
@@ -243,8 +367,30 @@ fn wifimg_create_catalogue_witness_audit() {
     let declared: std::collections::BTreeSet<_> = owned.iter().map(|rule| rule.id).collect();
     assert_eq!(declared.len(), 58);
     let mut witnesses = Witnesses::new();
+    let _device = crate::mem::test_state::DEVICE.lock();
+    if let Err(why) = crate::gpu::vk::init() {
+        eprintln!("image witness Vulkan device unavailable: {why}");
+    }
     crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
     crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
+    // The guarded caller gives these APIs valid nonempty sizes. A false driver
+    // return needs a real buffer allocation failure; manufacturing an invalid
+    // create info or exhausting the shared device would not prove that path.
+    for rule in [STAGE_ALLOCATION, MSAA_HOST_STAGING, MSAA_STAGE] {
+        witnesses.residuals.entry(rule).or_insert("vkCreateBuffer_or_host_visible_allocation_failure_on_valid_request");
+    }
+    witnesses.residuals.entry(DEVICE_BUFFER_ALLOCATION)
+        .or_insert("vkCreateBuffer_or_device_addressed_memory_allocation_failure_on_valid_request");
+    for rule in [DEDICATED_ALLOCATION, ALLOCATE_BLOCK] {
+        witnesses.residuals.entry(rule).or_insert("vkAllocateMemory_failure_on_valid_image_placement_request");
+    }
+    witnesses.residuals.entry(TRY_MINIMUM_BLOCK)
+        .or_insert("real_block_vkAllocateMemory_failure_followed_by_valid_minimum_retry");
+    // gpudetile::record fails only if the required device pipeline is unavailable.
+    // An empty job list always passes and a missing recorder is rejected earlier.
+    witnesses.residuals.entry(DETILE_RECORD)
+        .or_insert("nonempty_valid_detile_batch_on_device_without_usable_detile_pipeline");
+
     let mut missing = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for row in super::CATALOGUE.lines().skip(1) {
@@ -254,18 +400,38 @@ fn wifimg_create_catalogue_witness_audit() {
         };
         let Some(&rule) = owned.iter().find(|rule| &rule.id == id) else { continue };
         assert!(seen.insert(*id), "duplicate owned check {id}");
-        for part in parts.split('|') {
-            let part = part.parse::<u8>().unwrap();
-            if !witnesses.visits.items.iter().any(|visit| visit.rule == rule && visit.part == part) {
-                missing.push(format!("{id}[{part}]: no producer witness"));
-            }
+        let expected = if owner.starts_with("images/create.rs::") { Predicate(Producer::Create) }
+            else if owner.starts_with("images/memplace.rs::") { Predicate(Producer::Placement) }
+            else if owner.starts_with("images/depth_restore.rs::") { Predicate(Producer::Restore) }
+            else {
+                missing.push(format!("{id}: unexpected owner {owner}"));
+                continue;
+            };
+        if authority.is_empty() || rule.source.is_empty() {
+            missing.push(format!("{id}: missing primary source"));
         }
-        if !owner.starts_with("images/create.rs::") && !owner.starts_with("images/memplace.rs::")
-            && !owner.starts_with("images/depth_restore.rs::") {
-            missing.push(format!("{id}: unexpected owner {owner}"));
+        if witnesses.visits.items.iter().any(|v| v.rule == rule && observed_pass(mode, v.outcome).is_some()
+            && v.predicate != Some(expected)) {
+            missing.push(format!("{id}: decisive visit without the owner's native predicate"));
         }
-        if authority.is_empty() || rule.source.is_empty() || !witnesses.pair(rule, mode) {
-            missing.push(format!("{id}: missing {mode} pass/fail witness"));
+        let mut covered = true;
+        for part in parts.split('|').map(|p| p.parse::<u8>().unwrap()) {
+            let at = witnesses.sides(rule, mode, expected, Some(part));
+            // On a 64-bit host every u64 length converts to usize. The
+            // following reserve predicate is still tested on both sides.
+            let required = if rule == RAW_SIZE_OR_ALLOC && part == 0 && usize::BITS == u64::BITS {
+                [false, true]
+            } else {
+                [true, true]
+            };
+            covered &= at == required;
+        }
+        if covered && witnesses.sides(rule, mode, expected, None) == [true, true] {
+            println!("WIFIMG4A_ROW\t{id}\thandled\t{id}");
+        } else if let Some(reason) = witnesses.residuals.get(&rule) {
+            println!("WIFIMG4A_ROW\t{id}\trefused\t{reason}");
+        } else {
+            missing.push(format!("{id}: missing {mode} native predicate pass/fail or part witness"));
         }
     }
     missing.extend(declared.difference(&seen).map(|id| format!("{id}: absent from catalogue")));

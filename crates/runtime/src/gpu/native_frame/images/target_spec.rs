@@ -507,7 +507,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let work = super::super::issue::allwhy::ImageWork::Target(slot);
             if slot.is_some() || t.samples == 1 || locations.is_some() {
                 let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
-                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), work, evidence);
+                let wants_twin = D::WHAT_IF && self.srgb_views.srgb_family.contains(&t.base);
+                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), wants_twin, work, evidence);
             } else {
                 evidence.unevaluated("depth_target_create:sample_locations");
             }

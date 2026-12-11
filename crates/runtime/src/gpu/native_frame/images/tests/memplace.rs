@@ -517,8 +517,8 @@ fn wifimg_memory_budget_and_allocation_receipts_match_device_calls() {
     let value = |outcomes: Vec<Outcome>, expected| {
         assert!(matches!(outcomes.as_slice(), [Outcome::ImageValues { actual: Some(pass), .. }] if *pass == expected));
     };
-    let attempt = |outcomes: Vec<Outcome>, expected| {
-        assert!(matches!(outcomes.as_slice(), [Outcome::Assumed { pass, .. }] if *pass == expected));
+    let no_driver = |outcomes: Vec<Outcome>| {
+        assert!(matches!(outcomes.as_slice(), [Outcome::Unresolved(_)]));
     };
     let place = |dev: &mut Fake, placer: &mut Placer, id, req, diag: &WithImageWhatIf<NoDiag>| {
         placer.place_with(dev, img(id), 0, req, diag)
@@ -540,11 +540,11 @@ fn wifimg_memory_budget_and_allocation_receipts_match_device_calls() {
             assert_eq!(actual.live, reference.live);
             if dedicated {
                 value(wi::outcomes(&diag, wi::DEDICATED_BUDGET), true);
-                attempt(wi::outcomes(&diag, wi::DEDICATED_ALLOCATION), small_allowed);
+                no_driver(wi::outcomes(&diag, wi::DEDICATED_ALLOCATION));
             } else {
                 value(wi::outcomes(&diag, wi::POOL_BUDGET), true);
-                attempt(wi::outcomes(&diag, wi::ALLOCATE_BLOCK), false);
-                attempt(wi::outcomes(&diag, wi::TRY_MINIMUM_BLOCK), small_allowed);
+                no_driver(wi::outcomes(&diag, wi::ALLOCATE_BLOCK));
+                no_driver(wi::outcomes(&diag, wi::TRY_MINIMUM_BLOCK));
             }
         }
     }

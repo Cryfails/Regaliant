@@ -181,26 +181,37 @@ pub mod why {
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a
 /// whole number of groups (no partial group) and no start offset was set.
 pub fn dispatch_fill(shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool) -> Result<Filled, &'static str> {
-    dispatch_fill_with::<false>(shape, user, rsrc2, groups, local, whole_groups, |_, _, _| {})
+    dispatch_fill_with::<false>(shape, user, rsrc2, groups, local, whole_groups, |_, _, _, _| {})
 }
 
-use super::issue::allwhy::what_if::{Outcome, wifcomp::{Check, ProofTrace}};
+use super::issue::allwhy::what_if::{Outcome, wifcomp::{Check, Domain, FillEquality, NativePredicate, ProofTrace}};
 
+#[cfg(test)]
 pub(super) fn dispatch_fill_observed(
     shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
-    emit: impl FnMut(Check, Outcome, &'static str),
+    mut emit: impl FnMut(Check, Outcome, &'static str),
+) -> Result<Filled, &'static str> {
+    dispatch_fill_native(shape, user, rsrc2, groups, local, whole_groups, |check, outcome, why, _| {
+        emit(check, outcome, why);
+    })
+}
+
+pub(super) fn dispatch_fill_native(
+    shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    emit: impl FnMut(Check, Outcome, &'static str, NativePredicate),
 ) -> Result<Filled, &'static str> {
     dispatch_fill_with::<true>(shape, user, rsrc2, groups, local, whole_groups, emit)
 }
 
 fn dispatch_fill_with<const OBSERVE: bool>(
     shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
-    mut emit: impl FnMut(Check, Outcome, &'static str),
+    mut emit: impl FnMut(Check, Outcome, &'static str, NativePredicate),
 ) -> Result<Filled, &'static str> {
     let mut first = Ok(());
     let mut check = |rule, pass: Option<bool>, name| {
+        let (pass, native) = NativePredicate::evaluate(|| pass);
         if OBSERVE {
-            emit(rule, pass.map_or(Outcome::Unresolved("fill_check_operands_unproved"), Outcome::Exact), name);
+            emit(rule, pass.map_or(Outcome::Unresolved("fill_check_operands_unproved"), Outcome::Exact), name, native);
         }
         if pass == Some(false) && first.is_ok() {
             first = Err(name);
@@ -221,13 +232,13 @@ fn dispatch_fill_with<const OBSERVE: bool>(
     check(Check::FillAddressing, d.as_ref().map(|d| !d.add_tid && d.raw[1] >> 30 == 0), why::ADDRESSING)?;
     check(Check::FillOob, d.as_ref().map(|d| d.oob_select <= 1), why::UNCHECKED)?;
     let n = format.as_ref().map(|f| f.components() as u32);
-    check(Check::FillStride, d.as_ref().zip(n).map(|(d, n)| d.stride == 4 * n && u32::from(shape.comps) >= n), why::STRIDE)?;
+    check(Check::FillStride, d.as_ref().zip(n).map(|(d, n)| fill_stride(shape, d.stride, n)), why::STRIDE)?;
     let lx = local[0].max(1);
     let launch = whole_groups && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1 && lx.is_power_of_two();
     check(Check::FillTopology, Some(launch), why::LAUNCH)?;
-    check(Check::FillGroupSize, Some(lx.trailing_zeros() == shape.shift), why::GROUP_SIZE)?;
+    check(Check::FillGroupSize, Some(fill_group_size(shape, lx)), why::GROUP_SIZE)?;
     // Mesa gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7 and USER_SGPR bits 5:1.
-    let group_id = rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1F) as u16 == shape.sys;
+    let group_id = fill_group_id(shape, rsrc2);
     check(Check::FillGroupId, Some(group_id), why::WORKGROUP_ID)?;
 
     let word = data_known.then(|| user[shape.data[0] as usize]);
@@ -237,7 +248,7 @@ fn dispatch_fill_with<const OBSERVE: bool>(
     check(Check::FillComponents, components, why::COMPONENTS)?;
     // A float component is proved to preserve its bits for the word +0.0.
     let is_float = format.map(|f| matches!(f.num, rdna::format::Num::Float));
-    let float = is_float.zip(word).map(|(is_float, word)| !is_float || word == 0);
+    let float = is_float.zip(word).map(|(is_float, word)| fill_float_word(is_float, word));
     check(Check::FillFloat, float, why::FLOAT_WORD)?;
     let threads = u64::from(groups[0]) * u64::from(lx);
     let elements = d.as_ref().map(|d| threads.min(u64::from(d.num_records)));
@@ -248,23 +259,95 @@ fn dispatch_fill_with<const OBSERVE: bool>(
         } else if first == Err(why::USER_SHORT)
             && d.as_ref().zip(n).is_some_and(|(d, n)| {
                 d.dst_sel == 0xFAC && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1
-                    && d.stride == 4 * n && u32::from(shape.comps) >= n
+                    && fill_stride(shape, d.stride, n)
                     && usize::from(shape.data[0]) >= user.len()
                     && shape.data[..n as usize].iter().all(|&k| k == shape.data[0])
             })
-            && is_float == Some(false) && launch && lx.trailing_zeros() == shape.shift && group_id
+            && is_float == Some(false) && launch && fill_group_size(shape, lx) && group_id
             && elements.is_some_and(|n| n != 0)
         {
             Outcome::WifComp(super::issue::allwhy::what_if::wifcomp::Domain::UniformByte)
         } else {
             Outcome::Unresolved("fill_word_bit_preservation_unproved")
         };
-        emit(Check::FillByte, uniform, super::images::name::FILL_VALUE_UNPROVEN);
+        let (uniform, native) = NativePredicate::evaluate(|| uniform);
+        emit(Check::FillByte, uniform, super::images::name::FILL_VALUE_UNPROVEN, native);
     }
     first?;
     let d = d.expect("descriptor supplied");
     let elements = elements.expect("descriptor extent supplied");
     Ok(Filled { range: GuestRange { base: d.base, len: elements * u64::from(d.stride) }, word: word.expect("user value supplied") })
+}
+
+#[inline(always)]
+fn fill_stride(shape: &FillShape, stride: u32, components: u32) -> bool {
+    stride == 4 * components && u32::from(shape.comps) >= components
+}
+
+// RDNA2 ISA 3.12.2 and V_LSHL_ADD_U32. The topology check separately
+// requires a power of two. This predicate sees exactly the low-bit run.
+#[inline(always)]
+fn fill_group_size(shape: &FillShape, lx: u32) -> bool {
+    lx.trailing_zeros() == shape.shift
+}
+
+// gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7; USER_SGPR bits 5:1.
+#[inline(always)]
+fn fill_group_id(shape: &FillShape, rsrc2: u32) -> bool {
+    rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys
+}
+
+#[inline(always)]
+fn fill_float_word(float: bool, word: u32) -> bool {
+    !float || word == 0
+}
+
+struct FillFormatDomain {
+    counts: [u128; 4],
+    float: u128,
+}
+
+fn fill_format_domain() -> &'static FillFormatDomain {
+    static DOMAIN: std::sync::OnceLock<FillFormatDomain> = std::sync::OnceLock::new();
+    DOMAIN.get_or_init(|| {
+        let mut domain = FillFormatDomain { counts: [0; 4], float: 0 };
+        for code in 0..128u8 {
+            if let Some(format) = fill_format(code) {
+                let bit = 1u128 << code;
+                domain.counts[format.components() - 1] |= bit;
+                if format.num == rdna::format::Num::Float {
+                    domain.float |= bit;
+                }
+            }
+        }
+        domain
+    })
+}
+
+pub(super) fn fill_formats_for_shape(components: u8) -> [u128; 4] {
+    let mut counts = fill_format_domain().counts;
+    counts[usize::from(components)..].fill(0);
+    counts
+}
+
+pub(super) fn fill_float_formats() -> (u128, u128) {
+    let domain = fill_format_domain();
+    let all = domain.counts.into_iter().fold(0, |all, bits| all | bits);
+    (all & !domain.float, domain.float)
+}
+
+pub(super) fn fill_group_domains(shape: &FillShape) -> [(Check, Domain, &'static str, NativePredicate); 2] {
+    // COMPUTE_NUM_THREAD_X.NUM_THREAD_FULL is 16 bits; a zero field
+    // reaches the fill predicate clamped to one, just like a known size.
+    let (groups, size) = NativePredicate::evaluate(|| Domain::FillGroupSize(shape.shift));
+    let (controls, id) = NativePredicate::evaluate(|| {
+        let rsrc2 = (u32::from(shape.sys) << 1) | (1 << 7);
+        if fill_group_id(shape, rsrc2) { 1u64 << (32 + shape.sys) } else { 0 }
+    });
+    [
+        (Check::FillGroupSize, groups, why::GROUP_SIZE, size),
+        (Check::FillGroupId, Domain::FillGroupId(controls), why::WORKGROUP_ID, id),
+    ]
 }
 
 fn fill_format(code: u8) -> Option<rdna::format::Format> {
@@ -278,9 +361,12 @@ fn fill_format(code: u8) -> Option<rdna::format::Format> {
 /// words. No projected descriptor or word is used by the native proof.
 pub(super) fn observe_partial_fill(
     shape: &FillShape, user: &[Option<u32>], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole: bool,
-    mut emit: impl FnMut(Check, Outcome, &'static str),
+    mut record: impl FnMut(Check, Outcome, &'static str, NativePredicate),
 ) {
-    use super::issue::allwhy::what_if::wifcomp::Domain;
+    let mut emit = |rule, outcome, name| {
+        let (outcome, predicate) = NativePredicate::evaluate(|| outcome);
+        record(rule, outcome, name, predicate);
+    };
     let word = |sgpr: u16| user.get(usize::from(sgpr)).copied().flatten();
     let [lo, hi, count, control] = std::array::from_fn(|k| word(shape.vsharp + k as u16));
     let known = [lo, hi, count, control].into_iter().all(|w| w.is_some());
@@ -290,12 +376,14 @@ pub(super) fn observe_partial_fill(
     // RDNA2 ISA 8.1.8 Table 37: word 1 has STRIDE and SWIZZLE, word 2
     // NUM_RECORDS, and word 3 has FORMAT, DST_SEL, ADD_TID and OOB_SELECT.
     let format = control.and_then(|word| fill_format(((word >> 12) & 127) as u8));
-    let formats = |passes: &dyn Fn(rdna::format::Format) -> bool| {
-        let allowed = (0..128u8).filter(|&code| fill_format(code).is_some_and(passes))
-            .fold(0u128, |mask, code| mask | (1u128 << code));
-        Outcome::WifComp(Domain::FillFormats(allowed))
+    let domain = control.is_none().then(fill_format_domain);
+    let all_formats = || domain.expect("format missing").counts.into_iter().fold(0, |all, bits| all | bits);
+    let formats_by_counts = || fill_formats_for_shape(shape.comps);
+    let format_check = if control.is_some() {
+        Outcome::Exact(format.is_some())
+    } else {
+        Outcome::WifComp(Domain::FillFormats(all_formats()))
     };
-    let format_check = if control.is_some() { Outcome::Exact(format.is_some()) } else { formats(&|_| true) };
     emit(Check::FillFormat, format_check, why::FORMAT);
     let swizzle = control.map_or(Outcome::MaskEqual { mask: 0xfff, expected: 0xfac },
         |word| Outcome::Exact(word & 0xfff == 0xfac));
@@ -319,47 +407,73 @@ pub(super) fn observe_partial_fill(
     let stride = hi.map(|word| (word >> 16) & 0x3fff);
     let fits_shape = |f: rdna::format::Format| f.components() <= usize::from(shape.comps);
     let stride_test = match (format, stride, control) {
-        (Some(f), Some(stride), _) => Outcome::Exact(fits_shape(f) && stride == 4 * f.components() as u32),
+        (Some(f), Some(stride), _) => Outcome::Exact(fill_stride(shape, stride, f.components() as u32)),
         (Some(f), None, _) if fits_shape(f) => Outcome::MaskEqual { mask: 0x3fff, expected: 4 * f.components() as u32 },
         (Some(_), None, _) => Outcome::Exact(false),
-        (None, Some(stride), None) => formats(&|f| fits_shape(f) && stride == 4 * f.components() as u32),
-        (None, None, None) => Outcome::Unresolved("fill_stride_and_format_joint_domain_unproved"),
+        (None, Some(stride), None) => {
+            let allowed = formats_by_counts().into_iter().enumerate()
+                .find(|(n, _)| fill_stride(shape, stride, (*n + 1) as u32)).map_or(0, |(_, mask)| mask);
+            Outcome::WifComp(Domain::FillFormats(allowed))
+        },
+        (None, None, None) => Outcome::WifComp(Domain::FillStride(shape.comps)),
         _ => Outcome::NotApplicable("fill_format_refused"),
     };
     emit(Check::FillStride, stride_test, why::STRIDE);
 
     let lx = local[0].max(1);
     let topology = whole && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1 && lx.is_power_of_two();
-    let group_size = lx.trailing_zeros() == shape.shift;
-    let group_id = rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys;
+    let group_size = fill_group_size(shape, lx);
+    let group_id = fill_group_id(shape, rsrc2);
     emit(Check::FillTopology, Outcome::Exact(topology), why::LAUNCH);
     emit(Check::FillGroupSize, Outcome::Exact(group_size), why::GROUP_SIZE);
     emit(Check::FillGroupId, Outcome::Exact(group_id), why::WORKGROUP_ID);
     let first = word(shape.data[0]);
-    let (components, shared) = if let Some(f) = format.filter(|f| fits_shape(*f)) {
-        let used = &shape.data[..f.components()];
+    let classify_words = |count: usize| {
+        let used = &shape.data[..count];
         let fixed = used.iter().find_map(|&sgpr| word(sgpr));
+        let distinct = used.iter().filter_map(|&sgpr| word(sgpr)).any(|value| Some(value) != fixed);
         let shared = used.iter().all(|&sgpr| sgpr == shape.data[0]);
-        let result = if used.iter().filter_map(|&sgpr| word(sgpr)).any(|value| Some(value) != fixed) {
-            Outcome::Exact(false)
-        } else if shared || used.iter().all(|&sgpr| word(sgpr).is_some()) {
-            Outcome::Exact(true)
+        // A command entry has at most 31 user SGPRs (USER_SGPR is u5).
+        let missing = used.iter().filter(|&&sgpr| word(sgpr).is_none())
+            .fold(0u32, |mask, &sgpr| mask | (1u32 << sgpr));
+        if distinct {
+            FillEquality::Never
+        } else if shared || missing == 0 {
+            FillEquality::Always
         } else {
-            let missing = used.iter().filter(|&&sgpr| word(sgpr).is_none())
-                .fold(0u32, |mask, &sgpr| mask | (1 << sgpr));
-            Outcome::WifComp(Domain::EqualFillWords { missing, fixed })
+            FillEquality::Words { missing, fixed }
+        }
+    };
+    let (components, shared) = if let Some(f) = format.filter(|f| fits_shape(*f)) {
+        let count = f.components();
+        let result = match classify_words(count) {
+            FillEquality::Never => Outcome::Exact(false),
+            FillEquality::Always => Outcome::Exact(true),
+            FillEquality::Words { missing, fixed } => Outcome::WifComp(Domain::EqualFillWords { missing, fixed }),
         };
-        (result, shared)
+        (result, shape.data[..count].iter().all(|&sgpr| sgpr == shape.data[0]))
+    } else if control.is_none() {
+        let counts = formats_by_counts();
+        let partition = std::array::from_fn(|n| {
+            let formats = counts[n];
+            let equality = if formats == 0 { FillEquality::Never } else { classify_words(n + 1) };
+            equality
+        });
+        (Outcome::WifComp(Domain::FillComponents { components: shape.comps, partition }), false)
     } else {
-        (Outcome::Unresolved("fill_component_count_unproved"), false)
+        (Outcome::NotApplicable("fill_component_count_refused"), false)
     };
     emit(Check::FillComponents, components, why::COMPONENTS);
     let float = match (format, first, control) {
         (Some(f), value, _) if f.num == rdna::format::Num::Float =>
-            value.map_or(Outcome::Interval { pass_through: 0 }, |word| Outcome::Exact(word == 0)),
+            value.map_or(Outcome::Interval { pass_through: 0 }, |word| Outcome::Exact(fill_float_word(true, word))),
         (Some(_), _, _) => Outcome::Exact(true),
-        (None, Some(value), None) => formats(&|f| f.num != rdna::format::Num::Float || value == 0),
-        (None, _, _) => Outcome::Unresolved("fill_float_format_or_word_unproved"),
+        (None, Some(value), None) => {
+            let allowed = if fill_float_word(true, value) { all_formats() } else { all_formats() & !domain.unwrap().float };
+            Outcome::WifComp(Domain::FillFormats(allowed))
+        },
+        (None, None, None) => Outcome::WifComp(Domain::FillFloatWord),
+        (None, _, Some(_)) => Outcome::NotApplicable("fill_format_refused"),
     };
     emit(Check::FillFloat, float, why::FLOAT_WORD);
     let nonempty = if groups[0] == 0 { Outcome::Exact(false) } else {
@@ -386,6 +500,8 @@ pub fn uniform_byte(word: u32) -> Option<u8> {
 
 #[cfg(test)]
 pub(super) use tests::fill_operand_witnesses;
+#[cfg(test)]
+pub(super) use tests::{ENDPGM, RSRC2, insts, kernel, lshl_add, store, user, vop1_mov, vsharp};
 
 #[cfg(test)]
 mod tests {
@@ -396,23 +512,23 @@ mod tests {
         t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32
     }
 
-    fn vop1_mov(vdst: u32, src: u32) -> Vec<u32> {
+    pub(in crate::gpu::native_frame) fn vop1_mov(vdst: u32, src: u32) -> Vec<u32> {
         vec![0x7E00_0000 | (vdst << 17) | (op(VOP1, "v_mov_b32") << 9) | src]
     }
 
     /// v_lshl_add_u32 vdst, src0, src1, src2 (VOP3).
-    fn lshl_add(vdst: u32, a: u32, b: u32, c: u32) -> Vec<u32> {
+    pub(in crate::gpu::native_frame) fn lshl_add(vdst: u32, a: u32, b: u32, c: u32) -> Vec<u32> {
         vec![0xD400_0000 | (op(VOP3, "v_lshl_add_u32") << 16) | vdst, a | (b << 9) | (c << 18)]
     }
 
-    fn store(name: &str, vaddr: u32, vdata: u32, srsrc: u32) -> Vec<u32> {
+    pub(in crate::gpu::native_frame) fn store(name: &str, vaddr: u32, vdata: u32, srsrc: u32) -> Vec<u32> {
         vec![(0x38 << 26) | (op(MUBUF, name) << 18) | (1 << 13), vaddr | (vdata << 8) | ((srsrc / 4) << 16) | (0x80 << 24)]
     }
 
-    const ENDPGM: u32 = 0xBF81_0000;
+    pub(in crate::gpu::native_frame) const ENDPGM: u32 = 0xBF81_0000;
 
     /// The kernel shape: index v4 = (s8 << 6) + v0; v0..v3 = s4..s7; store v[0:3] at v4 through s[0:3]; end.
-    fn kernel(shift: u32) -> Vec<u32> {
+    pub(in crate::gpu::native_frame) fn kernel(shift: u32) -> Vec<u32> {
         kernel_with_data(shift, |k| 4 + k)
     }
 
@@ -426,18 +542,18 @@ mod tests {
         w
     }
 
-    fn insts(w: &[u32]) -> Vec<Inst> {
+    pub(in crate::gpu::native_frame) fn insts(w: &[u32]) -> Vec<Inst> {
         rdna::decode_program(w).unwrap()
     }
 
-    const RSRC2: u32 = (8 << 1) | (1 << 7);
+    pub(in crate::gpu::native_frame) const RSRC2: u32 = (8 << 1) | (1 << 7);
 
     /// A V# of 32_32_32_32_UINT (format 75), stride 16, 1024 records, identity selects, index checked.
-    fn vsharp(base: u64) -> [u32; 4] {
+    pub(in crate::gpu::native_frame) fn vsharp(base: u64) -> [u32; 4] {
         [base as u32, ((base >> 32) as u32 & 0xFFFF) | (16 << 16), 1024, 0xFAC | (75 << 12) | (1 << 28)]
     }
 
-    fn user(v: [u32; 4], word: [u32; 4]) -> Vec<u32> {
+    pub(in crate::gpu::native_frame) fn user(v: [u32; 4], word: [u32; 4]) -> Vec<u32> {
         let mut u = v.to_vec();
         u.extend(word);
         u
@@ -549,7 +665,7 @@ mod tests {
         for missing in [1, 2, 3, 4] {
             let mut words: Vec<_> = clean.iter().copied().map(Some).collect();
             words[missing] = None;
-            observe_partial_fill(&shape, &words, RSRC2, [16, 1, 1], [64, 1, 1], true, |rule, result, _| visit(rule, result));
+            observe_partial_fill(&shape, &words, RSRC2, [16, 1, 1], [64, 1, 1], true, |rule, result, _, _| visit(rule, result));
         }
         let mut zero_count = clean.clone();
         zero_count[2] = 0;

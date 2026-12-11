@@ -579,6 +579,8 @@ pub struct VkRecorder<P: PicturePolicy = PicturesOff> {
     open: bool,
     /// A command buffer was submitted before this one: its first command is a barrier.
     submitted: bool,
+    #[cfg(test)]
+    fail_next_cp_wait: bool,
     hazards: Hazards,
     images: HashMap<vk::Image, TrackedImage>,
     /// Multisampled depth contents and the sample locations that go with their layout.
@@ -674,7 +676,7 @@ impl<P: PicturePolicy> VkRecorder<P> {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -854,6 +856,17 @@ impl<P: PicturePolicy> VkRecorder<P> {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn fail_next_cp_wait(&mut self) {
+        self.fail_next_cp_wait = true;
+    }
+
+    pub(in crate::gpu::native_frame) fn submit_wait_observed(
+        &mut self,
+    ) -> (Result<(), &'static str>, super::allwhy::what_if::wifcomp::NativePredicate) {
+        super::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| self.submit_wait())
+    }
+
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
         self.begin();
@@ -880,7 +893,16 @@ impl<P: PicturePolicy> VkRecorder<P> {
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
             self.submitted = true;
-            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
+            let result = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences"));
+            // Keep fixture resources valid: the real wait runs before the
+            // one-shot fault is injected at the Vulkan return boundary.
+            #[cfg(test)]
+            let result = if std::mem::take(&mut self.fail_next_cp_wait) {
+                result.and(Err(vk::Result::TIMEOUT))
+            } else {
+                result
+            };
+            if let Err(e) = result {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
@@ -1065,6 +1087,16 @@ pub(super) const CP_UNALIGNED: &str = "cp_unaligned";
 #[inline(always)]
 pub(super) fn cp_dword_aligned(byte_offset_or_len: u64) -> bool {
     byte_offset_or_len % 4 == 0
+}
+
+#[inline(always)]
+pub(super) fn cp_fill_empty(len: u64) -> bool {
+    len == 0
+}
+
+#[inline(always)]
+pub(super) fn cp_fill_aligned(offset: u64, len: u64) -> bool {
+    cp_dword_aligned(offset) && cp_dword_aligned(len)
 }
 
 #[inline(always)]
@@ -1351,12 +1383,12 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
     }
 
     fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
-        if dst.len == 0 {
+        if cp_fill_empty(dst.len) {
             return Ok(());
         }
         // VUID-vkCmdFillBuffer-dstOffset-00025: "dstOffset must be a multiple
         // of 4". VUID-vkCmdFillBuffer-size-00028 applies to the explicit size.
-        if !cp_dword_aligned(dst.offset) || !cp_dword_aligned(dst.len) {
+        if !cp_fill_aligned(dst.offset, dst.len) {
             return Err(CP_UNALIGNED);
         }
         self.buffer_use(dst, Use::TransferDst);

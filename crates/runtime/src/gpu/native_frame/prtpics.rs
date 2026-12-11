@@ -21,6 +21,10 @@ use std::sync::Arc;
 
 pub(super) mod descriptor;
 mod gpu;
+
+use super::issue::allwhy::what_if::wifcomp::NativePredicate;
+#[cfg(test)]
+pub(in crate::gpu::native_frame) use gpu::picture_fence_witness;
 mod label;
 pub(crate) mod policy;
 mod region;
@@ -275,7 +279,7 @@ impl FramePictures {
         facts: Facts,
         timing: ReferenceTiming,
         rec: &mut VkRecorder<P>,
-        observe_fence: impl FnMut(Result<(), &'static str>),
+        observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
     ) {
         let picture = self.pictures.get_mut(&key).expect("noted PRT read");
         let folder = self.out.join(&picture.name);
@@ -710,7 +714,7 @@ fn render<P: policy::Policy>(
     timing: ReferenceTiming,
     decoder: &mut gpu::Decoder,
     rec: &mut VkRecorder<P>,
-    mut observe_fence: impl FnMut(Result<(), &'static str>),
+    mut observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
 ) -> Result<String, String> {
     let aspect = vk::ImageAspectFlags::from_raw(key.aspect);
     let format = Format::of(facts.format, aspect)?;

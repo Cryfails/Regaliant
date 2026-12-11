@@ -1149,7 +1149,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
 
     /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
     pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32, compute_type: bool) {
-        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
+        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::{Check, NativePredicate}};
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -1239,8 +1239,13 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         let dst_len = if daic { 4 } else { bytes };
-        let dst_mapped = self.host.mapped(dst, dst_len);
-        self.observe_dma_check(Check::DmaDstMap, 0, Outcome::Exact(dst_mapped), Some(dst));
+        let (dst_mapped, predicate) = NativePredicate::evaluate(|| self.host.mapped(dst, dst_len));
+        self.observe_native_dma_check(Check::DmaDstMap, 0, Outcome::Exact(dst_mapped), Some(dst), predicate);
+        if <D::WhatIf as Policy>::ENABLED {
+            self.observe_native_dma_check(Check::DmaDstMap, 1,
+                Outcome::Assumed { pass: dst_mapped, proof: "dma_destination_memory_source_form_accepted" },
+                Some(dst), predicate);
+        }
         if !dst_mapped {
             if <D::WhatIf as Policy>::ENABLED && matches!(src_sel, 0 | 3) && !sas {
                 let src_len = if saic { 4 } else { bytes };
@@ -1629,13 +1634,13 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return self.wait_mem_spine(&s, slot, WaitReq { addr: a, wide, func, mask, reference });
         }
         let host = self.host.clone();
-        let read = || {
+        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::{Check, NativePredicate}};
+        let read = || NativePredicate::evaluate(|| {
             host.check_read(a, bytes, name::WAIT_WORD_SHADER_WRITTEN)
                 .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
-        };
-        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
-        let value = read();
-        self.observe_dma_check(Check::DmaWaitRead, 0, Outcome::Exact(value.is_some()), Some(a));
+        });
+        let (value, first_read) = read();
+        self.observe_native_dma_check(Check::DmaWaitRead, 0, Outcome::Exact(value.is_some()), Some(a), first_read);
         let Some(mut value) = value else {
             self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::NotApplicable("wait_initial_read_refused"), None);
             return Flow::Next;
@@ -1660,14 +1665,24 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let mut passed = false;
         let mut stopped = false;
         let mut lost_read = false;
+        let mut stop_check = None;
+        let mut read_check = None;
         while !budget.is_zero() {
-            if host.shutting_down() {
+            let (shutdown, predicate) = NativePredicate::evaluate(|| host.shutting_down());
+            if <D::WhatIf as Policy>::ENABLED {
+                stop_check = Some(predicate);
+            }
+            if shutdown {
                 stopped = true;
                 break;
             }
             host.pause(spins);
             spins = spins.wrapping_add(1);
-            let Some(v) = read() else {
+            let (next, predicate) = read();
+            if <D::WhatIf as Policy>::ENABLED {
+                read_check = Some(predicate);
+            }
+            let Some(v) = next else {
                 lost_read = true;
                 passed = true; // The replay host already recorded the hole.
                 break;
@@ -1690,10 +1705,19 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         self.in_wait_ns += waited;
         if <D::WhatIf as Policy>::ENABLED {
             let reread = if spins == 0 { Outcome::NotApplicable("wait_ended_before_poll") } else { Outcome::Exact(!lost_read) };
-            self.observe_dma_check(Check::DmaWaitRead, 1, reread, Some(a));
+            if let Some(predicate) = read_check {
+                self.observe_native_dma_check(Check::DmaWaitRead, 1, reread, Some(a), predicate);
+            } else {
+                self.observe_dma_check(Check::DmaWaitRead, 1, reread, Some(a));
+            }
             let end = if stopped { "wait_baton_stopped" } else if lost_read { "wait_read_refused" }
                 else if passed { "wait_compare_met" } else { "wait_budget_exhausted" };
-            self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::Selector { taken: stopped, route: end }, Some(u64::from(spins)));
+            let outcome = Outcome::Selector { taken: stopped, route: end };
+            if let Some(predicate) = stop_check {
+                self.observe_native_dma_check(Check::DmaWaitStop, 0, outcome, Some(u64::from(spins)), predicate);
+            } else {
+                self.observe_dma_check(Check::DmaWaitStop, 0, outcome, Some(u64::from(spins)));
+            }
             if !lost_read && !stopped && spins != 0 {
                 self.observe_dma_check(Check::DmaWaitStale, 1, Outcome::Exact(!stale), Some(a));
                 self.observe_dma_check(Check::DmaWaitCompare, 1, wait_compare_outcome(stale, passed), Some(value));

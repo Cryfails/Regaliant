@@ -165,7 +165,7 @@ impl Decoder {
         reference: Option<&[u8]>,
         max_allocation: u64,
     ) -> Result<Decoded, ReadError> {
-        self.read_with_fence(rec, source, format, rect, planes, first_sample, reference, max_allocation, |_| {})
+        self.read_with_fence(rec, source, format, rect, planes, first_sample, reference, max_allocation, |_, _| {})
     }
 
     pub(super) fn read_with_fence<P: super::policy::Policy>(
@@ -178,7 +178,7 @@ impl Decoder {
         first_sample: u32,
         reference: Option<&[u8]>,
         max_allocation: u64,
-        observe: impl FnOnce(Result<(), &'static str>),
+        observe: impl FnOnce(Result<(), &'static str>, super::NativePredicate),
     ) -> Result<Decoded, ReadError> {
         let [w, h] = rect.size;
         let [x, y] = rect.origin;
@@ -267,8 +267,8 @@ impl Decoder {
             device
                 .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&host));
         }
-        let fence = rec.submit_wait();
-        observe(fence);
+        let (fence, predicate) = rec.submit_wait_observed();
+        observe(fence, predicate);
         if let Err(reason) = fence {
             // A fence timeout does not grant permission to destroy the objects in
             // the submission. Use the same idle path as the replay recorder's drop.
@@ -946,6 +946,9 @@ fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error>
 }
 
 #[cfg(test)]
+pub(in crate::gpu::native_frame) use tests::picture_fence_witness;
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         Block,
@@ -966,6 +969,38 @@ mod tests {
             .allocate()
             .unwrap();
         Reference::new(format, size, raw, staging).unwrap()
+    }
+
+    pub(in crate::gpu::native_frame) fn picture_fence_witness(
+        fail: bool,
+        observe: impl FnOnce(Result<(), &'static str>, super::super::NativePredicate),
+    ) -> Result<(), String> {
+        let format = Format::of(vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR).unwrap();
+        let (_, max_allocation, issue) = limits(format.reference);
+        assert_eq!(issue, None);
+        let raw = [3, 5, 7, 255];
+        let source = upload_reference(format.reference, [1, 1, 1], &raw, max_allocation);
+        let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+        recorder.image_use(source.image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1))
+            .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })];
+        unsafe {
+            ctx().device.cmd_copy_buffer_to_image(
+                recorder.cmd(), source.buffer.handle, source.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy,
+            );
+        }
+        if fail {
+            recorder.fail_next_cp_wait();
+        }
+        let decoded = Decoder::default().read_with_fence(
+            &mut recorder, source.source(), format, Rect { origin: [0, 0], size: [1, 1] },
+            1, 0, Some(&raw), max_allocation, observe,
+        ).map_err(ReadError::reason)?;
+        assert_eq!(decoded.native, decoded.reference.unwrap());
+        Ok(())
     }
 
     #[test]
@@ -1186,7 +1221,7 @@ mod tests {
                 0,
                 Some(&old),
                 max_allocation,
-                |result| fences.push(result),
+                |result, _| fences.push(result),
             )
             .unwrap();
         assert_eq!(fences, [Ok(())]);

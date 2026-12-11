@@ -388,10 +388,22 @@ pub(crate) fn note(scope: &mut Scope, at: At, check: Check, part: u8, outcome: O
     scope.check(at, check.rule(), part, outcome, value);
 }
 
+/// Receipt from a shared predicate, separate from the shadow verdict.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativePredicate(());
+
+impl NativePredicate {
+    #[inline(always)]
+    pub(crate) fn evaluate<T>(predicate: impl FnOnce() -> T) -> (T, Self) {
+        (predicate(), Self(()))
+    }
+}
+
 /// The decisions made while analysing an identified program. Replay shares
 /// these immutable visits across occurrences of the same program and SGPR layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ProofVisit {
+    native: NativePredicate,
     rule: Check,
     pc: u64,
     part: u8,
@@ -411,24 +423,27 @@ pub(crate) struct ProofTrace<'a, const ENABLED: bool>(pub(crate) Option<&'a mut 
 impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
     #[inline(always)]
     pub(crate) fn check(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
+        let (pass, native) = NativePredicate::evaluate(|| pass);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason) });
+            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason) });
         }
         pass
     }
 
     #[inline(always)]
     pub(crate) fn capture<T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        let (result, native) = NativePredicate::evaluate(|| result);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied() });
+            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied() });
         }
         result
     }
 
     #[inline(always)]
     pub(crate) fn selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
+        let (taken, native) = NativePredicate::evaluate(|| taken);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None });
+            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None });
         }
     }
 }
@@ -479,7 +494,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         };
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
-            rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
             guard: Vec::new(), blockers: Vec::new(),
         }));
     }
@@ -543,6 +558,16 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         }
     }
 
+    pub(crate) fn native(
+        &mut self, check: Check, outcome: Outcome, reason: &'static str, predicate: NativePredicate,
+    ) {
+        let outcome = self.classify(outcome);
+        let at = self.at;
+        if let Some(scope) = self.scope() {
+            scope.native(at, check.rule(), 0, outcome, None, Some(reason), predicate);
+        }
+    }
+
     pub(crate) fn indexed_result<T>(&mut self, check: Check, index: u64, part: u8, result: &Result<T, &'static str>) {
         let reason = result.as_ref().err().copied();
         let outcome = match reason {
@@ -585,9 +610,12 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
                 crate::gpu::native_frame::fillproof::observe_partial_fill(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name| {
-                        trace.indexed(rule, 0, 0, outcome, Some(name));
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
+                        trace.native(rule, outcome, name, predicate);
                     });
+                for (rule, domain, name, predicate) in crate::gpu::native_frame::fillproof::fill_group_domains(shape) {
+                    trace.native(rule, Outcome::WifComp(domain), name, predicate);
+                }
                 trace.note(Check::FillLaunch, Outcome::Unresolved("fill_register_values_unproved"));
             });
         }
@@ -599,9 +627,9 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     ) {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
-                let result = crate::gpu::native_frame::fillproof::dispatch_fill_observed(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name| {
-                        trace.indexed(rule, 0, 0, outcome, Some(name));
+                let result = crate::gpu::native_frame::fillproof::dispatch_fill_native(
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
+                        trace.native(rule, outcome, name, predicate);
                     });
                 trace.result(Check::FillLaunch, &result);
             });
@@ -657,6 +685,13 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FillEquality {
+    Never,
+    Always,
+    Words { missing: u32, fixed: Option<u32> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Domain {
     /// Alignment of an unknown u32 START with a known nonzero local size.
     StartMultiple(u32),
@@ -674,16 +709,38 @@ pub(crate) enum Domain {
     FillFormats(u128),
     NonzeroFillCount,
     EqualFillWords { missing: u32, fixed: Option<u32> },
+    FillStride(u8),
+    FillGroupSize(u32),
+    FillGroupId(u64),
+    FillComponents { components: u8, partition: [FillEquality; 4] },
+    FillFloatWord,
+    DmaRegisterCount,
+    AllFillWords,
     /// Equal-length CP copy with an unknown physical placement. The guard
     /// fixes valid dword-aligned placements and representable endpoints.
     CopyPlacement { len: u64, held: Option<u64> },
+}
+
+fn fill_component_masks(components: u8) -> [u128; 4] {
+    crate::gpu::native_frame::fillproof::fill_formats_for_shape(components)
 }
 
 impl Domain {
     fn varies(self) -> bool {
         match self {
             Self::FillFormats(allowed) => allowed != 0 && allowed != u128::MAX,
-            Self::NonzeroFillCount | Self::EqualFillWords { .. } => true,
+            Self::NonzeroFillCount | Self::EqualFillWords { .. } | Self::FillFloatWord => true,
+            Self::FillStride(components) => fill_component_masks(components).into_iter().any(|mask| mask != 0),
+            Self::FillComponents { components, partition } => {
+                let applicable = fill_component_masks(components);
+                let has = |value| applicable.into_iter().zip(partition).any(|(mask, eq)| mask != 0 && eq == value);
+                partition.into_iter().any(|eq| matches!(eq, FillEquality::Words { .. }))
+                    || (has(FillEquality::Always) && has(FillEquality::Never))
+            }
+            Self::FillGroupSize(shift) => shift < 16,
+            Self::FillGroupId(bits) => bits != 0,
+            Self::DmaRegisterCount => true,
+            Self::AllFillWords => false,
             Self::StartMultiple(local) => local > 1,
             Self::StartAtMost(dim) => dim != u32::MAX,
             Self::LocalDivides(value) => value != 0,
@@ -697,7 +754,12 @@ impl Domain {
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         match self {
-            Self::FillFormats(0) => Some(if conditional { 2 } else { 1 }),
+            Self::FillFormats(0) | Self::FillGroupId(0) | Self::FillGroupSize(16..) => Some(if conditional { 2 } else { 1 }),
+            Self::FillStride(n) if fill_component_masks(n) == [0; 4] =>
+                Some(if conditional { 2 } else { 1 }),
+            Self::FillComponents { components, partition } if fill_component_masks(components).into_iter()
+                .zip(partition).all(|(mask, eq)| mask == 0 || eq == FillEquality::Never) =>
+                Some(if conditional { 2 } else { 1 }),
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
             Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) =>
                 Some(if conditional { 2 } else { 1 }),
@@ -717,6 +779,32 @@ impl Domain {
                 let equal = fixed.map_or_else(|| "all_missing_user_words_equal".to_owned(), |word| format!("all_missing_user_words_equal_{word:#x}"));
                 return format!("mode=OVER-VALUES outcome=DEPENDS domain=user_sgpr:u32(mask={missing:#x}) pass_if={equal} fail_if=!({equal}) coverage=exact_partition reason={reason}");
             }
+            Self::FillStride(components) => {
+                let formats = fill_component_masks(components);
+                let kind = if self.varies() { "DEPENDS" } else { "FAILS-FOR-ALL" };
+                return format!("mode=OVER-VALUES outcome={kind} domain=FORMAT:u7,STRIDE:u14 pass_if=(FORMAT_in_mask_and_STRIDE_equals_4_times_count) masks_for_counts_1_to_4={formats:#x?} fail_if=all_other_pairs coverage=exact_partition reason={reason}");
+            }
+            Self::FillGroupSize(shift) => ("NUM_THREAD_FULL:u16", format!("trailing_zeros(max(value,1))=={shift}"),
+                format!("trailing_zeros(max(value,1))!={shift}")),
+            Self::FillGroupId(bits) => {
+                let kind = if bits == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
+                return format!("mode=OVER-VALUES outcome={kind} domain=(TGID_X_EN<<5)|USER_SGPR pass_bits={bits:#018x} fail_bits={:#018x} coverage=exhaustive reason={reason}", !bits);
+            }
+            Self::FillComponents { components, partition } => {
+                let masks = fill_component_masks(components);
+                let parts: [(u128, FillEquality); 4] = std::array::from_fn(|n| (masks[n], partition[n]));
+                let kind = if self.varies() { "DEPENDS" }
+                    else if parts.iter().any(|&(mask, eq)| mask != 0 && eq == FillEquality::Always) { "PASSES-FOR-ALL" }
+                    else { "FAILS-FOR-ALL" };
+                return format!("mode=OVER-VALUES outcome={kind} domain=applicable_FORMAT_and_user_sgpr_words partitions={parts:#x?} pass_if=Always_or_Words_equal_to_fixed_or_each_other fail_if=Never_or_Words_unequal coverage=exact_partition reason={reason}");
+            }
+            Self::FillFloatWord => {
+                let (integer, float) = crate::gpu::native_frame::fillproof::fill_float_formats();
+                return format!("mode=OVER-VALUES outcome=DEPENDS domain=applicable_FORMAT_and_first_user_word:u32 pass_if=FORMAT_in_{integer:#034x}||word==0 fail_if=FORMAT_in_{float:#034x}&&word!=0 coverage=exact_partition reason={reason}");
+            }
+            Self::DmaRegisterCount => ("SAIC:bool,BYTE_COUNT:u26", "SAIC==1||BYTE_COUNT<=4".to_owned(),
+                "SAIC==0&&BYTE_COUNT>4".to_owned()),
+            Self::AllFillWords => ("vkCmdFillBuffer.data:u32", "all".to_owned(), "empty_set".to_owned()),
             Self::CopyPlacement { len, held } => {
                 let allocation_limit = u64::MAX - len;
                 let fixed = held.map_or_else(|| "src_and_dst_offsets".to_owned(), |offset| format!("one_offset={offset}"));
@@ -744,7 +832,7 @@ impl Domain {
             Self::LocalDivides(value) => ("NUM_THREAD_FULL:u16", format!("{value}%max(local,1)==0"), format!("{value}%max(local,1)!=0")),
         };
         let kind = match self {
-            Self::DirectEmpty { can_be_empty: false, .. } => "FAILS-FOR-ALL",
+            Self::DirectEmpty { can_be_empty: false, .. } | Self::FillGroupSize(16..) => "FAILS-FOR-ALL",
             Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) => "FAILS-FOR-ALL",
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => "FAILS-FOR-ALL",
             _ if self.varies() => "DEPENDS",
@@ -904,6 +992,10 @@ impl CpDeviceReport {
 mod witnesses;
 
 #[cfg(test)]
+#[path = "wifcomp_cp_witnesses.rs"]
+mod cp_witnesses;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::native_frame::{compute, regs::{Regs, Space}};
@@ -979,8 +1071,8 @@ mod tests {
                     let mut scope = Scope::default();
                     what_if_dma_form(&mut scope, AT, control, command);
                     let visits = &scope.checks[&AT];
-                    assert_eq!(visits.len(), 5);
-                    let check = |rule: Check| visits.iter().find(|visit| visit.rule == rule.rule()).unwrap();
+                    assert_eq!(visits.iter().filter(|visit| visit.part == 0).count(), 5);
+                    let check = |rule: Check| visits.iter().find(|visit| visit.rule == rule.rule() && visit.part == 0).unwrap();
                     let dwords = check(Check::DmaDwords);
                     let register = src == 0 && sas;
                     let needs_dword_count = src == 2 || register || ((src == 0 || src == 3) && (saic || daic));

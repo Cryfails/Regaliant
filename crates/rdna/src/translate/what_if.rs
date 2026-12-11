@@ -1,6 +1,21 @@
 //! Replay-only observations of RDNA translator predicates.
 //! The strict and live entry points do not call these visitors.
 
+pub(super) mod mem_checks;
+pub use mem_checks::{
+    ComputeMemoryInputs, LastGroupSubgroup, MemoryVisit, SubgroupBranch, compute_memory_lowering,
+    memory_lowering, subgroup_wave_structure,
+};
+
+/// Replay uses the same emitter with deterministic wave analysis. Legacy
+/// environment selectors tied to a guest program location are bypassed.
+pub fn translate_for_replay(
+    code: &[crate::Inst], plan: &crate::analysis::Plan, spec: &super::Spec,
+    frame: super::SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
+) -> super::R<super::Output> {
+    super::translate_with::<true>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model)
+}
+
 mod float_checks;
 pub use float_checks::float_mode;
 mod export_checks;

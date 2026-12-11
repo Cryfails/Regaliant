@@ -2194,6 +2194,7 @@ impl Visit<'_, '_> {
         let plain = full.as_ref().map(|(spec, _)| plain_spec(spec));
         let src = full.as_ref().and_then(|(_, origin)| *origin).or(src);
         let plan = resource_plan.map(|planned| planned.plan.as_ref());
+        wiftrans_rdna::memory_and_sampler_checks(self.scope, self.at, stage.part, &code.insts, kind, plan, plain.as_ref());
         if let Some(plan) = plan {
             wiftrans_rdna::resource_layout(self.scope, self.at, stage.part, &code.insts, plan, plain.as_ref());
         }
@@ -3037,7 +3038,8 @@ impl Visit<'_, '_> {
         }
     }
 
-    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: Spec, origin: Option<&'static str>, assumed: bool) {
+    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, mut spec: Spec, origin: Option<&'static str>, assumed: bool) {
+        spec.code_base = 0;
         let observed = |pass| reported_spec_result(pass, origin, assumed);
         let result = self
             .scope

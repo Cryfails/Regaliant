@@ -1,11 +1,24 @@
 //! Memory, image, interpolation, export and stage-interface semantics.
 
 use super::EmissionHook;
+use super::what_if::mem_checks as checks;
 use super::{e, ok, ImageDim, NumClass, ResSpec, Stage, R, T};
 use crate::format::{self, Num};
 use crate::{bits, Enc, Inst};
 use rspirv::dr::Operand;
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
+
+// Test fixtures may remove a producer's value or supply a malformed lowering
+// operand. Only the checked operand changes; the normal translator decides
+// the result. These substitutions are absent from non-test builds.
+macro_rules! fixture_operand {
+    ($site:ident, $value:expr, $replacement:expr) => {{
+        let value = $value;
+        #[cfg(test)]
+        let value = if checks::tests::replaces(checks::$site) { $replacement } else { value };
+        value
+    }};
+}
 
 // ---------------------------------------------------------------------------
 // Stage inputs
@@ -212,11 +225,14 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                         // SAMPLE_COVERAGE: the covered samples of a multisampled draw, the one sample of every other (a per-sample stage's
                         // coverage is the decode's refusal: no source gives its value, so it is a warning here).
                         14 if coverage_in.is_some() => coverage_in.unwrap(),
-                        14 if sample_id.is_some() => {
-                            tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
-                            tr.u(0)
+                        14 => {
+                            if checks::coverage(sample_id.is_some()).value {
+                                tr.u(1)
+                            } else {
+                                tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
+                                tr.u(0)
+                            }
                         }
-                        14 => tr.u(1),
                         _ => tr.u(0),
                     };
                     tr.set_vreg_raw(vg + k, val)?;
@@ -299,10 +315,10 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 e(tr.b.load(tr.t.u32, None, lidx, None, []))?
             };
             // Batched dispatches: x within the workgroup's own command.
-            let w = match (tr.batch_wg, wid) {
-                (Some((local, w0)), _) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
-                (None, Some(wid)) => e(tr.b.load(tr.t.v3u, None, wid, None, []))?,
-                (None, None) => return Err("no workgroup id".into()),
+            let w = match checks::workgroup(tr.batch_wg, fixture_operand!(WORKGROUP, wid, None)).value {
+                Some(Ok((local, w0))) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
+                Some(Err(wid)) => e(tr.b.load(tr.t.v3u, None, wid, None, []))?,
+                None => return Err("no workgroup id".into()),
             };
             tr.wg_id = Some(w);
             let mut s = tr.spec.user_base as u32 + tr.spec.user_sgprs as u32;
@@ -367,10 +383,10 @@ fn tg_size_sgpr<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word) -> R<Word> {
     let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let (wave_size, shift) = if tr.spec.wave64 { (64u32, 6u32) } else { (32, 5) };
     let waves = threads.div_ceil(wave_size);
-    if tr.sg_waves {
+    if !checks::subgroup_waves(fixture_operand!(TG_SUBGROUP, tr.sg_waves, true)).value {
         tr.warn("tg_size_subgroup_waves: TG_SIZE_EN with subgroup waves (the guest wave is the host subgroup, its count unknown)".to_string());
     }
-    if waves > 32 {
+    if !checks::wave_count(u64::from(waves)).value {
         tr.warn(format!("tg_size_waves_over_field: TG_SIZE_EN with {waves} waves (wave id is 5 bits)"));
     }
     let first = 1u32 << 31;
@@ -1091,7 +1107,7 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
     let dynamic_load = name.starts_with("s_load_dword") && !tr.plan.inst_load.contains_key(&ins.pc) && tr.plan.inst_res.contains_key(&ins.pc);
     if name.starts_with("s_load_dword") && !dynamic_load {
         let n = smem_dwords(name);
-        let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
+        let Some(&k) = checks::smem_address(tr.plan.inst_load.get(&ins.pc)).value else {
             tr.warn(format!("{:#x}: s_load without resolved address (zero)", ins.pc));
             for j in 0..n {
                 let z = tr.u(0);
@@ -1111,7 +1127,7 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
         let n = smem_dwords(name);
-        let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
+        let Some((r, _)) = checks::smem_resource(super::preflight::resource(tr.plan, ins)).value else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
         let var = tr.buffers[&r];
         let mut off = tr.u(ins.smem_offset() as u32);
         let mut dynamic = None;
@@ -1208,9 +1224,10 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
         }
         return Ok(());
     }
-    match name {
-        "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard" | "s_dcache_discard_x2" | "s_atc_probe" | "s_atc_probe_buffer" => {}
-        "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
+    use checks::ScalarForm::*;
+    match checks::smem_form(name).value {
+        CacheOrProbe => {}
+        TimerOrWave => {
             let z = tr.u(0);
             tr.set_sreg(d, z)?;
             if name != "s_get_waveid_in_workgroup" {
@@ -1320,7 +1337,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     // barycentrics three flat inputs the geometry shader writes
     // (`gs::bary_gs`: vertex 0's at the location itself).
     let gs_at = tr.bary_io.as_ref().and_then(|io| io.per_vertex.iter().find(|(l, _)| *l == loc).map(|(_, m)| *m));
-    let vars: Result<Word, [Word; 3]> = match gs_at {
+    let vars: Result<Word, [Word; 3]> = match checks::interp_layout(gs_at).value {
         Some(more) => Err(match tr.per_vertex_gs.get(&loc) {
             Some(&v) => v,
             None => {
@@ -1350,7 +1367,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
     let raw = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
-        let p = match vars {
+        let p = match checks::interp_load(vars).value {
             Ok(arr) => {
                 let kk = tr.u(k);
                 let kc = tr.u(chan);
@@ -1390,7 +1407,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     } else if flat {
         vert(tr, 0)?
     } else {
-        let (pv, _) = tr.bary.ok_or("per-vertex attribute without barycentrics")?;
+        let (pv, _) = checks::barycentric(fixture_operand!(BARYCENTRIC, tr.bary, None)).value.ok_or("per-vertex attribute without barycentrics")?;
         let mut acc = tr.f(0.0);
         for k in 0..3 {
             let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
@@ -1444,7 +1461,7 @@ fn convert_component<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, bits_: u32, 
         }
         Num::Uint => raw,
         Num::Sint => sext(tr)?,
-        Num::Float => match bits_ {
+        Num::Float => match checks::float_load(fixture_operand!(FLOAT_LOAD, bits_, 8)).value {
             32 => raw,
             16 => {
                 let v = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
@@ -1589,7 +1606,7 @@ fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: 
             tr.to_u(i)?
         }
         Num::Uint | Num::Sint => v,
-        Num::Float => match bits_ {
+        Num::Float => match checks::float_store(fixture_operand!(FLOAT_STORE, bits_, 8)).value {
             32 => v,
             16 => {
                 let x = tr.to_f(v)?;
@@ -1644,7 +1661,7 @@ fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, va
 /// the table stores nothing, as FORMAT_INVALID does. Call inside the
 /// store's active-lanes block.
 fn store_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], r: usize) -> R<()> {
-    let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format store without its V# or table".into()) };
+    let Some((w3, table)) = checks::rt_store(fixture_operand!(RT_STORE, tr.rt_word3, None).zip(tr.fmt_table)).value else { return Err("a run-time format store without its V# or table".into()) };
     let (u, f, bt, i32t) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.i32);
     let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
@@ -1764,7 +1781,7 @@ fn store_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word,
 /// it and converts it by the format's class. A format outside the table
 /// reads zero, as FORMAT_INVALID does.
 fn load_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, n: usize) -> R<[Word; 4]> {
-    let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format access without its V# or table".into()) };
+    let Some((w3, table)) = checks::rt_load(tr.rt_word3.zip(fixture_operand!(RT_LOAD, tr.fmt_table, None))).value else { return Err("a run-time format access without its V# or table".into()) };
     let (u, f32t, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
@@ -1908,24 +1925,29 @@ fn atomic_op<H: EmissionHook>(tr: &mut T<'_, H>, op: &str, p: Word, scope: spirv
 
 /// [`atomic_op`] on a pointer to `u` (a 32-bit integer type, signed or not).
 fn atomic_op_in<H: EmissionHook>(tr: &mut T<'_, H>, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
+    atomic_op_kind(tr, u, checks::atomic(op), p, scope, v, cmp)
+}
+
+fn atomic_op_kind<H: EmissionHook>(tr: &mut T<'_, H>, u: Word, op: Option<checks::Atomic>, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
+    use checks::Atomic::*;
     let scope = tr.u(scope as u32);
     let sem = tr.u(0);
+    let Some(op) = op else { return Ok(None); };
     Ok(Some(match op {
-        "swap" => e(tr.b.atomic_exchange(u, None, p, scope, sem, v))?,
-        "cmpswap" => {
+        Swap => e(tr.b.atomic_exchange(u, None, p, scope, sem, v))?,
+        CompareSwap => {
             let c = cmp.unwrap_or(v);
             e(tr.b.atomic_compare_exchange(u, None, p, scope, sem, sem, v, c))?
         }
-        "add" => e(tr.b.atomic_i_add(u, None, p, scope, sem, v))?,
-        "sub" => e(tr.b.atomic_i_sub(u, None, p, scope, sem, v))?,
-        "smin" | "min_i32" => e(tr.b.atomic_s_min(u, None, p, scope, sem, v))?,
-        "umin" | "min_u32" => e(tr.b.atomic_u_min(u, None, p, scope, sem, v))?,
-        "smax" | "max_i32" => e(tr.b.atomic_s_max(u, None, p, scope, sem, v))?,
-        "umax" | "max_u32" => e(tr.b.atomic_u_max(u, None, p, scope, sem, v))?,
-        "and" => e(tr.b.atomic_and(u, None, p, scope, sem, v))?,
-        "or" => e(tr.b.atomic_or(u, None, p, scope, sem, v))?,
-        "xor" => e(tr.b.atomic_xor(u, None, p, scope, sem, v))?,
-        _ => return Ok(None),
+        Add => e(tr.b.atomic_i_add(u, None, p, scope, sem, v))?,
+        Sub => e(tr.b.atomic_i_sub(u, None, p, scope, sem, v))?,
+        SMin => e(tr.b.atomic_s_min(u, None, p, scope, sem, v))?,
+        UMin => e(tr.b.atomic_u_min(u, None, p, scope, sem, v))?,
+        SMax => e(tr.b.atomic_s_max(u, None, p, scope, sem, v))?,
+        UMax => e(tr.b.atomic_u_max(u, None, p, scope, sem, v))?,
+        And => e(tr.b.atomic_and(u, None, p, scope, sem, v))?,
+        Or => e(tr.b.atomic_or(u, None, p, scope, sem, v))?,
+        Xor => e(tr.b.atomic_xor(u, None, p, scope, sem, v))?,
     }))
 }
 
@@ -2003,7 +2025,7 @@ fn buffer_addr<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Wo
 /// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
 fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Word> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let kind = *tr.addr_kinds.get(&r).ok_or("a swizzled access of a resource without its address entry")?;
+    let kind = *checks::swz_kind(fixture_operand!(SWZ_KIND, tr.addr_kinds.get(&r), None)).value.ok_or("a swizzled access of a resource without its address entry")?;
     let z = tr.u(0);
     let test = |tr: &mut T<'_, H>, m: u32| -> R<Word> {
         let k = tr.u(m);
@@ -2103,7 +2125,7 @@ fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> 
     let mult64 = e(tr.b.u_convert(u64t, None, mult))?;
     let mult64 = e(tr.b.select(u64t, None, any, mult64, one64))?;
     let vsh = e(tr.b.select(u, None, any, k2, z))?;
-    let (_, range) = *tr.addr_vals.get(&r).ok_or("a swizzled access of a resource without its address")?;
+    let (_, range) = *checks::swz_range(fixture_operand!(SWZ_RANGE, tr.addr_vals.get(&r), None)).value.ok_or("a swizzled access of a resource without its address")?;
     let range64 = e(tr.b.u_convert(u64t, None, range))?;
     tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain }) });
     Ok(virt)
@@ -2133,7 +2155,7 @@ fn swz_branch<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, body: &mut dyn FnMut
 pub fn buffer<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
-    if super::preflight::buffer_lds_tfe(ins) {
+    if !checks::buffer_flags(ins).value {
         tr.warn(format!("{:#x}: buffer lds/tfe unsupported", ins.pc));
     }
     if name.starts_with("buffer_gl") {
@@ -2261,10 +2283,10 @@ fn native_formatted<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) ->
         }
         return native_texel(tr, ins, r, ir);
     }
-    if !tr.attr_vars.contains_key(&ins.pc) && !past_limit {
+    if !checks::attr_var(fixture_operand!(ATTR_VAR, tr.attr_vars.contains_key(&ins.pc), false), past_limit).value {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
-    let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    let acc = checks::attr_plan(fixture_operand!(ATTR_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("an attribute without its plan")?;
     if past_limit {
         // No input variable: the element is read by device address, the one side (the draw gives the resource `FMT_RAW`: `vtxin::of_stage`
         // takes every resource with such an attribute raw, or refuses the draw by name). No branch on the bind word.
@@ -3246,7 +3268,7 @@ fn raw_field<H: EmissionHook>(tr: &mut T<'_, H>, k: u32, plain_bits: Word, packe
 /// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
 /// store (or two atomics) per element for a store; nothing on the view side.
 fn raw_texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word: Word) -> R<()> {
-    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    let acc = checks::raw_plan(fixture_operand!(RAW_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("a texel access without its plan")?;
     raw_access(tr, ins, r, word, &RawAcc { store: acc.store, comps: acc.comps, idxen: acc.idxen, offset: acc.offset, dynamic: acc.dynamic, own_format: acc.own_format })
 }
 
@@ -3387,7 +3409,7 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     tr.ring_push = ring;
     // The conversion is the one function of the module (`raw_load_function`): its body is large and every load site calls it.
     let low = r_and(tr, ea, k3)?;
-    let f = tr.raw_fn.ok_or("a raw access without the module's raw load function")?;
+    let f = checks::raw_load_fn(fixture_operand!(RAW_LOAD_FN, tr.raw_fn, None)).value.ok_or("a raw access without the module's raw load function")?;
     let v4u = tr.t.v4u;
     let args = [dws[0], dws[1], dws[2], dws[3], dws[4], low, word];
     let got = e(tr.b.function_call(v4u, None, f, args))?;
@@ -3774,9 +3796,9 @@ fn name_unchecked_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: u
 /// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
 /// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
 fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
-    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    let acc = checks::texel_plan(fixture_operand!(TEXEL_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("a texel access without its plan")?;
     let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (res_ty, comp_ty) = match ir.class {
+    let (res_ty, comp_ty) = match checks::texel_class(fixture_operand!(TEXEL_CLASS, ir.class, NumClass::Any)).value {
         NumClass::Float => (tr.t.v4f, tr.t.f32),
         NumClass::Sint => (tr.t.v4i, tr.t.i32),
         NumClass::Uint => (tr.t.v4u, u),
@@ -3841,7 +3863,7 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
         };
         return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr), None);
     }
-    if !ir.storage {
+    if !checks::texel_write(fixture_operand!(TEXEL_WRITE, ir.storage, false)).value {
         return Err("a texel store through a sampled view".into());
     }
     tr.b.capability(Capability::StorageImageWriteWithoutFormat);
@@ -3867,7 +3889,7 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
-    let Some((r, _)) = super::preflight::resource(tr.plan, ins) else {
+    let Some((r, _)) = checks::global_resource(super::preflight::resource(tr.plan, ins)).value else {
         tr.warn(format!("{:#x}: {name} with a 64-bit VGPR address unsupported", ins.pc));
         return Ok(());
     };
@@ -4389,186 +4411,181 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
     };
     let rdst = ins.vdst() as u32;
     let two = tr.u(2);
-    if let Some(comps) = name.strip_prefix("buffer_load_format_") {
-        if comps.starts_with("d16") {
-            tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+    use checks::MemForm::*;
+    match checks::buffer_form(name).value {
+        FormatLoad(comps) => {
+            if !checks::buffer_load_d16(comps).value {
+                tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+                return Ok(());
+            }
+            let n = comps.len();
+            let v = if fmt == super::FORMAT_RT as u16 {
+                load_formatted_rt(tr, var, addr, n)?
+            } else {
+                let v = load_formatted(tr, var, addr, fmt)?;
+                let float = format::gfx10(fmt).is_none_or(|f| f.num.is_float());
+                apply_dst_sel(tr, v, dst_sel, float)
+            };
+            for (k, x) in v.iter().enumerate().take(n) {
+                tr.set_vreg(vd + k as u32, *x)?;
+            }
             return Ok(());
         }
-        let n = comps.len();
-        let v = if fmt == super::FORMAT_RT as u16 {
-            load_formatted_rt(tr, var, addr, n)?
-        } else {
-            let v = load_formatted(tr, var, addr, fmt)?;
-            let float = format::gfx10(fmt).is_none_or(|f| f.num.is_float());
-            apply_dst_sel(tr, v, dst_sel, float)
-        };
-        for (k, x) in v.iter().enumerate().take(n) {
-            tr.set_vreg(vd + k as u32, *x)?;
-        }
-        return Ok(());
-    }
-    if let Some(comps) = name.strip_prefix("buffer_store_format_") {
-        if comps.starts_with("d16") {
-            tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
-            return Ok(());
-        }
-        let n = comps.len() as u32;
-        let mut vals = Vec::new();
-        for k in 0..n {
-            vals.push(tr.store_vreg(vd + k)?);
-        }
-        let act = tr.active()?;
-        // (`FORMAT_RT`: packed per the format the V# names when the program
-        // runs, since 2026-11-18; before, the runtime kept stored buffers'
-        // formats in the spec and every format a dispatch bound took a
-        // translation of its own.)
-        if fmt == super::FORMAT_RT as u16 {
-            return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals, r));
-        }
-        let size = storage_buffer_format(fmt).map(|f| f.bytes());
-        return tr.guarded(act, &mut |tr| {
-            store_formatted(tr, var, addr, &vals, fmt)?;
-            match size {
-                Some(sz) if sz >= 4 => {
-                    let two = tr.u(2);
-                    let d0 = e(tr.b.shift_right_logical(tr.t.u32, None, addr, two))?;
-                    mark_dwords(tr, r, d0, sz.div_ceil(4))
+        FormatStore(comps) => {
+            if !checks::buffer_store_d16(comps).value {
+                tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+                return Ok(());
+            }
+            let n = comps.len() as u32;
+            let mut vals = Vec::new();
+            for k in 0..n {
+                vals.push(tr.store_vreg(vd + k)?);
+            }
+            let act = tr.active()?;
+            // (`FORMAT_RT`: packed per the format the V# names when the program
+            // runs, since 2026-11-18; before, the runtime kept stored buffers'
+            // formats in the spec and every format a dispatch bound took a
+            // translation of its own.)
+            if fmt == super::FORMAT_RT as u16 {
+                return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals, r));
+            }
+            let size = storage_buffer_format(fmt).map(|f| f.bytes());
+            return tr.guarded(act, &mut |tr| {
+                store_formatted(tr, var, addr, &vals, fmt)?;
+                match size {
+                    Some(sz) if sz >= 4 => {
+                        let two = tr.u(2);
+                        let d0 = e(tr.b.shift_right_logical(tr.t.u32, None, addr, two))?;
+                        mark_dwords(tr, r, d0, sz.div_ceil(4))
+                    }
+                    Some(sz) => mark_bytes(tr, r, addr, sz),
+                    None => Ok(()),
                 }
-                Some(sz) => mark_bytes(tr, r, addr, sz),
-                None => Ok(()),
-            }
-        });
-    }
-    if let Some(kind) = name.strip_prefix("buffer_load_") {
-        match kind {
-            "ubyte" | "sbyte" | "ushort" | "sshort" => {
-                let nb = if kind.ends_with("byte") { 1 } else { 2 };
-                let raw = load_bytes(tr, var, addr, nb)?;
-                let r = if kind.starts_with('s') {
-                    let z = tr.u(0);
-                    let w = tr.u(nb * 8);
-                    e(tr.b.bit_field_s_extract(u, None, raw, z, w))?
-                } else {
-                    raw
-                };
-                tr.set_vreg(rdst, r)?;
-            }
-            "dword" | "dwordx2" | "dwordx3" | "dwordx4" => {
-                let n = match kind {
-                    "dword" => 1,
-                    "dwordx2" => 2,
-                    "dwordx3" => 3,
-                    _ => 4,
-                };
-                let vals = load_dwords(tr, var, addr, n, false)?;
-                for (k, v) in vals.into_iter().enumerate() {
-                    tr.set_vreg(rdst + k as u32, v)?;
-                }
-            }
-            "ubyte_d16" | "ubyte_d16_hi" | "sbyte_d16" | "sbyte_d16_hi" | "short_d16" | "short_d16_hi" => {
-                let nb = if kind.contains("byte") { 1 } else { 2 };
-                let raw = load_bytes(tr, var, addr, nb)?;
-                let val = if kind.starts_with('s') && nb == 1 {
-                    let z = tr.u(0);
-                    let w = tr.u(8);
-                    let s = e(tr.b.bit_field_s_extract(u, None, raw, z, w))?;
-                    let m = tr.u(0xFFFF);
-                    e(tr.b.bitwise_and(u, None, s, m))?
-                } else {
-                    raw
-                };
-                let old = tr.vreg(rdst)?;
-                let r = if kind.ends_with("_hi") {
-                    let k16 = tr.u(16);
-                    let hs = e(tr.b.shift_left_logical(u, None, val, k16))?;
-                    let m = tr.u(0xFFFF);
-                    let lo = e(tr.b.bitwise_and(u, None, old, m))?;
-                    e(tr.b.bitwise_or(u, None, lo, hs))?
-                } else {
-                    let m = tr.u(0xFFFF_0000);
-                    let hi = e(tr.b.bitwise_and(u, None, old, m))?;
-                    e(tr.b.bitwise_or(u, None, hi, val))?
-                };
-                tr.set_vreg(rdst, r)?;
-            }
-            _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
+            });
         }
-        return Ok(());
-    }
-    if let Some(kind) = name.strip_prefix("buffer_store_") {
-        let act = tr.active()?;
-        let mut unsupported = false;
-        tr.guarded(act, &mut |tr| {
-            match kind {
-                "dword" | "dwordx2" | "dwordx3" | "dwordx4" => {
-                    let n = match kind {
-                        "dword" => 1,
-                        "dwordx2" => 2,
-                        "dwordx3" => 3,
-                        _ => 4,
+        Load(kind) => {
+            use checks::LoadForm::*;
+            match checks::buffer_load(fixture_operand!(BUFFER_LOAD, kind, "unknown")).value {
+                Narrow => {
+                    let nb = if kind.ends_with("byte") { 1 } else { 2 };
+                    let raw = load_bytes(tr, var, addr, nb)?;
+                    let r = if kind.starts_with('s') {
+                        let z = tr.u(0);
+                        let w = tr.u(nb * 8);
+                        e(tr.b.bit_field_s_extract(u, None, raw, z, w))?
+                    } else {
+                        raw
                     };
-                    let mut vals = Vec::new();
-                    for k in 0..n {
-                        vals.push(tr.store_vreg(vd + k)?);
-                    }
-                    // (The dword index before the store: the order of the
-                    // modules the pipeline store holds since 2026-11-04.)
-                    let two = tr.u(2);
-                    let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
-                    store_dwords(tr, var, addr, &vals)?;
-                    mark_dwords(tr, r, d0, n)?;
+                    tr.set_vreg(rdst, r)?;
                 }
-                "byte" | "short" | "byte_d16_hi" | "short_d16_hi" => {
-                    let nb = if kind.starts_with("byte") { 1 } else { 2 };
-                    let mut v = tr.vreg(vd)?;
-                    if kind.ends_with("_hi") {
+                Dwords(n) => {
+                    let vals = load_dwords(tr, var, addr, n, false)?;
+                    for (k, v) in vals.into_iter().enumerate() {
+                        tr.set_vreg(rdst + k as u32, v)?;
+                    }
+                }
+                Half => {
+                    let nb = if kind.contains("byte") { 1 } else { 2 };
+                    let raw = load_bytes(tr, var, addr, nb)?;
+                    let val = if kind.starts_with('s') && nb == 1 {
+                        let z = tr.u(0);
+                        let w = tr.u(8);
+                        let s = e(tr.b.bit_field_s_extract(u, None, raw, z, w))?;
+                        let m = tr.u(0xFFFF);
+                        e(tr.b.bitwise_and(u, None, s, m))?
+                    } else {
+                        raw
+                    };
+                    let old = tr.vreg(rdst)?;
+                    let r = if kind.ends_with("_hi") {
                         let k16 = tr.u(16);
-                        v = e(tr.b.shift_right_logical(u, None, v, k16))?;
-                    }
-                    store_bytes(tr, var, addr, v, nb)?;
-                    mark_bytes(tr, r, addr, nb)?;
+                        let hs = e(tr.b.shift_left_logical(u, None, val, k16))?;
+                        let m = tr.u(0xFFFF);
+                        let lo = e(tr.b.bitwise_and(u, None, old, m))?;
+                        e(tr.b.bitwise_or(u, None, lo, hs))?
+                    } else {
+                        let m = tr.u(0xFFFF_0000);
+                        let hi = e(tr.b.bitwise_and(u, None, old, m))?;
+                        e(tr.b.bitwise_or(u, None, hi, val))?
+                    };
+                    tr.set_vreg(rdst, r)?;
                 }
-                _ => unsupported = true,
+                _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
             }
-            Ok(())
-        })?;
-        if unsupported {
-            tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
-        }
-        return Ok(());
-    }
-    if let Some(op) = name.strip_prefix("buffer_atomic_") {
-        if op.ends_with("_x2") || op.starts_with('f') || op == "csub" || op == "inc" || op == "dec" {
-            tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             return Ok(());
         }
-        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-        let (p, inr) = dword_ref(tr, var, idx)?;
-        let v = tr.vreg(vd)?;
-        let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
-        let glc = match ins.enc {
-            Enc::Global => bits(ins.w0, 16, 1) != 0,
-            _ => bits(ins.w0, 14, 1) != 0,
-        };
-        let act = tr.active()?;
-        // Address mode: an atomic outside the bound range does nothing.
-        let act = match inr {
-            Some(c) => e(tr.b.logical_and(tr.t.bool_, None, act, c))?,
-            None => act,
-        };
-        let ret = if ins.enc == Enc::Global { rdst } else { vd };
-        tr.guarded(act, &mut |tr| {
-            if let Some(old) = atomic_op(tr, op, p, spirv::Scope::Device, v, cmp)? {
-                if glc {
-                    tr.set_vreg_raw(ret, old)?;
+        Store(kind) => {
+            use checks::StoreForm::*;
+            let act = tr.active()?;
+            let mut unsupported = false;
+            tr.guarded(act, &mut |tr| {
+                match checks::buffer_store(fixture_operand!(BUFFER_STORE, kind, "unknown")).value {
+                    Dwords(n) => {
+                        let mut vals = Vec::new();
+                        for k in 0..n {
+                            vals.push(tr.store_vreg(vd + k)?);
+                        }
+                        // (The dword index before the store: the order of the
+                        // modules the pipeline store holds since 2026-11-04.)
+                        let two = tr.u(2);
+                        let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+                        store_dwords(tr, var, addr, &vals)?;
+                        mark_dwords(tr, r, d0, n)?;
+                    }
+                    Narrow => {
+                        let nb = if kind.starts_with("byte") { 1 } else { 2 };
+                        let mut v = tr.vreg(vd)?;
+                        if kind.ends_with("_hi") {
+                            let k16 = tr.u(16);
+                            v = e(tr.b.shift_right_logical(u, None, v, k16))?;
+                        }
+                        store_bytes(tr, var, addr, v, nb)?;
+                        mark_bytes(tr, r, addr, nb)?;
+                    }
+                    _ => unsupported = true,
                 }
+                Ok(())
+            })?;
+            if unsupported {
+                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             }
-            mark_dwords(tr, r, idx, 1)
-        })?;
-        return Ok(());
+            return Ok(());
+        }
+        Atomic(op) => {
+            if !checks::buffer_atomic(op).value {
+                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+                return Ok(());
+            }
+            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            let (p, inr) = dword_ref(tr, var, idx)?;
+            let v = tr.vreg(vd)?;
+            let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
+            let glc = match ins.enc {
+                Enc::Global => bits(ins.w0, 16, 1) != 0,
+                _ => bits(ins.w0, 14, 1) != 0,
+            };
+            let act = tr.active()?;
+            // Address mode: an atomic outside the bound range does nothing.
+            let act = match inr {
+                Some(c) => e(tr.b.logical_and(tr.t.bool_, None, act, c))?,
+                None => act,
+            };
+            let ret = if ins.enc == Enc::Global { rdst } else { vd };
+            tr.guarded(act, &mut |tr| {
+                if let Some(old) = atomic_op(tr, op, p, spirv::Scope::Device, v, cmp)? {
+                    if glc {
+                        tr.set_vreg_raw(ret, old)?;
+                    }
+                }
+                mark_dwords(tr, r, idx, 1)
+            })?;
+            return Ok(());
+        }
+        Unsupported => {
+            tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+            Ok(())
+        }
     }
-    tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4844,14 +4861,14 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
 fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
-    let Some((ri, si)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
+    let Some((ri, si)) = checks::image_resource(super::preflight::resource(tr.plan, ins)).value else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
     let (var, img_ty, rdim, class, storage, depth, mips, bind) = {
         let ir = &tr.images[&ri];
         (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips, ir.bind)
     };
     // 16-bit addresses (A16) and data (D16): image_load / image_store only.
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
-    if super::preflight::image_packed_unsupported(name, a16, d16) {
+    if !checks::image_packed(name, a16, d16).value {
         tr.warn(format!("{:#x}: {name} with a16/d16 unsupported: image_a16_d16_unsupported (translated for image_load, image_load_mip, image_store, image_store_mip only)", ins.pc));
         return Ok(());
     }
@@ -4930,8 +4947,9 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
         Ok(())
     };
     let mut ad = Addr { ins, next: 0 };
-    match name {
-        "image_load" | "image_load_mip" => {
+    use checks::ImageForm::*;
+    match checks::image_form(name).value {
+        Load => {
             let mut cs = Vec::new();
             for _ in 0..coord_count(idim) {
                 let v = ad.take_int(tr, a16)?;
@@ -5001,8 +5019,8 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             write_result(tr, res)
         }
-        "image_store" | "image_store_mip" => {
-            if !storage {
+        Store => {
+            if !checks::image_write(storage).value {
                 return Err(format!("{:#x}: image_store to a non-storage image", ins.pc));
             }
             let mut cs = Vec::new();
@@ -5019,7 +5037,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 level_raw = Some(lod);
-                if mips {
+                if checks::image_mip(mips).value {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
                 } else {
@@ -5074,16 +5092,15 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             Ok(())
         }
-        n if n.starts_with("image_atomic_") => {
+        Atomic(op) => {
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
             // pre-op value returned into VDATA where GLC is set; image_atomic_cmpswap takes DATA[0] = src, DATA[1] = cmp.
             // SPIR-V `OpAtomic*` on `OpImageTexelPointer`: the image is 2D/3D/... of format R32ui or R32i (declared so where
             // `Resource::atomic`), the texel at the coordinate, sample 0.
-            let op = &n["image_atomic_".len()..];
-            let Some(el) = element.filter(|_| storage && !mips && matches!(class, NumClass::Uint | NumClass::Sint)) else {
+            let Some(el) = checks::image_atomic_view(element, storage, mips, class).value else {
                 return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
             };
-            if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+            if !checks::image_atomic_form(op).value {
                 tr.warn(format!("{:#x}: unsupported {name}: image_atomic_form_unsupported (translated: swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor)", ins.pc));
                 return Ok(());
             }
@@ -5123,7 +5140,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             Ok(())
         }
-        "image_get_resinfo" => {
+        Info => {
             // [width, height, depth or layers, levels]
             let lodv = ad.take(tr)?;
             let lod = tr.to_i(lodv)?;
@@ -5157,7 +5174,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             Ok(())
         }
-        n if n.starts_with("image_sample") || n.starts_with("image_gather4") || n == "image_get_lod" => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result),
+        Sample => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result),
         _ => {
             tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             Ok(())
@@ -5216,7 +5233,7 @@ fn mip_in_range<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, lod: Word) -> R<
 /// invocation; clamped to the bound entries).
 fn table_index<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32) -> R<Word> {
     let u = tr.t.u32;
-    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *checks::table_index(fixture_operand!(TABLE_INDEX, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let idx = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -5244,7 +5261,7 @@ fn table_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize)
 fn table_entry<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *checks::table_entry(fixture_operand!(TABLE_ENTRY, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let raw_index = super::ImageTableIndex::from_offset(off, |off, shift| {
         let shift = tr.u(shift);
@@ -5434,7 +5451,7 @@ fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, comp
 fn table_pair_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *checks::table_pair(fixture_operand!(TABLE_PAIR, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -5482,8 +5499,8 @@ fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: 
 /// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
 /// nothing.
 fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: Word) -> R<()> {
-    let (seq, queue, ring, gate) = tr.ring_vals.ok_or("the refusal ring's push constants were not read")?;
-    let f = tr.ring_fn.ok_or("a refusal's call without the module's refusal function")?;
+    let (seq, queue, ring, gate) = checks::ring_values(fixture_operand!(RING_VALUES, tr.ring_vals, None)).value.ok_or("the refusal ring's push constants were not read")?;
+    let f = checks::ring_function(fixture_operand!(RING_FUNCTION, tr.ring_fn, None)).value.ok_or("a refusal's call without the module's refusal function")?;
     let code = tr.u(code);
     let void = tr.t.void;
     e(tr.b.function_call(void, None, f, [seq, queue, ring, gate, code, addr, extra]))?;
@@ -5502,7 +5519,7 @@ fn ring_hole_res<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, r: u
 /// refusal).
 pub fn ring_load_push<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let (u, u64t) = (tr.t.u32, tr.t.u64);
-    let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
+    let (var, m_seq, m_addr) = checks::ring_push(fixture_operand!(RING_PUSH, tr.ring_push, None)).value.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
     let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
     let (i1, i2) = (tr.u(m_seq), tr.u(m_addr));
@@ -6138,7 +6155,7 @@ fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Wor
         gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
         lod: has_l, bias: has_b, clamp: has_cl, lod_zero: has_lz,
     } = sample_operands(name);
-    let Some(sidx) = si else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
+    let Some(sidx) = checks::sampler(si).value else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
@@ -6249,7 +6266,7 @@ fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Wor
         }
     };
     if get_lod {
-        if !sample_lod_stage(tr.spec.stage) {
+        if !checks::query_stage(tr.spec.stage).value {
             tr.warn(format!("{:#x}: image_get_lod outside fragment shaders returns 0", ins.pc));
             let z = tr.f(0.0);
             let r = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
@@ -6281,7 +6298,7 @@ fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Wor
         operands.push(Operand::IdRef(gy));
         explicit = true;
     } else if has_l || has_lz || !implicit_ok || (derivs.is_some() && cube) {
-        if derivs.is_some() {
+        if !checks::cube_grad(derivs.is_some()).value {
             tr.warn(format!("{:#x}: cube derivatives replaced by lod 0", ins.pc));
         }
         let lod = if has_l {
@@ -6364,7 +6381,7 @@ fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Wor
             tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
         }
     }
-    if sample_ignores_clamp(has_cl, has_l) {
+    if !checks::min_lod(has_cl, has_l).value {
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
@@ -6997,7 +7014,7 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
         // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
         // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
-        ExportTarget::AdditionalPosition if tgt < 16 && tr.spec.vs_out.is_some() => {
+        ExportTarget::AdditionalPosition if checks::position(tgt, tr.spec.vs_out.is_some()).value => {
             let w = tr.spec.vs_out.unwrap_or_default();
             super::posexport::export(tr, ins, w, &vals)?;
         }
@@ -7042,13 +7059,13 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
 /// ds_consume add / subtract 1 per active lane and return the pre-op value.
 fn gds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
-    let Some(gds) = tr.gds else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
+    let Some(gds) = checks::gds_binding(fixture_operand!(GDS_BINDING, tr.gds, None)).value else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
     let append = matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count");
-    if name.starts_with("ds_gws_") {
+    if !checks::gds_barrier(name).value {
         tr.warn(format!("{:#x}: {name} (global wave sync) ignored", ins.pc));
         return Ok(());
     }
-    if name == "ds_ordered_count" {
+    if !checks::gds_ordered(name).value {
         tr.warn(format!("{:#x}: ds_ordered_count approximated by an unordered atomic add", ins.pc));
     }
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
@@ -7088,18 +7105,9 @@ fn gds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
             "ds_read_b32" => Some(e(tr.b.load(u, None, p, None, []))?),
             n => {
                 let rtn = n.contains("_rtn_");
-                let op = n.trim_start_matches("ds_").replace("_rtn", "");
-                let op = op.trim_end_matches("_u32").trim_end_matches("_i32").trim_end_matches("_b32");
-                let op = match op {
-                    "min" if n.ends_with("i32") => "smin",
-                    "max" if n.ends_with("i32") => "smax",
-                    "min" => "umin",
-                    "max" => "umax",
-                    "wrxchg" => "swap",
-                    o => o,
-                };
+                let op = checks::gds_atomic(checks::gds_opcode(n)).value;
                 let v = tr.vreg(d0)?;
-                match atomic_op(tr, op, p, spirv::Scope::Device, v, None)? {
+                match atomic_op_kind(tr, u, op, p, spirv::Scope::Device, v, None)? {
                     Some(old) => rtn.then_some(old),
                     None => {
                         unsupported = true;
@@ -7269,7 +7277,7 @@ fn permute_exact<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> 
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     tr.exchange_site(ins, name);
-    if ins.ds_offset1() != 0 {
+    if !checks::ds_offset(ins.ds_offset1()).value {
         tr.warn(format!("{:#x}: {name} with offset1 {:#x}: the guide's text adds offset0 only", ins.pc, ins.ds_offset1()));
         return Ok(());
     }
@@ -7356,7 +7364,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         let k31 = tr.u(31);
         let l = e(tr.b.bitwise_and(u, None, l, k31))?;
         let v = tr.vreg(d0)?;
-        if name == "ds_permute_b32" {
+        if !checks::ds_forward(name).value {
             tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
         }
         tr.frame_site(ins.pc, name);
@@ -7390,7 +7398,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         let v = tr.vreg(d0)?;
         return tr.guarded(act, &mut |tr| ok(tr.b.store(p, v, None, [])));
     }
-    let Some(lds) = tr.lds else {
+    let Some(lds) = checks::ds_lds(tr.lds).value else {
         tr.warn(format!("{:#x}: {name} without LDS", ins.pc));
         return Ok(());
     };
@@ -7426,8 +7434,9 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             1
         }
     };
-    match name {
-        "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" | "ds_write_addtid_b32" => {
+    use checks::DsForm::*;
+    match checks::ds_form(name).value {
+        Write => {
             let n = nwords(name);
             tr.guarded(act, &mut |tr| {
                 let a = add(tr, addr, off16)?;
@@ -7440,7 +7449,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 Ok(())
             })?;
         }
-        "ds_write2_b32" | "ds_write2st64_b32" | "ds_write2_b64" | "ds_write2st64_b64" => {
+        WritePair => {
             let st = if name.contains("st64") { 64 } else { 1 };
             let esz = if name.ends_with("b64") { 8 } else { 4 };
             tr.guarded(act, &mut |tr| {
@@ -7456,7 +7465,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 Ok(())
             })?;
         }
-        "ds_write_b8" | "ds_write_b16" | "ds_write_b8_d16_hi" | "ds_write_b16_d16_hi" => {
+        WriteNarrow => {
             let nb = if name.contains("b8") { 8 } else { 16 };
             tr.guarded(act, &mut |tr| {
                 let a = add(tr, addr, off16)?;
@@ -7481,7 +7490,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 Ok(())
             })?;
         }
-        "ds_read_b32" | "ds_read_b64" | "ds_read_b96" | "ds_read_b128" | "ds_read_addtid_b32" => {
+        Read => {
             let n = nwords(name);
             let a = add(tr, addr, off16)?;
             for k in 0..n {
@@ -7491,7 +7500,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 tr.set_vreg(vd + k, v)?;
             }
         }
-        "ds_read2_b32" | "ds_read2st64_b32" | "ds_read2_b64" | "ds_read2st64_b64" => {
+        ReadPair => {
             let st = if name.contains("st64") { 64 } else { 1 };
             let esz = if name.ends_with("b64") { 8 } else { 4 };
             let mut dst = vd;
@@ -7506,7 +7515,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 }
             }
         }
-        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
+        ReadNarrow => {
             let nb = if name.ends_with('8') { 8 } else { 16 };
             let a = add(tr, addr, off16)?;
             let p = elem(tr, a)?;
@@ -7518,29 +7527,18 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             let r = if name.contains("_i") { e(tr.b.bit_field_s_extract(u, None, w, sh, kw))? } else { e(tr.b.bit_field_u_extract(u, None, w, sh, kw))? };
             tr.set_vreg(vd, r)?;
         }
-        n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") => {
+        Atomic => {
             // Atomics; only active lanes perform them.
-            let rtn = n.contains("_rtn_");
-            let op = n.trim_start_matches("ds_").replace("_rtn", "");
-            let signed = op.ends_with("_i32");
-            let op = op.trim_end_matches("_u32").trim_end_matches("_i32").trim_end_matches("_b32").to_string();
-            let op = match op.as_str() {
-                "min" if signed => "smin".to_string(),
-                "max" if signed => "smax".to_string(),
-                "min" => "umin".to_string(),
-                "max" => "umax".to_string(),
-                "wrxchg" => "swap".to_string(),
-                "cmpst" => "cmpswap".to_string(),
-                o => o.to_string(),
-            };
+            let rtn = name.contains("_rtn_");
+            let op = checks::ds_atomic(checks::ds_opcode(name)).value;
             let mut unsupported = false;
             tr.guarded(act, &mut |tr| {
                 let a = add(tr, addr, off16)?;
                 let p = elem(tr, a)?;
                 let v = tr.vreg(d0)?;
                 // ds_cmpst: data0 = compare value, data1 = new value.
-                let (v, cmp) = if op == "cmpswap" { (tr.vreg(d1)?, Some(v)) } else { (v, None) };
-                match atomic_op(tr, &op, p, spirv::Scope::Workgroup, v, cmp)? {
+                let (v, cmp) = if matches!(op, Some(checks::Atomic::CompareSwap)) { (tr.vreg(d1)?, Some(v)) } else { (v, None) };
+                match atomic_op_kind(tr, u, op, p, spirv::Scope::Workgroup, v, cmp)? {
                     Some(old) if rtn => tr.set_vreg_raw(vd, old)?,
                     Some(_) => {}
                     None => unsupported = true,
@@ -7551,7 +7549,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             }
         }
-        _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
+        Unsupported => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
     }
     Ok(())
 }

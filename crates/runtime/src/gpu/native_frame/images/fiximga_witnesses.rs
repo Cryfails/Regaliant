@@ -174,6 +174,7 @@ pub(crate) fn fiximga_witnesses() -> WitnessBatch {
     placement_inputs(diag);
     carve_inputs(diag);
     create_inputs(diag);
+    initial_upload_inputs(diag);
     varied(diag, STENCIL_VALUE_ROW, "s8_uint_words", "all bit patterns of the Vulkan S8_UINT aspect");
     assert!(all_stencil_payloads(diag));
     query_inputs(&mut images);
@@ -663,6 +664,132 @@ fn create_inputs(diag: &Diagnostics) {
     ] {
         varied(diag, MSAA_PATTERN_ROW, class, "complete MSAA coverage and the native format class");
         assert_eq!(msaa_pattern(diag, whole, format, plan.base), expected);
+    }
+}
+
+fn initial_upload_inputs(diag: &Diagnostics) {
+    use crate::gpu::native_frame::images::upload::{
+        INITIAL_LAYER, INITIAL_MSAA_LAYER, INITIAL_VALUE, take_initial_depth_values, upload_record_for_fill,
+    };
+    use crate::gpu::native_frame::issue::seam::BufRef;
+    use crate::gpu::native_frame::compute::refusal::DESC_GPU_WRITTEN_LOAD;
+
+    struct DeviceWritten(OneRun);
+    impl Arena for DeviceWritten {
+        fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+            self.0.locate(range)
+        }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+            Err(DESC_GPU_WRITTEN_LOAD)
+        }
+        fn save_hole(&self, range: GuestRange) -> Option<&str> {
+            self.0.save_hole(range)
+        }
+    }
+
+    let base = REFILL_BASE;
+    for (row, samples) in [(INITIAL_LAYER, 1), (INITIAL_MSAA_LAYER, 4)] {
+        let plan = color_plan(samples);
+        let layout = plan.layout.as_ref().unwrap();
+        let bytes = vec![0xa5; layout.slice_size as usize];
+        let mapped = OneRun { base, bytes: bytes.clone(), save_holes: Vec::new() };
+        let saved_hole = OneRun {
+            base, bytes: bytes.clone(),
+            save_holes: vec![(GuestRange { base, len: 1 }, "cpu_write_during_frame".into())],
+        };
+        let written = DeviceWritten(OneRun { base, bytes, save_holes: Vec::new() });
+        for (class, arena, expected) in [
+            ("readable", &mapped as &dyn Arena, true),
+            ("span_save_hole", &saved_hole, false),
+            ("guest_read_refused", &written, false),
+        ] {
+            let mut actual_names = BTreeSet::new();
+            let mut actual_staging = Vec::new();
+            let mut actual_regions = Vec::new();
+            varied(diag, row, class, "saved hole and command-time arena read for the same resident layer");
+            let actual = upload_layers_for_fill(diag, row, 0, base, 1, layout, None, arena, None,
+                &mut actual_names, &mut actual_staging, &mut actual_regions);
+            let mut names = BTreeSet::new();
+            let mut staging = Vec::new();
+            let mut regions = Vec::new();
+            let strict = upload_layers_from(0, base, 1, layout, None, arena, &mut names, &mut staging, &mut regions);
+            assert_eq!(actual.contains(&0), expected);
+            assert_eq!((actual, actual_names, actual_staging, actual_regions), (strict, names, staging, regions));
+        }
+    }
+    let desc = SurfaceDesc { width: 512, height: 512, levels: 2, slices: 1, format: 56, sw_mode: 27, linear_pitch: None };
+    let layout = NativeLayout::for_game(&desc).unwrap();
+    let (lo, len) = layout.level_bytes(0).unwrap();
+    assert!(lo > 0);
+    let view = ViewFill { lo, hi: lo + len, base_level: 0, last_level: 0 };
+    let arena = OneRun {
+        base, bytes: vec![0xa5; layout.slice_size as usize],
+        save_holes: vec![(GuestRange { base, len: 1 }, "cpu_write_during_frame".into())],
+    };
+    varied(diag, INITIAL_LAYER, "base_save_hole", "a saved base hole inherited by the mip view");
+    assert!(upload_layers_for_fill(diag, INITIAL_LAYER, 0, base, 1, &layout, Some(&view), &arena, None,
+        &mut BTreeSet::new(), &mut Vec::new(), &mut Vec::new()).is_empty());
+
+    for (class, made, format, saved_format, block_view, expected) in [
+        ("depth_record", Made::Depth, vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, false, true),
+        ("depth_record_mismatch", Made::Depth, vk::Format::D32_SFLOAT, vk::Format::R8G8B8A8_UNORM, false, false),
+        ("depth_texture_record", Made::Texture, vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, false, true),
+        ("color_texel_record", Made::Texture, vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM, false, true),
+        ("color_block_record", Made::Texture, vk::Format::BC1_RGBA_UNORM_BLOCK, vk::Format::R32G32_UINT, true, true),
+        ("unsuitable_record", Made::Texture, vk::Format::R8G8B8A8_UNORM, vk::Format::R32_SFLOAT, false, false),
+    ] {
+        let plan = Plan { made, format, ..color_plan(1) };
+        let (width, height, size) = if block_view {
+            (plan.width.div_ceil(4), plan.height.div_ceil(4), 8)
+        } else {
+            (plan.width, plan.height, 4)
+        };
+        let texels = savefmt::SavedTexels {
+            base, vkformat: saved_format.as_raw(), width, height, layers: 1, depth: 1, levels: 1,
+            data: vec![0x5a; (width * height * size) as usize],
+        };
+        varied(diag, INITIAL_LAYER, class, "type, format and layout of the available frame-start record");
+        let mut staging = Vec::new();
+        let mut regions = Vec::new();
+        let result = upload_record_for_fill(diag, &plan, &texels, 0, 0, block_view, None, &mut staging, &mut regions);
+        assert_eq!(result.is_some(), expected);
+        assert_eq!(!regions.is_empty(), expected);
+        assert_eq!(!staging.is_empty(), expected);
+    }
+
+    for (format, effective) in [
+        (vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR),
+        (vk::Format::R32_SFLOAT, vk::ImageAspectFlags::COLOR),
+        (vk::Format::R32_SINT, vk::ImageAspectFlags::COLOR),
+        (vk::Format::A2B10G10R10_UNORM_PACK32, vk::ImageAspectFlags::COLOR),
+        (vk::Format::BC1_RGBA_UNORM_BLOCK, vk::ImageAspectFlags::COLOR),
+        (vk::Format::D16_UNORM, vk::ImageAspectFlags::DEPTH),
+        (vk::Format::D32_SFLOAT_S8_UINT, vk::ImageAspectFlags::DEPTH),
+    ] {
+        let aspect = format_table::aspects(format).unwrap();
+        let depth = aspect.contains(vk::ImageAspectFlags::DEPTH);
+        let class = if depth { "depth_aspect" } else { "packed_color_blocks" };
+        varied(diag, INITIAL_VALUE, class, "aspect selected for the staged bytes by the Vulkan image format");
+        assert_eq!(initial_copy_aspect(diag, depth, aspect), effective);
+    }
+
+    let region = Region { mip: 0, layer: 0, buffer_offset: 0, width: 1, height: 1, depth: 1 };
+    let domain = "Vulkan depth copies admit UNORM bits and restrict float element values to [0,1] unless offered";
+    for (class, format, allow_unrestricted, values, pass) in [
+        ("fixed_depth_bits", vk::Format::D16_UNORM, false, &[0, 1, 0xffff][..], true),
+        ("offered_unrestricted", vk::Format::D32_SFLOAT, true, &[0x7fc0_0000, 0xff80_0000, 0x3f80_0001][..], true),
+        ("restricted_in_range", vk::Format::D32_SFLOAT, false, &[0, 0x8000_0000, 1, 0x3f00_0000, 0x3f80_0000][..], true),
+        ("restricted_out_of_range", vk::Format::D32_SFLOAT, false, &[0x8000_0001, 0x3f80_0001, 0xbf00_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000][..], false),
+    ] {
+        for &bits in values {
+            let bytes = u32::to_le_bytes(bits);
+            varied(diag, INITIAL_VALUE, class, domain);
+            let caps = TransferCaps::of_device(allow_unrestricted);
+            assert_eq!(w::with_image_evaluation(diag, INITIAL_VALUE, INITIAL_VALUE.prerequisite,
+                |evaluation| take_initial_depth_values(evaluation, format, caps, &bytes, &[region]),
+                || unreachable!("fixture supplies the property report and actual staged bytes")),
+                if pass { Ok(()) } else { Err(IMAGE_REFILL_DEPTH_RANGE) });
+        }
     }
 }
 

@@ -860,7 +860,6 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             self.observe_image_result(ImageStage::DepthRestoreClear, &result, || Some(depth_restore::depth_batch_region(p, e)));
             result
         })();
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 3, &record, Some(p.base)));
         if let Err(why) = record {
             e.pending.push(why.into());
             return;
@@ -1338,7 +1337,6 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 9, &restore, Some(base)));
         restore?;
         let clear = self.clear_regions_to_held(io, base, &upload.clears);
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 10, &clear, Some(base)));
         clear?;
         if upload.refused.is_empty() {
             self.contents.ledger.diagnostics.what_if(|v| {

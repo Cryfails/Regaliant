@@ -12,6 +12,8 @@ pub(crate) enum Call {
     AddressedBuffer(vk::BufferUsageFlags),
     DetilePipeline,
     BufferView(vk::Format),
+    DepthScratchView,
+    DepthAttachmentView,
 }
 
 thread_local! {

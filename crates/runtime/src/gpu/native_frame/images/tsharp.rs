@@ -1413,7 +1413,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // level index of the image (the T# MIN_LOD's space too, `view_min_lod`), so the T# value goes in with no BASE_LEVEL shift.
         let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
-        let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {
+        let create_view = || {
+            #[cfg(test)]
+            if key.purpose == Purpose::Depth
+                && let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::DepthAttachmentView)
+            {
+                return Err(error);
+            }
+            unsafe { ctx().device.create_image_view(&ci, None) }
+        };
+        let v = create_view().map_err(vk_lost("vkCreateImageView")).map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
             if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
             name::IMAGE_CREATE
@@ -1729,7 +1738,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         let e = &self.active.surfaces[&dbase];
-        e.check_texture_plane(DsPlane::Stencil, s, write)?;
+        // Direct stencil binding may be reached without the preflight's
+        // plain-plane compression guard.
+        let row = depth_layout::TEXTURE_STENCIL;
+        crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation(
+            &self.contents.ledger.diagnostics, row, row.prerequisite,
+            |evaluation| e.take_texture_range(evaluation, DsPlane::Stencil, s, write, false).map(|_| ()),
+            || e.check_texture_plane(DsPlane::Stencil, s, write),
+        )?;
         e.check_stencil_read(io.arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let key = ViewKey {

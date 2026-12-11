@@ -1239,6 +1239,52 @@ fn decide_uint_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     }
 }
 
+#[inline(always)]
+fn decide_uint_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    image: Result<(vk::Image, vk::DeviceMemory), &'static str>,
+) -> Result<vk::Image, &'static str> {
+    match image {
+        Ok((image, _)) => rdna::decide!(P, evaluation, "image.depth.restore.uint_image.created", Ok(image)),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.uint_image.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_uint_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    image: Result<(vk::Image, vk::DeviceMemory), &'static str>,
+) -> Result<vk::Image, &'static str> {
+    let image = decide_uint_image(evaluation, image);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.uint_image.consume", image)
+}
+
+// VkImageViewCreateInfo selects the scratch image's single color subresource.
+// The second budget check uses the actual placed allocation size.
+#[inline(always)]
+fn decide_uint_view<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, image: vk::Image, bytes: u64, extent: vk::Extent3D,
+    create_view: impl FnOnce(vk::ImageViewCreateInfo<'_>) -> Result<vk::ImageView, &'static str>,
+) -> Result<UintScratch, &'static str> {
+    if let Err(why) = moves.check_scratch_budget(bytes) {
+        return rdna::decide!(P, evaluation, "image.depth.restore.uint_view.budget", Err(why));
+    }
+    let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+    let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
+        .format(UINT_FORMAT).subresource_range(sr);
+    match create_view(vi) {
+        Ok(view) => rdna::decide!(P, evaluation, "image.depth.restore.uint_view.created", Ok(UintScratch { image, bytes, view, extent })),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.restore.uint_view.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_uint_view<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    moves: &sparse::depth_remap::DepthMoves, image: vk::Image, bytes: u64, extent: vk::Extent3D,
+    create_view: impl FnOnce(vk::ImageViewCreateInfo<'_>) -> Result<vk::ImageView, &'static str>,
+) -> Result<UintScratch, &'static str> {
+    let scratch = decide_uint_view(evaluation, moves, image, bytes, extent, create_view);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.uint_view.consume", scratch)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// One color attachment for the batch. Preserve the phase of the 2x2
     /// sample location grid when translating each job into the scratch image.
@@ -1250,17 +1296,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             extent, mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::from_raw(pattern.0),
             tiling: vk::ImageTiling::OPTIMAL, usage: UINT_USAGE, initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
         };
-        let (image, _) = self.make_image(&spec, None, &None)?;
+        let image = self.make_image(&spec, None, &None);
+        let diagnostics = &self.contents.ledger.diagnostics;
+        let image = w::with_image_evaluation(diagnostics, SEAL_SCRATCH, SEAL_SCRATCH.prerequisite,
+            |evaluation| take_uint_image(evaluation, image),
+            || take_uint_image(&mut Evaluation::<SealOff>::off(), image))?;
         let c = ctx();
         let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
-        let view = self.depth_bindings.depth_moves.check_scratch_budget(bytes).and_then(|()| {
-            let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
-            let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
-                .format(UINT_FORMAT).subresource_range(sr);
+        let moves = &self.depth_bindings.depth_moves;
+        let create_view = |vi: vk::ImageViewCreateInfo<'_>| {
+            #[cfg(test)]
+            if let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::DepthScratchView) {
+                vk_lost("vkCreateImageView")(error);
+                return Err(PIPELINE);
+            }
             unsafe { c.device.create_image_view(&vi, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|_| PIPELINE)
-        });
-        match view {
-            Ok(view) => Ok(Some(UintScratch { image, bytes, view, extent })),
+        };
+        let scratch = w::with_image_evaluation(diagnostics, SEAL_SCRATCH, SEAL_SCRATCH.prerequisite,
+            |evaluation| take_uint_view(evaluation, moves, image, bytes, extent, create_view),
+            || take_uint_view(&mut Evaluation::<SealOff>::off(), moves, image, bytes, extent, create_view));
+        match scratch {
+            Ok(scratch) => Ok(Some(scratch)),
             Err(why) => {
                 unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
                 self.active.placer.release_on(c, image);
@@ -1287,10 +1343,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn finish_msaa_restore(&mut self, cpu: Result<(), &'static str>, clear: Result<(), &'static str>, region: impl FnOnce() -> ImageRegion) -> Result<(), &'static str> {
-        self.contents.ledger.diagnostics.what_if(|v| {
-            v.result(w::DEPTH_RESTORE_BATCH, 0, &cpu, None);
-            v.result(w::DEPTH_RESTORE_BATCH, 2, &clear, None);
-        });
         self.contents.ledger.diagnostics.record(|out| {
             if cpu.is_err() || clear.is_err() {
                 let region = region();
@@ -1585,7 +1637,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else { Ok(()) };
                 if !device_sources.is_empty() {
                     let result = self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes);
-                    self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 1, &result, Some(device_bytes)));
                     self.observe_image_result(ImageStage::DepthRestoreDevice, &result, || Some(depth_batch_region(p, e)));
                     match result {
                         Ok(layers) => written.extend(layers),
@@ -1822,7 +1873,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let scratch = self.uint_scratch(cache, pattern, &planned);
         self.contents.ledger.diagnostics.what_if(|v| {
             if let Err(why) = &scratch {
-                v.check(wi::UINT_SCRATCH, 0, Outcome::Exact(false), Some(base), Some(*why));
                 device_attempt(v, wi::RECORD_HELD_SAMPLES, None, Some(base), Some(*why));
             }
         });

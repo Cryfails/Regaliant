@@ -13,6 +13,7 @@ impl CreateProof {
 use super::*;
 use super::super::issue::allwhy::what_if::wifdraw::{DrawRule, Visit};
 use super::predicate::ImagePredicate;
+use super::upload::{first_depth_for_fill, first_upload_for_fill, upload_layers_for_fill, INITIAL_MSAA_LAYER, INITIAL_VALUE};
 
 pub(super) const TARGET_EXTENT: DrawRule = DrawRule::new(
     "draw.target.creation_extent_offer", name::IMAGE_OVER_LIMIT,
@@ -524,6 +525,39 @@ const D32_RANGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     owner: "images/create.rs::fill", check: "image.create.d32_device_range",
     part: "0", prerequisite: "device-written D32 fallback", ..w::HOST_STAGING_ROW
 };
+
+// Vulkan Copying Data Between Buffers and Images uses texel blocks of
+// the specified aspect. Color copy consumes the packed bytes as they
+// stand. A depth/stencil image's first regions supply only the depth
+// aspect; its stencil regions are a separate copy interpretation.
+#[inline(always)]
+fn decide_initial_copy_aspect<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    depth: bool, aspect: vk::ImageAspectFlags,
+) -> vk::ImageAspectFlags {
+    if depth {
+        return rdna::decide!(P, evaluation, "image.fill.copy_aspect.depth", vk::ImageAspectFlags::DEPTH);
+    }
+    rdna::decide!(P, evaluation, "image.fill.copy_aspect.created", aspect)
+}
+
+#[inline(always)]
+fn take_initial_copy_aspect<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    depth: bool, aspect: vk::ImageAspectFlags,
+) -> vk::ImageAspectFlags {
+    let aspect = decide_initial_copy_aspect(evaluation, depth, aspect);
+    rdna::consume_decision!(P, evaluation, "image.fill.copy_aspect.consume", aspect)
+}
+
+#[inline(always)]
+fn initial_copy_aspect<D: ImageDiagnostics>(diag: &D, depth: bool, aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
+    if D::WHAT_IF && (depth || aspect == vk::ImageAspectFlags::COLOR) {
+        w::with_image_evaluation(diag, INITIAL_VALUE, INITIAL_VALUE.prerequisite,
+            |evaluation| take_initial_copy_aspect(evaluation, depth, aspect),
+            || take_initial_copy_aspect(&mut Evaluation::<SealOff>::off(), depth, aspect))
+    } else {
+        take_initial_copy_aspect(&mut Evaluation::<SealOff>::off(), depth, aspect)
+    }
+}
 
 #[inline(always)]
 fn decide_device_depth_range<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, unrestricted: bool) -> bool {
@@ -1497,7 +1531,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    v.check(w::FILL_ROUTE, 2, Outcome::Exact(false), Some(p.base), Some(hole::READ_BEFORE_WRITE));
+                    v.check(w::FILL_ROUTE, 2, Outcome::Unresolved("replay_writer_output_provenance_unrecorded"), Some(p.base), Some(hole::READ_BEFORE_WRITE));
                     v.check(w::FILL_BYTES, 0, Outcome::Unresolved("current_image_writer_bytes"), Some(p.base), None);
                 });
                 // Every byte a recorded command wrote here a skipped command wrote after it: nothing the arena holds is the contents.
@@ -1505,41 +1539,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (None, Ok(layout)) => {
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    for part in 0..3 { v.check(w::FILL_ROUTE, part, Outcome::Exact(true), Some(p.base), None); }
+                    for part in 0..2 { v.check(w::FILL_ROUTE, part, Outcome::Exact(true), Some(p.base), None); }
+                    v.check(w::FILL_ROUTE, 2, Outcome::Unresolved("replay_writer_output_provenance_unrecorded"), Some(p.base), None);
                 });
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
                 (done, uploaded) = if depth {
-                    first_depth_upload(p, layout, io.arena, mask, &mut saved_depth, depth_priority, caps, &mut names, &mut staging, &mut regions)?
+                    first_depth_for_fill(&self.contents.ledger.diagnostics, p, layout, io.arena, mask, &mut saved_depth, depth_priority, caps, &mut names, &mut staging, &mut regions)?
                 } else {
-                    first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions)
+                    first_upload_for_fill(&self.contents.ledger.diagnostics, p, layout, io.arena, mask, &mut names, &mut staging, &mut regions)
                 };
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    let sources = regions.iter().map(|r| r.layer).collect::<BTreeSet<_>>();
-                    let format = format_table::color(p.format).map(|f| w::Domain::CopyBits { bytes_per_block: f.block.bytes as u8 });
-                    let depth_domain = match depth_aspect_texel(p.format) {
-                        Some(2) => Some(w::Domain::CopyBits { bytes_per_block: 2 }),
-                        Some(4) if caps.depth_range_unrestricted => Some(w::Domain::CopyBits { bytes_per_block: 4 }),
-                        Some(4) => Some(w::Domain::FloatDepth { signed_zero: true, denorm: true }),
-                        _ => None,
-                    };
-                    let domain = if depth { depth_domain } else { format };
-                    for layer in p.skip_layers..p.layers {
-                        let outcome = if mask.is_some_and(|m| !m.layer_any(layer, 0, p.levels.saturating_sub(1))) {
-                            Outcome::NotApplicable("nonresident_layer")
-                        } else if sources.contains(&layer) {
-                            Outcome::Exact(true)
-                        } else {
-                            Outcome::Unresolved("saved_or_current_image_bytes")
-                        };
-                        v.check(w::FILL_BYTES, 0, outcome, Some(u64::from(layer)), None);
-                        if matches!(outcome, Outcome::Unresolved(_)) {
-                            let value = domain.map_or(Outcome::Unresolved("guest_texel_format"), Outcome::ImageDomain);
-                            let reason = matches!(domain, Some(w::Domain::FloatDepth { .. })).then_some(IMAGE_REFILL_DEPTH_RANGE);
-                            v.check(w::FILL_VALUE, 0, value, Some(u64::from(layer)), reason);
-                        }
-                    }
-                });
                 // The zero bytes the upload read under a span the save names non-resident are the device's value for a non-resident region
                 // (Vulkan, `residencyNonResidentStrict`; owner G391): the layers that hold them are marked (`Layer::DeviceValue`), no hole is named for them,
                 // and a later read that meets one is counted `prt_nonresident_device_value`. Texels taken from the old core's saved image are the save's,
@@ -1754,7 +1763,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let (buffer, memory, ptr) = staged?;
             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
             self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
-            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copy_aspect = initial_copy_aspect(&self.contents.ledger.diagnostics, depth, aspect);
             let copies: Vec<vk::BufferImageCopy> = regions
                 .iter()
                 .map(|r| (r, copy_aspect))
@@ -1864,7 +1873,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 match msaa_source_layout(&self.contents.ledger.diagnostics, p, layout, m.offer.contents) {
                     Ok(ms) => {
                         self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(true), Some(p.base), None));
-                        done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
+                        done = upload_layers_for_fill(&self.contents.ledger.diagnostics, INITIAL_MSAA_LAYER,
+                            p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
                         // The zero bytes read under a span the save names non-resident are the device's value for a non-resident region (as `fill`'s).
                         device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
                         // Memory the GPU wrote as a buffer: put in the fragment planes on the device (`gpudetile`, one dispatch per sample plane).
@@ -1899,13 +1909,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        self.contents.ledger.diagnostics.what_if(|v| {
-            for layer in p.skip_layers..p.layers {
-                let outcome = if done.contains(&layer) { Outcome::Exact(true) }
-                    else { Outcome::Unresolved("multisample_colour_source_or_layout") };
-                v.check(w::FILL_BYTES, 1, outcome, Some(u64::from(layer)), None);
-            }
-        });
         let whole = done.len() as u32 == p.layers;
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);

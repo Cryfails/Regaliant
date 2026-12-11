@@ -829,20 +829,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         match which {
             DsPlane::Depth if self.facts(base).is_some_and(|f| reads_depth_plane(&f, s)) => {
                 let check = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write));
-                visit(3, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
                 if let Err(why) = check {
                     evidence.failure(why);
                 }
             }
             DsPlane::Stencil => match e.check_texture_plane(which, s, write) {
                 Err(why) => {
-                    visit(4, Outcome::Exact(false), Some(why));
                     visit(5, Outcome::Unresolved("proved_stencil_plane_view"), None);
                     evidence.failure(why);
                     evidence.unevaluated("texture_stencil_read:proved_plane_view");
                 }
                 Ok(()) => {
-                    visit(4, Outcome::Exact(true), None);
                     let check = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers));
                     visit(5, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
                     if let Err(why) = check {
@@ -1335,7 +1332,10 @@ impl Entry {
     fn decide_texture_range<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
         plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool,
     ) -> Result<GuestRange, &'static str> {
-        let p = self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers))?;
+        let p = match self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers)) {
+            Ok(plane) => plane,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.held", Err(why)),
+        };
         let allowed = match plane {
             DsPlane::Depth => matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::D2Msaa | Dim::D2MsaaArray)
                 || (self.made == Made::Texture && matches!(s.dim, Dim::Cube | Dim::CubeArray)),
@@ -1344,14 +1344,17 @@ impl Entry {
         };
         let compressed_view = tsharp::guest_compression_enabled(&s.t.raw);
         if plane == DsPlane::Stencil && p.is_plain() && compressed_view {
-            return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
+            return rdna::decide!(P, evaluation, "image.depth.texture_range.plain_stencil", Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
         }
         if !allowed || (plane == DsPlane::Depth && !vkformat::depth_family(s.format).contains(&self.format)) {
             return rdna::decide!(P, evaluation, "image.depth.texture_range.alias", Err(name::SURFACE_ALIAS));
         }
         // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD3/4: SW_MODE addresses memory,
         // and DST_SEL independently maps the components of an accessible texel.
-        let layout = s.layout.as_ref().map_err(|r| r.name())?;
+        let layout = match &s.layout {
+            Ok(layout) => layout,
+            Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.layout", Err(why.name())),
+        };
         let mut ask = PlaneLayout::from_native(s.t.base, s.desc, layout, s.samples);
         match (p.htile, compressed_view) {
             (None, false) => {}
@@ -1366,14 +1369,17 @@ impl Entry {
                 let base = (u64::from(words[6] >> 24) << 8) | (u64::from(words[7]) << 16);
                 let pipe_aligned = words[6] & (1 << 19) != 0;
                 if (base, pipe_aligned) != (meta.base, meta.pipe_aligned) || p.samples != 1 || words[6] & (1 << 20) != 0 {
-                    return Err(plane.storage_error());
+                    return rdna::decide!(P, evaluation, "image.depth.texture_range.metadata", Err(plane.storage_error()));
                 }
                 ask.htile = Some(meta);
             }
-            _ => return Err(plane.storage_error()),
+            _ => return rdna::decide!(P, evaluation, "image.depth.texture_range.storage", Err(plane.storage_error())),
         }
         let candidate = if !native_only && plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
-            self.depth_layout.ok_or(plane.layout_error())?.resized(ask.layers)?.depth
+            match self.depth_layout.ok_or(plane.layout_error()).and_then(|layout| layout.resized(ask.layers)) {
+                Ok(layout) => layout.depth,
+                Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.growth", Err(why)),
+            }
         } else {
             p
         };

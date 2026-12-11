@@ -661,6 +661,55 @@ fn held_layout(batch: &mut WitnessBatch) {
             Err(which.layout_error())
         );
     }
+    let plain_stencil = texture_spec(&texture_words(stencil, size, 5, 24, DCC_ENABLE)).unwrap();
+    assert_eq!(
+        e.take_texture_range(&mut premise(batch, TEXTURE_STENCIL, "plain_stencil_compression"),
+            DsPlane::Stencil, &plain_stencil, false, false),
+        Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE)
+    );
+    let (tiled_target, tiled_layout) = tiled_db_layout(target, layout, true);
+    let tiled = depth_entry(tiled_target, tiled_layout);
+    let mut missing_layout = depth_entry(target, layout);
+    missing_layout.depth_layout = None;
+    for (plane, base, format, row, kind) in [
+        (DsPlane::Depth, depth, 22, TEXTURE_DEPTH, InputKind::Varied),
+        (DsPlane::Stencil, stencil, 5, TEXTURE_STENCIL, InputKind::Premise),
+    ] {
+        let plain = texture_spec(&texture_words(base, size, format, 24, 0)).unwrap();
+        let mut refused_layout = plain.clone();
+        refused_layout.layout = Err(Refusal::SwizzleModeNotOnChip);
+        let wrong_meta = texture_spec(&texture_words(base, size, format, 24, DCC_ENABLE)).unwrap();
+        for (entry, spec, class, reason) in [
+            (&missing_layout, &plain, "missing_held_plane", plane.layout_error()),
+            (e, &refused_layout, "refused_guest_layout", "swizzle_mode_not_on_chip"),
+            (&tiled, &plain, "missing_metadata_storage", plane.storage_error()),
+            (&tiled, &wrong_meta, "mismatched_metadata_descriptor", plane.storage_error()),
+        ] {
+            assert_eq!(
+                entry.take_texture_range(&mut evaluation(batch, row, class, kind), plane, spec, false, false),
+                Err(reason)
+            );
+        }
+    }
+    // Two valid adjacent planes overlap if the texture asks to grow depth.
+    let depth_span = layout.depth.range();
+    let grow = TargetSpec { stencil_base: depth_span.base + depth_span.len, ..target };
+    let stencil_span = GuestRange { base: grow.stencil_base, ..layout.stencil.unwrap().range() };
+    let grow_layout = DepthLayout::for_target(&grow, None, Some(stencil_span)).unwrap();
+    let growing = depth_entry(grow, grow_layout);
+    let mut words = texture_words(depth, size, 22, 24, 0);
+    words[3] = (words[3] & !(15 << 28)) | (13 << 28);
+    // RDNA2 ISA Table 45, DEPTH: last slice of this 2D array.
+    words[4] = target.layers + 2;
+    let grow_spec = texture_spec(&words).unwrap();
+    assert!(grow_spec.desc.slices > target.layers);
+    assert_eq!(grow_layout.resized(grow_spec.desc.slices).err(), Some(name::TARGET_STENCIL_LAYOUT_CHANGED));
+    assert_eq!(
+        growing.take_texture_range(&mut varied(batch, TEXTURE_DEPTH, "growth_overlaps_stencil"),
+            DsPlane::Depth, &grow_spec, false, false),
+        Err(name::TARGET_STENCIL_LAYOUT_CHANGED)
+    );
+
     let compression = texture_words(stencil, size, 5, 24, DCC_ENABLE);
     assert!(depth_layout::take_stencil_conflict(
         &mut varied(batch, TEXTURE_COMPRESSION, "plain_compressed"),
@@ -1061,7 +1110,8 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
         rec.settle().unwrap();
     }
 
-    let mut batches = vec![single_sample_recording()];
+    let mut batches = vec![single_sample_recording(), uint_scratch_creation(batch)];
+    batch_upload_sources(&mut batches);
     let queue_flags = c.queue_family_properties[c.queue_family as usize].queue_flags;
     let counts = msaaimg::sample_counts(
         vk::Format::D32_SFLOAT_S8_UINT,
@@ -1084,6 +1134,7 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
     let Some(Ok(pipes)) = PIPELINES.get() else {
         return batches;
     };
+    integer_copy_recording(batch, pipes);
     if !gpudetile::available() {
         return batches;
     }
@@ -1113,7 +1164,7 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
             .diagnostics
             .what_if(|visits| visits.staging_fixture_for(&[
                 w::DEVICE_STAGE_ROW, w::DEPTH_DETILE_ROW, SEAL_BATCH, SEAL_STAGE,
-                SEAL_DEVICE_RECORD, SEAL_HELD_RECORD,
+                SEAL_DEVICE_RECORD, SEAL_HELD_RECORD, sparse::depth_remap::MAP_CLEAR,
             ]));
         images.depth_bindings.depth_pattern = Some((pattern, false));
         let mut io = Io {
@@ -1153,6 +1204,15 @@ fn device_restore(batch: &mut WitnessBatch) -> Vec<WitnessBatch> {
             }
             batch_order(batch, e, job, restored, expect);
             let draws = [draws_with(e, base, job, pipes, Some(&bytes), |_, _| {}).unwrap()];
+            let diag = &images.contents.ledger.diagnostics;
+            let e = images.active.surfaces.get_mut(&base).unwrap();
+            msaa_clear_recording(diag, &mut rec, e, base, job, pattern);
+            let addr = images.msaa_stage(&bytes).unwrap();
+            let e = &images.active.surfaces[&base];
+            assert_eq!(take_record(&mut premise(batch, SEAL_BATCH, "native_input"),
+                &mut NoteRecorder::default(), e, pipes, pattern, addr, &draws, None), Err(GRAPHICS_QUEUE));
+            assert_eq!(take_record(&mut premise(batch, SEAL_BATCH, "native_input"),
+                &mut rec, e, pipes, pattern, addr, &draws, None), Ok(()));
             assert_eq!(
                 take_record(
                     &mut premise(batch, SEAL_HELD_RECORD, "native_input"),
@@ -1448,6 +1508,204 @@ fn uint_scratch_domains(batch: &mut WitnessBatch) {
     }
 }
 
+/// The graphics work uses the real recorder. A missing transfer command buffer
+/// reaches either of the integer-copy failure exits without submitting a copy.
+struct NoTransferRecorder<'a>(&'a mut crate::gpu::native_frame::issue::barrier::VkRecorder);
+
+impl Recorder for NoTransferRecorder<'_> {
+    fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::null() }
+
+    fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer { self.0.graphics_utility_cmd() }
+
+    fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, usage: Use) {
+        self.0.image_use(image, aspect, usage);
+    }
+
+    fn buffer_use(&mut self, buffer: BufRef, usage: Use) { self.0.buffer_use(buffer, usage); }
+
+    fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
+        self.0.cp_write(dst, words)
+    }
+
+    fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> {
+        self.0.cp_copy(src, dst)
+    }
+
+    fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
+        self.0.cp_fill(dst, value)
+    }
+
+    fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
+        self.0.read_back(src, out)
+    }
+}
+
+fn integer_copy_recording(batch: &mut WitnessBatch, pipes: &Pipelines) {
+    let counts = msaaimg::sample_counts(
+        vk::Format::D16_UNORM,
+        msaaimg::usage_ms(true, false, false),
+        vk::ImageCreateFlags::empty(),
+    ) & pipes.uint_limits.sample_counts;
+    let Some(samples) = [4u32, 2, 8].into_iter().find(|&n| counts.contains(vk::SampleCountFlags::from_raw(n))) else {
+        return;
+    };
+    let regs = db::target_regs(samples.trailing_zeros(), 1, false, 24);
+    let target = depth_target_spec(&regs).unwrap();
+    let layout = db::proof(&target, &regs);
+    let pattern = msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap();
+    let base = target.base;
+    let arena = OneRun {
+        base,
+        bytes: vec![0; layout.depth.range().len as usize],
+        save_holes: Vec::new(),
+    };
+    let mut rec = recorder();
+    let mut holes = HoleList::default();
+    let mut images = NativeImages::<NoDiag>::with_diagnostics();
+    images.depth_bindings.depth_pattern = Some((pattern, false));
+    images.create(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, db::plan(target, layout)).unwrap();
+    let data = [1, 0].repeat(8 * samples as usize);
+    let addr = images.msaa_stage(&data).unwrap();
+    for mask in [Some(1), None] {
+        let job = Samples { rect: rect(2, 2), mask, ..sample_job() };
+        let e = images.active.surfaces.get_mut(&base).unwrap();
+        let draw = draws_with(e, base, job, pipes, Some(&data), |_, _| {}).unwrap();
+        assert_eq!(draw.output, Output::Uint16);
+        let draws = [draw];
+        let scratch = images.uint_scratch(pipes, pattern, &draws).unwrap().unwrap();
+        let e = &images.active.surfaces[&base];
+        // Restore from a saved frame or device source always has a full
+        // sample mask. Only a held sparse restore can fail the initial copy.
+        let rows: &[_] = if mask.is_some() { &[SEAL_HELD_RECORD] }
+            else { &[SEAL_HELD_RECORD, SEAL_DEVICE_RECORD, SEAL_BATCH] };
+        for &row in rows {
+            assert_eq!(
+                take_record(&mut premise(batch, row, "native_input"),
+                    &mut NoTransferRecorder(&mut rec), e, pipes, pattern, addr, &draws, Some(&scratch)),
+                Err(GRAPHICS_QUEUE),
+            );
+        }
+        rec.settle().unwrap();
+        scratch.free(&images.active.placer);
+    }
+}
+
+fn batch_upload_sources(batches: &mut Vec<WitnessBatch>) {
+    let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    images.contents.ledger.diagnostics.what_if(|visits| visits.staging_fixture_for(&[SEAL_BATCH]));
+    let bytes = [0u8; 16];
+    let fail = Call::HostBuffer(vk::BufferUsageFlags::STORAGE_BUFFER);
+    assert_eq!(with_failures(&[fail], || images.msaa_stage_with(&bytes, Some(SEAL_BATCH))), Err(name::IMAGE_UPLOAD));
+    assert!(images.msaa_stage_with(&bytes, Some(SEAL_BATCH)).is_ok());
+    images.contents.ledger.diagnostics.what_if(|visits| batches.push(visits.take_sealed()));
+}
+
+fn uint_scratch_creation(batch: &mut WitnessBatch) -> WitnessBatch {
+    let device = ctx();
+    let counts = msaaimg::sample_counts(UINT_FORMAT, UINT_USAGE, vk::ImageCreateFlags::empty());
+    let Some(samples) = [4u32, 2, 8].into_iter().find(|&n| counts.contains(vk::SampleCountFlags::from_raw(n))) else {
+        return WitnessBatch::default();
+    };
+    let pattern = msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap();
+    let extent = vk::Extent3D { width: 2, height: 2, depth: 1 };
+    let mut pipes = cache();
+    pipes.uint_limits.max_extent = extent;
+    let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    let draws = [Draws {
+        job: Samples { rect: rect(2, 2), ..sample_job() },
+        view: vk::ImageView::null(),
+        output: Output::Uint16,
+        pipes: Vec::new(),
+    }];
+
+    for (class, failure, why) in [
+        ("created_image", None, None),
+        ("failed_image", Some(Call::CreateImage), Some(name::IMAGE_CREATE)),
+        ("created_view", None, None),
+        ("failed_view", Some(Call::DepthScratchView), Some(PIPELINE)),
+    ] {
+        images.contents.ledger.diagnostics.what_if(|visits| {
+            visits.fiximga_fixture(Input {
+                row: SEAL_SCRATCH, scenario: "image_fixture", class,
+                occurrence: Occurrence { command: 0, version: 0, generation: 0 },
+                run: Run::Fixture,
+                provenance: Provenance::Premise {
+                    missing: "legal integer scratch plan and the named Vulkan API result",
+                    preserved: "the actual allocation, ownership and cleanup",
+                },
+                device_offer: 0, specialization: "depth and stencil restoration",
+            });
+        });
+        let scratch = with_failures(failure.as_slice(), || images.uint_scratch(&pipes, pattern, &draws));
+        match (scratch, why) {
+            (Ok(Some(scratch)), None) => {
+                assert_eq!(scratch.extent, extent);
+                unsafe {
+                    device.device.destroy_image_view(scratch.view, None);
+                    bindless::destroy_owned_image(&device.device, scratch.image);
+                }
+                assert!(images.active.placer.release_on(device, scratch.image));
+            }
+            (Err(actual), Some(expected)) => assert_eq!(actual, expected),
+            _ => panic!("wrong scratch result for {class}"),
+        }
+    }
+    let budget = take_uint_view(
+        &mut premise(batch, SEAL_SCRATCH, "actual_allocation_over_budget"),
+        &images.depth_bindings.depth_moves, vk::Image::null(), u64::MAX, extent,
+        |_| unreachable!("over-budget storage cannot create a view"),
+    );
+    assert!(budget.is_err());
+    assert!(matches!(images.uint_scratch(&pipes, pattern, &[]), Ok(None)));
+
+    let mut evidence = WitnessBatch::default();
+    images.contents.ledger.diagnostics.what_if(|visits| evidence = visits.take_sealed());
+    evidence
+}
+
+fn msaa_clear_recording(diag: &WithImageWhatIf<NoDiag>,
+    rec: &mut crate::gpu::native_frame::issue::barrier::VkRecorder,
+    e: &mut Entry, base: u64, job: Samples, pattern: Held,
+) {
+    use sparse::depth_remap::MAP_CLEAR;
+    let clear = ClearRegion {
+        region: Rectangle { plane: job.plane, layer: job.layer, level: 0, rect: job.rect },
+        value: 0.5f32.to_bits(),
+    };
+    // Private recorder history for the rejected pattern. No commands use
+    // that history, and the successful case uses the image's actual pattern.
+    let mut different = recorder();
+    let mut prior = pattern;
+    prior.2.swap(0, 1);
+    let range = subresource(job.layer);
+    different.depth_image_created(e.image, range, true, Some(prior));
+    different.depth_image_rendered(e.image, range, prior, vk::ImageAspectFlags::DEPTH);
+    for row in [MAP_CLEAR, SEAL_BATCH] {
+        assert_eq!(record_clear_regions_with(diag, row, &mut different, e, base, &[clear], Some(pattern)),
+            Err(crate::gpu::native_frame::issue::barrier::PATTERN_CHANGE));
+    }
+    for (recorder, value, result) in [
+        (&mut TransferRecorder as &mut dyn Recorder, clear.value, Err(GRAPHICS_QUEUE)),
+        (&mut NoteRecorder::default(), f32::INFINITY.to_bits(), Err(IMAGE_REFILL_DEPTH_RANGE)),
+        (&mut NoteRecorder::default(), clear.value, Err(GRAPHICS_QUEUE)),
+        (rec, clear.value, Ok(())),
+    ] {
+        let job = ClearRegion { value, ..clear };
+        assert_eq!(record_clear_regions_with(diag, SEAL_BATCH, recorder, e, base, &[job], Some(pattern)), result);
+    }
+    let key = ViewKey {
+        ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+        comps: [0; 4], levels: (0, 1), layers: (job.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+    };
+    let cached = e.views.remove(&key);
+    assert_eq!(with_failures(&[Call::DepthAttachmentView], ||
+        record_clear_regions_with(diag, SEAL_BATCH, &mut NoteRecorder::default(), e, base, &[clear], Some(pattern))),
+        Err(name::IMAGE_CREATE));
+    if let Some(view) = cached {
+        e.views.insert(key, view);
+    }
+}
+
 fn single_sample_recording() -> WitnessBatch {
     use sparse::depth_remap::{MAP_CLEAR, MAP_COPY_RECORD, SINGLE_BATCH};
     let regs = db::target_regs(0, 3, true, 24);
@@ -1523,7 +1781,22 @@ fn single_sample_recording() -> WitnessBatch {
         value: 0.5f32.to_bits(),
     };
     let diag = &images.contents.ledger.diagnostics;
-    for row in [MAP_CLEAR, SINGLE_BATCH, SEAL_BATCH] {
+    // Use the single-sample remap's real input: there is no sample pattern.
+    for row in [MAP_CLEAR, SINGLE_BATCH] {
+        // The production view cache must miss for an actual vkCreateImageView failure.
+        let key = ViewKey {
+            ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+            comps: [0; 4], levels: (clear.region.level, 1), layers: (clear.region.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+        };
+        let cached = e.views.remove(&key);
+        assert_eq!(
+            with_failures(&[Call::DepthAttachmentView], ||
+                record_clear_regions_with(diag, row, &mut no_cmd, e, base, &[clear], None)),
+            Err(name::IMAGE_CREATE)
+        );
+        if let Some(view) = cached {
+            e.views.insert(key, view);
+        }
         assert_eq!(
             record_clear_regions_with(diag, row, &mut TransferRecorder, e, base, &[clear], None),
             Err(GRAPHICS_QUEUE)

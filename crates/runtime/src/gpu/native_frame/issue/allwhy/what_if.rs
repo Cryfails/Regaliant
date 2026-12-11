@@ -464,6 +464,25 @@ struct Snapshot {
 }
 
 impl Scope {
+    pub(in crate::gpu::native_frame) fn draw_recording_failure(
+        &mut self, row: rdna::seal::RowKey<'static>, api: &'static str, recording: u64, offer: u64,
+    ) -> Option<rdna::seal::Evaluation<'_, On>> {
+        use rdna::seal::{Evaluation, Input, Occurrence, Provenance};
+        let run = self.sealed_run?;
+        Some(Evaluation::begin(&mut self.sealed, || Input {
+            row,
+            scenario: "failed_replay_recording",
+            class: api,
+            // This identifies a recorder batch. There is no guest command or
+            // shader-program identity in either Vulkan result.
+            occurrence: Occurrence { command: 0, version: recording, generation: 0 },
+            run,
+            provenance: Provenance::Device { offer, observation: api },
+            device_offer: offer,
+            specialization: "replay_recorder_batch",
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn seal_fixture() -> Self {
         Self { sealed_run: Some(rdna::seal::Run::Fixture), ..Self::default() }

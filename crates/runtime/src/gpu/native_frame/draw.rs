@@ -6337,22 +6337,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
-        if !distinct_resolve_images::<OBSERVE>(src.image, dst.image, shadow.as_deref_mut()) {
+        let source_layers = (pair.source.slices.0, 1);
+        let read = color_pass::Read { surface: src, layers: source_layers, samples: pair.samples };
+        let Some(source) = distinct_resolve_source::<OBSERVE>(read, dst, shadow.as_deref_mut()) else {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::NotApplicable("resolve_images_alias"), None);
             }
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
-        }
-        let source_layers = (pair.source.slices.0, 1);
-        let reads = [Some(color_pass::Read { surface: src, layers: source_layers, samples: pair.samples })];
-        let plan = resolve_source_load::<OBSERVE>(cx, &mut self.named, &reads, clear.map(|c| c.bits()),
+        };
+        let plan = resolve_source_load::<OBSERVE>(cx, &mut self.named, source, clear.map(|c| c.bits()),
             area, evidence, shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
             if plan.is_err() {
                 survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
             }
         }
-        let plan = adopt_resolve_source_load::<OBSERVE>(plan, shadow.as_deref_mut())?;
+        let plan = plan?;
         let used = resolve_image_uses::<OBSERVE>(cx.io.rec, [
             ImageUse::color(src.image, source_layers),
             ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
@@ -6373,7 +6373,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let clears = clear.as_slice();
         if OBSERVE && let Some(visit) = &mut shadow { cx.images.what_if_clear_claims(clears, None, visit); }
         let load = plan.colors[0].expect("fixed resolve source is bound").1;
-        let loads = [reads[0].filter(|_| load == ColorLoad::Load)];
+        let loads = [(load == ColorLoad::Load).then_some(read)];
         let views = PassViews {
             area,
             layers: 1,
@@ -8739,7 +8739,7 @@ fn resolve_image_identity<P: rdna::seal::EvaluationPolicy>(
     // Native target binding matches it as part of the image family. Decode
     // requires a multisampled source and a single-sampled destination.
     if source == destination {
-        false
+        rdna::decide!(P, evaluation, "draw.resolve.distinct_images.alias", false)
     } else {
         rdna::decide!(P, evaluation, "draw.resolve.distinct_images.distinct", true)
     }
@@ -8980,11 +8980,26 @@ const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     part: "occurrence", prerequisite: "distinct bound source and destination",
 };
 
+#[derive(Clone, Copy)]
+struct DistinctResolveSource(color_pass::Read);
+
+#[inline]
+fn distinct_resolve_source<const REPORT: bool>(
+    source: color_pass::Read, destination: Surface, visit: Option<&mut DrawVisit<'_>>,
+) -> Option<DistinctResolveSource> {
+    distinct_resolve_images::<REPORT>(source.surface.image, destination.image, visit)
+        .then_some(DistinctResolveSource(source))
+}
+
 fn resolve_source_load<const REPORT: bool>(
-    cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<color_pass::Read>],
+    cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, source: DistinctResolveSource,
     clear: Option<[u32; 4]>, area: super::images::CoverRect, evidence: Option<&mut allwhy::Evidence>, mut visit: Option<&mut DrawVisit<'_>>,
 ) -> Result<color_pass::Plan, &'static str> {
-    let plan = color_pass::Plan::open::<REPORT>(cx, named, reads, &[clear], area, area, evidence, visit.as_deref_mut());
+    let run_all = REPORT && cx.unrun.run_all();
+    let plan = color_pass::Plan::open_with_load_check::<REPORT>(
+        cx, named, &[Some(source.0)], &[clear], area, area, evidence, visit.as_deref_mut(),
+        |clear, unknown, holes, slot, base, visit| resolve_load_check::<REPORT>(run_all, clear, unknown, holes, slot, base, visit),
+    );
     if REPORT && let Some(visit) = visit {
         if plan.as_ref().is_ok_and(|plan| plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic)) {
             visit.named(survey::RESOLVE_SOURCE_LOAD, 0, allwhy::what_if::Outcome::DrawTainted {
@@ -8998,48 +9013,95 @@ fn resolve_source_load<const REPORT: bool>(
 }
 
 #[inline]
-fn admitted_resolve_source_plan<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Result<color_pass::Plan, &'static str>,
-) -> Result<color_pass::Plan, &'static str> {
-    // VkAttachmentLoadOp: for LOAD, "the previous contents of the image
-    // within the render area will be preserved". A refused plan cannot record.
-    match plan {
-        Ok(plan) => rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.accepted", Ok(plan)),
-        Err(reason) => Err(reason),
-    }
-}
-
-#[inline]
-fn consume_resolve_source_plan<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Result<color_pass::Plan, &'static str>,
-) -> Result<color_pass::Plan, &'static str> {
-    let plan = admitted_resolve_source_plan(evaluation, plan);
-    rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", plan)
-}
-
-#[inline]
-fn adopt_resolve_source_load<const REPORT: bool>(
-    plan: Result<color_pass::Plan, &'static str>, visit: Option<&mut DrawVisit<'_>>,
-) -> Result<color_pass::Plan, &'static str> {
+fn resolve_load_check<const REPORT: bool>(
+    run_all: bool, clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64,
+    mut visit: Option<&mut DrawVisit<'_>>,
+) -> bool {
     use rdna::seal::Provenance;
-    // Only resolve_cb calls this, after both native views bind and its alias
-    // guard admits their distinct images. A diagnostic source keeps both views
-    // and the decoded area, but supplies a clear for the unproved source LOAD.
-    if REPORT && let Some(visit) = visit && let Ok(candidate) = &plan {
-        let (scenario, class, provenance) = match candidate.colors[0].expect("fixed resolve source is bound").1 {
-            ColorLoad::Diagnostic => ("diagnostic_source_contents", "diagnostic_clear", Provenance::Premise {
-                missing: "source contents for strict LOAD, replaced by the replay diagnostic clear",
+    let diagnostic = if REPORT && run_all && let Some(visit) = visit.as_deref_mut() {
+        // DistinctResolveSource admitted this slot. Classify the clear job and
+        // incoming coverage facts before the shared load predicate reads them.
+        let (scenario, class, provenance) = match (clear, unknown, holes) {
+            (true, _, _) => ("run_all_bound_views", "game_clear",
+                Provenance::Exact { facts: "distinct bound images and an ordered source clear job" }),
+            (false, false, []) => ("run_all_bound_views", "load",
+                Provenance::Exact { facts: "distinct bound images and proved current LOAD coverage" }),
+            (false, _, _) => ("diagnostic_source_contents", "diagnostic_clear", Provenance::Premise {
+                missing: "proved source contents for LOAD; replay permits a diagnostic clear",
                 preserved: "distinct bound source and destination, decoded render area and layer",
-            }),
-            ColorLoad::Load | ColorLoad::Clear(_) => ("run_all_bound_views", "source_plan", Provenance::Exact {
-                facts: "distinct bound source and destination and native source LOAD or clear",
             }),
         };
         if let Some(mut evaluation) = visit.evaluation(RESOLVE_LOAD_ROW, scenario, class, provenance, 0, "fixed_color_resolve") {
-            return consume_resolve_source_plan(&mut evaluation, plan);
+            color_pass::adopt_resolve_load(&mut evaluation, clear, unknown, holes)
+        } else {
+            color_pass::adopt_resolve_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)
+        }
+    } else {
+        color_pass::adopt_resolve_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)
+    };
+    if REPORT && let Some(visit) = visit {
+        color_pass::report_diagnostic_load(visit, slot, base, diagnostic);
+    }
+    diagnostic
+}
+
+pub(super) const RESOLVE_END_RECORDING_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.unreached_environment",
+    part: "device recording result", prerequisite: "vkEndCommandBuffer reports failure for the replay recording",
+};
+
+pub(super) const INERT_STAGE_QUEUE_SUBMIT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_stage_code_missing_program",
+    part: "device submission result", prerequisite: "vkQueueSubmit2 reports failure for the replay submission",
+};
+
+#[inline]
+fn end_recording_result<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, result: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    // vkCmdBeginRendering returns void. vkEndCommandBuffer reports recording
+    // errors with "an unsuccessful return code returned by vkEndCommandBuffer".
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            crate::error!("native issue: vkEndCommandBuffer: {error}");
+            rdna::decide!(P, evaluation, "draw.recording.end.failed", Err("vk_end_failed"))
         }
     }
-    consume_resolve_source_plan(&mut rdna::seal::Evaluation::off(), plan)
+}
+
+#[inline]
+pub(super) fn adopt_end_recording_result<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, result: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    let ended = end_recording_result(evaluation, result);
+    rdna::consume_decision!(P, evaluation, "draw.recording.end.consume", ended)
+}
+
+#[inline]
+fn queue_submit_result<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, result: Result<(), vk::Result>,
+    report_lost: impl FnOnce(&str) -> bool,
+) -> Result<(), &'static str> {
+    // vkQueueSubmit2 is a "queue submission command, with each batch defined
+    // by an element of pSubmits". Its VkResult has batch scope.
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            crate::error!("native issue: submit: vkQueueSubmit2: {error}");
+            let stop = super::issue::barrier::submit_stop(error, report_lost);
+            rdna::decide!(P, evaluation, "draw.recording.submit.failed", Err(stop))
+        }
+    }
+}
+
+#[inline]
+pub(super) fn adopt_queue_submit_result<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, result: Result<(), vk::Result>,
+    report_lost: impl FnOnce(&str) -> bool,
+) -> Result<(), &'static str> {
+    let submitted = queue_submit_result(evaluation, result, report_lost);
+    rdna::consume_decision!(P, evaluation, "draw.recording.submit.consume", submitted)
 }
 
 fn resolve_image_uses<const REPORT: bool>(recorder: &mut dyn Recorder, uses: [ImageUse; 2], visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {

@@ -112,8 +112,19 @@ impl Plan {
     pub(super) fn open<const OBSERVE: bool>(
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
+        evidence: Option<&mut super::allwhy::Evidence>,
+        shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Self, &'static str> {
+        Self::open_with_load_check::<OBSERVE>(cx, named, reads, clears, needed, preferred, evidence, shadow,
+            diagnostic_load::<OBSERVE>)
+    }
+
+    pub(super) fn open_with_load_check<const OBSERVE: bool>(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
+        mut check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&mut DrawVisit<'_>>) -> bool,
     ) -> Result<Self, &'static str> {
         let loads: [Option<Read>; 8] = std::array::from_fn(|i| {
             reads.get(i).copied().flatten().filter(|_| clears[i].is_none())
@@ -171,7 +182,7 @@ impl Plan {
                     evidence.caused_by(refusal::COLOR_LOAD_UNPROVEN, &hole.name);
                 }
             }
-            let load = if diagnostic_load::<OBSERVE>(clear.is_some(), unknown, &holes, slot as u8,
+            let load = if check_load(clear.is_some(), unknown, &holes, slot as u8,
                 read.surface.base, shadow.as_deref_mut())
             {
                 if unknown {
@@ -291,15 +302,26 @@ const DIAGNOSTIC_LOAD_SLOTS: [&str; 8] = [
 ];
 
 #[inline]
-fn diagnostic_color_load<P: rdna::seal::EvaluationPolicy>(
+fn diagnostic_color_load<P: rdna::seal::EvaluationPolicy, const RESOLVE: bool>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, clear: bool, unknown: bool, holes: &[Hole],
 ) -> bool {
+    // VkAttachmentLoadOp: LOAD preserves "the previous contents of the image
+    // within the render area". CLEAR sets that area "to a uniform value".
     if clear {
+        if RESOLVE {
+            return rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.game_clear", false);
+        }
         return rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.clear", false);
     }
     if unknown || !color_load_proved::<false>(holes, 0, None, None) {
+        if RESOLVE {
+            return rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.diagnostic_clear", true);
+        }
         rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.diagnostic", true)
     } else {
+        if RESOLVE {
+            return rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.load", false);
+        }
         rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.proved", false)
     }
 }
@@ -308,8 +330,20 @@ fn diagnostic_color_load<P: rdna::seal::EvaluationPolicy>(
 fn adopt_diagnostic_color_load<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, clear: bool, unknown: bool, holes: &[Hole],
 ) -> bool {
-    let diagnostic = diagnostic_color_load(evaluation, clear, unknown, holes);
+    let diagnostic = diagnostic_color_load::<P, false>(evaluation, clear, unknown, holes);
     rdna::consume_decision!(P, evaluation, "draw.color_pass.diagnostic_load.consume", diagnostic)
+}
+
+#[inline]
+pub(super) fn adopt_resolve_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clear: bool, unknown: bool, holes: &[Hole],
+) -> bool {
+    let diagnostic = diagnostic_color_load::<P, true>(evaluation, clear, unknown, holes);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", diagnostic)
+}
+
+pub(super) fn report_diagnostic_load(visit: &mut DrawVisit<'_>, slot: u8, base: u64, diagnostic: bool) {
+    visit.check(DIAGNOSTIC, slot, Outcome::Selector { taken: diagnostic, route: "color_load_diagnostic" }, Some(base));
 }
 
 fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
@@ -323,7 +357,7 @@ fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole
         } else {
             adopt_diagnostic_color_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)
         };
-        visit.check(DIAGNOSTIC, slot, Outcome::Selector { taken: diagnostic, route: "color_load_diagnostic" }, Some(base));
+        report_diagnostic_load(visit, slot, base, diagnostic);
         return diagnostic;
     }
     adopt_diagnostic_color_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)

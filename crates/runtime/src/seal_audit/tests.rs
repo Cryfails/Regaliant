@@ -414,11 +414,16 @@ fn all_five_catalogues_use_one_audit() {
         .write_all(audit.report().as_bytes())
         .unwrap();
     assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.color_pass.unknown_writer | ")));
-    let source_load_gaps: Vec<_> = audit.missing().iter()
-        .filter(|gap| gap.contains(" | draw.resolve.source_load_plan | "))
+    assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.resolve.distinct_images | ")));
+    let resolve_and_recording_gaps: Vec<_> = audit.missing().iter()
+        .filter(|gap| [
+            " | draw.resolve.source_load_plan | ",
+            " | draw.resolve.unreached_environment | ",
+            " | draw.inert_stage_code_missing_program | ",
+        ].iter().any(|check| gap.contains(check)))
         .collect();
-    assert!(source_load_gaps.iter().all(|gap| gap.contains(" | prescribed=T ")),
-        "uncovered non-writer resolve source plan inputs: {source_load_gaps:?}");
+    assert!(resolve_and_recording_gaps.iter().all(|gap| gap.contains(" | prescribed=T ")),
+        "uncovered non-writer resolve or recorder inputs: {resolve_and_recording_gaps:?}");
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

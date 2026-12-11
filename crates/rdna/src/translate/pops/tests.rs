@@ -628,9 +628,14 @@ fn pops_shared_predicates_have_native_witnesses() {
     premature_end.extend_from_slice(&valid.words);
     evaluate(&premature_end, &scene, Some(WAIT_SEQUENCE));
     evaluate(&valid.words[..valid.words.len() - 1], &scene, Some(WAIT_SEQUENCE));
-    let mut conflicting_join = valid.words.clone();
-    conflicting_join[0] = sopp("s_cbranch_scc1", 0);
-    branch_to(&mut conflicting_join, 0, valid.release);
+    // Keep the prefix so fallthrough enters the poll by normal flow.
+    // A branch inserted in place of the prefix creates an edge into the
+    // removed poll and fails FORWARD_FLOW before the join is checked.
+    // The taken edge here reaches release in phase 0, while fallthrough
+    // reaches it through the ordered body in phase 1.
+    let mut conflicting_join = vec![sopp("s_cbranch_scc1", 0)];
+    conflicting_join.extend_from_slice(&valid.words);
+    branch_to(&mut conflicting_join, 0, valid.release + 1);
     evaluate(&conflicting_join, &scene, Some(WAIT_SEQUENCE));
 
     for enables in 0..4 {

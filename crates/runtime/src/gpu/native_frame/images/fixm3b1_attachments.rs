@@ -141,6 +141,17 @@ pub(crate) fn absent_span_input() -> Input {
     attach_t::carried_cover_absent_input(KEY, Run::Fixture)
 }
 
+/// fixm3b1b: a draw command's view at its read position in which one executed definite write produced every byte
+/// of the bound colour `surface`'s layer-0 cell, as the attachment's writes publish them.
+pub(crate) fn attachment_view<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface) -> (WriterRecorder, WriterView) {
+    let cells = images.attachment_cells(surface, (0, 1));
+    let [(bytes, ReadVersion::Ordered(resource))] = cells.as_slice() else { panic!("one ordered cell for the bound layer: {cells:?}") };
+    let range = GuestRange { base: bytes.start, len: bytes.end - bytes.start };
+    let recorder = super::fixm2a2_writers::writer_recorder_for(range, *resource, None);
+    let view = recorder.0.read_view(&Unrun::default()).expect("active WhatIf index");
+    (recorder, view)
+}
+
 /// Another retained cell of the same image (layer 1): a proof naming it names a different consumer.
 pub(crate) fn other_cell_input() -> Input {
     attach_t::carried_cover_absent_input((COLOR, 0, 1), Run::Fixture)

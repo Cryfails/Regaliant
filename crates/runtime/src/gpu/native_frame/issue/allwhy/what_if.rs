@@ -556,6 +556,8 @@ pub(crate) struct Scope {
     pub(in crate::gpu::native_frame) stage_writers: Option<super::StageWriterView>,
     /// The draw command's executed-write view at its read position, for its attachment LOAD producers.
     pub(in crate::gpu::native_frame) attachment_writers: Option<super::StageWriterView>,
+    /// The producers the draw command's LOAD slots were given by that view (fixm3b1b), for its clean-inputs decision.
+    pub(in crate::gpu::native_frame) command_load_writers: Vec<Result<wifdraw::attach_t::AttachmentWriter, &'static str>>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
     rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,

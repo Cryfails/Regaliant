@@ -127,6 +127,36 @@ pub(in crate::gpu::native_frame) fn carried_cover_absent_evaluation(
     Some(Evaluation::begin(&mut scope.sealed, || carried_cover_absent_input(key, run)))
 }
 
+pub(in crate::gpu::native_frame) const CLEAN_INPUTS: RowKey<'static> = RowKey {
+    family: "wifdraw",
+    owner: "draw.rs::draw_with",
+    check: "draw.native.clean_inputs",
+    part: "predicate part",
+    prerequisite: "canonical command-local taint",
+};
+
+impl super::Visit<'_> {
+    /// The T evaluation of the draw's clean-inputs decision (fixm3b1b): the one known producer the command's held
+    /// executed-write view gave every cell its LOAD slots read. A slot's named refusal (`writer_ambiguous`,
+    /// `writer_unrecorded`), different producers across slots (`writer_multiple_versions`) or no LOAD makes no
+    /// witness; the native decision still runs on the taint book alone.
+    pub(in crate::gpu::native_frame) fn clean_inputs_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
+        let writers = std::mem::take(&mut self.scope.command_load_writers);
+        let mut held: Option<&AttachmentWriter> = None;
+        for writer in &writers {
+            let writer = writer.as_ref().ok()?;
+            match held {
+                None => held = Some(writer),
+                Some(prior) if prior.provenance == writer.provenance => {}
+                Some(_) => return None,
+            }
+        }
+        let writer = held?.clone();
+        self.resource_evaluation(CLEAN_INPUTS, ATTACHMENT_SCENARIO, ATTACHMENT_CLASS, writer.provenance, writer.generation,
+            0, "draw_clean_inputs")
+    }
+}
+
 pub(in crate::gpu::native_frame) const ATTACHMENT_SCENARIO: &str = "ordered_attachment_writer";
 pub(in crate::gpu::native_frame) const ATTACHMENT_CLASS: &str = "attachment_cells";
 

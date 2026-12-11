@@ -887,6 +887,18 @@ impl Unrun {
         })
     }
 
+    /// The command-local taint book's verdict for the command being decided: clean when no reason was found for
+    /// it. A draw that ran adopts it (`draw.rs::adopt_clean_inputs`); a tainted one keeps its reasons.
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn clean_inputs_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> bool {
+        if self.taint.is_tainted_now() {
+            return rdna::decide!(P, evaluation, "draw.native.clean_inputs.tainted", false);
+        }
+        rdna::decide!(P, evaluation, "draw.native.clean_inputs.clean", true)
+    }
+
     /// [`Unrun::covers`] without the unknown writers: the ranges and images noted so far.
     pub fn covers_known(&self, r: GuestRange) -> bool {
         let end = r.base.saturating_add(r.len);
@@ -1242,6 +1254,17 @@ impl<'a> UnrunBook<'a> {
     pub fn taint_discard(&mut self) {
         if let Some(u) = self.local_mut() {
             u.taint.discard();
+        }
+    }
+
+    /// See [`Unrun::clean_inputs_predicate`]; clean without a book (a live engine skips nothing, so nothing taints).
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn clean_inputs<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> bool {
+        match self.local() {
+            Some(u) => u.clean_inputs_predicate(evaluation),
+            None => true,
         }
     }
 

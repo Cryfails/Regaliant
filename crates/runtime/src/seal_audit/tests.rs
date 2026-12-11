@@ -475,6 +475,12 @@ fn all_five_catalogues_use_one_audit() {
     let (load_batches, load_inputs) = draw::fixm3b1_attachment_load_writers();
     draw_batches.extend(load_batches);
     expected.extend(load_inputs);
+    let (clean_batch, clean_inputs) = wifdraw::fixm3b1b_clean_inputs_writers();
+    draw_batches.push(clean_batch);
+    expected.extend(clean_inputs);
+    let (set_batch, set_inputs) = wifdraw::fixm3b1b_refused_writer_set();
+    draw_batches.push(set_batch);
+    expected.extend(set_inputs);
     // fixm3b2: the native resolve view stops in the draw batches carry this
     // missing-input obligation.
     let resolve_absent = wifdraw::FIXM3B2_ABSENT_RESOLVE_AT;

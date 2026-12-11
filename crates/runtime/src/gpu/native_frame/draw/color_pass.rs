@@ -193,6 +193,10 @@ impl Plan {
             let writer = writers.as_ref().filter(|_| OBSERVE && clear.is_none()).map(|view| {
                 super::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cx.images.attachment_cells(&read.surface, read.layers))
             });
+            // fixm3b1b: the same answer is the T input of the command's clean-inputs decision.
+            if let (Some(writer), Some(visit)) = (writer.as_ref(), shadow.as_deref_mut()) {
+                visit.scope.command_load_writers.push(writer.clone());
+            }
             let load = if check_load(clear.is_some(), unknown, &holes, slot as u8,
                 read.surface.base, writer.as_ref(), shadow.as_deref_mut())
             {

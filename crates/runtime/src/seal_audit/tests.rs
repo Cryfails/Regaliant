@@ -368,6 +368,7 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
+    crate::gpu::native_frame::issue::allwhy::what_if::emission_checks::validate_domains(&entries);
     let (pops_batch, pops_domains) =
         crate::gpu::native_frame::issue::allwhy::what_if::pops_checks::fixtures();
     let (emission_batch, mut domains) = crate::gpu::native_frame::issue::allwhy::what_if::emission_checks::fixtures();

@@ -291,17 +291,20 @@ pub(super) fn start_phase<P: EvaluationPolicy>(
 }
 
 #[inline]
+pub(super) fn is_terminating(instruction: &Inst, spec: &Spec) -> bool {
+    instruction.enc == Enc::Exp && instruction.exp_vm()
+        || instruction.name() == Some("s_trap")
+            && spec.cs_rsrc2 & crate::translate::RSRC2_TRAP_PRESENT != 0
+}
+
+#[inline]
 pub(super) fn early_termination<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
     instruction: &Inst,
     phase: u8,
     spec: &Spec,
 ) -> R<()> {
-    if allows_early_termination(phase, || {
-        instruction.enc == Enc::Exp && instruction.exp_vm()
-            || instruction.name() == Some("s_trap")
-                && spec.cs_rsrc2 & crate::translate::RSRC2_TRAP_PRESENT != 0
-    }) {
+    if allows_early_termination(phase, || is_terminating(instruction, spec)) {
         crate::decide!(P, evaluation, "pops.early_termination.pass", Ok(()))
     } else {
         crate::decide!(

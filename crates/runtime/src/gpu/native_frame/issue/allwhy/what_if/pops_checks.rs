@@ -7,6 +7,7 @@ use crate::gpu::native_frame::{
 use crate::gpu::offer_modes::Modes;
 use crate::seal_audit::{Direction, DomainProof, Row};
 use rdna::analysis::{ResKind, Seeds};
+use rdna::seal::registry::{self, ExpectedOutcome, InputKind};
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
 use rdna::translate::{
     self, ImageDim, NumClass, RSRC2_LOAD_COLLISION_WAVEID as WAVE,
@@ -14,6 +15,7 @@ use rdna::translate::{
 };
 
 const CROSSWALK: &str = include_str!("../catalogue/wiftrans.seal.tsv");
+mod domains;
 mod protocol;
 const COLLISION: &str = "site.c46f020341c4.1";
 const DELIVERY: &str = "site.f41b53c0c61c.1";
@@ -23,10 +25,8 @@ const VALID_USE: &str = "site.6be303bbd1c4.1";
 const START_PHASE: &str = "site.785eb2f9315a.3";
 const COMPLETED: &str = "site.785eb2f9315a.10";
 const COLLISION_CLASSES: &[(&str, &str)] = &[("pixel", "packed-collision-inputs")];
-const LOD_CLASSES: &[(&str, &str)] = &[("lod", "admitted-table-pc")];
-const VALID_USE_CLASSES: &[(&str, &str)] = &[("protocol", "ordinary-or-unique-release")];
-const START_CLASSES: &[(&str, &str)] = &[("protocol", "entry-before-interlock")];
-const COMPLETED_CLASSES: &[(&str, &str)] = &[("protocol", "reaches-completed-release")];
+const LOD_CLASSES: &[(&str, &str)] = &[("lod", "s_load"), ("lod", "s_buffer_load")];
+const PROTOCOL_CLASSES: &[(&str, &str)] = &[("protocol", "premise")];
 const PIXEL_PREMISES: &str = "Decoded pixel spec, user data starts at s0 and is clamped to 32, WAVE_CNT_EN is refused, and POPS preparation reaches the collision slot range test";
 const LOD_PREMISES: &str =
     "The native LOD emitter reached an admitted image table lookup after allocating offsets";
@@ -137,6 +137,18 @@ pub(super) fn lod_program(
     scalar_buffer: bool,
     writes_table: bool,
 ) -> (Vec<rdna::Inst>, rdna::analysis::Plan, translate::Spec) {
+    let load = if scalar_buffer {
+        "s_buffer_load_dwordx8"
+    } else {
+        "s_load_dwordx8"
+    };
+    lod_program_for(load, writes_table.then_some("image_store"))
+}
+
+fn lod_program_for(
+    load: &str,
+    write: Option<&str>,
+) -> (Vec<rdna::Inst>, rdna::analysis::Plan, translate::Spec) {
     let scalar_op = |name, imm: u32| {
         let op = rdna::tables::SOP2
             .iter()
@@ -151,9 +163,17 @@ pub(super) fn lod_program(
             .find(|(_, entry)| entry.split('/').next() == Some(name))
             .unwrap()
             .0;
-        [0xf000_0f08 | u32::from(op) << 18, 4 << 8 | 2 << 16]
+        // RDNA2 ISA §8.2.6. The 32-bit atomic add sends one VGPR.
+        let dmask = if name == "image_atomic_add" { 1 } else { 15 };
+        [0xf000_0008 | u32::from(op) << 18 | dmask << 8, 4 << 8 | 2 << 16]
     };
-    let smem = if scalar_buffer { 11 } else { 3 };
+    let smem = u32::from(
+        rdna::tables::SMEM
+            .iter()
+            .find(|(_, name)| *name == load)
+            .unwrap()
+            .0,
+    );
     let mut words = vec![
         scalar_op("s_and_b32", 3),
         scalar_op("s_lshl_b32", 5),
@@ -161,8 +181,8 @@ pub(super) fn lod_program(
         28 << 25,
     ];
     words.extend(image_op("image_load"));
-    if writes_table {
-        words.extend(image_op("image_store"));
+    if let Some(write) = write {
+        words.extend(image_op(write));
     }
     words.push(0xbf81_0000);
     let code = rdna::decode_native_program(&words).unwrap();
@@ -180,7 +200,11 @@ pub(super) fn lod_program(
         .map(|resource| match resource.kind {
             ResKind::ImageTable => ResSpec::Image {
                 dim: ImageDim::D2,
-                class: NumClass::Float,
+                class: if write == Some("image_atomic_add") {
+                    NumClass::Uint
+                } else {
+                    NumClass::Float
+                },
                 depth: false,
             },
             ResKind::Buffer => ResSpec::Buffer {
@@ -194,13 +218,31 @@ pub(super) fn lod_program(
     (code, plan, spec)
 }
 
+pub(super) fn lod_class(code: &[rdna::Inst], load_pc: u32) -> &'static str {
+    let load = code
+        .iter()
+        .find(|load| load.pc == load_pc)
+        .and_then(rdna::Inst::base_name)
+        .expect("the image table's scalar load");
+    // AMD RDNA2 ISA §13.2 SMEM. MIMG needs eight consecutive provenance
+    // words from the same load starting at word zero.
+    match load {
+        "s_load_dwordx8" => "s_load",
+        "s_buffer_load_dwordx8" | "s_buffer_load_dwordx16" => "s_buffer_load",
+        _ => panic!("unknown ImageTable origin {load}"),
+    }
+}
+
+pub(super) fn table_class(resource: &rdna::analysis::Resource) -> &'static str {
+    if resource.written {
+        "written-table"
+    } else {
+        "sampled-table"
+    }
+}
+
 fn lod_domain(classes: &[(&str, &str)], premises: &str) -> bool {
-    classes == LOD_CLASSES
-        && premises == LOD_PREMISES
-        && [false, true].into_iter().all(|scalar_buffer| {
-            let (code, plan, spec) = lod_program(scalar_buffer, false);
-            translate::translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).is_ok()
-        })
+    classes == LOD_CLASSES && premises == LOD_PREMISES && domains::lod_offsets_are_total()
 }
 
 fn ordered_words(combined_end: bool) -> Vec<u32> {
@@ -219,8 +261,9 @@ pub(super) fn ordered_words_for(combined_end: bool, wave: u32) -> Vec<u32> {
         )
     };
     let sop1 = |name, dst: u32, src: u32| 0xbe80_0000 | dst << 16 | opcode(SOP1, name) << 8 | src;
-    let sop2 =
-        |name, dst: u32, lo: u32, hi: u32| 0x8000_0000 | opcode(SOP2, name) << 23 | dst << 16 | hi << 8 | lo;
+    let sop2 = |name, dst: u32, lo: u32, hi: u32| {
+        0x8000_0000 | opcode(SOP2, name) << 23 | dst << 16 | hi << 8 | lo
+    };
     let sopc = |name, lo: u32, hi: u32| 0xbf00_0000 | opcode(SOPC, name) << 16 | hi << 8 | lo;
     let sopp = |name, imm: u16| 0xbf80_0000 | opcode(SOPP, name) << 16 | u32::from(imm);
     let packer = 0xb000_0000 | opcode(SOPK, "s_setreg_b32") << 23 | 10 << 16 | 25 | (2 << 11);
@@ -252,10 +295,6 @@ pub(super) fn ordered_words_for(combined_end: bool, wave: u32) -> Vec<u32> {
     words
 }
 
-fn ordered_program(combined_end: bool) -> Vec<rdna::Inst> {
-    rdna::decode_native_program(&ordered_words(combined_end)).unwrap()
-}
-
 pub(super) fn protocol_spec(wave64: bool) -> translate::Spec {
     let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
     spec.cs_rsrc2 = WAVE;
@@ -264,43 +303,35 @@ pub(super) fn protocol_spec(wave64: bool) -> translate::Spec {
     spec
 }
 
-fn check_ordered_domain() -> bool {
-    [false, true].into_iter().all(|wave64| {
-        let spec = protocol_spec(wave64);
-        [false, true].into_iter().all(|combined_end| {
-            pops::delivery_mask(&ordered_program(combined_end), &spec) == Ok(pops::WAVE_DELIVERY)
-        })
-    })
-}
-
 fn valid_use_domain(classes: &[(&str, &str)], premises: &str) -> bool {
-    classes == VALID_USE_CLASSES
-        && premises == VALID_USE_PREMISES
-        && check_ordered_domain()
-        && pops::delivery_mask(
-            &rdna::decode_native_program(&[0xbf81_0000]).unwrap(),
-            &protocol_spec(false),
-        ) == Ok(0)
+    classes == PROTOCOL_CLASSES && premises == VALID_USE_PREMISES && domains::retained_special_use()
 }
 
 fn start_domain(classes: &[(&str, &str)], premises: &str) -> bool {
-    classes == START_CLASSES && premises == START_PREMISES && check_ordered_domain()
+    classes == PROTOCOL_CLASSES && premises == START_PREMISES && domains::entry_phase()
 }
 
 fn completed_domain(classes: &[(&str, &str)], premises: &str) -> bool {
-    classes == COMPLETED_CLASSES && premises == COMPLETED_PREMISES && check_ordered_domain()
+    classes == PROTOCOL_CLASSES
+        && premises == COMPLETED_PREMISES
+        && domains::every_forward_path_terminates()
 }
 
 pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
+    let entries = registry::parse("wiftrans", CROSSWALK).unwrap();
     let mut rows = Vec::new();
-    for entry in rdna::seal::registry::parse("wiftrans", CROSSWALK).unwrap() {
+    for entry in &entries {
         if owns(entry.row.check) && !rows.iter().any(|row: &Row<'_>| row.key == entry.row) {
-            rows.push(Row { key: entry.row, kinds: entry.kind.code(), source: entry.source });
+            rows.push(Row {
+                key: entry.row,
+                kinds: entry.kind.code(),
+                source: entry.source,
+            });
         }
     }
     let rows = rows.as_slice();
     let mut batch = WitnessBatch::default();
-    protocol::fixtures(&mut batch);
+    protocol::fixtures(&mut batch, &entries);
     let collision = keys(rows, COLLISION);
     let ordinary = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
     let ordered = rdna::decode_native_program(&[0xbf9e_0000]).unwrap();
@@ -366,59 +397,35 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
     let valid_use = keys(rows, VALID_USE);
     let start = keys(rows, START_PHASE);
     let completed = keys(rows, COMPLETED);
-    for (row, class) in [
-        (valid_use, VALID_USE_CLASSES[0].1),
-        (start, START_CLASSES[0].1),
-        (completed, COMPLETED_CLASSES[0].1),
-    ] {
-        for wave64 in [false, true] {
-            let spec = protocol_spec(wave64);
-            for combined in [false, true] {
-                let code = ordered_program(combined);
-                let case = u64::from(wave64) * 2 + u64::from(combined);
-                let proof = Provenance::Premise {
-                    missing: "fragment specialization offers interlock",
-                    preserved: "the decoded poll, its successor graph and the selected release form",
-                };
-                let mut evaluation = Evaluation::<On>::begin(&mut batch, || {
-                    input(row.key, "protocol", class, case, proof)
-                });
-                assert_eq!(
-                    pops::delivery_mask_evaluated(&mut evaluation, &code, &spec),
-                    Ok(pops::WAVE_DELIVERY)
-                );
-            }
-        }
-    }
-
     let allocation = keys(rows, LOD_OFFSET);
     let table = keys(rows, TABLE_WRITE);
-    for scalar_buffer in [false, true] {
-        for written in [false, true] {
-            let (code, plan, spec) = lod_program(scalar_buffer, written);
+    for (index, load) in [
+        "s_load_dwordx8",
+        "s_buffer_load_dwordx8",
+        "s_buffer_load_dwordx16",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (access, write) in [None, Some("image_store"), Some("image_atomic_add")]
+            .into_iter()
+            .enumerate()
+        {
+            let written = write.is_some();
+            let (code, plan, spec) = lod_program_for(load, write);
             let resource = plan
                 .resources
                 .iter()
                 .find(|r| r.kind == ResKind::ImageTable)
                 .unwrap();
-            let class = if written {
-                "written-table"
-            } else {
-                "sampled-table"
-            };
+            let class = table_class(resource);
             let proof = varied(
                 "native SMEM image table's sampled, store and atomic uses",
                 class,
                 "descriptor provenance and the SMEM load",
             );
             let mut evaluation = Evaluation::<On>::begin(&mut batch, || {
-                input(
-                    table.key,
-                    "lod",
-                    class,
-                    u64::from(scalar_buffer) * 2 + u64::from(written),
-                    proof,
-                )
+                input(table.key, "lod", class, (index * 3 + access) as u64, proof)
             });
             assert_eq!(
                 lodfeed::table_admission_evaluated(&mut evaluation, resource),
@@ -442,7 +449,7 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
                     input(
                         allocation.key,
                         "lod",
-                        "admitted-table-pc",
+                        lod_class(&code, load),
                         u64::from(pc) << 32 | u64::from(load),
                         proof,
                     )
@@ -464,7 +471,7 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
             premises: PIXEL_PREMISES,
             classes: COLLISION_CLASSES,
             exclusion: "All slot values are at most s34 by the native decoder's clamped count and RDNA2 packed layout, below VCC_LO",
-            test: "pops_collision_slot_range_is_one_sided",
+            test: "fixtrem3_sealed_rows_have_no_gaps",
             executable: collision_domain,
             earlier_stop: None,
             stop_inputs: &[],
@@ -476,9 +483,9 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
             branch: "pops.valid_use.pass",
             source: valid_use.source,
             premises: VALID_USE_PREMISES,
-            classes: VALID_USE_CLASSES,
+            classes: PROTOCOL_CLASSES,
             exclusion: "The ordinary path has no POPS special instruction. In an ordered region the earlier stray instruction guard excludes every result except an ordinary instruction or the single established release.",
-            test: "pops_one_sided_protocol_domain_has_native_witnesses",
+            test: "fixtrem3_sealed_rows_have_no_gaps",
             executable: valid_use_domain,
             earlier_stop: None,
             stop_inputs: &[],
@@ -490,9 +497,9 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
             branch: "pops.start_phase.pass",
             source: start.source,
             premises: START_PREMISES,
-            classes: START_CLASSES,
+            classes: PROTOCOL_CLASSES,
             exclusion: "The forward edge guard permits only the recognized wait edge to enter the body. The release cannot precede the body and the entry phase is zero.",
-            test: "pops_one_sided_protocol_domain_has_native_witnesses",
+            test: "fixtrem3_sealed_rows_have_no_gaps",
             executable: start_domain,
             earlier_stop: None,
             stop_inputs: &[],
@@ -504,9 +511,9 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
             branch: "pops.completed.pass",
             source: completed.source,
             premises: COMPLETED_PREMISES,
-            classes: COMPLETED_CLASSES,
+            classes: PROTOCOL_CLASSES,
             exclusion: "All reachable nonterminal instructions have an ordered forward edge. The finite graph therefore reaches a terminal, and every reached terminal has already passed the release check.",
-            test: "pops_one_sided_protocol_domain_has_native_witnesses",
+            test: "fixtrem3_sealed_rows_have_no_gaps",
             executable: completed_domain,
             earlier_stop: None,
             stop_inputs: &[],
@@ -520,11 +527,15 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
             premises: LOD_PREMISES,
             classes: LOD_CLASSES,
             exclusion: "Every distinct image_tables value is a table_offsets key before emission, the maps are not changed afterward, and plain images do not enter the lookup",
-            test: "lod_table_offset_is_preallocated_for_each_native_table_pc",
+            test: "fixtrem3_sealed_rows_have_no_gaps",
             executable: lod_domain,
             earlier_stop: None,
             stop_inputs: &[],
         },
     ];
     (batch, domains)
+}
+
+pub(super) fn validate_domains(entries: &[registry::Entry<'_>]) {
+    domains::validate_registry(entries);
 }

@@ -963,6 +963,13 @@ pub trait Stages {
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
+    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool, _visit: &mut DrawVisit<'_>) -> Result<StagePair, &'static str> {
+        if depth_cover {
+            self.prepare_depth_cover(regs, mem)
+        } else {
+            self.prepare(regs, mem)
+        }
+    }
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
@@ -5013,7 +5020,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let stages = if cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
+        let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        let stages = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+            self.stages.prepare_what_if(regs, &mem, depth_cover, visit)
+        } else if depth_cover {
             self.stages.prepare_depth_cover(regs, &mem)
         } else {
             self.stages.prepare(regs, &mem)
@@ -5588,7 +5598,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
-                    targets::pops_delivery(regs, program.pops_delivery_mask)?;
+                    if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+                        targets::pops_delivery_what_if(regs, program.pops_delivery_mask, key, program.pixel, visit)?;
+                    } else {
+                        targets::pops_delivery(regs, program.pops_delivery_mask)?;
+                    }
                 }
                 if C::ENABLED && interlock && cx.unrun.is_replay() && !ps.no_stage {
                     cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK);

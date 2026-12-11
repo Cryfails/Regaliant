@@ -1,15 +1,18 @@
 //! Captured translation operands and the corresponding sealed return arms.
 
 use crate::gpu::native_frame::compute::At;
+use crate::gpu::native_frame::issue::seam::GraphicsKey;
+use crate::gpu::native_frame::stagedecode::StageTranslationConsumer;
 use rdna::seal::{
-    Estimate, Input, Occurrence, Outcome, PartitionVisit, Provenance, Run, Shadows, SurveyVisit,
-    WitnessBatch, registry,
+    Estimate, Evaluation, Input, Occurrence, On, Outcome, PartitionVisit, Provenance, Run, Shadows,
+    SurveyVisit, WitnessBatch, registry,
 };
 use rdna::translate::what_if::{NativeEmissionMode, Verdict, Visit};
 use rdna::translate::{self, emission_seal::TranslationDecision};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::OnceLock,
 };
 
@@ -119,7 +122,7 @@ impl ShadowReports {
     }
 }
 
-pub(super) fn observed(
+fn observed(
     capture: Option<u64>,
     at: At,
     part: u8,
@@ -155,17 +158,99 @@ pub(super) fn observed(
     }
 }
 
-pub(crate) fn translate<const REPLAY: bool>(
+pub(crate) fn delivery(
+    scope: &mut super::Scope,
+    at: At,
+    key: &GraphicsKey,
+    shader: ash::vk::ShaderEXT,
+    required: u32,
+    control: u32,
+) -> Result<(), &'static str> {
+    let Some(program) = key.pixel else {
+        return translate::pops::check_delivery(required, control);
+    };
+    let capture = scope.sealed_capture;
+    let offer = crate::gpu::offer_modes::current().digest_bits();
+    let mut batch = WitnessBatch::default();
+    let mut evaluation = Evaluation::<On>::begin(&mut batch, || {
+        observed(
+            capture,
+            at,
+            1,
+            "site.f41b53c0c61c.1",
+            u64::from(required) << 32 | u64::from(control),
+            offer,
+            "draw's adopted native POPS requirement and PA_SC_SHADER_CONTROL",
+        )
+    });
+    let result = translate::pops::check_delivery_evaluated(&mut evaluation, required, control);
+    drop(evaluation);
+    scope.sealed_translations.push(Adopted {
+        program,
+        specialization: digest((key, shader, required, offer)),
+        result: digest(result),
+        batch,
+    });
+    result
+}
+
+/// A translation and its receipts are moved together. A consumer cannot
+/// publish the receipts against a different program, spec, or result.
+pub(crate) struct Candidate {
+    program: u64,
+    specialization: u64,
+    result: translate::R<translate::Output>,
+    batch: WitnessBatch,
+}
+
+pub(crate) struct Adopted {
+    program: u64,
+    specialization: u64,
+    result: u64,
+    batch: WitnessBatch,
+}
+
+fn digest(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Candidate {
+    /// The native stage consumer validates successful modules before adopting
+    /// them. An exact lowering refusal is itself the adopted result.
+    pub(crate) fn adopt<E>(
+        self,
+        _: StageTranslationConsumer,
+        adopted: &mut Vec<Adopted>,
+        accept: impl FnOnce(&translate::Output) -> Result<(), E>,
+    ) -> Result<translate::R<translate::Output>, E> {
+        if let Ok(output) = &self.result {
+            accept(output)?;
+        }
+        if self.batch.events().next().is_some() {
+            let result = digest(&self.result);
+            adopted.push(Adopted {
+                program: self.program,
+                specialization: self.specialization,
+                result,
+                batch: self.batch,
+            });
+        }
+        Ok(self.result)
+    }
+}
+
+pub(crate) fn lower(
     capture: Option<u64>,
     at: At,
     part: u8,
-    batch: &mut WitnessBatch,
+    program: u64,
     code: &[rdna::Inst],
     plan: &rdna::analysis::Plan,
     spec: &translate::Spec,
     specialization: &'static str,
-    visit: impl FnMut(translate::what_if::Visit),
-) -> translate::R<translate::Output> {
+) -> Candidate {
     use translate::what_if::pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES};
     let modes = crate::gpu::offer_modes::current();
     let flags = match spec.stage {
@@ -174,14 +259,17 @@ pub(crate) fn translate<const REPLAY: bool>(
         translate::Stage::Compute => ash::vk::ShaderStageFlags::COMPUTE,
     };
     let offer = modes.digest_bits();
-    translate::emission_seal::translate_observed::<REPLAY>(
+    let frame = modes.frame(flags);
+    let lanes = modes.stage_lanes(flags);
+    let mut batch = WitnessBatch::default();
+    let result = translate::emission_seal::translate(
         code,
         plan,
         spec,
-        modes.frame(flags),
-        modes.stage_lanes(flags),
+        frame,
+        lanes,
         modes.pops_memory_model,
-        batch,
+        &mut batch,
         |decision| {
             let (check, version) = match decision {
                 TranslationDecision::AdmitLodTable(index) => (LOD_TABLE_WRITES.id, index as u64),
@@ -192,16 +280,30 @@ pub(crate) fn translate<const REPLAY: bool>(
                     LOD_OFFSET.id,
                     u64::from(instruction_pc) << 32 | u64::from(load_pc),
                 ),
-                TranslationDecision::Emission { row, operand }
-                | TranslationDecision::Pops { row, operand } => (row, operand),
+                TranslationDecision::Emission { row, operand, .. }
+                | TranslationDecision::Pops { row, operand, .. } => (row, operand),
             };
             observed(capture, at, part, check, version, offer, specialization)
         },
-        visit,
-    )
+    );
+    Candidate {
+        program,
+        specialization: digest((spec, offer, frame, lanes)),
+        result,
+        batch,
+    }
+}
+
+pub(super) fn report_adopted(adopted: &Adopted, text: &mut String) {
+    let identity = (adopted.program, adopted.specialization, adopted.result);
+    report_batch(&adopted.batch, text, Some(identity));
 }
 
 pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
+    report_batch(batch, text, None);
+}
+
+fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<(u64, u64, u64)>) {
     for (witness, sequence, input) in batch.events() {
         if input.row.family == "wiftrans"
             && entries().get(input.row.check).is_some_and(|entries| {
@@ -210,7 +312,7 @@ pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
                     .any(|entry| entry.row == input.row && entry.binding.branch == witness.branch())
             })
         {
-            let _ = writeln!(
+            let _ = write!(
                 text,
                 "sealed_check={} part={} command={} operand_version={} evaluation={} kind={} branch={} outcome={:?}",
                 input.row.check,
@@ -222,6 +324,148 @@ pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
                 witness.branch(),
                 witness.outcome()
             );
+            if let Some((program, specialization, result)) = identity {
+                let _ = write!(
+                    text,
+                    " program={program:016x} specialization={specialization:016x} result={result:016x}"
+                );
+            }
+            text.push('\n');
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        compute::content_hash,
+        stagedecode::{DeviceFacts, common_spec_of, stage_translation_fixture_consumer},
+    };
+
+    #[test]
+    fn translation_seal_delivery_binds_the_selected_program_and_named_result() {
+        let required = translate::pops::WAVE_DELIVERY;
+        let shader = ash::vk::ShaderEXT::default();
+        let key = GraphicsKey {
+            vertex: 5,
+            pixel: Some(9),
+            instance_slot: None,
+            key: Some(11),
+            rt: None,
+        };
+        let at = At {
+            queue: 0,
+            submit: 4,
+            packet: 0,
+            seq: 3,
+        };
+        let mut scope = super::super::Scope::default();
+        for (control, branch) in [(0, "pops.delivery.fail"), (required, "pops.delivery.pass")] {
+            let result = delivery(&mut scope, at, &key, shader, required, control);
+            assert_eq!(result, translate::pops::check_delivery(required, control));
+            let adopted = scope.sealed_translations.last().unwrap();
+            assert_eq!((adopted.program, adopted.result), (9, digest(result)));
+            assert!(
+                adopted
+                    .batch
+                    .events()
+                    .any(|(receipt, _, _)| receipt.branch() == branch)
+            );
+        }
+        let unselected = GraphicsKey { pixel: None, ..key };
+        assert!(delivery(&mut scope, at, &unselected, shader, required, required).is_ok());
+        assert_eq!(scope.sealed_translations.len(), 2);
+    }
+
+    #[test]
+    fn translation_seal_drops_probes_and_preserves_adopted_result_identity() {
+        let words = [0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let program = content_hash(&words);
+        let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+        let spec = common_spec_of(&DeviceFacts::default(), translate::Stage::Compute);
+        let at = At {
+            queue: 0,
+            submit: 4,
+            packet: 0,
+            seq: 3,
+        };
+        let evaluate = |spec: &translate::Spec| {
+            lower(
+                Some(1),
+                at,
+                2,
+                program,
+                &code,
+                &plan,
+                spec,
+                "fixture stage specialization",
+            )
+        };
+        let mut receipts = Vec::new();
+
+        let probe = evaluate(&spec);
+        assert!(
+            probe.batch.events().next().is_some(),
+            "production predicates ran in the probe"
+        );
+        drop(probe);
+        assert!(receipts.is_empty(), "dropping a probe publishes no receipt");
+
+        let rejected =
+            evaluate(&spec).adopt(stage_translation_fixture_consumer(), &mut receipts, |_| {
+                Err("device rejected the module")
+            });
+        assert_eq!(rejected.err(), Some("device rejected the module"));
+        assert!(
+            receipts.is_empty(),
+            "discarding the module also discards the receipts"
+        );
+
+        let accepted = evaluate(&spec)
+            .adopt(stage_translation_fixture_consumer(), &mut receipts, |_| {
+                Ok::<(), &str>(())
+            })
+            .unwrap();
+        let strict = crate::gpu::offer_modes::current().translate(&code, &plan, &spec);
+        assert_eq!(
+            accepted.as_ref().unwrap().spirv,
+            strict.as_ref().unwrap().spirv
+        );
+        assert_eq!(receipts[0].program, program);
+        assert_eq!(receipts[0].result, digest(&strict));
+        assert!(
+            receipts[0]
+                .batch
+                .events()
+                .all(|(_, _, input)| input.occurrence.command == at.cmd())
+        );
+
+        let other = translate::Spec {
+            bindless: true,
+            batched: true,
+            ..spec
+        };
+        let refused = evaluate(&other)
+            .adopt(
+                stage_translation_fixture_consumer(),
+                &mut receipts,
+                |_| -> Result<(), &str> { panic!("a named lowering refusal has no Vulkan module") },
+            )
+            .unwrap();
+        assert_eq!(
+            refused.as_ref().err().map(String::as_str),
+            Some("layout_fixed_unsupported:batched")
+        );
+        assert_eq!(receipts.len(), 2);
+        assert_ne!(receipts[1].specialization, receipts[0].specialization);
+        assert_eq!(receipts[1].result, digest(&refused));
+        assert!(
+            receipts[1]
+                .batch
+                .events()
+                .any(|(event, _, _)| event.branch() == "emit.fixed_batched.fail")
+        );
     }
 }

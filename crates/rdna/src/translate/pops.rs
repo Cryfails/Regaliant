@@ -15,6 +15,7 @@ use crate::{bits, Enc, Ext, Inst, OP_NULL, OP_POPS_EXITING_WAVE_ID, OP_SCC, OP_V
 use std::collections::VecDeque;
 
 mod decisions;
+pub mod seal_domain;
 use decisions::*;
 
 pub const COLLISION_STATE: &str = "pops_collision_state_unmodeled";
@@ -48,17 +49,15 @@ pub fn check_delivery(required: u32, pa_sc_shader_control: u32) -> Result<(), &'
 pub fn check_delivery_evaluated<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, required: u32, control: u32,
 ) -> Result<(), &'static str> {
-    adopt_delivery(evaluation, required, control, |result| result)
+    adopt_delivery(evaluation, required, control)
 }
 
 #[inline]
-pub fn adopt_delivery<P: EvaluationPolicy, T>(
+fn adopt_delivery<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, required: u32, control: u32,
-    adopt: impl FnOnce(Result<(), &'static str>) -> T,
-) -> T {
+) -> Result<(), &'static str> {
     let result = delivery_decision(evaluation, required, control);
-    let adopted = adopt(result);
-    crate::consume_decision!(P, evaluation, "pops.delivery.consume", adopted)
+    crate::consume_decision!(P, evaluation, "pops.delivery.consume", result)
 }
 
 #[inline]
@@ -99,7 +98,7 @@ pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: i
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Region {
+pub(crate) struct Region {
     start: usize,
     body: usize,
     release: usize,
@@ -442,6 +441,13 @@ trait PopsTrace {
         &mut self, site: &'static Site, operand: u64,
         decide: impl FnOnce(&mut Evaluation<'_, Self::Policy>) -> T,
     ) -> T;
+
+    #[inline(always)]
+    fn varied<T>(&mut self, site: &'static Site, operand: u64, _: impl FnOnce() -> &'static str,
+        decide: impl FnOnce(&mut Evaluation<'_, Self::Policy>) -> T,
+    ) -> T {
+        self.check(site, operand, decide)
+    }
 }
 
 struct OneEvaluation<'e, 'batch, P: EvaluationPolicy>(&'e mut Evaluation<'batch, P>);
@@ -463,14 +469,20 @@ struct ReplayTrace<'a, F> {
     input: F,
 }
 
-impl<F: FnMut(&'static Site, u64) -> Input> PopsTrace for ReplayTrace<'_, F> {
+impl<F: FnMut(&'static Site, u64, &'static str) -> Input> PopsTrace for ReplayTrace<'_, F> {
     type Policy = On;
 
     fn check<T>(
         &mut self, site: &'static Site, operand: u64,
         decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
     ) -> T {
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || (self.input)(site, operand));
+        self.varied(site, operand, || "premise", decide)
+    }
+
+    fn varied<T>(&mut self, site: &'static Site, operand: u64, class: impl FnOnce() -> &'static str,
+        decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
+    ) -> T {
+        let mut evaluation = Evaluation::<On>::begin(self.batch, || (self.input)(site, operand, class()));
         let result = decide(&mut evaluation);
         match site {
             INTERLOCK_ORDER | INTERLOCK_COMPLETE => consume_interlock(&mut evaluation, result),
@@ -479,9 +491,9 @@ impl<F: FnMut(&'static Site, u64) -> Input> PopsTrace for ReplayTrace<'_, F> {
     }
 }
 
-pub(super) fn mark_ordered_traced(
+pub fn mark_ordered_traced(
     module: &mut rspirv::dr::Module, batch: &mut WitnessBatch,
-    input: impl FnMut(&'static Site, u64) -> Input,
+    input: impl FnMut(&'static Site, u64, &'static str) -> Input,
 ) -> R<()> {
     mark_ordered(&mut ReplayTrace { batch, input }, module, &mut Observer::<false, _>(|_| {}))
 }
@@ -540,11 +552,19 @@ pub fn observe_prepare_evaluated<P: EvaluationPolicy, T>(
     adopt_preparation(evaluation, prepared, adopt)
 }
 
-pub fn observe_prepare_traced(
+pub(super) fn prepare_traced(
     code: &[Inst], spec: &Spec, batch: &mut WitnessBatch,
-    input: impl FnMut(&'static Site, u64) -> Input, visit: impl FnMut(Visit),
+    input: impl FnMut(&'static Site, u64, &'static str) -> Input,
+) -> R<Option<Region>> {
+    prepare_with(code, spec, &mut Proofs::<false, _>(|_| {}), &mut ReplayTrace { batch, input })
+}
+
+/// Fixture consumer of the native POPS producer requirement.
+pub fn delivery_mask_traced(
+    code: &[Inst], spec: &Spec, batch: &mut WitnessBatch,
+    input: impl FnMut(&'static Site, u64, &'static str) -> Input,
 ) -> Result<u32, String> {
-    observe_preparation(&mut ReplayTrace { batch, input }, code, spec, visit)
+    prepare_traced(code, spec, batch, input)
         .map(|region| if region.is_some() { WAVE_DELIVERY } else { 0 })
 }
 
@@ -571,9 +591,11 @@ fn prepare_with<const REPLAY: bool>(
     let mut has_packer_write = false;
     let mut has_poll = false;
     for i in code {
-        proofs.adopt(BAD_MESSAGE, Some(i.pc), trace.check(BAD_MESSAGE, u64::from(i.pc), |evaluation| message(evaluation, i)))?;
+        proofs.adopt(BAD_MESSAGE, Some(i.pc), trace.varied(BAD_MESSAGE, u64::from(i.pc),
+            || seal_domain::message_class(i), |evaluation| message(evaluation, i)))?;
         let poll = reads_exit(i);
-        proofs.adopt(OUTSIDE_PIXEL, Some(i.pc), trace.check(OUTSIDE_PIXEL, u64::from(i.pc), |evaluation| exit_operand(evaluation, poll, spec.stage)))?;
+        proofs.adopt(OUTSIDE_PIXEL, Some(i.pc), trace.varied(OUTSIDE_PIXEL, u64::from(i.pc),
+            || seal_domain::exit_class(spec.stage, poll), |evaluation| exit_operand(evaluation, poll, spec.stage)))?;
         has_poll |= poll;
         has_packer_write |= is_packer(i) && i.name() == Some("s_setreg_b32");
         uses_special |= poll || is_packer(i) || is_done(i);
@@ -581,7 +603,8 @@ fn prepare_with<const REPLAY: bool>(
     if !uses_special && wave.is_none() && quad.is_none() {
         return Ok(None);
     }
-    trace.check(COLLISION_RANGE, 0, |evaluation| require_collision_inputs(wave, quad, evaluation))?;
+    trace.varied(COLLISION_RANGE, 0, || "packed-collision-inputs",
+        |evaluation| require_collision_inputs(wave, quad, evaluation))?;
     let raw = collision_input(wave) | collision_input(quad);
     if !uses_special {
         check_reads(code, raw, None, proofs, trace)?;
@@ -595,7 +618,8 @@ fn prepare_with<const REPLAY: bool>(
         }
         proofs.project(NON_FRAGMENT, None, domain);
     }
-    proofs.adopt(NON_FRAGMENT, None, trace.check(NON_FRAGMENT, 0, |evaluation| protocol_stage(evaluation, spec.stage)))?;
+    proofs.adopt(NON_FRAGMENT, None, trace.varied(NON_FRAGMENT, 0, || seal_domain::stage_class(spec.stage),
+        |evaluation| protocol_stage(evaluation, spec.stage)))?;
     let wave_slot = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
     let is_guard = |i: &Inst| overlap_guard(i, wave_slot).is_some();
     proofs.adopt(NO_PROTOCOL, None, trace.check(NO_PROTOCOL, 0, |evaluation| protocol(evaluation, code, has_packer_write, has_poll, is_guard)))?;
@@ -608,7 +632,8 @@ fn prepare_with<const REPLAY: bool>(
     let mut releases = code.iter().enumerate().filter(|(_, i)| is_done(i));
     let release = proofs.adopt(NO_RELEASE, None, trace.check(NO_RELEASE, 0, |evaluation| release_present(evaluation, &mut releases)))?;
     proofs.adopt(RELEASE_SHAPE, Some(code[release].pc), trace.check(RELEASE_SHAPE, u64::from(code[release].pc), |evaluation| release_shape(evaluation, code, release, body, &mut releases)))?;
-    proofs.adopt(RELEASE_IMMEDIATE, Some(code[release].pc), trace.check(RELEASE_IMMEDIATE, u64::from(code[release].pc), |evaluation| release_immediate(evaluation, &code[release])))?;
+    proofs.adopt(RELEASE_IMMEDIATE, Some(code[release].pc), trace.varied(RELEASE_IMMEDIATE, u64::from(code[release].pc),
+        || seal_domain::release_class(&code[release]), |evaluation| release_immediate(evaluation, &code[release])))?;
     for (at, i) in code.iter().enumerate() {
         if (start..body).contains(&at) || at == release {
             continue;
@@ -1285,7 +1310,9 @@ fn prove_boundaries<const REPLAY: bool>(
                 proofs.project(VM_OR_TRAP, Some(i.pc), domain);
             }
         }
-        proofs.adopt(VM_OR_TRAP, Some(i.pc), trace.check(VM_OR_TRAP, u64::from(i.pc), |evaluation| early_termination(evaluation, i, phase, spec)))?;
+        proofs.adopt(VM_OR_TRAP, Some(i.pc), trace.varied(VM_OR_TRAP, u64::from(i.pc),
+            || seal_domain::termination_class(phase, decisions::is_terminating(i, spec)),
+            |evaluation| early_termination(evaluation, i, phase, spec)))?;
         if at == region.release {
             proofs.adopt(RELEASE_PHASE, Some(i.pc), trace.check(RELEASE_PHASE, u64::from(i.pc), |evaluation| release_phase(evaluation, i, phase, outstanding)))?;
             phase = 2;

@@ -1,6 +1,6 @@
 //! Bridge between the replay report and the RDNA translator's visitors.
 
-use super::{Outcome, Scope, translation_seal, wiftrans};
+use super::{Outcome, Scope, wiftrans};
 use crate::gpu::{
     native_frame::compute::{At, content_hash},
     offer, offer_modes,
@@ -339,41 +339,24 @@ pub(crate) fn pops_protocol(
     spec: &Spec,
     control: Option<u32>,
 ) {
-    use rdna::seal::{Evaluation, On};
-    use rdna::translate::pops;
-
-    let capture = scope.sealed_capture;
-    let offer = offer_modes::current().digest_bits();
     let program = scope.rdna_programs.program(words);
     let (rows, required) = if let Some((_, rows, required)) = program.pops.iter().find(|(key, _, _)| key == spec) {
         (Arc::clone(rows), *required)
     } else {
         let mut rows = Vec::new();
-        let mut batch = rdna::seal::WitnessBatch::default();
-        let required = pops::observe_prepare_traced(insts, spec, &mut batch, |site, operand| {
-            translation_seal::observed(capture, at, part, site.id, operand, offer,
-                "captured shader and stage register specialization")
-        }, |row| rows.push(row)).ok();
+        let required = what_if::pops_protocol(insts, spec, |row| rows.push(row));
         let rows: Arc<[Visit]> = rows.into();
         program.pops.push((spec.clone(), Arc::clone(&rows), required));
-        if batch.events().next().is_some() {
-            scope.sealed_translations.push(batch);
-        }
         (rows, required)
     };
     for &row in rows.iter() {
         record(scope, at, part, row);
     }
     if let (Some(required @ 1..), Some(control)) = (required, control) {
-        let mut evaluation = Evaluation::<On>::begin(&mut scope.sealed, || {
-            translation_seal::observed(capture, at, part, "site.f41b53c0c61c.1", u64::from(control),
-                offer, "captured PA_SC_SHADER_CONTROL and native producer requirement")
-        });
-        pops::adopt_delivery(&mut evaluation, required, control, |result| {
-            if let Err(reason) = result {
-                scope.shader_checks.detail(at, part, &[reason.into()]);
-            }
-        });
+        let reason = rdna::translate::pops::check_delivery(required, control).err();
+        if let Some(reason) = reason {
+            scope.shader_checks.detail(at, part, &[reason.into()]);
+        }
     }
 }
 
@@ -1174,10 +1157,8 @@ mod tests {
         };
         assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=PASS")).count(), 2);
         assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=FAIL")).count(), 1);
-        assert!(report.lines().any(|line| {
-            line.starts_with("sealed_check=site.c46f020341c4.1 ")
-                && line.contains("branch=pops.collision_range.pass outcome=Pass")
-        }), "{report}");
+        assert!(report.contains("shader_survey=site.f8a4d4d749ce.1 "), "{report}");
+        assert!(!report.contains("sealed_check=site.c46f020341c4.1 "), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }
 

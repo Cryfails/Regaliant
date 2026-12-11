@@ -119,6 +119,13 @@ pub(crate) trait EmissionHook {
         decide(&mut evaluation)
     }
 
+    #[inline(always)]
+    fn evaluate_case<T>(&mut self, row: &'static str, operand: u64, _: impl FnOnce() -> &'static str,
+        decide: impl FnOnce(&mut Evaluation<'_, Self::Seal>) -> T,
+    ) -> T {
+        self.evaluate(row, operand, decide)
+    }
+
     fn skip_instruction(&self, _: u32) -> bool {
         false
     }
@@ -126,6 +133,13 @@ pub(crate) trait EmissionHook {
     fn missing_builder_input(&mut self, _: &'static str) {}
     fn builder_inputs_missing(&self) -> bool {
         false
+    }
+
+    #[inline(always)]
+    fn prepare_pops(
+        &mut self, code: &[Inst], spec: &Spec,
+    ) -> R<Option<translate::pops::Region>> {
+        translate::pops::prepare(code, spec)
     }
 
     #[inline(always)]
@@ -239,6 +253,18 @@ impl Proof {
         decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> bool,
     ) -> bool {
         let pass = hook.evaluate(self.site.id, u64::from(operand), decide);
+        if H::ACTIVE {
+            self.decision(operand, pass, hook);
+        }
+        pass
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn native_guard_case<H: EmissionHook>(
+        &'static self, operand: u32, hook: &mut H, class: impl FnOnce() -> &'static str,
+        decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> bool,
+    ) -> bool {
+        let pass = hook.evaluate_case(self.site.id, u64::from(operand), class, decide);
         if H::ACTIVE {
             self.decision(operand, pass, hook);
         }

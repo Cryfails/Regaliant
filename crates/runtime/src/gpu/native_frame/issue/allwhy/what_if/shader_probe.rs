@@ -631,12 +631,14 @@ fn observe_stored_lod(
     }
     // One native lowering per distinct captured program and stored spec. No
     // shader object creation, submission or access to GPU-produced payloads.
-    let capture = scope.sealed_capture;
-    let mut batch = rdna::seal::WitnessBatch::default();
+    let mut observations = Vec::new();
     let result = scope.shader_checks.translation(TranslationRoute::StoredComputeLod, program, words, spec, |spec| {
         let lowered = crate::gpu::shaders::translate_native_code_unkept_with(words, program, spec.clone(), |code, plan, spec| {
-            super::translation_seal::translate::<true>(capture, at, COMPUTE, &mut batch, code, plan, spec,
-                "stored compute dispatch specialization", |_| {})
+            offer_modes::current().translate_replay_observed(code, plan, spec, |row| {
+                if row.site == LOD_OFFSET {
+                    observations.push(row);
+                }
+            })
         });
         Translation {
             translated: lowered.is_ok(), offer: None, visits: [None; 3], emission: Vec::new(),
@@ -645,8 +647,8 @@ fn observe_stored_lod(
     });
     scope.shader_checks.detail(at, COMPUTE, &result.detail);
     record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, "-");
-    if batch.events().next().is_some() {
-        scope.sealed_translations.push(batch);
+    for row in observations {
+        super::wiftrans_rdna::record(scope, at, COMPUTE, row);
     }
 }
 
@@ -710,8 +712,6 @@ fn compute_lowering(
     // dispatch, descriptor substitution or store writes.
     let modes = offer_modes::current();
     let spec = native_store::specialization_spec(&regs, wave64, resources, bindless, false, code, plan, &modes.lod_offer());
-    let capture = scope.sealed_capture;
-    let mut batch = rdna::seal::WitnessBatch::default();
     let result = scope.shader_checks.translation(TranslationRoute::ComputeLowering, hash, words, spec, |spec| {
         let mut lowering = Vec::new();
         let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
@@ -719,11 +719,7 @@ fn compute_lowering(
                 // Padding can replace a candidate. Keep only the result the
                 // specialization adopted, including a final named refusal.
                 lowering.clear();
-                batch = rdna::seal::WitnessBatch::default();
-                crate::gpu::shaders::translate_native_code_unkept_with(words, hash, candidate, |code, plan, spec| {
-                    super::translation_seal::translate::<false>(capture, at, COMPUTE, &mut batch, code, plan, spec,
-                        "compute lowering specialization", |visit| lowering.push(visit))
-                })
+                crate::gpu::shaders::translate_native_code_observed(words, hash, candidate, &mut lowering)
             }));
         match result {
             Ok((_, compiled)) => {
@@ -741,9 +737,6 @@ fn compute_lowering(
     }
     let reason = if result.translated { "-" } else { "compute_native_lowering_refused" };
     record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, reason);
-    if batch.events().next().is_some() {
-        scope.sealed_translations.push(batch);
-    }
 }
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
@@ -2302,21 +2295,13 @@ mod tests {
                     let mut scope = Scope::default();
                     observe_stored_lod(&mut scope, at, hash, &words, Ok(spec));
                     let rows: Vec<_> = scope.shader_test_rows(at, offset).collect();
-                    let mut offsets = scope.sealed_translations.iter().flat_map(|batch| batch.events())
-                        .filter(|(event, _, _)| event.predicate() == "lod.table_offset");
+                    assert!(scope.sealed_translations.is_empty(), "private LOD probes cannot publish");
                     if enabled {
-                        assert!(rows.is_empty());
-                        let (event, _, input) = offsets.next().expect("sealed native table offset");
-                        assert_eq!(event.branch(), "lod.table_offset.pass");
-                        assert_eq!(event.outcome(), rdna::seal::Outcome::Pass);
-                        assert_eq!(input.occurrence.version, 12u64 << 32);
-                        assert_eq!(input.row.check, LOD_OFFSET.id);
                         assert!(matches!(scope.shader_test_rows(at, Check::Translation).next(),
                             Some((COMPUTE, Outcome::Exact(true), _))));
                     } else {
                         assert!(matches!(rows.as_slice(), [(COMPUTE, Outcome::NotApplicable("stored_compute_lod_disabled"), _)]));
                     }
-                    assert!(offsets.next().is_none());
                 }
 
                 let header = headers[0];

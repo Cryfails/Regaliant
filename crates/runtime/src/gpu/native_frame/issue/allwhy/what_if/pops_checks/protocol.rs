@@ -1,11 +1,13 @@
-use super::{CROSSWALK, input, ordered_words, protocol_spec, varied};
-use rdna::seal::{Evaluation, InputKind, On, Provenance, WitnessBatch, registry};
+use super::{input, ordered_words, protocol_spec, varied};
+use rdna::seal::{Evaluation, Input, InputKind, Off, Provenance, WitnessBatch, registry};
 use rdna::tables::{SOP1, SOPC, SOPK, SOPP, Table};
+use rdna::translate::what_if::Site;
 use rdna::translate::{RSRC2_TRAP_PRESENT, Spec, Stage, pops};
 use rspirv::{
     dr::Builder,
     spirv::{FunctionControl, Op},
 };
+use std::collections::HashSet;
 
 const END: u32 = 0xbf81_0000;
 const BODY: usize = 17;
@@ -36,63 +38,56 @@ fn replace(words: &[u32], index: usize, word: u32) -> Vec<u32> {
 }
 
 struct Fixtures<'a> {
-    entries: Vec<registry::Entry<'static>>,
+    entries: &'a [registry::Entry<'static>],
     batch: &'a mut WitnessBatch,
+    supplied: HashSet<(Vec<u32>, Spec)>,
     case: u64,
 }
 
+fn operand_input(
+    entries: &[registry::Entry<'static>],
+    site: &'static Site,
+    class: &'static str,
+    case: u64,
+    operand: u64,
+) -> Input {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.row.check == site.id)
+        .unwrap_or_else(|| panic!("unregistered POPS predicate {}", site.id));
+    let proof = match entry.kind {
+        InputKind::Premise => Provenance::Premise {
+            missing: entry.row.prerequisite,
+            preserved: "decoded program or declared interlock module and selected stage offer",
+        },
+        InputKind::Varied => varied(
+            entry.source,
+            class,
+            "decoded instruction or register and the other protocol operands",
+        ),
+        kind => panic!("unexpected POPS input kind {kind:?}"),
+    };
+    let mut input = input(entry.row, entry.scenario, class, case, proof);
+    input.occurrence.version = operand;
+    input
+}
+
 impl Fixtures<'_> {
-    fn run(&mut self, predicate: &str, class: &str, words: &[u32], spec: &Spec) {
+    fn run(&mut self, words: &[u32], spec: &Spec) {
+        if !self.supplied.insert((words.to_vec(), spec.clone())) {
+            return;
+        }
         let code = rdna::decode_native_program(words).unwrap();
         let expected = pops::delivery_mask(&code, spec);
-        self.evaluate(predicate, class, |evaluation| {
-            assert_eq!(
-                pops::delivery_mask_evaluated(evaluation, &code, spec),
-                expected
-            );
-        });
-    }
-
-    fn evaluate(
-        &mut self,
-        predicate: &str,
-        class: &str,
-        test: impl FnOnce(&mut Evaluation<'_, On>),
-    ) {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.binding.predicate == predicate && entry.class == class)
-            .unwrap_or_else(|| panic!("unregistered POPS fixture {predicate} / {class}"));
-        let proof = match entry.kind {
-            InputKind::Premise => Provenance::Premise {
-                missing: "the supplied shader or module form is selected",
-                preserved: "native decode, ordered protocol, stage and resource layout except the named input",
-            },
-            InputKind::Varied => varied(
-                entry.source,
-                entry.class,
-                "the other instructions and pixel specialization",
-            ),
-            kind => panic!("unexpected POPS input kind {kind:?}"),
-        };
         let case = self.case;
         self.case += 1;
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            input(entry.row, entry.scenario, entry.class, case, proof)
+        let actual = pops::delivery_mask_traced(&code, spec, self.batch, |site, operand, class| {
+            operand_input(self.entries, site, class, case, operand)
         });
-        test(&mut evaluation);
-        drop(evaluation);
-        let branch = entry.binding.branch;
-        assert!(
-            self.batch.events().any(|(event, _, seen)| {
-                seen.row == entry.row && seen.occurrence.command == case && event.branch() == branch
-            }),
-            "{predicate} did not reach {branch} for {class}"
-        );
+        assert_eq!(actual, expected);
     }
 
-    fn interlock(&mut self, predicate: &str, class: &str, ops: &[Op]) {
+    fn interlock(&mut self, ops: &[Op]) {
         let mut builder = Builder::new();
         let void = builder.type_void();
         let function = builder.type_function(void, []);
@@ -110,38 +105,38 @@ impl Fixtures<'_> {
         builder.ret().unwrap();
         builder.end_function().unwrap();
         let mut module = builder.module();
-        self.evaluate(predicate, class, |evaluation| {
-            let _ = pops::mark_ordered_module(evaluation, &mut module);
+        let mut strict = module.clone();
+        let case = self.case;
+        self.case += 1;
+        let actual = pops::mark_ordered_traced(&mut module, self.batch, |site, operand, class| {
+            operand_input(self.entries, site, class, case, operand)
         });
+        let expected = pops::mark_ordered_module(&mut Evaluation::<Off>::off(), &mut strict);
+        assert_eq!(actual, expected);
+        use rspirv::binary::Assemble;
+        assert_eq!(module.assemble(), strict.assemble());
     }
 }
 
-pub(super) fn fixtures(batch: &mut WitnessBatch) {
+pub(super) fn fixtures(batch: &mut WitnessBatch, entries: &[registry::Entry<'static>]) {
     let mut fixtures = Fixtures {
-        entries: registry::parse("wiftrans", CROSSWALK).unwrap(),
+        entries,
         batch,
+        supplied: HashSet::new(),
         case: 0,
     };
     let begin = Op::BeginInvocationInterlockEXT;
     let end = Op::EndInvocationInterlockEXT;
-    for (class, ops) in [
-        ("begin-in-zero-or-end-in-one", &[begin, end][..]),
-        ("interlock-operation-in-other-phase", &[end][..]),
-        ("interlock-operation-in-other-phase", &[begin, begin][..]),
-        (
-            "interlock-operation-in-other-phase",
-            &[begin, end, begin][..],
-        ),
-        ("interlock-operation-in-other-phase", &[begin, end, end][..]),
+    for ops in [
+        &[begin, end][..],
+        &[end],
+        &[begin, begin],
+        &[begin, end, begin],
+        &[begin, end, end],
+        &[],
+        &[begin],
     ] {
-        fixtures.interlock("pops.interlock_order", class, ops);
-    }
-    for (class, ops) in [
-        ("completed-release", &[begin, end][..]),
-        ("no-begin-or-no-end", &[][..]),
-        ("no-begin-or-no-end", &[begin][..]),
-    ] {
-        fixtures.interlock("pops.interlock_complete", class, ops);
+        fixtures.interlock(ops);
     }
 
     let good = ordered_words(false);
@@ -151,127 +146,46 @@ pub(super) fn fixtures(batch: &mut WitnessBatch) {
     let nop = sopp("s_nop", 0);
     for wave64 in [false, true] {
         let spec = protocol_spec(wave64);
-        for (predicate, class) in [
-            ("pops.message", "ordinary-or-exact-sendmsg-seven"),
-            ("pops.exit_operand", "ordinary-or-fragment-exit-operand"),
-            ("pops.protocol_stage", "fragment-special-use"),
-            ("pops.protocol", "guard-or-both-packer-and-poll"),
-            ("pops.protocol_start", "guard-found"),
-            ("pops.wait_shape", "recognized-poll"),
-            ("pops.wave_slot_present", "wave-slot-present"),
-            ("pops.interlock_offer", "offered"),
-            ("pops.release_present", "release-found"),
-            ("pops.release_shape", "unique-release-after-body"),
-            ("pops.release_immediate", "sendmsg-or-zero-combined-end"),
-            ("pops.stray_instruction", "ordinary-outside-poll"),
-            ("pops.initialized_wave", "live-unclobbered-wave"),
-            ("pops.safe_read", "read-disjoint"),
-            ("pops.read_successor", "decoded-edges"),
-            ("pops.direct_flow", "direct-native-translation"),
-            ("pops.boundary_edges", "decoded-edges"),
-            ("pops.forward_edge", "legal-forward-edge"),
-            ("pops.early_termination", "no-early-termination"),
-            (
-                "pops.release_phase",
-                "inside-region-combined-end-or-drained",
-            ),
-            ("pops.no_cross_lane", "ordinary-interlocked-instruction"),
-            ("pops.end_phase", "terminal-after-release"),
-            ("pops.next_edge", "required-edges-present"),
-        ] {
-            fixtures.run(predicate, class, &good, &spec);
-            fixtures.run(predicate, class, &combined, &spec);
-        }
-        for stage in [Stage::Vertex, Stage::Compute] {
+        fixtures.run(&good, &spec);
+        fixtures.run(&combined, &spec);
+        for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
             let other = Spec {
                 stage,
                 ..spec.clone()
             };
-            fixtures.run(
-                "pops.exit_operand",
-                "exit-operand-outside-fragment",
-                &good,
-                &other,
-            );
-            fixtures.run(
-                "pops.protocol_stage",
-                "vertex-or-compute-special-use",
-                &[packer, END],
-                &other,
-            );
+            fixtures.run(&[END], &other);
+            fixtures.run(&good, &other);
+            fixtures.run(&[packer, END], &other);
         }
-        for word in [sopp("s_sendmsg", 0x17), sopp("s_sendmsghalt", 7)] {
-            fixtures.run(
-                "pops.message",
-                "ordered-end-message-unsupported-encoding",
-                &[word, END],
-                &spec,
-            );
+
+        // RDNA2 ISA §12.5, §13.1.5: each SOPP message form is
+        // represented on both sides of the low-nibble and exact-seven tests.
+        for name in ["s_sendmsg", "s_sendmsghalt"] {
+            for immediate in [0, 7, 0x17, u16::MAX] {
+                fixtures.run(&[sopp(name, immediate), END], &spec);
+            }
         }
-        for words in [&[packer, END][..], &[move_to(10, 239), END][..]] {
-            fixtures.run(
-                "pops.protocol",
-                "no-guard-without-packer-poll-pair",
-                words,
-                &spec,
-            );
-        }
-        fixtures.run(
-            "pops.protocol_start",
-            "no-overlap-guard",
-            &[packer, move_to(10, 239), END],
-            &spec,
-        );
+        fixtures.run(&[move_to(10, 239), END], &spec);
+        fixtures.run(&[packer, move_to(10, 239), END], &spec);
+
         let bad_compare = 0xbf00_0000 | opcode(SOPC, "s_cmp_lt_i32") << 16 | 13 << 8 | 11;
         let bad_packer =
             0xb000_0000 | opcode(SOPK, "s_setreg_b32") << 23 | 10 << 16 | 25 | (1 << 11);
-        for (predicate, class, index, word) in [
-            ("pops.wait_shape", "unmatched-poll", 13, bad_compare),
-            (
-                "pops.wait_shape",
-                "unmodeled-collision-state",
-                6,
-                bad_packer,
-            ),
-            ("pops.release_present", "no-release", RELEASE, nop),
-            (
-                "pops.release_shape",
-                "premature-duplicate-or-unadmitted-release",
-                RELEASE + 1,
-                sopp("s_sendmsg", 7),
-            ),
-            (
-                "pops.stray_instruction",
-                "poll-or-packer-outside-poll",
-                BODY,
-                move_to(28, 239),
-            ),
-            (
-                "pops.initialized_wave",
-                "wave-lost-or-clobbered",
-                0,
-                move_to(1, 128),
-            ),
-            (
-                "pops.safe_read",
-                "reads-live-poll-scratch",
-                BODY,
-                move_to(28, 10),
-            ),
-            ("pops.boundary_edges", "unknown-successors", 0, setpc),
-            (
-                "pops.forward_edge",
-                "bad-shape-or-back-edge",
-                0,
-                sopp("s_branch", (BODY - 1) as u16),
-            ),
+        for (index, word) in [
+            (13, bad_compare),
+            (6, bad_packer),
+            (RELEASE, nop),
+            (RELEASE + 1, sopp("s_sendmsg", 7)),
+            (BODY, move_to(28, 239)),
+            (0, move_to(1, 128)),
+            (BODY, move_to(28, 10)),
+            (0, setpc),
+            (0, sopp("s_branch", (BODY - 1) as u16)),
         ] {
-            fixtures.run(predicate, class, &replace(&good, index, word), &spec);
+            fixtures.run(&replace(&good, index, word), &spec);
         }
         for immediate in [1, 0x101, u16::MAX] {
             fixtures.run(
-                "pops.release_immediate",
-                "combined-end-nonzero-simm16",
                 &replace(
                     &combined,
                     RELEASE,
@@ -280,103 +194,67 @@ pub(super) fn fixtures(batch: &mut WitnessBatch) {
                 &spec,
             );
         }
-        for (predicate, class, other) in [
-            (
-                "pops.wave_slot_present",
-                "wave-slot-disabled",
-                Spec {
-                    cs_rsrc2: 0,
-                    ..spec.clone()
-                },
-            ),
-            (
-                "pops.interlock_offer",
-                "unoffered",
-                Spec {
-                    pops_interlock: false,
-                    ..spec.clone()
-                },
-            ),
-            (
-                "pops.direct_flow",
-                "dispatcher-probe-or-dump",
-                Spec {
-                    force_dispatcher: true,
-                    ..spec.clone()
-                },
-            ),
-        ] {
-            fixtures.run(predicate, class, &good, &other);
-        }
-        fixtures.run(
-            "pops.safe_read",
-            "reads-live-collision-input",
-            &[move_to(20, 1), END],
-            &spec,
-        );
-        fixtures.run(
-            "pops.read_successor",
-            "no-edges-and-no-live-input-outside-region",
-            &[move_to(1, 128), setpc, END],
-            &spec,
-        );
-        fixtures.run(
-            "pops.read_successor",
-            "unknown-edges-live-input-outside-region",
-            &[setpc, END],
-            &spec,
-        );
-        fixtures.run(
-            "pops.early_termination",
-            "terminates-before-release",
-            &replace(&good, BODY, sopp("s_trap", 0)),
-            &Spec {
-                cs_rsrc2: spec.cs_rsrc2 | RSRC2_TRAP_PRESENT,
+        for other in [
+            Spec {
+                cs_rsrc2: 0,
                 ..spec.clone()
             },
-        );
+            Spec {
+                pops_interlock: false,
+                ..spec.clone()
+            },
+            Spec {
+                force_dispatcher: true,
+                ..spec.clone()
+            },
+            Spec {
+                dump: Some((0, [0; 3])),
+                ..spec.clone()
+            },
+        ] {
+            fixtures.run(&good, &other);
+        }
+        fixtures.run(&[move_to(20, 1), END], &spec);
+        fixtures.run(&[move_to(1, 128), setpc, END], &spec);
+        fixtures.run(&[setpc, END], &spec);
+
+        // EXP.VM, presence of the trap handler and before/after release.
+        for position in [BODY, RELEASE + 1] {
+            let mut trapped = good.clone();
+            trapped.splice(position..position, [sopp("s_trap", 0)]);
+            for trap_present in [false, true] {
+                let mut variant = spec.clone();
+                if trap_present {
+                    variant.cs_rsrc2 |= RSRC2_TRAP_PRESENT;
+                }
+                fixtures.run(&trapped, &variant);
+            }
+            for valid_mask in [false, true] {
+                let mut export = good.clone();
+                export.splice(
+                    position..position,
+                    [0xf800_0001 | u32::from(valid_mask) << 12, 0],
+                );
+                fixtures.run(&export, &spec);
+            }
+        }
 
         let mut cross_lane = good.clone();
         cross_lane.splice(BODY..=BODY, [0xd760_0004, 0x0001_3f11]);
-        fixtures.run(
-            "pops.no_cross_lane",
-            "cross-lane-interlocked-instruction",
-            &cross_lane,
-            &spec,
-        );
-
+        fixtures.run(&cross_lane, &spec);
         let mut pending_store = good.clone();
         pending_store.splice(BODY..=BODY, [0xe070_2000, 0x8000_0100]);
+        fixtures.run(&pending_store, &spec);
         fixtures.run(
-            "pops.release_phase",
-            "unadmitted-release-phase-or-counters",
-            &pending_store,
+            &[&[sopp("s_cbranch_scc1", 1), END], good.as_slice()].concat(),
             &spec,
         );
-
-        let premature_end = [&[sopp("s_cbranch_scc1", 1), END], good.as_slice()].concat();
-        fixtures.run(
-            "pops.end_phase",
-            "terminal-before-release",
-            &premature_end,
-            &spec,
-        );
-        fixtures.run(
-            "pops.next_edge",
-            "missing-edge",
-            &good[..RELEASE + 1],
-            &spec,
-        );
-
+        fixtures.run(&good[..RELEASE + 1], &spec);
         let mut equal_join = good.clone();
         equal_join.splice(RELEASE + 1..RELEASE + 1, [sopp("s_cbranch_execz", 1), nop]);
-        fixtures.run("pops.join_phase", "phase-agreement", &equal_join, &spec);
-        let conflicting_join =
-            [&[sopp("s_cbranch_scc1", RELEASE as u16)], good.as_slice()].concat();
+        fixtures.run(&equal_join, &spec);
         fixtures.run(
-            "pops.join_phase",
-            "phase-conflict",
-            &conflicting_join,
+            &[&[sopp("s_cbranch_scc1", RELEASE as u16)], good.as_slice()].concat(),
             &spec,
         );
     }

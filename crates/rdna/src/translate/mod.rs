@@ -1505,7 +1505,7 @@ pub fn outlier_slot(tag: u64) -> u32 {
     (tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 49) as u32 & (OUTLIER_SLOTS - 1)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BindingKind {
     /// u32 array: user data, resolved scalar loads, resource info blocks
     /// (see [`SGPR_DATA_USER`], [`load_offsets`], [`res_info_offset`]).
@@ -1588,7 +1588,7 @@ pub const WATCHDOG_DWORDS: u32 = 36;
 /// The first of the watchdog record's SGPR dwords (s0-s31).
 pub const WATCHDOG_SGPRS_AT: u32 = 4;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Binding {
     pub binding: u32,
     pub kind: BindingKind,
@@ -1604,7 +1604,7 @@ impl Binding {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub struct Output {
     /// Required PA_SC producer enables for a native POPS wait.
     pub pops_delivery_mask: u32,
@@ -1660,7 +1660,7 @@ pub struct Output {
 }
 
 /// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum FirstLane {
     /// A wave64 compute program in a uniform block (every invocation of the group runs it together), more than 32 threads
     /// in the group: each 32-lane subgroup finds its first active lane with a ballot and the two halves of the wave
@@ -4788,7 +4788,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let (pops_region, shadow_pops_missing) = if strict_pops {
-        match pops::prepare(code, spec) {
+        match emission.prepare_pops(code, spec) {
             Ok(region) => (region, false),
             Err(_) if H::SHADOW => {
                 emission.missing_builder_input("pops_protocol_region_unproved");
@@ -4803,7 +4803,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err(pops::WAIT_SEQUENCE.into());
     }
     let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
-    if !shadow_pops_missing && !emit::POPS_MEMORY.native_guard(0, &mut emission, |evaluation| emission_seal::pops_memory(evaluation, needs_pops_memory, pops_memory_model)) && !H::SHADOW {
+    if !shadow_pops_missing && !emit::POPS_MEMORY.native_guard_case(0, &mut emission,
+        || emission_seal::domain::pops_memory_class(needs_pops_memory, pops_memory_model),
+        |evaluation| emission_seal::pops_memory(evaluation, needs_pops_memory, pops_memory_model)) && !H::SHADOW {
         return Err(pops::MEMORY_UNOFFERED.into());
     }
     let lowered = pops_region.map(|r| r.body(code));
@@ -4832,7 +4834,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
-    if !emit::FIXED_BATCHED.native_guard(0, &mut emission, |evaluation| emission_seal::fixed_batched(evaluation, spec)) && !H::SHADOW {
+    if !emit::FIXED_BATCHED.native_guard_case(0, &mut emission,
+        || emission_seal::domain::fixed_batch_class(spec.bindless, spec.batched),
+        |evaluation| emission_seal::fixed_batched(evaluation, spec)) && !H::SHADOW {
         return Err("layout_fixed_unsupported:batched".into());
     }
     if spec.addresses || ring_writes || spec.bindless {
@@ -5936,7 +5940,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             // A declared order of the tests (`Spec::tests_declare`, one execution mode, no cost at run time beyond what the mode itself
             // gives): not with a depth or stencil export, whose early tests are not the ones declared, refused by name.
             let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
-            if !emit::EARLY_DEPTH.native_guard(0, &mut tr.emission, |evaluation| emission_seal::early_depth(evaluation, spec, exports)) {
+            if !emit::EARLY_DEPTH.native_guard_case(0, &mut tr.emission,
+                || emission_seal::domain::depth_declaration_class(spec.tests_declare, exports),
+                |evaluation| emission_seal::early_depth(evaluation, spec, exports)) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
             // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi

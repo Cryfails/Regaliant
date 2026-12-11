@@ -61,6 +61,14 @@ pub(crate) mod translation_checks;
 mod wiftrans;
 mod predicate;
 pub use predicate::StagePredicateVisit;
+
+/// Constructed only on the replay path that consumes native draw lowering.
+pub(crate) struct StageTranslationConsumer(());
+
+#[cfg(test)]
+pub(crate) fn stage_translation_fixture_consumer() -> StageTranslationConsumer {
+    StageTranslationConsumer(())
+}
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
 
@@ -2744,9 +2752,13 @@ impl<C: Census> NativeStages<C> {
     /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
     /// draw binds, so no pair of stages is searched for (no variants).
     fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
+        self.stage_post_with(pre, &mut lower_checked_stage)
+    }
+
+    fn stage_post_with(&mut self, pre: Pre, lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>) -> Result<NativeStage, Refuse> {
         let Pre { code, planned, spec, facts } = pre;
         let tr = translation_input!(Lowered, translation_decision!(PostTranslation,
-            self.translation(&code, &planned.plan, spec), Result::is_ok), |_| {
+            self.translation_with(&code, &planned.plan, spec, facts.stood.is_empty(), lower), Result::is_ok), |_| {
                 Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))
             })?;
         let SgprBlock { words: sgpr_data, loads } = stage_payload(facts.sgpr.clone())?;
@@ -2755,11 +2767,17 @@ impl<C: Census> NativeStages<C> {
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
     fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+        self.stages_with(regs, mem, vs_addr, ps_addr, slot, &mut lower_checked_stage)
+    }
+
+    fn stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>,
+        lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
         let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
         let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
-        let vs = self.stage_post(vs)?;
+        let vs = self.stage_post_with(vs, lower)?;
         let ps = match ps {
-            Some(p) => Some(self.stage_post(p)?),
+            Some(p) => Some(self.stage_post_with(p, lower)?),
             None => None,
         };
         Ok((vs, ps))
@@ -3172,6 +3190,12 @@ impl<C: Census> NativeStages<C> {
     /// The translation of `code` under `spec`, made once per (program, spec): found by the spec's hash, then by full
     /// comparison.
     fn translation(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec) -> Result<Arc<Translated>, Refuse> {
+        self.translation_with(code, plan, spec, true, &mut lower_checked_stage)
+    }
+
+    fn translation_with(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec, proved: bool,
+        lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<Arc<Translated>, Refuse> {
         let spec_hash = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             spec.hash(&mut h);
@@ -3184,7 +3208,7 @@ impl<C: Census> NativeStages<C> {
         // slot per entry class. LOD feedback belongs to the stored module. Keep the spec as given for the key.
         let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
-        let out = lower_stage(&code.insts, plan, &plain).map_err(|e| {
+        let out = lower(code, plan, &plain, proved)?.map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
@@ -3203,9 +3227,6 @@ impl<C: Census> NativeStages<C> {
             }
             failed("translate_failed")
         })?;
-        // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
-        // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
-        stage_translation_offer(&out.spirv, spec.stage, plan, crate::gpu::offer::shader_current(), crate::gpu::offer::current())?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -3445,6 +3466,12 @@ impl<C: Census> NativeStages<C> {
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
+        self.prepare_stages_with(regs, mem, lower_checked_stage)
+    }
+
+    fn prepare_stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>,
+        mut lower: impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.last_error = None;
         self.last_addr = None;
         self.stand_now.clear();
@@ -3462,7 +3489,7 @@ impl<C: Census> NativeStages<C> {
             Instance::Slot(slot) => Some(slot),
             _ => None,
         };
-        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
+        let (vs, ps) = self.stages_with(regs, mem, vs_addr, ps_addr, one_slot, &mut lower).map_err(|r| fail(self, r))?;
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -3638,6 +3665,28 @@ impl<C: Census> Stages for NativeStages<C> {
         Ok(pair)
     }
 
+    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Result<StagePair, &'static str> {
+        use super::issue::allwhy::what_if::translation_seal;
+
+        let (mut pair, vs, ps) = self.prepare_stages_with(regs, mem, |code, plan, spec, proved| {
+            if !proved {
+                return lower_checked_stage(code, plan, spec, proved);
+            }
+            let part = if spec.stage == StageKind::Vertex { 0 } else { 1 };
+            let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at, part,
+                code.hash, &code.insts, plan, spec, "native draw stage specialization");
+            candidate.adopt(StageTranslationConsumer(()), &mut visit.scope.sealed_translations, |out| {
+                accept_stage_translation(out, plan, spec)
+            })
+        })?;
+        if depth_cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
+            self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
+    }
+
     fn last_refusal(&self) -> Option<&'static str> {
         self.last_error
     }
@@ -3720,6 +3769,18 @@ fn sh(regs: &Regs, i: u32) -> u32 {
 #[inline]
 fn lower_stage(insts: &[rdna::Inst], plan: &Plan, spec: &Spec) -> Result<Output, String> {
     translation_decision!(Lowered, crate::gpu::offer_modes::translate_stage(insts, plan, spec), Result::is_ok)
+}
+
+fn lower_checked_stage(code: &Code, plan: &Plan, spec: &Spec, _: bool) -> Result<translate::R<Output>, Refuse> {
+    let result = lower_stage(&code.insts, plan, spec);
+    if let Ok(out) = &result {
+        accept_stage_translation(out, plan, spec)?;
+    }
+    Ok(result)
+}
+
+fn accept_stage_translation(out: &Output, plan: &Plan, spec: &Spec) -> Result<(), Refuse> {
+    stage_translation_offer(&out.spirv, spec.stage, plan, crate::gpu::offer::shader_current(), crate::gpu::offer::current())
 }
 
 #[inline]

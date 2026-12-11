@@ -432,7 +432,7 @@ pub(crate) struct Scope {
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
     pub(crate) sealed_capture: Option<u64>,
-    pub(crate) sealed_translations: Vec<rdna::seal::WitnessBatch>,
+    pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
     translation_shadows: translation_seal::ShadowReports,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
@@ -945,8 +945,8 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         translation_seal::report(&self.sealed, text);
-        for batch in &self.sealed_translations {
-            translation_seal::report(batch, text);
+        for adopted in &self.sealed_translations {
+            translation_seal::report_adopted(adopted, text);
         }
         self.translation_shadows.report(text);
         self.shader_probe.report(text);

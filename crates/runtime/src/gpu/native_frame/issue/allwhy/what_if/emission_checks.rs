@@ -13,6 +13,7 @@ use rdna::translate::{
 };
 
 mod domains;
+pub(super) use domains::ordered as source_order;
 
 const CROSSWALK: &str = include_str!("../catalogue/wiftrans.seal.tsv");
 const END: u32 = 0xbf81_0000;
@@ -39,7 +40,6 @@ impl Fixtures {
         spec: &Spec,
         memory_model: bool,
         premise: &'static str,
-        refused: &[&str],
     ) {
         use translate::what_if::pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES};
         let command = self.command;
@@ -55,37 +55,45 @@ impl Fixtures {
             memory_model,
             &mut self.batch,
             |decision| {
-                let (check, version) = match decision {
-                    TranslationDecision::AdmitLodTable(index) => {
-                        (LOD_TABLE_WRITES.id, index as u64)
-                    }
+                let (check, version, typed_class) = match decision {
+                    TranslationDecision::AdmitLodTable(index) => (
+                        LOD_TABLE_WRITES.id,
+                        index as u64,
+                        Some(super::pops_checks::table_class(&plan.resources[index])),
+                    ),
                     TranslationDecision::LodTableOffset {
                         instruction_pc,
                         load_pc,
                     } => (
                         LOD_OFFSET.id,
                         u64::from(instruction_pc) << 32 | u64::from(load_pc),
+                        Some(super::pops_checks::lod_class(code, load_pc)),
                     ),
-                    TranslationDecision::Emission { row, operand }
-                    | TranslationDecision::Pops { row, operand } => (row, operand),
+                    TranslationDecision::Emission {
+                        row,
+                        operand,
+                        class,
+                    } => (row, operand, class),
+                    TranslationDecision::Pops {
+                        row,
+                        operand,
+                        class,
+                    } => (row, operand, Some(class)),
                 };
                 let entry = self
                     .entries
                     .iter()
                     .find(|entry| entry.row.check == check)
                     .unwrap();
-                let emission = entry.binding.predicate.starts_with("emit.");
-                let class = if refused.contains(&entry.binding.predicate) {
-                    "refused"
-                } else {
-                    "admitted"
-                };
-                let provenance = match (emission, entry.kind) {
-                    (true, InputKind::Premise) => Provenance::Premise {
+                let class = typed_class.unwrap_or_else(|| {
+                    domains::input_class(entry.binding.predicate, version, spec)
+                });
+                let provenance = match entry.kind {
+                    InputKind::Premise => Provenance::Premise {
                         missing: premise,
                         preserved: entry.row.prerequisite,
                     },
-                    (true, InputKind::Varied) => Provenance::Varied {
+                    InputKind::Varied => Provenance::Varied {
                         domain: entry.source,
                         representative: class,
                         preserved: premise,
@@ -96,7 +104,7 @@ impl Fixtures {
                 };
                 Input {
                     row: entry.row,
-                    scenario: if emission { "specialized" } else { "fixture" },
+                    scenario: entry.scenario,
                     class,
                     occurrence: Occurrence {
                         command,
@@ -125,10 +133,10 @@ impl Fixtures {
         }
     }
 
-    fn words(&mut self, words: &[u32], spec: &Spec, premise: &'static str, refused: &[&str]) {
+    fn words(&mut self, words: &[u32], spec: &Spec, premise: &'static str) {
         let code = rdna::decode_native_program(words).unwrap();
         let plan = analyze(&code, spec);
-        self.run(&code, &plan, spec, false, premise, refused);
+        self.run(&code, &plan, spec, false, premise);
     }
 }
 
@@ -168,11 +176,12 @@ fn vop3(opcode: u32, dst: u32, a: u32, b: u32) -> [u32; 2] {
 
 fn preflight(fixture: &mut Fixtures) {
     let cs = spec(Stage::Compute);
-    for (bindless, batched, dump, refused) in [
-        (false, false, None, &[][..]),
-        (true, false, None, &[][..]),
-        (true, true, None, &["emit.fixed_batched"][..]),
-        (true, false, Some((0, [0; 3])), &["emit.fixed_inputs"][..]),
+    for (bindless, batched, dump) in [
+        (false, false, None),
+        (false, true, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some((0, [0; 3]))),
     ] {
         fixture.words(
             &[END],
@@ -183,7 +192,6 @@ fn preflight(fixture: &mut Fixtures) {
                 ..cs.clone()
             },
             "selected compute binding and batch form",
-            refused,
         );
     }
 
@@ -208,7 +216,6 @@ fn preflight(fixture: &mut Fixtures) {
         &global_spec,
         false,
         "captured global load specialization",
-        &[],
     );
     fixture.run(
         &code,
@@ -219,12 +226,15 @@ fn preflight(fixture: &mut Fixtures) {
         },
         false,
         "GPU-resolved slot names a global descriptor",
-        &["emit.resolved_resource"],
     );
-    let mut unbounded = plan.clone();
-    unbounded.resources[0].proven_extent = None;
+    // Without V_MOV_B32's constant proof the native planner must retain an
+    // unbounded vector offset. Keep the actual global pointer provenance.
+    let unbounded_code =
+        rdna::decode_native_program(&[global[0], global[1], global[3], global[4], END]).unwrap();
+    let unbounded = analyze(&unbounded_code, &global_spec);
+    assert_eq!(unbounded.resources[0].proven_extent, None);
     fixture.run(
-        &code,
+        &unbounded_code,
         &unbounded,
         &Spec {
             bindless: true,
@@ -233,7 +243,6 @@ fn preflight(fixture: &mut Fixtures) {
         },
         false,
         "batched global load has a named refusal ring",
-        &["emit.ring_batched"],
     );
     for segment in 0..4 {
         let mut words = global;
@@ -247,15 +256,18 @@ fn preflight(fixture: &mut Fixtures) {
             &global_spec,
             false,
             "RDNA2 ISA Table 102 FLAT SEG encoding",
-            if segment < 2 {
-                &["emit.flat_segment"]
-            } else {
-                &[]
-            },
         );
     }
 
     let ps = spec(Stage::Fragment);
+    let end = rdna::decode_native_program(&[END]).unwrap();
+    fixture.run(
+        &end,
+        &analyze(&end, &ps),
+        &ps,
+        true,
+        "offered Vulkan memory model with no ordered memory effects",
+    );
     for declaration in [
         TestsDeclare::Nothing,
         TestsDeclare::EarlyFragmentTests,
@@ -274,11 +286,6 @@ fn preflight(fixture: &mut Fixtures) {
                     ..ps.clone()
                 },
                 "pixel depth export and declared tests mode",
-                if depth && declaration != TestsDeclare::Nothing {
-                    &["emit.early_depth"]
-                } else {
-                    &[]
-                },
             );
         }
     }
@@ -295,11 +302,6 @@ fn preflight(fixture: &mut Fixtures) {
                 ..ps.clone()
             },
             "batch fragment varying location",
-            if u32::from(location) == translate::BATCH_VARYING {
-                &["emit.batch_input"]
-            } else {
-                &[]
-            },
         );
     }
     for barycentric in [false, true] {
@@ -316,11 +318,6 @@ fn preflight(fixture: &mut Fixtures) {
                 &[END],
                 &wrapped,
                 "CYL_WRAP channels and barycentric device offer",
-                if mask != 0 && !barycentric {
-                    &["emit.cyl_wrap"]
-                } else {
-                    &[]
-                },
             );
         }
     }
@@ -335,11 +332,6 @@ fn preflight(fixture: &mut Fixtures) {
                 ..cs.clone()
             },
             "partial workgroup with a subgroup read",
-            if lane_pad {
-                &[]
-            } else {
-                &["emit.partial_subgroup"]
-            },
         );
     }
     fixture.words(
@@ -349,7 +341,6 @@ fn preflight(fixture: &mut Fixtures) {
             ..cs
         },
         "requested waves outside wave-mask mode",
-        &["emit.wave_fallback"],
     );
 }
 
@@ -380,11 +371,6 @@ fn resource_forms(fixture: &mut Fixtures) {
             &spec,
             false,
             "image sampled with the selected numerical class",
-            if class == NumClass::Any {
-                &["emit.image_class", "emit.image_sample_type"]
-            } else {
-                &[]
-            },
         );
     }
 
@@ -395,8 +381,6 @@ fn resource_forms(fixture: &mut Fixtures) {
             .iter()
             .position(|resource| resource.kind == ResKind::ImageTable)
             .unwrap();
-        let mut no_load = plan.clone();
-        no_load.resources[table].table = None;
         for bindless in [false, true] {
             let mut spec = Spec {
                 bindless,
@@ -410,19 +394,6 @@ fn resource_forms(fixture: &mut Fixtures) {
                 &spec,
                 false,
                 "image table and its scalar load",
-                &[],
-            );
-            fixture.run(
-                &code,
-                &no_load,
-                &spec,
-                false,
-                "image table declaration with unproved scalar load",
-                &[if bindless {
-                    "emit.table_load_fixed"
-                } else {
-                    "emit.table_load_push"
-                }],
             );
             spec.resources[table] = ResSpec::Image {
                 dim: ImageDim::D3OrD2,
@@ -435,7 +406,6 @@ fn resource_forms(fixture: &mut Fixtures) {
                 &spec,
                 false,
                 "image table can select 3D or 2D at runtime",
-                &["emit.table_dimension"],
             );
         }
     }
@@ -464,11 +434,6 @@ fn resource_forms(fixture: &mut Fixtures) {
                 &spec,
                 false,
                 "formatted vertex load at the device input limit",
-                &[if offen != 0 {
-                    "emit.texel_offset"
-                } else {
-                    "emit.vertex_limit"
-                }],
             );
         }
         spec.bindless = true;
@@ -479,7 +444,6 @@ fn resource_forms(fixture: &mut Fixtures) {
             &spec,
             false,
             "formatted vertex load with raw address fallback",
-            &[],
         );
     }
 
@@ -505,22 +469,26 @@ fn resource_forms(fixture: &mut Fixtures) {
             &spec,
             memory_model,
             "ordered pixel storage and Vulkan memory-model offer",
-            if memory_model {
-                &[]
-            } else {
-                &["emit.pops_memory"]
-            },
         );
     }
-    let mut cached_load = plan.clone();
-    cached_load.inst_load.insert(17 * 4, 0);
+    // RDNA2 ISA §13.2 SMEM. S_LOAD_DWORD s20, s[0:1], 0 uses the
+    // proved user-data pointer and an immediate offset. Native analysis
+    // therefore caches it in the command's SGPR data, outside interlock.
+    let mut scalar = ordered_words_for(true, 5);
+    scalar.splice(
+        17..=17,
+        [0xf400_0000 | 20 << 6, u32::from(rdna::OP_NULL) << 25],
+    );
+    let code = rdna::decode_native_program(&scalar).unwrap();
+    spec.resources.clear();
+    let cached_load = analyze(&code, &spec);
+    assert!(cached_load.inst_load.contains_key(&(17 * 4)));
     fixture.run(
         &code,
         &cached_load,
         &spec,
         true,
         "ordered pixel storage with a cached load in the interlock",
-        &["emit.pops_order"],
     );
 }
 
@@ -561,13 +529,11 @@ fn append_forms(fixture: &mut Fixtures) {
         &normal,
         &cs,
         "wave64 paired ballot and EXEC-and-one election",
-        &[],
     );
     fixture.words(
         &by_index,
         &cs,
         "wave64 paired ballot and lane-index election",
-        &[],
     );
     fixture.words(
         &normal,
@@ -576,11 +542,6 @@ fn append_forms(fixture: &mut Fixtures) {
             ..cs.clone()
         },
         "wave32 rejects a paired counter",
-        &[
-            "emit.append_pair",
-            "emit.append_attempt",
-            "emit.append_fallback",
-        ],
     );
     fixture.words(
         &normal,
@@ -589,22 +550,8 @@ fn append_forms(fixture: &mut Fixtures) {
             ..cs.clone()
         },
         "append specialization where compute is required",
-        &[
-            "emit.append_stage",
-            "emit.append_attempt",
-            "emit.append_fallback",
-        ],
     );
-    fixture.words(
-        &[END],
-        &cs,
-        "append request on a program with no append",
-        &[
-            "emit.append_present",
-            "emit.append_attempt",
-            "emit.append_fallback",
-        ],
-    );
+    fixture.words(&[END], &cs, "append request on a program with no append");
     fixture.words(
         &by_index,
         &Spec {
@@ -613,11 +560,10 @@ fn append_forms(fixture: &mut Fixtures) {
             ..cs.clone()
         },
         "lane election goes to the declared per-lane fallback",
-        &["emit.election_fallback"],
     );
 
     let scalar_read = [0xbf00_0000 | op(SOPC, "s_cmp_eq_u32") << 16 | 128 << 8 | 24];
-    for (words, predicate) in [
+    for (words, case) in [
         (
             make(&ballot, &and, &[], exec, &tail[..tail.len() - 2], &[]),
             "emit.append_uniform_result",
@@ -673,56 +619,37 @@ fn append_forms(fixture: &mut Fixtures) {
             "emit.append_lane_result",
         ),
     ] {
-        fixture.words(
-            &words,
-            &cs,
-            "selected native append form with one altered input",
-            &[predicate, "emit.append_attempt", "emit.append_fallback"],
-        );
+        fixture.words(&words, &cs, case);
     }
 }
 
 fn instruction_forms(fixture: &mut Fixtures) {
     let cs = spec(Stage::Compute);
-    for (opcode, name) in SOPP
+    for (opcode, _) in SOPP
         .iter()
         .copied()
         .filter(|(_, name)| *name == "s_branch" || name.starts_with("s_cbranch_"))
     {
-        let accepted = matches!(
-            name,
-            "s_branch"
-                | "s_cbranch_scc0"
-                | "s_cbranch_scc1"
-                | "s_cbranch_vccz"
-                | "s_cbranch_vccnz"
-                | "s_cbranch_execz"
-                | "s_cbranch_execnz"
-        );
         fixture.words(
             &[0xbf80_0001 | u32::from(opcode) << 16, sopp("s_nop", 0), END],
             &cs,
             "named SOPP direct-branch encoding",
-            if accepted { &[] } else { &["emit.sopp_branch"] },
         );
     }
-    for operand in [
-        0, 127, 128, 192, 193, 208, 209, 232, 233, 234, 240, 248, 249, 250, 251, 252, 253, 254, 255,
-    ] {
+    for operand in 0..=255 {
         let words = if operand == 255 {
             vec![sop1("s_mov_b32", 8, operand), 0, END]
         } else {
             vec![sop1("s_mov_b32", 8, operand), END]
         };
+        fixture.words(&words, &cs, "RDNA2 scalar source selector");
+    }
+    let mov = op(rdna::tables::VOP1, "v_mov_b32");
+    for operand in 256..512 {
         fixture.words(
-            &words,
+            &[0x7e00_0000 | mov << 9 | operand, END],
             &cs,
-            "RDNA2 scalar source selector",
-            if (209..=234).contains(&operand) || matches!(operand, 249 | 250 | 254) {
-                &["emit.supported_operand"]
-            } else {
-                &[]
-            },
+            "normalized VOP1 vector source selector",
         );
     }
 }
@@ -754,11 +681,6 @@ fn wave_cases(fixture: &mut Fixtures) {
             &words,
             &cs,
             "workgroup LDS order under a varying VCC branch",
-            if lockstep_off {
-                &["emit.lds_order"]
-            } else {
-                &[]
-            },
         );
         fixture.words(
             &words,
@@ -767,11 +689,6 @@ fn wave_cases(fixture: &mut Fixtures) {
                 ..cs.clone()
             },
             "native swizzle with lane identity under a varying VCC branch",
-            if lockstep_off {
-                &["emit.lds_order", "emit.lane_exchange"]
-            } else {
-                &[]
-            },
         );
     }
     cs.lockstep_off = false;
@@ -782,27 +699,13 @@ fn wave_cases(fixture: &mut Fixtures) {
             words.push(sopp("s_branch", 0));
         }
         words.extend([sopp("s_cbranch_scc1", 2), read[0], read[1], END]);
-        fixture.words(
-            &words,
-            &cs,
-            "lockstep SCC with a varying VCC definition",
-            if from_previous_block {
-                &["emit.scc_definition"]
-            } else {
-                &[]
-            },
-        );
+        fixture.words(&words, &cs, "lockstep SCC with a varying VCC definition");
     }
     for stage in [Stage::Compute, Stage::Fragment] {
         fixture.words(
             &[0x7e10_0501, END],
             &spec(stage),
             "wave64 first-lane read on a 32-lane offered subgroup",
-            if stage == Stage::Fragment {
-                &["emit.first_lane"]
-            } else {
-                &[]
-            },
         );
     }
 
@@ -811,7 +714,6 @@ fn wave_cases(fixture: &mut Fixtures) {
         &[duplicate_position, 0, duplicate_position, 0, END],
         &spec(Stage::Vertex),
         "two additional position exports produce the same named warning",
-        &["emit.warn_unique"],
     );
 }
 
@@ -854,7 +756,6 @@ fn builder_cases(fixture: &mut Fixtures) {
             },
             false,
             "native batched SGPR prologue and resource reads",
-            &[],
         );
     }
     fixture.run(
@@ -867,7 +768,6 @@ fn builder_cases(fixture: &mut Fixtures) {
         },
         false,
         "multiword buffer stores with per-dword marks",
-        &[],
     );
 
     let sample = rdna::decode_native_program(&[0xf080_0108, 0, END]).unwrap();
@@ -900,7 +800,6 @@ fn builder_cases(fixture: &mut Fixtures) {
             },
             false,
             "native sampler declaration and corresponding image operand",
-            &[],
         );
     }
 }
@@ -921,9 +820,9 @@ fn host_options(fixture: &mut Fixtures) {
             (Some("0x20;0x40"), 0x40, !matches!(option, WaveMask)),
         ] {
             let class = if value.is_some() {
-                "admitted"
+                "option-present"
             } else {
-                "refused"
+                "option-absent"
             };
             let entry = fixture
                 .entries
@@ -969,8 +868,28 @@ pub(crate) fn fixtures() -> (WitnessBatch, Vec<crate::seal_audit::DomainProof<'s
     (fixture.batch, domains::proofs(&fixture.entries))
 }
 
+pub(crate) fn validate_domains(entries: &[registry::Entry<'_>]) {
+    domains::validate_registry(entries);
+    super::pops_checks::validate_domains(entries);
+}
+
 #[test]
-fn fixtrem2_sealed_rows_have_no_gaps() {
+fn fixtrem3_domain_rejects_a_missing_decoded_class() {
+    let mut entries = registry::parse("wiftrans", CROSSWALK).unwrap();
+    entries
+        .retain(|entry| entry.binding.predicate != "emit.flat_segment" || entry.class != "scratch");
+    let error = std::panic::catch_unwind(|| domains::validate_registry(&entries))
+        .expect_err("removing a legal class must invalidate the audit");
+    assert!(
+        error
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("emit.flat_segment")
+    );
+}
+
+#[test]
+fn fixtrem3_sealed_rows_have_no_gaps() {
     use crate::seal_audit::{AuditMode, Proofs, Row, verify};
     use rdna::seal::RowKey;
     use std::collections::BTreeSet;
@@ -986,6 +905,7 @@ fn fixtrem2_sealed_rows_have_no_gaps() {
                 | "crates/rdna/src/translate/lodfeed.rs"
         )
     });
+    validate_domains(&entries);
     let keys: BTreeSet<_> = entries.iter().map(|entry| entry.row).collect();
     let rows: Vec<_> = include_str!("../catalogue/wiftrans.tsv")
         .lines()
@@ -1026,5 +946,5 @@ fn fixtrem2_sealed_rows_have_no_gaps() {
         .lock()
         .write_all(audit.report().as_bytes())
         .unwrap();
-    assert_eq!(audit.gap_rows(), 0, "uncovered fixtrem2 rows");
+    assert_eq!(audit.gap_rows(), 0, "uncovered fixtrem3 rows");
 }

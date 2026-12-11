@@ -12,12 +12,14 @@ use super::what_if::{
 };
 use super::{Output, R, SgFrame, Spec, lodfeed};
 
+pub mod domain;
+
 /// A native consumer has reached this operand during the translation.
 pub enum TranslationDecision {
     AdmitLodTable(usize),
     LodTableOffset { instruction_pc: u32, load_pc: u32 },
-    Emission { row: &'static str, operand: u64 },
-    Pops { row: &'static str, operand: u64 },
+    Emission { row: &'static str, operand: u64, class: Option<&'static str> },
+    Pops { row: &'static str, operand: u64, class: &'static str },
 }
 
 struct Trace<'a, F, V> {
@@ -42,7 +44,17 @@ impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for T
         decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
     ) -> T {
         let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            (self.input)(TranslationDecision::Emission { row, operand })
+            (self.input)(TranslationDecision::Emission { row, operand, class: None })
+        });
+        let result = decide(&mut evaluation);
+        adopt(&mut evaluation, result)
+    }
+
+    fn evaluate_case<T>(&mut self, row: &'static str, operand: u64, class: impl FnOnce() -> &'static str,
+        decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
+    ) -> T {
+        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
+            (self.input)(TranslationDecision::Emission { row, operand, class: Some(class()) })
         });
         let result = decide(&mut evaluation);
         adopt(&mut evaluation, result)
@@ -53,6 +65,12 @@ impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for T
             (self.input)(TranslationDecision::AdmitLodTable(index))
         });
         lodfeed::table_admission_evaluated(&mut evaluation, resource)
+    }
+
+    fn prepare_pops(&mut self, code: &[Inst], spec: &Spec) -> R<Option<super::pops::Region>> {
+        super::pops::prepare_traced(code, spec, self.batch, |site, operand, class| {
+            (self.input)(TranslationDecision::Pops { row: site.id, operand, class })
+        })
     }
 
     fn lod_offset(
@@ -75,10 +93,11 @@ impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for T
         module: &mut rspirv::dr::Module,
         _: &mut Observer<REPLAY, impl FnMut(Visit)>,
     ) -> R<()> {
-        super::pops::mark_ordered_traced(module, self.batch, |site, operand| {
+        super::pops::mark_ordered_traced(module, self.batch, |site, operand, class| {
             (self.input)(TranslationDecision::Pops {
                 row: site.id,
                 operand,
+                class,
             })
         })
     }
@@ -579,12 +598,7 @@ pub(super) fn table_load_fixed<P: EvaluationPolicy>(
 ) -> Result<u32, &'static str> {
     match super::preflight::table_load(resource).ok() {
         Some(value) => crate::decide!(P, evaluation, "emit.table_load_fixed.pass", Ok(value)),
-        None => crate::decide!(
-            P,
-            evaluation,
-            "emit.table_load_fixed.fail",
-            Err("image table without its load")
-        ),
+        None => Err("image table without its load"),
     }
 }
 
@@ -595,12 +609,7 @@ pub(super) fn table_load_push<P: EvaluationPolicy>(
 ) -> Result<u32, &'static str> {
     match super::preflight::table_load(resource).ok() {
         Some(value) => crate::decide!(P, evaluation, "emit.table_load_push.pass", Ok(value)),
-        None => crate::decide!(
-            P,
-            evaluation,
-            "emit.table_load_push.fail",
-            Err("image table without its load")
-        ),
+        None => Err("image table without its load"),
     }
 }
 

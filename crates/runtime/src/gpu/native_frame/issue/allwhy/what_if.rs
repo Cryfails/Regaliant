@@ -422,6 +422,8 @@ pub(crate) struct Scope {
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
+    sealed_capture: Option<u64>,
+    compute_shadows: rdna::seal::Shadows,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -457,6 +459,61 @@ struct Snapshot {
 }
 
 impl Scope {
+    pub(in crate::gpu::native_frame) fn compute_evaluation(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        self.compute_evaluation_for(at, epoch, row, rdna::seal::Provenance::Exact {
+            facts: "values used by the ordered replay dispatch",
+        }, 0)
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_device_evaluation(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        let offer = crate::gpu::offer::current()
+            .map(|offer| u64::from(offer.report.limits.max_uniform_buffer_range)).unwrap_or(0);
+        self.compute_evaluation_for(at, epoch, row, rdna::seal::Provenance::Device {
+            offer, observation: "recording on the replay device",
+        }, offer)
+    }
+
+    fn compute_evaluation_for(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+        provenance: rdna::seal::Provenance, device_offer: u64,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        use rdna::seal::{Evaluation, Input, Occurrence, Run};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CAPTURES: AtomicU64 = AtomicU64::new(1);
+        let capture = *self.sealed_capture.get_or_insert_with(|| CAPTURES.fetch_add(1, Ordering::Relaxed));
+        Evaluation::begin(&mut self.sealed, || Input {
+            row,
+            scenario: "dispatch",
+            class: "input",
+            occurrence: Occurrence { command: at.cmd(), version: epoch, generation: at.submit },
+            run: Run::Replay { capture },
+            provenance,
+            device_offer,
+            specialization: "native compute",
+        })
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_partition(
+        &mut self, row: rdna::seal::RowKey<'static>, class: &'static str,
+    ) {
+        self.compute_shadows.partition(rdna::seal::PartitionVisit {
+            row, class, kind: "compute input partition",
+        });
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_estimate(
+        &mut self, row: rdna::seal::RowKey<'static>, pass: bool, premises: &'static str,
+    ) {
+        self.compute_shadows.estimate(rdna::seal::Estimate {
+            row, premises,
+            outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+        });
+    }
+
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn native_outcomes(
         &self, rule: Rule, part: u8,
@@ -933,6 +990,13 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        let compute_witnesses = self.sealed.events().filter(|(witness, _, input)| {
+            input.row.family == "wifcomp" && witness.predicate().starts_with("wifcomp.")
+        }).count();
+        if compute_witnesses != 0 || !self.compute_shadows.estimates().is_empty() || !self.compute_shadows.partitions().is_empty() {
+            let _ = writeln!(text, "compute_seal frame={frame} decisions={compute_witnesses} estimates={} partitions={}",
+                self.compute_shadows.estimates().len(), self.compute_shadows.partitions().len());
+        }
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

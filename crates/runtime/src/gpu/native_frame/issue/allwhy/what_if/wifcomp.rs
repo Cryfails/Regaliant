@@ -463,6 +463,7 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 pub(crate) struct Trace<'a, const ENABLED: bool> {
     scope: Option<&'a mut Scope>,
     at: At,
+    overwrite_epoch: u64,
     reached: u8,
     taint_source: Option<&'static str>,
     assumption: Option<&'static str>,
@@ -470,7 +471,7 @@ pub(crate) struct Trace<'a, const ENABLED: bool> {
 
 impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
-        Self { scope, at, reached: 0, taint_source: None, assumption: None }
+        Self { scope, at, overwrite_epoch: 0, reached: 0, taint_source: None, assumption: None }
     }
 
     pub(crate) fn program_shapes(
@@ -498,8 +499,15 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
                 use crate::gpu::native_frame::{copyproof, fillproof};
                 let copy = copyproof::prove_with(&insts, user_sgprs, &mut trace);
                 let fill = fillproof::prove_with(&insts, user_sgprs, &mut trace);
-                let _ = trace.capture(Check::CopyShape, 0, 0, copy);
-                let _ = trace.capture(Check::FillShape, 0, 0, fill);
+                for (row, pass) in crate::gpu::native_frame::compute::COMPUTE_SHAPE_ROWS
+                    .into_iter().zip([copy.is_ok(), fill.is_ok()])
+                {
+                    scope.compute_shadows.estimate(rdna::seal::Estimate {
+                        row,
+                        outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+                        premises: "surveyed program analysis without a recorded launch",
+                    });
+                }
                 entry.insert(visits)
             }
         };
@@ -530,7 +538,25 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED { self.scope.as_deref_mut() } else { None }
     }
 
+    #[inline(always)]
+    pub(crate) fn seal_scope(&mut self) -> Option<(At, &mut Scope)> {
+        let at = self.at;
+        self.scope().map(|scope| (at, scope))
+    }
+
     /// Mark exactly the private checks that read a tainted specimen.
+    pub(crate) fn overwrite_epoch(&mut self, epoch: u64) {
+        if ENABLED {
+            self.overwrite_epoch = epoch;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn overwrite_scope(&mut self) -> Option<(At, u64, &mut Scope)> {
+        let (at, epoch) = (self.at, self.overwrite_epoch);
+        self.scope().map(|scope| (at, epoch, scope))
+    }
+
     pub(crate) fn with_taint(&mut self, source: Option<&'static str>, observe: impl FnOnce(&mut Self)) {
         if ENABLED {
             let previous = self.taint_source;
@@ -1176,7 +1202,7 @@ mod witnesses;
 #[path = "wifcomp_cp_witnesses.rs"]
 mod cp_witnesses;
 
-fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
+pub(crate) fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
     use crate::seal_audit::LiveOnlyProof;
     use rdna::seal::registry::SiteOwner;
 
@@ -1224,7 +1250,17 @@ pub(crate) fn seal_fixture_batches() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna
     expected.extend(fill_inputs);
     expected.extend(range_inputs);
     expected.extend(dma_inputs);
-    (vec![copy, fill, ranges, dma], expected)
+    let dispatch = crate::gpu::native_frame::compute::fixcompb::fixcompb_fixture_batch();
+    (vec![copy, fill, ranges, dma, dispatch], expected)
+}
+
+#[cfg(test)]
+pub(crate) fn seal_domain_proofs() -> [crate::seal_audit::DomainProof<'static>; 3] {
+    [
+        crate::gpu::native_frame::effects::dma_source_encoding_proof(),
+        crate::gpu::native_frame::compute::fixcompb::fixcompb_domain_proof(),
+        crate::gpu::native_frame::compute::fixcompb::fixcompb_indirect_extent_proof(),
+    ]
 }
 
 #[cfg(test)]
@@ -1236,7 +1272,7 @@ fn wifcomp_seal_audit() {
     let rows = catalogue.catalogue_rows().unwrap();
     let entries = catalogue.entries().unwrap();
     let live_only = live_only_proofs(&rows);
-    let domains = [crate::gpu::native_frame::effects::dma_source_encoding_proof()];
+    let domains = seal_domain_proofs();
     let (batches, expected) = seal_fixture_batches();
     let audit = verify(rows.iter().copied(), &entries, &batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();

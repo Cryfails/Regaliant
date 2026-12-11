@@ -674,15 +674,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         ShadowOutcome::NotApplicable("descriptor_source_pointer_encoding_refused"), None);
                 } else if only_buffer_records_unseen(unseen, res) {
                     let domain = buffer_record_domain(&Vsharp::decode(&w), res, addressed, wave64);
-                    trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                    if let Some(scope) = trace.scope() {
+                        scope.compute_partition(dispatch_seal::VSHARP_RANGE, "V# NUM_RECORDS");
+                    }
+                    trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
                 } else {
                     let partition = joint_buffer_range(&w, unseen, res,
                         |ptr| buffer_pointer_input(&guest, regs, &user, code_base, ptr),
                         |ptr, offset| buffer_memory_input(&guest, regs, &user, code_base, ptr, offset),
                         |v| super::buffer_range(v, res, addressed, wave64).is_ok());
                     match partition {
-                        Ok(BufferPartitions { separated: domain, unknown_aliases: false, .. }) =>
-                            trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None),
+                        Ok(BufferPartitions { separated: domain, unknown_aliases: false, .. }) => {
+                            if let Some(scope) = trace.scope() {
+                                scope.compute_partition(dispatch_seal::VSHARP_RANGE, "ordered V# tuple");
+                            }
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                        }
                         Ok(BufferPartitions { separated, overlapping, .. }) => {
                             if let Some(scope) = trace.scope() {
                                 for (domain, guard) in [
@@ -691,7 +698,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 ] {
                                     if let Some(domain) = domain {
                                         scope.guarded(*at, guard, |scope| {
-                                            scope.native(*at, ShadowCheck::BufferRange.rule(), 0, ShadowOutcome::WifComp(domain),
+                                            scope.compute_partition(dispatch_seal::VSHARP_RANGE, guard);
+                                            scope.named(*at, ShadowCheck::BufferRange.rule(), 0, ShadowOutcome::WifComp(domain),
                                                 Some(resource), None);
                                         });
                                     }
@@ -722,7 +730,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 } else {
                     ShadowOutcome::Exact(readable)
                 };
-                trace.native(ShadowCheck::DescriptorBind, resource, 0, outcome, None);
+                trace.indexed(ShadowCheck::DescriptorBind, resource, 0, outcome, None);
             }
             if !readable {
                 any_unread = true;
@@ -738,14 +746,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if let Some(slot) = slot {
                             let same = buffer_spec(res.formatted, &v) == slot.spec;
                             if descriptor_known {
-                                trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::Exact(same), Some(refusal::SPEC_DIFFERS));
+                                if let Some(scope) = trace.scope() {
+                                    scope.compute_estimate(dispatch_seal::BUFFER_SPEC, same, "surveyed V# and store slot");
+                                }
+                                trace.indexed(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::Exact(same), Some(refusal::SPEC_DIFFERS));
                             }
                             if !same {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
                         let range = if WHAT_IF && descriptor_known {
-                            super::buffer_range_with(&v, res, addressed, wave64, resource, trace)
+                            let range = super::buffer_range(&v, res, addressed, wave64);
+                            if let Some(scope) = trace.scope() {
+                                scope.compute_estimate(dispatch_seal::VSHARP_RANGE, range.is_ok(),
+                                    "surveyed V#, resource use, and wave size");
+                            }
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Exact(range.is_ok()),
+                                range.as_ref().err().copied());
+                            range
                         } else {
                             super::buffer_range(&v, res, addressed, wave64)
                         };
@@ -789,7 +807,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                     }
                                 }
                             } else {
-                                trace.native_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
+                                trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Exact(range.is_ok()),
+                                    range.as_ref().err().map(|err| err.verdict));
                             }
                         } else if WHAT_IF {
                             trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("global_range_register_words_unproved"), None);
@@ -805,7 +824,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     let length = super::super::ranges::require_bytes(size, res.kind);
                     if descriptor_known {
-                        trace.native_result(ShadowCheck::BufferSize, resource, 0, &length);
+                        trace.indexed(ShadowCheck::BufferSize, resource, 0, ShadowOutcome::Exact(length.is_ok()), length.as_ref().err().copied());
                     } else {
                         trace.indexed(ShadowCheck::BufferSize, resource, 0, ShadowOutcome::Unresolved("range_unproved"), None);
                     }
@@ -827,7 +846,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         offer.observe(trace, resource, len, offset);
                     }
                     let placement = self.place_with::<WHAT_IF>(cx.io.arena, resource_range, !addressed,
-                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)), (), ());
+                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource, true, None)), (), ());
                     if descriptor_known {
                         trace.native_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {
@@ -845,7 +864,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             } else {
                                 ShadowOutcome::Exact(!unrun_writer)
                             };
-                            trace.native(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
+                            trace.indexed(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
                             if unrun_writer {
                                 out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(placed.range, true) } else { cx.unrun.roots_or_unknown(placed.range) }));
                             }
@@ -879,9 +898,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
                         let may_write = storage_mips_write_only(res);
-                        trace.native(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(may_write), Some("storage_mips_read"));
+                        trace.indexed(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(may_write), Some("storage_mips_read"));
                         let span_fits = storage_mips_span_fits(&t);
-                        trace.native(ShadowCheck::StorageMipSpan, resource, 0,
+                        trace.indexed(ShadowCheck::StorageMipSpan, resource, 0,
                             if descriptor_known { ShadowOutcome::Exact(span_fits) } else { ShadowOutcome::WifComp(ShadowDomain::StorageMipSpan) }, Some("storage_mips_views"));
                         // Keep the legacy secondary reasons based on the read flag.
                         if res.read {
@@ -1420,7 +1439,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         scope.guarded(at, "global_pointer_over_command_entry_addresses", |scope| {
             let mut trace = ShadowTrace::<true>::new(Some(scope), at);
             for range in representatives.into_iter().flatten() {
-                let _ = self.place_with::<true>(guest.arena, range, !addressed, Some((&mut trace, resource)), (), ());
+                let _ = self.place_with::<true>(guest.arena, range, !addressed, Some((&mut trace, resource, true, None)), (), ());
             }
         });
         if halves.iter().all(Option::is_some) {

@@ -33,6 +33,18 @@ pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool)
 
 use super::{ShadowCheck, ShadowOutcome, ShadowTrace};
 
+macro_rules! overwrite_decision {
+    ($trace:expr, $row:ident, $function:ident($($arg:expr),* $(,)?)) => {{
+        let scope = $trace.as_deref_mut().and_then(|trace| trace.overwrite_scope());
+        if let Some((at, epoch, scope)) = scope {
+            let mut evaluation = scope.compute_evaluation(at, epoch, dispatch_seal::$row);
+            dispatch_seal::$function(&mut evaluation, $($arg),*)
+        } else {
+            dispatch_seal::$function(&mut Evaluation::off(), $($arg),*)
+        }
+    }};
+}
+
 fn branch<const WHAT_IF: bool>(
     trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, check: ShadowCheck,
     instance: u64, part: u8, taken: bool, pass: &'static str, fail: &'static str,
@@ -47,8 +59,16 @@ fn stores_only<'a, const WHAT_IF: bool>(
     res: &Resource, stores: Option<&'a Result<Vec<StoreShape>, &'static str>>,
     trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, instance: u64, part: u8,
 ) -> Option<&'a [StoreShape]> {
-    let shapes = stores.and_then(|s| s.as_ref().ok())
-        .filter(|_| write_only_image(res)).map(Vec::as_slice);
+    // An absent or refused proof never requires the resource flag gate on
+    // the ordinary path. The replay path attributes a shape only to a
+    // storage-only image and never promotes an ineligible resource.
+    let shapes = if WHAT_IF && write_only_image(res) {
+        overwrite_decision!(trace, OVERWRITE_SHAPE, overwrite_shapes(stores))
+    } else {
+        dispatch_seal::overwrite_shapes(&mut Evaluation::off(), stores)
+    };
+    let shapes = shapes.filter(|_| overwrite_decision!(trace, OVERWRITE_WRITE_ONLY, overwrite_write_only(res)));
+    let shapes = overwrite_decision!(trace, OVERWRITE_ELIGIBLE, overwrite_eligibility(shapes));
     if WHAT_IF && let Some(trace) = trace {
         for (field, flag) in [res.kind == ResKind::Image, res.written, !res.read, !res.atomic].into_iter().enumerate() {
             trace.native(ShadowCheck::OverwriteWriteOnly, instance, part * 4 + field as u8,
@@ -70,12 +90,12 @@ fn stores_only<'a, const WHAT_IF: bool>(
 
 #[inline]
 fn write_only_image(res: &Resource) -> bool {
-    res.kind == ResKind::Image && res.written && !res.read && !res.atomic
+    dispatch_seal::overwrite_write_only(&mut Evaluation::off(), res)
 }
 
 fn rects_at<const WHAT_IF: bool>(
     shapes: &[StoreShape], l: &Launch<'_>, layers: (u32, u32), rel: u32,
-    mut decide: impl FnMut(&'static str, bool),
+    mut decide: impl FnMut(&'static str, bool), mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
 ) -> Vec<(u32, CoverRect)> {
     let rectangles = if WHAT_IF {
         storeproof::dispatch_rects_with::<true, _>(shapes, l.user, l.groups, l.local, l.whole_groups, layers, &mut decide)
@@ -83,7 +103,7 @@ fn rects_at<const WHAT_IF: bool>(
         storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers)
     };
     rectangles.into_iter().filter_map(|(layer, mip, rect)| {
-        if mip == rel {
+        if overwrite_decision!(trace, OVERWRITE_RECTANGLES, overwrite_matches_level(mip, rel)) {
             if WHAT_IF { decide("rect_mip_requested_level", true); }
             Some((layer, rect))
         } else {
@@ -102,13 +122,18 @@ fn apply<const WHAT_IF: bool>(
 ) {
     let instance = (resource as u64) << 32 | u64::from(rel);
     let shapes = stores_only(res, stores, &mut trace, instance, part);
-    let accepted = shapes.is_some() && launch.whole_groups;
+    let accepted = shapes.is_some() && overwrite_decision!(trace, OVERWRITE_WHOLE, overwrite_whole_launch(launch));
     if WHAT_IF && shapes.is_some() {
         branch(&mut trace, ShadowCheck::OverwriteWhole, instance, part, launch.whole_groups,
             "overwrite_whole_origin_launch", "overwrite_launch_refused");
     }
     let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
-    let Some(shapes) = shapes.filter(|_| accepted) else {
+    let shapes = if part == 0 {
+        overwrite_decision!(trace, OVERWRITE_ARM, overwrite_notification(shapes, accepted))
+    } else {
+        overwrite_decision!(trace, OVERWRITE_DONE, overwrite_notification(shapes, accepted))
+    };
+    let Some(shapes) = shapes else {
         branch(&mut trace, stage, instance, 0, false, "overwrite_notify", "overwrite_skip_notify");
         return;
     };
@@ -119,20 +144,23 @@ fn apply<const WHAT_IF: bool>(
     // when many layers or stores reach the same decision.
     let decisions = std::cell::RefCell::new(Vec::new());
     let observing = WHAT_IF && trace.as_deref_mut().is_some_and(|trace| trace.scope().is_some());
+    let rectangle_trace = std::cell::RefCell::new(if WHAT_IF { trace.as_deref_mut() } else { None });
     notify(&|| {
         let rectangles = if observing {
-            rects_at::<true>(shapes, launch, layers, rel, |route, taken| {
+            let mut current = rectangle_trace.borrow_mut();
+            rects_at::<WHAT_IF>(shapes, launch, layers, rel, |route, taken| {
                 let mut decisions = decisions.borrow_mut();
                 if !decisions.contains(&(route, taken)) {
                     decisions.push((route, taken));
                 }
-            })
+            }, current.as_deref_mut())
         } else {
-            rects_at::<false>(shapes, launch, layers, rel, |_, _| {})
+            rects_at::<false>(shapes, launch, layers, rel, |_, _| {}, None)
         };
         if WHAT_IF { count.set(Some(rectangles.len())); }
         rectangles
     });
+    drop(rectangle_trace);
     if WHAT_IF {
         for (route, taken) in decisions.into_inner() {
             branch(&mut trace, ShadowCheck::OverwriteRects, instance, 2 + part, taken, route, route);

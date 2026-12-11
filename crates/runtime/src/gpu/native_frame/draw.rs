@@ -5759,7 +5759,12 @@ pub(super) fn writer_range_decision<const OBSERVE: bool, const TEXTURE_MEMORY: b
     witness: Option<(&mut DrawVisit<'_>, DecisionForm, Option<&'static str>)>,
 ) -> bool {
     if OBSERVE && let Some((visit, form, reason)) = witness {
-        let blocked = if let Some(mut evaluation) = visit.writer_range_evaluation(reader, form, reason) {
+        // fixm3b1b: the refusal delta in a buffer-like read's set, asked of the command's held executed-write
+        // view, is the related T input of draw.refused_writer_set on this same ledger decision.
+        let related = if !TEXTURE_MEMORY && matches!(form, DecisionForm::Exact) { visit.refused_set_related(range) } else { None };
+        let blocked = if let Some(mut evaluation) = visit.writer_range_evaluation(reader, form, reason)
+            .map(|evaluation| match related { Some(input) => evaluation.with_related_inputs(vec![input]), None => evaluation })
+        {
             admit_writer_range::<_, TEXTURE_MEMORY>(&mut evaluation, book, range)
         } else {
             admit_writer_range::<_, TEXTURE_MEMORY>(&mut rdna::seal::Evaluation::off(), book, range)
@@ -10333,7 +10338,7 @@ fn resolve_source_load<const REPORT: bool>(
     let run_all = REPORT && cx.unrun.run_all();
     let plan = color_pass::Plan::open_with_load_check::<REPORT>(
         cx, named, &[Some(source.0)], &[clear], area, area, evidence, visit.as_deref_mut(),
-        |clear, unknown, holes, slot, base, visit| resolve_load_check::<REPORT>(run_all, clear, unknown, holes, slot, base, visit),
+        |clear, unknown, holes, slot, base, writer, visit| resolve_load_check::<REPORT>(run_all, clear, unknown, holes, slot, base, writer, visit),
     );
     if REPORT && let Some(visit) = visit {
         if plan.as_ref().is_ok_and(|plan| plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic)) {
@@ -10350,10 +10355,20 @@ fn resolve_source_load<const REPORT: bool>(
 #[inline]
 fn resolve_load_check<const REPORT: bool>(
     run_all: bool, clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64,
-    mut visit: Option<&mut DrawVisit<'_>>,
+    writer: Option<&color_pass::AttachmentRead>, mut visit: Option<&mut DrawVisit<'_>>,
 ) -> bool {
     use rdna::seal::Provenance;
-    let diagnostic = if REPORT && run_all && let Some(visit) = visit.as_deref_mut() {
+    // The source's cells have one known producer in the executed-write log: the T input of the same decision.
+    let ordered = if REPORT && run_all && let Some(visit) = visit.as_deref_mut()
+        && let Some(mut evaluation) = color_pass::attachment_evaluation(visit, RESOLVE_LOAD_ROW, writer, slot, base, "fixed_color_resolve")
+    {
+        Some(color_pass::adopt_resolve_load(&mut evaluation, clear, unknown, holes))
+    } else {
+        None
+    };
+    let diagnostic = if let Some(diagnostic) = ordered {
+        diagnostic
+    } else if REPORT && run_all && let Some(visit) = visit.as_deref_mut() {
         // DistinctResolveSource admitted this slot. Classify the clear job and
         // incoming coverage facts before the shared load predicate reads them.
         let (scenario, class, provenance) = match (clear, unknown, holes) {
@@ -10776,6 +10791,19 @@ fn draw_result_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal
     }, 0, "draw_result")
 }
 
+/// A draw that ran adopts the command-local taint book's verdict: a tainted command keeps its reasons.
+#[inline(always)]
+fn adopt_clean_inputs<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unrun: &mut UnrunBook<'_>, cmd: u64,
+) -> bool {
+    let clean = unrun.clean_inputs(evaluation);
+    let clean = rdna::consume_decision!(P, evaluation, "draw.native.clean_inputs.consume", clean);
+    if !clean {
+        unrun.taint_finish(cmd);
+    }
+    clean
+}
+
 #[inline]
 fn draw_result_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, drawn: Result<Drawn, Skip>,
@@ -10825,6 +10853,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
+        if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+            visit.scope.command_load_writers.clear();
+        }
         let result = self.run::<OBSERVE, WHAT_IF>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
         if OBSERVE && let Some(visit) = &mut shadow {
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
@@ -10856,7 +10887,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         match result {
             Ok(d) => {
                 // (`--run-all`: it ran; with a reason found it is tainted.)
-                cx.unrun.taint_finish(at.cmd());
+                if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| visit.clean_inputs_evaluation()) {
+                    adopt_clean_inputs(&mut evaluation, &mut cx.unrun, at.cmd());
+                } else {
+                    adopt_clean_inputs(&mut rdna::seal::Evaluation::off(), &mut cx.unrun, at.cmd());
+                }
                 // Drawn, with holes for what was not proven (GPU-written argument words).
                 for name in d.notes {
                     let mut h = Hole::new(name, c.at);
@@ -11171,6 +11206,10 @@ pub(in crate::gpu::native_frame) mod color_pass;
 pub(in crate::gpu::native_frame) mod tests;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;
+#[cfg(test)]
+mod fixm3b1_loads;
+#[cfg(test)]
+pub(crate) use fixm3b1_loads::attachment_load_writers as fixm3b1_attachment_load_writers;
 #[cfg(test)]
 pub(super) use tests::witness_storage_binding;
 

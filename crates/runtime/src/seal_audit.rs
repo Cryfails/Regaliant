@@ -841,10 +841,11 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         } else if inaccessible {
             count.one_sided += 1;
         } else if row_gaps.is_empty() && !absent_closed.is_empty() {
-            // The present case must fall to the stop's own witnessed pass arm.
+            // The present case must fall to the stop's own registered pass arm: another
+            // row's, or this row's own (every entry of this row is a requirement, and
+            // row_gaps being empty proves it witnessed).
             let unpaired: Vec<_> = absent_closed.iter().filter(|want| {
-                !entries.iter().any(|other| other.row != key
-                    && other.binding.predicate == want.binding.predicate
+                !entries.iter().any(|other| other.binding.predicate == want.binding.predicate
                     && other.binding.outcome == ExpectedOutcome::Pass)
             }).map(|want| want.binding.predicate).collect();
             if unpaired.is_empty() {

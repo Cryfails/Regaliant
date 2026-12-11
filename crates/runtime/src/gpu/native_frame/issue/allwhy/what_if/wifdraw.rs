@@ -3,6 +3,8 @@
 
 pub(in crate::gpu::native_frame) mod indirect;
 pub(in crate::gpu::native_frame) mod stage_t;
+pub(in crate::gpu::native_frame) mod attach_t;
+pub(in crate::gpu::native_frame) mod writer_set_t;
 
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
@@ -493,6 +495,8 @@ pub(crate) struct CarryCheck {
     /// Active is 0. Parked entries are numbered by their slot at this base.
     pub(crate) incarnation: usize,
     pub(crate) verdict: Result<(), &'static str>,
+    /// The named refusal when the previous frame's write log gave no single producer of the cell.
+    pub(crate) writer: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -524,6 +528,10 @@ pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
     batches as fixdrawsc_batches, domains as fixdrawsc_domains, retirements as fixdrawsc_retirements,
     absent_resolve_stops as fixm3b2_absent_resolve_stops, ABSENT_RESOLVE_AT as FIXM3B2_ABSENT_RESOLVE_AT,
     absent_program_stops as fixm3b2b_absent_program_stops,
+};
+#[cfg(test)]
+pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixm3b1b::{
+    clean_inputs_writers as fixm3b1b_clean_inputs_writers, refused_writer_set as fixm3b1b_refused_writer_set,
 };
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_fixdrawsa::domains as fixdrawsa_domains;

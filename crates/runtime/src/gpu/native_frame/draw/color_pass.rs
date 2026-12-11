@@ -124,7 +124,7 @@ impl Plan {
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
-        mut check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&mut DrawVisit<'_>>) -> bool,
+        mut check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&AttachmentRead>, Option<&mut DrawVisit<'_>>) -> bool,
     ) -> Result<Self, &'static str> {
         let loads: [Option<Read>; 8] = std::array::from_fn(|i| {
             reads.get(i).copied().flatten().filter(|_| clears[i].is_none())
@@ -163,6 +163,8 @@ impl Plan {
             what_if_loads(cx, loads, area, &holes, area == preferred, visit);
         }
         let unknown_roots = if unknown && cx.unrun.run_all() { cx.unrun.unknown_roots() } else { Vec::new() };
+        // WhatIf: the command's executed-write view at its read position (absent in every other replay).
+        let writers = if OBSERVE { shadow.as_deref().and_then(|visit| visit.scope.attachment_writers.clone()) } else { None };
         let mut colors = Vec::with_capacity(reads.len());
         for (slot, ((read, clear), holes)) in reads.iter().zip(clears).zip(holes).enumerate() {
             let Some(read) = read else {
@@ -187,8 +189,16 @@ impl Plan {
                     evidence.caused_by(refusal::COLOR_LOAD_UNPROVEN, &hole.name);
                 }
             }
+            // A LOAD reads the attachment's cells: ask the log for their producer. A CLEAR reads nothing.
+            let writer = writers.as_ref().filter(|_| OBSERVE && clear.is_none()).map(|view| {
+                super::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cx.images.attachment_cells(&read.surface, read.layers))
+            });
+            // fixm3b1b: the same answer is the T input of the command's clean-inputs decision.
+            if let (Some(writer), Some(visit)) = (writer.as_ref(), shadow.as_deref_mut()) {
+                visit.scope.command_load_writers.push(writer.clone());
+            }
             let load = if check_load(clear.is_some(), unknown, &holes, slot as u8,
-                read.surface.base, shadow.as_deref_mut())
+                read.surface.base, writer.as_ref(), shadow.as_deref_mut())
             {
                 if unknown {
                     let base = read.surface.base;
@@ -298,7 +308,7 @@ fn load_writers_known<const OBSERVE: bool>(writers: u64, visit: Option<&mut Draw
     color_writer_admission(&mut rdna::seal::Evaluation::off(), writers)
 }
 
-const DIAGNOSTIC_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+pub(super) const DIAGNOSTIC_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     family: "wifdraw", owner: "draw/color_pass.rs::Plan::open", check: "draw.color_pass.diagnostic_load",
     part: "predicate part", prerequisite: "bound slot and strict LOAD result",
 };
@@ -347,13 +357,36 @@ pub(super) fn adopt_resolve_load<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", diagnostic)
 }
 
+/// A LOAD slot's producer in the executed-write log, or the named attribution refusal.
+pub(super) type AttachmentRead = Result<super::allwhy::what_if::wifdraw::attach_t::AttachmentWriter, &'static str>;
+
+/// The T evaluation of a load decision when its cells have one known producer; the refusal is reported.
+pub(super) fn attachment_evaluation<'a>(
+    visit: &'a mut DrawVisit<'_>, row: rdna::seal::RowKey<'static>, writer: Option<&AttachmentRead>, slot: u8, base: u64,
+    specialization: &'static str,
+) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    use super::allwhy::what_if::wifdraw::attach_t::{ATTACHMENT_CLASS, ATTACHMENT_SCENARIO};
+    match writer? {
+        Ok(writer) => visit.resource_evaluation(row, ATTACHMENT_SCENARIO, ATTACHMENT_CLASS, writer.provenance.clone(),
+            writer.generation, 0, specialization),
+        Err(why) => {
+            visit.check(DIAGNOSTIC, slot, Outcome::Unresolved(why), Some(base));
+            None
+        }
+    }
+}
+
 pub(super) fn report_diagnostic_load(visit: &mut DrawVisit<'_>, slot: u8, base: u64, diagnostic: bool) {
     visit.check(DIAGNOSTIC, slot, Outcome::Selector { taken: diagnostic, route: "color_load_diagnostic" }, Some(base));
 }
 
-fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
+fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64,
+    writer: Option<&AttachmentRead>, visit: Option<&mut DrawVisit<'_>>,
+) -> bool {
     if REPORT && let Some(visit) = visit {
-        let diagnostic = if let Some(mut evaluation) = visit.evaluation(
+        let diagnostic = if let Some(mut evaluation) = attachment_evaluation(visit, DIAGNOSTIC_LOAD_ROW, writer, slot, base, "color_pass_load") {
+            adopt_diagnostic_color_load(&mut evaluation, clear, unknown, holes)
+        } else if let Some(mut evaluation) = visit.evaluation(
             DIAGNOSTIC_LOAD_ROW, "observed_load_plan", DIAGNOSTIC_LOAD_SLOTS[slot as usize],
             rdna::seal::Provenance::Exact { facts: "bound slot, clear availability and current native LOAD proof" },
             0, "color_pass_load",

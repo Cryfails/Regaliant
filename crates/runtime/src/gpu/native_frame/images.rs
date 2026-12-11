@@ -46,6 +46,12 @@ mod fixm2a2_writers;
 mod fixm3b3_guestsync;
 #[cfg(test)]
 pub(crate) use fixm3b3_guestsync::sync_cases as fixm3b3_sync_cases;
+mod fixm3b1_attachments;
+#[cfg(test)]
+pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carried_cover_writers as fixm3b1_carried_cover_writers};
+#[cfg(test)]
+pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
+    attachment_view as fixm3b1b_attachment_view};
 #[cfg(test)]
 pub(crate) use fixm2a2_writers::sparse_layout_refused_batch as fixm2a2_sparse_layout_refused;
 mod diagnostics;
@@ -2462,8 +2468,18 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.visit_read_view(base, lo, hi, layers, visit);
     }
 
-    fn what_if_carried_cover(&self, frame: &FrameStart, scope: &mut super::issue::allwhy::what_if::Scope) {
-        self.visit_carried_cover(frame, scope);
+    fn attachment_cells(&self, surface: &Surface, (first, count): (u32, u32))
+        -> Vec<(std::ops::Range<u64>, super::issue::allwhy::writer_log::ReadVersion)>
+    {
+        let Some(e) = self.active.surfaces.get(&self.canon(surface.base)).filter(|e| e.image == surface.image) else {
+            return Vec::new();
+        };
+        (first..first.saturating_add(count).min(e.layers))
+            .map_while(|layer| attachment::carried_cover_read(e, (surface.base, 0, layer))).collect()
+    }
+
+    fn what_if_carried_cover(&self, frame: &FrameStart, prev: Option<&super::issue::allwhy::WriterView>, scope: &mut super::issue::allwhy::what_if::Scope) {
+        self.visit_carried_cover(frame, prev, scope);
     }
 
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {

@@ -749,14 +749,14 @@ pub(crate) mod tests {
         assert!(images.unproven_view(A, A, 0, 0, (0, 1)).is_none());
         assert!(images.unproven_view(A, A, 0, 0, (1, 1)).is_some());
         images.mark_written_levels(A, 0, 0, (1, 1));
-        images.visit_carried_cover(&clean, &mut scope);
+        images.visit_carried_cover(&clean, None, &mut scope);
         assert_eq!(scope.draw_carry.len(), 2);
         assert!(scope.draw_carry.iter().all(|c| c.verdict.is_ok()));
         let mut changed = clean;
         let (base, end) = images.active.surfaces[&A].cell_span(0, 1).expect("second layer span");
         Arc::make_mut(&mut changed.prev.ranges).add(base, end);
         let mut scope = Scope::default();
-        images.visit_carried_cover(&changed, &mut scope);
+        images.visit_carried_cover(&changed, None, &mut scope);
         let probed: BTreeMap<_, _> = scope.draw_carry.iter().map(|c| (c.key, c.verdict.is_ok())).collect();
         assert_eq!(probed[&(A, 0, 0)], true);
         assert_eq!(probed[&(A, 0, 1)], false);

@@ -469,6 +469,18 @@ fn all_five_catalogues_use_one_audit() {
     compute_batches.push(copy_batch);
     expected.extend(copy_inputs);
     expected.extend(wifdraw::take_unit_expected());
+    let (carry_batch, carry_inputs) = crate::gpu::native_frame::images::fixm3b1_carried_cover_writers();
+    draw_batches.push(carry_batch);
+    expected.extend(carry_inputs);
+    let (load_batches, load_inputs) = draw::fixm3b1_attachment_load_writers();
+    draw_batches.extend(load_batches);
+    expected.extend(load_inputs);
+    let (clean_batch, clean_inputs) = wifdraw::fixm3b1b_clean_inputs_writers();
+    draw_batches.push(clean_batch);
+    expected.extend(clean_inputs);
+    let (set_batch, set_inputs) = wifdraw::fixm3b1b_refused_writer_set();
+    draw_batches.push(set_batch);
+    expected.extend(set_inputs);
     // fixm3b2: the native resolve view stops in the draw batches carry this
     // missing-input obligation.
     let resolve_absent = wifdraw::FIXM3B2_ABSENT_RESOLVE_AT;
@@ -482,6 +494,8 @@ fn all_five_catalogues_use_one_audit() {
     draw_batches.extend(program_stops);
     absent.extend(program_expected.iter().map(program_absent_proof));
     expected.extend(program_expected);
+    // fixm3b1b: the carried cover's unspanned cell (its input is already in carry_inputs).
+    absent.push(carried_span_absent_proof(&crate::gpu::native_frame::images::fixm3b1b_absent_span_input()));
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);
@@ -811,6 +825,78 @@ fn resolve_absent_proof(input: &Input) -> AbsentInputProof<'static> {
         searched: RESOLVE_ABSENT_SEARCHED,
         reference: "fixm3b2_resolve_absent_after_view_stop",
     }
+}
+
+const CARRIED_SPAN_SEARCHED: &[(SearchSource, SearchResult<'static>)] = &[
+    (SearchSource::CommandCapture,
+        SearchResult::Absent("the image entry has neither a cell span nor a guest range, so no captured command or page names the cell's guest bytes")),
+    (SearchSource::HostMappings,
+        SearchResult::Absent("an image with no guest range has no host mapping for the cell")),
+    (SearchSource::RunAllWriterVersions,
+        SearchResult::Absent("the executed-write log is asked by guest bytes, and the cell has none to ask with")),
+    (SearchSource::StagingAliasPlaneLifetimes,
+        SearchResult::Absent("staged copies, aliases and planes are keyed by guest spans the cell does not have")),
+    (SearchSource::GpuResources,
+        SearchResult::Absent("the device image holds the cell's texels, never a guest span; the span is the operand the carry checks against the previous frame's guest writers")),
+];
+
+/// The proof for the carried cover's missing-span obligation of one cell.
+fn carried_span_absent_proof(input: &Input) -> AbsentInputProof<'static> {
+    let Provenance::Absent { operand, .. } = input.provenance else { panic!("the carried cell's absent span input") };
+    AbsentInputProof {
+        row: input.row,
+        run: input.run,
+        operand,
+        bytes: None,
+        consumer: input.occurrence,
+        writer: None,
+        expected_writer: "the guest span of a carried cover cell, as the image entry's cell span or guest range",
+        searched: CARRIED_SPAN_SEARCHED,
+        reference: "fixm3b1b_carried_cover_absent_span",
+    }
+}
+
+/// fixm3b1b: span absent closes the carried cover row through the absent
+/// admission; span present falls to its known-writer witness; a proof naming
+/// another cell, or none, leaves the missing-span arm a gap.
+#[test]
+fn fixm3b1b_carried_cover_absent_span() {
+    use crate::gpu::native_frame::images;
+    let runtime = catalogues::runtime_path();
+    let draw = catalogues::Catalogue::in_tree(runtime, "wifdraw").unwrap();
+    let rows = draw.catalogue_rows().unwrap();
+    let entries = draw.entries().unwrap();
+    let (batch, expected) = images::fixm3b1_carried_cover_writers();
+    assert_eq!(expected[1], images::fixm3b1b_absent_span_input());
+    let carry_gaps = |audit: &Audit| audit.missing().iter().filter(|gap| gap.contains(" | draw.attachment.carried_cover | ")).count();
+
+    // Span absent: the native missing-span stop committed on the absent span, the
+    // proof names that cell, and the stop's pass arms are this row's witnessed ones.
+    let proof = carried_span_absent_proof(&expected[1]);
+    let audit = audit_absent(&rows, &entries, &[&batch], &expected, std::slice::from_ref(&proof));
+    assert_eq!(carry_gaps(&audit), 0, "{}", audit.report());
+
+    // Span present: every spanned decision is the known-writer witness, never the absent input.
+    let spanned: Vec<_> = batch.events().filter(|(witness, _, _)| witness.branch() != "draw.attachment.carried_cover.missing_span").collect();
+    assert_eq!(spanned.len(), batch.events().count() - 1);
+    assert!(spanned.iter().all(|(_, _, input)| matches!(input.provenance, rdna::seal::Provenance::OrderedImageWriter { .. })));
+    // Without the unspanned case the missing-span arm stays open.
+    let present_only = audit_absent(&rows, &entries, &[&batch], &expected[..1], std::slice::from_ref(&proof));
+    assert!(carry_gaps(&present_only) >= 1, "{}", present_only.report());
+
+    // A proof naming another cell, or no proof, leaves the stop unproved.
+    let other = images::fixm3b1b_other_cell_input();
+    assert_ne!(other.occurrence, expected[1].occurrence);
+    let wrong = carried_span_absent_proof(&other);
+    for proofs in [std::slice::from_ref(&wrong), &[][..]] {
+        let audit = audit_absent(&rows, &entries, &[&batch], &expected, proofs);
+        assert_eq!(carry_gaps(&audit), 1, "{}", audit.report());
+        assert_reason(&audit, "draw.attachment.carried_cover", "draw.attachment.carried_cover.missing_span", Missing::UnprovedAbsence);
+    }
+    // A proof that skips a source is no proof.
+    let partial = AbsentInputProof { searched: &CARRIED_SPAN_SEARCHED[..4], ..carried_span_absent_proof(&expected[1]) };
+    let audit = audit_absent(&rows, &entries, &[&batch], &expected, std::slice::from_ref(&partial));
+    assert_reason(&audit, "draw.attachment.carried_cover", "draw.attachment.carried_cover.missing_span", Missing::UnprovedAbsence);
 }
 
 fn audit_absent<'a>(

@@ -232,6 +232,9 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P
     dirty: arena::RangeSet,
     /// What the last frame may have written that the image store did not record (see [`seam::PrevWrites`]).
     prev: seam::PrevWrites,
+    /// WhatIf only (None otherwise): the frame that ended's executed-write view at its last position, for the
+    /// next frame start's carried cover producers. Released at that frame start.
+    prev_writers: Option<allwhy::WriterView>,
     /// Per-save diagnostic totals in the selected replay; zero-sized in ordinary replay.
     allwhy: D::Totals,
     device_seal: <D::WhatIf as rdna::seal::EvaluationPolicy>::Batch,
@@ -272,7 +275,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         } else {
             VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())
         }?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), prev_writers: None, allwhy: D::Totals::default(), device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
     }
 
     pub(super) fn attach_sparse_replay(&mut self, host: &FileHost) {
@@ -347,7 +350,8 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             rec.begin_frame(arena.written.clone());
             let start = FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone(), memory: arena.carry_memory() };
             if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
-                consumers.images.what_if_carried_cover(&start, D::what_if(&mut diagnostics));
+                let prev = self.prev_writers.take();
+                consumers.images.what_if_carried_cover(&start, prev.as_ref(), D::what_if(&mut diagnostics));
             }
             consumers.images.begin_frame(&start);
             arena.carry_frame(&self.prev, consumers.images.written_bases(), &consumers.images.written_ranges());
@@ -432,6 +436,11 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
                 super::images::sparse::feed::observe_saved_map_changes(host, frame, &planes, lane, D::what_if(&mut w.allwhy));
             }
             w.holes_after_fence();
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                use allwhy::writer_log::WriterFence as _;
+                // Every write of the frame has completed (the final submit waited): hold its view for the next frame start.
+                self.prev_writers = w.rec.writer_fence.writer_log().and_then(|log| log.read_view(&w.unrun));
+            }
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).
         let gpu_time = sh.world().rec.take_gpu_time(frame);

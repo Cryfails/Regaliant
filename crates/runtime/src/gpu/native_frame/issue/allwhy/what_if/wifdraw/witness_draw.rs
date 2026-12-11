@@ -6,6 +6,8 @@ use super::*;
 
 #[path = "fixdrawsc.rs"]
 pub(crate) mod fixdrawsc;
+#[path = "fixm3b1b.rs"]
+pub(crate) mod fixm3b1b;
 use crate::gpu::native_frame::{
     compute::{Lookup, ProgramRegistry},
     images::{CoverRect, Must, NativeImages},

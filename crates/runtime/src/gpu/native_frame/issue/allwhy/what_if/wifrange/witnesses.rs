@@ -465,6 +465,8 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
         rows - missing(CATALOGUE, &registered).len());
 }
 
+#[path = "witness_tables.rs"] mod witness_tables;
+
 #[test]
 fn wifrange_every_catalogue_row_has_registered_witnesses() {
     let registered = witness_descriptors::coverage();
@@ -479,4 +481,5 @@ fn wifrange_every_catalogue_row_has_registered_witnesses() {
         missing.len(),
         missing.join("\n")
     );
+    witness_tables::audit();
 }

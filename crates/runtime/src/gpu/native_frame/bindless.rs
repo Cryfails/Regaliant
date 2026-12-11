@@ -902,14 +902,25 @@ pub fn table_sizes(sampled_budget: u64, storage_budget: u64) -> Vec<u32> {
 /// binding the array with update after bind needs `descriptorBindingSampledImageUpdateAfterBind`, which covers samplers too; a set
 /// holds at most `maxDescriptorSetUpdateAfterBind*` descriptors of a type). The first refusal by name.
 pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &'static str> {
-    let [nonuniform, update, images, samplers] = table_requirements(f, images, samplers);
-    if !nonuniform || !update {
-        return Err(NONUNIFORM_MISSING);
-    }
-    if !images || !samplers {
-        return Err(TABLE_OVER_LIMIT);
-    }
-    Ok(())
+    table_gate_of_with(f, images, samplers, ())
+}
+
+#[inline]
+fn table_gate_of_with(
+    f: &TableFacts, images: u64, samplers: u64,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Result<(), &'static str> {
+    use super::issue::allwhy::what_if::wifrange::RangeRule as R;
+    let [nonuniform, update, fits_images, fits_samplers] = table_requirements(f, images, samplers);
+    let result = if !nonuniform || !update {
+        Err(NONUNIFORM_MISSING)
+    } else if !fits_images || !fits_samplers {
+        Err(TABLE_OVER_LIMIT)
+    } else {
+        Ok(())
+    };
+    super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
+    result
 }
 
 #[cfg(test)]
@@ -963,9 +974,8 @@ fn table_facts() -> TableFacts {
     })
 }
 
-pub(super) fn observe_table_gate(entries: u64, watch: impl super::issue::allwhy::what_if::wifrange::Watch) -> Option<Result<(), &'static str>> {
-    let offer = crate::gpu::vk::try_ctx().map(|_| table_facts());
-    record_table_gate(entries, 0, offer, watch)
+pub(super) fn observed_table_facts() -> Option<TableFacts> {
+    crate::gpu::vk::try_ctx().map(|_| table_facts())
 }
 
 pub(super) fn record_table_gate(
@@ -993,7 +1003,7 @@ pub(super) fn record_table_gate(
         watch.exact(rule, pass, Some(count));
         watch.record(rule, 1, Outcome::UnsignedWindow { lo: 0, hi: limit.into(), max: u64::MAX }, None, None);
     }
-    let result = table_gate_of(&offer, images, samplers);
+    let result = table_gate_of_with(&offer, images, samplers, watch);
     watch.result(R::TableGate, &result);
     Some(result)
 }

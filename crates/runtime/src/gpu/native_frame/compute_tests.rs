@@ -1566,6 +1566,7 @@ pub(super) mod seam_consumer {
         args_at: u64,
         upload_error: Option<&'static str>,
         dispatch_error: Option<&'static str>,
+        deny_null_storage: bool,
         /// The LOD feedback's device side as the fake gives it (`CsGpu::lod_feed`: the buffer's address, whether the device offers it), where a
         /// dispatch stands to the LOD_STATS packet (`lod_point`), and the taints of the interval a dispatch was told (`lod_note`).
         lod_feed: (u64, bool),
@@ -1589,6 +1590,9 @@ pub(super) mod seam_consumer {
     struct FakeGpu(Arc<Mutex<GpuLog>>);
 
     impl CsGpu for FakeGpu {
+        fn null_storage(&self) -> bool {
+            !self.0.lock().deny_null_storage
+        }
         fn storage_align(&self) -> u64 {
             256
         }
@@ -1698,6 +1702,21 @@ pub(super) mod seam_consumer {
         slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         let c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
         Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false, ring: 0, notes: None }
+    }
+
+    /// Build a production-shaped dispatch fixture without a Vulkan device.
+    pub(in crate::gpu::native_frame) fn with_table_witness_dispatch(
+        f: impl FnOnce(&mut SeamCompute<allwhy::ReplayCensus>, &mut Ctx<'_>, &DispatchPacket, &Regs, u64),
+    ) {
+        let mut t = rig(vec![]);
+        t.gpu.lock().deny_null_storage = true;
+        let mut cx = Ctx::replay(
+            Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun,
+        );
+        f(&mut t.c, &mut cx, &direct_packet([4, 1, 1], 0), &regs_for(READER_AT, TABLE), hash_of(&READER));
+        assert!(t.gpu.lock().runs.is_empty());
+        assert!(t.rec.log.is_empty());
     }
 
     impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {

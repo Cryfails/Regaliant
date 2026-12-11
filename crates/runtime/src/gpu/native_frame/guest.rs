@@ -2,7 +2,7 @@
 //! through the walk's arena, never the process's memory. A word a skipped command may have written, one a dispatch
 //! wrote that the CPU view has not been given, or one the save does not prove is not read: it is a named refusal.
 
-use super::compute::{GuestRange, Verdict, refusal};
+use super::compute::{GuestRange, Verdict, decisive_table_visit, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
 use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
@@ -26,7 +26,20 @@ pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result
         super::ranges::observe_guest_range(Some(range.base), Some(range.len), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    if swizzled() {
+    let linear = !swizzled();
+    if W::ENABLED {
+        watch.under_predicate("guest.rs::scalar_vsharp_range", || {
+            watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
+            decisive_table_visit(watch, R::BufferScalar, 0, "scalar_vsharp_has_linear_layout", linear, Some(u64::from(v.raw[1])));
+            // RDNA2 ISA §7.2.1 and Table 37: scalar loads do not use
+            // either vector address modifier. Cache swizzle is independent.
+            watch.record(R::BufferScalar, 1, Outcome::Relation {
+                domain: "vsharp_word1:u32,vsharp_word3:u32",
+                passes_if: "(word1 & 0x80000000) == 0 && (word3 & 0x00800000) == 0",
+            }, None, None);
+        });
+    }
+    if !linear {
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
     let range = super::ranges::scalar_span(v);
@@ -290,6 +303,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         };
         if W::ENABLED {
             self.watch.exact(R::PointerForm, result.is_ok(), Some(value));
+            decisive_table_visit(self.watch, R::PointerForm, 0, "guest_pointer_address_decodes", result.is_ok(), Some(value));
         }
         result
     }
@@ -297,6 +311,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     #[inline(always)]
     pub(super) fn word_result(&self, rule: R, part: u8, result: &Result<u32, Why>) {
         if W::ENABLED {
+            self.decisive_word(rule, part, result);
             match result {
                 Ok(value) => self.watch.record(rule, part, Outcome::Exact(true), Some(u64::from(*value)), None),
                 Err(why) => {
@@ -307,6 +322,24 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn decisive_word(&self, rule: R, part: u8, result: &Result<u32, Why>) {
+        #[cfg(test)]
+        {
+            let branch = match rule {
+                R::GuestWord => "ordered_guest_read_supplied_word",
+                R::ProvWord => "word_provenance_supplied_value",
+                R::VsharpWord => "descriptor_provenance_supplied_word",
+                R::TableWord => "table_guest_read_supplied_word",
+                R::ResourceWord => "dispatch_provenance_supplied_word",
+                _ => return,
+            };
+            decisive_table_visit(self.watch, rule, part, branch, result.is_ok(), result.as_ref().ok().map(|&word| u64::from(word)));
+        }
+        #[cfg(not(test))]
+        let _ = (rule, part, result);
     }
 
     /// Whether a shader of the frame wrote any byte of `[addr, addr + len)`: the CPU view does not hold what the device holds.
@@ -330,7 +363,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         let r = GuestRange { base: addr, len: 4 };
         let blocked = self.log.is_none() && self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) });
         if W::ENABLED {
-            self.watch.writer(blocked, r, self.unrun, self.blanket);
+            self.watch.under_predicate("guest.rs::GuestReader::unrun_check", || {
+                self.watch.writer(blocked, r, self.unrun, self.blanket);
+                decisive_table_visit(self.watch, R::GuestWriter, 0, "ordered_read_has_no_unrun_writer", !blocked, Some(addr));
+            });
         }
         if blocked {
             match self.lax {
@@ -342,32 +378,66 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     }
 
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
-        let before = if W::ENABLED { self.lax.map(|log| log.borrow().len()) } else { None };
-        let result = self.word_via(addr, 0);
-        if W::ENABLED && let (Some(log), Some(before), Ok(word)) = (self.lax, before, &result) {
-            if let Some(&(_, reason)) = log.borrow().get(before) {
-                self.watch.record(R::GuestWord, 0, Outcome::TaintedWord(reason), Some(u64::from(*word)), None);
-                return result;
-            }
-        }
-        self.word_result(R::GuestWord, 0, &result);
+        self.watch.under_predicate("guest.rs::GuestReader::word", || {
+            self.word_with_evidence(R::GuestWord, 0, || self.word_via(addr, 0))
+        })
+    }
+
+    /// Record the value the ordered reader actually supplies. A substituted
+    /// replay word keeps its taint when a consumer records it under its own rule.
+    #[inline]
+    pub(super) fn word_with_evidence(
+        &self, rule: R, part: u8, read: impl FnOnce() -> Result<u32, Why>,
+    ) -> Result<u32, Why> {
+        let before = self.word_taint_offset();
+        let result = read();
+        self.record_word_since(rule, part, &result, before);
         result
+    }
+
+    #[inline(always)]
+    fn word_taint_offset(&self) -> Option<usize> {
+        if W::ENABLED { self.lax.map(|log| log.borrow().len()) } else { None }
+    }
+
+    #[inline]
+    fn record_word_since(&self, rule: R, part: u8, result: &Result<u32, Why>, before: Option<usize>) {
+        if W::ENABLED
+            && let (Some(log), Some(before), Ok(word)) = (self.lax, before, result)
+            && let Some(&(_, reason)) = log.borrow().get(before)
+        {
+            self.watch.record(rule, part, Outcome::TaintedWord(reason), Some(u64::from(*word)), None);
+            self.decisive_word(rule, part, result);
+            return;
+        }
+        self.word_result(rule, part, result);
     }
 
     /// `word`, through at most `FORWARD_DEPTH` copies: a copy of a copy is the word its first source holds.
     fn word_via(&self, addr: u64, depth: u8) -> Result<u32, Why> {
+        self.watch.under_predicate("guest.rs::GuestReader::word_via", || self.read_current_word(addr, depth))
+    }
+
+    #[inline]
+    fn read_current_word(&self, addr: u64, depth: u8) -> Result<u32, Why> {
         let r = GuestRange { base: addr, len: 4 };
         // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there, unless a proven
         // copy made it from memory the walk holds (`copyproof.rs`): then it is the word the copy read.
         let device = self.gpu_written_raw(addr, 4);
         if W::ENABLED {
             self.watch.route(R::GuestDevice, device, "device_written");
+            decisive_table_visit(self.watch, R::GuestDevice, 0, "ordered_read_uses_device_forwarding", device, Some(addr));
         }
         if device {
-            let source = if depth < FORWARD_DEPTH { self.arena.forward_source(addr) } else { None };
+            let within_budget = depth < FORWARD_DEPTH;
+            let source = if within_budget { self.arena.forward_source(addr) } else { None };
             if W::ENABLED {
-                self.watch.exact(R::GuestCopyDepth, depth < FORWARD_DEPTH, Some(u64::from(depth)));
+                self.watch.exact(R::GuestCopyDepth, within_budget, Some(u64::from(depth)));
+                decisive_table_visit(self.watch, R::GuestCopyDepth, 0, "guest_forwarding_has_depth_budget", within_budget, Some(u64::from(depth)));
                 self.watch.exact(R::GuestCopySource, source.is_some(), Some(addr));
+                if within_budget {
+                    decisive_table_visit(self.watch, R::GuestCopySource, 0, "guest_forwarding_has_current_source", source.is_some(), Some(addr));
+                }
             }
             let Some(source) = source else { return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr)) };
             self.unrun_check(addr)?;
@@ -379,14 +449,22 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             // The skipped writer can change the bytes. Only test whether the
             // existing save supplies contents under the explicit condition
             // that none of the tracked writers changes this dword.
-            let proved = self.arena.save_hole(r).is_none_or(|kind| rewrote_version(self.arena, self.sub, r, kind).is_some());
-            self.watch.assumed_contents(proved, addr);
+            let hole = self.arena.save_hole(r);
+            let version = hole.and_then(|kind| rewrote_version(self.arena, self.sub, r, kind));
+            self.watch.assumed_contents(hole.is_none() || version.is_some(), addr);
+            self.watch.under_proof("skipped_writers_leave_this_dword_unchanged", || {
+                self.watch.route(R::GuestSave, hole.is_some(), "saved_word_has_proof_hole");
+                if hole.is_some() {
+                    self.watch.exact(R::GuestVersion, version.is_some(), self.sub.map(u64::from));
+                }
+            });
         }
         writer?;
         let mut version = None;
         let hole = self.arena.save_hole(r);
         if W::ENABLED {
             self.watch.route(R::GuestSave, hole.is_some(), "saved_word_has_proof_hole");
+            decisive_table_visit(self.watch, R::GuestSave, 0, "guest_read_requires_saved_page_version", hole.is_some(), Some(addr));
         }
         if let Some(kind) = hole {
             // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
@@ -395,7 +473,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             version = rewrote_version(self.arena, self.sub, r, kind);
             if W::ENABLED {
                 self.watch.exact(R::GuestVersion, version.is_some(), self.sub.map(u64::from));
+                decisive_table_visit(self.watch, R::GuestVersion, 0, "ordered_read_found_saved_page_version", version.is_some(), self.sub.map(u64::from));
                 self.watch.exact(R::GuestContents, version.is_some(), Some(addr));
+                decisive_table_visit(self.watch, R::GuestContents, 0, "holed_word_has_proven_versioned_contents", version.is_some(), Some(addr));
             }
             if version.is_none() {
                 match self.lax {
@@ -414,12 +494,14 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 let read = self.arena.read(r, &mut b);
                 if W::ENABLED {
                     self.watch.result(R::GuestRead, &read);
+                    decisive_table_visit(self.watch, R::GuestRead, 0, "arena_reads_current_guest_word", read.is_ok(), Some(addr));
                 }
                 match read {
                     Ok(()) => {}
-                    // `--run-all` (stand-in): a word in no saved block (an arena gap: the save holds no byte there) reads as zero,
-                    // noted by the hole's name.
-                    Err(hole::ARENA_GAP) if self.lax.is_some() => {
+                    // The actual run-all path keeps its stand-in. The
+                    // shadow report needs an observed word: an arena gap
+                    // supplies no bytes for this predicate to evaluate.
+                    Err(hole::ARENA_GAP) if self.lax.is_some() && !W::ENABLED => {
                         if let Some(l) = self.lax {
                             l.borrow_mut().push((addr, hole::ARENA_GAP));
                         }
@@ -452,8 +534,12 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             Ptr::User(i) => {
                 let (lo, hi) = (self.user_word(user, *i as usize), self.user_word(user, *i as usize + 1));
                 if W::ENABLED {
-                    self.watch.exact(R::PointerLo, lo.is_some(), Some(u64::from(*i)));
-                    self.watch.exact(R::PointerHi, hi.is_some(), Some(u64::from(*i) + 1));
+                    self.watch.under_predicate("guest.rs::GuestReader::ptr", || {
+                        self.watch.exact(R::PointerLo, lo.is_some(), Some(u64::from(*i)));
+                        decisive_table_visit(self.watch, R::PointerLo, 0, "pointer_user_low_word_available", lo.is_some(), Some(u64::from(*i)));
+                        self.watch.exact(R::PointerHi, hi.is_some(), Some(u64::from(*i) + 1));
+                        decisive_table_visit(self.watch, R::PointerHi, 0, "pointer_user_high_word_available", hi.is_some(), Some(u64::from(*i) + 1));
+                    });
                 }
                 match (lo, hi) {
                     (Some(lo), Some(hi)) => Ok(lo as u64 | (hi as u64) << 32),
@@ -485,16 +571,22 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     /// bits (amdgpu's 48-bit sign-extended VA, `pointer_address`); a pair with any other bit of them set (the stride and swizzle fields of a
     /// V# lie in them) is refused by name and never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
     pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
-        let raw = self.ptr(p, user, code_base);
-        if W::ENABLED && raw.is_err() {
-            if let Ptr::User(index) = p {
-                let high = self.user_word(user, *index as usize + 1);
-                self.watch.record(R::PointerForm, 0, pointer_upper_outcome(high), high.map(u64::from), None);
-            } else {
-                self.watch.unknown(R::PointerForm, "pointer_value_unproved");
+        self.watch.under_predicate("guest.rs::GuestReader::ptr_addr", || {
+            let raw = self.ptr(p, user, code_base);
+            if W::ENABLED {
+                if let Ptr::User(index) = p {
+                    let high = self.user_word(user, *index as usize + 1);
+                    self.watch.exact(R::PointerHi, high.is_some(), Some(u64::from(*index) + 1));
+                    decisive_table_visit(self.watch, R::PointerHi, 0, "guest_pointer_address_has_user_high_word", high.is_some(), Some(u64::from(*index) + 1));
+                    if raw.is_err() {
+                        self.watch.record(R::PointerForm, 0, pointer_upper_outcome(high), high.map(u64::from), None);
+                    }
+                } else if raw.is_err() {
+                    self.watch.unknown(R::PointerForm, "pointer_value_unproved");
+                }
             }
-        }
-        self.pointer(raw?)
+            self.pointer(raw?)
+        })
     }
 
     fn word_pair(&self, at: u64, address: bool) -> Result<u64, Why> {
@@ -523,7 +615,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
         })();
-        self.word_result(R::ProvWord, 0, &result);
+        self.watch.under_predicate("guest.rs::GuestReader::prov", || self.word_result(R::ProvWord, 0, &result));
         result
     }
 
@@ -537,7 +629,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     let at = a + *off as u64;
                     let device = self.gpu_written(at, 8);
                     if W::ENABLED {
-                        self.watch.route(R::PointerDevice, device, "device_written_pair");
+                        self.watch.under_predicate("guest.rs::GuestReader::chain_ptr", || {
+                            self.watch.route(R::PointerDevice, device, "device_written_pair");
+                            decisive_table_visit(self.watch, R::PointerDevice, 0, "memory_pointer_uses_device_chain", device, Some(at));
+                        });
                     }
                     if device {
                         if W::ENABLED {
@@ -561,15 +656,24 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
 
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
-        scalar_vsharp_range_with(&self.binding_vsharp(words, user, code_base)?, self.watch)
+        let descriptor = self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || {
+            self.read_binding_vsharp(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"))
+        });
+        scalar_vsharp_range_with(&descriptor?, self.watch)
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || self.read_binding_vsharp(words, user, code_base, None))
+    }
+
+    #[inline]
+    fn read_binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64, caller: Option<&'static str>) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         let mut known = [None; 4];
         let mut first = None;
         for (i, (word, prov)) in raw.iter_mut().zip(words).enumerate() {
+            let taint_offset = self.word_taint_offset();
             let result = self.chain_prov(prov, user, code_base).and_then(|value| match value {
                 Val::Known(value) => Ok(value),
                 Val::Gpu(chain) => {
@@ -579,7 +683,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base))
                 }
             });
-            self.word_result(R::VsharpWord, i as u8, &result);
+            self.record_word_since(R::VsharpWord, i as u8, &result, taint_offset);
+            if W::ENABLED && let Some(caller) = caller {
+                self.watch.under_predicate(caller, || self.record_word_since(R::VsharpWord, i as u8, &result, taint_offset));
+            }
             if W::ENABLED && i == 3 {
                 // TYPE and reserved bits are siblings of the missing words.
                 // They do not require an address, stride or record count.
@@ -604,6 +711,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         let untouched = before == self.lax.map(|l| l.borrow().len());
         if W::ENABLED {
             self.watch.exact(R::VsharpUntainted, untouched, Some(v.base));
+            decisive_table_visit(self.watch, R::VsharpUntainted, 0, "vsharp_has_no_substituted_word", untouched, Some(v.base));
         }
         if !untouched {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
@@ -613,11 +721,28 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
 
     fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
         let at = range.base + u64::from(off);
+        let aligned = off & 3 == 0;
+        let fits = u64::from(off) + 8 <= range.len;
         if W::ENABLED {
-            self.watch.exact(R::PointerAligned, off & 3 == 0, Some(u64::from(off)));
-            self.watch.exact(R::PointerFits, u64::from(off) + 8 <= range.len, Some(range.len));
+            self.watch.under_predicate("guest.rs::GuestReader::pointer_slot", || {
+                self.watch.exact(R::PointerAligned, aligned, Some(u64::from(off)));
+                decisive_table_visit(self.watch, R::PointerAligned, 0, "scalar_pointer_slot_is_dword_aligned", aligned, Some(u64::from(off)));
+                self.watch.exact(R::PointerFits, fits, Some(u64::from(off)));
+                if aligned {
+                    decisive_table_visit(self.watch, R::PointerFits, 0, "aligned_scalar_slot_contains_two_words", fits, Some(u64::from(off)));
+                }
+                // RDNA2 ISA §7.2.1: scalar dwords are aligned. The
+                // pointer consumes two dwords in the declared Table 37 span.
+                self.watch.record(R::PointerAligned, 1, Outcome::MaskEqual { mask: 3, expected: 0 }, None, None);
+                let hi = range.len.checked_sub(8);
+                self.watch.record(R::PointerFits, 1, Outcome::UnsignedWindow {
+                    lo: u64::from(hi.is_none()),
+                    hi: hi.unwrap_or(0),
+                    max: u64::from(u32::MAX),
+                }, Some(range.len), Some("declared_scalar_span_bytes"));
+            });
         }
-        if off & 3 != 0 || u64::from(off) + 8 > range.len {
+        if !aligned || !fits {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
         }
         Ok(at)
@@ -627,7 +752,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         let at = self.pointer_slot(range, off)?;
         let device = self.gpu_written(at, 8);
         if W::ENABLED {
-            self.watch.route(R::PointerDevice, device, "device_written_slot");
+            self.watch.under_predicate("guest.rs::GuestReader::pointer_in_binding", || {
+                self.watch.route(R::PointerDevice, device, "device_written_slot");
+                decisive_table_visit(self.watch, R::PointerDevice, 0, "validated_pointer_slot_uses_device_chain", device, Some(at));
+            });
         }
         if device {
             if W::ENABLED {
@@ -648,7 +776,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     pub(super) fn word_src(&self, addr: u64) -> Result<Src, Why> {
         let device = self.gpu_written(addr, 4);
         if W::ENABLED {
-            self.watch.route(R::GuestDevice, device, "device_word_chain");
+            self.watch.under_predicate("guest.rs::GuestReader::word_src", || {
+                self.watch.route(R::GuestDevice, device, "device_word_chain");
+                decisive_table_visit(self.watch, R::GuestDevice, 0, "table_word_uses_device_chain", device, Some(addr));
+            });
         }
         if device {
             return Ok(Src::Chain(Chain { base: addr, ops: vec![Op::Deref32(0)] }));
@@ -681,7 +812,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
         })();
         if W::ENABLED {
-            self.watch.exact(R::PointerPair, d.len() == 2, Some(d.len() as u64));
+            self.watch.under_predicate("guest.rs::GuestReader::pair_addr", || {
+                self.watch.exact(R::PointerPair, d.len() == 2, Some(d.len() as u64));
+                decisive_table_visit(self.watch, R::PointerPair, 0, "pointer_pair_resolves", result.is_ok(), Some(d.len() as u64));
+            });
         }
         result
     }
@@ -719,11 +853,16 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }),
         })();
         if W::ENABLED && !matches!(p, Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..)) {
-            match &result {
-                Ok(Val::Known(word)) => self.watch.exact(R::ProvWord, true, Some(u64::from(*word))),
-                Ok(Val::Gpu(chain)) => self.watch.unknown_payload(R::ProvWord, 0, Some(chain.base)),
-                Err(why) => self.watch.record(R::ProvAddress, 0, Outcome::Unresolved(why.verdict), why.addr, None),
-            }
+            self.watch.under_predicate("guest.rs::GuestReader::chain_prov", || {
+                match &result {
+                    Ok(Val::Known(word)) => self.watch.exact(R::ProvWord, true, Some(u64::from(*word))),
+                    Ok(Val::Gpu(chain)) => self.watch.unknown_payload(R::ProvWord, 0, Some(chain.base)),
+                    Err(_) => {}
+                }
+                decisive_table_visit(self.watch, R::ProvAddress, 0, "memory_provenance_resolves", result.is_ok(), None);
+                self.watch.record(R::ProvAddress, 0, Outcome::Exact(result.is_ok()),
+                    result.as_ref().err().and_then(|why| why.addr), result.as_ref().err().map(|why| why.verdict));
+            });
         }
         result
     }

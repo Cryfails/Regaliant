@@ -499,7 +499,7 @@ impl Scope {
         self.checks.entry(at).or_default().push(Check {
             rule: Rule::Range(wifrange::RangeRule::TableNullSelected), part: 2, outcome,
             value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
-            site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None }),
+            site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None, predicate: None }),
             range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
         });
     }
@@ -538,7 +538,7 @@ impl Scope {
                 checks.push(Check {
                     rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
                     value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
-                    site: Some(wifrange::Site { stage, resource: Some(resource), row: None }),
+                    site: Some(wifrange::Site { stage, resource: Some(resource), row: None, predicate: None }),
                     range_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
                 });
             }

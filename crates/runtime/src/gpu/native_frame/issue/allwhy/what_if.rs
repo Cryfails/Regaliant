@@ -172,6 +172,20 @@ struct Check {
     reason: Option<&'static str>,
     guard: Vec<&'static str>,
     blockers: Vec<Blocker>,
+    #[cfg(test)]
+    native_predicate: bool,
+}
+
+impl Check {
+    fn from_predicate(rule: Rule, part: u8, outcome: Outcome, value: Option<u64>,
+        reason: Option<&'static str>, blockers: Vec<Blocker>,
+    ) -> Self {
+        Self {
+            rule, part, outcome, value, reason, blockers, guard: Vec::new(),
+            #[cfg(test)]
+            native_predicate: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +263,8 @@ impl Scope {
         visits.push(Check {
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
             reason: None, guard: Vec::new(), blockers: Vec::new(),
+            #[cfg(test)]
+            native_predicate: false,
         });
     }
 
@@ -259,11 +275,15 @@ impl Scope {
         }
     }
 
-    pub(in crate::gpu::native_frame::issue) fn cp_readback_fence(
+    pub(crate) fn cp_readback_fence(
         &mut self, at: At, route: wifcomp::Check, result: Result<(), &'static str>,
     ) {
         self.cp_fence(result);
-        self.check(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)), None);
+        if route == wifcomp::Check::WatchdogFence {
+            self.native_result(at, route.rule(), 0, &result);
+        } else {
+            self.check(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)), None);
+        }
     }
 
     pub(crate) fn fence(&mut self) {
@@ -273,21 +293,28 @@ impl Scope {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
                 continue;
             };
-            self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Exact(true), Some(snap.facts.epoch));
-            if snap.facts.start != [Some(0); 3] {
+            self.native(snap.at, Rule::ArgumentSnapshot, 0,
+                Outcome::Tainted { pass: true, source: "ordered_argument_snapshot" }, Some(snap.facts.epoch), None);
+            if snap.facts.start.iter().flatten().any(|&start| !crate::gpu::native_frame::compute::indirect_axis_at_origin(start)) {
                 continue;
             }
             let checks = self.checks.entry(snap.at).or_default();
             for (axis, word) in words.into_iter().enumerate() {
-                if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
-                    checks.push(Check {
-                        rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass, source: "versioned_indirect_argument" },
-                        value: Some(u64::from(word)), reason: None, guard: Vec::new(),
-                        blockers: vec![Blocker {
-                            source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
-                            len: 4, epoch: snap.facts.epoch,
-                        }],
+                let out = indirect_group_outcome(Some(word), (u32::MAX, word),
+                    snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]);
+                if let Outcome::Exact(pass) = out {
+                    let mut blockers = checks.iter().find(|check| check.rule == Rule::IndirectGroups && check.part == axis as u8)
+                        .map_or_else(Vec::new, |check| check.blockers.clone());
+                    blockers.push(Blocker {
+                        source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
+                        len: 4, epoch: snap.facts.epoch,
                     });
+                    let mut visit = Check::from_predicate(Rule::IndirectGroups, axis as u8,
+                        Outcome::Tainted { pass, source: "versioned_indirect_argument" }, Some(u64::from(word)), None, blockers);
+                    if snap.facts.start.contains(&None) {
+                        visit.guard.push("indirect_start_is_zero");
+                    }
+                    checks.push(visit);
                 }
             }
         }
@@ -298,7 +325,8 @@ impl Scope {
     ) {
         let recorded = self.record_snapshot(at, range, facts, source, recorder);
         if let Err(reason) = recorded {
-            self.check(at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved(reason), None);
+            self.native(at, Rule::ArgumentSnapshot, 0,
+                Outcome::Tainted { pass: false, source: "ordered_argument_snapshot" }, Some(facts.epoch), Some(reason));
         }
     }
 
@@ -332,7 +360,24 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: Vec::new(), blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check {
+            rule, part, outcome, value, reason, guard: Vec::new(), blockers: Vec::new(),
+            #[cfg(test)]
+            native_predicate: false,
+        });
+    }
+
+    pub(crate) fn native(
+        &mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>,
+        reason: Option<&'static str>,
+    ) {
+        self.checks.entry(at).or_default().push(Check::from_predicate(rule, part, outcome, value, reason, Vec::new()));
+    }
+
+    pub(crate) fn native_result<T>(
+        &mut self, at: At, rule: Rule, part: u8, result: &Result<T, &'static str>,
+    ) {
+        self.native(at, rule, part, Outcome::Exact(result.is_ok()), None, result.as_ref().err().copied());
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -385,13 +430,13 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: Vec::new(), blockers: writer_blockers.clone() });
+        checks.push(Check::from_predicate(Rule::ArgumentWriter, 0, writer, None, None, writer_blockers.clone()));
         for (axis, start) in facts.start.into_iter().enumerate() {
-            checks.push(Check {
-                rule: Rule::DispatchStart, part: axis as u8,
-                outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: Vec::new(), blockers: Vec::new(),
-            });
+            checks.push(Check::from_predicate(
+                Rule::DispatchStart, axis as u8,
+                start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(crate::gpu::native_frame::compute::indirect_axis_at_origin(n))),
+                start.map(u64::from), None, Vec::new(),
+            ));
         }
         // The argument job checks every dimension even when a different dimension is zero.
         // The zero work predicate is separate from the argument job's validity predicates.
@@ -402,7 +447,11 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), blockers: Vec::new() });
+        checks.push(Check {
+            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), blockers: Vec::new(),
+            #[cfg(test)]
+            native_predicate: false,
+        });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -417,19 +466,23 @@ impl Scope {
                     sources.push(Blocker { source: "argument_version_unavailable", writer: None, base: span.base, len: 4, epoch: facts.epoch });
                 }
             }
-            let outcome = if facts.start.iter().any(|start| start.is_some_and(|x| x != 0)) {
+            let known_nonzero_start = facts.start.iter().flatten()
+                .any(|&start| !crate::gpu::native_frame::compute::indirect_axis_at_origin(start));
+            let start_guard = !known_nonzero_start && facts.start.contains(&None);
+            let outcome = if known_nonzero_start {
                 Outcome::NotApplicable("nonzero_start")
-            } else if facts.start.contains(&None) {
-                Outcome::Unresolved("zero_start_unproved")
             } else {
-                let outcome = indirect_group_outcome(value, facts.threads, facts.local[axis], facts.max_groups[axis]);
-                match (outcome, facts.partial[axis]) {
-                    (Outcome::Interval { pass_through }, (known_mask, known_value)) if known_mask != 0 =>
-                        Outcome::MaskedInterval { pass_through, known_mask, known_value },
+                let outcome = indirect_group_outcome(value, facts.partial[axis], facts.threads, facts.local[axis], facts.max_groups[axis]);
+                match (outcome, start_guard) {
+                    (Outcome::Exact(pass), true) => Outcome::Assumed { pass, proof: "indirect_start_is_zero" },
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: Vec::new(), blockers: sources });
+            let mut visit = Check::from_predicate(Rule::IndirectGroups, axis as u8, outcome, value.map(u64::from), None, sources);
+            if start_guard && !matches!(outcome, Outcome::Assumed { .. }) {
+                visit.guard.push("indirect_start_is_zero");
+            }
+            checks.push(visit);
         }
     }
 
@@ -571,20 +624,29 @@ impl Scope {
     }
 }
 
-fn indirect_group_outcome(value: Option<u32>, threads: bool, local: Option<u32>, limit: u32) -> Outcome {
+fn indirect_group_outcome(
+    value: Option<u32>, partial: (u32, u32), threads: bool, local: Option<u32>, limit: u32,
+) -> Outcome {
     // VUID-VkDispatchIndirectCommand-x-00417 (Y/Z 00418/00419): "must be less
     // than or equal to" maxComputeWorkGroupCount for the corresponding axis.
     // JOB_ARGS uses ceil(threads / max(1, local)) with a 64-bit numerator.
     // For every u32 word and positive local, ceil(word/local) <= limit iff
     // word <= limit*local. The product fits u64 even at both u32 maxima.
     let scale = if threads {
-        let Some(local) = local else { return Outcome::Unresolved("local_size_unproved"); };
+        let Some(local) = local else {
+            let (known_mask, known_value) = value.map_or(partial, |value| (u32::MAX, value));
+            return Outcome::WifComp(wifcomp::Domain::IndirectCountAndLocal { known_mask, known_value, limit });
+        };
         local.max(1)
     } else {
         1
     };
     let pass_through = (u64::from(limit) * u64::from(scale)).min(u64::from(u32::MAX)) as u32;
-    value.map_or(Outcome::Interval { pass_through }, |word| Outcome::Exact(word <= pass_through))
+    match (value, partial) {
+        (Some(word), _) => Outcome::Exact(word <= pass_through),
+        (None, (known_mask, known_value)) if known_mask != 0 => Outcome::MaskedInterval { pass_through, known_mask, known_value },
+        (None, _) => Outcome::Interval { pass_through },
+    }
 }
 
 struct Command(At);

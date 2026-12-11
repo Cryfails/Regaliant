@@ -484,7 +484,7 @@ pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacke
 /// Pure packet facts are available before shader registration, store lookup or placement.
 pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket, &'static str>, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule};
-    shadow.result(at, ShadowCheck::PacketDecode.rule(), 0, packet.as_ref().map(|_| ()).map_err(|&name| name));
+    shadow.native_result(at, ShadowCheck::PacketDecode.rule(), 0, packet);
     let Ok(d) = packet else {
         shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Unresolved("dispatch_packet_not_decoded"), None);
         return;
@@ -515,16 +515,15 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
         shadow.check(at, Rule::DispatchPartial, axis as u8,
             word.map_or(Outcome::MaskEqual { mask: 0xffff_0000, expected: 0 }, |w| Outcome::Exact(partial_count_clear(w))), word.map(u64::from));
     }
-    let partial_enable = if d.initiator & INITIATOR_PARTIAL_TG_EN == 0 {
-        Outcome::NotApplicable("partial_tg_en_clear")
-    } else if thread_words.iter().flatten().any(|&word| !partial_count_clear(word)) {
+    let partial_enable = if d.initiator & INITIATOR_PARTIAL_TG_EN != 0
+        && thread_words.iter().flatten().any(|&word| !partial_count_clear(word)) {
         Outcome::NotApplicable("nonzero_partial_count_refused")
-    } else if thread_words.contains(&None) {
+    } else if d.initiator & INITIATOR_PARTIAL_TG_EN != 0 && thread_words.contains(&None) {
         Outcome::Assumed { pass: false, proof: "all_missing_partial_counts_are_zero" }
     } else {
         Outcome::Exact(!partial_tg_en_without_counts(d.initiator, regs))
     };
-    shadow.named(at, ShadowCheck::PartialEnable.rule(), 0, partial_enable, None, Some(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+    shadow.native(at, ShadowCheck::PartialEnable.rule(), 0, partial_enable, None, Some(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
     let user = regs.proven_addr(sh_address(REG_RSRC2)).then(|| user_sgpr_count(regs.get(Space::Sh, REG_RSRC2)));
     let users = user.map_or_else(
         || Outcome::Finite { encodings: 32, pass_bits: (1u64 << (MAX_USER_SGPRS + 1)) - 1 },
@@ -535,7 +534,7 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
     let thread = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
     let Some(dim) = d.groups else {
         if let (Some(range), Some(max_groups)) = (d.indirect, max)
-            && range.len == 12 && range.base.checked_add(range.len).is_some() {
+            && indirect_extent_valid(range) {
             shadow.early_indirect(at, range, allwhy::what_if::Indirect {
                 values: [None; 3], partial: [(0, 0); 3], local, max_groups, start, threads: thread, epoch: 0,
             });
@@ -613,9 +612,19 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
     }
 
     let no_base = start == [Some(0); 3];
+    // Under the guard a missing START can always be zero. It can supply
+    // the nonzero base iff the smallest possible aligned positive START
+    // is below DIM. A proved START remains fixed.
+    let can_supply_base: [bool; 3] = std::array::from_fn(|axis| {
+        start[axis].map_or_else(
+            || dim[axis] > if thread { local[axis].unwrap_or(1).max(1) } else { 1 },
+            |start| start != 0,
+        )
+    });
+    let can_have_base = can_supply_base.contains(&true);
     for axis in 0..3 {
         let record = |scope: &mut ShadowScope| {
-            let outcome = if invalid_alignment || empty || no_base {
+            let outcome = if invalid_alignment || empty || no_base || !can_have_base {
                 Outcome::NotApplicable(if invalid_alignment { "direct_start_alignment_refused" } else if empty { "zero_or_past_end" } else { "no_base" })
             } else if let Some(max) = max {
                 // With nonempty work, base < end and count = end - base.
@@ -623,14 +632,15 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
                 let end = if thread { local[axis].map(|local| dim[axis].div_ceil(local.max(1))) } else { Some(dim[axis]) };
                 match end {
                     Some(end) => Outcome::Exact(dispatch_base_fits(0, end, max[axis])),
-                    None if start[axis] == Some(0) && start.iter().flatten().any(|&start| start != 0) =>
-                        Outcome::WifComp(ShadowDomain::EndFits { dim: dim[axis], limit: max[axis] }),
-                    None => Outcome::Unresolved("local_size_and_start_coupled"),
+                    None => Outcome::WifComp(ShadowDomain::DirectBaseLocals {
+                        dim: dim[axis], limit: max[axis], start: start[axis],
+                        needs_positive_start: !can_supply_base.iter().enumerate().any(|(other, &can)| other != axis && can),
+                    }),
                 }
             } else {
                 Outcome::Unresolved("device_group_limits_unavailable")
             };
-            scope.check(at, Rule::DirectBase, axis as u8, outcome, start[axis].map(u64::from));
+            scope.native(at, Rule::DirectBase, axis as u8, outcome, start[axis].map(u64::from), None);
         };
         if !invalid_alignment && !empty && !no_base && (!all_aligned || missing != 0) {
             shadow.guarded(at, "aligned_nonempty_direct_with_base", record);
@@ -648,6 +658,22 @@ fn what_if_launch_regs(d: &DispatchPacket, regs: &Regs) -> ([Option<u32>; 3], [O
     (start, local)
 }
 
+#[inline]
+pub(super) fn indirect_axis_at_origin(start: u32) -> bool {
+    start == 0
+}
+
+#[inline]
+fn indirect_start_zero(start: [u32; 3]) -> bool {
+    start.into_iter().all(indirect_axis_at_origin)
+}
+
+fn indirect_extent_valid(range: GuestRange) -> bool {
+    // VkDispatchIndirectCommand is three uint32_t members. Its half-open
+    // range must be representable before any byte or version lookup.
+    range.len == 12 && range.base.checked_add(range.len).is_some()
+}
+
 pub(super) fn what_if_arguments(
     at: At, d: &DispatchPacket, regs: &Regs, io: &super::issue::seam::Io<'_>, images: &dyn ImageStore,
     unrun: &Unrun, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope,
@@ -658,19 +684,19 @@ pub(super) fn what_if_arguments(
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::NotApplicable("dispatch_suppressed"), None);
         return;
     }
-    let arena = io.arena;
-    let placed = arena.locate(range);
-    shadow.result(at, Rule::ArgumentPlacement, 0, placed.map(|_| ()));
-    let Some(max_groups) = max else {
-        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
-        return;
-    };
-    let extent_valid = range.len == 12 && range.base.checked_add(range.len).is_some();
-    wifcomp::note(shadow, at, ShadowCheck::IndirectExtent, 0, Outcome::Exact(extent_valid), Some(range.len));
+    let extent_valid = indirect_extent_valid(range);
+    shadow.native(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len), None);
     if !extent_valid {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
         return;
     }
+    let arena = io.arena;
+    let placed = arena.locate(range);
+    shadow.native_result(at, Rule::ArgumentPlacement, 0, &placed);
+    let Some(max_groups) = max else {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
+        return;
+    };
     let (start, local) = what_if_launch_regs(d, regs);
     let image_sync_owed = images.guest_sync_owed(arena, range);
     let partial = std::array::from_fn(|axis| {
@@ -1858,7 +1884,7 @@ impl ComputeConsumer {
             // The reader builds exactly one of them.
             _ => return Err(Verdict::Skip(refusal::PACKET_SHORT)),
         };
-        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && start_of(regs) != [0; 3] {
+        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && !indirect_start_zero(start_of(regs)) {
             return Err(Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
         }
         if d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
@@ -2052,6 +2078,39 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
     super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 })
 }
 
+/// V# NUM_RECORDS is free, with its other words and the program held.
+/// For a nonzero count only the swizzled select-3 route can change whether
+/// the range predicate accepts. Its two upper-bound comparisons are
+/// monotone in NUM_RECORDS (RDNA2 ISA 8.1.5, Mesa GFX10 buffer word 3).
+/// Test zero separately and find the first accepted nonzero value through
+/// the real range producer. The largest search performs 35 predicate calls.
+pub(super) fn buffer_record_domain(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> ShadowDomain {
+    let accepts = |count| {
+        let mut words = v.raw;
+        words[2] = count;
+        buffer_range(&Vsharp::decode(&words), res, addressed, wave64).is_ok()
+    };
+    let zero = accepts(0);
+    let first = if accepts(1) {
+        Some(1)
+    } else if accepts(u32::MAX) {
+        let mut lo = 2;
+        let mut hi = u32::MAX;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if accepts(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo)
+    } else {
+        None
+    };
+    ShadowDomain::BufferRecords { zero, first }
+}
+
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
 /// The largest range one ask names: the 1 MiB window of the refused word.
@@ -2065,15 +2124,15 @@ use super::sgprring::{SGPR_ALIGN, SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
 #[cfg(feature = "loop-watchdog")]
 pub const WATCHDOG_SLOTS: u64 = 1024;
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const WATCHDOG_SLOT_BYTES: u64 = 256;
 #[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 /// The hole a stopped loop is named by (its address: the program's, from the record).
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const LOOP_WATCHDOG_STOPPED: &str = "loop_watchdog_stopped";
 /// The hole when the slots could not be read back.
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const LOOP_WATCHDOG_UNREAD: &str = "loop_watchdog_unread";
 
 /// Where one resource of a stored program sits in its descriptor set, and what it was lowered with.
@@ -2182,6 +2241,10 @@ pub trait CsGpu {
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
+    #[cfg(all(test, not(feature = "loop-watchdog")))]
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        Err("loop_watchdog_disabled")
+    }
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
     /// Records the check of the descriptor words a command stands on that a shader of the frame wrote (`resolve.rs`), after
@@ -2289,11 +2352,45 @@ pub(super) fn image_num_class(format: u16) -> Result<NumClass, &'static str> {
 /// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
 /// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
 pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    buffer_spec_of_form(formatted)
+}
+
+fn buffer_spec_of_form(formatted: bool) -> ResSpec {
     if formatted {
         ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
         ResSpec::Buffer { format: 0, dst_sel: 0 }
     }
+}
+
+#[inline]
+fn plain_sgpr_block_fits(dwords: u32) -> bool {
+    dwords <= SGPR_BLOCK_MAX
+}
+
+#[inline]
+pub(super) fn sgpr_block_fits<const WHAT_IF: bool>(
+    plan: &Plan, bindless: bool, trace: &mut ShadowTrace<'_, WHAT_IF>,
+) -> bool {
+    let dwords = tr::sgpr_data_dwords(plan);
+    let fits = plain_sgpr_block_fits(dwords);
+    if WHAT_IF {
+        let outcome = if bindless { ShadowOutcome::NotApplicable("bindless_program") } else { ShadowOutcome::Exact(fits) };
+        trace.native(ShadowCheck::SgprBlock, u64::from(dwords), 0, outcome, Some(refusal::SGPR_BLOCK_TOO_LARGE));
+    }
+    fits
+}
+
+#[inline]
+fn storage_mips_write_only(res: &rdna::analysis::Resource) -> bool {
+    res.written && !res.read
+}
+
+#[inline]
+fn storage_mips_span_fits(t: &Tsharp) -> bool {
+    // RDNA2 ISA Table 45 defines BASE_LEVEL and LAST_LEVEL in the T#.
+    // The translation has MIP_VIEWS per-level storage image bindings.
+    t.last_level >= t.base_level && t.last_level - t.base_level < tr::MIP_VIEWS
 }
 
 /// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
@@ -2323,7 +2420,7 @@ pub(super) struct Placed {
     pub(super) bias: u64,
 }
 
-enum Bound {
+pub(super) enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
     Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(Option<(vk::Format, u64)>, u32)> },
@@ -2899,8 +2996,8 @@ pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePoli
     /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
-    #[cfg(feature = "loop-watchdog")]
-    watchdog: Vec<At>,
+    #[cfg(any(test, feature = "loop-watchdog"))]
+    pub(super) watchdog: Vec<At>,
     /// The part of `written` the CPU view does not hold (its bytes are the device's: a descriptor read from it is a hint the
     /// device checks, `resolve.rs`).
     stale: RangeSet,
@@ -2948,7 +3045,7 @@ impl SeamCompute {
 
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
     }
 
     /// On the process's Vulkan device.
@@ -3323,7 +3420,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     }
                 }
                 // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
-                if start != [0, 0, 0] {
+                if !indirect_start_zero(start) {
                     return Err(Why::at(refusal::INDIRECT_DISPATCH_START_OFFSET, r.base));
                 }
                 // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
@@ -3402,7 +3499,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // block (the index of each entry of each image table): after the block the plain form ends with.
         let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
         // The fixed layout reads the block by its device address: no uniform buffer limit.
-        if !bindless && block_dwords > SGPR_BLOCK_MAX {
+        if !bindless && !plain_sgpr_block_fits(block_dwords) {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -3832,10 +3929,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
-                        if !res.written || res.read {
+                        if !storage_mips_write_only(res) {
                             return Err(named("storage_mips_read"));
                         }
-                        if t.last_level < t.base_level || t.last_level - t.base_level >= tr::MIP_VIEWS {
+                        if !storage_mips_span_fits(&t) {
                             return Err(named("storage_mips_views"));
                         }
                         let levels = analysed.store_levels.get(i).cloned().ok_or_else(|| named("storage_mips_levels_absent"))?.map_err(named)?;
@@ -4054,7 +4151,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let paired = pairs.iter().any(|p| p.1 == res);
                 let base = if reads {
                     let uses = compare::sampler_uses(plan, &analysed.mimg, &bound, res, words, empty_table);
-                    compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, uses, empty_table).map_err(named)?
+                    compare::sampler_row_proof_with(plan, &bound, &srgb_res, res, words, paired, uses, empty_table, compare, trace).map_err(named)?
                 } else {
                     SampleUses::default()
                 };
@@ -4880,9 +4977,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
-    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+    pub(super) fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
         let first = *self.watchdog.first()?;
         let mut bytes = vec![0u8; self.watchdog.len() * WATCHDOG_SLOT_BYTES as usize];
         let read = self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes));
@@ -5382,9 +5479,9 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
     })
 }
 
-mod compare;
+pub(super) mod compare;
 #[cfg(test)]
 mod compare_tests;
-mod overwrite;
-mod survey;
+pub(super) mod overwrite;
+pub(super) mod survey;
 mod teardown;

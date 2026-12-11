@@ -181,6 +181,8 @@ pub(crate) enum Check {
     BufferWriter,
     StorageMipRead,
     StorageMipSpan,
+    BufferSpec(bool),
+    BufferRecords { zero: bool, first: Option<u32> },
     SamplerView,
     SamplerBinding,
     TableExtent,
@@ -481,6 +483,8 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         checks.extend(visits.iter().map(|v| super::Check {
             rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
             guard: Vec::new(), blockers: Vec::new(),
+            #[cfg(test)]
+            native_predicate: false,
         }));
     }
 
@@ -540,6 +544,26 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         let outcome = self.classify(outcome);
         if ENABLED && let Some(scope) = &mut self.scope {
             scope.named(self.at, check.rule(), part, outcome, Some(index), reason);
+        }
+    }
+
+    /// Record the decision of a shared native producer at its call site.
+    #[inline(always)]
+    pub(crate) fn native(
+        &mut self, check: Check, index: u64, part: u8, outcome: Outcome, reason: Option<&'static str>,
+    ) {
+        if ENABLED {
+            let outcome = self.classify(outcome);
+            if let Some(scope) = &mut self.scope {
+                scope.native(self.at, check.rule(), part, outcome, Some(index), reason);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_result<T>(&mut self, check: Check, index: u64, part: u8, result: &Result<T, &'static str>) {
+        if ENABLED {
+            self.native(check, index, part, Outcome::Exact(result.is_ok()), result.as_ref().err().copied());
         }
     }
 
@@ -641,7 +665,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
 
     pub(crate) fn record<T>(&mut self, stage: u8, result: &Result<T, &'static str>) {
         self.reached |= 1 << stage;
-        self.result(Self::RECORD_STAGES[stage as usize], result);
+        self.native_result(Self::RECORD_STAGES[stage as usize], 0, 0, result);
     }
 
     pub(crate) fn close_recording(&mut self, inapplicable: Option<&'static str>) {
@@ -665,8 +689,10 @@ pub(crate) enum Domain {
     /// The thread DIM is known but local size is an encoded unsigned 16-bit field.
     LocalDivides(u32),
     StartAndLocal,
+    StorageMipSpan,
     DirectEmpty { missing: u8, dim: [u32; 3], can_be_empty: bool },
-    EndFits { dim: u32, limit: u32 },
+    IndirectCountAndLocal { known_mask: u32, known_value: u32, limit: u32 },
+    DirectBaseLocals { dim: u32, limit: u32, start: Option<u32>, needs_positive_start: bool },
     DwordOffset,
     DwordOffsetAndLength(u64),
     TrapOrZero { trap: u32, field: u32 },
@@ -680,6 +706,48 @@ pub(crate) enum Domain {
 }
 
 impl Domain {
+    /// Project the aligned, nonempty, nonzero-base guard onto one axis.
+    /// Encoded local sizes 0 and 1 both use divisor 1. For a fixed START
+    /// only its divisors are feasible. A missing START can be zero unless
+    /// this axis alone must supply a base, in which case it can be local.
+    fn direct_base_partition(self) -> (bool, bool) {
+        let Self::DirectBaseLocals { dim, limit, start, needs_positive_start } = self else { unreachable!() };
+        if dim == 0 || start.is_some_and(|start| start >= dim || needs_positive_start && start == 0)
+            || (needs_positive_start && start.is_none() && dim <= 1) {
+            return (false, false);
+        }
+        let max_local = u32::from(u16::MAX);
+        let largest = match start {
+            Some(start) if start != 0 => {
+                let mut largest = 1;
+                let mut divisor = 1;
+                while divisor <= start / divisor {
+                    if start % divisor == 0 {
+                        let paired = start / divisor;
+                        largest = largest.max(divisor);
+                        if paired <= max_local {
+                            largest = largest.max(paired);
+                        }
+                    }
+                    divisor += 1;
+                }
+                largest
+            }
+            None if needs_positive_start => max_local.min(dim - 1),
+            _ => max_local,
+        };
+        let fits = crate::gpu::native_frame::compute::dispatch_base_fits;
+        (fits(0, dim.div_ceil(largest), limit), !fits(0, dim, limit))
+    }
+
+    /// Both word extremums are feasible with the held mask. The limit is
+    /// monotone in both the unsigned count and max(FULL, 1).
+    fn indirect_count_partition(self) -> (bool, bool) {
+        let Self::IndirectCountAndLocal { known_mask, known_value, limit } = self else { unreachable!() };
+        (u64::from(known_value) <= u64::from(limit) * u64::from(u16::MAX),
+            (known_value | !known_mask) > limit)
+    }
+
     fn varies(self) -> bool {
         match self {
             Self::FillFormats(allowed) => allowed != 0 && allowed != u128::MAX,
@@ -687,9 +755,12 @@ impl Domain {
             Self::StartMultiple(local) => local > 1,
             Self::StartAtMost(dim) => dim != u32::MAX,
             Self::LocalDivides(value) => value != 0,
-            Self::StartAndLocal => true,
+            Self::StartAndLocal | Self::StorageMipSpan => true,
+            Self::BufferSpec(_) => false,
+            Self::BufferRecords { zero, first } => (zero || first.is_some()) && !(zero && first == Some(1)),
+            Self::DirectBaseLocals { .. } => self.direct_base_partition() == (true, true),
             Self::DirectEmpty { can_be_empty, .. } => can_be_empty,
-            Self::EndFits { dim, limit } => limit != 0 && dim > limit && dim.div_ceil(limit) <= u16::MAX as u32,
+            Self::IndirectCountAndLocal { .. } => self.indirect_count_partition() == (true, true),
             Self::DwordOffset | Self::TrapOrZero { .. } | Self::UniformByte | Self::CopyPlacement { .. } => true,
             Self::DwordOffsetAndLength(len) => len % 4 == 0,
         }
@@ -697,10 +768,19 @@ impl Domain {
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         match self {
-            Self::FillFormats(0) => Some(if conditional { 2 } else { 1 }),
-            Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
-            Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) =>
+            Self::FillFormats(0) | Self::BufferSpec(false) | Self::BufferRecords { zero: false, first: None } =>
                 Some(if conditional { 2 } else { 1 }),
+            Self::DirectBaseLocals { .. } => match self.direct_base_partition() {
+                (true, true) => Some(4),
+                (false, true) => Some(if conditional { 2 } else { 1 }),
+                _ => None,
+            },
+            Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
+            Self::IndirectCountAndLocal { .. } => match self.indirect_count_partition() {
+                (true, true) => Some(4),
+                (false, true) => Some(if conditional { 2 } else { 1 }),
+                _ => None,
+            },
             _ if self.varies() => Some(4),
             _ => None,
         }
@@ -716,6 +796,20 @@ impl Domain {
             Self::EqualFillWords { missing, fixed } => {
                 let equal = fixed.map_or_else(|| "all_missing_user_words_equal".to_owned(), |word| format!("all_missing_user_words_equal_{word:#x}"));
                 return format!("mode=OVER-VALUES outcome=DEPENDS domain=user_sgpr:u32(mask={missing:#x}) pass_if={equal} fail_if=!({equal}) coverage=exact_partition reason={reason}");
+            }
+            Self::DirectBaseLocals { dim, limit, start, needs_positive_start } => {
+                let category = match self.direct_base_partition() {
+                    (true, true) => "DEPENDS",
+                    (false, true) => "FAILS-FOR-ALL",
+                    (true, false) => "PASSES-FOR-ALL",
+                    (false, false) => return format!("mode=NOT-APPLICABLE outcome=aligned_nonempty_base_impossible reason={reason}"),
+                };
+                let feasible = match start {
+                    Some(start) => format!("{start}<={dim}-1&&{start}%local==0&&(!{needs_positive_start}||{start}!=0)"),
+                    None if needs_positive_start => format!("local<{dim}"),
+                    None => "true".to_owned(),
+                };
+                return format!("mode=OVER-VALUES outcome={category} domain=FULL:u16 local=max(FULL,1) feasible_if={feasible} pass_if=ceil({dim}/local)<={limit} fail_if=ceil({dim}/local)>{limit} coverage=exact_partition reason={reason}");
             }
             Self::CopyPlacement { len, held } => {
                 let allocation_limit = u64::MAX - len;
@@ -735,17 +829,36 @@ impl Domain {
             Self::UniformByte => ("fill_word:u32", "word==(word&255)*0x01010101".to_owned(), "word!=(word&255)*0x01010101".to_owned()),
             Self::DwordOffset => ("device_offset:u64", "offset%4==0".to_owned(), "offset%4!=0".to_owned()),
             Self::DwordOffsetAndLength(len) => ("device_offset:u64", format!("{len}%4==0&&offset%4==0"), format!("{len}%4!=0||offset%4!=0")),
+            Self::BufferSpec(pass) => {
+                let kind = if pass { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
+                let (yes, no) = if pass { ("all", "none") } else { ("none", "all") };
+                return format!("mode=OVER-VALUES outcome={kind} domain=Vsharp:all_encodings pass_if={yes} fail_if={no} coverage=exact_partition reason={reason}");
+            }
+            Self::BufferRecords { zero, first } => {
+                let pass = first.map_or_else(|| format!("{zero}&&NUM_RECORDS==0"),
+                    |first| format!("({zero}&&NUM_RECORDS==0)||NUM_RECORDS>={first}"));
+                let kind = if self.varies() { "DEPENDS" } else if zero { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
+                return format!("mode=OVER-VALUES outcome={kind} domain=Vsharp_NUM_RECORDS:u32 pass_if={pass} fail_if=!({pass}) coverage=exact_partition reason={reason}");
+            }
+            Self::StorageMipSpan => ("Tsharp_BASE_LEVEL:u4,LAST_LEVEL:u4", format!("base<=last&&last-base<{}", rdna::translate::MIP_VIEWS),
+                format!("last<base||last-base>={}", rdna::translate::MIP_VIEWS)),
             Self::StartAndLocal => ("START:u32,FULL:u16", "START%max(FULL,1)==0".to_owned(), "START%max(FULL,1)!=0".to_owned()),
             Self::DirectEmpty { missing, dim, .. } => ("START:u32_per_missing_axis", format!("any_axis_in_mask({missing:#x},START>=DIM{dim:?})"),
                 format!("all_axes_in_mask({missing:#x},START<DIM{dim:?})")),
-            Self::EndFits { dim, limit } => ("FULL:u16", format!("ceil({dim}/max(FULL,1))<={limit}"), format!("ceil({dim}/max(FULL,1))>{limit}")),
+            Self::IndirectCountAndLocal { known_mask, known_value, limit } => {
+                let kind = match self.indirect_count_partition() {
+                    (true, true) => "DEPENDS",
+                    (true, false) => "PASSES-FOR-ALL",
+                    (false, _) => "FAILS-FOR-ALL",
+                };
+                return format!("mode=OVER-VALUES outcome={kind} domain=argument:u32(mask={known_mask:#x},value={known_value:#x}),FULL:u16 pass_if=argument<={limit}*max(FULL,1) fail_if=argument>{limit}*max(FULL,1) coverage=exact_partition reason={reason}");
+            }
             Self::StartMultiple(local) => ("START:u32", format!("START%{local}==0"), format!("START%{local}!=0")),
             Self::StartAtMost(dim) => ("START:u32", format!("START<={dim}"), format!("START>{dim}")),
             Self::LocalDivides(value) => ("NUM_THREAD_FULL:u16", format!("{value}%max(local,1)==0"), format!("{value}%max(local,1)!=0")),
         };
         let kind = match self {
             Self::DirectEmpty { can_be_empty: false, .. } => "FAILS-FOR-ALL",
-            Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) => "FAILS-FOR-ALL",
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => "FAILS-FOR-ALL",
             _ if self.varies() => "DEPENDS",
             _ => "PASSES-FOR-ALL",
@@ -1025,9 +1138,9 @@ mod tests {
             assert_eq!(row.outcome, Outcome::Exact(
                 compute::direct_launch([19, 1, 1], [2, 0, 0], init, [1; 3], report).is_ok(),
             ));
-            let indirect = super::super::indirect_group_outcome(Some(19), false, None, limit);
+            let indirect = super::super::indirect_group_outcome(Some(19), (0, 0), false, None, limit);
             assert_eq!(indirect, Outcome::Exact(limit >= 19));
-            assert_eq!(super::super::indirect_group_outcome(None, false, None, limit), Outcome::Interval { pass_through: limit });
+            assert_eq!(super::super::indirect_group_outcome(None, (0, 0), false, None, limit), Outcome::Interval { pass_through: limit });
         }
     }
 

@@ -67,20 +67,22 @@ fn indirect_intervals_match_the_actual_count_conversion_at_limits() {
     for threads in [false, true] {
         for local in [0, 1, 2, 17, 65_535, u32::MAX] {
             for limit in [0, 1, 2, 65_535, u32::MAX] {
-                let Outcome::Interval { pass_through } = indirect_group_outcome(None, threads, Some(local), limit) else {
+                let Outcome::Interval { pass_through } = indirect_group_outcome(None, (0, 0), threads, Some(local), limit) else {
                     panic!("expected one exact interval");
                 };
                 for word in [0, 1, 0xAAAA_AAAA, 0x5555_5555, pass_through.saturating_sub(1), pass_through, pass_through.saturating_add(1), u32::MAX] {
                     let groups = if threads { u64::from(word).div_ceil(u64::from(local.max(1))) } else { u64::from(word) };
                     let expected = groups <= u64::from(limit);
                     assert_eq!(word <= pass_through, expected);
-                    assert_eq!(indirect_group_outcome(Some(word), threads, Some(local), limit), Outcome::Exact(expected));
+                    assert_eq!(indirect_group_outcome(Some(word), (0, 0), threads, Some(local), limit), Outcome::Exact(expected));
                 }
             }
         }
     }
-    assert_eq!(indirect_group_outcome(None, true, None, 4096), Outcome::Unresolved("local_size_unproved"));
-    assert_eq!(indirect_group_outcome(Some(4096), false, None, 4096), Outcome::Exact(true));
+    assert_eq!(indirect_group_outcome(None, (0, 0), true, None, 4096), Outcome::WifComp(
+        wifcomp::Domain::IndirectCountAndLocal { known_mask: 0, known_value: 0, limit: 4096 },
+    ));
+    assert_eq!(indirect_group_outcome(Some(4096), (0, 0), false, None, 4096), Outcome::Exact(true));
 }
 
 #[test]

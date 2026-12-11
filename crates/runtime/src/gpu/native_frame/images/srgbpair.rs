@@ -271,28 +271,85 @@ pub(super) fn observe_pair(spec: &TextureSpec, store: Option<&dyn ImageStore>, w
         }, watch);
     }));
     if !found {
-        let _ = held_view_format(spec.format, None, |_| unreachable!(), watch);
-        observe_unheld_view_domain(spec.format, watch);
+        let lists = crate::gpu::vk::try_ctx().map(|_| crate::gpu::vk::image_format_list());
+        observe_unheld_view_domain(spec.format, lists, watch);
     }
 }
 
-fn observe_unheld_view_domain(requested: vk::Format, watch: impl Watch) {
-    // A request without an sRGB format refuses for every incarnation.
-    // Otherwise an own-format image or a compatible declared view passes.
-    // A matching linear image that lacks the view needs a remake: eligibility
-    // contributes a pass if its shape, offer and writer allow it, or a refusal
-    // if any known check denies it. An incompatible image refuses. The
-    // declared and incompatible representatives cover those two outcomes;
-    // an unobserved offer/incarnation has no exact outcome to add.
-    let declared = (requested, srgb_twin(requested));
-    let incompatible = (vk::Format::R32_UINT, None);
-    let eligible = |held| held_view_format(requested, Some(held), |_| unreachable!(), ()).is_ok();
-    let pass_bits = u64::from(eligible(incompatible)) | (u64::from(eligible(declared)) << 1);
-    let (encodings, pass_bits) = if pass_bits == 0 { (1, 0) } else { (2, pass_bits) };
-    watch.under_proof("an_image_incarnation_is_materialized", || {
-        watch.record(RangeRule::ImageSrgbPair, u8::MAX, Outcome::Finite { encodings, pass_bits },
-            None, Some("srgb_pair_eligibility_if_image_materialized"));
+pub(in crate::gpu::native_frame) fn observe_unheld_view_domain(
+    requested: vk::Format, lists: Option<bool>, watch: impl Watch,
+) {
+    let _ = held_view_format(requested, None, |_| unreachable!(), watch);
+    let existing = |proof, held| watch.under_proof(proof, || {
+        let _ = held_view_format(requested, Some(held), |_| unreachable!(), watch);
     });
+
+    // `Entry::srgb_pair` comes from `srgb_pair_for` or `srgb_remake` and
+    // always points from a linear format to its own sRGB twin. Vulkan
+    // VkImageViewCreateInfo-pNext-01585: "format must be one of the formats
+    // in VkImageFormatListCreateInfo::pViewFormats". Thus a held image can
+    // have the target format itself, declare it from that linear format, or
+    // lack the view. Only a plain image matching a linear request can reach
+    // the remake checks. Without an sRGB target all held formats refuse alike.
+    let linear_request = srgb_twin(requested);
+    let Some(view) = linear_request.or_else(|| is_srgb_format(requested).then_some(requested)) else {
+        existing("an_image_incarnation_is_materialized", (requested, None));
+        return;
+    };
+    let linear = if linear_request.is_some() { Some(requested) } else { linear_format_of(view) };
+    existing("held_image_has_the_requested_srgb_format", (view, None));
+    if let Some(linear) = linear.filter(|_| lists == Some(true)) {
+        existing("held_dense_image_was_created_with_the_srgb_twin",
+            (linear, pair_candidate(linear, false, true)));
+    }
+    if linear_request.is_none() {
+        // With an sRGB request all images lacking the view refuse alike.
+        existing("held_image_lacks_the_requested_srgb_view", (linear.unwrap_or(vk::Format::D32_SFLOAT), None));
+        return;
+    }
+    existing("held_image_has_an_unrelated_format", (vk::Format::D32_SFLOAT, None));
+
+    // The remaining class is a matching plain linear image. The proof names
+    // each first failing remake condition, or the conjunction needed to pass.
+    // Size and query values represent the stated conditions. Without the
+    // incarnation, its shape, writer and format-property result are unknown.
+    let plain = HeldSrgbImage {
+        format: requested, pair: None, sparse: false, volume: false, samples: 1,
+        color: true, cube_ok: false, bound_writer: false, shape: (16, 16, 1, 1),
+    };
+    let usage = createinfo::usage_by_features(vk::FormatFeatureFlags::SAMPLED_IMAGE, requested, false);
+    let remake = |proof, held: HeldSrgbImage, offer| watch.under_proof(proof, || {
+        let _ = held_view_format(requested, Some(held.view_formats()), |_| {
+            plan_held_remake(held, || lists, |_, _| (offer, usage))
+        }, watch);
+    });
+    remake("held_plain_linear_image_is_sparse", HeldSrgbImage { sparse: true, ..plain }, Ok(None));
+    // `volume_format_allowed` and `MsaaLayout::for_game` refuse blocks,
+    // and a matching linear format cannot be a depth or stencil target.
+    if !is_compressed(requested) {
+        remake("held_plain_linear_image_is_dense_but_has_an_ineligible_shape",
+            HeldSrgbImage { volume: true, ..plain }, Ok(None));
+    }
+    if lists != Some(true) {
+        remake("held_plain_linear_image_is_dense_and_has_an_eligible_shape", plain, Ok(None));
+        return;
+    }
+    remake("held_eligible_plain_linear_image_has_an_unsupported_mutable_format", plain, Ok(None));
+    remake("held_eligible_plain_linear_image_mutable_format_query_fails", plain, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    remake("held_eligible_plain_linear_image_exceeds_mutable_format_limits", plain, Ok(Some((15, 1, 1))));
+    let fitting = Ok(Some((16, 1, 1)));
+    remake("held_eligible_plain_linear_image_fits_limits_and_has_a_bound_writer",
+        HeldSrgbImage { bound_writer: true, ..plain }, fitting);
+    remake("held_eligible_plain_linear_image_fits_limits_and_has_no_bound_writer", plain, fitting);
+}
+
+fn linear_format_of(srgb: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    // The linear formats of the native twin map. Resolve the actual mapping
+    // through `srgb_twin`, which also supplies the live decision.
+    [F::R8_UNORM, F::R8G8_UNORM, F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM, F::A8B8G8R8_UNORM_PACK32,
+        F::BC1_RGB_UNORM_BLOCK, F::BC1_RGBA_UNORM_BLOCK, F::BC2_UNORM_BLOCK, F::BC3_UNORM_BLOCK,
+        F::BC7_UNORM_BLOCK].into_iter().find(|&format| srgb_twin(format) == Some(srgb))
 }
 
 #[derive(Default)]

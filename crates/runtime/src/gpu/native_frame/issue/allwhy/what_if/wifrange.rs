@@ -1151,6 +1151,7 @@ impl Watch for &Capture<'_> {
 
 pub(super) fn audit_replay<'a>(
     capture: u64, expected: &'a [rdna::seal::Input], batches: impl IntoIterator<Item = &'a rdna::seal::WitnessBatch>,
+    recording_gaps: std::collections::BTreeMap<rdna::seal::RowKey<'a>, Vec<String>>,
 ) -> Result<crate::seal_audit::Audit, String> {
     use crate::seal_audit::{self, AuditMode, Proofs};
     use rdna::seal::registry::{self, Entry};
@@ -1159,7 +1160,8 @@ pub(super) fn audit_replay<'a>(
     let rows = seal_audit::catalogues::parse("wifrange", include_str!("../catalogue/wifrange.tsv"))?;
     let entries = ENTRIES.get_or_init(|| registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv")))
         .as_ref().map_err(Clone::clone)?;
-    seal_audit::verify(rows, entries, batches, AuditMode::Replay { capture, expected }, &Proofs::default())
+    seal_audit::verify_with_recording_gaps(rows, entries, batches, AuditMode::Replay { capture, expected },
+        &Proofs::default(), recording_gaps)
 }
 
 pub(in crate::gpu::native_frame) fn replay_row(owner: &'static str, check: &'static str) -> rdna::seal::RowKey<'static> {

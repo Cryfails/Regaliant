@@ -52,6 +52,8 @@ pub enum Provenance {
     /// A partition is attached when the probe reserved both legal input classes.
     TableLookup {
         resource: usize,
+        image_pc: u32,
+        load_pc: u32,
         index: u32,
         entries: u32,
         slot: Option<u32>,

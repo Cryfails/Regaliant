@@ -1433,6 +1433,10 @@ fn init_inner() -> Result<(), String> {
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
+        // Isolate the real replay shader-object unit fixtures from the saved
+        // stores. The unit-test runner opts this process into the tool device.
+        #[cfg(test)]
+        let tool = tool || std::env::var_os("DS_TEST_TABLE_SHADER_OBJECTS").is_some_and(|value| value == "1");
         // (The device's shader binary id, as the offer reports it; the old store's identity is keyed by it.)
         let binary_id: String = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
         // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)

@@ -437,6 +437,19 @@ pub(crate) fn verify<'a>(
     mode: AuditMode<'a>,
     proofs: &Proofs<'a>,
 ) -> Result<Audit, String> {
+    verify_with_recording_gaps(rows, entries, batches, mode, proofs, BTreeMap::new())
+}
+
+/// The recording audit can disprove a row even if other occurrences
+/// supplied both of its sealed outcomes.
+pub(crate) fn verify_with_recording_gaps<'a>(
+    rows: impl IntoIterator<Item = Row<'a>>,
+    entries: &'a [Entry<'a>],
+    batches: impl IntoIterator<Item = &'a WitnessBatch>,
+    mode: AuditMode<'a>,
+    proofs: &Proofs<'a>,
+    mut recording_gaps: BTreeMap<RowKey<'a>, Vec<String>>,
+) -> Result<Audit, String> {
     let mut by_row: BTreeMap<_, (Row<'a>, Vec<_>)> = BTreeMap::new();
     for row in rows {
         if by_row.insert(row.key, (row, Vec::new())).is_some() {
@@ -445,6 +458,9 @@ pub(crate) fn verify<'a>(
     }
     if by_row.is_empty() {
         return Err("seal audit has no catalogue rows".into());
+    }
+    if let Some(row) = recording_gaps.keys().find(|row| !by_row.contains_key(*row)) {
+        return Err(format!("unregistered recording gap: {}", display_key(*row)));
     }
     for entry in entries {
         by_row
@@ -599,7 +615,11 @@ pub(crate) fn verify<'a>(
                         })
                 })
         });
-        if inaccessible {
+        if let Some(gaps) = recording_gaps.remove(&key).filter(|gaps| !gaps.is_empty()) {
+            count.gaps += 1;
+            audit.gaps.extend(row_gaps);
+            audit.gaps.extend(gaps.into_iter().map(|gap| format!("{} | {gap}", display_key(key))));
+        } else if inaccessible {
             count.one_sided += 1;
         } else if row_gaps.is_empty() {
             if let Some(direction) = direction {

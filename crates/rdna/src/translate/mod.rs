@@ -2425,7 +2425,7 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
     /// Private replay observation address. Ordinary translations never declare or load it.
-    table_probe_address: Option<(Word, mem::TableProbeBits)>,
+    table_probe_address: Option<(Word, mem::TableProbeBits, &'a mut Vec<TableLookupSite>)>,
     /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
     /// no gate (every lane then appends, as the ring's contract had it before the claim).
     pub ring_gate: Option<u32>,
@@ -4604,14 +4604,24 @@ pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spe
 /// ordinary SGPR-address push field: the real SGPR block and its marker region.
 pub fn translate_table_probe(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
-) -> R<(Output, crate::seal::TableProbeSeal)> {
+) -> R<(Output, crate::seal::TableProbeSeal, Vec<TableLookupSite>)> {
     if !spec.bindless || spec.batched {
         return Err("table probe requires an unbatched bindless module".into());
     }
     let (bits, seal) = mem::table_probe_seal();
+    let mut sites = Vec::new();
     let output = translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes,
-        true, pops_memory_model, None, Some(bits), None, NoEmissionVisits, &mut Observer(|_| {}))?;
-    Ok((output, seal))
+        true, pops_memory_model, None, Some((bits, &mut sites)), None, NoEmissionVisits, &mut Observer(|_| {}))?;
+    Ok((output, seal, sites))
+}
+
+/// The emitted directory ordinal identifies a distinct native lookup, even
+/// when two image instructions select from the same descriptor table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableLookupSite {
+    pub image_pc: u32,
+    pub load_pc: u32,
+    pub resource: usize,
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
@@ -4782,7 +4792,7 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<mem::TableProbeBits>,
+    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>)>,
     private_probe: Option<PrivateProbe>,
     mut emission: H,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
@@ -5732,7 +5742,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         let p = e(tr.b.access_chain(p64, None, var, [four]))?;
         let address = e(tr.b.load(tr.t.u64, None, p, None, []))?;
         tr.sgpr_addr = Some(address);
-        if let Some(bits) = table_probe_bits {
+        if let Some((bits, sites)) = table_probe_bits {
             let marker = if compute_probe {
                 let field = tr.u(5);
                 let p = e(tr.b.access_chain(p64, None, var, [field]))?;
@@ -5747,7 +5757,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
                 let p = e(tr.b.convert_u_to_ptr(physical, None, marker_address))?;
                 e(tr.b.load(tr.t.u64, None, p, aligned, [Operand::LiteralBit32(8)]))?
             };
-            tr.table_probe_address = Some((marker, bits));
+            tr.table_probe_address = Some((marker, bits, sites));
         }
         if ring_writes {
             tr.ring_push = Some((var, 1, 3));
@@ -11112,7 +11122,7 @@ mod tests {
         let fixed_spec = make(true);
         let fixed = translate(&code, &plan, &fixed_spec).unwrap();
         assert!(r3_count(&fixed.spirv, 57) >= 2, "an index site and an entry site: {}", r3_count(&fixed.spirv, 57));
-        let (diagnostic, _) = translate_table_probe(&code, &plan, &fixed_spec, SgFrame::Exact32, 0, false).unwrap();
+        let (diagnostic, _, _) = translate_table_probe(&code, &plan, &fixed_spec, SgFrame::Exact32, 0, false).unwrap();
         assert_ne!(fixed.spirv, diagnostic.spirv);
         assert_eq!(fixed.spirv, translate(&code, &plan, &fixed_spec).unwrap().spirv);
         // (The plain layout has no ring: its module, where it is made, has no call of the refusal function.)
@@ -11138,7 +11148,7 @@ mod tests {
                 spec.addresses = true;
                 spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
                 let canonical = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
-                let (probe, _) = translate_table_probe(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
+                let (probe, _, _) = translate_table_probe(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
                 let out = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
                 assert_eq!(out.spirv, canonical.spirv);
                 assert_ne!(probe.spirv, out.spirv);

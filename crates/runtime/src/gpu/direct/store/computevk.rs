@@ -96,7 +96,7 @@ pub(crate) fn replay_table_shader(
 ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
     let c = runtime_vk::ctx();
     let direct = c.direct.as_ref().ok_or("table_probe_shader_objects_disabled")?;
-    let (words, seal) = table_probe_words(code, spec)?;
+    let (words, seal, sites) = table_probe_words(code, spec)?;
     let stage = vk::ShaderStageFlags::COMPUTE;
     let layouts = [crate::gpu::native_frame::bindless::set_layout().map_err(|_| "table_probe_layout_unavailable")?];
     let interface = Interface { set_layouts: &layouts, push_ranges: &crate::gpu::native_frame::bindless::PUSH_RANGE, layout_generation: 0 };
@@ -108,26 +108,32 @@ pub(crate) fn replay_table_shader(
     let size = if full { Some(required) } else { c.wants_subgroup32(stage).then_some(32) };
     let shader = unsafe { direct.create_stage_full(&interface, stage, vk::ShaderStageFlags::empty(),
         vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), size, full) }.map_err(|_| "table_probe_shader_unavailable")?;
-    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal })
+    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal, sites: sites.into() })
 }
 
 pub(crate) fn replay_graphics_table_shader(
     objects: &super::vulkan::PreparedObjects, code: &[rdna::Inst], spec: &rdna::translate::Spec,
 ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
+    create_replay_graphics_table_shader(&objects.interface(), objects.shaders.fragment != vk::ShaderEXT::null(), code, spec)
+}
+
+pub(crate) fn create_replay_graphics_table_shader(
+    interface: &Interface<'_>, fragment_bound: bool, code: &[rdna::Inst], spec: &rdna::translate::Spec,
+) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
     use rdna::translate::Stage;
     let c = runtime_vk::ctx();
     let direct = c.direct.as_ref().ok_or("table_probe_shader_objects_disabled")?;
     let stage = table_probe_stage(spec.stage);
-    let next = if spec.stage == Stage::Vertex && objects.shaders.fragment != vk::ShaderEXT::null() {
+    let next = if spec.stage == Stage::Vertex && fragment_bound {
         vk::ShaderStageFlags::FRAGMENT
     } else {
         vk::ShaderStageFlags::empty()
     };
-    let (words, seal) = table_probe_words(code, spec)?;
-    let shader = unsafe { direct.create_stage(&objects.interface(), stage, next, vk::ShaderCodeTypeEXT::SPIRV,
+    let (words, seal, sites) = table_probe_words(code, spec)?;
+    let shader = unsafe { direct.create_stage(interface, stage, next, vk::ShaderCodeTypeEXT::SPIRV,
         words_as_bytes(&words), c.wants_subgroup32(stage).then_some(32)) }
         .map_err(|_| "table_probe_shader_unavailable")?;
-    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal })
+    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal, sites: sites.into() })
 }
 
 fn table_probe_stage(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
@@ -155,7 +161,7 @@ pub(crate) fn graphics_table_probe_offer(
 
 pub(crate) fn table_probe_words(
     code: &[rdna::Inst], spec: &rdna::translate::Spec,
-) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal), &'static str> {
+) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal, Vec<rdna::translate::TableLookupSite>), &'static str> {
     let modes = crate::gpu::offer_modes::current();
     let stage = table_probe_stage(spec.stage);
     if stage != vk::ShaderStageFlags::COMPUTE {
@@ -165,7 +171,7 @@ pub(crate) fn table_probe_words(
     if !plan.errors.is_empty() {
         return Err("table_probe_analysis_failed");
     }
-    let (out, seal) = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
+    let (out, seal, sites) = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
         modes.stage_lanes(stage), modes.pops_memory_model).map_err(|_| "table_probe_translation_failed")?;
     if !out.warnings.is_empty() {
         return Err("table_probe_translation_warning");
@@ -178,7 +184,7 @@ pub(crate) fn table_probe_words(
     if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
         return Err(missing.name);
     }
-    Ok((words.into_owned(), seal))
+    Ok((words.into_owned(), seal, sites))
 }
 
 #[cfg(test)]

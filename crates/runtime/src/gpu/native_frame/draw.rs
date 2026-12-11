@@ -1177,6 +1177,9 @@ pub trait DrawDevice {
     fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.args_alloc(bytes)
+    }
     /// The device address of a buffer (0: none).
     fn buffer_address(&self, _buffer: vk::Buffer) -> u64 {
         0
@@ -1641,6 +1644,10 @@ impl DrawDevice for VkDraw {
 
     fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         self.resolver.args_alloc(bytes)
+    }
+
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc_for::<true>(bytes)
     }
 
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
@@ -6440,7 +6447,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let record = record_bytes(*indexed);
             // The ring holds, 16 bytes apart: the count word, then the records packed `record` apart (the stride Vulkan is
             // given is the record's own, so the game's stride is only the source's).
-            let (buffer, offset, addr) = self.dev.args_alloc(16 + u64::from(*count) * record)?;
+            let bytes = 16 + u64::from(*count) * record;
+            let (buffer, offset, addr) = if WHAT_IF { self.dev.args_alloc_readback(bytes) } else { self.dev.args_alloc(bytes) }?;
             let src = |p: &Place| {
                 let a = self.dev.buffer_address(p.buf.buffer);
                 if a == 0 { Err(refusal::INDIRECT_ARGS_UNMAPPED) } else { Ok(a + p.buf.offset) }
@@ -6475,7 +6483,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // (the table may be a shader's output: no word is read here) into the same ring.
         if let Issue::Indexed { count, ids: Some(table), .. } = issue {
             let record = record_bytes(true);
-            let (buffer, offset, _) = self.dev.args_alloc(16 + u64::from(c.num_instances) * record)?;
+            let bytes = 16 + u64::from(c.num_instances) * record;
+            let (buffer, offset, _) = if WHAT_IF { self.dev.args_alloc_readback(bytes) } else { self.dev.args_alloc(bytes) }?;
             let a = self.dev.buffer_address(table.buf.buffer);
             if a == 0 {
                 return Err(refusal::INDIRECT_ARGS_UNMAPPED);
@@ -6572,10 +6581,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut pixel = pair.bound_pixel(program);
         let mut table_tickets = [None, None];
         if WHAT_IF && let (Some(probes), Some(visit)) = (table_probes, &mut shadow) {
+            let arguments = table_draw_arguments(issue, c.num_instances, indirect_at);
             for (index, probe) in probes.into_iter().enumerate() {
                 let Some(probe) = probe else { continue };
                 let ticket = visit.scope.shader_probe.begin_graphics(
-                    *at, cb, probe.stage, sgpr_addrs[index], cx.io.rec.write_epoch(), &probe.lookups, probe.shader.seal,
+                    *at, cb, probe.stage, sgpr_addrs[index], cx.io.rec.write_epoch(), &probe.lookups,
+                    arguments, &probe.shader.sites, probe.shader.seal,
                 );
                 match ticket {
                     Ok(ticket) => {
@@ -7448,6 +7459,21 @@ struct GraphicsTableProbe {
     lookups: Vec<table_readback::Lookup>,
 }
 
+fn table_draw_arguments(issue: &Issue, instances: u32, indirect: Option<(vk::Buffer, u64, u64)>) -> table_readback::Arguments {
+    use table_readback::Arguments;
+    match *issue {
+        Issue::Auto(vertices) | Issue::Indexed { count: vertices, .. } => {
+            // The private indexed IDs form writes one record per instance,
+            // each with this same index count and instanceCount of one.
+            Arguments::Draw { vertices, instances }
+        }
+        Issue::Indirect { indexed, count, ref count_word, .. } => {
+            let (buffer, offset, _) = indirect.expect("the draw's resolved arguments");
+            Arguments::DrawIndirect { buffer, offset, max_draws: count, stride: record_bytes(indexed) as u32, counted: count_word.is_some() }
+        }
+    }
+}
+
 fn graphics_table_probes(
     at: At, key: &GraphicsKey, pair: &StagePair, program: &GraphicsProgram,
     store: &dyn super::issue::seam::ShaderStore, scope: &mut allwhy::what_if::Scope,
@@ -7465,7 +7491,8 @@ fn graphics_table_probes(
             store.what_if_graphics_table_shader(key, program, stage, code, io.form.as_ref())
         });
         match result {
-            Ok(shader) => Some(GraphicsTableProbe { stage, shader, lookups: Vec::new() }),
+            Ok(shader) if !shader.sites.is_empty() => Some(GraphicsTableProbe { stage, shader, lookups: Vec::new() }),
+            Ok(_) => None,
             Err(name) => {
                 table_readback::graphics_unresolved(scope, at, stage, name);
                 None

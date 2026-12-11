@@ -978,7 +978,7 @@ impl Scope {
         if let Some((capture, _)) = self.range_replay_identity() {
             text.push_str("# Range seal replay audit\n");
             match wifrange::audit_replay(capture, &self.range_expected,
-                std::iter::once(&self.sealed).chain(&self.range_call_batches))
+                std::iter::once(&self.sealed).chain(&self.range_call_batches), self.shader_probe.seal_gaps())
             {
                 Ok(audit) => text.push_str(&audit.report()),
                 Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }

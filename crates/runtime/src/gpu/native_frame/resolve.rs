@@ -797,9 +797,20 @@ impl Resolver {
     /// is used once in a frame, so no earlier command reads what a later job writes. The offset is a multiple of 16 (Vulkan
     /// needs 4 for an indirect offset and a count offset).
     pub fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.args_alloc_for::<false>(bytes)
+    }
+
+    /// A replay recorder selects this form for its whole lifetime. The
+    /// frame-owned argument ranges are immutable after the resolver writes.
+    pub(super) fn args_alloc_for<const READBACK: bool>(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         if self.args.is_none() {
             let c = ctx();
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            // Vulkan VUID-vkCmdCopyBuffer-srcBuffer-00118: srcBuffer "must
+            // have been created with VK_BUFFER_USAGE_TRANSFER_SRC_BIT".
+            if READBACK {
+                usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+            }
             let (b, m, a) = c.device_buffer_addressed(ARGS_RING_BYTES, usage).map_err(|_| refusal::ARGS_RING_FULL)?;
             if a == 0 {
                 free((b, m, 0));

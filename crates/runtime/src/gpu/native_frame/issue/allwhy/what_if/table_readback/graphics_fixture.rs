@@ -1,37 +1,45 @@
 //! Draw the real translated table lookup in both graphics stages, using
 //! the same private slots and fenced batch read as diagnostic replay.
 
-use super::{At, Input, Lookup, Occurrence, Provenance, Run, Scope, Stage, TablePartition, ctx};
+use super::{Arguments, At, Input, Lookup, Occurrence, Provenance, Run, Scope, Stage, TableLookupSite, TablePartition, ctx};
 use crate::gpu::native_frame::{
     bindless::{self, TableLayout},
     compute::{CsGpu, VkGpu},
-    issue::{barrier::VkRecorder, seam::Recorder},
+    draw::{DrawDevice, VkDraw},
+    issue::{barrier::VkRecorder, seam::{BufRef, Recorder, Use}},
 };
 use crate::gpu::native_pass::direct::{
-    store::{compute::{ComputeRegs, native_spec}, computevk::table_probe_words},
+    part::{EmitState as State, EmitViewport as Viewport},
+    shaders::Interface,
+    store::{compute::{ComputeRegs, native_spec}, computevk::{create_replay_graphics_table_shader, table_probe_words}},
     work::{DeviceWork, Site},
 };
 use ash::vk;
 use rdna::{analysis::ResKind, translate as tr};
 
-pub(super) const EXPECTED_INPUTS: usize = 26;
+pub(super) const EXPECTED_INPUTS: usize = 52;
 
 struct StageFixture {
     module: vk::ShaderModule,
+    object: vk::ShaderEXT,
     stage: Stage,
     seal: rdna::seal::TableProbeSeal,
     resource: usize,
     table: TableLayout,
     dwords: usize,
+    sites: Vec<TableLookupSite>,
 }
 
 impl StageFixture {
-    fn new(stage: Stage) -> Self {
+    fn new(stage: Stage, set: vk::DescriptorSetLayout) -> Self {
         let op = rdna::tables::MIMG.iter().find(|(_, name)| name.split('/').next() == Some("image_load")).unwrap().0;
         // RDNA2 ISA SMEM and MIMG: load a T# by its byte offset and
         // issue an image_load through that table entry.
         let mut words = vec![
             0xf40c_0200, 0x0400_0000, 0xbf8c_c07f,
+            (0x3c << 26) | (u32::from(op) << 18) | (0xf << 8) | (1 << 3),
+            (4 << 8) | (2 << 16),
+            0xbf8c_c07f,
             (0x3c << 26) | (u32::from(op) << 18) | (0xf << 8) | (1 << 3),
             (4 << 8) | (2 << 16),
         ];
@@ -58,62 +66,92 @@ impl StageFixture {
         spec.clip_planes = stage == Stage::Vertex;
 
         let canonical = crate::gpu::offer_modes::translate_stage(&code, &plan, &spec).unwrap().spirv;
-        let (diagnostic, seal) = table_probe_words(&code, &spec).unwrap();
+        let (diagnostic, seal, sites) = table_probe_words(&code, &spec).unwrap();
         // The ordinary live and strict entry still emits exactly the same
         // words with the same offer after the WhatIf variant was built.
         let off = crate::gpu::offer_modes::translate_stage(&code, &plan, &spec).unwrap().spirv;
         assert_eq!(off, canonical);
         assert_ne!(diagnostic, crate::gpu::spirv_code::module_code_for_objects(&off).as_ref());
-        let module = unsafe {
-            ctx().device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&diagnostic), None, Site::Exec)
-        }.unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_ne!(sites[0].image_pc, sites[1].image_pc);
+        assert!(sites.iter().all(|site| site.resource == resource));
+        let (module, object) = if ctx().direct.is_some() {
+            let layout = [set];
+            let interface = Interface { set_layouts: &layout, push_ranges: &bindless::PUSH_RANGE, layout_generation: 0 };
+            let shader = create_replay_graphics_table_shader(&interface, true, &code, &spec).unwrap();
+            assert_eq!(shader.sites.as_ref(), sites);
+            (vk::ShaderModule::null(), shader.shader)
+        } else {
+            let module = unsafe {
+                ctx().device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&diagnostic), None, Site::Exec)
+            }.unwrap();
+            (module, vk::ShaderEXT::null())
+        };
         let table = TableLayout::of(&plan, &[], resource);
         let dwords = if spec.clip_planes {
             tr::clip_info_offset(&plan, true) + 1
         } else {
             tr::sgpr_data_dwords_bindless(&plan)
         } as usize;
-        Self { module, stage, seal, resource, table, dwords }
+        Self { module, object, stage, seal, resource, table, dwords, sites }
     }
 
     fn expected(&self, inputs: &mut Vec<Input>, at: At, epoch: u64, entries: u32, index: u32, slot: Option<u32>) {
         use super::super::wifrange::replay_row;
         let (scenario, specialization) = if self.stage == Stage::Vertex { ("graphics-vertex", "vertex") } else { ("graphics-pixel", "pixel") };
         let owner = "issue/allwhy/what_if.rs::Scope::fence";
-        let mut add = |check, class, partition| inputs.push(Input {
-            row: replay_row(owner, check), scenario, class,
-            occurrence: Occurrence { command: at.cmd(), version: epoch, generation: 0 },
-            run: Run::Fixture,
-            provenance: Provenance::TableLookup { resource: self.resource, index, entries, slot, partition },
-            device_offer: 1, specialization,
-        });
-        add("table.select.index_rejected", if slot.is_some() { "inside" } else { "outside" }, None);
-        if let Some(slot) = slot {
-            add("table.select.null_selected", if slot != 0 { "bound" } else { "null" }, Some(TablePartition::SelectedSlot));
+        for site in &self.sites {
+            let mut add = |check, class, partition| inputs.push(Input {
+                row: replay_row(owner, check), scenario, class,
+                occurrence: Occurrence { command: at.cmd(), version: epoch, generation: 0 },
+                run: Run::Fixture,
+                provenance: Provenance::TableLookup { resource: self.resource, image_pc: site.image_pc, load_pc: site.load_pc,
+                    index, entries, slot, partition },
+                device_offer: 1, specialization,
+            });
+            add("table.select.index_rejected", if slot.is_some() { "inside" } else { "outside" }, None);
+            if let Some(slot) = slot {
+                add("table.select.null_selected", if slot != 0 { "bound" } else { "null" }, Some(TablePartition::SelectedSlot));
+            }
         }
     }
 }
 
-pub(super) struct Pipeline {
+pub(super) struct Fixture {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+    objects: [vk::ShaderEXT; 2],
+    args: (vk::Buffer, vk::DeviceMemory),
 }
 
-impl Drop for Pipeline {
+impl Drop for Fixture {
     fn drop(&mut self) {
         unsafe {
             ctx().device.destroy_pipeline(self.pipeline, None);
             ctx().device.destroy_pipeline_layout(self.layout, None);
+            if let Some(direct) = &ctx().direct {
+                for object in self.objects {
+                    direct.shaders.destroy_shader(object, None);
+                }
+            }
+            ctx().device.destroy_buffer(self.args.0, None);
+            ctx().device.free_memory(self.args.1, None);
         }
     }
 }
 
-fn pipeline(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::Rect2D) -> Pipeline {
+fn setup(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::Rect2D) -> Fixture {
     let c = ctx();
     let layout = unsafe {
         c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&[set]).push_constant_ranges(&bindless::PUSH_RANGE), None)
     }.unwrap();
+    let args = c.device_buffer(32, vk::BufferUsageFlags::INDIRECT_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    let objects = [stages[0].object, stages[1].object];
+    if c.direct.is_some() {
+        return Fixture { pipeline: vk::Pipeline::null(), layout, objects, args };
+    }
     let shaders = [
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(stages[0].module).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(stages[1].module).name(c"main"),
@@ -132,26 +170,31 @@ fn pipeline(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::
         .stages(&shaders).vertex_input_state(&vertex).input_assembly_state(&assembly).viewport_state(&viewport)
         .rasterization_state(&raster).multisample_state(&samples).color_blend_state(&blend).layout(layout)
         .push_next(&mut rendering);
-    // Use a graphics pipeline in the fixture so only the replay shader
-    // object itself requires VK_EXT_shader_object.
+    // Keep the seal fixtures runnable on devices without shader objects.
     let pipeline = unsafe {
         c.device.work_graphics_pipelines(vk::PipelineCache::null(), &[info], None, Site::Exec)
     }.unwrap()[0];
     for stage in stages {
         unsafe { c.device.destroy_shader_module(stage.module, None) };
     }
-    Pipeline { pipeline, layout }
+    Fixture { pipeline, layout, objects, args }
 }
 
 pub(super) fn record(
     scope: &mut Scope, inputs: &mut Vec<Input>, gpu: &mut VkGpu, rec: &mut VkRecorder,
     set_layout: vk::DescriptorSetLayout, bound_slot: u32,
-) -> Pipeline {
+) -> Fixture {
     let device = &ctx().device;
-    let stages = [StageFixture::new(Stage::Vertex), StageFixture::new(Stage::Fragment)];
+    let stages = [StageFixture::new(Stage::Vertex, set_layout), StageFixture::new(Stage::Fragment, set_layout)];
     let area = vk::Rect2D::default().extent(vk::Extent2D { width: 1, height: 1 });
-    let pipeline = pipeline(&stages, set_layout, area);
+    let fixture = setup(&stages, set_layout, area);
+    let mut draw_device = ctx().direct.as_ref().map(|_| VkDraw::new().unwrap());
     let set = bindless::table().unwrap().set;
+    // A positive maximum with a separate zero count word proves that the
+    // readback uses the argument consumed by vkCmdDrawIndirectCount.
+    let range = BufRef { buffer: fixture.args.0, offset: 0, len: 32 };
+    rec.cp_write(range, &[0, 0, 0, 0, 1, 1, 0, 0]).unwrap();
+    rec.buffer_use(range, Use::Indirect);
     let fixed = tr::IMAGE_TABLE_LEN;
     let limit = tr::IMAGE_TABLE_MAX;
     let cases = [
@@ -159,10 +202,16 @@ pub(super) fn record(
         (fixed, fixed - 1, true), (fixed + 1, fixed, false),
         (limit, limit - 1, true), (limit, limit, false), (0, u32::MAX >> 5, false),
     ];
-    for draw in 0..cases.len() {
+    for draw in 0..cases.len() + 4 {
         let at = At { queue: 0, submit: 1, seq: 100 + draw as u64, packet: 0 };
         let epoch = rec.write_epoch();
         let cb = rec.cmd();
+        let arguments = if draw == 10 {
+            Arguments::DrawIndirect { buffer: fixture.args.0, offset: 0, max_draws: u32::from(ctx().draw_indirect_count),
+                stride: 16, counted: ctx().draw_indirect_count }
+        } else {
+            Arguments::Draw { vertices: 1, instances: 1 }
+        };
         let tickets = std::array::from_fn::<_, 2, _>(|i| {
             let stage = &stages[i];
             // Different selections in the two active stages prove they
@@ -175,31 +224,64 @@ pub(super) fn record(
             if let Some(slot) = selected {
                 block[stage.table.entries(extent).at(index as usize)] = slot;
             }
-            stage.expected(inputs, at, epoch, entries, index, selected);
+            if draw < cases.len() {
+                stage.expected(inputs, at, epoch, entries, index, selected);
+            }
             let (buffer, offset) = gpu.upload_resolved(cb, &block).unwrap();
             let address = gpu.address_of(buffer).unwrap() + offset;
             scope.shader_probe.begin_graphics(
                 at, cb, stage.stage, address, epoch,
-                &[Lookup { table: stage.resource, entries: entries as usize }], stage.seal,
+                &[Lookup { table: stage.resource, entries: entries as usize }], arguments, &stage.sites, stage.seal,
             ).unwrap()
         });
+        if draw == 8 || draw == 9 {
+            scope.shader_probe.test_limit_sites(cb, &tickets[0], (draw - 8) as u32);
+        }
         let mut push = [0u8; bindless::PUSH_BYTES as usize];
         // Null and rejected lookups still write the ordinary refusal ring.
         push[8..12].copy_from_slice(&(at.seq as u32).to_le_bytes());
         push[16..24].copy_from_slice(&rec.ring().address().to_le_bytes());
         push[24..32].copy_from_slice(&tickets[0].graphics_address().to_le_bytes());
         push[32..40].copy_from_slice(&tickets[1].graphics_address().to_le_bytes());
+        if let Some(draw) = &mut draw_device {
+            let state = State {
+                viewport: Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }),
+                scissor: area, topology: vk::PrimitiveTopology::POINT_LIST, depth_clip: true,
+                line_width: 1.0f32.to_bits(), samples: vk::SampleCountFlags::TYPE_1, sample_mask: [1, 0],
+                ..Default::default()
+            };
+            draw.set_state(cb, None, &state);
+            draw.bind_shaders(cb, fixture.objects[0], Some(fixture.objects[1]));
+            draw.bind_bindless_set(cb, fixture.layout);
+            draw.push_bindless_constants(cb, fixture.layout, [0; 2], at.seq as u32, at.queue, rec.ring().address(), 0,
+                [tickets[0].graphics_address(), tickets[1].graphics_address()]);
+        } else {
+            unsafe {
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, fixture.pipeline);
+                device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, fixture.layout, 0, &[set], &[]);
+                device.cmd_push_constants(cb, fixture.layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
+            }
+        }
         unsafe {
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
-            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 0, &[set], &[]);
-            device.cmd_push_constants(cb, pipeline.layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
             device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1));
-            device.cmd_draw(cb, 1, 1, 0, 0);
+            if draw == 10 {
+                if ctx().draw_indirect_count {
+                    device.cmd_draw_indirect_count(cb, fixture.args.0, 16, fixture.args.0, 0, 1, 16);
+                } else {
+                    device.cmd_draw_indirect(cb, fixture.args.0, 16, 0, 16);
+                }
+            } else if let Some(draw) = &mut draw_device {
+                draw.draw(cb, 1, 1);
+            } else {
+                device.cmd_draw(cb, 1, 1, 0, 0);
+            }
             device.cmd_end_rendering(cb);
         }
-        for ticket in tickets {
-            scope.shader_probe.queue(ticket);
+        for (i, ticket) in tickets.into_iter().enumerate() {
+            if draw != 11 || i == 0 {
+                scope.shader_probe.queue(ticket);
+            }
         }
     }
-    pipeline
+    fixture
 }

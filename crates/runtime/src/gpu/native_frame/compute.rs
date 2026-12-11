@@ -1765,10 +1765,11 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ReplayTableShader {
     pub(crate) shader: vk::ShaderEXT,
     pub(crate) seal: rdna::seal::TableProbeSeal,
+    pub(crate) sites: std::sync::Arc<[tr::TableLookupSite]>,
 }
 
 pub trait ComputeStore: Send + Sync {
@@ -2509,6 +2510,9 @@ pub trait CsGpu {
     /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
     fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         Err(super::resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.args_alloc(bytes)
     }
     /// `maxComputeWorkGroupCount`: the most groups one dispatch may launch in each dimension. A stand-in device without a
     /// limit says so (no limit).
@@ -6108,7 +6112,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             cx.io.rec.buffer_use(a, Use::Indirect);
             // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
             let guest = d.indirect.map_or(0, |r| r.base);
-            let (rb, ro, _) = self.gpu.args_alloc(12).map_err(|n| Why::at(n, guest))?;
+            let (rb, ro, _) = if WHAT_IF { self.gpu.args_alloc_readback(12) } else { self.gpu.args_alloc(12) }
+                .map_err(|n| Why::at(n, guest))?;
             let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))? + a.offset;
             let job = super::resolve::ArgsJob {
                 src,
@@ -6156,12 +6161,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
+        let launch = match launch_args {
+            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
+            None if start != [0, 0, 0] => Launch::Base { start, count },
+            None => Launch::Direct(groups),
+        };
         let (mut probe_ticket, probe_shader) = if WHAT_IF && run_all && bindless
             && (has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
         {
-            // Table ordinals in this directory are the translator's order.
-            // Every native table entry has an addressed branch record,
-            // independent of the bounded resolver-word capture requests.
+            // Extents come from the command's bound block. Lookup sites
+            // come from the exact instrumented module selected below.
             let lookups: Vec<_> = plan.resources.iter().enumerate()
                 .filter(|(_, resource)| resource.kind == ResKind::ImageTable)
                 .map(|(table, _)| {
@@ -6169,18 +6178,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let entries = TableExtent::read(&block, layout.bind).len;
                     shader_probe::Lookup { table, entries }
                 }).collect();
-            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups, device_probe_requests) {
-                Ok(mut ticket) => {
-                    let shader = has_table.then(|| {
-                        let shader = scope.shader_probe.shader(prog.object.shader, || {
-                            let insts = Self::decode_program(cx.io.arena, program, code_base)?;
-                            cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
-                        });
-                        ticket.selection(shader.map(|shader| shader.seal));
-                        shader.ok()
-                    }).flatten();
-                    (Some(ticket), shader)
-                }
+            let shader = if has_table {
+                scope.shader_probe.shader(prog.object.shader, || {
+                    let insts = Self::decode_program(cx.io.arena, program, code_base)?;
+                    cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
+                })
+            } else {
+                Err("table_probe_no_shader_lookup")
+            };
+            let selection = shader.as_ref().map(|shader| (shader.sites.as_ref(), shader.seal)).map_err(|&name| name);
+            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups,
+                device_probe_requests, launch.into(), selection)
+            {
+                Ok(ticket) => (Some(ticket), shader.ok().filter(|shader| !shader.sites.is_empty())),
                 Err(name) => {
                     for check in [ShadowCheck::TableAddress, ShadowCheck::TableWords, ShadowCheck::TableSelection] {
                         scope.check(*at, check.rule(), 0, ShadowOutcome::Unresolved(name), None);
@@ -6299,11 +6309,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
         let direct = launch_args.is_none();
-        let launch = match launch_args {
-            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
-            None if start != [0, 0, 0] => Launch::Base { start, count },
-            None => Launch::Direct(groups),
-        };
         if bindless {
             if !descs.is_empty() {
                 return Err(Why::new("layout_fixed_descriptor"));
@@ -7136,6 +7141,10 @@ impl CsGpu for VkGpu {
 
     fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         self.resolver.args_alloc(bytes)
+    }
+
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc_for::<true>(bytes)
     }
 
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {

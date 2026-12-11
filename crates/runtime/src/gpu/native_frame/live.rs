@@ -2201,13 +2201,11 @@ impl LiveShared {
     /// store registers its sparse and dense images with the lane, and the lane binds through the same binder. Done once, when the engine is built, on a
     /// device whose offer is usable (`SparseOffer::usable`); without it (`usable` false) there is no binder, and every image with non-resident bytes takes
     /// its named dense route (route C), which the lane and the pending changes still serve (the dense image is zeroed or read again by the game's map events).
-    fn attach_sparse(&self, spine: &Arc<Spine>, usable: bool) {
-        use super::images::sparse::host::{HostBinder, LaneBinder, SharedBinder};
-        let binder: Option<SharedBinder> = usable.then(|| Arc::new(Mutex::new(HostBinder::new(spine.clone()))) as SharedBinder);
-        if let Some(b) = &binder {
-            self.sparse.set_binder(Box::new(LaneBinder(b.clone())));
-        }
-        self.lock_images().0.attach_sparse(binder, self.sparse.clone(), self.pending_maps.clone());
+    fn attach_sparse(&self, spine: &Arc<Spine>, offer: Option<&super::images::sparse::SparseOffer>) {
+        super::images::sparse::host::attach(
+            offer, &self.sparse, &self.pending_maps, || spine.clone(),
+            |binder, lane, pending| self.lock_images().0.attach_sparse(binder, lane, pending),
+        );
     }
 
     /// The image store has the game's map changes to apply: one relaxed atomic load.
@@ -4316,7 +4314,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     shared.set_staging(staging);
     // The sparse binder, where the device offers sparse images (`Ctx::sparse`, usable: sparse binding, a family that binds, strict reads, a residency
     // feature): the image store makes the images over non-resident memory sparse (route B). Else it makes them dense under the named fallback (route C).
-    shared.attach_sparse(spine, crate::gpu::vk::try_ctx().is_some_and(|c| c.sparse.usable()));
+    shared.attach_sparse(spine, crate::gpu::vk::try_ctx().map(|c| &c.sparse));
     // The GPU refusal rings: a command whose descriptors or arguments a shader wrote needs one (the resolver appends what it refuses). A device
     // that gives them no address or no memory leaves the engine as it was: such a command is refused by name.
     match super::live_ring::host_rings() {
@@ -4408,7 +4406,7 @@ mod tests {
             draw.leaf = Arc::new(RenderLeaf::vk());
             let shared = LiveShared::new(arena, Arc::new(NoShaders), images, Some(Box::new(draw)),
                 Box::new(|| Ok(Box::new(NoDraw::plain()))));
-            shared.attach_sparse(&spine, sparse);
+            shared.attach_sparse(&spine, crate::gpu::vk::try_ctx().filter(|_| sparse).map(|c| &c.sparse));
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
             let (queue, _, _) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(VkOps), Box::new(ring));
             Self { queue, spine, slot }

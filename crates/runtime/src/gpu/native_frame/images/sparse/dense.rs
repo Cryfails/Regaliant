@@ -560,14 +560,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let layout = p.layout.as_ref().ok()?;
         // The change feed follows the image (its layers are zeroed or read again by `dense_apply` from the same log): the generation is read before the
         // spans are asked, so a change after it reaches the image at the feed's next poll.
-        let generation = super::feed::KernelLog.generation();
+        let saved = if D::SAVED_REPLAY { arena.saved_sparse_log() } else { None };
+        let generation = saved.unwrap_or(&super::feed::KernelLog).generation();
         let spans = arena.non_resident_spans(GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
         self.fill_line(format!("{fallback}: surface {:#x} {:?} {}x{} lv{} x{} made dense, {} non-resident span(s) uploaded as zero bytes", p.base, p.format, p.width, p.height, p.levels, p.layers, spans.len()));
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.register_dense(p.base, generation));
         }
         let mut dense = Dense::new(p, layout, fallback, spans);
-        dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        if saved.is_none() {
+            dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        }
         self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.register_dense(&dense));
         Some(dense)
     }

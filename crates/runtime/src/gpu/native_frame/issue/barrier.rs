@@ -619,6 +619,8 @@ pub struct VkRecorder<P: PicturePolicy = PicturesOff> {
     snaps: Option<Snaps>,
     /// Replay test tool (`--gpu-time`), None otherwise: the timestamps of each submission (`gputime.rs`). None: no query pool exists and nothing is recorded.
     gpu: Option<super::gputime::Stamps>,
+    replay_binds: Option<super::super::images::sparse::host::ReplayBind>,
+    waited_bind: u64,
 }
 
 /// Replay test tool (`--compare-gimg`): what each saved image's native image held when it was made, to tell the texels the frame
@@ -710,10 +712,15 @@ impl<P: PicturePolicy> VkRecorder<P> {
                 }
             };
             Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
+                replay_binds: None, waited_bind: 0,
                 #[cfg(test)]
                 picture_wait_error: None,
             })
         }
+    }
+
+    pub(super) fn set_replay_binds(&mut self, binds: super::super::images::sparse::host::ReplayBind) {
+        self.replay_binds = Some(binds);
     }
 
     /// Maps another buffer (a frame-space block) to guest memory, so shader writes into it are marked `Written`.
@@ -934,9 +941,25 @@ impl<P: PicturePolicy> VkRecorder<P> {
                 crate::error!("native issue: vkResetFences: {e}");
                 return Err("vk_submit_failed");
             }
-            if let Err(e) = c.submit_typed(self.cmd, &[], &[], self.fence) {
+            let dependency = match &self.replay_binds {
+                Some(binds) => binds.wait_after(self.waited_bind)?,
+                None => None,
+            };
+            let submitted = match dependency {
+                Some((semaphore, value)) => {
+                    // Vulkan Sparse Resources: "sparse binding operations are not automatically ordered against command buffer execution, even within a single queue."
+                    let wait = vk::SemaphoreSubmitInfo::default().semaphore(semaphore).value(value)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                    c.submit_cmds_with_waits_typed(&[self.cmd], &[wait], &[], self.fence)
+                }
+                None => c.submit_typed(self.cmd, &[], &[], self.fence),
+            };
+            if let Err(e) = submitted {
                 crate::error!("native issue: submit: vkQueueSubmit2: {e}");
                 return Err(submit_stop(e, super::super::hostlife::device_lost));
+            }
+            if let Some((_, value)) = dependency {
+                self.waited_bind = value;
             }
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
@@ -1124,6 +1147,27 @@ impl<P: PicturePolicy> Drop for VkRecorder<P> {
             c.device.destroy_command_pool(self.pool, None);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fixrsparse_empty_strict_frame_keeps_its_submission_count() {
+    use super::super::images::sparse::host::ReplayBind;
+
+    let _stream = super::super::bindless::one_stream();
+    if crate::gpu::vk::init().is_err() {
+        return;
+    }
+    let run = |binds| {
+        let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+        if let Some(binds) = binds {
+            recorder.set_replay_binds(binds);
+        }
+        recorder.submit_wait().unwrap();
+        (recorder.submits, recorder.waited_bind)
+    };
+    assert_eq!(run(None), (1, 0));
+    assert_eq!(run(Some(ReplayBind::default())), (1, 0));
 }
 
 /// What a use of an arena buffer range writes in guest memory: every write makes the device bytes differ from the

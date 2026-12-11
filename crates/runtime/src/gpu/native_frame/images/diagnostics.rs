@@ -113,6 +113,7 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
     const CENSUS: bool;
     const WHAT_IF: bool = false;
+    const SAVED_REPLAY: bool = false;
     type Parked: Default;
     type Pictures: Policy;
 
@@ -266,6 +267,7 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     const ENABLED: bool = D::ENABLED;
     const CENSUS: bool = D::CENSUS;
     const WHAT_IF: bool = D::WHAT_IF;
+    const SAVED_REPLAY: bool = true;
     type Parked = D::Parked;
     type Pictures = P;
 

@@ -489,11 +489,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let primary = ImageUnits { layout: layout.clone(), base, layers: record.layers, levels: record.levels, fs: record.fs };
         let geometry = ImagePlanes { primary, stencil: record.stencil.as_deref().cloned(), meta: record.extra.meta };
         planes.register_units(base, record.units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
-        let range = |(base, len)| GuestRange { base, len };
-        if let Some(primary) = entry.range {
-            planes.register_feed(id, record.image, range(primary), [entry.stencil.map(range), entry.metadata_range().map(range)],
-                Box::new(geometry), &record.units);
-        }
     }
 
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
@@ -505,7 +500,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The bytes the image's span covers: the layout's, else the extent a layout refusal still names, else its first byte.
         let whole = GuestRange { base: p.base, len: slice.or(p.slice_extent).unwrap_or(1).saturating_mul(p.layers as u64) };
         // The generation the feed follows from: read before the spans are asked, so a change after it is applied by the feed's next poll.
-        let generation = KernelLog.generation();
+        let log: &dyn MapLog = if D::SAVED_REPLAY { io.arena.saved_sparse_log().unwrap_or(&KernelLog) } else { &KernelLog };
+        let generation = log.generation();
         let mut spans = if slice.is_some_and(|s| s > 0) { io.arena.non_resident_spans(whole) } else { Vec::new() };
         // The stencil plane the game keeps beside the depth plane: its own span, asked the same way (only for a layout with bytes).
         let stencil = if slice.is_some_and(|s| s > 0) {
@@ -576,6 +572,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             make::Verdict::Sparse => {}
             make::Verdict::Dense(n) => return self.sparse_dense(n),
             make::Verdict::Plain => return Made::Plain,
+        }
+        if D::SAVED_REPLAY && (io.arena.unordered_sparse_map(whole, copy_aspect != vk::ImageAspectFlags::COLOR)
+            || stencil_whole.is_some_and(|range| io.arena.unordered_sparse_map(range, true))
+            || p.depth_layout.and_then(|depth| depth.htile_range()).is_some_and(|range| io.arena.unordered_sparse_map(range, true)))
+        {
+            return Made::Refused("prt_replay_map_order_unproven");
         }
         let host = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_HOST_ROW,
             SPARSE_HOST_ROW.prerequisite, |evaluation| take_sparse_host(evaluation, &self.sparse),
@@ -718,8 +720,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
             let geometry = ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta };
             v.replay_planes.register_units(p.base, units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
-            let extras = [stencil_whole.filter(|_| guest.is_some()), p.depth_layout.and_then(|p| p.htile_range())];
-            v.replay_planes.register_feed(id, image, whole, extras, Box::new(geometry), &units);
         });
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         if let Some(lane) = &self.sparse.lane {
@@ -737,14 +737,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let mut observed = false;
                     self.contents.ledger.diagnostics.what_if(|v| {
                         if let Some(mut evaluation) = v.image_evaluation(SPARSE_DEPTH_FEED_ROW, SPARSE_DEPTH_FEED_ROW.prerequisite) {
-                            register_sparse_depth(&mut evaluation, copy_aspect, p.depth_layout.is_some(), feed, &KernelLog,
+                            register_sparse_depth(&mut evaluation, copy_aspect, p.depth_layout.is_some(), feed, log,
                                 p.base, id, generation, htile_range);
                             observed = true;
                         }
                     });
                     if observed { return; }
                 }
-                register_sparse_depth(&mut Evaluation::<Off>::off(), copy_aspect, p.depth_layout.is_some(), feed, &KernelLog,
+                register_sparse_depth(&mut Evaluation::<Off>::off(), copy_aspect, p.depth_layout.is_some(), feed, log,
                     p.base, id, generation, htile_range);
             });
         }
@@ -792,9 +792,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The feed stops following sparse image `id`.
     fn sparse_forget_follow(&self, id: SparseId) {
-        if D::WHAT_IF {
-            self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.unregister_feed(id));
-        }
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.unregister(id));
         }

@@ -2516,6 +2516,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> Drop for NativeImages<D> {
     fn drop(&mut self) {
         self.stop_reaper();
+        if D::SAVED_REPLAY && let Some(host) = &self.sparse.host
+            && let Err(why) = host.lock().submit_pending()
+        {
+            crate::warn!("native images: replay sparse binds at teardown: {why}");
+        }
         if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }

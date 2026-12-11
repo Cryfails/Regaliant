@@ -427,6 +427,14 @@ pub trait Arena {
     fn prt_region(&self, _r: GuestRange) -> bool {
         false
     }
+    /// A sparse replay can use file evidence for a range only when no
+    /// unordered map change could affect that range in the selected run.
+    fn unordered_sparse_map(&self, _r: GuestRange, _depth: bool) -> bool {
+        false
+    }
+    fn saved_sparse_log(&self) -> Option<&dyn super::super::images::sparse::feed::MapLog> {
+        None
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {

@@ -64,6 +64,21 @@ pub trait MapLog {
 /// The process's own log: `mem::MAP_GEN` and `mem::changes_since`.
 pub struct KernelLog;
 
+/// A replay can identify the save's hold generation. The hold does not
+/// identify lifetime/exposure of a direct allocation or later map ordering.
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct SavedHold(pub u64);
+
+impl MapLog for SavedHold {
+    fn generation(&self) -> u64 {
+        self.0
+    }
+
+    fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+        (generation == self.0).then(|| (generation, Vec::new()))
+    }
+}
+
 impl MapLog for KernelLog {
     fn generation(&self) -> u64 {
         crate::mem::MAP_GEN.load(Ordering::Acquire)
@@ -780,6 +795,12 @@ impl Default for SparseLane {
 }
 
 impl SparseLane {
+    pub(in crate::gpu::native_frame) fn replay_census<P: EvaluationPolicy>(
+        &self, changes: &[(u64, u64, u64)], batch: &mut P::Batch, run: Run,
+    ) -> u64 {
+        self.inner.lock().feed.replay_changes_with::<P>(changes, batch, run)
+    }
+
     pub(in crate::gpu::native_frame) fn depth_changes_pending(&self, log: &dyn MapLog) -> bool {
         self.gate.moved(log) && self.gate.depth_images.load(Ordering::Acquire) != 0
     }
@@ -1001,42 +1022,43 @@ pub(crate) mod tests {
             );
         }
         let mut batch = rdna::seal::WitnessBatch::default();
-        let mut observed = Feed::new();
+        let (_images, replay) = super::super::host::tests::replay_images(true);
+        let observed = replay.lane;
         let mut control = Feed::new();
-        let check = |observed: &mut Feed, control: &mut Feed, batch: &mut rdna::seal::WitnessBatch, lines: &[_], want| {
-            assert_eq!(observed.replay_changes_with::<rdna::seal::On>(lines, batch, Run::Fixture), want);
+        let check = |control: &mut Feed, batch: &mut rdna::seal::WitnessBatch, lines: &[_], want| {
+            assert_eq!(observed.replay_census::<rdna::seal::On>(lines, batch, Run::Fixture), want);
             assert_eq!(control.replay_changes(lines), want);
         };
         let one = [(2, slot(1).0, slot(1).1)];
-        check(&mut observed, &mut control, &mut batch, &[], 0);
-        check(&mut observed, &mut control, &mut batch, &one, 0);
-        register(&mut observed);
+        check(&mut control, &mut batch, &[], 0);
+        check(&mut control, &mut batch, &one, 0);
+        observed.with(|feed, _| register(feed));
         register(&mut control);
-        check(&mut observed, &mut control, &mut batch, &[], 0);
-        check(&mut observed, &mut control, &mut batch, &one, 1);
-        check(&mut observed, &mut control, &mut batch, &one, 0);
+        check(&mut control, &mut batch, &[], 0);
+        check(&mut control, &mut batch, &one, 1);
+        check(&mut control, &mut batch, &one, 0);
         // Adjacent intervals miss, partial intervals hit, and only a primary
         // miss permits the secondary test. These ranges end before layers
         // whose extents sort after both changes.
         let two = [
             (2, slot(1).0, slot(1).1), (3, slot(8).0 + 7, slot(8).1 - 7),
         ];
-        check(&mut observed, &mut control, &mut batch, &two, 2);
+        check(&mut control, &mut batch, &two, 2);
         // A primary hit and a secondary hit on the same part count once.
         let both = [
             (2, slot(1).0, slot(1).1), (3, slot(7).0, slot(7).1),
         ];
-        check(&mut observed, &mut control, &mut batch, &both, 1);
+        check(&mut control, &mut batch, &both, 1);
         let later_stencil = [(2, slot(1).0, slot(1).1), (3, slot(9).0, slot(9).1)];
-        check(&mut observed, &mut control, &mut batch, &later_stencil, 2);
+        check(&mut control, &mut batch, &later_stencil, 2);
         // With the identical lines, re-registering changes just the epoch.
-        register(&mut observed);
+        observed.with(|feed, _| register(feed));
         register(&mut control);
-        check(&mut observed, &mut control, &mut batch, &later_stencil, 2);
-        check(&mut observed, &mut control, &mut batch, &later_stencil, 0);
+        check(&mut control, &mut batch, &later_stencil, 2);
+        check(&mut control, &mut batch, &later_stencil, 0);
         let all = [(4, slot(0).0, slot(9).1)];
-        check(&mut observed, &mut control, &mut batch, &all, 4);
-        assert_eq!(observed.take_notes().replay_units, 12);
+        check(&mut control, &mut batch, &all, 4);
+        assert_eq!(observed.with(|feed, _| feed.take_notes()).replay_units, 12);
         assert_eq!(control.take_notes().replay_units, 12);
         batch
     }

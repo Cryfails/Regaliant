@@ -251,6 +251,10 @@ impl Backend for VkBackend {
         unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))
     }
 
+    fn bind_semaphore(&self) -> Option<vk::Semaphore> {
+        Some(self.bind_sem)
+    }
+
     fn alloc_chunk(&self, type_index: u32, chunk: u32, bytes: u64) -> bool {
         let info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(type_index);
         match unsafe { self.ctx.device.allocate_memory(&info, None).map_err(vk_lost("vkAllocateMemory")) } {

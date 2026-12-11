@@ -2,7 +2,7 @@
 
 use crate::gpu::native_frame::{
     compute::GuestRange,
-    file_host::{Meta, Save},
+    file_host::{FileHost, Save},
     issue::allwhy::what_if::{
         On, Policy, Scope,
         wifimg::{
@@ -15,10 +15,9 @@ use crate::gpu::native_frame::{
 use crate::mem::{self, BackingMapping, MapChange, MapOperation, MapRec, VmaKind};
 use ash::vk;
 use rdna::seal::{Evaluation, Input, Occurrence, Off, Provenance, RowKey, Run};
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, sync::Arc};
 
-use super::{Feed, UnitMap};
-use super::super::{Part, Residency, SparseId};
+use super::SparseLane;
 
 #[path = "feed_replay/saved_planes.rs"]
 mod saved_planes;
@@ -100,9 +99,6 @@ pub(in crate::gpu::native_frame) struct ReplayPlanes {
     residency: BTreeMap<u64, Vec<Vec<Span>>>,
     dense: BTreeMap<u64, super::super::dense::Dense>,
     copy_samples: BTreeMap<u64, u32>,
-    // Only images the replay actually made sparse can enter the feed census.
-    // The plane index above also contains candidates with unproved lifetimes.
-    census: RefCell<Feed>,
 }
 
 impl ReplayPlanes {
@@ -219,23 +215,10 @@ impl ReplayPlanes {
         self.dense.insert(dense.base, dense.clone());
     }
 
-    pub(in crate::gpu::native_frame::images::sparse) fn register_feed(
-        &mut self, id: SparseId, image: vk::Image, primary: GuestRange, extra: [Option<GuestRange>; 2],
-        map: Box<dyn UnitMap + Send>, units: &[(Part, Residency)],
-    ) {
-        let spans: Vec<_> = std::iter::once(primary).chain(extra.into_iter().flatten())
-            .map(|range| (range.base, range.base + range.len)).collect();
-        // The saved feed never follows the kernel log, so its live cursor starts at zero.
-        self.census.get_mut().register_planes(id, image, &spans, map, units.to_vec(), 0);
-    }
+}
 
-    pub(in crate::gpu::native_frame::images::sparse) fn unregister_feed(&mut self, id: SparseId) {
-        self.census.get_mut().unregister(id);
-    }
-
-    fn count_feed_changes(&self, meta: &Meta, frame: usize, run: Run, scope: &mut Scope) -> u64 {
-        self.census.borrow_mut().replay_changes_with::<On>(&meta.mapchg[frame], On::seal_batch(scope), run)
-    }
+fn count_feed_changes(lane: Option<&SparseLane>, changes: &[(u64, u64, u64)], run: Run, scope: &mut Scope) -> u64 {
+    lane.map_or(0, |lane| lane.replay_census::<On>(changes, On::seal_batch(scope), run))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,7 +508,6 @@ impl MappingTable {
 
 #[derive(Default)]
 struct MapCounts {
-    replay_units: u64,
     exact: usize,
     domain: usize,
     passes: usize,
@@ -1576,14 +1558,16 @@ fn note_plane_residual(counts: &mut MapCounts, key: SavedPlaneKey, reason: Resid
 }
 
 pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
-    save: &Arc<Save>,
+    host: &FileHost,
     frame: usize,
     planes: &ReplayPlanes,
+    lane: Option<&SparseLane>,
     scope: &mut Scope,
 ) {
-    let counts = observe_saved_frame(save, frame, planes, scope);
-    if counts.replay_units != 0 {
-        crate::info!("{} frame={frame} units={}", super::name::PRT_REPLAY_MAP_CHANGE, counts.replay_units);
+    let (counts, run) = observe_saved_frame(host.save(), frame, planes, scope);
+    let replay_units = count_feed_changes(lane, host.replay_map_changes(frame), run, scope);
+    if replay_units != 0 {
+        crate::info!("{} frame={frame} units={replay_units}", super::name::PRT_REPLAY_MAP_CHANGE);
     }
     if counts.exact + counts.domain == 0 && counts.command_joins == CommandJoinCounts::default()
         && counts.input_gaps.is_empty()
@@ -1636,7 +1620,7 @@ fn observe_saved_frame(
     frame: usize,
     planes: &ReplayPlanes,
     scope: &mut Scope,
-) -> MapCounts {
+) -> (MapCounts, Run) {
     let changes = &save.meta.map_changes[frame];
     let needed: BTreeSet<_> = changes.iter().map(|e| e.generation).collect();
     let mut exact = BTreeMap::new();
@@ -1657,8 +1641,7 @@ fn observe_saved_frame(
     let gen0 = save.meta.maps[frame].as_ref().map_or(0, |meta| meta.gen0);
     let saved = SavedPlaneIndex::read(save, frame, gen0);
     let run = saved.run.expect("saved plane scan has a replay identity");
-    let replay_units = planes.count_feed_changes(&save.meta, frame, run, scope);
-    let mut counts = observe_map_changes(
+    let counts = observe_map_changes(
         changes,
         hold.as_deref(),
         &exact,
@@ -1668,13 +1651,14 @@ fn observe_saved_frame(
         &saved,
         scope,
     );
-    counts.replay_units = replay_units;
-    counts
+    (counts, run)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use super::super::{UnitMap, super::{Part, Residency, SparseId}};
+    use crate::gpu::native_frame::file_host::Meta;
     use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
     use crate::mem::{PAGE, PROT_GPU_READ};
 
@@ -1682,7 +1666,7 @@ pub(super) mod tests {
     const OTHER: u64 = BASE + 8 * PAGE;
 
     #[test]
-    fn wifimg_fiximgk2_replay_feed_records_consumed_decisions() {
+    fn fixrsparse_replay_feed_records_consumed_decisions() {
         use super::super::super::Unit;
         use rdna::seal::{InputKind, Outcome};
 
@@ -1699,20 +1683,24 @@ pub(super) mod tests {
             "format=NFSAVE1\nscreen=test\nexe=test.exe\nframes=2\nframe.0.flip=2\nframe.1.flip=3\nmapchg.1.0=7 {OTHER:x} {:x}\n",
             OTHER + PAGE,
         )).unwrap();
-        let mut planes = ReplayPlanes::default();
+        let (_images, sparse) = super::super::super::host::tests::replay_images(true);
+        let lane = sparse.lane;
         let mut scope = Scope::default();
         let run = Run::Replay { capture: 7 };
-        assert_eq!(planes.count_feed_changes(&meta, 0, run, &mut scope), 0);
-        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
+        let count = |frame: usize, scope: &mut Scope| count_feed_changes(Some(&lane), &meta.mapchg[frame], run, scope);
+        assert_eq!(count(0, &mut scope), 0);
+        assert_eq!(count(1, &mut scope), 0);
 
         let id = SparseId(3);
-        planes.register_feed(id, vk::Image::null(), GuestRange { base: BASE, len: PAGE },
-            [Some(GuestRange { base: OTHER, len: PAGE }), None], Box::new(PairedPlane),
-            &[(Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::NonResident)]);
-        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 1);
-        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
-        planes.unregister_feed(id);
-        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
+        lane.with(|feed, binder| {
+            assert!(binder.is_some());
+            feed.register_planes(id, vk::Image::null(), &[(BASE, BASE + PAGE), (OTHER, OTHER + PAGE)],
+                Box::new(PairedPlane), vec![(Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::NonResident)], 0);
+        });
+        assert_eq!(count(1, &mut scope), 1);
+        assert_eq!(count(1, &mut scope), 0);
+        lane.with(|feed, _| feed.unregister(id));
+        assert_eq!(count(1, &mut scope), 0);
 
         let got: Vec<_> = scope.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
             .map(|(witness, _, input)| {
@@ -2327,7 +2315,7 @@ pub(super) mod tests {
         let mut report = Vec::new();
         let mut total = MapCounts::default();
         for frame in 0..save.meta.frames {
-            let stats = observe_saved_frame(
+            let (stats, _) = observe_saved_frame(
                 &save,
                 frame,
                 &ReplayPlanes::default(),

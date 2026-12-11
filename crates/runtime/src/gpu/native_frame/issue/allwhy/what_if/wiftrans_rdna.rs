@@ -10,7 +10,7 @@ use rdna::translate::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
+pub(crate) fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
     let outcome = match check.verdict {
         Verdict::Exact(pass) => Outcome::Exact(pass),
         Verdict::Native(check) => Outcome::RdnaNative(check),
@@ -486,6 +486,34 @@ mod tests {
             text.contains("rule=site.7c0715457389.1 stand_in=V source="),
             "{text}"
         );
+        assert!(text.contains("visited_unregistered=0"), "{text}");
+    }
+
+    #[test]
+    fn rdna_report_names_one_sided_and_incomplete_lowering_rows() {
+        use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x1000 };
+        let words = [0xc800_0000 | 2 << 18 | 1, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let mut scope = Scope::default();
+        vgprs(&mut scope, at, 1, &words, &code);
+
+        let words = [0xbf8d_0001, 0xbf81_0000]; // S_SETHALT is unlowered.
+        let code = rdna::decode_native_program(&words).unwrap();
+        let spec = common_spec_of(&DeviceFacts::default(), Stage::Vertex);
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        let out = rdna::translate::translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+        what_if::lowering_warnings(&code, &spec, SgFrame::Exact32, 32, Some(&out), |v| record(&mut scope, at, 1, v));
+        what_if::lowering_unavailable(&code, "test_stage_unproved", |v| {
+            record(&mut scope, At { seq: 3, ..at }, 1, v)
+        });
+        scope.canonical(&Frame::new(0));
+        let mut text = String::new();
+        scope.report(0, &mut text, &mut Summary::default());
+        assert!(text.contains("outcome=PASSES-FOR-ALL domain=VINTRP.OP:0..=0x3"), "{text}");
+        assert!(text.contains("outcome=FAILS-FOR-ALL domain=\"all callers of alu::unsupported"), "{text}");
+        assert!(text.contains("test_stage_unproved"), "{text}");
         assert!(text.contains("visited_unregistered=0"), "{text}");
     }
 }

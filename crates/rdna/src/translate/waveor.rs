@@ -599,7 +599,11 @@ fn chain_checked<const REPLAY: bool>(
                 let pass = $passed;
                 let verdict = if let Some(proof) = wave_checks::wave_proof(site) {
                     Verdict::Native(NativePredicate::structure(pass, "wave_reduce_candidate_and_reached_definitions", proof))
-                } else if [JOIN_SOURCES, JOIN_IN_PLACE, DPP_EXTENSION, CND_MODIFIERS, CND_MASK_OPERAND].contains(&site) {
+                } else if [
+                    JOIN_OP, JOIN_SOURCES, JOIN_IN_PLACE, PERM_SHAPE,
+                    DPP_EXTENSION, DPP_SHAPE, CND_BASE, CND_MODIFIERS,
+                    CND_EXTENSION, CND_MASK_OPERAND,
+                ].contains(&site) {
                     Verdict::Native(NativePredicate::evaluated(pass))
                 } else {
                     Verdict::Exact(pass)
@@ -714,6 +718,12 @@ fn chain_checked<const REPLAY: bool>(
     }
     if c.enc == Enc::Vop2 {
         proof!(CND_EXTENSION, c.pc, c.ext == Ext::None);
+        // SRC0 is already proved to be inline zero (128). RDNA2 ISA
+        // Tables 73 and 90 select VOP2 extensions with different SRC0
+        // encodings. No other bits can select an extension.
+        projected!(CND_EXTENSION, c.pc, wave_checks::passes_for_all(
+            "decoded VOP2 V_CNDMASK_B32 with SRC0=128; extensions require SRC0=233,234,249,250",
+        ));
     }
     if c.enc == Enc::Vop3 {
         projected!(CND_MASK_OPERAND, c.pc, Verdict::Masked(Masked {
@@ -730,6 +740,12 @@ fn chain_checked<const REPLAY: bool>(
     // Every lane enabled at each step, the mask inside the EXEC saved, which lies inside the launched lanes.
     proof!(CND_EXEC, c.pc, used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)));
     let (mv, prev) = present!(CND_FACT, c.pc, facts.cnd.get(&c.pc));
+    // The same reached block walk inserts exec_all from EXEC and inserts
+    // cnd from the opcode at the same PC. CND_BASE and CND_EXEC established
+    // both facts; a missing block contributes neither record.
+    projected!(CND_FACT, c.pc, wave_checks::passes_for_all(
+        "analyzed CNDMASK PC in exec_all: reached block walk inserts cnd at that PC",
+    ));
     let (lab, prev_le) = present!(CND_SAVED, c.pc, prev.as_ref());
     let contained = mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH));
     observed!(CND_CONTAINED, c.pc, contained);
@@ -928,18 +944,126 @@ mod tests {
         }
     }
 
+    // RDNA2 ISA §§6.9, 6.10, 12.12: the four DPP row shifts, a
+    // cross-row permute, VOP2 OR, then lane 31. The saved launch EXEC
+    // in s[106:107] supplies the VOP3 CNDMASK input mask.
+    const REDUCTION: [u32; 17] = [
+        0xbeea_287e, 0xd501_0011, 0x01aa_1880,
+        0x3822_22fa, 0xff01_1111, 0x3822_22fa, 0xff01_1211,
+        0x3822_22fa, 0xff01_1411, 0x3822_22fa, 0xff01_1811,
+        0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
+        0xbf81_0000,
+    ];
+
+    #[test]
+    fn reduction_opcode_and_operand_witnesses() {
+        let mut audit = wave_checks::witnesses::Audit::default();
+        // Every changed instruction is decoded with its own extension
+        // length. All other instructions are the known chain and the
+        // observed terms are conjunctions. Varying one member over its
+        // encoding covers every class of that member; a failing member
+        // cannot be repaired by varying a sibling of the same guard.
+        let replace = |index: usize, len: usize, replacement: [u32; 3]| {
+            let ins = crate::decode(&replacement, 0).unwrap();
+            let mut words = REDUCTION.to_vec();
+            words.splice(index..index + len, replacement[..usize::from(ins.len)].iter().copied());
+            let code = crate::decode_native_program(&words).unwrap();
+            let before = or_reads(&code);
+            let mut rows = Vec::new();
+            observe_or_reads(&code, |row| rows.push(row));
+            assert_eq!(
+                rows.iter().filter(|row| row.site == CHAIN && row.verdict.exact_result() == Some(true)).count(),
+                before.len(),
+            );
+            assert_eq!(or_reads(&code), before);
+            rows
+        };
+        let outcome = |rows: &[Visit], site| {
+            rows.iter().find(|row| row.site == site).and_then(|row| row.verdict.exact_result())
+        };
+
+        // VOP2 writer OP (0..61), and the equivalent e64 OR is a
+        // different, failing writer form. Unknown OP stops at JOIN_WRITER.
+        for op in 0..62 {
+            let word = REDUCTION[13] & !(0x3f << 25) | op << 25;
+            let rows = replace(13, 1, [word, 0, 0]);
+            let i = crate::decode(&[word, 0], 0).unwrap();
+            let expected = i.name().map(|_| op == 28);
+            assert_eq!(outcome(&rows, JOIN_OP), expected, "{word:#x}");
+            for row in rows { audit.visit(row); }
+        }
+        let rows = replace(13, 1, [0xd51c_0011, 0x0002_2111, 0]);
+        assert_eq!(outcome(&rows, JOIN_OP), Some(false));
+
+        // V_PERMLANEX16 reads one VGPR and two exact inline -1
+        // selectors. SRC0/1/2 are each nine bits with independent tests.
+        for (shift, correct) in [(0, 273), (9, 193), (18, 193)] {
+            for src in 0..512 {
+                let word = REDUCTION[12] & !(511 << shift) | src << shift;
+                let rows = replace(11, 2, [REDUCTION[11], word, 0]);
+                assert_eq!(outcome(&rows, PERM_SHAPE), Some(src == correct), "{word:#x}");
+                for row in rows { audit.visit(row); }
+            }
+        }
+        // VOP3 PERMLANE16 writes the same destination as PERMLANEX16
+        // but stays within the row. Its source fields are the same.
+        let rows = replace(11, 2, [REDUCTION[11] - (1 << 16), REDUCTION[12], 0]);
+        assert_eq!(outcome(&rows, PERM_SHAPE), Some(false));
+
+        // DPP16 SRC0 and the VOP2 VSRC1 must name the reduction
+        // register. Another OPCODE can have the same DPP16 fields.
+        let shifted = |rows: &[Visit]| {
+            rows.iter().find(|row| {
+                row.site == DPP_SHAPE && row.operand.is_some_and(|locations| locations as u32 == 12)
+            }).and_then(|row| row.verdict.exact_result())
+        };
+        for index in 0..256 {
+            let rows = replace(3, 2, [REDUCTION[3], REDUCTION[4] & !255 | index, 0]);
+            assert_eq!(shifted(&rows), Some(index == 17));
+            for row in rows { audit.visit(row); }
+            let rows = replace(3, 2, [REDUCTION[3] & !(255 << 9) | index << 9, REDUCTION[4], 0]);
+            assert_eq!(shifted(&rows), Some(index == 17));
+            for row in rows { audit.visit(row); }
+        }
+        let rows = replace(3, 2, [REDUCTION[3] + (1 << 25), REDUCTION[4], 0]);
+        assert_eq!(shifted(&rows), Some(false));
+
+        // SRC0 is inline zero in both forms. VOP3 SRC1 is a nine-bit
+        // selector; VOP2 VSRC1 is always a VGPR. SRC0=128 cannot select
+        // a VOP2 extension even when it selects a different VGPR in VSRC1.
+        for src in 0..512 {
+            let w1 = REDUCTION[2];
+            let rows = replace(1, 2, [REDUCTION[1], w1 & !511 | src, 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src == 128));
+            for row in rows { audit.visit(row); }
+            let rows = replace(1, 2, [REDUCTION[1], w1 & !(511 << 9) | src << 9, 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src >= 256));
+            for row in rows { audit.visit(row); }
+            let rows = replace(1, 2, [0x0222_1880 & !511 | src, REDUCTION[4], 0]);
+            assert_eq!(outcome(&rows, CND_BASE), Some(src == 128));
+            assert_eq!(outcome(&rows, CND_EXTENSION), (src == 128).then_some(true));
+            for row in rows { audit.visit(row); }
+        }
+        for src1 in 0..256 {
+            let rows = replace(1, 2, [0x0222_0080 | src1 << 9, 0, 0]);
+            assert_eq!(outcome(&rows, CND_EXTENSION), Some(true));
+            assert_eq!(outcome(&rows, CND_FACT), Some(true));
+            for row in rows { audit.visit(row); }
+        }
+        let mut words = vec![0xbf82_0010]; // Branch directly to END; no reached CNDMASK facts.
+        words.extend(REDUCTION);
+        let code = crate::decode_native_program(&words).unwrap();
+        let facts = analyze(&code).unwrap();
+        assert!(facts.cnd.is_empty());
+        assert!(or_reads(&code).is_empty());
+        observe_or_reads(&code, |row| assert_ne!(row.site, CND_FACT));
+        audit.require_one_sided(&[CND_EXTENSION, CND_FACT], true);
+        audit.require_both(&[JOIN_OP, PERM_SHAPE, DPP_SHAPE, CND_BASE]);
+    }
+
     #[test]
     fn reduction_witnesses_follow_native_writers_and_exec() {
-        // RDNA2 ISA §§6.9, 6.10, 12.12: the four DPP row shifts, a
-        // cross-row permute, VOP2 OR, then lane 31. The saved launch EXEC
-        // in s[106:107] supplies the VOP3 CNDMASK input mask.
-        let baseline = [
-            0xbeea_287e, 0xd501_0011, 0x01aa_1880,
-            0x3822_22fa, 0xff01_1111, 0x3822_22fa, 0xff01_1211,
-            0x3822_22fa, 0xff01_1411, 0x3822_22fa, 0xff01_1811,
-            0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
-            0xbf81_0000,
-        ];
+        let baseline = REDUCTION;
         let mut audit = wave_checks::witnesses::Audit::default();
         let mut evaluate = |words: &[u32], pass| {
             let code = crate::decode_native_program(words).unwrap();

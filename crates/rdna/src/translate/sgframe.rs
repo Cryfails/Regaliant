@@ -87,7 +87,17 @@ impl SgFrame {
             _ => 32,
         }
     }
+
+    #[inline]
+    pub(super) fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Refused(name) => Some(name),
+            _ => None,
+        }
+    }
 }
+
+pub(super) const FRAME_WARNING: &str = " needs a guest wave the subgroup cannot hold";
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`Modes::frame`), the subgroup size not told (see
 /// [`translate_for_stage`]). `translate` is this with `Exact32`.
@@ -163,8 +173,8 @@ impl T<'_> {
     /// A guest cross-lane form at `pc` (what it is, for the name): where the frame is `Refused` the translation warns, naming the
     /// refusal first. A warning is a refusal in the native store.
     pub(super) fn frame_site(&mut self, pc: u32, what: &str) {
-        if let SgFrame::Refused(name) = self.frame {
-            self.warn(format!("{name}: {pc:#x}: {what} needs a guest wave the subgroup cannot hold"));
+        if let Some(name) = self.frame.refusal() {
+            self.warn(format!("{name}: {pc:#x}: {what}{FRAME_WARNING}"));
         }
     }
 }
@@ -176,21 +186,25 @@ pub(super) fn note_lane_modes(tr: &mut T<'_>) {
         return;
     }
     let sg_used = !(tr.sg.leaders.is_empty() && tr.sg.ballots.is_empty() && tr.sg.results.is_empty() && tr.sg.ranks.is_empty() && tr.sg.lane0.is_empty());
-    let mode = if tr.sg_waves {
+    if let Some(m) = lane_mode(tr.sg_waves, sg_used, tr.spec) {
+        tr.warn(format!("{}: {m} is written for 32-lane subgroups", refusal::LANE_MODE_NEEDS_32));
+    }
+}
+
+#[inline]
+pub(super) fn lane_mode(sg_waves: bool, sg_used: bool, spec: &Spec) -> Option<&'static str> {
+    if sg_waves {
         Some("subgroup waves")
     } else if sg_used {
         Some("subgroup appends")
-    } else if tr.spec.per_lane {
+    } else if spec.per_lane {
         Some("per lane")
-    } else if tr.spec.lane_votes {
+    } else if spec.lane_votes {
         Some("lane votes")
-    } else if tr.spec.lockstep_off {
+    } else if spec.lockstep_off {
         Some("lockstep off")
     } else {
         None
-    };
-    if let Some(m) = mode {
-        tr.warn(format!("{}: {m} is written for 32-lane subgroups", refusal::LANE_MODE_NEEDS_32));
     }
 }
 

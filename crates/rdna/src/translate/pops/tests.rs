@@ -644,3 +644,74 @@ fn pops_shared_predicates_have_native_witnesses() {
         END_PHASE, NEXT_EDGE, JOIN_PHASE,
     ]);
 }
+
+#[test]
+fn strict_alu_guards_pass_for_all_prepared_pops_classes() {
+    use super::super::alu;
+    use wave_checks::{ORDERED_MESSAGE, PACKER_MODE, witnesses::Audit};
+
+    // RDNA2 ISA §13.1.2 SOPK: OP[27:23] and SIMM16; the HWREG
+    // selector is SIMM16[5:0] for each of the three register opcodes.
+    // Upper SIMM16 bits select field offset and width, not the register.
+    for opcode in 0..32 {
+        for selector in 0..64 {
+            for upper in [0, 1 << 6, 1 << 11, 0xffc0] {
+                let word = 0xb000_0000 | opcode << 23 | upper | selector;
+                let i = crate::decode(&[word, 0], 0).unwrap();
+                if i.enc != Enc::Sopk { continue; }
+                let packer = matches!(opcode, 0x12 | 0x13 | 0x15) && selector == 25;
+                assert_eq!(is_packer(&i), packer, "{word:#x}");
+                assert_eq!(alu::hwreg_allowed(true, &i), !packer);
+                assert!(alu::hwreg_allowed(false, &i));
+            }
+        }
+    }
+
+    let mut audit = Audit::default();
+    let mut witnessed = |words: &[u32], scene: &Spec| {
+        let before = native(words, scene, true).unwrap();
+        let code = crate::decode_native_program(words).unwrap();
+        let mut rows = Vec::new();
+        let _ = observe_prepare(&code, scene, |row| rows.push(row));
+        for &row in &rows { audit.visit(row); }
+        assert_eq!(native(words, scene, true).unwrap().spirv, before.spirv);
+        rows
+    };
+    let mov = sopk("s_movk_i32", 29, 0x1234);
+    let ordinary = spec(0, 0, 0, false);
+    let rows = witnessed(&[mov, END], &ordinary);
+    assert!(rows.iter().any(|r| r.site == PACKER_MODE && r.verdict.exact_result() == Some(true)));
+
+    // Admitted with separate SENDMSG or combined END, with either of
+    // the recognized loop forms. Include ordinary SOPK on both sides of
+    // the removed poll, and exercise every stage on the ordinary route.
+    for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+        let scene = Spec { stage, ..ordinary.clone() };
+        witnessed(&[mov, END], &scene);
+    }
+    let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    for combined in [false, true] {
+        for invert in [false, true] {
+            let mut f = fixture(1, 10, combined, invert, &[mov]);
+            f.words[0] = sopk("s_movk_i32", 30, 2);
+            if !combined {
+                f.words[f.release + 1] = sopk("s_movk_i32", 31, 3);
+            }
+            let rows = witnessed(&f.words, &scene);
+            let at = |word| Some(4 * word as u64);
+            assert!(rows.iter().any(|r| r.site == PACKER_MODE && r.operand == at(f.packer) && r.verdict == Verdict::NotApplicable("removed_pops_poll")));
+            assert!(rows.iter().any(|r| r.site == PACKER_MODE && r.operand == at(f.body) && r.verdict.exact_result() == Some(true)));
+            assert_eq!(rows.iter().any(|r| r.site == ORDERED_MESSAGE && r.operand == at(f.release) && r.verdict.exact_result() == Some(true)), !combined);
+
+            let stray = [sopk("s_setreg_b32", 10, 25 | (2 << 11)), END];
+            assert!(native(&stray, &scene, true).is_err());
+            let code = crate::decode_native_program(&stray).unwrap();
+            let _ = observe_prepare(&code, &scene, |r| {
+                if r.site == PACKER_MODE {
+                    assert_eq!(r.verdict, Verdict::Residual("pops_alu_prepare_refused"));
+                }
+            });
+        }
+    }
+    audit.require_one_sided(&[ORDERED_MESSAGE, PACKER_MODE], true);
+}

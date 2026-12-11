@@ -236,6 +236,9 @@ pub(in crate::gpu::native_frame) fn dispatch(
     for inst in &code {
         visit_inst(scope, at, inst, usable);
     }
+    translate::what_if::lowering_unavailable(&code, "compute_store_specialization_unobserved", |row| {
+        super::wiftrans_rdna::record(scope, at, COMPUTE, row)
+    });
     // A dispatch has no graphics specialization. Read-only probe evidence
     // cannot close store lookup, device-produced descriptor or record checks.
     record(

@@ -899,6 +899,9 @@ impl Visit<'_, '_> {
             }
             self.translation(stage, &code, plan, spec);
         } else {
+            translate::what_if::lowering_unavailable(&code.insts, "graphics_lowering_inputs_unproved", |row| {
+                wiftrans_rdna::record(self.scope, self.at, stage.part, row)
+            });
             self.residual(stage, Check::Translation, "SPIRV_lowering_inputs_unproved");
         }
         if plan.is_none_or(|plan| !plan.resources.is_empty()) {
@@ -1221,12 +1224,20 @@ impl Visit<'_, '_> {
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match crate::gpu::offer_modes::translate_stage(&code.insts, plan, spec) {
-                    Err(error) => Translation {
-                        translated: false,
-                        offer: None,
-                        detail: vec![error.into()],
-                    },
+                let modes = crate::gpu::offer_modes::current();
+                let flags = if spec.stage == StageKind::Vertex {
+                    ash::vk::ShaderStageFlags::VERTEX
+                } else {
+                    ash::vk::ShaderStageFlags::FRAGMENT
+                };
+                let result = modes.translate(&code.insts, plan, spec);
+                let mut lowering = Vec::new();
+                translate::what_if::lowering_warnings(
+                    &code.insts, spec, modes.frame(flags), modes.stage_lanes(flags),
+                    result.as_ref().ok(), |row| lowering.push(row),
+                );
+                match result {
+                    Err(error) => Translation { translated: false, offer: None, detail: vec![error.into()], lowering },
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
                             .map(|offer| {
@@ -1250,6 +1261,7 @@ impl Visit<'_, '_> {
                             translated: true,
                             offer,
                             detail: out.warnings.into_iter().map(Into::into).collect(),
+                            lowering,
                         }
                     }
                 }
@@ -1257,6 +1269,9 @@ impl Visit<'_, '_> {
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);
+        for &row in &result.lowering {
+            wiftrans_rdna::record(self.scope, self.at, stage.part, row);
+        }
         self.check(
             stage,
             Check::Translation,

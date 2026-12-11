@@ -218,7 +218,22 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 fn unsupported(tr: &mut T, ins: &Inst) {
-    tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
+    tr.warn(unsupported_message(ins));
+}
+
+#[inline]
+pub(super) fn unsupported_message(ins: &Inst) -> String {
+    format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>"))
+}
+
+#[inline]
+pub(super) fn ordered_message_allowed(strict: bool, is_release: impl FnOnce() -> bool) -> bool {
+    !strict || is_release()
+}
+
+#[inline]
+pub(super) fn hwreg_allowed(strict: bool, ins: &Inst) -> bool {
+    !strict || !super::pops::is_packer(ins)
 }
 
 /// Bit 6, TRAP_PRESENT, of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (Mesa gfx103 register
@@ -290,7 +305,7 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
                 MessageRoute::Allocate => {}
                 // The native emitter has already emitted End at this PC. Keep the reference route.
                 MessageRoute::Ordered => {
-                    if tr.strict_pops && !super::pops::is_release(tr, ins.pc) {
+                    if !ordered_message_allowed(tr.strict_pops, || super::pops::is_release(tr, ins.pc)) {
                         return Err(super::pops::COLLISION_STATE.into());
                     }
                 }
@@ -317,7 +332,7 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 }
 
 fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
-    if tr.strict_pops && super::pops::is_packer(ins) {
+    if !hwreg_allowed(tr.strict_pops, ins) {
         return Err(super::pops::COLLISION_STATE.into());
     }
     let u = tr.t.u32;

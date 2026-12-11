@@ -284,6 +284,7 @@ pub(crate) struct Translation {
     pub translated: bool,
     pub offer: Option<Result<(), &'static str>>,
     pub detail: Vec<Arc<str>>,
+    pub lowering: Vec<rdna::translate::what_if::Visit>,
 }
 
 impl ShaderChecks {
@@ -453,6 +454,7 @@ mod tests {
             translated,
             offer: None,
             detail: Vec::new(),
+            lowering: Vec::new(),
         };
         assert!(
             cache

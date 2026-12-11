@@ -87,6 +87,8 @@ pub(super) enum LaneRead {
 pub(super) const UNEXCHANGED: &str = "wave64_lane_read_unexchanged";
 /// The refusal of a wave64 lane read on a subgroup of more than 64 invocations (it holds several 64-lane windows; none is chosen here).
 pub(super) const OVER_64: &str = "wave64_lane_read_subgroup_over_64";
+pub(super) const WITHIN_32_WARNING: &str = "wave64 lane read within the 32-lane subgroup";
+pub(super) const UNEXCHANGED_WARNING: &str = "a wave64 lane read outside the workgroup exchange";
 
 /// The route of a lane read that the workgroup exchange does not take. `lanes` is the stage's subgroup size (0: not told). The sizes 64 and
 /// 128 are held by the frame's window (`T::wave_read`) before this is asked; the arms for them stay so the function is total.
@@ -124,18 +126,18 @@ pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R
     let u = tr.t.u32;
     let route = lane_read(tr.spec.wave64, tr.sg_waves, tr.spec.stage == Stage::Compute, tr.subgroup_lanes);
     // A frame the size refuses was named by `frame_site` at this form (`wave_read`): not named a second time.
-    let named = matches!(tr.frame, SgFrame::Refused(_));
+    let named = tr.frame.refusal().is_some();
     let mask = match route {
         LaneRead::Subgroup { mask } => mask,
         LaneRead::Within32 => {
             if !named {
-                tr.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+                tr.warn(format!("{:#x}: {WITHIN_32_WARNING}", ins.pc));
             }
             31
         }
         LaneRead::Refused(name) => {
             if !named {
-                tr.warn(format!("{name}: {:#x}: a wave64 lane read outside the workgroup exchange on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
+                tr.warn(format!("{name}: {:#x}: {UNEXCHANGED_WARNING} on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
             }
             31
         }

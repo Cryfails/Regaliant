@@ -856,6 +856,28 @@ fn storage_stages(visit: &mut DrawVisit<'_>) {
     crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
 }
 
+fn draw_states(visit: &mut DrawVisit<'_>) {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with(0x10d0980000);
+    // A uniform AA mask decodes; the refusal below is a decode refusal of the same registers.
+    set(&mut regs, 0x28C38, u32::MAX);
+    let sel = ColorSelect::of(&regs, 1);
+    let modes = crate::gpu::offer_modes::current();
+    let cases = [
+        (targets::decode_with(&regs, sel, modes), true),
+        (Err(targets::refusal::TARGET_SIZE), false),
+    ];
+    for (scenario, input) in [
+        ("assumed_input", premise("draw registers and decoded targets supplied", "native draw state decode")),
+        ("varied_operand", varied("decoded draw register domain", "decoded_registers", "register decode")),
+    ] {
+        for (decoded, accepted) in cases.iter().cloned() {
+            let mut evaluation = fixture(visit, DRAW_STATE_DESCENDANTS, scenario, "decoded_registers", input.clone());
+            assert_eq!(admit_draw_state(&mut evaluation, decoded).is_ok(), accepted);
+        }
+    }
+}
+
 fn table_extents(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     let cases: [(&str, Result<usize, &'static str>, Result<(), &'static str>); 3] = [
@@ -1075,6 +1097,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     empty_buffers(&mut visit);
     storage_stages(&mut visit);
     table_extents(&mut visit);
+    draw_states(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

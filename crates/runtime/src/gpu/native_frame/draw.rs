@@ -4767,10 +4767,28 @@ pub(super) fn resolve_extent_admission<P: rdna::seal::EvaluationPolicy>(
 }
 
 #[inline]
+fn draw_state_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    match decoded {
+        Ok(state) => rdna::decide!(P, evaluation, "draw.stage.draw_state_descendants.decoded", Ok(state)),
+        Err(name) => rdna::decide!(P, evaluation, "draw.stage.draw_state_descendants.refused", Err(name)),
+    }
+}
+
+#[inline]
+fn admit_draw_state<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    let result = draw_state_predicate(evaluation, decoded);
+    rdna::consume_decision!(P, evaluation, "draw.stage.draw_state_descendants.consume", result)
+}
+
+#[inline]
 fn draw_target_state<const OBSERVE: bool>(
     regs: &Regs, selection: ColorSelect, modes: &crate::gpu::offer_modes::Modes,
 ) -> ProductionCheck<Result<(Targets, DsFacts), &'static str>> {
-    let result = targets::decode_with(regs, selection, modes);
+    let result = admit_draw_state(&mut rdna::seal::Evaluation::off(), targets::decode_with(regs, selection, modes));
     ProductionCheck::new::<OBSERVE>("draw.rs::draw_target_state", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }

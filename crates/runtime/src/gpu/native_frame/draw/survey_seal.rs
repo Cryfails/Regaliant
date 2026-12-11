@@ -265,6 +265,13 @@ pub(super) const TABLE_EXTENT: RowKey<'static> = row(
     "applicable resource item",
 );
 
+pub(super) const DRAW_STATE_DESCENDANTS: RowKey<'static> = row(
+    "draw/survey.rs::observe_stages => draw.rs::draw_target_state",
+    "draw.stage.draw_state_descendants",
+    "route/occurrence",
+    "proven draw registers and decoded targets; draw.state.* descendants below",
+);
+
 pub(super) const SAMPLER_USE: RowKey<'static> = row(
     "draw/survey.rs::observe_samplers => draw.rs::StageIo::sampler_use",
     "draw.program.sampler_view_use",

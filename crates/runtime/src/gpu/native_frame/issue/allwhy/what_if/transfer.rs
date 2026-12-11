@@ -70,8 +70,8 @@ impl Buffer {
         let props = offer.memory_properties;
         let bytes = (MAX_SNAPSHOTS * SLOT_BYTES) as u64;
         let info = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_DST);
-        let buffer = unsafe { c.device.create_buffer(&info, None) }
-            .map_err(vk_lost("vkCreateBuffer")).map_err(|_| "snapshot_buffer_create_failed")?;
+        let buffer = unsafe { c.device.create_buffer(&info, None).map_err(vk_lost("vkCreateBuffer")) }
+            .map_err(|_| "snapshot_buffer_create_failed")?;
         let mut result = Self { buffer, memory: vk::DeviceMemory::null(), mapped: std::ptr::null_mut(), allocation: 0 };
         let req = unsafe { c.device.get_buffer_memory_requirements(buffer) };
         if req.size > MAX_ALLOCATION {
@@ -90,13 +90,13 @@ impl Buffer {
         // This allocation holds only this buffer on every device.
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
         let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut dedicated);
-        result.memory = unsafe { c.device.allocate_memory(&alloc, None) }
-            .map_err(vk_lost("vkAllocateMemory")).map_err(|_| "snapshot_allocation_failed")?;
+        result.memory = unsafe { c.device.allocate_memory(&alloc, None).map_err(vk_lost("vkAllocateMemory")) }
+            .map_err(|_| "snapshot_allocation_failed")?;
         result.allocation = req.size;
-        unsafe { c.device.bind_buffer_memory(buffer, result.memory, 0) }
-            .map_err(vk_lost("vkBindBufferMemory")).map_err(|_| "snapshot_bind_failed")?;
-        result.mapped = unsafe { c.device.map_memory(result.memory, 0, req.size, vk::MemoryMapFlags::empty()) }
-            .map_err(vk_lost("vkMapMemory")).map_err(|_| "snapshot_map_failed")?.cast();
+        unsafe { c.device.bind_buffer_memory(buffer, result.memory, 0).map_err(vk_lost("vkBindBufferMemory")) }
+            .map_err(|_| "snapshot_bind_failed")?;
+        result.mapped = unsafe { c.device.map_memory(result.memory, 0, req.size, vk::MemoryMapFlags::empty()).map_err(vk_lost("vkMapMemory")) }
+            .map_err(|_| "snapshot_map_failed")?.cast();
         // Initialize the readiness slots. A failed submission must never turn
         // untouched mapped memory into evidence.
         unsafe { result.mapped.write_bytes(0, bytes as usize) };

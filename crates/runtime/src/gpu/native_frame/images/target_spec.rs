@@ -875,8 +875,8 @@ fn target_depth_layout<const MARK: bool>(t: &TargetSpec, meta: Option<&MetaBind>
 }
 
 #[inline(always)]
-fn target_rebind_layout<const MARK: bool>(e: &Entry, layout: DepthLayout, base: u64, shadow: Option<&mut Visit<'_>>) -> Result<(), &'static str> {
-    let result = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED).and_then(|held| held.check_rebind(layout));
+fn target_rebind_layout<const MARK: bool>(e: &Entry, layout: DepthLayout, base: u64, shadow: Option<&mut Visit<'_>>, diag: &impl ImageDiagnostics) -> Result<(), &'static str> {
+    let result = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED).and_then(|held| held.check_rebind_with(layout, diag));
     target_gate::<MARK, _>(shadow, REBIND, 8, result, Some(base))
 }
 
@@ -954,7 +954,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
                     if let Some(e) = held.filter(|e| e.made == Made::Depth) {
                         if let Some(visit) = &mut shadow {
-                            path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit)).is_ok();
+                            path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit), &NoDiag::default()).is_ok();
                         }
                         match e.depth_layout {
                             Some(held) => held.observe_rebind(layout, evidence, &self.contents.ledger.diagnostics),
@@ -1622,7 +1622,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)).transpose()?;
         if let Some(asked) = depth_layout {
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
-                target_rebind_layout::<false>(e, asked, t.base, None)?;
+                target_rebind_layout::<false>(e, asked, t.base, None, &self.contents.ledger.diagnostics)?;
                 target_bound_plane::<false>(e, DsPlane::Depth, t.base, None)?;
                 if t.stencil {
                     target_bound_plane::<false>(e, DsPlane::Stencil, t.base, None)?;

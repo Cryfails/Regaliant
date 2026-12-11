@@ -59,6 +59,8 @@ use create::{createinfo, memplace};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;
+#[cfg(test)]
+pub(crate) use depth_layout::depth_restore::fiximgb;
 use diagnostics::{sheet, standin};
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]

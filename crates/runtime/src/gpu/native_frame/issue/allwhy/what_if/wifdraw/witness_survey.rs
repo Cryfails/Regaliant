@@ -98,7 +98,7 @@ fn output_primitives(record: Record<'_>) {
             );
             assert_eq!(
                 test_checks(&scope, AT, "draw.vgt.output_primitive"),
-                [(0, outcome, Some(u64::from(output)))]
+                [(0, outcome, expected.map(|_| u64::from(output)))]
             );
             record(&scope);
         }

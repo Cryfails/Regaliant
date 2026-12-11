@@ -388,7 +388,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     }
 
     /// A recorder over a real command buffer that logs the order of what the store asks of it. It never begins a rendering instance.
-    struct Rec {
+    pub(in crate::gpu::native_frame::images::tests) struct Rec {
         pool: vk::CommandPool,
         cmd: vk::CommandBuffer,
         fence: vk::Fence,
@@ -400,7 +400,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     }
 
     impl Rec {
-        fn new() -> Rec {
+        pub(in crate::gpu::native_frame::images::tests) fn new() -> Rec {
             let c = ctx();
             unsafe {
                 let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");

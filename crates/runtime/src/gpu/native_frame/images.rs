@@ -100,6 +100,8 @@ pub use envelope::{Fetch, degamma_of_fetches, describe_read, fetches, image_uses
 pub use sheet::hook as sheet_hook;
 pub use tsharp::*;
 pub use target_spec::*;
+
+pub(super) mod predicate;
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
@@ -2512,6 +2514,8 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::witness_targets;
 
 #[cfg(test)]
 pub(super) use tests::planes::fast_clear::with_depthfix_clear;

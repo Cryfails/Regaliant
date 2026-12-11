@@ -16,6 +16,8 @@ mod stagingretire;
 mod createinfo;
 mod formats;
 mod refill;
+#[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
+pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;
 mod views;
 mod devmsaa;

@@ -26,6 +26,9 @@ pub const DEPTH_BASE_UNPROVEN: &str = "depth_base_unproven";
 /// Two of a target's depth, stencil and HTILE byte ranges overlap (see the module text).
 pub const DEPTH_RANGES_OVERLAP: &str = "depth_ranges_overlap";
 
+const DEPTH_BASE: DrawRule = DrawRule::new("draw.depth.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
+const STENCIL_BASE: DrawRule = DrawRule::new("draw.stencil.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
+
 /// The block size of a swizzle mode in bytes (addrlib `baseAlign`), None for a mode with no block size here (linear, the variable
 /// block sizes): those modes are refused by name by their layout, not here.
 pub(in crate::gpu::native_frame::images) fn block_bytes(sw_mode: u32) -> Option<u64> {
@@ -39,7 +42,18 @@ pub(in crate::gpu::native_frame::images) fn block_bytes(sw_mode: u32) -> Option<
 
 /// A plane base is no address when it is zero or off its swizzle block.
 pub(in crate::gpu::native_frame::images) fn base_ok(base: u64, sw_mode: u32) -> bool {
-    base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0)
+    base_ok_with::<false>(base, sw_mode, None)
+}
+
+#[inline(always)]
+fn base_ok_with<const MARK: bool>(base: u64, sw_mode: u32, shadow: Option<(DrawRule, u8, &mut Visit<'_>)>) -> bool {
+    let valid = base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0);
+    let id = if MARK { shadow.as_ref().expect("base visit").0.id() } else { "" };
+    ImagePredicate::decide::<MARK>(id, valid, "usable_base", "absent_or_misaligned_base", |marker| {
+        if let Some((rule, part, visit)) = shadow {
+            visit.image_predicate(rule, part, Some(base), rule.reason(), marker);
+        }
+    })
 }
 
 /// Every plane the target binds has a base the address library can lay it on: the depth plane at `t.base` in `t.sw_mode`, the stencil
@@ -52,16 +66,50 @@ pub(in crate::gpu::native_frame::images) fn bases_proven(t: &TargetSpec) -> Resu
 }
 
 pub(super) fn observe_bases<const OBSERVE: bool>(checks: &mut TargetChecks<OBSERVE>, depth: Option<(u64, u32)>, stencil: Option<(u64, u32)>) -> Result<(), &'static str> {
-    for (plane, field) in [(depth, "depth base and swizzle block"), (stencil, "stencil base and swizzle block")] {
+    for (plane, rule, field, select, lo, hi) in [
+        (depth, DEPTH_BASE, "depth base and swizzle block", 0x28040, 0x28048, 0x28068),
+        (stencil, STENCIL_BASE, "stencil base and swizzle block", 0x28044, 0x2804c, 0x2806c),
+    ] {
         if let Some((base, mode)) = plane {
-            checks.require(base_ok(base, mode), DEPTH_BASE_UNPROVEN, field)?;
+            let mut marked = None;
+            if OBSERVE && let Some((regs, at, scope)) = &mut checks.shadow {
+                let mut visit = Visit { at: *at, scope };
+                let word = |addr| target_word(regs, addr);
+                let prior = [0x28008, 0x28040, 0x28044].into_iter().all(|addr| word(addr).is_some())
+                    && (select == 0x28040 || [0x28048, 0x28068].into_iter().all(|addr| word(addr).is_some()));
+                if prior && checks.first.is_some() {
+                    visit.check(rule, 8, Outcome::Unresolved("earlier_target_predicate_refused"), Some(base));
+                } else if prior && word(lo).is_some() && word(hi).is_some() {
+                    marked = Some(base_ok_with::<true>(base, mode, Some((rule, 8, &mut visit))));
+                } else {
+                    let check = |visit: &mut Visit<'_>| {
+                        what_if_base(rule, 8, word(lo), word(hi), word(select).map(|info| (info >> 4) & 31), visit);
+                    };
+                    if prior {
+                        check(&mut visit);
+                    } else {
+                        visit.assuming("earlier_depth_target_gates_pass", check);
+                    }
+                }
+            }
+            checks.require(marked.unwrap_or_else(|| base_ok(base, mode)), DEPTH_BASE_UNPROVEN, field)?;
         }
     }
     Ok(())
 }
 
 fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 < b.1 && b.0 < a.1
+    overlap_with::<false>(a, b, None)
+}
+
+#[inline(always)]
+fn overlap_with<const MARK: bool>(a: (u64, u64), b: (u64, u64), shadow: Option<(DrawRule, &mut Visit<'_>)>) -> bool {
+    let id = if MARK { shadow.as_ref().expect("depth pair visit").0.id() } else { "" };
+    !ImagePredicate::decide::<MARK>(id, !(a.0 < b.1 && b.0 < a.1), "disjoint", "overlap", |marker| {
+        if let Some((rule, visit)) = shadow {
+            visit.image_predicate(rule, 8, None, DEPTH_RANGES_OVERLAP, marker);
+        }
+    })
 }
 
 /// Whether any two of the half-open byte ranges `[base, end)` that are known overlap. A range that is not known (its size is not
@@ -82,21 +130,28 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OB
         (t.compressed.then_some((depth, meta)), "depth+HTILE"),
         ((t.stencil && t.compressed).then_some((stencil, meta)), "stencil+HTILE"),
     ] {
+        let mut checked = None;
+        let all_prior_pass = checks.first.is_none();
         if OBSERVE && let Some((regs, at, scope)) = &mut checks.shadow {
             let mut visit = Visit { at: *at, scope };
-            let outcome = if !depth_span_inputs(regs) {
-                Outcome::Unresolved("depth_plane_span_operand_absent")
+            let rule = DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB);
+            if depth_span_inputs(regs) && let Some((Some(a), Some(b))) = pair && all_prior_pass {
+                checked = Some(!overlap_with::<true>(a, b, Some((rule, &mut visit))));
             } else {
-                match pair {
-                    Some((Some(a), Some(b))) => Outcome::Exact(!overlap(a, b)),
-                    Some(_) => Outcome::Unresolved("depth_plane_extent_not_proved"),
-                    None => Outcome::NotApplicable("depth_plane_unbound"),
-                }
-            };
-            visit.check(DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB), 8, outcome, None);
+                let outcome = if !depth_span_inputs(regs) {
+                    Outcome::Unresolved("depth_plane_span_operand_absent")
+                } else {
+                    match pair {
+                        Some((Some(_), Some(_))) => Outcome::Unresolved("earlier_target_predicate_refused"),
+                        Some(_) => Outcome::Unresolved("depth_plane_extent_not_proved"),
+                        None => Outcome::NotApplicable("depth_plane_unbound"),
+                    }
+                };
+                visit.check(rule, 8, outcome, None);
+            }
         }
         match pair {
-            Some((Some(a), Some(b))) => { checks.require(!overlap(a, b), DEPTH_RANGES_OVERLAP, field)?; }
+            Some((Some(a), Some(b))) => { checks.require(checked.unwrap_or_else(|| !overlap(a, b)), DEPTH_RANGES_OVERLAP, field)?; }
             Some(_) => checks.blocked(field, "proved plane spans"),
             None => {}
         }
@@ -119,37 +174,66 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
     let hi = hi.map(|word| word as u8);
     let base = lo.zip(hi).map(|(lo, hi)| (u64::from(lo) << 8) | (u64::from(hi) << 40));
     if let (Some(base), Some(mode)) = (base, mode) {
-        visit.check(rule, part, Outcome::Exact(base_ok(base, mode)), Some(base));
+        base_ok_with::<true>(base, mode, Some((rule, part, visit)));
     } else if let Some(base) = base {
         visit.check(rule, part, wifdraw::field(None, 32, |mode| base_ok(base, mode)), Some(base));
     } else {
-        let record = |block: u64, visit: &mut Visit<'_>| {
-            visit.check(rule, part, Outcome::DrawDomain(Domain::PlaneBase { lo, hi, low_mask: ((block >> 8) - 1) as u32 }), None);
+        // BASE and BASE_HI reconstruct every address in units of 256 bytes.
+        // For each permitted block size the decision depends only on whether
+        // the whole address is zero and whether its low alignment bits are zero.
+        // Those classes cover both known and missing words; any high bits are
+        // multiples of all three block sizes and cannot change the alignment.
+        let record = |mode, visit: &mut Visit<'_>| {
+            let units = (block_bytes(mode).unwrap_or(256) >> 8) as u32;
+            visit.check(rule, part, Outcome::DrawDomain(Domain::PlaneBase { lo, hi, low_mask: units - 1 }), None);
+            // The low word is zero, nonzero aligned, or unaligned. A high
+            // word can change the result only in the first class. Keep known
+            // operands and run one representative of each feasible class.
+            let low_words = match lo {
+                Some(lo) => [Some(lo), None, None],
+                None => [Some(0), Some(units), (units > 1).then_some(1)],
+            };
+            for low in low_words.into_iter().flatten() {
+                let high_words = [Some(hi.unwrap_or(0)), (hi.is_none() && low == 0).then_some(1)];
+                for high in high_words.into_iter().flatten() {
+                    let base = (u64::from(low) << 8) | (u64::from(high) << 40);
+                    let class = if base == 0 { "plane_base_zero" } else if low & (units - 1) == 0 {
+                        "plane_base_nonzero_aligned"
+                    } else { "plane_base_unaligned" };
+                    visit.assuming(class, |visit| {
+                        base_ok_with::<true>(base, mode, Some((rule, part, visit)));
+                    });
+                }
+            }
         };
         if let Some(mode) = mode {
-            record(block_bytes(mode).unwrap_or(256), visit);
+            record(mode, visit);
         } else {
+            // Every SW_MODE encoding is in one of these three classes. Modes
+            // whose layout has no block proof are refused by the layout itself.
             for (guard, representative) in [
                 ("SW_MODE in 0..=3,12..=15,28..=31", 0),
                 ("SW_MODE in 4..=7,20..=23", 4),
                 ("SW_MODE in 8..=11,16..=19,24..=27", 8),
             ] {
-                visit.guarded(guard, |visit| record(block_bytes(representative).unwrap_or(256), visit));
+                visit.guarded(guard, |visit| record(representative, visit));
             }
         }
     }
 }
 
 pub(super) fn what_if_planes(regs: &Regs, visit: &mut Visit<'_>) {
-    const DEPTH: DrawRule = DrawRule::new("draw.depth.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
-    const STENCIL: DrawRule = DrawRule::new("draw.stencil.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
     let word = |addr| target_word(regs, addr);
     for (rule, select, format_mask, lo, hi, guard) in [
-        (DEPTH, 0x28040, 3, 0x28048, 0x28068, "DB_Z_INFO.FORMAT!=0"),
-        (STENCIL, 0x28044, 1, 0x2804c, 0x2806c, "DB_STENCIL_INFO.FORMAT=1"),
+        (DEPTH_BASE, 0x28040, 3, 0x28048, 0x28068, "DB_Z_INFO.FORMAT!=0"),
+        (STENCIL_BASE, 0x28044, 1, 0x2804c, 0x2806c, "DB_STENCIL_INFO.FORMAT=1"),
     ] {
         let info = word(select);
-        let check = |visit: &mut Visit<'_>| what_if_base(rule, 8, word(lo), word(hi), info.map(|info| (info >> 4) & 31), visit);
+        let check = |visit: &mut Visit<'_>| {
+            visit.assuming("earlier_depth_target_gates_pass", |visit| {
+                what_if_base(rule, 8, word(lo), word(hi), info.map(|info| (info >> 4) & 31), visit);
+            });
+        };
         match info {
             Some(info) if info & format_mask == 0 => visit.check(rule, 8, Outcome::NotApplicable("plane_unbound"), None),
             Some(_) => check(visit),
@@ -194,4 +278,34 @@ pub(in crate::gpu::native_frame::images) fn planes_disjoint(t: &TargetSpec, htil
         }
     };
     if overlap { Err(DEPTH_RANGES_OVERLAP) } else { Ok(()) }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_plane_base_uses_the_alignment_predicate_for_each_feasible_class() {
+    use crate::gpu::native_frame::{compute::At, issue::allwhy::what_if::wifdraw::test_checks};
+    let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+    for (mode, lo, hi, expected) in [
+        (0, None, None, &[false, true, true][..]),
+        (4, None, None, &[false, true, true, false][..]),
+        (24, None, None, &[false, true, true, false][..]),
+        (24, None, Some(5), &[true, true, false][..]),
+        (24, Some(0), None, &[false, true][..]),
+        (24, Some(1), None, &[false][..]),
+        (24, Some(256), None, &[true][..]),
+    ] {
+        let mut scope = Scope::default();
+        what_if_base(DEPTH_BASE, 8, lo, hi, Some(mode), &mut Visit { at, scope: &mut scope });
+        let checks = test_checks(&scope, at, DEPTH_BASE.id());
+        assert!(matches!(checks[0].1, Outcome::DrawDomain(_)));
+        let outcomes: Vec<_> = checks[1..].iter().map(|(_, outcome, addr)| {
+            let Outcome::Assumed { pass, .. } = outcome else { panic!("unexpected verdict {outcome:?}") };
+            let address = addr.unwrap();
+            assert!(lo.is_none_or(|word| (address >> 8) as u32 == word));
+            assert!(hi.is_none_or(|word| (address >> 40) as u32 == word));
+            assert_eq!(*pass, base_ok(address, mode));
+            *pass
+        }).collect();
+        assert_eq!(outcomes, expected);
+    }
 }

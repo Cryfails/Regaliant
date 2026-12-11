@@ -74,6 +74,9 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub px: Pixels,
+    /// Frame generation's inputs of this picture are in the slots beside its slot
+    /// (`attach_fg`): its HUD-less picture and UI alpha.
+    pub fg: bool,
 }
 
 struct Slot {
@@ -475,7 +478,14 @@ struct Own {
     /// last value signalled (a timeline only moves forward).
     consumed: vk::Semaphore,
     signalled: u64,
-    halves: Vec<OwnHalf>,
+    /// The halving chains' images (`own_half`): 0 the pictures' and the HUD-less pictures', 1
+    /// the UI alpha's.
+    halves: [Vec<OwnHalf>; 2],
+    /// Frame generation's inputs beside the pictures' slots (`attach_fg`): the HUD-less
+    /// pictures' slots, the UI alpha's, the UI's format.
+    fg_slots: Option<(Vec<vk::Image>, Vec<vk::Image>, vk::Format)>,
+    /// Frame generation's inputs at the window's size (`own_fg_inputs`).
+    fg_back: Option<FgBack>,
     logged: (u32, u32, u32, u32),
     mem: vk::PhysicalDeviceMemoryProperties,
     /// The burst capture (`request_burst`), made at a burst's first frame; `readable` whether the
@@ -1191,7 +1201,9 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             timeline,
             consumed: vk::Semaphore::null(),
             signalled: 0,
-            halves: Vec::new(),
+            halves: [Vec::new(), Vec::new()],
+            fg_slots: None,
+            fg_back: None,
             logged: (0, 0, 0, 0),
             cap: None,
             readable: false,
@@ -1243,6 +1255,7 @@ pub fn own_retire() {
     if let Some(o) = g.as_mut() {
         o.from_n = u64::MAX;
         o.slots.clear();
+        o.fg_slots = None;
         unsafe {
             if !o.fences.is_empty() {
                 o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
@@ -1291,9 +1304,12 @@ fn own_free(mut o: Own) {
             d.wait_for_fences(&o.fences, true, 5_000_000_000).ok();
         }
         own_queue_idle(&o);
-        for h in &o.halves {
+        for h in o.halves.iter().flatten() {
             d.destroy_image(h.image, None);
             d.free_memory(h.memory, None);
+        }
+        if let Some(b) = o.fg_back.take() {
+            own_fg_back_free(d, b);
         }
         if let Some(c) = cap {
             own_cap_free(d, c);
@@ -1436,16 +1452,16 @@ fn own_blit(d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Image, src_layout:
     unsafe { d.cmd_blit_image(cmd, src, src_layout, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR) };
 }
 
-/// The halving chain's image `level` at `w`x`h`: the picture's format where it can be blitted to
-/// and from, else 10:10:10:2. Made or made again on demand, after the presenter's other frame in
-/// flight (`current` is the one being recorded).
-unsafe fn own_half(o: &mut Own, current: usize, level: usize, format: vk::Format, w: u32, h: u32) -> Result<vk::Image, String> {
+/// The halving chain `set`'s image `level` at `w`x`h`: the picture's format where it can be
+/// blitted to and from, else 10:10:10:2. Made or made again on demand, after the presenter's
+/// other frame in flight (`current` is the one being recorded).
+unsafe fn own_half(o: &mut Own, current: usize, set: usize, level: usize, format: vk::Format, w: u32, h: u32) -> Result<vk::Image, String> {
     let blittable = |f: vk::Format| {
         let props = unsafe { o.instance.get_physical_device_format_properties(o.pdev, f) };
         props.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
     };
     let format = if blittable(format) { format } else { vk::Format::A2B10G10R10_UNORM_PACK32 };
-    if let Some(x) = o.halves.get(level) {
+    if let Some(x) = o.halves[set].get(level) {
         if (x.format, x.width, x.height) == (format, w, h) {
             return Ok(x.image);
         }
@@ -1455,7 +1471,7 @@ unsafe fn own_half(o: &mut Own, current: usize, level: usize, format: vk::Format
         if !others.is_empty() {
             o.device.wait_for_fences(&others, true, u64::MAX).ok();
         }
-        for old in o.halves.drain(level..) {
+        for old in o.halves[set].drain(level..) {
             o.device.destroy_image(old.image, None);
             o.device.free_memory(old.memory, None);
         }
@@ -1487,8 +1503,196 @@ unsafe fn own_half(o: &mut Own, current: usize, level: usize, format: vk::Format
             o.device.free_memory(memory, None);
             return Err(e.to_string());
         }
-        o.halves.push(OwnHalf { image, memory, format, width: w, height: h });
+        o.halves[set].push(OwnHalf { image, memory, format, width: w, height: h });
         Ok(image)
+    }
+}
+
+/// Brings `src` (`sw`x`sh` of `format` in `src_layout`) to rectangle `r` of `dst` (in
+/// TRANSFER_DST_OPTIMAL) the way the window's picture is brought there: halvings while it is
+/// more than twice the rectangle's size (chain `set`'s images), then one linear blit. The
+/// halvings made and the last blit's source size.
+unsafe fn own_chain(o: &mut Own, cmd: vk::CommandBuffer, current: usize, set: usize, src: vk::Image, src_layout: vk::ImageLayout, (sw, sh): (u32, u32), format: vk::Format, dst: vk::Image, r: (u32, u32, u32, u32)) -> (usize, u32, u32) {
+    let d = o.device.clone();
+    let (_, _, rw, rh) = r;
+    let (mut from, mut from_layout, mut fw, mut fh) = (src, src_layout, sw, sh);
+    let mut level = 0;
+    while fw > 2 * rw || fh > 2 * rh {
+        let (hw, hh) = (fw.div_ceil(2), fh.div_ceil(2));
+        let half = match unsafe { own_half(o, current, set, level, format, hw, hh) } {
+            Ok(h) => h,
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("native present: no {hw}x{hh} halving image ({e}): one blit"));
+                break;
+            }
+        };
+        own_barrier(&d, cmd, half, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), half, (0, 0, hw, hh));
+        own_barrier(&d, cmd, half, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        (from, from_layout, fw, fh) = (half, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, hw, hh);
+        level += 1;
+    }
+    own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), dst, r);
+    (level, fw, fh)
+}
+
+/// Frame generation's inputs at the window's size (`own_fg_inputs`): the HUD-less picture in the
+/// swapchain's format and the UI alpha in the slots' UI format, each with a view for Streamline.
+struct FgBack {
+    hudless: (vk::Image, vk::DeviceMemory, vk::ImageView),
+    ui: (vk::Image, vk::DeviceMemory, vk::ImageView),
+    size: (u32, u32),
+    formats: (vk::Format, vk::Format),
+}
+
+fn own_fg_back_free(d: &ash::Device, b: FgBack) {
+    unsafe {
+        for (i, m, v) in [b.hudless, b.ui] {
+            d.destroy_image_view(v, None);
+            d.destroy_image(i, None);
+            d.free_memory(m, None);
+        }
+    }
+}
+
+/// An image of the presenter's at `w`x`h` in `format` (copied and blitted to, sampled), in its
+/// own device-local memory, with a view of it.
+unsafe fn own_image(o: &Own, format: vk::Format, (w, h): (u32, u32)) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+    let d = &o.device;
+    unsafe {
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED);
+        let image = d.create_image(&ici, None).map_err(|e| format!("a {w}x{h} {format:?} image: {e}"))?;
+        let req = d.get_image_memory_requirements(image);
+        let mt = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let memory = match mt.ok_or_else(|| "no device-local memory type".to_string()).and_then(|mt| d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(|e| e.to_string())) {
+            Ok(m) => m,
+            Err(e) => {
+                d.destroy_image(image, None);
+                return Err(e);
+            }
+        };
+        if let Err(e) = d.bind_image_memory(image, memory, 0) {
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+            return Err(e.to_string());
+        }
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let vci = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range);
+        match d.create_image_view(&vci, None) {
+            Ok(v) => Ok((image, memory, v)),
+            Err(e) => {
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+                Err(format!("a view of a {format:?} image: {e}"))
+            }
+        }
+    }
+}
+
+/// Frame generation's inputs at the window's size made, or made again at a change of the
+/// window's size or the formats (after the presenter's other frame in flight, `current` being
+/// recorded).
+unsafe fn own_fg_back(o: &mut Own, current: usize, ui_format: vk::Format) -> Result<(), String> {
+    let size = (o.extent.width, o.extent.height);
+    let formats = (o.format, ui_format);
+    if o.fg_back.as_ref().is_some_and(|b| b.size == size && b.formats == formats) {
+        return Ok(());
+    }
+    unsafe {
+        let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &f)| f).collect();
+        if !others.is_empty() {
+            o.device.wait_for_fences(&others, true, u64::MAX).ok();
+        }
+        if let Some(b) = o.fg_back.take() {
+            own_fg_back_free(&o.device, b);
+        }
+        let hudless = own_image(o, formats.0, size)?;
+        let ui = match own_image(o, formats.1, size) {
+            Ok(x) => x,
+            Err(e) => {
+                o.device.destroy_image_view(hudless.2, None);
+                o.device.destroy_image(hudless.0, None);
+                o.device.free_memory(hudless.1, None);
+                return Err(e);
+            }
+        };
+        o.fg_back = Some(FgBack { hudless, ui, size, formats });
+    }
+    crate::info!("native present: frame generation's inputs at the window's size made: {}x{}, the HUD-less picture in {:?}, the UI alpha in {:?}", size.0, size.1, formats.0, formats.1);
+    Ok(())
+}
+
+/// Frame generation's HUD-less picture and UI alpha at the window's size, made the way the
+/// picture is (`own_chain` from the slots beside its slot `slot`, the same rectangle `r` of
+/// the window), left in GENERAL for Streamline's tags. A picture without them (`has` false: the
+/// output pass not drawn as known, menus, loading screens) gives its own copy (the picture
+/// already in `dst`, in TRANSFER_DST_OPTIMAL) and no UI. `fgshow` puts one in `dst`.
+unsafe fn own_fg_inputs(o: &mut Own, cmd: vk::CommandBuffer, current: usize, slot: usize, has: bool, dst: vk::Image, (sw, sh, sf): (u32, u32, vk::Format), r: (u32, u32, u32, u32)) -> Option<(::native::upscale::Img, ::native::upscale::Img)> {
+    let ui_format = o.fg_slots.as_ref().map_or(vk::Format::R16_SFLOAT, |s| s.2);
+    if let Err(e) = unsafe { own_fg_back(o, current, ui_format) } {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::warn!("native present: frame generation's inputs at the window's size not made: {e}");
+        }
+        return None;
+    }
+    let (hl, hl_view, ui, ui_view, (ew, eh), hl_format) = {
+        let b = o.fg_back.as_ref().expect("made");
+        (b.hudless.0, b.hudless.2, b.ui.0, b.ui.2, b.size, b.formats.0)
+    };
+    let from = o.fg_slots.as_ref().filter(|_| has).and_then(|s| Some((*s.0.get(slot)?, *s.1.get(slot)?)));
+    let d = o.device.clone();
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    let full = (0, 0, ew, eh);
+    unsafe {
+        own_barrier(&d, cmd, hl, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        own_barrier(&d, cmd, ui, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        d.cmd_clear_color_image(cmd, ui, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
+        match from {
+            Some((hs, us)) => {
+                if r != full {
+                    d.cmd_clear_color_image(cmd, hl, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
+                }
+                own_barrier(&d, cmd, hl, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                own_barrier(&d, cmd, ui, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                own_chain(o, cmd, current, 0, hs, vk::ImageLayout::GENERAL, (sw, sh), sf, hl, r);
+                own_chain(o, cmd, current, 1, us, vk::ImageLayout::GENERAL, (sw, sh), ui_format, ui, r);
+            }
+            None => {
+                let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let copy = vk::ImageCopy { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: layers, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: ew, height: eh, depth: 1 } };
+                own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                d.cmd_copy_image(cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, hl, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
+                own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            }
+        }
+        own_barrier(&d, cmd, hl, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        own_barrier(&d, cmd, ui, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        match super::framegen::show_inputs() {
+            1 => own_blit(&d, cmd, hl, vk::ImageLayout::GENERAL, full, dst, full),
+            2 => own_blit(&d, cmd, ui, vk::ImageLayout::GENERAL, full, dst, full),
+            _ => {}
+        }
+    }
+    let img = |image, view, format| ::native::upscale::Img { image, view, format, width: ew, height: eh, levels: 1 };
+    Some((img(hl, hl_view, hl_format), img(ui, ui_view, ui_format)))
+}
+
+/// Frame generation's slots beside the pictures' slots (the executor's images, `share_open_fg`):
+/// the HUD-less pictures' and the UI alpha's (`ui_format`), read by slot as the pictures' are.
+pub fn attach_fg(hudless: Vec<vk::Image>, ui: Vec<vk::Image>, ui_format: vk::Format) {
+    if let Some(o) = OWN.lock().as_mut() {
+        crate::info!("native present: frame generation's slots attached ({} HUD-less pictures, {} UI alphas in {ui_format:?})", hudless.len(), ui.len());
+        o.fg_slots = Some((hudless, ui, ui_format));
     }
 }
 
@@ -1603,25 +1807,21 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         // (The slot in GENERAL, as the executor's copy left it; its writes visible through the
         // submission's wait on the executor's timeline. Halvings while the picture is more than
         // twice the window's size.)
-        let (mut from, mut from_layout, mut fw, mut fh) = (o.slots[slot], vk::ImageLayout::GENERAL, sw, sh);
-        let mut level = 0;
-        while fw > 2 * rw || fh > 2 * rh {
-            let (hw, hh) = (fw.div_ceil(2), fh.div_ceil(2));
-            let half = match own_half(o, f, level, sf, hw, hh) {
-                Ok(h) => h,
+        let (level, fw, fh) = own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, dst, (rx, ry, rw, rh));
+        // (Frame generation's HUD-less picture and UI alpha of this picture at the window's
+        // size, made the same way, tagged for its frame here: Streamline copies them in this
+        // command buffer, NATIVE-UPSCALERS.md, DLSS-G.)
+        let fg_in = if super::framegen::inputs_wanted() { own_fg_inputs(o, cmd, f, slot, p.fg, dst, (sw, sh, sf), (rx, ry, rw, rh)) } else { None };
+        let fg_formats = match fg_in {
+            Some((hl, ui)) if super::framegen::loaded() => match super::framegen::tag_inputs(cmd, p.flip, hl, ui) {
+                Ok(()) => Some((hl.format, ui.format)),
                 Err(e) => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| crate::warn!("native present: no {hw}x{hh} halving image ({e}): one blit"));
-                    break;
+                    super::framegen::tag_failed(p.flip as u32, &e);
+                    None
                 }
-            };
-            own_barrier(&d, cmd, half, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-            own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), half, (0, 0, hw, hh));
-            own_barrier(&d, cmd, half, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            (from, from_layout, fw, fh) = (half, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, hw, hh);
-            level += 1;
-        }
-        own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), dst, (rx, ry, rw, rh));
+            },
+            _ => None,
+        };
         // (A burst's frame: the window's picture as it is presented, blitted small and copied
         // to this frame's host buffer, `request_burst`.)
         if o.readable && own_burst_frame(o, f, rw, rh, sw, sh, n).is_some() {
@@ -1675,7 +1875,7 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let ws = [done];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&ws).swapchains(&scs).image_indices(&idxs);
         super::upscale::before_present();
-        super::framegen::options_for(p.flip, (o.extent.width, o.extent.height), o.format, o.images.len() as u32);
+        super::framegen::options_for(p.flip, (o.extent.width, o.extent.height), o.format, o.images.len() as u32, fg_formats);
         super::framegen::before_present(p.flip);
         BELOW_FRAME.store(p.flip, std::sync::atomic::Ordering::Relaxed);
         BELOW_SUB.store(0, std::sync::atomic::Ordering::Relaxed);

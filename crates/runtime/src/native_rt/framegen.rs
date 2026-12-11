@@ -82,6 +82,32 @@ pub fn offered() -> bool {
 /// with the title's flip argument, the title's submits and steps).
 pub static AB_FG_DIAG: AtomicU8 = AtomicU8::new(0);
 
+/// `native set fgshow n` (diagnosis): the window shows frame generation's input in place of
+/// the picture, 1 the HUD-less picture, 2 the UI alpha (red), as the presenter makes them at
+/// the window's size; they are made while it is on, frame generation loaded or not.
+pub static AB_FG_SHOW: AtomicU8 = AtomicU8::new(0);
+
+/// `fgshow`'s value.
+pub fn show_inputs() -> u8 {
+    AB_FG_SHOW.load(Relaxed)
+}
+
+/// Whether frame generation's HUD-less picture and UI alpha are made (`Front::fg_hudless`, the
+/// presenter's `own_fg_inputs`): while DLSS-G is loaded or `fgshow` shows them.
+pub fn inputs_wanted() -> bool {
+    loaded() || show_inputs() != 0
+}
+
+/// Why a frame went without its HUD-less picture or UI alpha: the first eight and then at
+/// powers of two.
+pub fn inputs_note(e: String) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        crate::warn!("native framegen: {e} ({n} so far)");
+    }
+}
+
 /// A line of `fgdiag` while it has lines left.
 pub fn diag(line: impl FnOnce() -> String) {
     if AB_FG_DIAG.load(Relaxed) == 0 {
@@ -283,6 +309,23 @@ pub fn tag_frame(cb: ash::vk::CommandBuffer, f: u32, view: &::native::upscale::d
     Ok(())
 }
 
+/// Frame `f`'s HUD-less picture and UI alpha at the back buffer's size (the presenter's, in
+/// GENERAL, made the way the picture is brought to the window), tagged in its command buffer
+/// before its present: Streamline copies them there.
+pub fn tag_inputs(cb: ash::vk::CommandBuffer, f: u64, hudless: ::native::upscale::Img, ui: ::native::upscale::Img) -> Result<(), String> {
+    use ::native::upscale::dlss::{BT_HUDLESS, BT_UI_ALPHA, LIFE_ONLY_VALID_NOW, Tag};
+    use ash::vk::ImageUsageFlags as U;
+    let sl = sl().ok_or("Streamline is not started")?;
+    let usage = U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST;
+    let tags = [
+        Tag { img: Some(hudless), usage, ty: BT_HUDLESS, life: LIFE_ONLY_VALID_NOW, area: (0, 0, 0, 0) },
+        Tag { img: Some(ui), usage, ty: BT_UI_ALPHA, life: LIFE_ONLY_VALID_NOW, area: (0, 0, 0, 0) },
+    ];
+    sl.tag(f as u32, VP_G, &tags, cb)?;
+    diag(|| format!("DLSS-G's HUD-less picture and UI alpha of frame {f} tagged ({}x{} {:?}, {:?})", hudless.width, hudless.height, hudless.format, ui.format));
+    Ok(())
+}
+
 /// Whether frame `f`'s inputs were tagged.
 fn was_tagged(f: u64) -> bool {
     TAGGED.lock().unwrap_or_else(|e| e.into_inner())[f as usize % 256] == f as u32
@@ -291,8 +334,10 @@ fn was_tagged(f: u64) -> bool {
 /// DLSS-G's options for the present of frame `f`'s picture (the presenting thread, before its
 /// present, while DLSS-G is loaded): frames generated for a frame whose inputs were tagged,
 /// none for another (menus, loads, videos: the guide's 6.4) with its resources kept; set when
-/// they change. `back`: the swapchain's size, format and image count.
-pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u32) {
+/// they change. `back`: the swapchain's size, format and image count; `ui`: the formats of the
+/// HUD-less picture and UI alpha tagged with it (`tag_inputs`), the UI then recomposed by
+/// DLSS-G over the scene it generates (the guide's 6.6).
+pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u32, ui: Option<(ash::vk::Format, ash::vk::Format)>) {
     use ::native::upscale::dlss::GOptions;
     if !loaded() {
         return;
@@ -310,9 +355,9 @@ pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u3
         color_format: format,
         mvec_format: mf,
         depth_format: df,
-        hudless_format: ash::vk::Format::UNDEFINED,
-        ui_format: ash::vk::Format::UNDEFINED,
-        ui_recomposition: false,
+        hudless_format: ui.map_or(ash::vk::Format::UNDEFINED, |u| u.0),
+        ui_format: ui.map_or(ash::vk::Format::UNDEFINED, |u| u.1),
+        ui_recomposition: ui.is_some(),
     };
     let mut last = OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
     if last.as_ref() == Some(&o) {
@@ -323,7 +368,7 @@ pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u3
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, Relaxed);
             if n < 16 || n.is_power_of_two() {
-                crate::info!("native framegen: DLSS-G {} from frame {f} ({} so far): the back buffer {}x{} {:?} ({} images), its inputs {}x{} {:?} {:?}", if o.on { "generating" } else { "not generating" }, n + 1, back.0, back.1, format, images, w, h, mf, df);
+                crate::info!("native framegen: DLSS-G {} from frame {f} ({} so far): the back buffer {}x{} {:?} ({} images), its inputs {}x{} {:?} {:?}, {}", if o.on { "generating" } else { "not generating" }, n + 1, back.0, back.1, format, images, w, h, mf, df, ui.map_or("no HUD-less picture or UI alpha".to_string(), |u| format!("the HUD-less picture in {:?} and the UI alpha in {:?}, the UI recomposed", u.0, u.1)));
             }
             *last = Some(o);
         }

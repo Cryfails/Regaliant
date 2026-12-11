@@ -182,14 +182,14 @@ const CALLS_LOGGED: u64 = 6;
 
 fn wrapper(i: usize) -> usize {
     match i {
-        0 => x_get_queue as usize,
-        1 => x_get_queue2 as usize,
-        2 => x_submit as usize,
-        3 => x_submit2 as usize,
-        4 => x_submit2_khr as usize,
-        5 => x_wait_idle as usize,
-        6 => x_bind_sparse as usize,
-        _ => x_device_wait_idle as usize,
+        0 => x_get_queue as *const () as usize,
+        1 => x_get_queue2 as *const () as usize,
+        2 => x_submit as *const () as usize,
+        3 => x_submit2 as *const () as usize,
+        4 => x_submit2_khr as *const () as usize,
+        5 => x_wait_idle as *const () as usize,
+        6 => x_bind_sparse as *const () as usize,
+        _ => x_device_wait_idle as *const () as usize,
     }
 }
 
@@ -226,11 +226,11 @@ fn route(n: &[u8], f: usize, device: bool) -> usize {
     match n {
         b"vkGetInstanceProcAddr" => {
             REAL_GIPA.store(f, Relaxed);
-            x_gipa as usize
+            x_gipa as *const () as usize
         }
         b"vkGetDeviceProcAddr" => {
             REAL_GDPA.store(f, Relaxed);
-            x_gdpa as usize
+            x_gdpa as *const () as usize
         }
         _ => match WRAPPED.iter().position(|w| *w == n) {
             Some(i) => {
@@ -442,9 +442,9 @@ impl XessLib {
         let lib = Lib::load(&dir.join("libxess.dll"), &[INTEL])?;
         // (Its Vulkan functions through native's, before it takes any: "XeSS's Vulkan functions
         // through native's" above.)
-        REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as usize, Relaxed);
+        REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as *const () as usize, Relaxed);
         // SAFETY: `x_gpa` has GetProcAddress's signature; no thread of the library runs yet.
-        match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", x_gpa as usize) } {
+        match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", x_gpa as *const () as usize) } {
             Ok(old) => REAL_GPA.store(old, Relaxed),
             Err(e) => note(format!("[native] XeSS's Vulkan functions are its own (not routed through native's): {e}")),
         }

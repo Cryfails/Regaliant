@@ -706,9 +706,161 @@ pub struct Up {
     motion_k: Option<Merge>,
     motion_failed: bool,
     mclean: Option<(NImage, vk::ImageView)>,
+    /// Frame generation's HUD-less picture and UI alpha (`fg_in_images`).
+    fg_in: FgIn,
 }
 
 pub static UP: Mutex<Option<Up>> = Mutex::new(None);
+
+/// Frame generation's HUD-less picture and UI alpha at the title's display size (NATIVE-
+/// UPSCALERS.md, DLSS-G): the output pass drawn again into `hudless` with `empty` (zeros) in the
+/// HUD's layer's place, and the layer's alpha written into `ui` by the mask kernel
+/// (`Front::fg_hudless`); `drawn` the display buffer and the walk's flip of the newest pair,
+/// taken by that picture's copy into its slot (`fg_in_take`).
+struct FgIn {
+    hudless: Option<(NImage, vk::ImageView)>,
+    ui: Option<(NImage, vk::ImageView)>,
+    empty: Option<(NImage, vk::ImageView, u32)>,
+    drawn: Option<(u64, u64)>,
+}
+
+/// What the output pass's second draw takes (`fg_in_images`): the HUD-less picture's target
+/// view, the empty layer's heap index (sampled), the UI alpha's storage view.
+pub struct FgImages {
+    pub hudless_view: vk::ImageView,
+    pub empty_index: u32,
+    pub ui_view: vk::ImageView,
+}
+
+/// Frame generation's images for a `size` display picture of `format` (`FgIn`): made at their
+/// first use, again at a change of size or format. The UI alpha in R16_SFLOAT where the device
+/// takes it as a storage image, else R32_SFLOAT (Streamline knows both, `dlss::sl_knows`).
+pub fn fg_in_images(ex: &mut Exec, img: &mut super::images::Reg, format: vk::Format, size: (u32, u32)) -> Result<FgImages, String> {
+    use rdna::translate::NumClass;
+    use rdna::translate::native::HEAP_SAMPLED;
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    let up = g.get_or_insert_with(Up::new);
+    let f = &mut up.fg_in;
+    let desc = |format: vk::Format, (width, height): (u32, u32)| ImageDesc { format, width, height, layers: 1, levels: 1, ty3d: false, cube: false };
+    if f.hudless.as_ref().is_some_and(|h| (h.0.desc.format, h.0.desc.width, h.0.desc.height) != (format, size.0, size.1)) {
+        let (n, v) = f.hudless.take().expect("checked");
+        ex.retire_image(n, vec![v]);
+    }
+    if f.hudless.is_none() {
+        let n = ex.make_image(&desc(format, size))?;
+        let a = match ex.attachment_view(&n, format, 0, 0) {
+            Ok(a) => a,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(format!("the HUD-less picture's image at {}x{} as a target: {e}", size.0, size.1));
+            }
+        };
+        crate::info!("native framegen: the HUD-less picture's image made at {}x{} ({format:?})", size.0, size.1);
+        f.hudless = Some((n, a));
+    }
+    if f.ui.as_ref().is_some_and(|u| (u.0.desc.width, u.0.desc.height) != size) {
+        let (n, v) = f.ui.take().expect("checked");
+        ex.retire_image(n, vec![v]);
+    }
+    if f.ui.is_none() {
+        let mut made = None;
+        for uf in [vk::Format::R16_SFLOAT, vk::Format::R32_SFLOAT] {
+            let n = ex.make_image(&desc(uf, size))?;
+            if n.storage {
+                made = Some(n);
+                break;
+            }
+            ex.retire_image(n, Vec::new());
+        }
+        let Some(n) = made else { return Err("no storage image for the UI alpha".into()) };
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, n.desc.format, vk::ComponentMapping::default(), 0, 1, 0, 1, true) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(format!("the UI alpha's storage view: {e}"));
+            }
+        };
+        crate::info!("native framegen: the UI alpha's image made at {}x{} ({:?})", size.0, size.1, n.desc.format);
+        f.ui = Some((n, v));
+    }
+    if f.empty.is_none() {
+        let n = ex.make_image(&desc(vk::Format::R16G16B16A16_SFLOAT, (8, 8)))?;
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, n.desc.format, vk::ComponentMapping::default(), 0, 1, 0, 1, false) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(format!("the empty layer's view: {e}"));
+            }
+        };
+        let Some(i) = img.own_index(false, NumClass::Float) else {
+            ex.retire_image(n, vec![v]);
+            return Err("no heap index left for the empty layer".into());
+        };
+        ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
+        // (Zeros whatever new images hold.)
+        let (dev, image) = (ex.gpu.device.clone(), n.image);
+        ex.hook_tagged(TAG_FG_IN, Box::new(move |cb| {
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            unsafe { dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]) };
+        }))?;
+        f.empty = Some((n, v, i));
+    }
+    let (h, u, e) = (f.hudless.as_ref().expect("made"), f.ui.as_ref().expect("made"), f.empty.as_ref().expect("made"));
+    Ok(FgImages { hudless_view: h.1, empty_index: e.2, ui_view: u.1 })
+}
+
+/// The HUD's layer (`layer`, a storage view of it, `size`) into frame generation's UI alpha
+/// (`ui`, its storage view) by the mask kernel, in a hook after the output pass's second draw:
+/// the largest of the layer's four channels, at most 1 (a HUD element drawn adding light has no
+/// alpha of its own, and the guide asks a non-zero alpha wherever the UI is).
+pub fn fg_ui_alpha(ex: &mut Exec, layer: vk::ImageView, size: (u32, u32), ui: vk::ImageView) -> Result<(), String> {
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    let up = g.get_or_insert_with(Up::new);
+    if up.mask_failed {
+        return Err("the mask kernel could not be made".into());
+    }
+    if up.mask_k.is_none() {
+        let device = ex.gpu.device.clone();
+        let gpu = &ex.gpu;
+        match Merge::mask(&device, |spirv, layout| gpu.compute_pipeline(spirv, layout).map(|(p, _)| p)) {
+            Ok(m) => up.mask_k = Some(m),
+            Err(e) => {
+                up.mask_failed = true;
+                return Err(format!("the mask kernel could not be made: {e}"));
+            }
+        }
+    }
+    let k = up.mask_k.as_mut().expect("made");
+    let set = k.set_once([layer, ui, ui])?;
+    let (pipeline, layout, pool) = (k.pipeline, k.layout, k.pool());
+    let one = 1.0f32.to_bits();
+    let pc = [size.0, size.1, one, one, one, one, one];
+    let device = ex.gpu.device.clone();
+    let dev = device.clone();
+    let r = ex.hook_tagged(TAG_FG_IN, Box::new(move |cb| unsafe { Merge::record_mask(&dev, cb, pipeline, layout, set, pc) }));
+    ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
+    r
+}
+
+/// The output pass drew frame generation's inputs of display buffer `base` at flip `flip`.
+pub fn fg_in_drawn(base: u64, flip: u64) {
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Up::new).fg_in.drawn = Some((base, flip));
+}
+
+/// Frame generation's inputs drawn with display buffer `base`'s picture since its last copy
+/// (taken): the HUD-less picture's and the UI alpha's images, their size, the HUD-less
+/// picture's format and the UI's.
+pub fn fg_in_take(base: u64) -> Option<(vk::Image, vk::Image, (u32, u32), vk::Format, vk::Format)> {
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    let f = &mut g.as_mut()?.fg_in;
+    if f.drawn.is_none_or(|d| d.0 != base) {
+        return None;
+    }
+    f.drawn = None;
+    let (h, u) = (f.hudless.as_ref()?, f.ui.as_ref()?);
+    Some((h.0.image, u.0.image, (h.0.desc.width, h.0.desc.height), h.0.desc.format, u.0.desc.format))
+}
 
 /// The evaluations that failed on the recording side (said there, the first few).
 static RECORD_FAILS: AtomicU64 = AtomicU64::new(0);
@@ -895,7 +1047,7 @@ fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
 
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None }
+        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -2046,6 +2198,8 @@ pub const TAG_CONSTS_IN: u64 = 0xa5;
 pub const TAG_CONSTS_OUT: u64 = 0xa6;
 /// Frame generation's inputs where no upscaler runs (`fg_alone`).
 pub const TAG_FG: u64 = 0xa7;
+/// Frame generation's HUD-less picture and UI alpha (`fg_ui_alpha`, the empty layer's clear).
+pub const TAG_FG_IN: u64 = 0xa8;
 
 /// This frame's plan for its composite (`PLAN`), if one is waiting (`Run::draw` keeps the
 /// composite's own loads for its second draw only then).

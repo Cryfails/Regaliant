@@ -1798,7 +1798,8 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "pokesize" => &super::upscale::AB_POKE_N,
         "fg" => &super::framegen::AB_FG,
         "fgdiag" => &super::framegen::AB_FG_DIAG,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fgshow" => &super::framegen::AB_FG_SHOW,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -19849,7 +19850,7 @@ impl Lister {
         }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra) });
+                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), fg: false });
             }
             return;
         }
@@ -19891,13 +19892,15 @@ impl Lister {
                 return;
             }
         }
+        // (Frame generation's inputs of this picture: copied beside it.)
+        let fg = if super::own() { self.fg_inputs_for(a) } else { None };
         let Some(img) = self.img.display_image(a) else { return };
-        match self.ex.share_copy(img, slot) {
+        match self.ex.share_copy(img, slot, fg) {
             Ok(v) => {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
                 if let Some((width, height, _)) = self.ex.share_desc() {
-                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v } });
+                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v }, fg: fg.is_some() });
                 }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
@@ -21377,7 +21380,7 @@ impl Lister {
     /// record names (a buffer's first four floats as the mirror holds them now), logged at its
     /// first dispatch and whenever its images change, six times at most a program: which resource
     /// is which, for the upscalers (NATIVE-UPSCALERS.md).
-    fn post_seen(&mut self, pi: usize, prog: &'static Prog, ranges: Vec<(usize, u64, u64)>, rec: &[u32]) {
+    fn post_seen(&mut self, pi: usize, prog: &'static Prog, ranges: Vec<(usize, u64, u64)>, rec: &[u32]) -> bool {
         use rdna::translate::native::HandleKind as H;
         use std::hash::{Hash, Hasher};
         let mut parts: Vec<String> = Vec::new();
@@ -21395,9 +21398,9 @@ impl Lister {
         let sig = sig.finish();
         {
             let mut seen = super::upscale::POST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = seen.get_mut(pi) else { return };
+            let Some(e) = seen.get_mut(pi) else { return false };
             if e.1 == sig || e.0 >= 6 {
-                return;
+                return false;
             }
             *e = (e.0 + 1, sig);
         }
@@ -21412,6 +21415,7 @@ impl Lister {
             parts.push(format!("r{r} buffer {base:#x}+{size:#x}{first}"));
         }
         crate::info!("native exec: the {} ({:016x}) at flip {}: {}", super::upscale::POST_NAMES[pi], prog.hash, self.flips, parts.join("; "));
+        true
     }
 
     /// Stage B of the upscalers (`upscale::PLAN`): the title's composite, just recorded at the
@@ -21504,6 +21508,95 @@ impl Lister {
             return;
         }
         super::upscale::note_done(super::upscale::Done { flip: self.flips, comp_base: t0.key.base, r, o, index: imgs.comp_sampled }, tiles, taa_n, tile_at.len());
+    }
+
+    /// Frame generation's HUD-less picture and UI alpha (`upscale::FgIn`, NATIVE-UPSCALERS.md,
+    /// DLSS-G): the output pass drawn again with an image of zeros in its HUD's layer's place
+    /// into native's image of the picture's size and format, then the layer's alpha into the UI
+    /// alpha's image. The layer: the pass's first resource, sampled, of the picture's size, four
+    /// 16-bit floats (the title draws its HUD into a layer of its own, which the pass lays over
+    /// the scaled scene as `rgb + (1 - alpha) scene` before it encodes the picture). Its record
+    /// as the first draw's (stage B's composite and size constants in it).
+    fn fg_hudless(&mut self, key: u64, vrec: &[u32], prog: &'static Prog, rec: &[u32], p: &super::draws::Plan, loads: [Vec<(u32, u64, u32)>; 2]) {
+        use rdna::translate::native::HandleKind as H;
+        let Some(t0) = p.colors[0].as_ref() else { return };
+        let (size, format, base) = ((t0.key.width, t0.key.height), t0.key.format, t0.key.base);
+        if p.depth.is_some() || p.colors[1..].iter().any(Option::is_some) || !matches!(p.args, ::native::exec::DrawArgs::Direct { .. }) || p.desc.blend[0] & (1 << 30) != 0 {
+            super::framegen::inputs_note(format!("the output pass at flip {} draws with other targets, arguments or blending than expected: no HUD-less picture", self.flips));
+            return;
+        }
+        let mut layer = None;
+        for h in &prog.layout.handles {
+            if h.resource != 0 || !matches!(h.kind, H::Sampled { .. }) {
+                continue;
+            }
+            let Some(&i) = rec.get(h.at as usize) else { continue };
+            let Some((k, n)) = self.img.image_at(i, false) else { continue };
+            if (k.width, k.height) != size || k.format != ash::vk::Format::R16G16B16A16_SFLOAT {
+                continue;
+            }
+            let view = if n.storage { self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok() } else { None };
+            layer = Some((h.at as usize, view));
+            break;
+        }
+        let Some((at, layer_view)) = layer else {
+            super::framegen::inputs_note(format!("the output pass at flip {} reads no HUD layer of {}x{} as its first resource: no HUD-less picture", self.flips, size.0, size.1));
+            return;
+        };
+        let Some(layer_view) = layer_view else {
+            super::framegen::inputs_note("the HUD's layer has no storage view: no UI alpha".to_string());
+            return;
+        };
+        let imgs = match super::upscale::fg_in_images(&mut self.ex, &mut self.img, format, size) {
+            Ok(x) => x,
+            Err(e) => {
+                self.ex.retire_views(vec![layer_view]);
+                super::framegen::inputs_note(e);
+                return;
+            }
+        };
+        let mut rec2 = rec.to_vec();
+        rec2[at] = imgs.empty_index;
+        let targets = ::native::exec::Targets { colors: [Some(imgs.hudless_view), None, None, None, None, None, None, None], depth: None, extent: p.extent, ds_clear: None };
+        let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else {
+            self.ex.retire_views(vec![layer_view]);
+            return;
+        };
+        self.ex.rec_loads = loads;
+        let r2 = self.ex.draw(pipe, vrec, Some(&rec2), &targets, &p.dynamic, p.args);
+        self.ex.rec_loads = [Vec::new(), Vec::new()];
+        let r3 = r2.and_then(|_| super::upscale::fg_ui_alpha(&mut self.ex, layer_view, size, imgs.ui_view));
+        self.ex.retire_views(vec![layer_view]);
+        match r3 {
+            Ok(()) => super::upscale::fg_in_drawn(base, self.flips),
+            Err(e) => super::framegen::inputs_note(format!("the HUD-less picture at flip {}: {e}", self.flips)),
+        }
+    }
+
+    /// Frame generation's inputs of display buffer `a`'s picture (drawn with it, `fg_hudless`):
+    /// their images, for its copy into its slot beside it. The slots beside the pictures' are
+    /// opened, and given to the presenter, at the first.
+    fn fg_inputs_for(&mut self, a: u64) -> Option<(ash::vk::Image, ash::vk::Image)> {
+        let (hl, ui, size, hl_format, ui_format) = super::upscale::fg_in_take(a)?;
+        if self.ex.share_desc() != Some((size.0, size.1, hl_format)) {
+            super::framegen::inputs_note(format!("frame generation's inputs at {}x{} {hl_format:?} for pictures of {:?}: not copied", size.0, size.1, self.ex.share_desc()));
+            return None;
+        }
+        match self.ex.share_fg_ui_format() {
+            Some(f) if f == ui_format => {}
+            Some(f) => {
+                super::framegen::inputs_note(format!("a UI alpha in {ui_format:?} for slots of {f:?}: not copied"));
+                return None;
+            }
+            None => match self.ex.share_open_fg(ui_format) {
+                Ok((h, u)) => super::present::attach_fg(h, u, ui_format),
+                Err(e) => {
+                    super::framegen::inputs_note(format!("frame generation's slots: {e}"));
+                    return None;
+                }
+            },
+        }
+        Some((hl, ui))
     }
 
     /// Stage B (`upscale::DONE`): the output pass reads native's composite at the upscaler's
@@ -22083,7 +22176,7 @@ impl Lister {
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
         if let Some((pi, ranges)) = post {
-            self.post_seen(pi, d.prog, ranges, &rec);
+            let _ = self.post_seen(pi, d.prog, ranges, &rec);
         }
         if let (Some(k), true) = (taa_k, r.is_ok()) {
             self.upscale_taa(d.prog, k, &rec);
@@ -22368,6 +22461,18 @@ impl Lister {
             Some((1, _)) if super::upscale::plan_for(self.flips) => Some([d.vs_own_loads.clone(), d.ps_own_loads.clone()]),
             _ => None,
         };
+        // (Frame generation's HUD-less picture: the output pass drawn again, its own loads kept
+        // for the second draw, `fg_hudless`.)
+        let hl_loads = match post {
+            Some((2, _)) if super::framegen::inputs_wanted() && d.item_of.is_empty() => Some([d.vs_own_loads.clone(), d.ps_own_loads.clone()]),
+            _ => None,
+        };
+        // (The composite's and the output pass's resources, logged as the TAA's are: which is
+        // the HUD's layer, for frame generation.)
+        let seen_ranges = match (post, d.ps.as_ref()) {
+            (Some((pi, _)), Some(x)) if super::upscale::post_logging(pi) => Some(x.1.buffer_ranges(x.2.user(), x.2.code(), &mut super::shadow::Guest)),
+            _ => None,
+        };
         let prec = match d.ps.take() {
             Some((prog, w, rec)) => {
                 let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
@@ -22545,12 +22650,22 @@ impl Lister {
         self.ex.draw_join = (false, None, None);
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
+        // (Before stage B's size constants are put back: the second draw reads them as the first.)
+        if let (Some((2, prog)), Some(loads), Some((rec, _)), true) = (post, hl_loads, prec.as_ref(), r.is_ok()) {
+            self.fg_hudless(key, &vrec, prog, rec, p, loads);
+        }
         if let Some(stash) = out_restore {
             super::upscale::output_pass_restore(&mut self.ex, stash);
         }
         r?;
         if let (Some((1, prog)), Some(loads), Some((rec, _))) = (post, comp_loads, prec.as_ref()) {
             self.upscale_composite(key, &vrec, prog, rec, p, loads);
+        }
+        if let (Some((pi, prog)), Some(ranges), Some((rec, _))) = (post, seen_ranges, prec.as_ref()) {
+            let rec = rec.clone();
+            if let (true, Some(t)) = (self.post_seen(pi, prog, ranges, &rec), p.colors[0].as_ref()) {
+                crate::info!("native exec: the {} at flip {} draws into {:#x} {:?} {}x{}", super::upscale::POST_NAMES[pi], self.flips, t.key.base, t.key.format, t.key.width, t.key.height);
+            }
         }
         if probe {
             self.probed = true;

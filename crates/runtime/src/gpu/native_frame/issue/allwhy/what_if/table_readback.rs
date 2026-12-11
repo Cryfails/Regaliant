@@ -570,6 +570,15 @@ impl Probe {
         for mut readback in self.readbacks.drain(..) {
             let capacity = readback.arguments.capacity();
             if !copied {
+                // A sampled or full-table request reads its record from the same
+                // copy. Losing the copy loses that launch's observations too.
+                if readback.expected.as_ref().is_some_and(|ticket| readback.lookups.is_empty()
+                    && (!ticket.requests.is_empty() || !ticket.device.is_empty()))
+                {
+                    self.launch_gaps.push(LaunchGap { at: readback.at, launch: readback.first_launch,
+                        emitter: Emitter::Shader(readback.stage), kind: "lookup_probe_unavailable",
+                        reason: "table_probe_fenced_copy_missing", argument_gap: None });
+                }
                 if readback.expected.is_some() && !readback.lookups.is_empty() {
                     self.expected_sites += capacity as usize * readback.lookups.len();
                     for draw in 0..capacity.max(1) {
@@ -1082,6 +1091,9 @@ impl Drop for Buffers {
 mod graphics_fixture;
 
 #[cfg(test)]
+mod readback_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::gpu::native_frame::{
@@ -1106,6 +1118,7 @@ pub(crate) mod tests {
         CAPTURE.get_or_init(|| {
             let (scope, expected) = capture_table_readback(true);
             assert_lookup_audit(&scope);
+            readback_tests::record_snapshot(&scope);
             (scope.sealed, expected)
         })
     }
@@ -1210,8 +1223,10 @@ pub(crate) mod tests {
             && line.contains("lookup_marker_unexpected") && line.contains("seq=111")));
         assert!(audit.missing().iter().any(|line| line.contains("lookup_probe_unavailable reason=zero_draw_count") && line.contains("seq=110 ")));
         assert!(audit.missing().iter().any(|line| line.contains("lookup_probe_unavailable reason=group_count") && line.contains("seq=21 ")));
-        assert_eq!((probe.resolver_expected, probe.resolver_matched), (12, 10));
-        for (seq, emitter) in [(24, Emitter::ComputeResolver), (25, Emitter::DrawResolver)] {
+        // Eight table cases and four resolver emitters of two launches each,
+        // one launch of every emitter silent.
+        assert_eq!((probe.resolver_expected, probe.resolver_matched), (16, 12));
+        for (seq, emitter, _) in RESOLVER_EMITTERS {
             assert!(probe.launch_gaps.iter().any(|gap| gap.at.seq == seq && gap.launch == 1 && gap.emitter == emitter
                 && gap.kind == "lookup_marker_missing"));
             assert!(probe.launch_gaps.iter().all(|gap| gap.at.seq != seq || gap.launch != 0));
@@ -1378,6 +1393,13 @@ pub(crate) mod tests {
         assert!(empty.launch_gaps.is_empty() && empty.seal_gaps().is_empty());
         assert_eq!((empty.resolver_expected, empty.resolver_matched), (0, 0));
     }
+
+    /// The resolver emitters of the graphics capture: command, emitter and
+    /// whether the batch carries the picture output.
+    pub(super) const RESOLVER_EMITTERS: [(u64, Emitter, bool); 4] = [
+        (24, Emitter::ComputeResolver, false), (25, Emitter::DrawResolver, true),
+        (26, Emitter::ComputeResolver, true), (27, Emitter::DrawResolver, false),
+    ];
 
     fn capture_table_readback(graphics: bool) -> (Scope, Vec<Input>) {
         let _device = crate::mem::test_state::DEVICE.lock();
@@ -1657,11 +1679,11 @@ pub(crate) mod tests {
         let mut draw_resolver = crate::gpu::native_frame::resolve::Resolver::new();
         let mut picture_rings = Vec::new();
         if graphics {
-            for (seq, emitter) in [(24, Emitter::ComputeResolver), (25, Emitter::DrawResolver)] {
+            for (seq, emitter, picture) in RESOLVER_EMITTERS {
                 let at = At { queue: 0, submit: 1, seq, packet: 0 };
                 let mut ordinal = 0;
                 for silent in [false, true] {
-                    let picture_ring = if emitter == Emitter::DrawResolver {
+                    let picture_ring = if picture {
                         let mut ring = crate::gpu::native_frame::prtpics::descriptor::Ring::new().unwrap();
                         let address = ring.begin_batch().unwrap();
                         picture_rings.push(ring);
@@ -1679,7 +1701,7 @@ pub(crate) mod tests {
                         let address = if silent { 0 } else { marker };
                         let jobs = std::slice::from_ref(&job);
                         match emitter {
-                            Emitter::ComputeResolver => gpu.resolve_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, None, &[], address),
+                            Emitter::ComputeResolver => gpu.resolve_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address),
                             Emitter::DrawResolver => draw_resolver.record_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address),
                             _ => unreachable!(),
                         }

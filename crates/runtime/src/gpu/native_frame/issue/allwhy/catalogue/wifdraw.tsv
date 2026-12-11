@@ -566,7 +566,6 @@ targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_WRITE_BASE_HI	st
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_HTILE_DATA_BASE_HI	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28078 + 0*slot; listed bits 0xFF	0	visit
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_CLEAR	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28028 + 0*slot; listed bits 0xFF	0	visit
 draw.rs::resolve_cb	draw.resolve.target_view	CB resolve and actual view-bind attempt	E	Vulkan VkRenderingAttachmentInfo; native attachment bind result	predicate part	visit
-draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	E	Vulkan multisample resolve attachment; native image identity	predicate part	visit
 draw.rs::issue	draw.targets.decoded	prepared stages and target selectors	E	AMD CB/DB and raster registers; native target decoder	predicate part	visit
 draw.rs::draw_with	draw.native.result	canonical result	E	actual draw recorder and canonical draw verdict	predicate part	visit
 draw.rs::draw_with	draw.native.clean_inputs	canonical command-local taint	T	command-local Unrun taint book	predicate part	visit
@@ -821,8 +820,6 @@ draw/survey.rs::observe_stage_items => draw.rs::storage_stage_supported_check	dr
 draw/survey.rs::observe_stage_items => draw.rs::StageIo::table_extent_admission	draw.stage.image_table_extent	applicable resource item	E/T	native shader image table binding count	vertex or pixel/resource occurrence	visit
 draw/survey.rs::observe_stage_items => rdna/translate/mod.rs::ImageTableIndex::below	draw.stage.image_table_selection	applicable texture-table resource; u32 byte offset >> 5 against the bound row length	V	rdna::translate::mem::table_entry and the bound row length	vertex or pixel/resource occurrence	visit
 draw/survey.rs::observe_stage_items => images/guestsync.rs::guest_sync_check	draw.stage.buffer_image_sync	applicable resource item	E/T	Vulkan copy and ordered native image ownership	vertex or pixel/resource occurrence	visit
-draw.rs::run	draw.inert_stage_code_missing_program	vkQueueSubmit2 reports failure for the replay submission	G	Vulkan vkEndCommandBuffer and vkQueueSubmit2	device submission result	one-sided
-draw.rs::resolve_cb	draw.resolve.unreached_environment	vkEndCommandBuffer reports failure for the replay recording	G	Vulkan vkCmdBeginRendering and vkEndCommandBuffer	device recording result	one-sided
 draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent	draw.resolve.recording_extent	zero-origin decoded resolve against the reported width and height limits before recording	P/E	VUID-VkRenderingInfo-pNext-07815 and 07816	0	visit
 draw.rs::plan_inert_depth	draw.inert_depth_setup	inert draw selects setup for bound depth with no held plan	E	native image-store depth_planned	0	visit
 images/target_spec.rs::bind_depth_with	draw.inert_depth_setup	prepared depth view admitted to compression tracking and refill	E	native image-store binding admission	1	visit
@@ -831,3 +828,7 @@ draw.rs::writer_range_decision	draw.writer.texture_memory	sampled texture memory
 draw.rs::texture_writer_contents	draw.writer.texture_view	sampled, storage and table-entry view contents	E	native image-store view ledger	reader	visit
 draw.rs::texture_writer_taint	draw.writer.texture_taint	sampled and storage image-base taint roots	E	native ordered image taint book	reader	visit
 draw.rs::unrun_findings	draw.writer.unknown_read	draw-wide taint from a writer with an unknown destination	E	Unrun::unknown	0	visit
+draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	E	Vulkan VkImageCreateInfo and native resolve decode and target binding	predicate part	one-sided
+draw.rs::run	draw.inert_stage_code_missing_program	vkQueueSubmit2 reports failure for the replay submission	G	Vulkan vkCmdBeginRendering, vkCmdDraw, vkEndCommandBuffer and vkQueueSubmit2	device submission result	one-sided
+draw.rs::resolve_cb	draw.resolve.unreached_environment	vkEndCommandBuffer reports failure for the replay recording	G	Vulkan vkCmdBeginRendering, vkEndCommandBuffer and vkQueueSubmit2	device recording result	one-sided
+issue/barrier.rs::VkRecorder::submit_wait_with_draw_seal	draw.recording.batch_result	result of ending or submitting a replay recorder batch	G	Vulkan vkEndCommandBuffer and vkQueueSubmit2	batch	paired

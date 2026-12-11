@@ -1,4 +1,5 @@
 use super::*;
+use allwhy::what_if::DRAW_RECORDING_BATCH_ROW;
 use crate::gpu::native_frame::images::color_target_spec;
 use crate::seal_audit::{Direction, DomainProof, RetiredProof};
 use rdna::seal::RowKey;
@@ -29,12 +30,21 @@ pub(super) fn legacy_draw_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, 
     }
 }
 
-const RESOLVE_END_SOURCE: &str = "Vulkan vkCmdBeginRendering and vkEndCommandBuffer";
-const INERT_SUBMIT_SOURCE: &str = "Vulkan vkEndCommandBuffer and vkQueueSubmit2";
-const RESOLVE_END_CLASSES: &[(&str, &str)] = &[("failed_replay_recording", "vkEndCommandBuffer")];
-const INERT_SUBMIT_CLASSES: &[(&str, &str)] = &[("failed_replay_recording", "vkQueueSubmit2")];
+const RESOLVE_DEVICE_ROW: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.unreached_environment",
+    part: "device recording result", prerequisite: "vkEndCommandBuffer reports failure for the replay recording",
+};
+const INERT_STAGE_DEVICE_ROW: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_stage_code_missing_program",
+    part: "device submission result", prerequisite: "vkQueueSubmit2 reports failure for the replay submission",
+};
+const RESOLVE_DEVICE_SOURCE: &str = "Vulkan vkCmdBeginRendering, vkEndCommandBuffer and vkQueueSubmit2";
+const INERT_STAGE_DEVICE_SOURCE: &str = "Vulkan vkCmdBeginRendering, vkCmdDraw, vkEndCommandBuffer and vkQueueSubmit2";
+const IDENTITY_SOURCE: &str = "Vulkan VkImageCreateInfo and native resolve decode and target binding";
+const IDENTITY_PREMISES: &str = "fixed color resolve decoded and both native color targets bound";
+const IDENTITY_CLASSES: &[(&str, &str)] = &[("observed", "bound_resolve_images")];
 
-pub(crate) fn domains() -> [DomainProof<'static>; 5] {
+pub(crate) fn domains() -> [DomainProof<'static>; 6] {
     const START_PREMISES: &str = "saved replay constructs VkDraw, which inherits DrawDevice::draw_start";
     const PREDICATE_PREMISES: &str = "identified draw has predication enabled and its GPU predicate is unresolved";
     const COLOR_PREMISES: &str = "color slot has a native bound surface and a decoded target";
@@ -86,27 +96,42 @@ pub(crate) fn domains() -> [DomainProof<'static>; 5] {
             earlier_stop: None, stop_inputs: &[],
         },
         DomainProof {
-            row: RESOLVE_END_RECORDING_ROW,
-            direction: Direction::FailsForAll,
-            predicate: "draw.recording.end", branch: "draw.recording.end.failed",
-            source: RESOLVE_END_SOURCE, premises: RESOLVE_END_RECORDING_ROW.prerequisite,
-            classes: RESOLVE_END_CLASSES,
-            exclusion: "vkCmdBeginRendering has a void return for every legal dynamic-rendering command; an unsuccessful vkEndCommandBuffer invalidates the entire recording and every such result takes the same recorder stop",
-            test: "fixdrawsc4_recording_failure_domain",
-            executable: |classes, premises| classes == RESOLVE_END_CLASSES
-                && premises == RESOLVE_END_RECORDING_ROW.prerequisite && end_recording_failure_domain(),
+            row: RESOLVE_IDENTITY_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "draw.resolve.distinct_images", branch: "draw.resolve.distinct_images.distinct",
+            source: IDENTITY_SOURCE, premises: IDENTITY_PREMISES, classes: IDENTITY_CLASSES,
+            exclusion: concat!(
+                "decode requires 2, 4 or 8 samples at slot 0 and 1 at slot 1. ",
+                "materialize_target matches Family::samples or creates the image with those samples. ",
+                "reshape rejects a second same-base write bind of a different family in the same command. ",
+                "VkImageCreateInfo::samples is fixed for each image. Replay retains retired allocations, ",
+                "and Vulkan 1.3 privateData is enabled at device creation, guaranteeing unique live handles.",
+            ),
+            test: "fixdrawsc5_resolve_identity_domain",
+            executable: |classes, premises| classes == IDENTITY_CLASSES && premises == IDENTITY_PREMISES
+                && resolve_bind_sample_domain(),
             earlier_stop: None, stop_inputs: &[],
         },
         DomainProof {
-            row: INERT_STAGE_QUEUE_SUBMIT_ROW,
-            direction: Direction::FailsForAll,
+            row: RESOLVE_DEVICE_ROW,
+            direction: Direction::DeviceReportsAtBatch { batch: DRAW_RECORDING_BATCH_ROW },
+            predicate: "draw.recording.end", branch: "draw.recording.end.failed",
+            source: RESOLVE_DEVICE_SOURCE, premises: RESOLVE_DEVICE_ROW.prerequisite, classes: &[],
+            exclusion: "vkCmdBeginRendering returns void for every legal recording; vkEndCommandBuffer and vkQueueSubmit2 report at command-buffer and submission scope, with no resolve occurrence",
+            test: "fixdrawsc5_vulkan_recording_status_scope",
+            executable: |classes, premises| classes.is_empty() && premises == RESOLVE_DEVICE_ROW.prerequisite
+                && vulkan_recording_status_is_batch_scoped(),
+            earlier_stop: None, stop_inputs: &[],
+        },
+        DomainProof {
+            row: INERT_STAGE_DEVICE_ROW,
+            direction: Direction::DeviceReportsAtBatch { batch: DRAW_RECORDING_BATCH_ROW },
             predicate: "draw.recording.submit", branch: "draw.recording.submit.failed",
-            source: INERT_SUBMIT_SOURCE, premises: INERT_STAGE_QUEUE_SUBMIT_ROW.prerequisite,
-            classes: INERT_SUBMIT_CLASSES,
-            exclusion: "only an executable recording reaches vkQueueSubmit2; every unsuccessful result stops that batch, including device loss, and the result cannot identify or supply an unrecorded guest program",
-            test: "fixdrawsc4_recording_failure_domain",
-            executable: |classes, premises| classes == INERT_SUBMIT_CLASSES
-                && premises == INERT_STAGE_QUEUE_SUBMIT_ROW.prerequisite && queue_submit_failure_domain(),
+            source: INERT_STAGE_DEVICE_SOURCE, premises: INERT_STAGE_DEVICE_ROW.prerequisite, classes: &[],
+            exclusion: "vkCmdBeginRendering and vkCmdDraw return void; vkEndCommandBuffer and vkQueueSubmit2 report at command-buffer and submission scope, with no draw or shader-program occurrence",
+            test: "fixdrawsc5_vulkan_recording_status_scope",
+            executable: |classes, premises| classes.is_empty() && premises == INERT_STAGE_DEVICE_ROW.prerequisite
+                && vulkan_recording_status_is_batch_scoped(),
             earlier_stop: None, stop_inputs: &[],
         },
     ]
@@ -120,7 +145,7 @@ pub(crate) fn batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.extend(packet_geometry());
     batches.extend(stages());
     batches.extend(resolve());
-    batches.extend(recording_failures());
+    batches.extend(batch_recorder_results());
     batches.extend(load_writer_plans());
     let mut scope = Scope::seal_fixture();
     assert!(attachment_uses_cover_slots(Some(&mut scope)));
@@ -281,7 +306,9 @@ fn fixdrawsc2_vgt_census_has_no_draw_consumer() {
     assert!(vgt_census_has_no_draw_consumer());
 }
 
-fn fixed_resolve_bound_images_are_distinct() -> bool {
+fn resolve_bind_sample_domain() -> bool {
+    // Each slot has three sample bits and two fragment bits. The other
+    // decode and bind conditions only narrow these admitted sample pairs.
     let regs = resolve_regs();
     (0..32).all(|source| {
         (0..32).all(|dest| {
@@ -302,8 +329,8 @@ fn fixed_resolve_bound_images_are_distinct() -> bool {
 }
 
 #[test]
-fn fixdrawsc4_resolve_identity_guards() {
-    assert!(fixed_resolve_bound_images_are_distinct());
+fn fixdrawsc5_resolve_identity_domain() {
+    assert!(resolve_bind_sample_domain());
 }
 
 fn packet_geometry() -> Vec<rdna::seal::WitnessBatch> {
@@ -524,35 +551,42 @@ fn stages() -> Vec<rdna::seal::WitnessBatch> {
     batches
 }
 
+fn resolve_fixture_bindings(rig: &mut NativeRig, regs: &Regs) -> Result<(color_pass::Read, Surface), &'static str> {
+    let pair = targets::decode_resolve(regs)?;
+    let area = (0, 0, pair.source.width, pair.source.height);
+    rig.imgs.set_command(AT.cmd());
+    let mut cx = rig.context();
+    let source = bind_draw_color::<false>(&mut cx, regs, 0, Some((area, 1)), None);
+    let destination = bind_resolve_destination::<false>(&mut cx, regs, None);
+    let ((source, _), destination) = admit_resolve_views::<false>(source, destination, None)?;
+    Ok((color_pass::Read {
+        surface: source, layers: (pair.source.slices.0, 1), samples: pair.samples,
+    }, destination))
+}
+
 fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     let regs = resolve_regs();
     let pair = targets::decode_resolve(&regs).unwrap();
     let area = (0, 0, pair.source.width, pair.source.height);
     let mut rig = NativeRig::new();
-    let src = rig.bind_color(&regs, 0);
-    let dst = rig.bind_color(&regs, 1);
+    let (read, dst) = resolve_fixture_bindings(&mut rig, &regs).unwrap();
+    let src = read.surface;
     rig.clear(src, area, pair.samples);
     let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
     assert_eq!(verdict, Verdict::Done);
     let resolved = scope.take_sealed();
-    assert_eq!(resolved.events().filter(|(_, _, input)| input.row == RESOLVE_IDENTITY_ROW).count(), 1);
+    let identity: Vec<_> = resolved.events().filter(|(_, _, input)| input.row == RESOLVE_IDENTITY_ROW).collect();
+    let [(event, _, input)] = identity.as_slice() else { panic!("one legal resolve identity result") };
+    assert_eq!(input.occurrence.command, AT.cmd());
+    assert_eq!(event.branch(), "draw.resolve.distinct_images.distinct");
+    assert_eq!(event.outcome(), rdna::seal::Outcome::Pass);
     assert!(resolved.events().any(|(event, _, input)| input.row == RESOLVE_LOAD_ROW
         && input.provenance.kind() == rdna::seal::InputKind::Exact
         && event.branch() == "draw.resolve.source_load_plan.load"));
     let mut batches = vec![resolved];
-    let read = color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples };
     let mut scope = Scope::seal_fixture();
     let mut visit = DrawVisit { at: AT, scope: &mut scope };
-    assert!(distinct_resolve_source::<true>(read, src, Some(&mut visit)).is_none());
-    let aliased = scope.take_sealed();
-    assert!(aliased.events().any(|(event, _, input)| input.row == RESOLVE_IDENTITY_ROW
-        && event.branch() == "draw.resolve.distinct_images.alias" && event.outcome() == rdna::seal::Outcome::Fail));
-    assert!(aliased.events().all(|(_, _, input)| input.row != RESOLVE_LOAD_ROW));
-    batches.push(aliased);
-
-    let mut scope = Scope::seal_fixture();
-    let mut visit = DrawVisit { at: AT, scope: &mut scope };
-    let source = distinct_resolve_source::<true>(read, dst, Some(&mut visit)).unwrap();
+    let source = distinct_resolve_source::<false>(read, dst, None).unwrap();
     let clear = [1, 2, 3, 4];
     let plan = resolve_source_load::<true>(&mut rig.context(), &mut BTreeSet::new(), source, Some(clear),
         area, Some(&mut allwhy::Evidence::default()), Some(&mut visit)).unwrap();
@@ -598,72 +632,141 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     batches
 }
 
-fn recording_failures() -> Vec<rdna::seal::WitnessBatch> {
-    let mut batches = Vec::new();
-    for (row, api, stop, branch) in [
-        (RESOLVE_END_RECORDING_ROW, "vkEndCommandBuffer", "vk_end_failed", "draw.recording.end.failed"),
-        (INERT_STAGE_QUEUE_SUBMIT_ROW, "vkQueueSubmit2", "vk_submit_failed", "draw.recording.submit.failed"),
+#[test]
+fn fixdrawsc5_resolve_fixture_requires_legal_binds() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    crate::gpu::native_pass::direct::device::enable_tool();
+    crate::gpu::vk::init().unwrap();
+    crate::hle::kernel::time::init_fixture_once(1_000_000_000);
+
+    let regs = resolve_regs();
+    let mut same_samples = regs.clone();
+    set(&mut same_samples, 0x28c74 + 0x3c, targets::ctx(&regs, 0x28c74));
+    let mut same_base = regs.clone();
+    set(&mut same_base, 0x28c60 + 0x3c, targets::ctx(&regs, 0x28c60));
+    assert!(targets::decode_resolve(&same_base).is_ok());
+
+    for (input, refusal) in [
+        (&same_samples, crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER),
+        (&same_base, crate::gpu::native_frame::images::name::SURFACE_ALIAS),
     ] {
-        let mut scope = Scope::seal_fixture();
+        let mut rig = NativeRig::new();
+        assert!(matches!(resolve_fixture_bindings(&mut rig, input), Err(why) if why == refusal));
+        rig.finish();
+        let mut strict_rig = NativeRig::new();
+        let (strict, _) = strict_rig.draw_mode(input, AUTO, false, false, false);
+        strict_rig.finish();
+        let mut rig = NativeRig::new();
+        let (diagnostic, mut scope) = native_draw(&mut rig, input, AUTO, false);
+        assert!(matches!(diagnostic, Verdict::Skip(_) | Verdict::SkipDetail(..)));
+        assert_eq!(diagnostic, strict);
+        assert!(scope.take_sealed().events().all(|(_, _, input)| input.row != RESOLVE_IDENTITY_ROW));
+        rig.finish();
+    }
+
+    let mut rig = NativeRig::new();
+    let (source, destination) = resolve_fixture_bindings(&mut rig, &regs).unwrap();
+    assert_ne!(source.surface.image, destination.image);
+    rig.finish();
+}
+
+fn batch_recorder_results() -> Vec<rdna::seal::WitnessBatch> {
+    use rdna::seal::{Outcome, Provenance};
+
+    const END: &str = "vkEndCommandBuffer";
+    const SUBMIT: &str = "vkQueueSubmit2";
+    const COMMON_ERRORS: [(vk::Result, &str); 4] = [
+        (vk::Result::ERROR_OUT_OF_HOST_MEMORY, "VK_ERROR_OUT_OF_HOST_MEMORY"),
+        (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, "VK_ERROR_OUT_OF_DEVICE_MEMORY"),
+        (vk::Result::ERROR_UNKNOWN, "VK_ERROR_UNKNOWN"),
+        (vk::Result::ERROR_VALIDATION_FAILED_EXT, "VK_ERROR_VALIDATION_FAILED"),
+    ];
+    // vkEndCommandBuffer can report INVALID_VIDEO_STD_PARAMETERS_KHR after
+    // video encoding. This graphics/compute recorder has no video commands.
+    let failures = [END, SUBMIT].into_iter().flat_map(|api| {
+        COMMON_ERRORS.into_iter().map(move |(error, class)| (api, error, class))
+    }).chain([(SUBMIT, vk::Result::ERROR_DEVICE_LOST, "VK_ERROR_DEVICE_LOST")]);
+
+    let mut batches = Vec::new();
+    let mut scope = Scope::seal_fixture();
+    let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+    for epoch in 0..2 {
+        assert_eq!(recorder.submit_wait_with_draw_seal::<allwhy::what_if::On>(Some(&mut scope)), Ok(()));
+        assert_eq!(recorder.submits, epoch + 1);
+        let batch = scope.take_sealed();
+        let actual: Vec<_> = batch.events().map(|(event, _, input)| {
+            assert_eq!(input.row, DRAW_RECORDING_BATCH_ROW);
+            assert_eq!(input.occurrence.command, Unrun::NO_CMD);
+            assert_eq!(input.occurrence.version, epoch);
+            (input.scenario, input.class, event.branch(), event.outcome())
+        }).collect();
+        assert_eq!(actual, [
+            (END, "VK_SUCCESS", "draw.recording.end.success", Outcome::Pass),
+            (SUBMIT, "VK_SUCCESS", "draw.recording.submit.success", Outcome::Pass),
+        ]);
+        batches.push(batch);
+    }
+    assert_eq!(recorder.submit_wait_with_draw_seal::<allwhy::what_if::Off>(Some(&mut scope)), Ok(()));
+    assert_eq!(recorder.submits, 3);
+    assert_eq!(scope.take_sealed().events().count(), 0);
+
+    for (api, error, class) in failures {
+        let end_failed = api == END;
+        let stop = match (end_failed, error) {
+            (true, _) => "vk_end_failed",
+            (false, vk::Result::ERROR_DEVICE_LOST) => crate::gpu::native_frame::submit::name::STOP_DEVICE_LOST,
+            _ => "vk_submit_failed",
+        };
         let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
-        recorder.fail_next_draw_recording(api, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        recorder.fail_next_draw_recording(api, error);
         assert_eq!(recorder.submit_wait_with_draw_seal::<allwhy::what_if::On>(Some(&mut scope)), Err(stop));
         assert_eq!(recorder.submits, 0);
         let batch = scope.take_sealed();
-        let events: Vec<_> = batch.events().collect();
-        let [(event, _, input)] = events.as_slice() else { panic!("one failing API call must seal one batch result") };
-        assert_eq!(input.row, row);
-        assert_eq!(input.class, api);
-        assert_eq!(input.provenance.kind(), rdna::seal::InputKind::Device);
-        assert_eq!(event.branch(), branch);
-        assert_eq!(event.outcome(), rdna::seal::Outcome::Fail);
+        let mut events = batch.events();
+        if !end_failed {
+            let (event, _, input) = events.next().unwrap();
+            assert_eq!((input.row, input.scenario, input.class), (DRAW_RECORDING_BATCH_ROW, END, "VK_SUCCESS"));
+            assert_eq!(event.branch(), "draw.recording.end.success");
+            assert_eq!(event.outcome(), Outcome::Pass);
+        }
+        let (event, _, input) = events.next().unwrap();
+        assert_eq!((input.row, input.scenario, input.class), (DRAW_RECORDING_BATCH_ROW, api, class));
+        assert_eq!(input.occurrence.command, Unrun::NO_CMD);
+        assert_eq!(input.occurrence.version, 0);
+        assert_eq!(input.provenance, Provenance::Device { offer: input.device_offer, observation: api });
+        assert_eq!(event.branch(), if end_failed { "draw.recording.end.failed" } else { "draw.recording.submit.failed" });
+        assert_eq!(event.outcome(), Outcome::Fail);
+        assert_eq!(events.count(), 0);
         batches.push(batch);
 
         let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
-        recorder.fail_next_draw_recording(api, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        recorder.fail_next_draw_recording(api, error);
         assert_eq!(recorder.submit_wait_with_draw_seal::<allwhy::what_if::Off>(Some(&mut scope)), Err(stop));
+        assert_eq!(recorder.submits, 0);
         assert_eq!(scope.take_sealed().events().count(), 0);
     }
-
-    let mut scope = Scope::seal_fixture();
-    let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
-    assert_eq!(recorder.submit_wait_with_draw_seal::<allwhy::what_if::On>(Some(&mut scope)), Ok(()));
-    assert_eq!(recorder.submits, 1);
-    assert_eq!(scope.take_sealed().events().count(), 0);
     batches
 }
 
-fn end_recording_failure_domain() -> bool {
-    // VkEndCommandBuffer's listed errors all invalidate the recording.
-    let failures = [
-        vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-        vk::Result::ERROR_UNKNOWN, vk::Result::ERROR_VALIDATION_FAILED_EXT,
-        vk::Result::ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR,
-    ];
-    let mut off = rdna::seal::Evaluation::off();
-    failures.into_iter().all(|error| adopt_end_recording_result(&mut off, Err(error)) == Err("vk_end_failed"))
-        && adopt_end_recording_result(&mut off, Ok(())) == Ok(())
-}
-
-fn queue_submit_failure_domain() -> bool {
-    // VkQueueSubmit2's listed errors cover the ordinary stop and device loss.
-    let failures = [
-        vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-        vk::Result::ERROR_UNKNOWN, vk::Result::ERROR_VALIDATION_FAILED_EXT, vk::Result::ERROR_DEVICE_LOST,
-    ];
-    let mut off = rdna::seal::Evaluation::off();
-    failures.into_iter().all(|error| {
-        let lost = error == vk::Result::ERROR_DEVICE_LOST;
-        let mut reported = false;
-        let stop = adopt_queue_submit_result(&mut off, Err(error), |_| { reported = true; true });
-        reported == lost && stop == Err(if lost { crate::gpu::native_frame::submit::name::STOP_DEVICE_LOST } else { "vk_submit_failed" })
-    }) && adopt_queue_submit_result(&mut off, Ok(()), |_| panic!("success reported as device loss")) == Ok(())
+fn vulkan_recording_status_is_batch_scoped() -> bool {
+    // Vulkan Fundamentals, Return Codes: for commands recording into command
+    // buffers, "runtime errors are reported by vkEndCommandBuffer".
+    // Check the ash API types against the two void commands and the batch
+    // reporting points. None of the status APIs receives a command ordinal.
+    let _: Option<unsafe extern "system" fn(vk::CommandBuffer, *const vk::RenderingInfo<'_>)> =
+        None::<vk::PFN_vkCmdBeginRendering>;
+    let _: Option<unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32, u32)> =
+        None::<vk::PFN_vkCmdDraw>;
+    let _: Option<unsafe extern "system" fn(vk::CommandBuffer) -> vk::Result> =
+        None::<vk::PFN_vkEndCommandBuffer>;
+    let _: Option<unsafe extern "system" fn(vk::Queue, u32, *const vk::SubmitInfo2<'_>, vk::Fence) -> vk::Result> =
+        None::<vk::PFN_vkQueueSubmit2>;
+    true
 }
 
 #[test]
-fn fixdrawsc4_recording_failure_domain() {
-    assert!(end_recording_failure_domain());
-    assert!(queue_submit_failure_domain());
+fn fixdrawsc5_vulkan_recording_status_scope() {
+    assert!(vulkan_recording_status_is_batch_scoped());
 }
 
 fn load_writer_plans() -> Vec<rdna::seal::WitnessBatch> {
@@ -717,7 +820,7 @@ fn load_writer_plans() -> Vec<rdna::seal::WitnessBatch> {
 fn fixdrawsc3_resolve_source_domain() -> bool {
     // The sample proof covers every source/destination encoding. Once two
     // distinct views bind, a single source slot has exactly three load forms.
-    if !fixed_resolve_bound_images_are_distinct() {
+    if !resolve_bind_sample_domain() {
         return false;
     }
     let regs = resolve_regs();

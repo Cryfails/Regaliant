@@ -195,9 +195,13 @@ fn hostlife_barrier_other_errors_keep_their_names_and_call_nothing() {
 fn hostlife_barrier_sources_report_to_hostlife() {
     let src = |p: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
     let b = src("src/gpu/native_frame/issue/barrier.rs");
-    let at = b.find("pub fn submit_wait").unwrap();
-    let body = &b[at..at + 2500];
-    assert!(body.contains("submit_stop(e, super::super::hostlife::device_lost)"), "{body}");
-    assert!(body.contains("wait_stop(e, super::super::hostlife::device_lost)"), "{body}");
+    let (_, rest) = b.split_once("fn submit_wait_with_draw_seal").unwrap();
+    let (body, _) = rest.split_once("fn fail_next_draw_recording").unwrap();
+    assert_eq!(body.matches("submitted, super::super::hostlife::device_lost)").count(), 2);
+    assert!(body.contains("wait_stop(e, super::super::hostlife::device_lost)"));
     assert!(!body.contains("ERROR_DEVICE_LOST"), "no path names the loss without reporting it");
+    let draw = src("src/gpu/native_frame/draw.rs");
+    let (_, rest) = draw.split_once("fn queue_submit_result").unwrap();
+    let (predicate, _) = rest.split_once("fn adopt_queue_submit_result").unwrap();
+    assert!(predicate.contains("submit_stop(error, report_lost)"));
 }

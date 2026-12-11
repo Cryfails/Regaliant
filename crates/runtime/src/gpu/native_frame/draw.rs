@@ -9454,10 +9454,15 @@ fn resolve_image_identity<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, source: vk::Image, destination: vk::Image,
 ) -> bool {
     // VkImageCreateInfo::samples specifies the "number of samples per texel".
-    // Native target binding matches it as part of the image family. Decode
-    // requires a multisampled source and a single-sampled destination.
+    // resolve_cb only reaches this after decode_resolve and both native binds.
+    // Decode requires different sample counts. materialize_target matches them
+    // in Family for a held allocation and supplies them to image creation for a
+    // new one. Vulkan Fundamentals, Object Model: an enabled privateData
+    // feature guarantees a handle that is "unique among objects created on
+    // that device". The required Vulkan 1.3 feature is enabled at device creation.
+    // A same-handle input still takes the native refusal.
     if source == destination {
-        rdna::decide!(P, evaluation, "draw.resolve.distinct_images.alias", false)
+        false
     } else {
         rdna::decide!(P, evaluation, "draw.resolve.distinct_images.distinct", true)
     }
@@ -9763,16 +9768,6 @@ fn resolve_load_check<const REPORT: bool>(
     diagnostic
 }
 
-pub(super) const RESOLVE_END_RECORDING_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
-    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.unreached_environment",
-    part: "device recording result", prerequisite: "vkEndCommandBuffer reports failure for the replay recording",
-};
-
-pub(super) const INERT_STAGE_QUEUE_SUBMIT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
-    family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_stage_code_missing_program",
-    part: "device submission result", prerequisite: "vkQueueSubmit2 reports failure for the replay submission",
-};
-
 #[inline]
 fn end_recording_result<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, result: Result<(), vk::Result>,
@@ -9780,7 +9775,7 @@ fn end_recording_result<P: rdna::seal::EvaluationPolicy>(
     // vkCmdBeginRendering returns void. vkEndCommandBuffer reports recording
     // errors with "an unsuccessful return code returned by vkEndCommandBuffer".
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => rdna::decide!(P, evaluation, "draw.recording.end.success", Ok(())),
         Err(error) => {
             crate::error!("native issue: vkEndCommandBuffer: {error}");
             rdna::decide!(P, evaluation, "draw.recording.end.failed", Err("vk_end_failed"))
@@ -9804,7 +9799,7 @@ fn queue_submit_result<P: rdna::seal::EvaluationPolicy>(
     // vkQueueSubmit2 is a "queue submission command, with each batch defined
     // by an element of pSubmits". Its VkResult has batch scope.
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => rdna::decide!(P, evaluation, "draw.recording.submit.success", Ok(())),
         Err(error) => {
             crate::error!("native issue: submit: vkQueueSubmit2: {error}");
             let stop = super::issue::barrier::submit_stop(error, report_lost);

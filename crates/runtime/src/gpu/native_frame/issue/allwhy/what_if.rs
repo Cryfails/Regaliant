@@ -559,19 +559,35 @@ struct Snapshot {
     slot: usize,
 }
 
+pub(in crate::gpu::native_frame) const DRAW_RECORDING_BATCH_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "issue/barrier.rs::VkRecorder::submit_wait_with_draw_seal",
+    check: "draw.recording.batch_result", part: "batch",
+    prerequisite: "result of ending or submitting a replay recorder batch",
+};
+
 impl Scope {
-    pub(in crate::gpu::native_frame) fn draw_recording_failure(
-        &mut self, row: rdna::seal::RowKey<'static>, api: &'static str, recording: u64, offer: u64,
+    pub(in crate::gpu::native_frame) fn draw_batch_result(
+        &mut self, api: &'static str, result: Result<(), ash::vk::Result>, recording: u64, offer: u64,
     ) -> Option<rdna::seal::Evaluation<'_, On>> {
+        use ash::vk::Result as VkResult;
         use rdna::seal::{Evaluation, Input, Occurrence, Provenance};
         let run = self.sealed_run?;
+        // The actual Vulkan result supplies the input class before the sealed
+        // recorder predicate adopts it. The native arms still own every stop.
+        let class = match result {
+            Ok(()) => "VK_SUCCESS",
+            Err(VkResult::ERROR_OUT_OF_HOST_MEMORY) => "VK_ERROR_OUT_OF_HOST_MEMORY",
+            Err(VkResult::ERROR_OUT_OF_DEVICE_MEMORY) => "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            Err(VkResult::ERROR_UNKNOWN) => "VK_ERROR_UNKNOWN",
+            Err(VkResult::ERROR_VALIDATION_FAILED_EXT) => "VK_ERROR_VALIDATION_FAILED",
+            Err(VkResult::ERROR_DEVICE_LOST) => "VK_ERROR_DEVICE_LOST",
+            Err(_) => "unlisted_vk_result",
+        };
         Some(Evaluation::begin(&mut self.sealed, || Input {
-            row,
-            scenario: "failed_replay_recording",
-            class: api,
-            // This identifies a recorder batch. There is no guest command or
-            // shader-program identity in either Vulkan result.
-            occurrence: Occurrence { command: 0, version: recording, generation: 0 },
+            row: DRAW_RECORDING_BATCH_ROW,
+            scenario: api,
+            class,
+            occurrence: Occurrence { command: Unrun::NO_CMD, version: recording, generation: 0 },
             run,
             provenance: Provenance::Device { offer, observation: api },
             device_offer: offer,

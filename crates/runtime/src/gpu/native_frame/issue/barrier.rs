@@ -13,7 +13,7 @@ use rdna::seal::{Evaluation, EvaluationPolicy, On};
 use crate::gpu::vk::test_failure::{Call as VkTestCall, take as vk_test_failure};
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::super::draw::{self, INERT_STAGE_QUEUE_SUBMIT_ROW, RESOLVE_END_RECORDING_ROW};
+use super::super::draw;
 use super::allwhy::what_if::{self, Scope};
 use super::arena::{RangeSet, Written};
 use super::allwhy::writer_log::WriterFence;
@@ -994,6 +994,7 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
     ) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
+        let offer = if W::ENABLED && scope.is_some() { draw_recording_device_offer(c) } else { 0 };
         // The ring's shader writes are visible to the host once this submit's fence is waited for.
         self.ring.to_host(self.cmd);
         if let Some(g) = self.gpu.as_mut() {
@@ -1009,11 +1010,9 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             } else {
                 c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer"))
             };
-            let adopted = if W::ENABLED && ended.is_err()
-                && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
-                    scope.draw_recording_failure(RESOLVE_END_RECORDING_ROW, "vkEndCommandBuffer",
-                        self.recording_epoch, draw_recording_device_offer(c))
-                })
+            let adopted = if W::ENABLED && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
+                scope.draw_batch_result("vkEndCommandBuffer", ended, self.recording_epoch, offer)
+            })
             {
                 draw::adopt_end_recording_result(&mut evaluation, ended)
             } else {
@@ -1059,11 +1058,9 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 None => c.submit_typed(self.cmd, &[], &[], self.fence),
             }
             };
-            let adopted = if W::ENABLED && submitted.is_err()
-                && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
-                    scope.draw_recording_failure(INERT_STAGE_QUEUE_SUBMIT_ROW, "vkQueueSubmit2",
-                        self.recording_epoch, draw_recording_device_offer(c))
-                })
+            let adopted = if W::ENABLED && let Some(mut evaluation) = scope.as_deref_mut().and_then(|scope| {
+                scope.draw_batch_result("vkQueueSubmit2", submitted, self.recording_epoch, offer)
+            })
             {
                 draw::adopt_queue_submit_result(&mut evaluation, submitted, super::super::hostlife::device_lost)
             } else {

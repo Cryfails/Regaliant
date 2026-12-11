@@ -735,14 +735,6 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
     assert!(rig.imgs.color_load_holes(&dst, (0, 1), area).is_empty());
     record(&scope);
 
-    // An image cannot be both multisampled and single-sampled. Present the
-    // same actual allocation to the identity gate, without recording an
-    // invalid Vulkan resolve. It must refuse before either image use.
-    let scope = target_scope(|visit| {
-        assert!(!distinct_resolve_images::<true>(src.image, src.image, Some(visit)));
-    });
-    expect(&scope, AT, "draw.resolve.distinct_images", 0, false);
-    record(&scope);
     for slot in 0..2 {
         let mut no_backing = regs.clone();
         set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);

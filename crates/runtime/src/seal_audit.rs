@@ -187,7 +187,6 @@ fn admit(
     exact: Option<&Input>,
 ) -> Result<(), Missing> {
     let input = event.input;
-    let witness = event.witness;
     if input.scenario != want.scenario {
         return Err(Missing::WrongScenario);
     }
@@ -203,6 +202,10 @@ fn admit(
     {
         return Err(Missing::WrongInputIdentity);
     }
+    admit_binding(event.witness, want)
+}
+
+fn admit_binding(witness: &DecisiveWitness, want: &Entry<'_>) -> Result<(), Missing> {
     if witness.predicate() != want.binding.predicate {
         return Err(Missing::WrongPredicate);
     }
@@ -216,6 +219,20 @@ fn admit(
         return Err(Missing::WrongConsumption);
     }
     Ok(())
+}
+
+/// Validate a captured native input against the same typed classes and
+/// branch binding as the catalogue audit. Its exact capture is separate from
+/// the hypothetical P/V obligations exercised by the unit drivers.
+pub(crate) fn admits_captured(
+    witness: &DecisiveWitness, input: &Input, entries: &[Entry<'_>],
+) -> bool {
+    input.scenario == "captured"
+        && input.provenance.kind() == InputKind::Exact
+        && provenance_valid(input)
+        && entries.iter().any(|want| {
+            input.row == want.row && input.class == want.class && admit_binding(witness, want).is_ok()
+        })
 }
 
 #[derive(Default)]

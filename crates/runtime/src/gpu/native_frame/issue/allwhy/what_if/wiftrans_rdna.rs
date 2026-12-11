@@ -17,6 +17,9 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(crate) fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
     let memory_survey = record_memory_shadow(scope, check);
+    if scope.translation_shadows.record(check) {
+        return;
+    }
     if crate::seal_audit::translation_replay::is_sealed_check(check.site.id)
         && !matches!(check.verdict, Verdict::Residual(_) | Verdict::NotApplicable(_))
     {
@@ -358,8 +361,11 @@ pub(crate) fn pops_protocol(
     for &row in rows.iter() {
         record(scope, at, part, row);
     }
-    if let Some(required) = required {
-        what_if::pops_delivery(required, control, |row| record(scope, at, part, row));
+    if let (Some(required @ 1..), Some(control)) = (required, control) {
+        let reason = rdna::translate::pops::check_delivery(required, control).err();
+        if let Some(reason) = reason {
+            scope.shader_checks.detail(at, part, &[reason.into()]);
+        }
     }
 }
 
@@ -1157,6 +1163,8 @@ mod tests {
             line.contains("outcome=PASSES-FOR-ALL native_predicate=true")
                 && line.contains("USER_SGPR_and_USER_SGPR_MSB_cover_0..63")
         }), "{report}");
+        assert!(report.contains("shader_survey=site.f8a4d4d749ce.1 "), "{report}");
+        assert!(!report.contains("sealed_check=site.c46f020341c4.1 "), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }
 

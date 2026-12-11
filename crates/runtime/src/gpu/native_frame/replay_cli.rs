@@ -387,9 +387,14 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     let mut store_vgprs = <D::WhatIf as WhatIfPolicy>::StoreVgprs::default();
     let loaded = |id, shader, words: &[u32]| D::WhatIf::store_vgpr_input(&mut store_vgprs, id, shader, words);
     let shaders = match (&folders, &shared) {
-        (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open_observing_compute(store, input, loaded)?)),
+        (Some((store, input)), _) => {
+            let mut opened = super::savedstore::SavedStore::open_observing_compute(store, input, loaded)?;
+            if D::WhatIf::ENABLED { opened.enable_translation_receipts(store, None)?; }
+            Some(Arc::new(opened))
+        }
         (None, Some((root, name))) => {
             let mut store = super::savedstore::SavedStore::open_shared_observing_compute(root, name, loaded)?;
+            if D::WhatIf::ENABLED { store.enable_translation_receipts(root, Some(name))?; }
             // `--run-all` only (the arguments refuse it otherwise): a program the strict store lacks is looked up here.
             if let Some(lax) = &a.lax_store {
                 store.set_lax(super::savedstore::LaxStore::open(lax, a.lax_keys.as_deref().unwrap_or(name))?);

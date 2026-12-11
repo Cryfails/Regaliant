@@ -2395,6 +2395,38 @@ impl GraphicsProgram {
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
 
+    fn what_if_bound_graphics(
+        &self, _key: &GraphicsKey, _stage: GfxStage, _shader: vk::ShaderEXT,
+    ) -> Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str> {
+        Err("selected_graphics_artifact_unavailable")
+    }
+
+    fn what_if_bound_compute(
+        &self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>, _shader: vk::ShaderEXT,
+    ) -> Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str> {
+        Err("selected_compute_artifact_unavailable")
+    }
+
+    fn what_if_stopped_compute(
+        &self, _id: &ComputeId, _name: &'static str, _selector: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str>> {
+        None
+    }
+
+    fn what_if_stopped_graphics(
+        &self, _key: &GraphicsKey, _name: &'static str,
+    ) -> Option<[Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str>; 2]> {
+        None
+    }
+
+    fn what_if_form_origin(&self, _program: &GraphicsProgram) -> Option<Arc<super::allwhy::what_if::translation_seal::Adopted>> {
+        None
+    }
+
+    fn what_if_form_refusal(&self, _key: &super::super::forms::FormKey) -> Option<Arc<super::allwhy::what_if::translation_seal::Adopted>> {
+        None
+    }
+
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }

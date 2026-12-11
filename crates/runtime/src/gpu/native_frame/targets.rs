@@ -572,19 +572,37 @@ pub(in crate::gpu) fn pops_delivery(regs: &Regs, required: u32) -> Result<(), &'
     pops_delivery_check::<false>(regs, required).value
 }
 
+pub(super) fn pops_delivery_what_if(
+    regs: &Regs, required: u32,
+    key: &super::issue::seam::GraphicsKey, shader: Option<vk::ShaderEXT>,
+    visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+) -> Result<(), &'static str> {
+    use super::issue::allwhy::what_if::translation_seal;
+    pops_delivery_with(regs, required, |control| {
+        match shader {
+            Some(shader) => translation_seal::delivery(visit.scope, visit.at, key, shader, required, control),
+            None => rdna::translate::pops::check_delivery(required, control),
+        }
+    })
+}
+
+#[inline]
+fn pops_delivery_with(regs: &Regs, required: u32, decide: impl FnOnce(u32) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    if required == 0 {
+        return Ok(());
+    }
+    // An unknown producer word cannot establish delivery of a required input.
+    if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
+        return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
+    }
+    decide(ctx(regs, PA_SC_SHADER_CONTROL))
+}
+
 #[inline]
 pub(super) fn pops_delivery_check<const OBSERVE: bool>(regs: &Regs, required: u32) -> super::draw::ProductionCheck<Result<(), &'static str>> {
-    let result = (|| -> Result<(), &'static str> {
-        if required == 0 {
-            return Ok(());
-        }
-        // An unknown producer word cannot establish delivery of a required input.
-        if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
-            return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
-        }
-        let control = ctx(regs, PA_SC_SHADER_CONTROL);
+    let result = pops_delivery_with(regs, required, |control| {
         rdna::translate::pops::check_delivery(required, control)
-    })();
+    });
     super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pops_delivery_check", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }

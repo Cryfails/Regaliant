@@ -3379,7 +3379,19 @@ pub(super) mod seam_consumer {
         let mut t = make();
         t.ring = 0xA000_0000;
         t.unrun.run_all = true;
-        assert_eq!(t.dispatch(&d, p, &r), Verdict::Done, "{:?}", t.holes.0);
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+        let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+        let mut frame = CollectWithWhatIf::start(&totals, 0);
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+                &mut t.images, &t.store, &mut t.unrun);
+            cx.ring = t.ring;
+            assert_eq!(t.c.dispatch_what_if(&at(), &d, p, &r, &mut cx, &mut allwhy::Evidence::default(),
+                CollectWithWhatIf::what_if(&mut frame)), Verdict::Done, "{:?}", t.holes.0);
+        }
+        let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+        assert!(report.contains("stage=Compute provenance=substitute reason=image_table_empty"), "{report}");
+        assert!(!report.contains("origin=store:"), "{report}");
         assert!(t.images.textures.is_empty());
         assert_eq!(t.c.take_table_census().unwrap().rows().last(), Some(("image_table_extent_refused", 1)));
         let reasons = &t.unrun.taint.cmds[&at().cmd()];
@@ -4145,6 +4157,75 @@ pub(super) mod seam_consumer {
         let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &*store, &mut t.unrun);
         let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
         (v, t)
+    }
+
+    #[test]
+    fn translation_seal_compute_reports_the_consumed_lookup_stop() {
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        struct LookupStop {
+            id: Result<CsProgram, &'static str>,
+        }
+
+        impl ComputeStore for LookupStop {
+            fn compute(&self, _: &ComputeId) -> Result<CsProgram, &'static str> {
+                self.id.clone()
+            }
+
+            fn compute_by_header(&self, _: &ComputeId, _: &DispatchHeader) -> Result<CsProgram, &'static str> {
+                Err(refusal::STORE_HEADER_UNMATCHED)
+            }
+
+            fn compute_for(&self, _: &ComputeId, _: &DispatchSpecs, _: bool) -> Result<CsProgram, &'static str> {
+                Err(refusal::STORE_SPEC_UNMATCHED)
+            }
+        }
+
+        impl ShaderStore for LookupStop {
+            fn graphics(&self, _: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+                unreachable!()
+            }
+        }
+
+        for (lookup, expected) in [
+            (Err(refusal::STORE_MISS), refusal::STORE_MISS),
+            (Err(refusal::STORE_HEADER_AMBIGUOUS), refusal::STORE_HEADER_UNMATCHED),
+            (Err(refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_UNMATCHED),
+            (Ok(program(vec![buffer(0, false)])), refusal::STORE_MISS),
+        ] {
+            let run = |observe: bool| {
+                let mut t = rig(vec![]);
+                t.c = SeamCompute::with_census(Arc::new(Slots::default()), Box::new(FakeGpu(t.gpu.clone())));
+                let store = LookupStop { id: lookup.clone() };
+                let mut cx = Ctx::replay(
+                    Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+                    &mut t.images, &store, &mut t.unrun,
+                );
+                let regs = regs_for(READER_AT, TABLE);
+                let packet = direct_packet([1, 1, 1], 0);
+                let p = hash_of(&READER);
+                let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+                let mut frame = CollectWithWhatIf::start(&totals, 0);
+                let verdict = if observe {
+                    t.c.dispatch_what_if(&at(), &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(),
+                        CollectWithWhatIf::what_if(&mut frame))
+                } else {
+                    t.c.dispatch(&at(), &packet, p, &regs, &mut cx)
+                };
+                let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert!(t.gpu.lock().runs.is_empty());
+                (verdict, report)
+            };
+            let (strict, strict_report) = run(false);
+            let (observed, report) = run(true);
+            assert_eq!(strict, Verdict::Skip(expected));
+            assert_eq!(observed, strict);
+            let stop = format!("stage=Compute refusal={expected}");
+            assert!(report.lines().any(|line| line.starts_with("shader_seal_stop") && line.contains(&stop)),
+                "{report}");
+            assert!(!report.contains("sealed_check="));
+            assert!(!strict_report.contains("shader_seal_stop"));
+        }
     }
 
     #[test]

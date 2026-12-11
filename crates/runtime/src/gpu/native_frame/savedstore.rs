@@ -12,7 +12,9 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
+use super::issue::allwhy::what_if::translation_seal::{Adopted, stored};
+use crate::gpu::native_pass::direct::store::receipts::ReceiptFiles;
+use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -64,6 +66,12 @@ pub struct SavedStore {
     /// The session's second forms of pixel programs (`forms`): made on first use in the background, never stored. A replay waits for
     /// a form it needs, so its pictures are exact.
     forms: super::forms::FormService,
+    translation_receipts: Option<Arc<TranslationReceipts>>,
+}
+
+struct TranslationReceipts {
+    files: ReceiptFiles,
+    forms: super::forms::FormOrigins,
 }
 
 /// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
@@ -282,7 +290,7 @@ impl SavedStore {
         Self {
             store, compute: ComputeIndex::new(), shared: false, refusals: BTreeMap::new(),
             compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None,
-            misses: None, forms: super::forms::FormService::vulkan(true),
+            misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None,
         }
     }
 
@@ -300,7 +308,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c, loaded)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -326,7 +334,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
     }
 
     /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
@@ -435,7 +443,7 @@ impl SavedStore {
         // replay's player registers a headerless program of a saved frame only if the store holds it (`lr::hdrless`). One pass over the
         // compute index, once per boot.
         let _ = LIVE_HEADERLESS.set(compute.from_registers());
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false), translation_receipts: None })
     }
 
     /// The live miss log's counts (None: not a live store).
@@ -531,6 +539,36 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn what_if_stopped_compute(
+        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Result<Arc<Adopted>, &'static str>> {
+        (**self).what_if_stopped_compute(id, name, selector)
+    }
+
+    fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
+        (**self).what_if_stopped_graphics(key, name)
+    }
+
+    fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<Adopted>> {
+        (**self).what_if_form_origin(program)
+    }
+
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<Adopted>> {
+        (**self).what_if_form_refusal(key)
+    }
+
+    fn what_if_bound_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, shader: ash::vk::ShaderEXT,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        (**self).what_if_bound_graphics(key, stage, shader)
+    }
+
+    fn what_if_bound_compute(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: ash::vk::ShaderEXT,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        (**self).what_if_bound_compute(id, lookup, shader)
+    }
+
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         (**self).observe_compute(id, lookup)
     }
@@ -563,6 +601,66 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn what_if_stopped_compute(
+        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Result<Arc<Adopted>, &'static str>> {
+        let named = self.compute_refused.get(&(id.cs.get(), id.spec.wave64)) == Some(&name);
+        (named || name == super::compute::refusal::STORE_MISS).then(|| {
+            let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
+            let selector = selector().ok_or(stored::SPECIALIZATION_UNPROVED)?;
+            files.read_compute_stop(id, selector, named.then_some(name))
+        })
+    }
+
+    fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
+        use rdna::translate::Stage;
+        let files = &self.translation_receipts.as_ref()?.files;
+        let selected = self.select_graphics(key, |shared| match shared {
+            Some(shared) => self.store.what_if_stopped_key(shared, key, name),
+            None => files.flat_graphics_id(key),
+        }).ok()?;
+        let read = |stage, program| {
+            files.read_graphics_stop(selected, stage, program, self.shared.then_some(name))
+        };
+        Some([
+            read(Stage::Vertex, key.vertex),
+            key.pixel.map_or(Err(stored::ABSENT), |program| read(Stage::Fragment, program)),
+        ])
+    }
+
+    fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<Adopted>> {
+        self.translation_receipts.as_ref()?.forms.ready(program)
+    }
+
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<Adopted>> {
+        self.translation_receipts.as_ref()?.forms.refused(key)
+    }
+
+    fn what_if_bound_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, shader: ash::vk::ShaderEXT,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        let (id, program, spec, module) =
+            self.select_graphics(key, |shared| self.store.what_if_bound_stage(shared, key, stage, shader))?;
+        let expected = match stage {
+            GfxStage::Vertex => rdna::translate::Stage::Vertex,
+            GfxStage::Pixel => rdna::translate::Stage::Fragment,
+        };
+        if spec.stage != expected {
+            return Err("selected_graphics_specialization_invalid");
+        }
+        let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
+        files.read(id, program, expected, module, &spec.to_words())
+    }
+
+    fn what_if_bound_compute(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: ash::vk::ShaderEXT,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        let facts = self.compute.bound_facts(id, lookup, shader)
+            .ok_or("selected_compute_artifact_unavailable")?;
+        let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
+        files.read(facts.program_id, id.cs.get(), rdna::translate::Stage::Compute, facts.spirv_hash, &facts.spec)
+    }
+
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         use super::compute::ComputeLookup;
         match lookup {
@@ -602,6 +700,18 @@ impl ShaderStore for SavedStore {
 }
 
 impl SavedStore {
+    pub(super) fn enable_translation_receipts(&mut self, root: &Path, shared_name: Option<&str>) -> Result<(), String> {
+        let origins = Arc::new(TranslationReceipts {
+            files: ReceiptFiles::open(crate::gpu::vk::ctx(), root, shared_name)?,
+            forms: super::forms::FormOrigins::default(),
+        });
+        self.translation_receipts = Some(Arc::clone(&origins));
+        self.forms = super::forms::FormService::with_builder(
+            Arc::new(move |key, src, base| origins.forms.build(key, src, base)), true,
+        );
+        Ok(())
+    }
+
     /// The store reloaded: every recording thread's cached answer is dropped (`pipecache::PipeMap::bump`).
     pub fn bump_generation(&self) {
         self.found.bump();
@@ -609,25 +719,32 @@ impl SavedStore {
 
     /// The answer for `key` from the loaded store (the lookup the thread caches and the map sit in front of).
     fn graphics_from_store(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let entry = match (self.shared, key.key) {
+        let entry = self.select_graphics(key, |shared| match shared {
+            Some(shared) => self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot),
+            None => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
+        });
+        let made = entry.and_then(program_of).map(Arc::new);
+        if let (Err(name), Some(log)) = (&made, &self.misses) {
+            log.graphics(key, name);
+        }
+        made
+    }
+
+    fn select_graphics<T>(&self, key: &GraphicsKey, lookup: impl Fn(Option<u64>) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        match (self.shared, key.key) {
             (true, Some(shared)) => {
-                let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
+                let plain = lookup(Some(shared));
                 // The whole-game set holds formatted buffers converted by the card's own units (`FORMAT_NATIVE`): its key is asked when the plain one has no entry.
                 match (&plain, key.rt) {
-                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => self.store.graphics_by_key(rt, key.vertex, key.pixel, key.instance_slot),
+                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => lookup(Some(rt)),
                     (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),
                     _ => plain,
                 }
             }
             // The shared store is only asked by key: a draw without one has none to give.
             (true, None) => Err("store_miss"),
-            (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
-        };
-        let made = entry.and_then(program_of).map(Arc::new);
-        if let (Err(name), Some(log)) = (&made, &self.misses) {
-            log.graphics(key, name);
+            (false, _) => lookup(None),
         }
-        made
     }
 }
 

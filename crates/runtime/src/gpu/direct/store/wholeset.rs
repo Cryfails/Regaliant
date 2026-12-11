@@ -872,6 +872,7 @@ pub(crate) fn file_ps_words(
 pub(super) fn build_program(
     device: &crate::gpu::native_frame::stagedecode::DeviceFacts, push_fits: super::fromsave::PushFits, vs: &Entry, form: Option<u8>,
     vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
+    receipts: Option<&mut super::receipts::GraphicsBatch>,
 ) -> Result<(super::Program, Option<&'static str>), &'static str> {
     use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
     use super::super::bindings::ResourceWriteBits;
@@ -904,7 +905,7 @@ pub(super) fn build_program(
         bindings: Vec::new(), store_ids: NativeTags::from([NativeTag::Unformed(Unformed::GameFile)]),
     };
     let mut canon = super::tool::canonical_program(program).map_err(super::tool::canonical_refusal)?;
-    let named = relayout(&mut canon, push_fits)?;
+    let named = relayout_with(&mut canon, push_fits, receipts)?;
     Ok((canon, named))
 }
 
@@ -934,20 +935,35 @@ pub(super) fn z_format_admits(format: u8, compr: bool, en: u32) -> bool {
 /// "translator_warning"), so the program is not run; the key still has its layout (the fixed one), and the build stores the
 /// refusal under it for the draw to name. A translation that does not finish is the `Err` with the translator's own words
 /// (`translate_failed:<error without its numbers>`).
+#[cfg(test)]
 pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<Option<&'static str>, &'static str> {
+    relayout_with(canon, push_fits, None)
+}
+
+pub(super) fn relayout_with(
+    canon: &mut super::Program, push_fits: super::fromsave::PushFits, mut receipts: Option<&mut super::receipts::GraphicsBatch>,
+) -> Result<Option<&'static str>, &'static str> {
     use super::super::bindings::ResourceWriteBits;
     use super::StageRecord;
     canon.vs.original_modules.clear();
     if let Some(ps) = &mut canon.ps {
         ps.original_modules.clear();
     }
-    let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
-        crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
-            .map_err(|e| rdna::translate::pops::refusal(&e)
-                .unwrap_or_else(|| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e)))))
+    let mut translate = |stage: &StageRecord, index| -> Result<crate::gpu::shaders::Translated, &'static str> {
+        let spec = stage.key_spec().map_err(|_| "spec_not_canonical")?;
+        let lowered = if let Some(receipts) = receipts.as_deref_mut() {
+            use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::stored;
+            stored::translate(&stage.code, stage.code_hash, spec, &mut receipts[index])
+        } else {
+            crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, spec)
+        };
+        lowered.map_err(|e| rdna::translate::pops::refusal(&e)
+            .unwrap_or_else(|| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e)))))
     };
     let span = super::timer::begin();
-    let translated = translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?)));
+    let translated = translate(&canon.vs, 0).and_then(|vt| {
+        Ok((vt, canon.ps.as_ref().map(|ps| translate(ps, 1)).transpose()?))
+    });
     span.end(super::timer::Phase::GfxTranslate);
     let (vt, pt) = match translated {
         Ok(both) => both,

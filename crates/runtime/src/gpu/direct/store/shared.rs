@@ -233,6 +233,34 @@ impl SharedRoot {
         child(&self.dir, Path::new("refused").join(format!("{}.txt", hex(k))))
     }
 
+    pub(super) fn refusal_receipt_path(&self, file: &str) -> Result<PathBuf, String> {
+        child(&self.dir, Path::new("refused").join(file))
+    }
+
+    /// Refusal receipts are add-only like refusal names. A second store build
+    /// cannot replace or re-attest a receipt from an earlier one.
+    pub(super) fn publish_refusal_receipt(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        // MoveFileExW needs a verbatim absolute path past MAX_PATH. The
+        // receipt's specialization suffix can make a normal store path that long.
+        let relative = path.strip_prefix(&self.dir).map_err(|error| error.to_string())?;
+        let dir = fs::canonicalize(&self.dir).map_err(|error| error.to_string())?;
+        let path = dir.join(relative);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = child(&dir, Path::new("tmp").join(format!("receipt-{}-{seq}", std::process::id())))?;
+        fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+        match move_new(&temp, &path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                match read_limited(&path, bytes.len()) {
+                    Ok(existing) if existing == bytes => Ok(()),
+                    Ok(_) => Err("lowering_receipt_conflict".into()),
+                    Err(_) => Err(error.to_string()),
+                }
+            }
+        }
+    }
+
     /// A new folder in `tmp/` an entry is written into, then handed to `publish_entry`.
     pub(super) fn new_stage(&self, k: u64) -> Result<PathBuf, String> {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -289,8 +317,12 @@ impl SharedRoot {
 
     /// Stored entries and refusals, for the report.
     pub(super) fn counts(&self) -> (usize, usize) {
-        let count = |sub: &str| child(&self.dir, sub).ok().and_then(|dir| fs::read_dir(dir).ok()).map_or(0, |d| d.count());
-        (count("entries"), count("refused"))
+        let directory = |sub: &str| child(&self.dir, sub).ok().and_then(|dir| fs::read_dir(dir).ok());
+        let entries = directory("entries").map_or(0, |items| items.count());
+        let refusals = directory("refused").map_or(0, |items| {
+            items.flatten().filter(|item| item.path().extension().is_some_and(|ext| ext == "txt")).count()
+        });
+        (entries, refusals)
     }
 
     /// The names left in `tmp/`.
@@ -745,7 +777,7 @@ mod tests {
         program.vs.write_bits = Some(Vec::new());
         program.store_ids = [super::super::NativeTag::Unformed(super::super::super::store_id::Unformed::SavedFrame)].into();
         atomic_write(&dir.join("record.a7p"), &program.encode().unwrap()).unwrap();
-        let source = Sources { vs: vec![0x0723_0203, 1, 2, spirv], fs: None, translate_us: 0, recipes: Recipes { vs: rows(), fs: None }, ps_facts: None };
+        let source = Sources { vs: vec![0x0723_0203, 1, 2, spirv], fs: None, translate_us: 0, recipes: Recipes { vs: rows(), fs: None }, ps_facts: None, receipts: [None, None] };
         folder.write_pair(k, Headers { vs: head(), fs: None }, Binaries { vs: vec![blob; 8], fs: None, recipes: Recipes { vs: rows(), fs: None } }).unwrap();
         folder.publish_modules(k, &program, Modules { vs_hash: 5, fs: None }, &source).unwrap();
         dir

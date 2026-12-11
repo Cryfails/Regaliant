@@ -27,6 +27,7 @@ mod native;
 pub(crate) mod census;
 mod floatcensus;
 mod lanescensus;
+pub(in crate::gpu) mod receipts;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod shared;
@@ -75,7 +76,7 @@ pub(super) fn checksum(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-pub(super) fn words_hash(words: &[u32]) -> u64 {
+pub(in crate::gpu) fn words_hash(words: &[u32]) -> u64 {
     let mut hash = Fnv::new();
     for &word in words {
         hash.u32(word);

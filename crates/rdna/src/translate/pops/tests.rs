@@ -516,6 +516,16 @@ fn pops_replay_checks_message_and_stage_without_a_complete_region() {
             assert_eq!(prepare(&code, &scene).err().as_deref() == Some(BAD_MESSAGE.refusal), rejected);
         }
     }
+    let scene = spec(0, 0, 0, false);
+    for (name, immediate, branch) in [
+        ("s_sendmsg", 6, "pops.message.pass"),
+        ("s_sendmsg", 7, "pops.message.pass"),
+        ("s_sendmsg", 0x17, "pops.message.fail"),
+        ("s_sendmsghalt", 7, "pops.message.fail"),
+    ] {
+        let (_, reached) = sealed_prepare(&[sopp(name, immediate), END], &scene);
+        assert!(reached.contains(&branch));
+    }
     let fixture = fixture(1, 10, true, false, &[]);
     let code = crate::decode_native_program(&fixture.words).unwrap();
     let mut scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
@@ -526,6 +536,8 @@ fn pops_replay_checks_message_and_stage_without_a_complete_region() {
         instruction_checks(&code, fragment, |row| rows.push(row));
         assert!(rows.iter().any(|row| row.site == OUTSIDE_PIXEL && row.verdict == Verdict::Exact(fragment)));
         assert_eq!(prepare(&code, &scene).err().as_deref() == Some(EXITING_OUTSIDE_PIXEL), !fragment);
+        let (_, reached) = sealed_prepare(&fixture.words, &scene);
+        assert!(reached.contains(&if fragment { "pops.exit_operand.pass" } else { "pops.exit_operand.fail" }));
     }
 }
 
@@ -541,43 +553,47 @@ fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
     };
     let control = visits(&fixture.words, &scene);
     assert!(reason(&fixture.words, &scene).is_none());
-    let check = |words: &[u32], scene: &Spec, site: &Site| {
+    let (_, branches) = sealed_prepare(&fixture.words, &scene);
+    let check = |words: &[u32], scene: &Spec, site: &Site, pass: &str, fail: &str| {
         assert!(control.iter().any(|row| row.site == site && row.verdict == Verdict::Exact(true)), "{site:?}");
+        assert!(branches.contains(&pass), "{branches:?}");
         assert_eq!(reason(words, scene), Some(site.refusal));
         let rows = visits(words, scene);
         assert!(rows.iter().any(|row| row.site == site && row.verdict == Verdict::Exact(false)), "{rows:?}");
+        let (_, reached) = sealed_prepare(words, scene);
+        assert!(reached.contains(&fail), "expected {fail} in {reached:?}");
     };
 
     let mut no_wait = fixture.words.clone();
     no_wait[fixture.compare] = sopc("s_cmp_lt_i32", 11, 13);
-    check(&no_wait, &scene, WAIT_SHAPE);
+    check(&no_wait, &scene, WAIT_SHAPE, "pops.wait_shape.pass", "pops.wait_shape.fail");
     let mut no_release = fixture.words.clone();
     no_release[fixture.release] = sopp("s_nop", 0);
-    check(&no_release, &scene, NO_RELEASE);
+    check(&no_release, &scene, NO_RELEASE, "pops.release_present.pass", "pops.release_present.fail");
     let mut extra_release = fixture.words.clone();
     extra_release[fixture.release + 1] = sopp("s_sendmsg", 7);
-    check(&extra_release, &scene, RELEASE_SHAPE);
+    check(&extra_release, &scene, RELEASE_SHAPE, "pops.release_shape.pass", "pops.release_shape.fail");
     let mut indirect = fixture.words.clone();
     indirect[0] = sopp("s_branch", 0);
     branch_to(&mut indirect, 0, fixture.body);
-    check(&indirect, &scene, FORWARD_FLOW);
+    check(&indirect, &scene, FORWARD_FLOW, "pops.forward_edge.pass", "pops.forward_edge.fail");
     let mut live = fixture.words.clone();
     live[0] = sop1("s_mov_b32", 1, 128);
-    check(&live, &scene, INITIALIZED_WAVE);
+    check(&live, &scene, INITIALIZED_WAVE, "pops.initialized_wave.pass", "pops.initialized_wave.fail");
     let mut stray = fixture.words.clone();
     stray[fixture.body] = sop1("s_mov_b32", 28, 239);
-    check(&stray, &scene, STRAY_POP);
+    check(&stray, &scene, STRAY_POP, "pops.stray_instruction.pass", "pops.stray_instruction.fail");
 
     let mut mode = scene.clone();
     mode.pops_interlock = false;
-    check(&fixture.words, &mode, NO_INTERLOCK);
+    check(&fixture.words, &mode, NO_INTERLOCK, "pops.interlock_offer.pass", "pops.interlock_offer.fail");
     mode = scene.clone();
     mode.force_dispatcher = true;
-    check(&fixture.words, &mode, DIRECT_FLOW);
+    check(&fixture.words, &mode, DIRECT_FLOW, "pops.direct_flow.pass", "pops.direct_flow.fail");
     // Disable the wave's source proof but keep the packet and wait intact.
     mode = scene.clone();
     mode.cs_rsrc2 = 0;
-    check(&fixture.words, &mode, NO_WAVE_SLOT);
+    check(&fixture.words, &mode, NO_WAVE_SLOT, "pops.wave_slot_present.pass", "pops.wave_slot_present.fail");
 
     for imm in [0, 1, 0x101, u16::MAX] {
         let mut combined = fixture.words.clone();
@@ -587,7 +603,7 @@ fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
             assert!(reason(&combined, &scene).is_none());
             assert!(visits(&combined, &scene).iter().any(|row| row.site == RELEASE_IMMEDIATE && row.verdict == Verdict::Exact(true)));
         } else {
-            check(&combined, &scene, RELEASE_IMMEDIATE);
+            check(&combined, &scene, RELEASE_IMMEDIATE, "pops.release_immediate.pass", "pops.release_immediate.fail");
         }
     }
 }
@@ -596,49 +612,49 @@ fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
 fn pops_shared_predicates_have_native_witnesses() {
     let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
     let valid = fixture(1, 10, false, false, &[sop1("s_mov_b32", 29, 132)]);
-    let mut audit = super::super::what_if::pops_checks::DecisionAudit::default();
-    let mut evaluate = |words: &[u32], scene: &Spec, expected: Option<&str>| {
-        let code = crate::decode_native_program(words).unwrap();
-        assert_eq!(prepare(&code, scene).err().as_deref(), expected, "{words:x?}");
-        let _ = observe_prepare(&code, scene, |row| audit.visit(row));
+    let evaluate = |words: &[u32], scene: &Spec, expected: Option<&str>, branches: &[&str]| {
+        let (result, actual) = sealed_prepare(words, scene);
+        assert_eq!(result.err().as_deref(), expected, "{words:x?}");
+        for branch in branches {
+            assert!(actual.contains(branch), "expected {branch} in {actual:?}");
+        }
     };
     let before = native(&valid.words, &scene, true).unwrap().spirv;
-    evaluate(&valid.words, &scene, None);
+    evaluate(&valid.words, &scene, None, &["pops.protocol_stage.pass", "pops.protocol.pass", "pops.protocol_start.pass", "pops.boundary_edges.pass", "pops.end_phase.pass", "pops.next_edge.pass"]);
     assert_eq!(native(&valid.words, &scene, true).unwrap().spirv, before);
     let mut valid_join = valid.words.clone();
     // Both edges reach END with the interlock closed. EXECZ leaves the
     // removed poll's SCC scratch out of the branch condition.
     valid_join[valid.release + 1] = sopp("s_cbranch_execz", 0);
-    evaluate(&valid_join, &scene, None);
+    evaluate(&valid_join, &scene, None, &["pops.join_phase.pass"]);
 
-    evaluate(&valid.words, &Spec { user_base: 105, ..scene.clone() }, Some(INPUT_UNAVAILABLE));
     let packer = [sopk("s_setreg_b32", 10, 25 | (2 << 11)), END];
-    evaluate(&packer, &Spec { stage: Stage::Vertex, ..scene.clone() }, Some(COLLISION_STATE));
-    evaluate(&packer, &scene, Some(COLLISION_STATE));
+    evaluate(&packer, &Spec { stage: Stage::Vertex, ..scene.clone() }, Some(COLLISION_STATE), &["pops.protocol_stage.fail"]);
+    evaluate(&packer, &scene, Some(COLLISION_STATE), &["pops.protocol.fail"]);
     let mut no_guard = valid.words.clone();
     no_guard[valid.start] = sopp("s_nop", 0);
-    evaluate(&no_guard, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&no_guard, &scene, Some(WAIT_SEQUENCE), &["pops.protocol_start.fail"]);
 
     let indirect = sop1("s_setpc_b64", 0, 20);
 
 
     let mut bad_successor = valid.words.clone();
     bad_successor[0] = indirect;
-    evaluate(&bad_successor, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&bad_successor, &scene, Some(WAIT_SEQUENCE), &["pops.boundary_edges.fail"]);
 
     let mut trap = valid.words.clone();
     trap[valid.body] = sopp("s_trap", 0);
-    evaluate(&trap, &scene, None);
-    evaluate(&trap, &Spec { cs_rsrc2: scene.cs_rsrc2 | super::super::RSRC2_TRAP_PRESENT, ..scene.clone() }, Some(WAIT_SEQUENCE));
+    evaluate(&trap, &scene, None, &["pops.early_termination.pass"]);
+    evaluate(&trap, &Spec { cs_rsrc2: scene.cs_rsrc2 | super::super::RSRC2_TRAP_PRESENT, ..scene.clone() }, Some(WAIT_SEQUENCE), &["pops.early_termination.fail"]);
     let pending = fixture(1, 10, false, false, &[0xe070_2000, 0x8000_0100]);
-    evaluate(&pending.words, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&pending.words, &scene, Some(WAIT_SEQUENCE), &["pops.release_phase.fail"]);
     let cross_lane = fixture(1, 10, false, false, &[0xd760_0004, 0x0001_3f11]);
-    evaluate(&cross_lane.words, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&cross_lane.words, &scene, Some(WAIT_SEQUENCE), &["pops.no_cross_lane.fail"]);
 
     let mut premature_end = vec![sopp("s_cbranch_scc1", 1), END];
     premature_end.extend_from_slice(&valid.words);
-    evaluate(&premature_end, &scene, Some(WAIT_SEQUENCE));
-    evaluate(&valid.words[..valid.words.len() - 1], &scene, Some(WAIT_SEQUENCE));
+    evaluate(&premature_end, &scene, Some(WAIT_SEQUENCE), &["pops.end_phase.fail"]);
+    evaluate(&valid.words[..valid.words.len() - 1], &scene, Some(WAIT_SEQUENCE), &["pops.next_edge.fail"]);
     // Keep the prefix so fallthrough enters the poll by normal flow.
     // A branch inserted in place of the prefix creates an edge into the
     // removed poll and fails FORWARD_FLOW before the join is checked.
@@ -647,85 +663,110 @@ fn pops_shared_predicates_have_native_witnesses() {
     let mut conflicting_join = vec![sopp("s_cbranch_scc1", 0)];
     conflicting_join.extend_from_slice(&valid.words);
     branch_to(&mut conflicting_join, 0, valid.release + 1);
-    evaluate(&conflicting_join, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&conflicting_join, &scene, Some(WAIT_SEQUENCE), &["pops.join_phase.fail"]);
+}
 
-    for enables in 0..4 {
-        let control = enables << 2;
-        assert_eq!(check_delivery(WAVE_DELIVERY, control).is_ok(), enables & 1 != 0);
-        observe_delivery(WAVE_DELIVERY, Some(control), |row| audit.visit(row));
+fn varied_input(check: &'static str, class: &'static str) -> crate::seal::Input {
+    use crate::seal::{Input, Occurrence, Provenance, RowKey, Run};
+
+    Input {
+        row: RowKey { family: "wiftrans", owner: "pops fixture", check, part: "0", prerequisite: "native POPS inputs" },
+        scenario: "pixel",
+        class,
+        occurrence: Occurrence { command: 0, version: 0, generation: 0 },
+        run: Run::Fixture,
+        provenance: Provenance::Varied { domain: "native pixel register domain", representative: class, preserved: "the shader's other operands" },
+        device_offer: 0,
+        specialization: "pixel POPS",
     }
-    audit.require_both(&[
-        DELIVERY, INPUT_RANGE, NON_FRAGMENT, NO_PROTOCOL, NO_START, SUCCESSORS, END_PHASE, NEXT_EDGE, JOIN_PHASE,
-    ]);
+}
+
+fn sealed_prepare(words: &[u32], scene: &Spec) -> (Result<u32, String>, Vec<&'static str>) {
+    use crate::seal::{On, WitnessBatch};
+    let code = crate::decode_native_program(words).unwrap();
+    let mut batch = WitnessBatch::default();
+    let result = {
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied_input("pops.prepare", "decoded-shader"));
+        delivery_mask_evaluated(&mut evaluation, &code, scene)
+    };
+    assert_eq!(result, delivery_mask(&code, scene));
+    (result, batch.events().map(|(event, _, _)| event.branch()).collect())
 }
 
 #[test]
-fn pops_collision_slot_range_records_the_decisive_native_branches() {
-    use super::super::what_if::pops_checks::DecisionAudit;
+fn pops_collision_slot_range_is_one_sided() {
+    use crate::seal::{On, Outcome, WitnessBatch};
 
-    let code = crate::decode_native_program(&[END]).unwrap();
-    let mut audit = DecisionAudit::default();
+    let ordinary = crate::decode_native_program(&[END]).unwrap();
+    let ordered = crate::decode_native_program(&[COMBINED_END]).unwrap();
     for wave64 in [false, true] {
-        for loads in [0, RSRC2_LOAD_COLLISION_WAVEID, RSRC2_LOAD_INTRAWAVE_COLLISION,
-            RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION] {
-            // With one slot the boundary is base + count + 1; with two it
-            // is base + count + 2. The entire Spec domain either lies below
-            // both boundaries, crosses one, or crosses both. With neither
-            // enable, this ordinary program does not reach the range check.
-            for sum in [0, OP_VCC_LO - 3, OP_VCC_LO - 2, OP_VCC_LO - 1, OP_VCC_LO, u16::MAX] {
-                for base in [0, sum / 2, sum] {
-                    let spec = Spec { wave64, ..spec(sum - base, base, loads, true) };
-                    let fits = match loads.count_ones() {
-                        0 => true,
-                        n => u32::from(sum) + n < u32::from(OP_VCC_LO),
-                    };
-                    assert_eq!(prepare(&code, &spec).err().as_deref(), (!fits).then_some(INPUT_UNAVAILABLE));
-                    let mut reached = 0;
-                    assert_eq!(observe_prepare(&code, &spec, |row| {
-                        if row.site == INPUT_RANGE && let Verdict::Native(check) = row.verdict {
-                            assert_eq!(check.branch_id(), Some(INPUT_RANGE.id));
-                            assert_eq!(check.passed(), fits);
-                            reached += 1;
-                            audit.visit(row);
-                        }
-                    }), fits.then_some(0));
-                    assert_eq!(reached, usize::from(loads != 0));
+        for count in 0..64 {
+            for loads in [0, RSRC2_LOAD_COLLISION_WAVEID, RSRC2_LOAD_INTRAWAVE_COLLISION,
+                RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION] {
+                let scene = Spec { wave64, ..spec(count.min(32), 0, loads, true) };
+                let (wave, quad) = ps_collision_sgprs(&scene);
+                assert!(wave.into_iter().chain(quad).all(|slot| slot <= 34));
+                for (code, reaches) in [(&ordinary, loads != 0), (&ordered, true)] {
+                    let mut batch = WitnessBatch::default();
+                    {
+                        let mut evaluation = Evaluation::<On>::begin(&mut batch, || {
+                            varied_input("site.c46f020341c4.1", "packed-collision-inputs")
+                        });
+                        assert_eq!(delivery_mask_evaluated(&mut evaluation, code, &scene), delivery_mask(code, &scene));
+                    }
+                    assert_eq!(batch.events().filter(|(event, _, _)| event.predicate() == "pops.collision_range").map(|(event, _, _)| (event.branch(), event.outcome())).collect::<Vec<_>>(),
+                        if reaches { vec![("pops.collision_range.pass", Outcome::Pass)] } else { vec![] });
                 }
             }
         }
     }
-    audit.require_both(&[INPUT_RANGE]);
+}
+
+#[test]
+fn pops_delivery_consumes_the_native_pass_and_fail_arms() {
+    use crate::seal::{On, Outcome, WitnessBatch};
+
+    for enables in 0..4u32 {
+        for other_bits in [0, u32::MAX & !(3 << 2)] {
+            let control = enables << 2 | other_bits;
+            let (class, branch, outcome, expected) = if control & WAVE_DELIVERY != 0 {
+                ("enabled", "pops.delivery.pass", Outcome::Pass, Ok(()))
+            } else {
+                ("disabled", "pops.delivery.fail", Outcome::Fail, Err(INPUT_UNAVAILABLE))
+            };
+            let mut batch = WitnessBatch::default();
+            {
+                let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied_input(DELIVERY.id, class));
+                assert_eq!(check_delivery_evaluated(&mut evaluation, WAVE_DELIVERY, control), expected);
+            }
+            assert_eq!(check_delivery(WAVE_DELIVERY, control), expected);
+            assert_eq!(batch.events().map(|(event, _, _)| (event.branch(), event.outcome())).collect::<Vec<_>>(), [(branch, outcome)]);
+        }
+    }
+    assert_eq!(check_delivery(0, 0), Ok(()));
 }
 
 #[test]
 fn pops_one_sided_protocol_domain_has_native_witnesses() {
     let loads = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
-    let check = |words: &[u32], spec: &Spec, expected: &[&Site]| {
-        let code = crate::decode_native_program(words).unwrap();
+    let check = |words: &[u32], spec: &Spec, expected: &[&str]| {
         let required = if expected.len() == 1 { 0 } else { WAVE_DELIVERY };
-        assert_eq!(delivery_mask(&code, spec), Ok(required));
-        let mut reached = Vec::new();
-        assert_eq!(observe_prepare(&code, spec, |row| {
-            if expected.contains(&row.site) {
-                let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
-                assert!(native.passed() && native.uniform_domain() && native.program_structure().is_some());
-                reached.push(row.site);
-            }
-        }), Some(required));
-        assert!(expected.iter().all(|site| reached.contains(site)), "{reached:?}");
+        let (result, reached) = sealed_prepare(words, spec);
+        assert_eq!(result, Ok(required));
+        assert!(expected.iter().all(|branch| reached.contains(branch)), "{reached:?}");
     };
 
     // The only entry into the body is the removed poll. Cover both overlap
     // guard shapes, both releases, and a straight path versus a phase-equal join.
     for wave64 in [false, true] {
         let scene = Spec { wave64, ..spec(0, 0, loads, true) };
-        check(&[sop1("s_mov_b32", 20, 130), END], &scene, &[VALID_USE]);
+        check(&[sop1("s_mov_b32", 20, 130), END], &scene, &["pops.valid_use.pass"]);
         for combined in [false, true] {
             for inverted in [false, true] {
                 let body = [sop1("s_mov_b32", 29, 132), sopp("s_cbranch_execz", 1), sopp("s_nop", 0)];
                 for body in [&body[..1], &body[..]] {
                     let f = fixture(1, 10, combined, inverted, body);
-                    check(&f.words, &scene, &[VALID_USE, START_PHASE, COMPLETED]);
+                    check(&f.words, &scene, &["pops.valid_use.pass", "pops.start_phase.pass", "pops.completed.pass"]);
                 }
             }
         }
@@ -735,6 +776,7 @@ fn pops_one_sided_protocol_domain_has_native_witnesses() {
 #[test]
 fn pops_interlock_marking_witnesses_every_boundary_state() {
     use super::super::what_if::pops_checks::{self, INTERLOCK_COMPLETE, INTERLOCK_ORDER};
+    use crate::seal::{On, Outcome, WitnessBatch};
     use rspirv::binary::Assemble;
 
     // Vulkan Fragment Operations: the two operations "define a section of a
@@ -752,7 +794,6 @@ fn pops_interlock_marking_witnesses_every_boundary_state() {
         (&[b, e, b], &[true, true, false], None),
         (&[b, e, e], &[true, true, false], None),
     ];
-    let mut audit = wave_checks::witnesses::Audit::default();
     for &(ops, order, complete) in sequences {
         let mut builder = rspirv::dr::Builder::new();
         let void = builder.type_void();
@@ -771,23 +812,23 @@ fn pops_interlock_marking_witnesses_every_boundary_state() {
         let mut native = builder.module();
         let mut replay = native.clone();
         let before = mark_ordered_accesses(&mut native, &mut Observer::<false, _>(|_| {}));
-        let mut visits = Vec::new();
-        let observed = mark_ordered_accesses(&mut replay, &mut Observer::<true, _>(|row| visits.push(row)));
+        let mut batch = WitnessBatch::default();
+        let observed = {
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || varied_input("pops.interlock", "emitted-module"));
+            mark_ordered_evaluated(&mut evaluation, &mut replay, &mut Observer::<false, _>(|_| {}))
+        };
         assert_eq!(observed, before);
         assert_eq!(observed.is_ok(), complete == Some(true));
         assert_eq!(native.assemble(), replay.assemble());
-        let results = |site| visits.iter().filter_map(move |row| {
-            if row.site != site { return None; }
-            let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
-            Some(native.passed())
+        let results = |predicate, pass_branch, fail_branch| batch.events().filter_map(move |(event, _, _)| {
+            if event.predicate() != predicate { return None; }
+            let pass = event.outcome() == Outcome::Pass;
+            assert_eq!(event.branch(), if pass { pass_branch } else { fail_branch });
+            Some(pass)
         }).collect::<Vec<_>>();
-        assert_eq!(results(INTERLOCK_ORDER), order);
-        assert_eq!(results(INTERLOCK_COMPLETE), complete.into_iter().collect::<Vec<_>>());
-        for row in visits {
-            audit.visit(row);
-        }
+        assert_eq!(results("pops.interlock_order", "pops.interlock_order.pass", "pops.interlock_order.fail"), order);
+        assert_eq!(results("pops.interlock_complete", "pops.interlock_complete.pass", "pops.interlock_complete.fail"), complete.into_iter().collect::<Vec<_>>());
     }
-    audit.require_both(&[INTERLOCK_ORDER, INTERLOCK_COMPLETE]);
 
     // The emitter itself reaches both guards using an admitted ordered buffer
     // store, whose memory flag is applied in the same pass as before.
@@ -821,8 +862,8 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
     };
     let native = |rows: &[Visit], site| {
         rows.iter().find_map(|row| {
-            if row.site == site && let Verdict::Native(predicate) = row.verdict {
-                Some(predicate)
+            if row.site == site && let Verdict::Exact(pass) = row.verdict {
+                Some(pass)
             } else {
                 None
             }
@@ -838,15 +879,7 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
                 for loads in [0, WAVE, QUAD, WAVE | QUAD] {
                     let scene = Spec { wave64, stage, ..spec(count.min(32), 0, loads, true) };
                     let rows = visits(&[COMBINED_END], &scene);
-                    let fit = native(&rows, INPUT_RANGE);
-                    assert!(fit.uniform_domain() && fit.passed());
-                    assert_eq!(fit.branch_id(), Some(INPUT_RANGE.id));
-                    assert!(rows.iter().any(|row| row.site == INPUT_RANGE && matches!(
-                        row.verdict, Verdict::Projected(Projection {
-                            encodings: 64, applicable_bits: u64::MAX, pass_bits: u64::MAX, ..
-                        })
-                    )));
-                    assert_eq!(native(&rows, NON_FRAGMENT).passed(), stage == Stage::Fragment);
+                    assert_eq!(native(&rows, NON_FRAGMENT), stage == Stage::Fragment);
                 }
             }
         }
@@ -854,22 +887,22 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
         let scene = Spec { wave64, ..spec(0, 0, WAVE, true) };
         let raw = [sop1("s_mov_b32", 20, 128)];
         let bit = fixture(1, 10, false, false, &raw);
-        assert!(native(&visits(&bit.words, &scene), NO_START).passed());
+        assert!(native(&visits(&bit.words, &scene), NO_START));
         let mut bit0 = bit.clone();
         bit0.words[bit0.start] = sopc("s_bitcmp0_b32", 1, 159);
         bit0.words[bit0.guard] = sopp("s_cbranch_scc1", bit0.words[bit0.guard] as u16);
-        assert!(native(&visits(&bit0.words, &scene), NO_START).passed());
+        assert!(native(&visits(&bit0.words, &scene), NO_START));
 
         let mask = fixture(1, 10, false, true, &raw);
         let mut reverse = mask.clone();
         reverse.words[reverse.start] = sop2("s_and_b32", 10, 255, 1);
-        assert!(native(&visits(&mask.words, &scene), NO_START).passed());
-        assert!(native(&visits(&reverse.words, &scene), NO_START).passed());
+        assert!(native(&visits(&mask.words, &scene), NO_START));
+        assert!(native(&visits(&reverse.words, &scene), NO_START));
         for (name, literal) in [("s_bfe_u32", 0x1_001f), ("s_lshr_b32", 31)] {
             let mut guard = mask.clone();
             guard.words[guard.start] = sop2(name, 10, 1, 255);
             guard.words[guard.start + 1] = literal;
-            assert!(native(&visits(&guard.words, &scene), NO_START).passed());
+            assert!(native(&visits(&guard.words, &scene), NO_START));
         }
 
         let packer = sopk("s_setreg_b32", 10, 25 | (2 << 11));
@@ -884,9 +917,9 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
             (vec![guard, packer, poll, END], true, Some(true)),
         ] {
             let rows = visits(&words, &scene);
-            assert_eq!(native(&rows, NO_PROTOCOL).passed(), protocol);
+            assert_eq!(native(&rows, NO_PROTOCOL), protocol);
             if let Some(pass) = start {
-                assert_eq!(native(&rows, NO_START).passed(), pass);
+                assert_eq!(native(&rows, NO_START), pass);
             } else {
                 assert!(rows.iter().all(|row| row.site != NO_START));
             }
@@ -903,8 +936,7 @@ fn pops_boundary_counters_and_lane_operand_classes() {
         let mut reached = false;
         observe_prepare(&code, scene, |row| {
             if row.site == site {
-                let Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
-                reached |= predicate.passed() == pass;
+                reached |= row.verdict == Verdict::Exact(pass);
             }
         });
         assert!(reached, "{site:?} pass={pass} {:x?}", f.words);
@@ -970,8 +1002,7 @@ fn pops_boundary_counters_and_lane_operand_classes() {
             let mut result = None;
             observe_prepare(&code, &scene, |row| {
                 if row.site == LIVE_READ && row.operand == Some((4 * f.body) as u64) {
-                    let Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
-                    result = Some(predicate.passed());
+                    result = row.verdict.exact_result();
                 }
             });
             assert_eq!(result, Some(pass), "{word:#x}");
@@ -988,8 +1019,8 @@ fn pops_early_termination_and_successor_classes_use_reached_native_checks() {
         let mut result = None;
         observe_prepare(&code, scene, |row| {
             if row.site == site && row.operand == Some(pc) {
-                if let Verdict::Native(predicate) = row.verdict {
-                    result = Some(predicate.passed());
+                if let Verdict::Exact(pass) = row.verdict {
+                    result = Some(pass);
                 }
             }
         });

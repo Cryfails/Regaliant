@@ -727,16 +727,19 @@ impl NativeStore {
     /// takes the draw's start instance from user-data word `slot` (`Spec::base_instance_sgpr` = 8 + slot). A pair
     /// built in the other form is never an answer (not a hit, not a refusal name).
     pub(in crate::gpu) fn graphics_by_code(&self, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<GraphicsEntry, &'static str> {
+        self.ready_by_code(vs, ps, instance_slot).map(|ready| self.entry_of(ready))
+    }
+
+    fn ready_by_code(&self, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<&Ready, &'static str> {
         let form = instance_slot.map(|slot| 8 + u16::from(slot));
         let mut found = self.programs.values().filter(|r| {
             r.vs_key.code_hash == vs && r.ps_key.map(|k| k.code_hash) == ps && r.vs_spec.base_instance_sgpr == form
         });
-        let ready = match (found.next(), found.next()) {
-            (Some(ready), None) => ready,
-            (None, _) => return Err(self.refused.get(&(vs, ps, form)).copied().unwrap_or("store_miss")),
-            (Some(_), Some(_)) => return Err("store_pair_ambiguous"),
-        };
-        Ok(self.entry_of(ready))
+        match (found.next(), found.next()) {
+            (Some(ready), None) => Ok(ready),
+            (None, _) => Err(self.refused.get(&(vs, ps, form)).copied().unwrap_or("store_miss")),
+            (Some(_), Some(_)) => Err("store_pair_ambiguous"),
+        }
     }
 
     /// The shared store's pair for `key` (`shared::SharedKey`, computed from the draw's canonical record), the
@@ -744,13 +747,17 @@ impl NativeStore {
     /// disagreed on is `store_key_conflict`; an entry of other code or form is `store_key_mismatch` (never an
     /// answer); a key the build refused answers the name it stored; a key with nothing is `store_miss`.
     pub(in crate::gpu) fn graphics_by_key(&self, key: u64, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<GraphicsEntry, &'static str> {
+        self.ready_by_key(key, vs, ps, instance_slot).map(|ready| self.entry_of(ready))
+    }
+
+    fn ready_by_key(&self, key: u64, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<&Ready, &'static str> {
         if self.conflicts.contains(&key) {
             return Err(super::shared::STORE_KEY_CONFLICT);
         }
         let form = instance_slot.map(|slot| 8 + u16::from(slot));
         match self.programs.get(&key) {
             Some(ready) if ready.vs_key.code_hash == vs && ready.ps_key.map(|k| k.code_hash) == ps && ready.vs_spec.base_instance_sgpr == form
-                => Ok(self.entry_of(ready)),
+                => Ok(ready),
             Some(_) => Err(super::shared::STORE_KEY_MISMATCH),
             None => Err(self.key_refused.get(&key).copied().unwrap_or("store_miss")),
         }
@@ -758,6 +765,41 @@ impl NativeStore {
 
     pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {
         self.conflicts = keys;
+    }
+
+    /// The loaded objects carry the canonical spec and module identity. A
+    /// bindless pair has no private descriptor-set layout to identify it.
+    pub(in crate::gpu) fn what_if_bound_stage(
+        &self, shared: Option<u64>, key: &crate::gpu::native_frame::issue::seam::GraphicsKey,
+        stage: crate::gpu::native_frame::issue::seam::GfxStage, shader: vk::ShaderEXT,
+    ) -> Result<(u64, u64, &Spec, u64), &'static str> {
+        use crate::gpu::native_frame::issue::seam::GfxStage;
+        let ready = match shared {
+            Some(shared) => self.ready_by_key(shared, key.vertex, key.pixel, key.instance_slot),
+            None => self.ready_by_code(key.vertex, key.pixel, key.instance_slot),
+        }?;
+        let id = shared.or_else(|| self.handles.get(usize::from(ready.handle)).copied())
+            .ok_or("selected_graphics_artifact_unavailable")?;
+        match stage {
+            GfxStage::Vertex if ready.prepared.shaders.vertex == shader =>
+                Ok((id, ready.vs_key.code_hash, &ready.vs_spec, ready.headers.vs.spirv_hash)),
+            GfxStage::Pixel if ready.prepared.shaders.fragment == shader => {
+                let unavailable = "selected_graphics_artifact_unavailable";
+                Ok((id, ready.ps_key.ok_or(unavailable)?.code_hash,
+                    ready.ps_spec.as_ref().ok_or(unavailable)?, ready.headers.fs.ok_or(unavailable)?.spirv_hash))
+            }
+            _ => Err("selected_graphics_object_differs"),
+        }
+    }
+
+    pub(in crate::gpu) fn what_if_stopped_key(
+        &self, shared: u64, key: &crate::gpu::native_frame::issue::seam::GraphicsKey, name: &'static str,
+    ) -> Result<u64, &'static str> {
+        match self.ready_by_key(shared, key.vertex, key.pixel, key.instance_slot) {
+            Err(actual) if actual == name && self.key_refused.get(&shared) == Some(&name) => Ok(shared),
+            Err(actual) => Err(actual),
+            Ok(_) => Err("selected_graphics_object_does_not_stop"),
+        }
     }
 
     fn entry_of(&self, ready: &Ready) -> GraphicsEntry {
@@ -1559,6 +1601,19 @@ mod tests {
         assert_eq!(store.graphics_by_code(code, None, None).err(), Some("store_pair_ambiguous"));
         assert_eq!(generation(&store, 0xA, code, None), Ok(11));
         assert_eq!(generation(&store, 0xC, code, None), Ok(33));
+
+        // Several bound forms may have the same null descriptor-set layout.
+        // Resolve the exact store entry and verify its actual shader object.
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::issue::seam::{GfxStage, GraphicsKey};
+        let vertex = vk::ShaderEXT::from_raw(7);
+        let ready = store.programs.get_mut(&0xC).unwrap();
+        ready.prepared.shaders.vertex = vertex;
+        ready.headers.vs.spirv_hash = 33;
+        let key = GraphicsKey { vertex: code, pixel: None, instance_slot: None, key: Some(0xC), rt: None };
+        let found = store.what_if_bound_stage(Some(0xC), &key, GfxStage::Vertex, vertex).unwrap();
+        assert_eq!((found.0, found.1, found.3), (0xC, code, 33));
+        assert_eq!(store.what_if_bound_stage(Some(0xA), &key, GfxStage::Vertex, vertex).err(), Some("selected_graphics_object_differs"));
         // Nothing loaded for the key: a miss, or the name its build was refused by; a conflict outranks both.
         assert_eq!(generation(&store, 0xD, code, None), Err("store_miss"));
         store.key_refused.insert(0xD, "recipe_unsupported_mode:binding_watchdog");

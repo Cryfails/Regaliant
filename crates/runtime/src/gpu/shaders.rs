@@ -4283,12 +4283,11 @@ pub(super) fn translate_native_code_observed(
     })
 }
 
-pub(crate) fn observe_native_code_unkept(
-    code: &[u32], code_hash: u64, key_spec: Spec, visit: impl FnMut(translate::what_if::Visit),
+pub(crate) fn translate_native_code_unkept_with(
+    code: &[u32], code_hash: u64, key_spec: Spec,
+    lower: impl FnOnce(&[rdna::Inst], &Plan, &Spec) -> Result<Output, String>,
 ) -> Result<Translated, String> {
-    translate_code_unkept_with_plan(code, code_hash, key_spec, true, |code, plan, spec| {
-        super::offer_modes::current().translate_replay_observed(code, plan, spec, visit)
-    })
+    translate_code_unkept_with_plan(code, code_hash, key_spec, true, lower)
 }
 
 pub(in crate::gpu) fn translate_code_unkept_with_plan(

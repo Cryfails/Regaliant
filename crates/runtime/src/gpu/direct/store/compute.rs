@@ -16,6 +16,7 @@ use super::{
     put_bytes, put_u32, put_u64, read_limited, seal,
 };
 use super::recipe::{self, RecipeRow};
+use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
 use crate::gpu::native_pass::direct::store_id::Fnv;
 use crate::gpu::desc::{Tsharp, Vsharp};
@@ -586,6 +587,19 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     lower_offered_with(capture, wave64, resources, bindless, addresses, check_lanes, offer, translate_specialization)
 }
 
+/// Store builds keep the original final specialization, including a padded
+/// result if it replaced an earlier candidate.
+pub(super) fn lower_for_store(
+    capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, addresses: bool,
+) -> (Result<Lowered, Refusal>, Option<Adopted>) {
+    let mut receipt = None;
+    let result = lower_offered_with(capture, wave64, resources, super::tool::bindless_records(),
+        addresses, true, &crate::gpu::offer_modes::current().lod_offer(), |words, hash, spec| {
+            specialize(spec, |spec| stored::translate(words, hash, spec, &mut receipt))
+        });
+    (result, receipt)
+}
+
 fn lower_offered_with(
     capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool,
     addresses: bool, check_lanes: bool, offer: &tr::lodfeed::LodOffer,
@@ -753,7 +767,7 @@ pub(crate) fn translate_specialization_observed(
     })
 }
 
-pub(in crate::gpu) fn specialize(
+pub(crate) fn specialize(
     mut spec: Spec,
     mut translate: impl FnMut(Spec) -> Result<shaders::Translated, String>,
 ) -> Result<(Spec, shaders::Translated), Refusal> {
@@ -1063,6 +1077,7 @@ pub(crate) mod contract {
     pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 }
 
+use crate::gpu::native_frame::compute::ComputeLookup;
 use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
@@ -1341,6 +1356,17 @@ impl ComputeIndex {
 }
 
 impl ComputeIndex {
+    pub(crate) fn bound_facts(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: ash::vk::ShaderEXT,
+    ) -> Option<&Facts> {
+        let facts = match lookup {
+            ComputeLookup::Id => self.facts(id),
+            ComputeLookup::Header(header) => self.facts_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => self.facts_for(id, specs, addresses),
+        }.ok()?;
+        (self.objects.get(&facts.program_id)?.shader == shader).then_some(facts)
+    }
+
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
         Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, denorm32_left: facts.denorm32_left })
@@ -1530,9 +1556,7 @@ impl ComputeShape {
     /// The native spec text of the shape: the frozen set with these resources (`native_spec`).
     fn spec_text(&self) -> Result<String, Refusal> {
         let regs = ComputeRegs::read(&self.capture.header)?;
-        let mut spec = native_spec(&regs, self.wave64, self.resources.clone());
-        spec.addresses = self.addresses;
-        Ok(spec.to_words())
+        Ok(shape_spec_words(&regs, self.wave64, self.resources.clone(), self.addresses))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -1574,10 +1598,28 @@ impl ComputeShape {
         Self::decode(&read_limited(path, 2 * MAX_PROGRAM_BYTES + 256 * 1024).map_err(|e| e.to_string())?)
     }
 
+    pub(super) fn lower_for_store(&self) -> (Result<Lowered, Refusal>, Option<Adopted>) {
+        lower_for_store(&self.capture, self.wave64, Some(&self.resources), self.addresses)
+    }
+
     /// The lowering of the shape.
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
         lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses, true)
     }
+}
+
+fn shape_spec_words(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>, addresses: bool) -> String {
+    let mut spec = native_spec(regs, wave64, resources);
+    spec.addresses = addresses;
+    spec.to_words()
+}
+
+/// Shared by the offline builder and the replay stop consumer. Identifies
+/// the actual selection inputs before device lowering or padding retries.
+pub(in crate::gpu) fn receipt_selector(
+    regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>, addresses: bool,
+) -> u64 {
+    super::checksum(shape_spec_words(regs, wave64, resources, addresses).as_bytes())
 }
 
 /// The shapes of an input folder's `compute` directory, in file order, and how many shape files were skipped. A file that does not read is
@@ -2427,6 +2469,10 @@ mod tests {
         // What a recorder needs beyond the contract is in the facts: the whole layout and the watchdog's slot.
         let facts = index.facts(&id).unwrap();
         assert_eq!(facts.layout, lowered.program.bindings);
+        let selected = index.bound_facts(&id, ComputeLookup::Id, found.object.shader).unwrap();
+        assert_eq!(selected.spirv_hash, lowered.program.cs.spirv_hash);
+        assert_eq!(selected.spec, lowered.program.cs.spec);
+        assert!(index.bound_facts(&wave32, ComputeLookup::Id, found.object.shader).is_none());
         assert_eq!(facts.watchdog, lowered.program.watchdog);
         // Where each resource sits in the descriptor set (what a dispatch binds): not before the recipe is given.
         let seam: &dyn ComputeSlotSource = &index;

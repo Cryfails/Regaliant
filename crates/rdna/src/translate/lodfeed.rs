@@ -39,6 +39,7 @@
 
 use super::EmissionHook;
 use super::what_if::{Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES, Observer}};
+use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
 use crate::Inst;
@@ -408,17 +409,31 @@ pub(super) struct SampleIn<'a> {
 pub(super) fn table_admitted<const REPLAY: bool>(
     resource: &crate::analysis::Resource, index: usize, lod_stats: bool,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+    emission: &mut impl EmissionHook,
+) -> bool {
+    let admitted = emission.lod_table_admission(resource, index);
+    if REPLAY && lod_stats {
+        observer.survey(LOD_TABLE_WRITES, index as u64, admitted);
+    }
+    admitted
+}
+
+#[inline]
+pub fn table_admission_evaluated<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, resource: &crate::analysis::Resource,
+) -> bool {
+    let result = table_write_decision(evaluation, resource);
+    crate::consume_decision!(P, evaluation, "lod.table_write.consume", result)
+}
+
+#[inline]
+fn table_write_decision<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, resource: &crate::analysis::Resource,
 ) -> bool {
     if super::preflight::table_written(resource) {
-        if REPLAY && lod_stats {
-            observer.decided(LOD_TABLE_WRITES, index as u64, false);
-        }
-        false
+        crate::decide!(P, evaluation, "lod.table_write.fail", false)
     } else {
-        if REPLAY && lod_stats {
-            observer.decided(LOD_TABLE_WRITES, index as u64, true);
-        }
-        true
+        crate::decide!(P, evaluation, "lod.table_write.pass", true)
     }
 }
 
@@ -430,25 +445,51 @@ pub(super) fn table_admitted<const REPLAY: bool>(
 /// Plain images have no offset lookup. A written table is refused separately by
 /// `table_admitted`. The runtime index into the table has its own bounds check.
 #[inline]
-fn table_offset<const REPLAY: bool>(
-    offsets: &crate::HashMap<u32, Word>, ins: &Inst, pc: u32,
-    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+pub(super) fn table_offset_evaluated<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, offsets: &crate::HashMap<u32, Word>, instruction_pc: u32, pc: u32,
 ) -> R<Word> {
-    let operand = || (u64::from(ins.pc) << 32) | u64::from(pc);
+    let result = table_offset(evaluation, offsets, instruction_pc, pc);
+    crate::consume_decision!(P, evaluation, "lod.table_offset.consume", result)
+}
+
+#[inline]
+fn table_offset<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, offsets: &crate::HashMap<u32, Word>, instruction_pc: u32, pc: u32,
+) -> R<Word> {
     match offsets.get(&pc) {
-        Some(&offset) => {
-            if REPLAY {
-                observer.lod_offset_allocated(operand());
-            }
-            Ok(offset)
-        }
-        None => {
-            if REPLAY {
-                observer.decided(LOD_OFFSET, operand(), false);
-            }
-            Err(format!("{:#x}: image table load {pc:#x} not translated", ins.pc))
-        }
+        Some(&offset) => crate::decide!(P, evaluation, "lod.table_offset.pass", Ok(offset)),
+        None => Err(format!("{instruction_pc:#x}: image table load {pc:#x} not translated")),
     }
+}
+
+struct TraceOffsets<'a, F> {
+    batch: &'a mut WitnessBatch,
+    input: F,
+}
+
+impl<F: FnMut(u32, u32) -> Input> EmissionHook for TraceOffsets<'_, F> {
+    type Seal = Off;
+    const ACTIVE: bool = false;
+
+    fn visit(&mut self, _: Visit) {}
+
+    fn lod_offset(&mut self, offsets: &crate::HashMap<u32, Word>, instruction_pc: u32, load_pc: u32) -> R<Word> {
+        let mut evaluation = Evaluation::<On>::begin(self.batch, || (self.input)(instruction_pc, load_pc));
+        table_offset_evaluated(&mut evaluation, offsets, instruction_pc, load_pc)
+    }
+}
+
+/// Lower the established specialization through the native emitter. The input
+/// provider supplies the command and actual SMEM/MIMG pair before each lookup.
+pub fn translate_lod_offsets(
+    code: &[Inst], plan: &crate::analysis::Plan, spec: &super::Spec, frame: super::SgFrame,
+    subgroup_lanes: u32, pops_memory_model: bool, batch: &mut WitnessBatch,
+    input: impl FnMut(u32, u32) -> Input,
+) -> R<super::Output> {
+    super::translate_with_checks(
+        code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
+        TraceOffsets { batch, input }, &mut Observer::<false, _>(|_| {}),
+    )
 }
 
 /// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
@@ -457,7 +498,11 @@ fn image_info<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
-            let ov = table_offset(&tr.table_offsets, ins, pc, observer)?;
+            let offset = tr.emission.lod_offset(&tr.table_offsets, ins.pc, pc);
+            if REPLAY {
+                observer.survey(LOD_OFFSET, (u64::from(ins.pc) << 32) | u64::from(pc), offset.is_ok());
+            }
+            let ov = offset?;
             let off = e(tr.b.load(u, None, ov, None, []))?;
             let k5 = tr.u(5);
             let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -1112,10 +1157,29 @@ mod tests {
         count(m, Op::AtomicUMin) + count(m, Op::AtomicIAdd) + count(m, Op::AtomicOr)
     }
 
+    fn lod_input(check: &super::super::what_if::Site, class: &'static str, provenance: crate::seal::Provenance, pc: u32, load: u32) -> Input {
+        use crate::seal::{Occurrence, RowKey, Run};
+        Input {
+            row: RowKey { family: "wiftrans", owner: "native LOD fixture", check: check.id, part: "0", prerequisite: "admitted image table" },
+            scenario: "lod",
+            class,
+            occurrence: Occurrence { command: u64::from(pc), version: u64::from(load), generation: 0 },
+            run: Run::Fixture,
+            provenance,
+            device_offer: 0,
+            specialization: "bindless with LOD feedback",
+        }
+    }
+
 
     #[test]
     fn lod_table_offset_is_preallocated_for_each_native_table_pc() {
-        use super::super::what_if::{Verdict, pops_checks};
+        use crate::seal::{Outcome, Provenance};
+
+        let input = |pc, load| lod_input(LOD_OFFSET, "admitted-table-pc", Provenance::Premise {
+            missing: "sampled image table was admitted",
+            preserved: "decoded SMEM load origin, MIMG use, and stage specialization",
+        }, pc, load);
 
         // A global S_LOAD and a V# S_BUFFER_LOAD both establish a table PC.
         // Sample the first PC twice, and independently sample a second PC.
@@ -1165,25 +1229,21 @@ mod tests {
                         },
                         ResKind::Sampler => ResSpec::Sampler,
                     }).collect();
-                    let mut rows = Vec::new();
-                    let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
-                        if row.site == LOD_OFFSET { rows.push(row); }
-                    }).unwrap();
+                    let mut batch = WitnessBatch::default();
+                    let out = translate_lod_offsets(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut batch, input).unwrap();
                     let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
                     assert_eq!(out.spirv, native.spirv);
                     assert_eq!(out.warnings, native.warnings);
-                    let expected = [(24u64 << 32) | 8, (32u64 << 32) | 8, (40u64 << 32) | 16];
-                    assert_eq!(rows.iter().filter_map(|row| row.operand).collect::<Vec<_>>(), expected, "{stage:?} {form}");
-                    for row in rows {
-                        let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
-                        assert!(check.passed() && check.uniform_domain());
-                        assert!(check.program_structure().is_some());
-                        assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
-                    }
+                    let visits = batch.events().map(|(witness, _, input)| {
+                        assert_eq!(witness.branch(), "lod.table_offset.pass");
+                        assert_eq!(witness.outcome(), Outcome::Pass);
+                        (input.occurrence.command, input.occurrence.version)
+                    }).collect::<Vec<_>>();
+                    assert_eq!(visits, [(24, 8), (32, 8), (40, 16)], "{stage:?} {form}");
                     spec.lod_stats = false;
-                    let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
-                        assert_ne!(row.site, LOD_OFFSET);
-                    }).unwrap();
+                    let mut batch = WitnessBatch::default();
+                    let plain = translate_lod_offsets(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut batch, input).unwrap();
+                    assert_eq!(batch.events().count(), 0);
                     assert_eq!(plain.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
                 }
             }
@@ -1198,15 +1258,16 @@ mod tests {
         spec.addresses = true;
         spec.lod_stats = true;
         spec.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }];
-        let observed = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
-            assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
-        }).unwrap();
+        let mut batch = WitnessBatch::default();
+        let observed = translate_lod_offsets(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut batch, input).unwrap();
+        assert_eq!(batch.events().count(), 0);
         assert_eq!(observed.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
     }
 
     #[test]
     fn image_table_admission_distinguishes_table_writes_and_other_writes() {
-        use super::super::what_if::{Verdict, pops_checks::{self, DecisionAudit}};
+        use super::super::what_if::{Verdict, pops_checks};
+        use crate::seal::{Outcome, Provenance};
         use crate::tables::MUBUF;
 
         let buffer_op = |name| {
@@ -1222,7 +1283,6 @@ mod tests {
             {
                 let buffer = name.starts_with("buffer");
                 let class = if name.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
-                let mut table_audit = DecisionAudit::default();
                 for aliases_table in [false, true] {
                     if buffer && aliases_table {
                         continue; // MUBUF has no T# operand.
@@ -1251,6 +1311,19 @@ mod tests {
                     let code = crate::decode_native_program(&words).unwrap();
                     let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
                     assert!(plan.errors.is_empty(), "{name}: {:?}", plan.errors);
+                    let resource = plan.resources.iter().find(|resource| resource.kind == ResKind::ImageTable).unwrap();
+                    let mut batch = WitnessBatch::default();
+                    let class_name = if aliases_table { "written-table" } else { "sampled-table" };
+                    {
+                        let mut evaluation = Evaluation::<On>::begin(&mut batch, || lod_input(LOD_TABLE_WRITES, class_name, Provenance::Varied {
+                            domain: "read versus write or atomic use of the image table's descriptor",
+                            representative: name,
+                            preserved: "native SMEM origin from the decoded program",
+                        }, 0, 8));
+                        assert_eq!(table_admission_evaluated(&mut evaluation, resource), !aliases_table);
+                    }
+                    let expected = if aliases_table { ("lod.table_write.fail", Outcome::Fail) } else { ("lod.table_write.pass", Outcome::Pass) };
+                    assert_eq!(batch.events().map(|(witness, _, _)| (witness.branch(), witness.outcome())).collect::<Vec<_>>(), [expected]);
                     let mut spec = cs_spec([64, 1, 1]);
                     spec.user_sgprs = 32;
                     spec.bindless = true;
@@ -1269,12 +1342,9 @@ mod tests {
                         if row.site == LOD_OFFSET {
                             assert!(!aliases_table, "{name}: refused before offset allocation");
                             assert_eq!(row.operand, Some((16u64 << 32) | 8));
-                            let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
-                            assert!(check.passed() && check.uniform_domain());
-                            assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
+                            assert_eq!(row.verdict, Verdict::Exact(true));
                             offset_visits += 1;
                         }
-                        table_audit.visit(row);
                     });
                     assert_eq!(offset_visits, usize::from(!aliases_table), "{name}");
                     let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false);
@@ -1296,9 +1366,6 @@ mod tests {
                         assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
                     });
                     assert_eq!(plain.is_err(), aliases_table);
-                }
-                if !buffer {
-                    table_audit.require_both(&[LOD_TABLE_WRITES]);
                 }
             }
         }

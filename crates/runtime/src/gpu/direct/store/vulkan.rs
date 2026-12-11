@@ -1,5 +1,6 @@
 //! Device-facing A7 operations. All shader creation happens outside recording.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{BinaryHeader, Program, PsFacts, MAX_BINARY_BYTES, bindings_hash, words_hash};
 use super::recipe::{self, Recipes};
@@ -358,6 +359,7 @@ pub(in crate::gpu::native_pass::direct) struct Sources {
     pub translate_us: u128,
     pub(super) recipes: Recipes,
     pub(super) ps_facts: Option<PsFacts>,
+    pub(super) receipts: [Option<Adopted>; 2],
 }
 
 pub(super) struct CheckedSources {
@@ -378,11 +380,30 @@ impl Sources {
     }
 
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
+        Self::check_with::<false>(program, &mut [None, None])
+    }
+
+    pub(super) fn check_for_store(
+        program: &Program, receipts: &mut super::receipts::GraphicsBatch,
+    ) -> Result<CheckedSources, String> {
+        Self::check_with::<true>(program, receipts)
+    }
+
+    fn check_with<const RECEIPTS: bool>(
+        program: &Program, receipts: &mut super::receipts::GraphicsBatch,
+    ) -> Result<CheckedSources, String> {
         let start = Instant::now();
         let cycles_before = super::timer::now_cycles();
-        let translate = |p: &super::StageRecord| shaders::translate_native_code_unkept(&p.code, p.code_hash, p.key_spec()?);
-        let vs = translate(&program.vs)?;
-        let fs = program.ps.as_ref().map(translate).transpose()?;
+        let translate = |p: &super::StageRecord, receipt: &mut Option<Adopted>| {
+            let spec = p.key_spec()?;
+            if RECEIPTS {
+                stored::translate(&p.code, p.code_hash, spec, receipt)
+            } else {
+                shaders::translate_native_code_unkept(&p.code, p.code_hash, spec)
+            }
+        };
+        let vs = translate(&program.vs, &mut receipts[0])?;
+        let fs = program.ps.as_ref().map(|p| translate(p, &mut receipts[1])).transpose()?;
         let (flags, sgpr_pc, bindings) = super::layout::layout(&vs, fs.as_ref(), program.push);
         let module = |t: &shaders::Translated| spirv_code::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
@@ -409,7 +430,7 @@ impl Sources {
                 vs: recipe::project(&vs, &program.vs, &bindings)?,
                 fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
             };
-            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts })
+            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts, receipts: std::mem::take(receipts) })
         })();
         Ok(CheckedSources { hashes_match, input_hashes_match, sources, translate_ns, translate_cycles })
     }

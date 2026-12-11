@@ -965,6 +965,15 @@ pub trait Stages {
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
+    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool, _visit: &mut DrawVisit<'_>,
+        _translation_stop: &mut Option<allwhy::what_if::translation_seal::Refused>) -> Result<StagePair, &'static str> {
+        if depth_cover {
+            self.prepare_depth_cover(regs, mem)
+        } else {
+            self.prepare(regs, mem)
+        }
+    }
+
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
@@ -5015,7 +5024,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let stages = if cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
+        let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        let mut translation_stop = None;
+        let stages = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+            self.stages.prepare_what_if(regs, &mem, depth_cover, visit, &mut translation_stop)
+        } else if depth_cover {
             self.stages.prepare_depth_cover(regs, &mem)
         } else {
             self.stages.prepare(regs, &mem)
@@ -5050,6 +5063,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if code_inert {
                     self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
                     return Ok(Drawn::default());
+                }
+                if OBSERVE && let (Some(visit), Some(stop)) = (shadow.as_deref_mut(), translation_stop) {
+                    stop.publish(e, visit.scope);
                 }
                 Err(Skip::of(e))
             }
@@ -5361,7 +5377,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Ok((t, _)) = &decoded {
             sample_shading_check::<false>(t.raster.per_sample, self.dev.caps()).value?;
         }
-        let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut())?;
+        let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut());
+        if OBSERVE && let Err(name) = &program && let Some(visit) = shadow.as_deref_mut() {
+            allwhy::what_if::translation_seal::stopped_graphics(
+                visit.scope, *at, cx.shaders, &key, name, cx.unrun.tainted_now() || !self.stood.is_empty(),
+            );
+        }
+        let program = program?;
         let (tgt, facts) = decoded?;
         // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
@@ -5438,7 +5460,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// still being built (live play: `form_pending`, the draw is held back). A store with no forms refuses it by the name the draw had
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
-    fn second_form(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
+    fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
+        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
@@ -5454,7 +5478,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             forms::Form::Pending => Err(forms::refusal::PENDING),
-            forms::Form::Refused(name) => Err(name),
+            forms::Form::Refused(name) => {
+                if OBSERVE && self.stood.is_empty() && !cx.unrun.tainted_now() && let Some(visit) = shadow {
+                    allwhy::what_if::translation_seal::refused_form(visit.scope, *at, cx.shaders, &key, name);
+                }
+                Err(name)
+            }
         }
     }
 
@@ -5518,7 +5547,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form(cx, pair, program, key, tgt, &state, sel)? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
             Some(f) => {
                 formed = f;
                 &formed
@@ -5604,7 +5633,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
-                    targets::pops_delivery(regs, program.pops_delivery_mask)?;
+                    if OBSERVE && self.stood.is_empty() && !cx.unrun.tainted_now() && let Some(visit) = shadow.as_deref_mut() {
+                        targets::pops_delivery_what_if(regs, program.pops_delivery_mask, key, program.pixel, visit)?;
+                    } else {
+                        targets::pops_delivery(regs, program.pops_delivery_mask)?;
+                    }
                 }
                 if C::ENABLED && interlock && cx.unrun.is_replay() && !ps.no_stage {
                     cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK);
@@ -6553,6 +6586,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.last = Some((cb, state));
         let split = back.is_some();
         self.dev.bind_shaders(cb, program.vertex, pair.bound_pixel(program));
+        if OBSERVE && let Some(visit) = &mut shadow {
+            for (stage, shader) in [(GfxStage::Vertex, Some(program.vertex)), (GfxStage::Pixel, pair.bound_pixel(program))] {
+                if let Some(shader) = shader {
+                    allwhy::what_if::translation_seal::bound_graphics(visit.scope, *at,
+                        cx.shaders, key, program, stage, shader, cx.unrun.tainted_now() || !self.stood.is_empty());
+                }
+            }
+        }
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {

@@ -10,6 +10,10 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) mod pops_checks;
+#[cfg(test)]
+pub(crate) mod emission_checks;
+#[cfg(test)]
 pub(crate) mod witness_audit;
 mod transfer;
 pub(in crate::gpu::native_frame) mod table_readback;
@@ -21,6 +25,7 @@ pub(crate) mod wifimg;
 pub(crate) mod wifrange;
 pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
+pub(crate) mod translation_seal;
 
 pub(crate) use rdna::seal::{Off, On};
 use rdna::seal::EvaluationPolicy;
@@ -42,6 +47,7 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     fn store_vgpr_input(state: &mut Self::StoreVgprs, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]);
     fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &crate::seal_audit::translation_replay::StoreVgprInputs;
 
+    fn start(_: usize) -> Self::Frame { Self::Frame::default() }
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
@@ -84,6 +90,9 @@ impl Policy for On {
     }
     fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &Self::StoreVgprs { state }
 
+    fn start(capture: usize) -> Scope {
+        Scope { sealed_capture: Some(capture as u64), ..Scope::default() }
+    }
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
@@ -445,6 +454,10 @@ pub(crate) struct Scope {
     pub(crate) sealed: rdna::seal::WitnessBatch,
     pub(crate) translation_seal: crate::seal_audit::translation_replay::Capture,
     seal_memory_shadows: rdna::seal::Shadows,
+    pub(crate) sealed_capture: Option<u64>,
+    pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
+    translation_shadows: translation_seal::ShadowReports,
+    translation_selections: translation_seal::Selections,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -973,6 +986,12 @@ impl Scope {
 
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
+        translation_seal::report(&self.sealed, text);
+        for adopted in &self.sealed_translations {
+            translation_seal::report_adopted(adopted, text);
+        }
+        self.translation_selections.report(text);
+        self.translation_shadows.report(text);
         self.shader_probe.report(text);
         self.translation_seal.report(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();

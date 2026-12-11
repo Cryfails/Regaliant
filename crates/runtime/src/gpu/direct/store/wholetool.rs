@@ -737,7 +737,7 @@ fn cover(rec: &Program, set: &GameSet, all: &[Entry], by_hash: &BTreeMap<u64, Ve
                 for vr in vres {
                     for classes in &mrt {
                         for pr in pres {
-                            let made = wholeset::build_program(&device, fits, ve, form, vr, pe.map(|p| (p, classes, &pr[..])));
+                            let made = wholeset::build_program(&device, fits, ve, form, vr, pe.map(|p| (p, classes, &pr[..])), None);
                             let Ok((made, _)) = made else { note(format!("build_refused:{}", made.err().unwrap())); continue };
                             let same_stage = |a: &StageRecord, b: &StageRecord| a.spec == b.spec;
                             let layout_same = (made.push, made.sgpr_pc, made.flags, &made.bindings) == (rec.push, rec.sgpr_pc, rec.flags, &rec.bindings);
@@ -1040,12 +1040,17 @@ const SET_MAGIC: &str = "DSA7S001";
 pub(super) struct Made {
     pub programs: Vec<(u64, Program)>,
     pub named: Vec<(u64, &'static str)>,
+    receipts: BTreeMap<u64, super::receipts::GraphicsBatch>,
     pub refused: BTreeMap<&'static str, u32>,
 }
 
 pub(super) fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
+    make_programs_with::<false>(plan, device)
+}
+
+fn make_programs_with<const RETAIN: bool>(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
     use super::shared::SharedKey;
-    let mut made = Made { programs: Vec::new(), named: Vec::new(), refused: BTreeMap::new() };
+    let mut made = Made { programs: Vec::new(), named: Vec::new(), receipts: BTreeMap::new(), refused: BTreeMap::new() };
     let none: Vec<Vec<ResSpec>> = vec![Vec::new()];
     let zero: Vec<MrtClasses> = vec![[0u8; 8]];
     let (mrt, pres) = match plan.ps {
@@ -1058,10 +1063,14 @@ pub(super) fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
             for classes in mrt {
                 for pr in pres {
                     let ps = plan.ps.map(|p| (p, classes, &pr[..]));
-                    match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps) {
+                    let mut receipts = [None, None];
+                    match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps, RETAIN.then_some(&mut receipts)) {
                         Ok((program, named)) => match SharedKey::of_origin(&program, super::shared::Origin::GameFile) {
                             Ok(key) => match named {
-                                Some(name) => made.named.push((key.0, name)),
+                                Some(name) => {
+                                    made.named.push((key.0, name));
+                                    if RETAIN { made.receipts.insert(key.0, receipts); }
+                                },
                                 None => made.programs.push((key.0, program)),
                             },
                             Err(_) => *made.refused.entry("shader_control_differs").or_default() += 1,
@@ -1250,18 +1259,18 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     println!("A7 WHOLE_PLAN cap={cap} pairs_listed={} refused_pairs=[{}]", plans.len(),
         refused_pairs.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let start = Instant::now();
-    let made = parallel(&plans, threads(), |plan| make_programs(plan, device));
+    let made = parallel(&plans, threads(), |plan| make_programs_with::<true>(plan, device));
     let mut keyed: BTreeMap<u64, Program> = BTreeMap::new();
     let mut variant_refused: BTreeMap<&'static str, u32> = BTreeMap::new();
-    let mut named_keys: BTreeMap<u64, &'static str> = BTreeMap::new();
+    let mut named_keys = BTreeMap::new();
     let mut variants = 0u64;
-    for m in made {
+    for mut m in made {
         for (name, n) in m.refused {
             *variant_refused.entry(name).or_default() += n;
         }
         for (key, name) in m.named {
             *variant_refused.entry(name).or_default() += 1;
-            named_keys.insert(key, name);
+            named_keys.insert(key, (name, m.receipts.remove(&key)));
         }
         for (key, program) in m.programs {
             variants += 1;
@@ -1318,11 +1327,17 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     let mut first_errors: Vec<String> = Vec::new();
     let mut listed = KeyList::default();
     // The keys whose translation refuses them: the refusal is stored under the key, which a draw names.
-    for (&k, &reason) in &named_keys {
+    for (&k, (reason, receipts)) in &named_keys {
+        let reason = *reason;
         if shared.has_entry(k) || shared.has_refusal(k) {
             continue;
         }
-        match shared::publish_refusal(&shared, k, reason) {
+        match shared::publish_refusal(&shared, k, reason).and_then(|added| {
+            if added == Added::New && let Some(receipts) = receipts {
+                super::receipts::publish_graphics_stop(&shared, k, reason, receipts)?;
+            }
+            Ok(added)
+        }) {
             Ok(_) => { *refused_by.entry(reason).or_default() += 1; listed.graphics.insert(k); }
             Err(e) => { errors += 1; if first_errors.len() < 5 { first_errors.push(format!("{k:016x} {e}")); } }
         }
@@ -1358,27 +1373,30 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
             records = records.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, r)| r).collect();
         }
-        let lowered = parallel(&records, threads(), |r| super::timer::time(super::timer::Phase::CmpTranslate, || super::compute::lower(&r.capture, r.wave64, Some(&r.specs))));
+        let lowered = parallel(&records, threads(), |r| super::timer::time(super::timer::Phase::CmpTranslate, || super::compute::lower_for_store(&r.capture, r.wave64, Some(&r.specs), false)));
         let mut refused: BTreeMap<String, u32> = BTreeMap::new();
-        let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
+        let mut todo = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
-        for (r, l) in records.iter().zip(lowered) {
+        let mut stops = super::receipts::ComputeStops::new(Some(SET_NAME));
+        for (r, (l, receipt)) in records.iter().zip(lowered) {
             match l {
                 Ok(l) => {
                     let k = l.program.id();
                     if seen.insert(k) {
-                        todo.push((k, l));
+                        todo.push((k, l, receipt));
                     }
                 }
                 Err(refusal) => {
                     *refused.entry(refusal.name.clone()).or_default() += 1;
+                    stops.note(&r.capture, r.wave64, &r.specs, false, &refusal.name, receipt.as_ref())?;
                     listed.refuse(r.capture.code_hash, r.wave64, &refusal.name);
                 }
             }
         }
-        let results = parallel(&todo, threads().min(compile_threads()), |(k, l)| super::sharedtool::publish_compute(c, d, &shared, *k, l));
+        stops.publish_shared(&shared)?;
+        let results = parallel(&todo, threads().min(compile_threads()), |(k, l, receipt)| super::sharedtool::publish_compute(c, d, &shared, *k, l, receipt.as_ref()));
         let (mut added, mut have, mut cerrors) = (0u32, 0u32, 0u32);
-        for ((k, _), r) in todo.iter().zip(&results) {
+        for ((k, _, _), r) in todo.iter().zip(&results) {
             match r {
                 Ok(Added::New) => { added += 1; listed.compute.insert(*k); }
                 Ok(Added::Already) => { have += 1; listed.compute.insert(*k); }

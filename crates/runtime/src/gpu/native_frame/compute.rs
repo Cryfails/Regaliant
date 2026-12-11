@@ -4061,6 +4061,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     fn decode_program(arena: &dyn Arena, program: u64, addr: u64) -> Result<Vec<rdna::Inst>, &'static str> {
+        Self::read_program(arena, program, addr, |words, n| {
+            rdna::decode_native_program(&words[..n]).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE))
+        })
+    }
+
+    fn read_program<T>(arena: &dyn Arena, program: u64, addr: u64,
+        consume: impl FnOnce(Vec<u32>, usize) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
         let mut read_any = false;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
@@ -4086,7 +4094,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            return rdna::decode_native_program(&words[..n]).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE));
+            return consume(words, n);
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -4303,6 +4311,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         replay_resource_specs(&guest, plan, &user[..count as usize], mask, program_address(regs))
     }
 
+    fn stopped_receipt_selector(&self, at: &At, id: &ComputeId, regs: &Regs, cx: &Ctx<'_>) -> Option<u64> {
+        use crate::gpu::native_pass::direct::store::compute::{ComputeRegs, receipt_selector};
+        if cx.unrun.tainted_now() || [REG_RSRC1, REG_RSRC2, REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2]
+            .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
+        {
+            return None;
+        }
+        let header = DispatchHeader::read(regs).ok()?;
+        let actual = ComputeRegs { rsrc1: regs.get(Space::Sh, REG_RSRC1), rsrc2: header.rsrc2, num_thread: header.local };
+        let resources = self.what_if_compute_specs(at, id.cs.get(), regs, cx).ok()?;
+        let specs = resources.specs.into_iter().collect::<Option<_>>()?;
+        Some(receipt_selector(&actual, id.spec.wave64, specs, resources.needs_addresses))
+    }
+
     fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
@@ -4342,6 +4364,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
         // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
+        macro_rules! stop_lookup {
+            ($name:expr) => {
+                if WHAT_IF && let Some(scope) = trace.scope() {
+                    allwhy::what_if::translation_seal::stopped_compute(
+                        scope, *at, cx.shaders, &id, $name, None,
+                        || self.stopped_receipt_selector(at, &id, regs, cx),
+                    );
+                }
+            };
+        }
         // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
         let mut by_header: Option<DispatchHeader> = None;
@@ -4351,7 +4383,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose (one compare per stored
                 // program of the id, only for such an id).
                 Err(refusal::STORE_HEADER_AMBIGUOUS) => {
-                    let header = DispatchHeader::read(regs).map_err(Why::new)?;
+                    let header = match DispatchHeader::read(regs) {
+                        Ok(header) => header,
+                        Err(name) => {
+                            stop_lookup!(name);
+                            return Err(Why::new(name));
+                        }
+                    };
                     match cx.shaders.compute_by_header(&id, &header) {
                         Ok(p) => {
                             by_header = Some(header);
@@ -4363,7 +4401,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 stand_in = Some((l.clone(), intern_name(&covers)));
                                 (l.program, None)
                             }
-                            None => return Err(missed(cx, n)),
+                            None => {
+                                let why = missed(cx, n);
+                                stop_lookup!(why.verdict);
+                                return Err(why);
+                            },
                         },
                     }
                 }
@@ -4375,6 +4417,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if C::ENABLED {
                                 self.table_census.note(Err(why.verdict));
                             }
+                            stop_lookup!(why.verdict);
                             return Err(why);
                         }
                     };
@@ -4387,7 +4430,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 (l.program, Some((specs, addresses)))
                             }
                             None => {
-                                return Err(missed(cx, n))
+                                let why = missed(cx, n);
+                                stop_lookup!(why.verdict);
+                                return Err(why);
                             }
                         },
                     }
@@ -4398,7 +4443,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         stand_in = Some((l.clone(), intern_name(&covers)));
                         (l.program, None)
                     }
-                    None => return Err(missed(cx, n)),
+                    None => {
+                        let why = missed(cx, n);
+                        stop_lookup!(why.verdict);
+                        return Err(why);
+                    },
                 },
             }
         };
@@ -4561,7 +4610,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Some(h) => self.slots.slots_by_header(&id, h),
                 None => self.slots.slots(&id),
             },
-        }.map_err(Why::new)?;
+        };
+        let slots = slots.map_err(|name| {
+            if WHAT_IF && let Some(scope) = trace.scope() {
+                let lookup = match (&specs, &by_header) {
+                    (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
+                    (None, Some(header)) => ComputeLookup::Header(header),
+                    _ => ComputeLookup::Id,
+                };
+                allwhy::what_if::translation_seal::stopped_compute(
+                    scope, *at, cx.shaders, &id, name, Some((lookup, prog.object.shader)), || None,
+                );
+            }
+            Why::new(name)
+        })?;
         let addressed = prog.object.addresses;
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
         // block (the index of each entry of each image table): after the block the plain form ends with.
@@ -5379,6 +5441,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
+        let empty_table_substitute = WHAT_IF && !empty_tables.is_empty();
         if run_all {
             for (_, stand_in) in empty_tables {
                 cx.unrun.taint_stand_in(stand_in);
@@ -5777,6 +5840,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         };
         if WHAT_IF { trace.record(2, &recorded); }
         recorded.map_err(Why::new)?;
+        if WHAT_IF && let Some(scope) = trace.scope() {
+            let lookup = match (&specs, &by_header) {
+                (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
+                (None, Some(header)) => ComputeLookup::Header(header),
+                _ => ComputeLookup::Id,
+            };
+            let substitute = if probe_shader.is_some() && probe_ticket.is_some() {
+                Some("table_probe_shader")
+            } else if empty_table_substitute {
+                Some("image_table_empty")
+            } else {
+                stand_in.as_ref().map(|(_, refusal)| *refusal)
+                    .or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"))
+            };
+            allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &id,
+                lookup, substitute, prog.object.shader);
+        }
         if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
             scope.shader_probe.copy(cb, ticket);
         }

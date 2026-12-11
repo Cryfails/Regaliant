@@ -80,6 +80,7 @@ pub(super) mod lowering_seal;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;
 pub use predicate::StagePredicateVisit;
+
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
 
@@ -2935,9 +2936,13 @@ impl<C: Census> NativeStages<C> {
     /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
     /// draw binds, so no pair of stages is searched for (no variants).
     fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
+        self.stage_post_with(pre, &mut lower_checked_stage)
+    }
+
+    fn stage_post_with(&mut self, pre: Pre, lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>) -> Result<NativeStage, Refuse> {
         let Pre { code, planned, spec, facts } = pre;
         let tr = translation_input!(Lowered, translation_decision!(PostTranslation,
-            self.translation(&code, &planned.plan, spec), Result::is_ok), |_| {
+            self.translation_with(&code, &planned.plan, spec, facts.stood.is_empty(), lower), Result::is_ok), |_| {
                 Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))
             })?;
         let SgprBlock { words: sgpr_data, loads } = stage_payload(facts.sgpr.clone())?;
@@ -2946,11 +2951,17 @@ impl<C: Census> NativeStages<C> {
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
     fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+        self.stages_with(regs, mem, vs_addr, ps_addr, slot, &mut lower_checked_stage)
+    }
+
+    fn stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>,
+        lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
         let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
         let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
-        let vs = self.stage_post(vs)?;
+        let vs = self.stage_post_with(vs, lower)?;
         let ps = match ps {
-            Some(p) => Some(self.stage_post(p)?),
+            Some(p) => Some(self.stage_post_with(p, lower)?),
             None => None,
         };
         Ok((vs, ps))
@@ -3373,6 +3384,12 @@ impl<C: Census> NativeStages<C> {
     /// The translation of `code` under `spec`, made once per (program, spec): found by the spec's hash, then by full
     /// comparison.
     fn translation(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec) -> Result<Arc<Translated>, Refuse> {
+        self.translation_with(code, plan, spec, true, &mut lower_checked_stage)
+    }
+
+    fn translation_with(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec, proved: bool,
+        lower: &mut impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<Arc<Translated>, Refuse> {
         let spec_hash = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             spec.hash(&mut h);
@@ -3385,15 +3402,7 @@ impl<C: Census> NativeStages<C> {
         // slot per entry class. LOD feedback belongs to the stored module. Keep the spec as given for the key.
         let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
-        let inputs = lowering_seal::Inputs { modes: crate::gpu::offer_modes::current(), code: &code.insts, plan, spec: &plain };
-        let out = translation_decision!(Lowered, close_seal::adopt_post(
-            &mut rdna::seal::Evaluation::off(), inputs, None::<fn(translate::what_if::Visit)>,
-            || (crate::gpu::offer::shader_current(), crate::gpu::offer::current()),
-        ), |result: &Result<_, _>| !matches!(result, Err(close_seal::PostRefusal::Lowering(_)))).map_err(|reason| {
-            let e = match reason {
-                close_seal::PostRefusal::Offer { reason, .. } => return reason,
-                close_seal::PostRefusal::Lowering(reason) => reason,
-            };
+        let out = lower(code, plan, &plain, proved)?.map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
@@ -3651,6 +3660,12 @@ impl<C: Census> NativeStages<C> {
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
+        self.prepare_stages_with(regs, mem, lower_checked_stage)
+    }
+
+    fn prepare_stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>,
+        mut lower: impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.last_error = None;
         self.last_addr = None;
         self.stand_now.clear();
@@ -3668,7 +3683,7 @@ impl<C: Census> NativeStages<C> {
             Instance::Slot(slot) => Some(slot),
             _ => None,
         };
-        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
+        let (vs, ps) = self.stages_with(regs, mem, vs_addr, ps_addr, one_slot, &mut lower).map_err(|r| fail(self, r))?;
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -3846,6 +3861,28 @@ impl<C: Census> Stages for NativeStages<C> {
         Ok(pair)
     }
 
+    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+        translation_stop: &mut Option<super::issue::allwhy::what_if::translation_seal::Refused>,
+    ) -> Result<StagePair, &'static str> {
+        use super::issue::allwhy::what_if::translation_seal;
+
+        let (mut pair, vs, ps) = self.prepare_stages_with(regs, mem, |code, plan, spec, proved| {
+            if !proved {
+                return lower_checked_stage(code, plan, spec, proved);
+            }
+            let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at,
+                code.hash, &code.insts, plan, spec, "draw stage preparation");
+            let (result, refusal) = candidate.into_stage_result(|out| accept_stage_translation(out, plan, spec));
+            *translation_stop = refusal;
+            result
+        })?;
+        if depth_cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
+            self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
+    }
+
     fn last_refusal(&self) -> Option<&'static str> {
         self.last_error
     }
@@ -3931,6 +3968,27 @@ fn lower_stage(insts: &[rdna::Inst], plan: &Plan, spec: &Spec) -> Result<Output,
     translation_decision!(Lowered, lowering_seal::adopt_lowering(
         &mut rdna::seal::Evaluation::off(), inputs, None::<fn(translate::what_if::Visit)>, |_| {},
     ), Result::is_ok)
+}
+
+fn lower_checked_stage(code: &Code, plan: &Plan, spec: &Spec, _: bool) -> Result<translate::R<Output>, Refuse> {
+    let inputs = lowering_seal::Inputs {
+        modes: crate::gpu::offer_modes::current(), code: &code.insts, plan, spec,
+    };
+    let result = close_seal::adopt_post(
+        &mut rdna::seal::Evaluation::off(),
+        inputs,
+        None::<fn(translate::what_if::Visit)>,
+        || (crate::gpu::offer::shader_current(), crate::gpu::offer::current()),
+    );
+    match result {
+        Ok(output) => Ok(Ok(output)),
+        Err(close_seal::PostRefusal::Lowering(reason)) => Ok(Err(reason)),
+        Err(close_seal::PostRefusal::Offer { reason, .. }) => Err(reason),
+    }
+}
+
+fn accept_stage_translation(out: &Output, plan: &Plan, spec: &Spec) -> Result<(), Refuse> {
+    stage_translation_offer(&out.spirv, spec.stage, plan, crate::gpu::offer::shader_current(), crate::gpu::offer::current())
 }
 
 #[inline]
@@ -4766,6 +4824,36 @@ mod tests {
         let b = decode(&mut warm, &mem, &regs).unwrap();
         assert!(mem.reads.get() > reads, "the descriptors are read again");
         assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    #[test]
+    fn fixtrem5_device_refusal_keeps_the_original_stage_lowering() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal;
+        use crate::gpu::offer::{Offer, Report};
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // RDNA EXP POS0, then S_ENDPGM. The fixed layout uses buffer device addresses.
+        let words = [0xf800_08cf, 0x0302_0100, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let spec = Spec { bindless: true, ..common_spec_of(&DeviceFacts::default(), StageKind::Vertex) };
+        let plan = rdna::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &Default::default());
+        let at = compute::At { queue: 0, submit: 0, packet: 0, seq: 0 };
+        let output = lower_stage(&code, &plan, &spec).unwrap();
+        for offered in [false, true] {
+            let mut report = Report::everything();
+            report.features.buffer_device_address = offered;
+            let offer = Offer::from_report(report);
+            let accept = |out: &Output| stage_translation_offer(&out.spirv, spec.stage, &plan, Some(&offer), None);
+            let native = accept(&output);
+            assert_eq!(native.as_ref().is_ok(), offered);
+            let candidate = translation_seal::lower(None, at, content_hash(&words), &code, &plan, &spec, "device admission fixture");
+            let (result, stop) = candidate.into_stage_result(accept);
+            assert_eq!(stop.is_none(), offered);
+            assert_eq!(result.as_ref().err().map(|why| why.detail), native.as_ref().err().map(|why| why.detail));
+            if let Ok(result) = result {
+                assert_eq!(result.unwrap().spirv, output.spirv);
+            }
+        }
     }
 
     pub(super) fn audit_stage_resource_and_device_branches() {

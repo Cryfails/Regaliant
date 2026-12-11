@@ -77,8 +77,14 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
             tally.have += 1;
             continue;
         }
-        if let Some(&reason) = translation_refused.get(&k) {
-            match shared::publish_refusal(&shared, k, reason) {
+        if let Some((reason, receipts)) = translation_refused.get(&k) {
+            let reason = *reason;
+            match shared::publish_refusal(&shared, k, reason).and_then(|added| {
+                if added == Added::New {
+                    super::receipts::publish_graphics_stop(&shared, k, reason, receipts)?;
+                }
+                Ok(added)
+            }) {
                 Ok(Added::New) => tally.refuse(reason),
                 Ok(Added::Already) => tally.have += 1,
                 Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
@@ -159,7 +165,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     println!("A7 SHARED_PAIRS keys={} compiled={compiled} compile_us={compile_us}", keyed.len());
 
     let mut cs = Tally::default();
-    compute_entries(c, d, &shared, input, &mut list, &mut cs)?;
+    compute_entries(c, d, &shared, input, name, &mut list, &mut cs)?;
     list.dispatch = crate::gpu::native_frame::savedstore::read_refusal_names(input);
     println!("{}", cs.row("SHARED_COMPUTE"));
     for line in super::floatcensus::lines().into_iter().chain(super::lanescensus::lines()) {
@@ -185,7 +191,9 @@ fn tool_refusal_name(canon: &Program) -> &'static str {
 
 /// The input's programs, canonical and keyed: one (row, record) per key. Programs refused before a key exists are
 /// counted by the name the per-save loader gives them (they have no key; a lookup computes the same name).
-fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u64, (PairRow, Program)>, BTreeMap<u64, &'static str>), String> {
+type GraphicsStops = BTreeMap<u64, (&'static str, super::receipts::GraphicsBatch)>;
+
+fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u64, (PairRow, Program)>, GraphicsStops), String> {
     let manifest = Manifest::read(input)?;
     let extra = Manifest::read_misses(input)?;
     let mut by_capture = BTreeMap::<u64, Vec<&PairRow>>::new();
@@ -196,7 +204,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
     }
     let mut tally = Tally::default();
     let mut keyed = BTreeMap::<u64, (PairRow, Program)>::new();
-    let mut named = BTreeMap::<u64, &'static str>::new();
+    let mut named = GraphicsStops::new();
     let mut unread = 0u32;
     for (captured, rows) in by_capture {
         let raw = match Program::read(input, captured) {
@@ -226,7 +234,10 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
         };
         // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
         let mut canon = canon;
-        let translation_refusal = match super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+        let mut receipts = [None, None];
+        let translation_refusal = match super::wholeset::relayout_with(
+            &mut canon, crate::gpu::native_frame::stagedecode::push_fits, Some(&mut receipts),
+        ) {
             Ok(named) => named,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
@@ -246,7 +257,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
         // own name, as the compute lowering names it: the draw gives that name, not `store_miss`.
         if let Some(reason) = translation_refusal {
             eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} key={key:016x} reason={reason}");
-            named.insert(key, reason);
+            named.insert(key, (reason, receipts));
         }
         match keyed.get(&key) {
             // The same key from another record of this input: it must agree in the facts the key leaves out.
@@ -290,11 +301,12 @@ fn compute_threads() -> usize {
 /// The input's compute shapes: each lowered program is keyed by its own id (a content id), built into a stage
 /// and committed like a graphics entry. A shape the lowering refuses has no program and no key: counted by name.
 fn compute_entries(
-    c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, input: &Path, list: &mut KeyList, tally: &mut Tally,
+    c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, input: &Path, name: &str, list: &mut KeyList, tally: &mut Tally,
 ) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
-    let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
+    let mut todo = Vec::new();
+    let mut stops = super::receipts::ComputeStops::new(Some(name));
     let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
     // (Shapes written under another words token are named, never read and never an error: the input made again has them under this one.)
     for _ in 0..old_token {
@@ -303,7 +315,8 @@ fn compute_entries(
     for shape in shapes {
         super::floatcensus::note_compute(&shape.capture.header);
         super::lanescensus::note_compute(&shape.capture.code);
-        let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
+        let (lowered, receipt) = super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower_for_store());
+        let lowered = match lowered {
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);
@@ -314,6 +327,7 @@ fn compute_entries(
                 // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`). A dyn_buffers variant
                 // that cannot be made names nothing here: the plain program's own name stands, and a dispatch that needs the
                 // variant is `store_miss_dyn`.
+                stops.note(&shape.capture, shape.wave64, &shape.resources, shape.addresses, &refusal.name, receipt.as_ref())?;
                 if !shape.addresses {
                     list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
                 }
@@ -329,13 +343,13 @@ fn compute_entries(
             tally.have += 1;
             continue;
         }
-        todo.push((k, lowered));
+        todo.push((k, lowered, receipt));
     }
     // One path for the per-save tool and the whole tool (`publish_compute`), on `compute_threads` threads (the driver creates the
     // objects side by side, as the whole tool's build does). A driver or layout failure is not stored: the key is not listed, and the
     // next build tries again.
-    let results = super::wholetool::parallel(&todo, compute_threads(), |(k, lowered)| publish_compute(c, d, shared, *k, lowered));
-    for ((k, _), result) in todo.iter().zip(results) {
+    let results = super::wholetool::parallel(&todo, compute_threads(), |(k, lowered, receipt)| publish_compute(c, d, shared, *k, lowered, receipt.as_ref()));
+    for ((k, _, _), result) in todo.iter().zip(results) {
         match result {
             Ok(Added::New) => tally.added += 1,
             Ok(Added::Already) => tally.have += 1,
@@ -347,13 +361,14 @@ fn compute_entries(
             }
         }
     }
-    Ok(())
+    stops.publish_shared(shared)
 }
 
 /// One lowered compute program published into the shared root under its own id (a content id): written into a stage folder,
 /// its driver binary made and proved, then committed like a graphics entry. `Already` when the root has it.
 pub(super) fn publish_compute(
     c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, k: u64, lowered: &super::compute::Lowered,
+    receipt: Option<&crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::Adopted>,
 ) -> Result<Added, String> {
     use super::computevk;
     if shared.has_entry(k) {
@@ -363,7 +378,7 @@ pub(super) fn publish_compute(
     let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
     let built = lowered.program.encode()
         .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
-        .and_then(|()| computevk::make_binary(c, d, &folder, lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)));
+        .and_then(|()| computevk::make_binary(c, d, &folder, lowered, receipt).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)));
     match built {
         Ok(()) => shared::publish_entry(shared, k, &stage, Kind::Compute),
         Err(why) => {
@@ -433,7 +448,7 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
             .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
             .and_then(|()| atomic_write(&stage.join(super::lax::ENTRY_FILE), super::lax::render_entry(&entry_forms[&k]).as_bytes()).map_err(|e| e.to_string()));
         let built = match built {
-            Ok(()) => computevk::make_binary(c, d, &folder, lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)),
+            Ok(()) => computevk::make_binary(c, d, &folder, lowered, None).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)),
             Err(e) => Err(e),
         };
         match built {

@@ -126,7 +126,7 @@ impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for C
         if W::ENABLED {
             canonical.writes.write().enable_execution();
         }
-        Collected { canonical, what_if: W::Frame::default() }
+        Collected { canonical, what_if: W::start(index) }
     }
 
     fn collecting(frame: &mut Self::Frame) -> &mut Frame { &mut frame.canonical }

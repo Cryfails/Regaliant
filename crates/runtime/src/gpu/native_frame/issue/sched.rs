@@ -1259,6 +1259,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         }
     }
 
+    fn with_what_if_packet_decisions(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+        self.with_what_if_reader_batch(evaluate);
+    }
+
+    fn supplies_short_packet_finding(&self) -> bool {
+        <D::WhatIf as WhatIfPolicy>::ENABLED
+    }
+
     fn what_if_packet_end(&mut self, at: At, flow: super::super::reader::Flow, private_opcode: Option<u32>) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();

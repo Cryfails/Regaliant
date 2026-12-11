@@ -371,6 +371,7 @@ fn all_five_catalogues_use_one_audit() {
     use crate::gpu::native_frame::{reader, stagedecode};
     let translation_runtime = [
         reader::wiftrans4b1::sealed_packet_extent_fixtures(),
+        reader::fixtrreada::fixture_batch(),
         stagedecode::mrt_seal_fixtures(),
         stagedecode::device_offer_seal_fixtures(),
         stagedecode::stage_register_seal_fixtures(),
@@ -378,6 +379,7 @@ fn all_five_catalogues_use_one_audit() {
     let live_only = reader::wiftrans4b1::live_only_reader_proofs();
     let audit = verify(rows, &entries, &translation_runtime, AuditMode::UNIT, &Proofs {
         live_only: &live_only,
+        domains: &reader::fixtrreada::domain_proofs(),
         ..Proofs::default()
     }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.

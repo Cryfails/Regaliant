@@ -482,6 +482,129 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// The UI scale kernel's SPIR-V (the PC setting Menu & HUD Size): the title's HUD layer (binding
+/// 0, premultiplied colour) drawn smaller about the picture's centre into binding 1, each pixel
+/// read bilinearly at its place scaled up by the inverse factor, a place beyond the layer taken
+/// at its nearest edge (so full-screen dims and full-width bars still reach the picture's edges).
+/// Push constants (the mask kernel's count): the size, then the inverse factor (a float), then
+/// unused.
+pub fn uiscale_spirv() -> Vec<u32> {
+    build_uiscale().expect("the UI scale kernel")
+}
+
+fn build_uiscale() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::GlslStd450Op as GLOp;
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageReadWithoutFormat);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let members: Vec<Word> = (0..MASK_PC_DWORDS).map(|_| u32t).collect();
+    let pc = b.type_struct(members);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..MASK_PC_DWORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let mut imgs = Vec::new();
+    for binding in 0..2u32 {
+        let v = global(&mut b, p_img, StorageClass::UniformConstant);
+        b.decorate(v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(v, Decoration::Binding, [lit(binding)]);
+        imgs.push(v);
+    }
+    let c: Vec<Word> = (0..3).map(|v| b.constant_bit32(u32t, v)).collect();
+    let one_i = b.constant_bit32(i32t, 1);
+    let zero = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::new();
+    for &ci in &c {
+        let p = b.access_chain(p_pcu, None, pcv, [ci])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let g = b.load(v3u, None, gid, None, [])?;
+    let x = b.composite_extract(u32t, None, g, [0])?;
+    let y = b.composite_extract(u32t, None, g, [1])?;
+    let in_x = b.u_less_than(bool_, None, x, pcw[0])?;
+    let in_y = b.u_less_than(bool_, None, y, pcw[1])?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let inv = b.bitcast(f32t, None, pcw[2])?;
+    // (Per axis: the place read, clamped into the layer, its two texels and the weight between.)
+    let mut axes = Vec::new();
+    for (v, n) in [(x, pcw[0]), (y, pcw[1])] {
+        let nf = b.convert_u_to_f(f32t, None, n)?;
+        let mid = b.f_mul(f32t, None, nf, half)?;
+        let vf = b.convert_u_to_f(f32t, None, v)?;
+        let centre = b.f_add(f32t, None, vf, half)?;
+        let off = b.f_sub(f32t, None, centre, mid)?;
+        let scaled = b.f_mul(f32t, None, off, inv)?;
+        let back = b.f_add(f32t, None, scaled, mid)?;
+        let at = b.f_sub(f32t, None, back, half)?;
+        let last = b.f_sub(f32t, None, nf, one)?;
+        let kept = b.ext_inst(f32t, None, glsl, GLOp::FClamp as u32, [Operand::IdRef(at), Operand::IdRef(zero), Operand::IdRef(last)])?;
+        let fl = b.ext_inst(f32t, None, glsl, GLOp::Floor as u32, [Operand::IdRef(kept)])?;
+        let t = b.f_sub(f32t, None, kept, fl)?;
+        let i0 = b.convert_f_to_s(i32t, None, fl)?;
+        let ni = b.bitcast(i32t, None, n)?;
+        let last_i = b.i_sub(i32t, None, ni, one_i)?;
+        let next = b.i_add(i32t, None, i0, one_i)?;
+        let i1 = b.ext_inst(i32t, None, glsl, GLOp::SMin as u32, [Operand::IdRef(next), Operand::IdRef(last_i)])?;
+        axes.push((i0, i1, t));
+    }
+    let src = b.load(img, None, imgs[0], None, [])?;
+    let mut texel = |b: &mut Builder, xi: Word, yi: Word| -> Result<Word, rspirv::dr::Error> {
+        let at = b.composite_construct(v2i, None, [xi, yi])?;
+        b.image_read(v4f, None, src, at, None, [])
+    };
+    let t00 = texel(&mut b, axes[0].0, axes[1].0)?;
+    let t10 = texel(&mut b, axes[0].1, axes[1].0)?;
+    let t01 = texel(&mut b, axes[0].0, axes[1].1)?;
+    let t11 = texel(&mut b, axes[0].1, axes[1].1)?;
+    let tx = b.composite_construct(v4f, None, [axes[0].2, axes[0].2, axes[0].2, axes[0].2])?;
+    let ty = b.composite_construct(v4f, None, [axes[1].2, axes[1].2, axes[1].2, axes[1].2])?;
+    let top = b.ext_inst(v4f, None, glsl, GLOp::FMix as u32, [Operand::IdRef(t00), Operand::IdRef(t10), Operand::IdRef(tx)])?;
+    let bottom = b.ext_inst(v4f, None, glsl, GLOp::FMix as u32, [Operand::IdRef(t01), Operand::IdRef(t11), Operand::IdRef(tx)])?;
+    let out = b.ext_inst(v4f, None, glsl, GLOp::FMix as u32, [Operand::IdRef(top), Operand::IdRef(bottom), Operand::IdRef(ty)])?;
+    let xi = b.bitcast(i32t, None, x)?;
+    let yi = b.bitcast(i32t, None, y)?;
+    let at = b.composite_construct(v2i, None, [xi, yi])?;
+    let dst = b.load(img, None, imgs[1], None, [])?;
+    b.image_write(dst, at, out, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL, MERGE_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
 /// The merge's pipeline, its layouts and its descriptor sets: one set per three views, written
 /// once and never changed (a set the GPU may still read is never written again); the sets of
 /// views that go are freed with them (`forget`).
@@ -512,6 +635,11 @@ impl Merge {
     /// The sharpening kernel in the merge's kind of layout (the mask kernel's push constants).
     pub fn sharpen(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
         Self::kernel(device, &sharpen_spirv(), MASK_PC_DWORDS, make)
+    }
+
+    /// The UI scale kernel in the merge's kind of layout (the mask kernel's push constants).
+    pub fn uiscale(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
+        Self::kernel(device, &uiscale_spirv(), MASK_PC_DWORDS, make)
     }
 
     /// The motion kernel in the merge's kind of layout (the mask kernel's push constants).
@@ -677,6 +805,15 @@ mod tests {
         let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
         if let Err(e) = val.validate(super::sharpen_spirv(), None) {
             panic!("the sharpening kernel does not validate: {e}");
+        }
+    }
+
+    #[test]
+    fn the_uiscale_kernel_validates() {
+        use spirv_tools::val::Validator;
+        let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+        if let Err(e) = val.validate(super::uiscale_spirv(), None) {
+            panic!("the UI scale kernel does not validate: {e}");
         }
     }
 

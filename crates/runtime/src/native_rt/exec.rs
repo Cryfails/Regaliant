@@ -21514,22 +21514,11 @@ impl Lister {
         super::upscale::note_done(super::upscale::Done { flip: self.flips, comp_base: t0.key.base, r, o, index: imgs.comp_sampled }, tiles, taa_n, tile_at.len());
     }
 
-    /// Frame generation's HUD-less picture and UI alpha (`upscale::FgIn`, NATIVE-UPSCALERS.md,
-    /// DLSS-G): the output pass drawn again with an image of zeros in its HUD's layer's place
-    /// into native's image of the picture's size and format, then the layer's alpha into the UI
-    /// alpha's image. The layer: the pass's first resource, sampled, of the picture's size, four
-    /// 16-bit floats (the title draws its HUD into a layer of its own, which the pass lays over
-    /// the scaled scene as `rgb + (1 - alpha) scene` before it encodes the picture). Its record
-    /// as the first draw's (stage B's composite and size constants in it).
-    fn fg_hudless(&mut self, key: u64, vrec: &[u32], prog: &'static Prog, rec: &[u32], p: &super::draws::Plan, loads: [Vec<(u32, u64, u32)>; 2]) {
+    /// The output pass's HUD layer (`fg_hudless`): its first resource, sampled, of the picture's
+    /// `size`, four 16-bit floats: the record's place of its handle, and a storage view of it
+    /// (the caller retires it) where it has one.
+    fn hud_layer(&mut self, prog: &'static Prog, rec: &[u32], size: (u32, u32)) -> Option<(usize, Option<ash::vk::ImageView>)> {
         use rdna::translate::native::HandleKind as H;
-        let Some(t0) = p.colors[0].as_ref() else { return };
-        let (size, format, base) = ((t0.key.width, t0.key.height), t0.key.format, t0.key.base);
-        if p.depth.is_some() || p.colors[1..].iter().any(Option::is_some) || !matches!(p.args, ::native::exec::DrawArgs::Direct { .. }) || p.desc.blend[0] & (1 << 30) != 0 {
-            super::framegen::inputs_note(format!("the output pass at flip {} draws with other targets, arguments or blending than expected: no HUD-less picture", self.flips));
-            return;
-        }
-        let mut layer = None;
         for h in &prog.layout.handles {
             if h.resource != 0 || !matches!(h.kind, H::Sampled { .. }) {
                 continue;
@@ -21540,21 +21529,88 @@ impl Lister {
                 continue;
             }
             let view = if n.storage { self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok() } else { None };
-            layer = Some((h.at as usize, view));
-            break;
+            return Some((h.at as usize, view));
         }
-        let Some((at, layer_view)) = layer else {
-            super::framegen::inputs_note(format!("the output pass at flip {} reads no HUD layer of {}x{} as its first resource: no HUD-less picture", self.flips, size.0, size.1));
+        None
+    }
+
+    /// Menu & HUD Size (the PC setting, `pcsettings::ui_size` below 1): the output pass's HUD
+    /// layer drawn at that factor of its size about the picture's centre into native's image
+    /// (`upscale::ui_scaled`), which the pass's record `rec` then names in the layer's place:
+    /// the record's place and the scaled layer's storage view (frame generation's UI alpha).
+    fn ui_scale(&mut self, prog: &'static Prog, rec: &mut [u32], p: &super::draws::Plan, factor: f32) -> Option<(usize, ash::vk::ImageView)> {
+        let t0 = p.colors[0].as_ref()?;
+        let size = (t0.key.width, t0.key.height);
+        let Some((at, view)) = self.hud_layer(prog, rec, size) else {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("native exec: Menu & HUD Size: the output pass at flip {} reads no HUD layer of {}x{}: drawn at its size", self.flips, size.0, size.1);
+            }
+            return None;
+        };
+        let Some(view) = view else {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("native exec: Menu & HUD Size: the HUD layer has no storage view: drawn at its size");
+            }
+            return None;
+        };
+        let r = super::upscale::ui_scaled(&mut self.ex, &mut self.img, view, size, factor);
+        self.ex.retire_views(vec![view]);
+        match r {
+            Ok((index, out)) => {
+                rec[at] = index;
+                Some((at, out))
+            }
+            Err(e) => {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::warn!("native exec: Menu & HUD Size: {e}: the HUD drawn at its size");
+                }
+                None
+            }
+        }
+    }
+
+    /// Frame generation's HUD-less picture and UI alpha (`upscale::FgIn`, NATIVE-UPSCALERS.md,
+    /// DLSS-G): the output pass drawn again with an image of zeros in its HUD's layer's place
+    /// into native's image of the picture's size and format, then the layer's alpha into the UI
+    /// alpha's image. The layer: the pass's first resource, sampled, of the picture's size, four
+    /// 16-bit floats (the title draws its HUD into a layer of its own, which the pass lays over
+    /// the scaled scene as `rgb + (1 - alpha) scene` before it encodes the picture). Its record
+    /// as the first draw's (stage B's composite and size constants in it).
+    fn fg_hudless(&mut self, key: u64, vrec: &[u32], prog: &'static Prog, rec: &[u32], p: &super::draws::Plan, loads: [Vec<(u32, u64, u32)>; 2], scaled: Option<(usize, ash::vk::ImageView)>) {
+        let Some(t0) = p.colors[0].as_ref() else { return };
+        let (size, format, base) = ((t0.key.width, t0.key.height), t0.key.format, t0.key.base);
+        if p.depth.is_some() || p.colors[1..].iter().any(Option::is_some) || !matches!(p.args, ::native::exec::DrawArgs::Direct { .. }) || p.desc.blend[0] & (1 << 30) != 0 {
+            super::framegen::inputs_note(format!("the output pass at flip {} draws with other targets, arguments or blending than expected: no HUD-less picture", self.flips));
             return;
+        }
+        // (With Menu & HUD Size the pass reads native's scaled layer, whose storage view the UI
+        // alpha is taken from: native's own, not retired here.)
+        let (at, layer_view, ours) = match scaled {
+            Some((at, v)) => (at, Some(v), true),
+            None => {
+                let Some((at, layer_view)) = self.hud_layer(prog, rec, size) else {
+                    super::framegen::inputs_note(format!("the output pass at flip {} reads no HUD layer of {}x{} as its first resource: no HUD-less picture", self.flips, size.0, size.1));
+                    return;
+                };
+                (at, layer_view, false)
+            }
         };
         let Some(layer_view) = layer_view else {
             super::framegen::inputs_note("the HUD's layer has no storage view: no UI alpha".to_string());
             return;
         };
+        let retire = |ex: &mut Exec, v: ash::vk::ImageView| {
+            if !ours {
+                ex.retire_views(vec![v]);
+            }
+        };
         let imgs = match super::upscale::fg_in_images(&mut self.ex, &mut self.img, format, size) {
             Ok(x) => x,
             Err(e) => {
-                self.ex.retire_views(vec![layer_view]);
+                retire(&mut self.ex, layer_view);
                 super::framegen::inputs_note(e);
                 return;
             }
@@ -21563,14 +21619,14 @@ impl Lister {
         rec2[at] = imgs.empty_index;
         let targets = ::native::exec::Targets { colors: [Some(imgs.hudless_view), None, None, None, None, None, None, None], depth: None, extent: p.extent, ds_clear: None };
         let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else {
-            self.ex.retire_views(vec![layer_view]);
+            retire(&mut self.ex, layer_view);
             return;
         };
         self.ex.rec_loads = loads;
         let r2 = self.ex.draw(pipe, vrec, Some(&rec2), &targets, &p.dynamic, p.args);
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         let r3 = r2.and_then(|_| super::upscale::fg_ui_alpha(&mut self.ex, layer_view, size, imgs.ui_view));
-        self.ex.retire_views(vec![layer_view]);
+        retire(&mut self.ex, layer_view);
         match r3 {
             Ok(()) => super::upscale::fg_in_drawn(base, self.flips),
             Err(e) => super::framegen::inputs_note(format!("the HUD-less picture at flip {}: {e}", self.flips)),
@@ -22600,6 +22656,13 @@ impl Lister {
                 }
             }
         }
+        // (Menu & HUD Size: the output pass's HUD layer drawn smaller, `ui_scale`.)
+        let mut prec = prec;
+        let ui = crate::pcsettings::ui_size();
+        let ui_scaled = match (post, prec.as_mut()) {
+            (Some((2, prog)), Some((rec, _))) if ui < 0.999 && ui > 0.1 && d.item_of.is_empty() => self.ui_scale(prog, rec, p, ui),
+            _ => None,
+        };
         let t_tgt = Tick::now();
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
@@ -22664,6 +22727,7 @@ impl Lister {
         if let (Some((2, prog)), Some(ranges), Some((rec, _))) = (post, out_ranges, prec.as_mut()) {
             out_restore = Self::upscale_output_pass(&mut self.ex, &self.img, self.flips, prog, rec, ranges);
         }
+
         let r = if d.item_of.is_empty() {
             self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
         } else {
@@ -22687,7 +22751,7 @@ impl Lister {
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         // (Before stage B's size constants are put back: the second draw reads them as the first.)
         if let (Some((2, prog)), Some(loads), Some((rec, _)), true) = (post, hl_loads, prec.as_ref(), r.is_ok()) {
-            self.fg_hudless(key, &vrec, prog, rec, p, loads);
+            self.fg_hudless(key, &vrec, prog, rec, p, loads, ui_scaled);
         }
         if let Some(stash) = out_restore {
             super::upscale::output_pass_restore(&mut self.ex, stash);

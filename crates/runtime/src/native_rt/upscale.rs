@@ -677,6 +677,8 @@ const VIEW_HOLD: u64 = 120;
 /// The upscalers' state on the executor (one executor thread; a static so that the executor's
 /// state needs no field for a choice most runs leave off).
 pub struct Up {
+    /// Menu & HUD Size's scaled HUD layer (`ui_scaled`).
+    ui: UiScale,
     fsr: Option<Arc<Mutex<Fsr>>>,
     dlss: Option<Arc<Mutex<Dlss>>>,
     xess: Option<Arc<Mutex<Xess>>>,
@@ -837,6 +839,85 @@ pub fn fg_in_images(ex: &mut Exec, img: &mut super::images::Reg, format: vk::For
     }
     let (h, u, e) = (f.hudless.as_ref().expect("made"), f.ui.as_ref().expect("made"), f.empty.as_ref().expect("made"));
     Ok(FgImages { hudless_view: h.1, empty_index: e.2, ui_view: u.1 })
+}
+
+/// Menu & HUD Size (the PC setting, `pcsettings::ui_size`): the UI scale kernel and the image
+/// the output pass's HUD layer is drawn smaller into (four half floats at the picture's size),
+/// with its view as the pass samples it at its heap index and its storage view.
+struct UiScale {
+    k: Option<Merge>,
+    failed: bool,
+    img: Option<(NImage, vk::ImageView, u32, vk::ImageView)>,
+}
+
+/// The output pass's HUD layer (`layer`, a storage view of it, at `size`) drawn at `factor` of
+/// its size about the picture's centre into native's image, by the UI scale kernel in a hook
+/// before the pass (`Front::ui_scale`): that image's heap index (sampled), for the pass's record
+/// in the layer's place, and its storage view (frame generation's UI alpha is taken from it).
+pub fn ui_scaled(ex: &mut Exec, img: &mut super::images::Reg, layer: vk::ImageView, size: (u32, u32), factor: f32) -> Result<(u32, vk::ImageView), String> {
+    use rdna::translate::NumClass;
+    use rdna::translate::native::HEAP_SAMPLED;
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    let up = g.get_or_insert_with(Up::new);
+    let u = &mut up.ui;
+    if u.failed {
+        return Err("the UI scale kernel could not be made".into());
+    }
+    if u.k.is_none() {
+        let device = ex.gpu.device.clone();
+        let gpu = &ex.gpu;
+        match Merge::uiscale(&device, |spirv, layout| gpu.compute_pipeline(spirv, layout).map(|(p, _)| p)) {
+            Ok(m) => u.k = Some(m),
+            Err(e) => {
+                u.failed = true;
+                return Err(format!("the UI scale kernel could not be made: {e}"));
+            }
+        }
+    }
+    if u.img.as_ref().is_some_and(|i| (i.0.desc.width, i.0.desc.height) != size) {
+        let (n, v, _, sv) = u.img.take().expect("checked");
+        // (Its heap index stays this kind's: taken again for the next size.)
+        ex.retire_image(n, vec![v, sv]);
+    }
+    if u.img.is_none() {
+        let desc = ImageDesc { format: vk::Format::R16G16B16A16_SFLOAT, width: size.0, height: size.1, layers: 1, levels: 1, ty3d: false, cube: false };
+        let n = ex.make_image(&desc)?;
+        if !n.storage {
+            ex.retire_image(n, Vec::new());
+            return Err("no storage image for the scaled HUD layer".into());
+        }
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, n.desc.format, vk::ComponentMapping::default(), 0, 1, 0, 1, false) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(format!("the scaled HUD layer's view: {e}"));
+            }
+        };
+        let sv = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, n.desc.format, vk::ComponentMapping::default(), 0, 1, 0, 1, true) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, vec![v]);
+                return Err(format!("the scaled HUD layer's storage view: {e}"));
+            }
+        };
+        let Some(i) = img.own_index(false, NumClass::Float) else {
+            ex.retire_image(n, vec![v, sv]);
+            return Err("no heap index left for the scaled HUD layer".into());
+        };
+        ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
+        crate::info!("native exec: Menu & HUD Size: the scaled HUD layer's image made at {}x{}", size.0, size.1);
+        u.img = Some((n, v, i, sv));
+    }
+    let (index, out) = u.img.as_ref().map(|i| (i.2, i.3)).expect("made");
+    let k = u.k.as_mut().expect("made");
+    let set = k.set_once([layer, out, out])?;
+    let (pipeline, layout, pool) = (k.pipeline, k.layout, k.pool());
+    let pc = [size.0, size.1, (1.0 / factor).to_bits(), 0, 0, 0, 0];
+    let device = ex.gpu.device.clone();
+    let dev = device.clone();
+    let r = ex.hook_tagged(TAG_UI_SCALE, Box::new(move |cb| unsafe { Merge::record_mask(&dev, cb, pipeline, layout, set, pc) }));
+    ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
+    r.map(|()| (index, out))
 }
 
 /// The HUD's layer (`layer`, a storage view of it, `size`) into frame generation's UI alpha
@@ -1112,7 +1193,7 @@ fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
 
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
+        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -2277,6 +2358,8 @@ pub const TAG_CONSTS_OUT: u64 = 0xa6;
 pub const TAG_FG: u64 = 0xa7;
 /// Frame generation's HUD-less picture and UI alpha (`fg_ui_alpha`, the empty layer's clear).
 pub const TAG_FG_IN: u64 = 0xa8;
+/// Menu & HUD Size's scaled HUD layer (`ui_scaled`).
+pub const TAG_UI_SCALE: u64 = 0xa9;
 
 /// This frame's plan for its composite (`PLAN`), if one is waiting (`Run::draw` keeps the
 /// composite's own loads for its second draw only then).

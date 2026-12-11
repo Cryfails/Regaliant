@@ -16,6 +16,7 @@ pub(crate) mod replay;
 pub(crate) mod retired;
 pub(crate) mod spill;
 pub(crate) mod translation_replay;
+pub(crate) mod verify_fold;
 #[cfg(test)]
 mod tests;
 
@@ -113,7 +114,7 @@ fn valid_retirement(proof: &RetiredProof<'_>) -> bool {
         && (proof.executable)()
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Proofs<'a> {
     pub domains: &'a [DomainProof<'a>],
     pub absent: &'a [AbsentInputProof<'a>],
@@ -509,20 +510,46 @@ pub(crate) fn report_replay<'a>(
     device_row: RowKey<'_>,
     text: &mut String,
 ) {
-    let mut registry = BTreeMap::<_, Vec<_>>::new();
-    for entry in entries {
-        registry.entry(entry.row).or_default().push(entry);
+    let mut fold = ComputeFold::new(entries);
+    for batch in batches {
+        fold.batch(batch, frame_run, device_run, device_row);
     }
-    let mut matched = 0;
-    let mut invalid = 0;
-    let mut unobserved = 0;
-    for (batch_id, batch) in batches.into_iter().enumerate() {
+    fold.report(text);
+}
+
+/// The compute seal replay as a running fold (fixm4mem3): each batch's replay attempts are paired with
+/// its events (an evaluation's attempt and its events are committed to the same batch before the
+/// command ends), the counts carry on, and the per-event lines keep a count, the first occurrence and
+/// at most replay::SEAL_EVENT_SAMPLES full lines per key; every drop is a named line.
+pub(crate) struct ComputeFold<'e> {
+    registry: BTreeMap<RowKey<'e>, Vec<&'e Entry<'e>>>,
+    matched: usize,
+    invalid: usize,
+    unobserved: usize,
+    batches: usize,
+    lines: replay::LineCap<(bool, RowKey<'static>, &'static str, Outcome, &'static str)>,
+    text: String,
+}
+
+impl<'e> ComputeFold<'e> {
+    pub(crate) fn new(entries: &'e [Entry<'e>]) -> Self {
+        let mut registry = BTreeMap::<_, Vec<_>>::new();
+        for entry in entries {
+            registry.entry(entry.row).or_default().push(entry);
+        }
+        Self { registry, matched: 0, invalid: 0, unobserved: 0, batches: 0, lines: replay::LineCap::new("compute_seal"), text: String::new() }
+    }
+
+    pub(crate) fn batch(&mut self, batch: &WitnessBatch, frame_run: Run, device_run: Run, device_row: RowKey<'_>) {
+        let batch_id = self.batches;
+        self.batches += 1;
         let mut attempts: BTreeMap<_, _> = batch.replay_attempts()
             .filter(|(_, input)| input.row.family == "wifcomp")
             .map(|(sequence, input)| (sequence, (input, false)))
             .collect();
         for (witness, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifcomp") {
             let run = if input.row == device_row { device_run } else { frame_run };
+            let registry = &self.registry;
             let accepted = attempts.get_mut(&sequence).is_some_and(|(expected, adopted)| {
                 if *expected == input && input.run == run && provenance_valid(input)
                     && registry.get(&input.row).is_some_and(|rows| {
@@ -535,22 +562,39 @@ pub(crate) fn report_replay<'a>(
                     false
                 }
             });
-            if accepted { matched += 1; } else { invalid += 1; }
+            if accepted { self.matched += 1; } else { self.invalid += 1; }
+            if !self.lines.admit((accepted, input.row, witness.branch(), witness.outcome(), input.class), input.occurrence.command, input.run) {
+                continue;
+            }
             let (file, line, column) = witness.site();
-            let _ = writeln!(text,
+            let _ = writeln!(self.text,
                 "compute_seal accepted={accepted} batch={batch_id} evaluation={sequence} row={:?} scenario={} class={} capture={:?} occurrence={:?} offer={} specialization={:?} provenance={:?} predicate={} branch={} outcome={:?} consumer={} site={file}:{line}:{column}",
                 input.row, input.scenario, input.class, input.run, input.occurrence, input.device_offer,
                 input.specialization, input.provenance, witness.predicate(), witness.branch(), witness.outcome(), witness.consumption());
         }
         for (sequence, (input, observed)) in attempts {
             if !observed {
-                unobserved += 1;
-                let _ = writeln!(text, "compute_seal unobserved batch={batch_id} evaluation={sequence} row={:?} scenario={} class={} capture={:?} occurrence={:?}",
+                self.unobserved += 1;
+                if !self.lines.admit((false, input.row, "unobserved", Outcome::Fail, input.class), input.occurrence.command, input.run) {
+                    continue;
+                }
+                let _ = writeln!(self.text, "compute_seal unobserved batch={batch_id} evaluation={sequence} row={:?} scenario={} class={} capture={:?} occurrence={:?}",
                     input.row, input.scenario, input.class, input.run, input.occurrence);
             }
         }
     }
-    let _ = writeln!(text, "compute_seal_replay matched={matched} invalid={invalid} unobserved={unobserved}");
+
+    /// Bytes of report text held until the frame's report.
+    pub(crate) fn held_text(&self) -> usize {
+        self.text.capacity()
+    }
+
+    pub(crate) fn report(&self, text: &mut String) {
+        text.push_str(&self.text);
+        self.lines.report(text, |(accepted, row, branch, outcome, class)|
+            format!("{accepted}/{}/{branch}/{outcome:?}/{class}", display_key(*row)));
+        let _ = writeln!(text, "compute_seal_replay matched={} invalid={} unobserved={}", self.matched, self.invalid, self.unobserved);
+    }
 }
 
 fn display_key<'a>(key: RowKey<'a>) -> impl fmt::Display + 'a {
@@ -572,25 +616,10 @@ fn missing_evidence(
     report: &mut Vec<String>,
     want: &Entry<'_>,
     occurrence: Option<Occurrence>,
-    nearest: Option<(Missing, &Evidence<'_>)>,
+    nearest: Option<(Missing, &str)>,
 ) {
     let key = display_key(want.row);
-    let (reason, actual) = nearest.map_or(
-        (Missing::NoCommittedEvaluation, String::from("none")),
-        |(reason, event)| {
-            let (file, line, column) = event.witness.site();
-            (
-                reason,
-                format!(
-                    "{} {} {:?} eval={} {file}:{line}:{column}",
-                    event.input.provenance.kind().code(),
-                    event.witness.branch(),
-                    event.witness.outcome(),
-                    event.sequence
-                ),
-            )
-        },
-    );
+    let (reason, actual) = nearest.unwrap_or((Missing::NoCommittedEvaluation, "none"));
     report.push(format!(
         "{key} | scenario={} class={} branch={} outcome={:?} occurrence={occurrence:?} | prescribed={} actual={actual} | {reason:?} | proof={}",
         want.scenario, want.class, want.binding.branch, want.binding.outcome, want.kind.code(), want.proof,
@@ -615,306 +644,12 @@ pub(crate) fn verify_with_recording_gaps<'a>(
     batches: impl IntoIterator<Item = &'a WitnessBatch>,
     mode: AuditMode<'a>,
     proofs: &Proofs<'a>,
-    mut recording_gaps: BTreeMap<RowKey<'a>, Vec<String>>,
+    recording_gaps: BTreeMap<RowKey<'a>, Vec<String>>,
 ) -> Result<Audit, String> {
-    let mut by_row: BTreeMap<_, (Row<'a>, Vec<_>)> = BTreeMap::new();
-    for row in rows {
-        if by_row.insert(row.key, (row, Vec::new())).is_some() {
-            return Err(format!("duplicate catalogue key {}", display_key(row.key)));
-        }
-    }
-    if by_row.is_empty() {
-        return Err("seal audit has no catalogue rows".into());
-    }
-    if let Some(row) = recording_gaps.keys().find(|row| !by_row.contains_key(*row)) {
-        return Err(format!("unregistered recording gap: {}", display_key(*row)));
-    }
-    for entry in entries {
-        by_row
-            .get_mut(&entry.row)
-            .ok_or_else(|| {
-                format!(
-                    "seal crosswalk key missing from catalogue: {}",
-                    display_key(entry.row)
-                )
-            })?
-            .1
-            .push(entry);
-    }
-    let mut evidence = BTreeMap::<_, Vec<_>>::new();
+    // fixm4mem3: the same fold a replay frame feeds per command, fed every batch here.
+    let mut fold = verify_fold::VerifyFold::new(rows, entries, mode, proofs)?;
     for batch in batches {
-        for (witness, sequence, input) in batch.events() {
-            if !by_row.contains_key(&input.row) {
-                // A replay frame's batches carry every family's evidence. An audit of one family
-                // leaves another registered family's rows to that family's own audit.
-                if matches!(mode, AuditMode::Replay { .. })
-                    && catalogues::FAMILIES.contains(&input.row.family)
-                    && by_row.values().all(|(row, _)| row.key.family != input.row.family)
-                {
-                    continue;
-                }
-                return Err(format!(
-                    "unregistered evidence row: {}",
-                    display_key(input.row)
-                ));
-            }
-            evidence.entry(input.row).or_default().push(Evidence {
-                witness,
-                sequence,
-                input,
-            });
-        }
+        fold.batch(batch);
     }
-
-    let batch_rows: BTreeSet<_> = proofs.domains.iter().filter_map(|proof| match proof.direction {
-        Direction::DeviceReportsAtBatch { batch } => Some(batch),
-        _ => None,
-    }).collect();
-    let mut batch_witnesses = BTreeSet::new();
-    let mut batch_scoped = Vec::new();
-    let mut audit = Audit {
-        families: BTreeMap::new(),
-        gaps: Vec::new(),
-        retired: Vec::new(),
-        expected_branches: 0,
-        missing_branches: 0,
-        expected_classes: 0,
-        missing_classes: 0,
-        unregistered_kinds: 0,
-    };
-    for (key, (row, requirements)) in by_row {
-        let count = audit.families.entry(key.family.into()).or_default();
-        count.rows += 1;
-        let row_events = evidence.get(&key).map(Vec::as_slice).unwrap_or_default();
-        if row.retired {
-            let mut matches = proofs.retired.iter().filter(|proof| proof.row == key);
-            if let Some(proof) = matches.next().filter(|proof| valid_retirement(proof))
-                && matches.next().is_none() && requirements.is_empty() && row_events.is_empty()
-            {
-                count.retired += 1;
-                audit.retired.push(format!(
-                    "RETIRED {} | replacements={} | test={}",
-                    display_key(key), proof.replacements.join(", "), proof.test,
-                ));
-            } else {
-                count.gaps += 1;
-                audit.gaps.push(format!("{} | invalid retirement proof or remaining witness credit", display_key(key)));
-            }
-            continue;
-        }
-        let mut domain_proofs = proofs.domains.iter().filter(|proof| proof.row == key);
-        let domain = domain_proofs.next();
-        if let Some(proof) = domain
-            && let Direction::DeviceReportsAtBatch { batch } = proof.direction
-            && domain_proofs.next().is_none()
-            && row.kinds == "G"
-            && requirements.is_empty()
-            && row_events.is_empty()
-            && mode.expected().iter().all(|input| input.row != key)
-            && proof.classes.is_empty()
-            && proof.source == row.source
-            && nonempty(proof.premises)
-            && nonempty(proof.exclusion)
-            && nonempty(proof.test)
-            && (proof.executable)(proof.classes, proof.premises)
-        {
-            batch_scoped.push((key, batch, proof.predicate, proof.branch, proof.test));
-            continue;
-        }
-        let row_kinds: BTreeSet<_> = row
-            .kinds
-            .split('/')
-            .map(|kind| {
-                InputKind::parse(kind)
-                    .ok_or_else(|| format!("{} | invalid prescribed kind {kind}", display_key(key)))
-            })
-            .collect::<Result<_, _>>()?;
-        let registered_kinds: BTreeSet<_> = requirements.iter().map(|row| row.kind).collect();
-        if !registered_kinds.is_subset(&row_kinds) {
-            return Err(format!(
-                "{} | crosswalk uses kinds outside the catalogue prescription",
-                display_key(key)
-            ));
-        }
-        let mut row_gaps = Vec::new();
-        // Obligations closed by a sealed stop over a proved absent operand.
-        let mut absent_closed = Vec::new();
-        let mut classes = BTreeSet::new();
-        let mut missing_classes = BTreeSet::new();
-        for want in &requirements {
-            let class = (want.scenario, want.kind, want.class);
-            classes.insert(class);
-            let instances = matching_instances(mode, want);
-            audit.expected_branches += instances.len().max(1);
-            if instances.is_empty() {
-                audit.missing_branches += 1;
-                missing_classes.insert(class);
-                missing_evidence(&mut row_gaps, want, None, None);
-            }
-            for instance in instances {
-                let mut nearest = None;
-                let committed =
-                    row_events
-                        .iter()
-                        .any(|event| match admit(event, want, mode, instance, proofs.absent) {
-                            Ok(()) => {
-                                if matches!(event.input.provenance, Provenance::Absent { .. }) {
-                                    absent_closed.push(*want);
-                                }
-                                true
-                            }
-                            Err(reason) => {
-                                if nearest.is_none_or(|(prior, _)| reason > prior) {
-                                    nearest = Some((reason, event));
-                                }
-                                false
-                            }
-                        });
-                if !committed {
-                    audit.missing_branches += 1;
-                    missing_classes.insert(class);
-                    missing_evidence(
-                        &mut row_gaps,
-                        want,
-                        instance.map(|input| input.occurrence),
-                        nearest,
-                    );
-                }
-            }
-        }
-        audit.expected_classes += classes.len();
-        audit.missing_classes += missing_classes.len();
-        let unregistered: Vec<_> = row_kinds.difference(&registered_kinds).copied().collect();
-        audit.unregistered_kinds += unregistered.len();
-        for kind in &unregistered {
-            row_gaps.push(format!(
-                "{} | prescribed={} actual=none | missing class/branch registration | source={}",
-                display_key(key),
-                kind.code(),
-                row.source
-            ));
-        }
-
-        let outcomes: BTreeSet<_> = requirements.iter().map(|row| row.binding.outcome).collect();
-        let direction = match (outcomes.len(), outcomes.first()) {
-            (1, Some(ExpectedOutcome::Pass)) => Some(Direction::PassesForAll),
-            (1, Some(ExpectedOutcome::Fail)) => Some(Direction::FailsForAll),
-            _ => None,
-        };
-        let inaccessible = domain.is_some_and(|proof| {
-            requirements.is_empty()
-                && proof.direction == Direction::UpstreamInaccessible
-                && proof.classes.is_empty()
-                && nonempty(proof.premises)
-                && nonempty(proof.exclusion)
-                && nonempty(proof.test)
-                && proof.source == row.source
-                && (proof.executable)(proof.classes, proof.premises)
-                && proof.earlier_stop.is_some_and(|earlier| {
-                    let mut suppressed = mode
-                        .expected()
-                        .iter()
-                        .filter(|input| input.row == key)
-                        .peekable();
-                    suppressed.peek().is_some()
-                        && suppressed.all(|target| {
-                            proof.stop_inputs.iter().any(|stop| {
-                                stop.run == target.run
-                                    && stop.run == mode.run()
-                                    && stop.occurrence == target.occurrence
-                                    && stop.device_offer == target.device_offer
-                                    && stop.specialization == target.specialization
-                                    && evidence.get(&stop.row).is_some_and(|events| {
-                                        events.iter().any(|event| {
-                                            event.input == stop
-                                                && event.witness.branch() == earlier
-                                                && event.witness.outcome() == Outcome::Fail
-                                        })
-                                    })
-                            })
-                        })
-                })
-        });
-        if let Some(gaps) = recording_gaps.remove(&key).filter(|gaps| !gaps.is_empty()) {
-            count.gaps += 1;
-            audit.gaps.extend(row_gaps);
-            audit.gaps.extend(gaps.into_iter().map(|gap| format!("{} | {gap}", display_key(key))));
-        } else if inaccessible {
-            count.one_sided += 1;
-        } else if row_gaps.is_empty() && !absent_closed.is_empty() {
-            // The present case must fall to the stop's own registered pass arm: another
-            // row's, or this row's own (every entry of this row is a requirement, and
-            // row_gaps being empty proves it witnessed).
-            let unpaired: Vec<_> = absent_closed.iter().filter(|want| {
-                !entries.iter().any(|other| other.binding.predicate == want.binding.predicate
-                    && other.binding.outcome == ExpectedOutcome::Pass)
-            }).map(|want| want.binding.predicate).collect();
-            if unpaired.is_empty() {
-                count.residual += 1;
-            } else {
-                count.gaps += 1;
-                audit.gaps.push(format!(
-                    "{} | absent input stop has no registered present witness: {}",
-                    display_key(key), unpaired.join(", "),
-                ));
-            }
-        } else if row_gaps.is_empty() {
-            if let Some(direction) = direction {
-                if domain.is_some_and(|proof| valid_domain(proof, &requirements, direction)) {
-                    count.one_sided += 1;
-                } else {
-                    count.gaps += 1;
-                    audit.gaps.push(format!(
-                        "{} | missing one-sided domain proof {direction:?} | source={}",
-                        display_key(key),
-                        row.source
-                    ));
-                }
-            } else {
-                count.witnessed += 1;
-                if batch_rows.contains(&key)
-                    && row.kinds == "G"
-                    && row_events.iter().all(|event| {
-                        event.input.occurrence.command == crate::gpu::native_frame::issue::seam::Unrun::NO_CMD
-                            && event.input.provenance.kind() == InputKind::Device
-                    })
-                {
-                    for failure in requirements.iter().filter(|entry| entry.binding.outcome == ExpectedOutcome::Fail) {
-                        let predicate = failure.binding.predicate;
-                        if requirements.iter().any(|entry| {
-                            entry.binding.predicate == predicate && entry.binding.outcome == ExpectedOutcome::Pass
-                        }) {
-                            batch_witnesses.insert((key, predicate, failure.binding.branch));
-                        }
-                    }
-                }
-            }
-        } else if requirements.is_empty()
-            && proofs.live_only.iter().any(|proof| {
-                proof.row == key
-                    && catalogues::known_boundary(proof.boundary)
-                    && nonempty(proof.boundary.function)
-                    && nonempty(proof.reason)
-                    && nonempty(proof.reference)
-            })
-        {
-            count.live_only += 1;
-        } else {
-            count.gaps += 1;
-            audit.gaps.extend(row_gaps);
-        }
-    }
-    for (key, batch, predicate, branch, test) in batch_scoped {
-        let count = audit.families.get_mut(key.family).expect("counted command row");
-        if batch_witnesses.contains(&(batch, predicate, branch)) {
-            count.one_sided += 1;
-        } else {
-            count.gaps += 1;
-            audit.gaps.push(format!(
-                "{} | prescribed=G | missing paired batch evidence: {} | predicate={predicate} | proof={test}",
-                display_key(key), display_key(batch),
-            ));
-        }
-    }
-    Ok(audit)
+    fold.finish(recording_gaps)
 }

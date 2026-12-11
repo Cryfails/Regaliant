@@ -556,6 +556,7 @@ impl Scope {
         }
     }
 
+#[cfg(test)]
     pub(crate) fn image_witness_batches(&self) -> impl Iterator<Item = &rdna::seal::WitnessBatch> {
         std::iter::once(&self.sealed).chain(&self.image_sealed).chain(self.target_sealed.iter().filter_map(|(_, batch)| batch.as_ref()))
     }
@@ -644,14 +645,8 @@ impl Scope {
             if matches!(visit.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { exact += 1; }
         }
         for row in &self.image_visits { visit(row.rule, row.part); }
-        for (witness, _, input) in self.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
-            .filter(|(_, _, input)| input.row.family == "wifimg")
-        {
-            let occurrence = input.occurrence;
-            let _ = writeln!(text, "image_seal check={} branch={} command={:#x} version={} generation={} outcome={:?} kind={:?} part={} specialization={:?}",
-                input.row.check, witness.branch(), occurrence.command, occurrence.version, occurrence.generation,
-                witness.outcome(), input.provenance.kind(), input.row.part, input.specialization);
-        }
+        // fixm4mem3: folded per command (seal_fold), capped per key, each drop a named line.
+        self.report_folded_image_seals(text);
         for shadows in self.image_command_shadows.iter().chain(std::iter::once(&self.image_shadows)) {
             for survey in shadows.surveys() {
                 let _ = writeln!(text, "image_survey check={} part={} operand={:?}", survey.row.check, survey.row.part, survey.operand);

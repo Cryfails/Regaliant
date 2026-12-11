@@ -385,8 +385,21 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
     }
 }
 
+pub(super) type ShaderSealCap = crate::seal_audit::replay::LineCap<(&'static str, &'static str, rdna::seal::Outcome, &'static str)>;
+
+pub(super) fn shader_seal_cap() -> ShaderSealCap {
+    crate::seal_audit::replay::LineCap::new("shader_seal")
+}
+
+#[cfg(test)]
 pub(super) fn report_sealed(batch: &rdna::seal::WitnessBatch, text: &mut String) {
-    let mut cap = crate::seal_audit::replay::LineCap::new("shader_seal");
+    let mut cap = shader_seal_cap();
+    report_sealed_capped(&mut cap, batch, text);
+    report_shader_seal_cap(&cap, text);
+}
+
+/// One batch's shader_seal lines under the frame's running cap (fixm4mem3: folded per command).
+pub(super) fn report_sealed_capped(cap: &mut ShaderSealCap, batch: &rdna::seal::WitnessBatch, text: &mut String) {
     for (event, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wiftrans") {
         if !cap.admit((input.row.check, event.branch(), event.outcome(), input.class), input.occurrence.command, input.run) {
             continue;
@@ -395,7 +408,11 @@ pub(super) fn report_sealed(batch: &rdna::seal::WitnessBatch, text: &mut String)
             "shader_seal check={} branch={} outcome={:?} class={} kind={} command={} version={} generation={:#x} offer={:#x} sequence={} scenario={}",
             input.row.check, event.branch(), event.outcome(), input.class, input.provenance.kind().code(),
             input.occurrence.command, input.occurrence.version, input.occurrence.generation, input.device_offer, sequence, input.scenario);
-    }    cap.report(text, |(check, branch, outcome, class)| format!("{check}/{branch}/{outcome:?}/{class}"));
+    }
+}
+
+pub(super) fn report_shader_seal_cap(cap: &ShaderSealCap, text: &mut String) {
+    cap.report(text, |(check, branch, outcome, class)| format!("{check}/{branch}/{outcome:?}/{class}"));
 }
 
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {

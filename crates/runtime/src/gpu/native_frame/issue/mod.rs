@@ -414,11 +414,18 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
         use allwhy::what_if::Policy as _;
         let cp_seal = D::WhatIf::cp_seal_frame(&sh.book, capture);
+        if D::WhatIf::ENABLED {
+            D::what_if(&mut sh.world().allwhy).cp_seal_source = D::WhatIf::cp_seal_source(&cp_seal);
+        }
         let seeds = seeds.as_deref().unwrap_or(&[]);
         let ends = walk(&sh, &plan, seeds);
         if D::WhatIf::ENABLED {
             let batches = D::WhatIf::finish_cp_seal(cp_seal);
-            D::what_if(&mut sh.world().allwhy).cp_seal_batches = batches;
+            let mut w = sh.world();
+            let scope = D::what_if(&mut w.allwhy);
+            scope.cp_seal_source = None;
+            // Chunks folded at command ends are gone; these are the rest.
+            scope.cp_seal_batches.extend(batches);
         }
         let display = save.meta.display[frame];
         let mut picture = None;

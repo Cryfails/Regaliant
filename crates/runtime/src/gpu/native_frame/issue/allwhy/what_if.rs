@@ -31,12 +31,12 @@ pub(crate) mod wifrange;
 pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
 pub(crate) mod translation_seal;
+mod seal_fold;
 
 pub(crate) use rdna::seal::{Off, On};
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
 use crate::gpu::native_frame::effects::{LabelBook, fixcompa_capture};
 use std::sync::Arc;
-use crate::seal_audit::{self, replay};
 
 mod sealed {
     pub trait Sealed {}
@@ -59,6 +59,8 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
 
     fn start(_: usize) -> Self::Frame { Self::Frame::default() }
     fn cp_seal_frame(book: &Arc<LabelBook>, capture: u64) -> Self::CpSealFrame;
+    /// The CP capture's handle for the frame's per-command fold.
+    fn cp_seal_source(frame: &Self::CpSealFrame) -> Option<fixcompa_capture::Source>;
     fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch>;
     fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue;
     fn cp_evaluation(
@@ -96,6 +98,8 @@ impl Policy for Off {
 
     #[inline(always)]
     fn cp_seal_frame(_: &Arc<LabelBook>, _: u64) {}
+    #[inline(always)]
+    fn cp_seal_source(_: &()) -> Option<fixcompa_capture::Source> { None }
     #[inline(always)]
     fn finish_cp_seal(_: ()) -> Vec<WitnessBatch> { Vec::new() }
     #[inline(always)]
@@ -141,6 +145,7 @@ impl Policy for On {
         fixcompa_capture::Capture::start(book, capture)
     }
     fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch> { frame.finish() }
+    fn cp_seal_source(frame: &Self::CpSealFrame) -> Option<fixcompa_capture::Source> { Some(frame.source()) }
     fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue {
         fixcompa_capture::Queue::attach(book)
     }
@@ -569,6 +574,12 @@ pub(crate) struct Scope {
     rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,
     private_shader_cost: shader_probe::Cost,
+    /// The seal audit folded per command (fixm4mem3); built at the first command end.
+    fold: Option<Box<seal_fold::Fold>>,
+    /// Command ends seen, for the whatif_held line.
+    command_ends: usize,
+    /// The CP queue readers' handed-over batches, taken at each command end.
+    pub(in crate::gpu::native_frame) cp_seal_source: Option<fixcompa_capture::Source>,
 }
 
 struct Snapshot {
@@ -1338,54 +1349,18 @@ impl Scope {
         }
     }
 
-    fn report_replay_seals(&self, frame: usize, text: &mut String, spill: Option<&mut crate::seal_audit::spill::Spill>) {
-        if self.sealed_capture.is_none() {
-            return;
+    /// A command has ended (run-all: the next packet starts). Every 1,000 command ends a whatif_held line
+    /// on stderr names what the frame still holds after the fold: one count over the held batches and
+    /// check records, cost O(held) per 1,000 commands.
+    pub(crate) fn command_end(&mut self) {
+        self.fold_command();
+        self.command_ends += 1;
+        if self.command_ends % seal_fold::HELD_LINE_EVERY == 0 {
+            let held = self.held();
+            let (folds, folded) = self.fold_counts();
+            eprintln!("whatif_held commands={} events={} bytes={} folds={folds} folded_events={folded}",
+                self.command_ends, held.events, held.bytes);
         }
-        let _ = writeln!(text, "# SEALED REPLAY frame={frame} fenced={}", self.fenced);
-        let registry = match replay::registry() {
-            Ok(registry) => registry,
-            Err(reason) => {
-                let _ = writeln!(text, "seal_replay_failed={reason:?}");
-                return;
-            }
-        };
-        let mut audit = replay::Frame::new(registry, &self.range_expected);
-        audit.set_spill(spill);
-        audit.batch("native_command", &self.sealed, |input| self.translation_seal.specialization(input), text);
-        for batch in self.translation_seal.adopted_batches() {
-            audit.batch("native_shader_translation", batch, |input| self.translation_seal.specialization(input), text);
-        }
-        for adopted in &self.sealed_translations {
-            adopted.feed_replay(&mut audit, None, text);
-        }
-        self.translation_selections.feed_replay(&mut audit, text);
-        for batch in self.image_witness_batches().skip(1) {
-            audit.batch("native_image_or_fence", batch, |_| None, text);
-        }
-        for batch in &self.range_call_batches {
-            audit.batch("native_range_operand", batch, |_| None, text);
-        }
-        for (provider, batch) in [
-            ("native_fill_program", &self.fill_program_sealed),
-            ("native_compute_overwrite", &self.overwrite_requests),
-            ("device_initialization", &self.device_seal),
-        ] {
-            audit.batch(provider, batch, |_| None, text);
-        }
-        for batch in &self.cp_seal_batches {
-            audit.batch("native_cp_queue", batch, |_| None, text);
-        }
-        for finding in &self.replay_findings {
-            audit.finding(finding.provider, finding.row, finding.at.cmd(), finding.reason,
-                format_args!("queue={} seq={} submit={} {}", finding.at.queue, finding.at.seq, finding.at.submit, finding.detail), text);
-        }
-        let rows: Vec<_> = registry.rows().collect();
-        let mut live_only = wifcomp::live_only_proofs(&rows);
-        live_only.extend(crate::gpu::native_frame::reader::replay_live_only_proofs());
-        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof()];
-        let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, ..seal_audit::Proofs::default() };
-        audit.finish(&proofs, text);
     }
 
     #[cfg(test)]
@@ -1395,44 +1370,26 @@ impl Scope {
 
     fn report_spilled(mut self, frame: usize, text: &mut String, totals: &mut Summary, mut spill: Option<&mut crate::seal_audit::spill::Spill>) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
-        self.report_replay_seals(frame, text, spill.as_deref_mut());
-        translation_seal::report(&self.sealed, text);
-        for adopted in &self.sealed_translations {
-            translation_seal::report_adopted(adopted, text);
+        // fixm4mem3: whatever the last command end left goes through the same fold; every seal reader
+        // below writes from its folded state.
+        self.fold_command();
+        self.report_folded_seals(frame, text);
+        if let Some(spill) = spill.as_deref_mut() {
+            spill.drain_if_full(text);
         }
-        self.translation_selections.report(text);
+        self.report_folded_translations(text);
+        self.report_folded_selections(text);
         self.translation_shadows.report(text);
         self.shader_probe.report(text);
-        self.translation_seal.report(&self.sealed, text);
-        for batch in self.image_witness_batches() {
-            wifdraw::report_sealed_draw(batch, text);
-        }
-        let mut consumed = BTreeMap::new();
-        for (witness, _, input) in std::iter::once(&self.sealed).chain(&self.range_call_batches).flat_map(|batch| batch.events()) {
-            if wifrange::registered_event(witness, input) {
-                *consumed.entry((input.row.owner, input.row.check, witness.branch(), witness.outcome())).or_insert(0usize) += 1;
-            }
-        }
-        for ((owner, check, branch, outcome), occurrences) in consumed {
-            let _ = writeln!(text, "seal owner={owner} check={check} branch={branch} outcome={outcome:?} occurrences={occurrences}");
-        }
+        self.report_folded_matches(text);
+        self.report_folded_draws_and_owners(text);
         let _ = writeln!(text, "compute_shadow estimates={} partitions={}",
             self.compute_shadows.estimates().len(), self.compute_shadows.partitions().len());
-        wifcomp::report_replay(
-            std::iter::once(&self.sealed)
-                .chain([&self.fill_program_sealed, &self.overwrite_requests, &self.device_seal])
-                .chain(&self.cp_seal_batches),
-            self.compute_run(), text,
-        );
-        if let Some((capture, _)) = self.range_replay_identity() {
-            text.push_str("# Range seal replay audit\n");
-            match wifrange::audit_replay(capture, &self.range_expected,
-                std::iter::once(&self.sealed).chain(&self.range_call_batches), self.shader_probe.seal_gaps())
-            {
-                Ok(audit) => text.push_str(&audit.report()),
-                Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }
-            }
-        }
+        self.report_folded_compute(text);
+        self.report_folded_range(text);
+        // wiftrans::report_sealed's place is after the shader checks below; its folded lines are taken now.
+        let mut shader_seals = String::new();
+        self.report_folded_shader_seals(&mut shader_seals);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
@@ -1571,6 +1528,9 @@ impl Scope {
             };
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
+            if let Some(spill) = spill.as_deref_mut() {
+                spill.drain_if_full(text);
+            }
         }
         let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
         let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
@@ -1609,7 +1569,7 @@ impl Scope {
             open += 1;
         }
         self.shader_checks.report(text);
-        wiftrans::report_sealed(&self.sealed, text);
+        text.push_str(&shader_seals);
         wiftrans::coverage(&shader_visits, text);
         for cause in self.events {
             let _ = writeln!(text, "frame_event={cause:?} coverage=unattributed");

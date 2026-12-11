@@ -137,8 +137,9 @@ pub(crate) struct TranslationUse {
     pub(crate) result: Option<u64>,
 }
 
-struct Expected<'a> {
-    input: &'a Input,
+/// One ledger instance, owned: a replay frame's audit lives across its commands (fixm4mem3).
+struct Expected {
+    input: Input,
     matched: bool,
 }
 
@@ -167,7 +168,14 @@ struct SampleStat {
 /// at most SEAL_EVENT_SAMPLES full lines; every drop is a named line.
 pub(crate) struct LineCap<K: Ord> {
     prefix: &'static str,
-    keys: BTreeMap<K, SampleStat>,
+    keys: BTreeMap<K, LineStat>,
+}
+
+struct LineStat {
+    count: usize,
+    command: u64,
+    /// None for a line with no run of its own (a runtime gap).
+    run: Option<Run>,
 }
 
 impl<K: Ord> LineCap<K> {
@@ -177,16 +185,33 @@ impl<K: Ord> LineCap<K> {
 
     /// Count this event; true while its key still keeps full lines.
     pub(crate) fn admit(&mut self, key: K, command: u64, run: Run) -> bool {
-        let stat = self.keys.entry(key).or_insert(SampleStat { count: 0, first: (command, run) });
+        self.admit_line(key, command, Some(run))
+    }
+
+    /// `admit` for a line that names no run.
+    pub(crate) fn admit_line(&mut self, key: K, command: u64, run: Option<Run>) -> bool {
+        let stat = self.keys.entry(key).or_insert(LineStat { count: 0, command, run });
         stat.count += 1;
         stat.count <= SEAL_EVENT_SAMPLES
+    }
+
+    /// Distinct keys held (the cap's own bound).
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
     }
 
     pub(crate) fn report(&self, text: &mut String, key: impl Fn(&K) -> String) {
         for (k, stat) in &self.keys {
             let name = key(k);
-            let _ = writeln!(text, "{}_summary key={name} count={} first_command={} first_run={:?}",
-                self.prefix, stat.count, stat.first.0, stat.first.1);
+            match stat.run {
+                Some(run) => {
+                    let _ = writeln!(text, "{}_summary key={name} count={} first_command={} first_run={run:?}",
+                        self.prefix, stat.count, stat.command);
+                }
+                None => {
+                    let _ = writeln!(text, "{}_summary key={name} count={} first_command={}", self.prefix, stat.count, stat.command);
+                }
+            }
             if stat.count > SEAL_EVENT_SAMPLES {
                 let _ = writeln!(text, "{}_samples_capped {name} {}", self.prefix, stat.count - SEAL_EVENT_SAMPLES);
             }
@@ -205,7 +230,7 @@ fn instance(input: &Input) -> Instance {
 
 pub(crate) struct Frame<'a> {
     registry: &'a Registry,
-    expected: BTreeMap<Instance, Vec<Expected<'a>>>,
+    expected: BTreeMap<Instance, Vec<Expected>>,
     observed: BTreeMap<RowKey<'static>, Observed>,
     covered: BTreeMap<RowKey<'static>, BTreeSet<usize>>,
     /// Registered stop arms taken over an absent operand, awaiting its proof.
@@ -220,6 +245,10 @@ pub(crate) struct Frame<'a> {
     /// takes every event; the report keeps a count, the first occurrence and
     /// at most SEAL_EVENT_SAMPLES full lines per key.
     samples: BTreeMap<String, BTreeMap<SampleKey, SampleStat>>,
+    /// The same bounded summary for runtime gap lines (fixm4mem3): per provider, reason and row.
+    findings: LineCap<(String, &'static str, Option<RowKey<'static>>)>,
+    /// Events taken so far (the fold's held-total line counts what is still to come).
+    events: usize,
 }
 
 impl<'a> Frame<'a> {
@@ -228,20 +257,10 @@ impl<'a> Frame<'a> {
         self.spill = spill;
     }
 
-    pub(crate) fn new(registry: &'a Registry, expected: &'a [Input]) -> Self {
-        let mut requests = BTreeMap::<_, Vec<Expected<'_>>>::new();
-        for input in expected {
-            let slot = requests.entry(instance(input)).or_default();
-            if !slot.iter().any(|request| request.input == input) {
-                slot.push(Expected {
-                    input,
-                    matched: false,
-                });
-            }
-        }
-        Self {
+    pub(crate) fn new(registry: &'a Registry, expected: &[Input]) -> Self {
+        let mut frame = Self {
             registry,
-            expected: requests,
+            expected: BTreeMap::new(),
             observed: BTreeMap::new(),
             covered: BTreeMap::new(),
             absent_stops: BTreeMap::new(),
@@ -251,7 +270,32 @@ impl<'a> Frame<'a> {
             batches: 0,
             spill: None,
             samples: BTreeMap::new(),
+            findings: LineCap::new("seal_runtime_gap"),
+            events: 0,
+        };
+        frame.expect(expected.iter().cloned());
+        frame
+    }
+
+    /// Ledger instances. Each arrives before the events that answer it: the native producer records its
+    /// ledger instance before it begins that evaluation (table_readback: push, then Evaluation::begin).
+    pub(crate) fn expect(&mut self, inputs: impl IntoIterator<Item = Input>) {
+        for input in inputs {
+            let slot = self.expected.entry(instance(&input)).or_default();
+            if !slot.iter().any(|request| request.input == input) {
+                slot.push(Expected { input, matched: false });
+            }
         }
+    }
+
+    /// Events taken so far.
+    pub(crate) fn events(&self) -> usize {
+        self.events
+    }
+
+    /// Ledger instances held (bounded by the frame's ledger, not by its events).
+    pub(crate) fn expected_len(&self) -> usize {
+        self.expected.values().map(Vec::len).sum()
     }
 
     pub(crate) fn batch(
@@ -265,6 +309,7 @@ impl<'a> Frame<'a> {
         self.batches += 1;
         self.attempts += batch.replay_attempts().count();
         for (witness, evaluation, input) in batch.events() {
+            self.events += 1;
             let key = input.row;
             let binding = self
                 .registry
@@ -307,7 +352,7 @@ impl<'a> Frame<'a> {
                 actual.count += 1;
                 actual.kinds.insert(input.provenance.kind().code());
                 if prescribed && let Some(requests) = self.expected.get_mut(&instance(input)) {
-                    for request in requests.iter_mut().filter(|request| request.input == input) {
+                    for request in requests.iter_mut().filter(|request| request.input == *input) {
                         request.matched = true;
                     }
                 }
@@ -376,18 +421,27 @@ impl<'a> Frame<'a> {
         text: &mut String,
     ) {
         *self.counts.entry(reason).or_default() += 1;
+        if let Some(row) = row {
+            self.faulted_rows.insert(row);
+        }
+        if !self.findings.admit_line((source.to_owned(), reason, row), command, None) {
+            return;
+        }
         let _ = write!(
             text,
             "seal_runtime_gap={reason} provider={source} command={command}"
         );
         if let Some(row) = row {
-            self.faulted_rows.insert(row);
             let _ = write!(text, " row={}", display_key(row));
         }
         let _ = writeln!(text, " {detail}");
     }
 
     pub(crate) fn finish(mut self, proofs: &Proofs<'_>, text: &mut String) {
+        self.findings.report(text, |(source, reason, row)| match row {
+            Some(row) => format!("{reason}/{source}/{}", display_key(*row)),
+            None => format!("{reason}/{source}/-"),
+        });
         for (source, keys) in &self.samples {
             for (&(disposition, row, predicate, branch, outcome, class), stat) in keys {
                 let key = format_args!("{disposition}/{source}/{}/{predicate}/{branch}/{outcome:?}/{class}", display_key(row));
@@ -410,7 +464,7 @@ impl<'a> Frame<'a> {
         let mut ledger_absent_count = 0;
         for request in self.expected.values().flatten() {
             ledger_expected += 1;
-            let input = request.input;
+            let input = &request.input;
             let key = input.row;
             let source = provider(key, input.provenance.kind());
             let status = if request.matched {

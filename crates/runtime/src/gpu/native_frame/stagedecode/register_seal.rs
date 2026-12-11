@@ -9,6 +9,15 @@ const ROW: RowKey<'static> = RowKey {
     check: "stage.spec", part: "0", prerequisite: "applicable native stage",
 };
 
+const VERTEX_ROW: RowKey<'static> = RowKey {
+    check: "site.76344439782b.1", prerequisite: "reached reader or stage decision under the named prerequisites",
+    ..ROW
+};
+const PIXEL_ROW: RowKey<'static> = RowKey {
+    check: "site.60755f488d84.1", prerequisite: "reached reader or stage decision under the named prerequisites",
+    ..ROW
+};
+
 pub(super) struct RegisterTrials<'a> {
     pub batch: &'a mut WitnessBatch,
     pub run: Run,
@@ -19,11 +28,34 @@ impl RegisterTrials<'_> {
     pub(super) fn trial<C: Census>(
         &mut self, stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
     ) -> Result<Spec, Refuse> {
+        let row = if vertex { VERTEX_ROW } else { PIXEL_ROW };
+        if !vertex {
+            let (_, sampled) = super::predicate::pixel_mode(regs, super::targets::ctx(regs, super::SPI_PS_INPUT_ADDR));
+            let free = super::pixel_free_fields(sampled.passes());
+            let folded = super::folded();
+            let _ = super::close_seal::trial(self.batch, self.run, self.at, super::close_seal::PIXEL_INTERFACE,
+                if sampled.passes() { "per_sample" } else { "single" },
+                Provenance::Varied {
+                    domain: "pixel interface pins and choices in each native sample mode",
+                    representative: "legal constrained-register solution",
+                    preserved: "known register fields and device offer",
+                },
+                |evaluation| super::outcome_seal::adopt_interface(evaluation, regs, &folded.pixel, &folded.pixel_choices, free),
+            );
+        }
+        let _ = self.trial_row(stages, regs, vertex, instance, row);
+        self.trial_row(stages, regs, vertex, instance, ROW)
+    }
+
+    fn trial_row<C: Census>(
+        &mut self, stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
+        row: RowKey<'static>,
+    ) -> Result<Spec, Refuse> {
         let class = if vertex { "vertex_registers" } else { "pixel_registers" };
         let at = self.at;
         let run = self.run;
         let mut evaluation = Evaluation::<On>::begin(self.batch, || Input {
-            row: ROW, scenario: "varied_stage_registers", class,
+            row, scenario: "varied_stage_registers", class,
             occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
             run,
             provenance: Provenance::Varied {
@@ -40,7 +72,7 @@ impl RegisterTrials<'_> {
             let mut state = ();
             let mut exports = Evaluation::<Off>::begin(&mut state, || unreachable!());
             stages.adopt_pixel_registers::<false, false, _, _>(
-                regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation, |_, _, _| {},
+                regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation, |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
             )
         }
     }
@@ -99,6 +131,13 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
     set(&mut sampled, SPI_PS_INPUT_ADDR, address);
     set(&mut sampled, SPI_PS_INPUT_ENA, address);
     check(&sampled, false, "pixel.sample_coverage");
+    let mut invalid = sampled.clone();
+    let free = pixel_free_fields(true);
+    let pin = folded().pixel.iter().find(|p| pin_mask(p, free) != 0
+        && p.addr != SPI_BARYC_CNTL && p.addr != SPI_PS_INPUT_ADDR).unwrap();
+    let mask = pin_mask(pin, free);
+    set(&mut invalid, pin.addr, sampled.by_addr(pin.addr) ^ (mask & mask.wrapping_neg()));
+    check(&invalid, false, "pixel.interface");
 
     for (addr, value, branch) in [
         (SPI_PS_INPUT_ENA, 1, "input_layout"), (SPI_PS_IN_CONTROL, 33, "input_count"),

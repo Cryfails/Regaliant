@@ -1290,7 +1290,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
                 w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
                     let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
                     draw.what_if_binding_ranges(&at, c, cx, &capture);
-                    draw.what_if_stages(at, c, cx, D::what_if(collected));
+                    let stage_writers = D::collecting(collected).stage_writer_view();
+                    let scope = D::what_if(collected);
+                    scope.stage_writers = Some(stage_writers);
+                    draw.what_if_stages(at, c, cx, scope);
+                    scope.stage_writers = None;
                     draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected))
                 })
             } else {

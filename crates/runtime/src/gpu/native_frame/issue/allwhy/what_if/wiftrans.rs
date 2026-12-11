@@ -355,6 +355,10 @@ fn stage_seal_owns(id: &str) -> bool {
         | "stage.plan" | "stage.plan.format" | "stage.program.address" | "stage.program.changed" | "stage.program.registration"
         | "stage.route" | "stage.vertex.legacy" | "stage.vertex.output" | "stage.spec" | "stage.pixel.export_format"
         | "shader.translation.device_offer" | "site.675ad07e1f12.1"
+        | "stage.user_sgpr" | "site.c049fb21eae8.1" | "site.5a348f3303c8.1" | "site.cfad549d555e.1"
+        | "site.41880da2d790.1" | "site.76344439782b.1" | "site.60755f488d84.1" | "site.ba3a5a28ad92.1"
+        | "site.8a05363d59c6.1" | "site.497449ba4551.1" | "site.e0b6c2d747d7.1" | "site.57c7242be640.1"
+        | "site.da28c560f34c.1" | "site.8c015950d919.1"
     )
 }
 

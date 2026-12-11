@@ -1297,6 +1297,15 @@ pub struct Surface {
     pub image_aspect: vk::ImageAspectFlags,
 }
 
+/// The resident image and aspect selected by a private replay probe.
+#[derive(Clone, Copy)]
+pub struct ProbeImageSource {
+    pub image: vk::Image,
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
+    pub image_aspect: vk::ImageAspectFlags,
+}
+
 /// One image use a group's resolve asked the store to serve (`ImageStore::refill_watch_end`): kept with the group so a later draw that
 /// would join it can ask whether a write since left that use's cells owed (`ImageStore::refill_owed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1789,6 +1798,12 @@ pub trait ImageStore {
 
     fn what_if_color_source(&self, _spec: &super::super::images::TextureSpec) -> Option<Result<vk::Image, &'static str>> {
         None
+    }
+    fn what_if_image_source(&self, _arena: &dyn Arena, spec: &super::super::images::TextureSpec) -> Option<Result<ProbeImageSource, &'static str>> {
+        self.what_if_color_source(spec).map(|source| source.map(|image| ProbeImageSource {
+            image, format: spec.format, aspect: vk::ImageAspectFlags::COLOR,
+            image_aspect: vk::ImageAspectFlags::COLOR,
+        }))
     }
     /// Same ownership check as a buffer reader, without booking an actual
     /// reader in the native image store.

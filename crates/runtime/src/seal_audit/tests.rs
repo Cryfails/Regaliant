@@ -375,6 +375,7 @@ fn all_five_catalogues_use_one_audit() {
         stagedecode::mrt_seal_fixtures(),
         stagedecode::device_offer_seal_fixtures(),
         stagedecode::stage_register_seal_fixtures(),
+        stagedecode::stage_close_fixtures(),
         draw::fixtrreadc::stage_route_fixtures(),
         stagedecode::fixtrreadc::stage_field_fixtures(),
         stagedecode::fixtrreadc::stage_plan_fixtures(),
@@ -386,7 +387,8 @@ fn all_five_catalogues_use_one_audit() {
         shader_probe::fixtrreadc::private_dispatch_seal_fixtures(),
     ];
     let live_only = reader::wiftrans4b1::live_only_reader_proofs();
-    let domains = stagedecode::fixtrreadc::stage_domain_proofs();
+    let mut domains = stagedecode::fixtrreadc::stage_domain_proofs().into_iter().collect::<Vec<_>>();
+    domains.push(stagedecode::census_domain_proof());
     let audit = verify(rows, &entries, &translation_runtime, AuditMode::UNIT, &Proofs {
         domains: &domains,
         live_only: &live_only,

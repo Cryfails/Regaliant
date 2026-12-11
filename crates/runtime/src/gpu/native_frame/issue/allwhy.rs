@@ -709,7 +709,7 @@ pub(crate) struct Frame {
 
 impl Frame {
     #[cfg(test)]
-    pub(super) fn new(frame: usize) -> Self {
+    pub(in crate::gpu::native_frame) fn new(frame: usize) -> Self {
         Self::with_names(frame, Names::default())
     }
 
@@ -752,6 +752,13 @@ impl Frame {
         } else {
             self.events.insert(format!("{} owner={:?} result={:?}", finding.location(), finding.owner, finding.result));
         }
+    }
+
+    /// The same index used by the frame audit, held across replay-only consumers.
+    pub(in crate::gpu::native_frame) fn stage_writer_view(&self) -> StageWriterView {
+        let index = self.writes.clone();
+        let prefix = index.read().log_len;
+        StageWriterView { frame: self.frame, index, prefix }
     }
 
     pub(crate) fn prefix_writers(&self, len: usize, base: u64, end: u64) -> Vec<u64> {
@@ -1184,6 +1191,23 @@ pub(in crate::gpu::native_frame) fn first_hole(holes: &[Hole], at: At, verdict: 
                 .map_or_else(|| name.to_owned(), |h| h.name.clone()),
         ),
         Verdict::Done => None,
+    }
+}
+
+pub(in crate::gpu::native_frame) struct StageWriterView {
+    frame: usize,
+    index: Writes,
+    prefix: usize,
+}
+
+impl StageWriterView {
+    pub(in crate::gpu::native_frame) fn candidates(&self, ranges: &[GuestRange]) -> Vec<WriterRef> {
+        let index = self.index.read();
+        let writers: BTreeSet<_> = ranges.iter().filter_map(|range| {
+            range.base.checked_add(range.len).map(|end| (range.base, end))
+        }).flat_map(|(start, end)| index.before(self.prefix, start, end, true))
+            .filter(|&cmd| cmd != super::seam::Unrun::NO_CMD).collect();
+        writers.into_iter().map(|cmd| WriterRef { frame: self.frame, cmd }).collect()
     }
 }
 

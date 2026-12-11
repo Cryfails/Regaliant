@@ -2392,6 +2392,58 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         })
     }
 
+    fn what_if_image_source(&self, arena: &dyn Arena, spec: &TextureSpec) -> Option<Result<super::issue::seam::ProbeImageSource, &'static str>> {
+        use super::issue::seam::ProbeImageSource;
+        let base = spec.t.base;
+        let owner = self.canon(base);
+        let entry = self.active.surfaces.get(&owner)?;
+        let color = vk::ImageAspectFlags::COLOR;
+        let layers = (spec.base_layer, spec.view_layers);
+        let levels = (spec.base_level, spec.view_levels);
+        Some((|| {
+            if entry.sparse.is_some() || !entry.device_value.is_empty() || entry.stale
+                || entry.samples != spec.samples || entry.volume
+                || entry.width != spec.t.width || entry.height != spec.t.height
+                || entry.levels < spec.levels || entry.layers < spec.layers
+            {
+                return Err("probe_held_image_copy_shape_unproved");
+            }
+            let aspect = if entry.aspect == color {
+                if family_of(entry) != family_of_spec(spec) || entry.format != spec.format {
+                    return Err("probe_held_image_copy_shape_unproved");
+                }
+                if spec.dcc && self.dcc_meta_touched(spec)
+                    || self.refill_view_owed(base, (levels.0, levels.0 + levels.1 - 1), layers)
+                    || self.unproven_view(base, base, levels.0, levels.0 + levels.1 - 1, layers).is_some()
+                {
+                    return Err("probe_held_image_copy_contents_unproved");
+                }
+                color
+            } else {
+                let which = if owner == base { DsPlane::Depth } else { DsPlane::Stencil };
+                if which == DsPlane::Depth {
+                    if !self.facts(owner).is_some_and(|facts| reads_depth_plane(&facts, spec)) {
+                        return Err("probe_held_image_depth_plane_unproved");
+                    }
+                    self.check_sampled_depth(entry, spec)?;
+                    if entry.depth_layout.is_some_and(|layout| arena.gpu_written(layout.depth.range())) {
+                        return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+                    }
+                } else {
+                    entry.check_texture_plane(which, spec, false)?;
+                    entry.check_stencil_read(arena, entry.image, levels, layers)?;
+                }
+                if self.contents.ledger.unproven_of(owner, base, levels.0, levels.0 + levels.1 - 1,
+                    layers, entry.holes_for_plane(which, layers), entry.incomplete).is_some()
+                {
+                    return Err("probe_held_image_copy_contents_unproved");
+                }
+                if which == DsPlane::Depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::STENCIL }
+            };
+            Ok(ProbeImageSource { image: entry.image, format: entry.format, aspect, image_aspect: entry.aspect })
+        })())
+    }
+
     fn what_if_buffer_readable(&self, arena: &dyn Arena, range: GuestRange) -> bool {
         !self.guest_sync_state(arena, range).1
     }

@@ -227,7 +227,10 @@ pub(super) fn mrt_class_visit(class: u8) -> (u8, StagePredicateVisit) {
 
 #[inline]
 pub(super) fn context_proof(regs: &Regs, addr: u32) -> StagePredicateVisit {
-    let pass = regs.proven_addr(addr);
+    context_proof_visit(super::close_seal::adopt_context(&mut Evaluation::off(), regs, addr).is_some(), addr)
+}
+
+pub(super) fn context_proof_visit(pass: bool, addr: u32) -> StagePredicateVisit {
     if addr == super::PA_CL_VS_OUT_CNTL {
         visit!(pass; Check::Site(site::PROGRAM_VS_OUT_PROOF))
     } else {
@@ -246,7 +249,11 @@ pub(super) fn user_count_visit(pass: bool) -> StagePredicateVisit {
 
 #[inline]
 pub(super) fn user_word(regs: &Regs, sgpr: u32) -> StagePredicateVisit {
-    visit!(regs.proven(Space::Sh, sgpr); Check::UserSgpr)
+    user_word_visit(native_field(Field::UserWord { regs, reg: sgpr }))
+}
+
+pub(super) fn user_word_visit(proved: bool) -> StagePredicateVisit {
+    visit!(proved; Check::UserSgpr)
 }
 
 #[inline]
@@ -376,8 +383,8 @@ pub(super) fn finish_kind(kind: StageKind) -> StagePredicateVisit {
 }
 
 #[inline]
-pub(super) fn atomic(inst: &rdna::Inst) -> StagePredicateVisit {
-    visit!(inst.name().is_some_and(|name| name.starts_with("buffer_atomic_") || name.starts_with("global_atomic_"));
+pub(super) fn atomic_visit(selected: bool) -> StagePredicateVisit {
+    visit!(selected;
         Check::Site(site::TRANSLATED_ATOMIC))
 }
 

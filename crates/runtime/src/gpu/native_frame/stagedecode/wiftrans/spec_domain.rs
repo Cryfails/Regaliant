@@ -260,7 +260,7 @@ fn observe_mrt<C: Census>(
         device_offer: 0,
         specialization: "native pixel specification through the color format guard",
     });
-    stages.pixel_spec_with_exports::<false, false, _>(regs, crate::gpu::offer_modes::current(), &mut evaluation, |_, _, _| {})
+    stages.pixel_spec_with_exports::<false, false, _>(regs, crate::gpu::offer_modes::current(), &mut evaluation, |_, _, _| {}, || close_seal::adopt_census::<false, C, _>(&mut rdna::seal::Evaluation::off()))
 }
 
 pub(super) fn observe_mrt_domain<C: Census>(stages: &NativeStages<C>, regs: &Regs, scope: &mut Scope, at: At) {

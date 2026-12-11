@@ -8,12 +8,14 @@ use crate::gpu::{
         compute::GuestRange,
         draw::StageMem,
         fmtbuf, hostlife, images,
-        issue::seam::{BookRef, BufRef, Recorder, Use},
+        issue::seam::{BookRef, BufRef, ProbeImageSource, Recorder, Use},
     },
     native_pass::rres_sampler as sampler,
 };
 use ash::vk;
 use std::{collections::HashMap, sync::Arc};
+
+mod alias;
 use rdna::{Enc, Inst, analysis::Plan, translate::{self, BindingKind, ImageDim, NumClass, ResSpec, Spec}};
 
 const MAX_RESOURCES: usize = 4;
@@ -52,6 +54,7 @@ enum Input {
         written: bool,
     },
     Image {
+        tsharp: [u32; 8],
         spec: ImageSpec,
         source: Source,
         range: GuestRange,
@@ -70,10 +73,13 @@ struct Texel {
 enum Source {
     Saved(Vec<u8>),
     DeviceBuffer(BufRef),
-    DeviceImage(vk::Image),
+    DeviceImage(ProbeImageSource),
+    CapturedImage(ImageBinding),
+    SharedImage(usize),
     Captured(Buffer),
 }
 
+#[derive(Clone)]
 struct ImageSpec {
     kind: vk::ImageType,
     view: vk::ImageViewType,
@@ -82,6 +88,11 @@ struct ImageSpec {
     extent: vk::Extent3D,
     levels: u32,
     layers: u32,
+    samples: vk::SampleCountFlags,
+    aspects: vk::ImageAspectFlags,
+    storage: bool,
+    atomic: bool,
+    storage_read: bool,
     range: vk::ImageSubresourceRange,
     swizzle: vk::ComponentMapping,
     copies: Vec<vk::BufferImageCopy>,
@@ -90,9 +101,10 @@ struct ImageSpec {
 
 impl ImageSpec {
     fn create_info(&self) -> Result<vk::ImageCreateInfo<'static>, &'static str> {
+        let usage = if self.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED };
         let info = vk::ImageCreateInfo::default().image_type(self.kind).format(self.format).extent(self.extent)
-            .mip_levels(self.levels).array_layers(self.layers).samples(vk::SampleCountFlags::TYPE_1).flags(self.flags)
-            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+            .mip_levels(self.levels).array_layers(self.layers).samples(self.samples).flags(self.flags)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(usage | vk::ImageUsageFlags::TRANSFER_DST);
         match images::image_create_shape_violation(&info) {
             None => Ok(info),
             Some(images::CUBE_EXTENT_NOT_SQUARE) => Err("probe_sampled_image_cube_extent_not_square"),
@@ -111,11 +123,11 @@ fn format_features(c: &device::Ctx, format: vk::Format) -> vk::FormatProperties 
     unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }
 }
 
-fn storage_texel_formats(c: &device::Ctx, format: vk::Format) -> vk::FormatFeatureFlags2 {
+fn format_features2(c: &device::Ctx, format: vk::Format) -> vk::FormatProperties3<'static> {
     let mut flags = vk::FormatProperties3::default();
     let mut props = vk::FormatProperties2::default().push_next(&mut flags);
     unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut props) };
-    flags.buffer_features
+    flags
 }
 
 fn descriptor_range(desc: Vsharp) -> GuestRange {
@@ -154,24 +166,59 @@ fn versioned_bytes(mem: &StageMem<'_>, range: GuestRange) -> Result<Vec<u8>, &'s
     Ok(bytes)
 }
 
-fn image(t: &Tsharp, dim: ImageDim, class: NumClass, uses: crate::gpu::native_frame::issue::seam::ImageUses,
+fn image(t: &Tsharp, dim: ImageDim, class: NumClass, depth: bool, resource: &rdna::analysis::Resource,
+    uses: crate::gpu::native_frame::issue::seam::ImageUses,
     mem: &StageMem<'_>, unrun: Option<BookRef<'_>>, used: &mut u64,
 ) -> Result<Input, Missing> {
     let range = images::texture_bytes(&t.raw).map_err(|why| Missing::at(why, GuestRange { base: t.base, len: 0 }))?;
     let missing = |why| Missing::at(why, range);
-    let texture = images::texture_spec_for(&t.raw, uses).map_err(missing)?;
-    private_image_samples(texture.samples).map_err(missing)?;
-    if class == NumClass::Any || uses.sample && class != NumClass::Float || t.min_lod != 0 || uses.compared {
+    let texture = images::texture_spec_view(&t.raw, false, uses, resource.written).map_err(missing)?;
+    if let Some(why) = images::storage_view_refusal(&texture, resource.written) {
+        return Err(missing(why));
+    }
+    if class == NumClass::Any || uses.sample && class != NumClass::Float || t.min_lod != 0 || uses.compared && !depth {
         return Err(missing("probe_sampled_image_class_sample_or_min_lod_unproved"));
     }
     let (kind, view, flags) = match (texture.dim, dim) {
         (images::Dim::D2, ImageDim::D2) => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D, vk::ImageCreateFlags::empty()),
-        (images::Dim::D2Array, ImageDim::D2Array) => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY, vk::ImageCreateFlags::empty()),
+        (images::Dim::D2Array, ImageDim::D2Array) |
+        (images::Dim::D2MsaaArray, ImageDim::D2MsaaArray) => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY, vk::ImageCreateFlags::empty()),
+        (images::Dim::D2Msaa, ImageDim::D2Msaa) => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D, vk::ImageCreateFlags::empty()),
         (images::Dim::Cube, ImageDim::Cube) => (vk::ImageType::TYPE_2D, vk::ImageViewType::CUBE, vk::ImageCreateFlags::CUBE_COMPATIBLE),
         (images::Dim::CubeArray, ImageDim::CubeArray) => (vk::ImageType::TYPE_2D, vk::ImageViewType::CUBE_ARRAY, vk::ImageCreateFlags::CUBE_COMPATIBLE),
         _ => return Err(missing("probe_sampled_image_view_shape_unproved")),
     };
-    let block = images::format_table::color(texture.format).ok_or_else(|| missing("probe_sampled_image_plane_unproved"))?.block;
+    let held = mem.images.what_if_image_source(mem.arena, &texture).transpose().map_err(missing)?;
+    let (format, aspect, aspects) = held.map_or((texture.format, COLOR, COLOR), |image| {
+        (image.format, image.aspect, image.image_aspect)
+    });
+    let samples = vk::SampleCountFlags::from_raw(texture.samples);
+    if held.is_none() && (depth || samples != vk::SampleCountFlags::TYPE_1) {
+        // VkCmdCopyBufferToImage-dstImage-07973 requires single-sample
+        // destination images. The saved color upload cannot supply samples.
+        return Err(missing("probe_image_native_plane_or_samples_absent"));
+    }
+    if depth && aspect != vk::ImageAspectFlags::DEPTH
+        || aspect == vk::ImageAspectFlags::DEPTH && class != NumClass::Float
+        || aspect == vk::ImageAspectFlags::STENCIL && class != NumClass::Uint
+        || resource.written && aspect != COLOR
+    {
+        return Err(missing("probe_image_view_aspect_or_class_unproved"));
+    }
+    if resource.atomic && !matches!((format, class),
+        (vk::Format::R32_UINT, NumClass::Uint) | (vk::Format::R32_SINT, NumClass::Sint))
+    {
+        return Err(missing("probe_storage_image_atomic_format_unproved"));
+    }
+    let block = images::format_table::color(format).map(|format| format.block);
+    let area = |width, height| {
+        if let Some(block) = block {
+            return block.area_bytes(width, height)?.checked_mul(u64::from(texture.samples));
+        }
+        let unit = images::format_table::aspect_bytes(format, aspect)?;
+        u64::from(width).checked_mul(u64::from(height))?
+            .checked_mul(u64::from(unit) * u64::from(texture.samples))
+    };
     let levels = texture.base_level..texture.base_level + texture.view_levels;
     let layers = texture.base_layer..texture.base_layer + texture.view_layers;
     if layers.end > texture.layers || unrun.is_some_and(|b| b.covers(range)) {
@@ -185,24 +232,25 @@ fn image(t: &Tsharp, dim: ImageDim, class: NumClass, uses: crate::gpu::native_fr
     for layer in layers.clone() {
         for mip in levels.clone() {
             let (width, height) = crate::gpu::native_frame::savefmt::level_extent(t.width, t.height, mip);
-            let size = block.area_bytes(width, height).ok_or_else(|| missing("probe_sampled_image_extent_overflow"))?;
+            let size = area(width, height).ok_or_else(|| missing("probe_sampled_image_extent_overflow"))?;
             // Vulkan vkCmdCopyImageToBuffer-srcImage-07975: the offset
             // "must be a multiple of the texel block size". Align to four
             // bytes as well for the transfer-only queue rule.
-            let offset = u64::next_multiple_of(bytes, 4 * u64::from(block.bytes));
+            let offset = u64::next_multiple_of(bytes, block.map_or(4, |b| 4 * u64::from(b.bytes)));
             bytes = offset.checked_add(size).ok_or_else(|| missing("probe_sampled_image_extent_overflow"))?;
             if bytes > MAX_BYTES_PER_JOB - *used {
                 return Err(missing("probe_graphics_resource_byte_budget"));
             }
             copies.push(vk::BufferImageCopy::default().buffer_offset(offset)
-                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: COLOR, mip_level: mip, base_array_layer: layer, layer_count: 1 })
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: mip, base_array_layer: layer, layer_count: 1 })
                 .image_extent(vk::Extent3D { width, height, depth: 1 }));
         }
     }
     *used += bytes;
-    let source = if let Some(result) = mem.images.what_if_color_source(&texture) {
-        Source::DeviceImage(result.map_err(missing)?)
+    let source = if let Some(image) = held {
+        Source::DeviceImage(image)
     } else {
+        let block = block.ok_or_else(|| missing("probe_sampled_image_plane_unproved"))?;
         if mem.arena.gpu_image_dirty(range) || mem.arena.gpu_written(range) {
             return Err(missing("probe_sampled_image_command_version_absent"));
         }
@@ -248,68 +296,38 @@ fn image(t: &Tsharp, dim: ImageDim, class: NumClass, uses: crate::gpu::native_fr
         Source::Saved(tight)
     };
     let spec = ImageSpec {
-        kind, view, flags, format: texture.format,
+        kind, view, flags, format,
         extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, levels: texture.levels, layers: texture.layers,
-        range: vk::ImageSubresourceRange { aspect_mask: COLOR, base_mip_level: levels.start, level_count: texture.view_levels,
+        samples, aspects, storage: resource.written, atomic: resource.atomic, storage_read: resource.read,
+        range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: levels.start, level_count: texture.view_levels,
             base_array_layer: layers.start, layer_count: texture.view_layers }, swizzle: texture.swizzle, copies, bytes,
     };
-    Ok(Input::Image { spec, source, range })
+    Ok(Input::Image { tsharp: t.raw, spec, source, range })
 }
 
-fn private_image_samples(samples: u32) -> Result<(), &'static str> {
-    // VUID-vkCmdCopyImageToBuffer-srcImage-07973:
-    // "srcImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT".
-    // Resolving would discard sample identities consumed by MIMG MS loads.
-    if samples != 1 {
-        return Err("probe_multisample_image_has_no_sample_preserving_copy");
-    }
-    Ok(())
-}
-
-fn private_image_access(depth: bool, written: bool, atomic: bool) -> Result<(), &'static str> {
-    if depth {
-        // VkImageSubresourceRange: for a sampled depth/stencil descriptor
-        // the aspect selects depth or stencil. The private copy, transition
-        // and view in this pass own only the addressed color aspect.
-        return Err("probe_depth_comparison_view_unproved");
-    }
-    if atomic {
-        return Err("probe_image_atomic_private_access_unproved");
-    }
-    if written {
-        return Err("probe_writable_image_view_unproved");
-    }
-    Ok(())
-}
-
-fn private_buffer_access(atomic: bool, swizzled: bool) -> Result<(), &'static str> {
-    if atomic {
-        return Err("probe_buffer_atomic_private_access_unproved");
-    }
+fn private_buffer_access(swizzled: bool) -> Result<(), &'static str> {
     if swizzled {
         return Err("probe_buffer_swizzle_unproved");
     }
     Ok(())
 }
 
-fn private_write_alias(range: GuestRange, mut others: impl Iterator<Item = GuestRange>) -> Result<(), &'static str> {
-    // Private allocations are per binding. An overlapping writable
-    // interval would require the two bindings to use the same storage.
-    if others.any(|other| crate::gpu::native_frame::guest::overlaps(range, other)) {
-        return Err("probe_writable_buffer_alias_unproved");
-    }
-    Ok(())
-}
-
-fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], plan: &Plan, resolved: &[Resolved]) -> Result<Sampler, Missing> {
+fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], plan: &Plan, resolved: &[Resolved], spec: &Spec) -> Result<Sampler, Missing> {
     let mut paired = Vec::new();
     let mut border = None;
     let mut non_volume = true;
     let mut plain_2d_only = true;
+    let mut compare = None;
     for ins in code {
         let Some(&(image, Some(smp))) = plan.inst_res.get(&ins.pc) else { continue; };
         if smp != index { continue; }
         let Some(Resolved::Image(t)) = resolved.get(image) else { return Err("probe_sampler_paired_tsharp_bytes_absent".into()); };
+        let mode = images::is_compare_sample(ins.name().unwrap_or_default())
+            && matches!(spec.resources.get(image), Some(ResSpec::Image { depth: true, .. }));
+        if compare.is_some_and(|previous| previous != mode) {
+            return Err("probe_mixed_depth_compare_sampler_unproved".into());
+        }
+        compare = Some(mode);
         let mapping = images::border_check(&words, &t.raw)?;
         if !paired.is_empty() && border != mapping { return Err("probe_sampler_pair_border_mapping_differs".into()); }
         paired.push(Some(&t.raw));
@@ -322,7 +340,7 @@ fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], pl
         max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: device::sampler_anisotropy(), non_seamless: device::non_seamless_cube() };
     let uses = sampler::SampleUses { plain_2d_only, border_dst_sel: border, non_volume,
         perf_mod: sampler::common_perf_mod(paired), degamma_view: false };
-    let spec = sampler::decode_for(words, false, caps, uses).map_err(sampler::refusal_name)?;
+    let spec = sampler::decode_for(words, compare == Some(true), caps, uses).map_err(sampler::refusal_name)?;
     Ok(Sampler { spec, border })
 }
 
@@ -341,6 +359,7 @@ impl GraphicsInputs {
         let mut used = 0;
         let mut entries = Vec::with_capacity(resolved.len());
         let formats = |f| format_features(c, f);
+        let image_uses = images::image_uses(code, plan);
         for (i, desc) in resolved.iter().enumerate() {
             let resource = &plan.resources[i];
             let input = match (desc, spec.resources[i]) {
@@ -350,7 +369,7 @@ impl GraphicsInputs {
                     if range.len == 0 || range.base.checked_add(range.len).is_none() {
                         return Err(invalid("probe_buffer_extent_unproved"));
                     }
-                    private_buffer_access(resource.atomic, fmtbuf::swizzled(v)).map_err(invalid)?;
+                    private_buffer_access(fmtbuf::swizzled(v)).map_err(invalid)?;
                     used += range.len.min(MAX_BYTES_PER_JOB + 1);
                     if used > MAX_BYTES_PER_JOB {
                         return Err(invalid("probe_graphics_resource_byte_budget"));
@@ -375,7 +394,7 @@ impl GraphicsInputs {
                             // Vulkan "Formats", STORAGE_{READ,WRITE}_WITHOUT_FORMAT:
                             // the view supports OpImageRead/OpImageWrite when
                             // the image format in the shader is Unknown.
-                            let features = storage_texel_formats(c, format);
+                            let features = format_features2(c, format).buffer_features;
                             let write = vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT;
                             let read = vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT;
                             if !features.contains(write) || mine.iter().any(|a| !a.store) && !features.contains(read) {
@@ -400,29 +419,22 @@ impl GraphicsInputs {
                     } else {
                         Source::Saved(versioned_bytes(mem, range).map_err(invalid)?)
                     };
-                    Input::Buffer { desc: *v, range, source, texel, written: resource.written }
+                    Input::Buffer { desc: *v, range, source, texel, written: resource.written || resource.atomic }
                 }
                 (Resolved::Image(t), ResSpec::Image { dim, class, depth }) => {
-                    private_image_access(depth, resource.written, resource.atomic)
-                        .map_err(|reason| Missing { reason, bytes: images::texture_bytes(&t.raw).ok() })?;
-                    let uses = images::image_uses(code, plan)[i];
+                    let uses = image_uses[i];
                     let uses = crate::gpu::native_frame::issue::seam::ImageUses { array_form: t.ty == 9 && dim == ImageDim::D2Array, ..uses };
-                    image(t, dim, class, uses, mem, unrun, &mut used)?
+                    image(t, dim, class, depth, resource, uses, mem, unrun, &mut used)?
                 }
-                (Resolved::Sampler(words), ResSpec::Sampler) => Input::Sampler(sampler_for(c, i, *words, code, plan, resolved)?),
+                (Resolved::Sampler(words), ResSpec::Sampler) => Input::Sampler(sampler_for(c, i, *words, code, plan, resolved, spec)?),
                 (Resolved::ImageTable(_), _) => return Err("probe_image_table_entry_views_unproved".into()),
                 (Resolved::Global(base, len), _) => return Err(Missing::at("probe_global_private_address_unproved", GuestRange { base: *base, len: len.unwrap_or(0) })),
                 _ => return Err("probe_graphics_resource_binding_form_unproved".into()),
             };
             entries.push(input);
         }
-        // Each private resource has its own allocation. A write through one
-        // cannot stand for a write another binding might observe.
-        for (i, input) in entries.iter().enumerate() {
-            let Input::Buffer { range, written: true, .. } = input else { continue; };
-            let others = entries.iter().enumerate().filter(|(j, _)| i != *j).filter_map(|(_, e)| e.range());
-            private_write_alias(*range, others).map_err(|why| Missing::at(why, *range))?;
-        }
+        alias::groups(&entries, &c.limits)?;
+        alias::share_images(&mut entries)?;
         // An incompatible image/sampler pair produces poison (Vulkan Image
         // Operations, Instruction/Format/Sampler/Image View Validation).
         for (&pc, &(img, smp)) in &plan.inst_res {
@@ -435,7 +447,12 @@ impl GraphicsInputs {
             if linear && !formats(spec.format).optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
                 return Err("probe_sampled_image_linear_filter_unoffered".into());
             }
-            if ci.unnormalized_coordinates != 0 || !code.iter().any(|ins| ins.pc == pc && ins.mimg_dim() != 6 && ins.mimg_dim() != 7) {
+            if ci.compare_enable != 0 && !format_features2(c, spec.format).optimal_tiling_features
+                .contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON)
+            {
+                return Err("probe_image_depth_comparison_unoffered".into());
+            }
+            if ci.unnormalized_coordinates != 0 || spec.samples != vk::SampleCountFlags::TYPE_1 || spec.storage || !code.iter().any(|ins| ins.pc == pc) {
                 return Err("probe_sampled_image_coordinates_or_samples_unproved".into());
             }
         }
@@ -449,7 +466,7 @@ impl GraphicsInputs {
                 let name = ins.name().ok_or("probe_buffer_opcode_unproved")?;
                 if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) || ins.buf_idxen() || ins.buf_offen()
                     || ins.buf_soffset() != 128 || translate::preflight::buffer_lds_tfe(ins)
-                    || name.contains("store") && !written {
+                    || (name.contains("store") || name.starts_with("buffer_atomic_")) && !written {
                     return Err("probe_buffer_access_has_no_static_byte_range");
                 }
                 let offset = u64::from(ins.buf_offset());
@@ -462,6 +479,14 @@ impl GraphicsInputs {
                         "buffer_load_dwordx2" | "buffer_store_dwordx2" => 8,
                         "buffer_load_dwordx3" | "buffer_store_dwordx3" => 12,
                         "buffer_load_dwordx4" | "buffer_store_dwordx4" => 16,
+                        // RDNA2 ISA MUBUF atomic opcodes. The native
+                        // translator decides which 32-bit forms it lowers.
+                        op if op.starts_with("buffer_atomic_") && !op.ends_with("_x2") => {
+                            if op == "buffer_atomic_cmpswap" && ins.vdst() == u16::from(u8::MAX) {
+                                return Err("probe_buffer_atomic_operand_pair_unproved");
+                            }
+                            4
+                        }
                         _ => return Err("probe_raw_buffer_opcode_unproved"),
                     };
                     (width, 4)
@@ -515,13 +540,17 @@ impl GraphicsInputs {
 
     pub(super) fn abandon_unfenced_copies(self) {
         for entry in self.entries {
-            if let Input::Image { source: Source::Captured(buffer), .. }
-                | Input::Buffer { source: Source::Captured(buffer), .. } = entry
-            {
-                // Vulkan vkDestroyBuffer-buffer-00922: submitted uses must
-                // have completed. The frame has no completion proof here.
-                super::UNCONFIRMED_BATCH.store(true, std::sync::atomic::Ordering::Release);
-                std::mem::forget(buffer);
+            match entry {
+                Input::Buffer { source: Source::Captured(buffer), .. } => {
+                    super::UNCONFIRMED_BATCH.store(true, std::sync::atomic::Ordering::Release);
+                    std::mem::forget(buffer);
+                }
+                Input::Image { source: Source::CapturedImage(image), .. } => {
+                    // VkDestroyImage-image-01000 requires completion of the copy.
+                    super::UNCONFIRMED_BATCH.store(true, std::sync::atomic::Ordering::Release);
+                    std::mem::forget(image);
+                }
+                _ => {}
             }
         }
     }
@@ -529,28 +558,65 @@ impl GraphicsInputs {
     pub(super) fn prepare(self, c: &'static device::Ctx, uniform_data: &mut [u32], plan: &Plan, samplers: &mut SamplerCache) -> Result<Vec<Bound>, &'static str> {
         if let Some(why) = self.capture_error { return Err(why); }
         let base = translate::res_info_offset(plan) as usize;
-        self.entries.into_iter().enumerate().map(|(i, entry)| {
-            let at = base + i * translate::RES_INFO_DWORDS as usize;
-            let words = &mut uniform_data[at..at + translate::RES_INFO_DWORDS as usize];
+        let mut entries: Vec<_> = self.entries.into_iter().map(Some).collect();
+        let mut buffers = alias::prepare(c, &mut entries)?;
+        let mut shared_images = HashMap::<usize, Arc<ImageBinding>>::new();
+        entries.into_iter().enumerate().map(|(i, entry)| {
+            let entry = match entry {
+                Some(entry) => entry,
+                None => {
+                    let (buffer, desc, range, texel, written, offset, allocation) =
+                        buffers.remove(&i).expect("prepared alias binding");
+                    return bind_buffer(c, uniform_data, base, i, buffer, desc, range, texel, written, offset, allocation);
+                }
+            };
             match entry {
                 Input::Buffer { desc, range, source, texel, written } => {
-                    let buffer = source.prepare(range.len, buffer_usage(texel.as_ref()))?;
-                    let mut owned = BufferBinding { buffer, range, texel: None, written, view: vk::BufferView::null(), device: &c.device };
-                    words.copy_from_slice(&[0, desc.stride, range.len as u32, desc.index_limit()]);
-                    if let Some(texel) = texel {
-                        words.copy_from_slice(&[texel.info.bound, texel.info.stride, texel.info.count, texel.info.index_scale]);
-                        owned.view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default()
-                            .buffer(owned.buffer.handle()).format(texel.format).range(texel.range), None) }
-                            .map_err(vk_lost("vkCreateBufferView")).map_err(|_| "probe_private_texel_view_failed")?;
-                        owned.texel = Some(texel);
-                    }
-                    Ok(Bound::Buffer(owned))
+                    let buffer = Arc::new(source.prepare(range.len, buffer_usage(texel.as_ref()))?);
+                    let allocation = buffer.allocation;
+                    bind_buffer(c, uniform_data, base, i, buffer, desc, range, texel, written, 0, allocation)
                 }
-                Input::Image { spec, source, .. } => Ok(Bound::Image(ImageBinding::create(c, spec, source)?)),
+                Input::Image { source: Source::SharedImage(owner), .. } => {
+                    let image = shared_images.get(&owner).ok_or("probe_private_image_alias_owner_missing")?;
+                    Ok(Bound::Image(image.clone(), false))
+                }
+                Input::Image { spec, source, .. } => {
+                    let image = Arc::new(match source {
+                        Source::CapturedImage(image) => image,
+                        source => {
+                            let staging = source.prepare(spec.bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+                            ImageBinding::create(c, spec, Some(staging))?
+                        }
+                    });
+                    if image.spec.storage { shared_images.insert(i, image.clone()); }
+                    Ok(Bound::Image(image, true))
+                },
                 Input::Sampler(sampler) => Ok(Bound::Sampler(samplers.get(sampler, c.limits.max_sampler_allocation_count, |s| SamplerBinding::create(c, s).map(Arc::new))?)),
             }
         }).collect()
     }
+}
+
+fn bind_buffer(
+    c: &'static device::Ctx, uniform_data: &mut [u32], base: usize, i: usize,
+    buffer: Arc<Buffer>, desc: Vsharp, range: GuestRange, texel: Option<Texel>,
+    written: bool, offset: u64, allocation: u64,
+) -> Result<Bound, &'static str> {
+    let at = base + i * translate::RES_INFO_DWORDS as usize;
+    let words = &mut uniform_data[at..at + translate::RES_INFO_DWORDS as usize];
+    let mut owned = BufferBinding {
+        buffer, range, texel: None, written, offset, allocation,
+        view: vk::BufferView::null(), device: &c.device,
+    };
+    words.copy_from_slice(&[0, desc.stride, range.len as u32, desc.index_limit()]);
+    if let Some(texel) = texel {
+        words.copy_from_slice(&[texel.info.bound, texel.info.stride, texel.info.count, texel.info.index_scale]);
+        owned.view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default()
+            .buffer(owned.buffer.handle()).offset(offset).format(texel.format).range(texel.range), None) }
+            .map_err(vk_lost("vkCreateBufferView")).map_err(|_| "probe_private_texel_view_failed")?;
+        owned.texel = Some(texel);
+    }
+    Ok(Bound::Buffer(owned))
 }
 
 fn image_access(spec: &ImageSpec, ins: &Inst, prefix: &[Inst], paired: bool) -> Result<(), &'static str> {
@@ -559,7 +625,14 @@ fn image_access(spec: &ImageSpec, ins: &Inst, prefix: &[Inst], paired: bool) -> 
         || (ins.w0 >> 1) & 3 != 0 || prefix.iter().any(|i| i.branch_target().is_some()) {
         return Err(UNPROVED);
     }
-    let n = match ins.mimg_dim() { 1 => 2, 3 | 5 => 3, _ => return Err(UNPROVED) };
+    let (n, array) = match ins.mimg_dim() {
+        1 => (2, false), 3 => (3, false), 5 => (3, true), 6 => (3, false), 7 => (4, true),
+        _ => return Err(UNPROVED),
+    };
+    let multisampled = spec.samples != vk::SampleCountFlags::TYPE_1;
+    if matches!(ins.mimg_dim(), 6 | 7) != multisampled {
+        return Err("probe_image_instruction_view_samples_differ");
+    }
     let value = |axis| {
         let reg = ins.mimg_addr_vgpr(axis);
         for prior in prefix.iter().rev() {
@@ -573,12 +646,16 @@ fn image_access(spec: &ImageSpec, ins: &Inst, prefix: &[Inst], paired: bool) -> 
     match ins.name() {
         // RDNA2 ISA 8.2.1: UNRM forces unnormalized addressing. Sample
         // only the normalized form with the native normalized sampler.
-        Some(name @ ("image_sample_l" | "image_sample_lz")) if paired && !ins.mimg_unorm() => {
-            for axis in 0..n + u32::from(name == "image_sample_l") {
+        Some(name @ ("image_sample_l" | "image_sample_lz" | "image_sample_c_l" | "image_sample_c_lz"))
+            if paired && !ins.mimg_unorm() =>
+        {
+            let compare = u32::from(images::is_compare_sample(name));
+            let lod = u32::from(name.ends_with("_l"));
+            for axis in 0..n + compare + lod {
                 if !f32::from_bits(value(axis)?).is_finite() { return Err(UNPROVED); }
             }
             if ins.mimg_dim() == 3 {
-                let face = f32::from_bits(value(2)?);
+                let face = f32::from_bits(value(2 + compare)?);
                 let layer = (face / 8.0).floor();
                 if layer < 0.0 || layer >= (spec.range.layer_count / 6) as f32 || !(0.0..6.0).contains(&(face - layer * 8.0)) {
                     return Err(UNPROVED);
@@ -587,12 +664,25 @@ fn image_access(spec: &ImageSpec, ins: &Inst, prefix: &[Inst], paired: bool) -> 
         }
         // SPIR-V OpImageFetch does not wrap. Check all fetched coordinates
         // against the descriptor view (Vulkan Integer Texel Coordinates).
-        Some(name @ ("image_load" | "image_load_mip")) if !paired && ins.mimg_unorm() && ins.mimg_dim() != 3 => {
+        Some(name) if !paired && ins.mimg_unorm() && ins.mimg_dim() != 3
+            && (matches!(name, "image_load" | "image_load_mip") || spec.storage
+                && (name == "image_store" || name.starts_with("image_atomic_"))) =>
+        {
+            if name == "image_atomic_cmpswap" && ins.vdst() == u16::from(u8::MAX) {
+                return Err("probe_image_atomic_operand_pair_unproved");
+            }
+            if multisampled {
+                // mem::image_op lowers MIMG multisample loads to sample zero.
+                // Require precisely that sample from the held address operands.
+                if name != "image_load" || value(n - 1)? != 0 {
+                    return Err("probe_multisample_image_fetch_sample_unproved");
+                }
+            }
             let lod = if name == "image_load_mip" { value(n)? } else { 0 };
             if lod >= spec.range.level_count { return Err(UNPROVED); }
             let mip = lod + spec.range.base_mip_level;
             let (w, h) = crate::gpu::native_frame::savefmt::level_extent(spec.extent.width, spec.extent.height, mip);
-            if value(0)? >= w || value(1)? >= h || n == 3 && value(2)? >= spec.range.layer_count { return Err(UNPROVED); }
+            if value(0)? >= w || value(1)? >= h || array && value(2)? >= spec.range.layer_count { return Err(UNPROVED); }
         }
         _ => return Err("probe_image_access_form_unproved"),
     }
@@ -635,14 +725,13 @@ impl Input {
                 (cmd, source, output)
             }
             Self::Image { spec, source: source @ Source::DeviceImage(_), .. } => {
-                let Source::DeviceImage(image) = *source else { unreachable!() };
+                let Source::DeviceImage(src) = *source else { unreachable!() };
                 let cmd = rec.what_if_transfer_cmd().ok_or("probe_command_time_recorder_unavailable")?;
-                let d = &device::ctx().device;
-                let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
-                let output = Buffer::private(spec.bytes, usage, MAX_ALLOCATION)?;
-                rec.image_use(image, COLOR, Use::TransferSrc);
-                unsafe { d.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, output.handle(), &spec.copies) };
-                (cmd, source, output)
+                let output = ImageBinding::create(device::ctx(), spec.clone(), None)?;
+                rec.image_use(src.image, src.image_aspect, Use::TransferSrc);
+                output.copy_from_image(cmd, src.image);
+                *source = Source::CapturedImage(output);
+                return Ok(());
             }
             _ => return Ok(()),
         };
@@ -670,14 +759,14 @@ impl Source {
                 unsafe { buffer.mapped().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()); }
                 Ok(buffer)
             }
-            Self::DeviceBuffer(_) | Self::DeviceImage(_) => Err("probe_command_time_resource_copy_unrecorded"),
+            Self::DeviceBuffer(_) | Self::DeviceImage(_) | Self::CapturedImage(_) | Self::SharedImage(_) => Err("probe_command_time_resource_copy_unrecorded"),
         }
     }
 }
 
 pub(super) enum Bound {
     Buffer(BufferBinding),
-    Image(ImageBinding),
+    Image(Arc<ImageBinding>, bool),
     Sampler(Arc<SamplerBinding>),
 }
 
@@ -706,40 +795,44 @@ impl Bound {
     pub(super) fn descriptor(&self, kind: BindingKind) -> Result<Descriptor, &'static str> {
         Ok(match (self, kind) {
             (Self::Buffer(b), BindingKind::Buffer(_)) => Descriptor::Buffer(vk::DescriptorType::STORAGE_BUFFER,
-                vk::DescriptorBufferInfo::default().buffer(b.buffer.handle()).range(b.range.len)),
+                vk::DescriptorBufferInfo::default().buffer(b.buffer.handle()).offset(b.offset).range(b.range.len)),
             (Self::Buffer(b), BindingKind::TexelBuffer(_)) => {
                 let t = b.texel.as_ref().ok_or("probe_private_texel_binding_absent")?;
                 let ty = if t.storage { vk::DescriptorType::STORAGE_TEXEL_BUFFER } else { vk::DescriptorType::UNIFORM_TEXEL_BUFFER };
                 Descriptor::Texel(ty, b.view)
             }
-            (Self::Image(image), BindingKind::Image(_)) => Descriptor::Image(vk::DescriptorType::SAMPLED_IMAGE,
-                vk::DescriptorImageInfo::default().image_view(image.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)),
-            (Self::Sampler(s), BindingKind::Sampler(_)) => Descriptor::Image(vk::DescriptorType::SAMPLER,
+            (Self::Image(image, _), BindingKind::Image(_)) if !image.spec.storage => Descriptor::Image(vk::DescriptorType::SAMPLED_IMAGE,
+                vk::DescriptorImageInfo::default().image_view(image.view).image_layout(image.layout())),
+            (Self::Image(image, _), BindingKind::StorageImage(_)) if image.spec.storage => Descriptor::Image(vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorImageInfo::default().image_view(image.view).image_layout(image.layout())),
+            (Self::Sampler(s), BindingKind::Sampler(_) | BindingKind::CompareSampler(_)) => Descriptor::Image(vk::DescriptorType::SAMPLER,
                 vk::DescriptorImageInfo::default().sampler(s.handle)),
             _ => return Err("probe_private_resource_binding_unproved"),
         })
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        match self { Self::Buffer(b) => b.buffer.allocation, Self::Image(i) => i.staging.allocation + i.allocation, Self::Sampler(_) => 0 }
+        match self { Self::Buffer(b) => b.allocation, Self::Image(i, true) => i.staging.as_ref().map_or(0, |staging| staging.allocation) + i.allocation, Self::Image(_, false) => 0, Self::Sampler(_) => 0 }
     }
 
     pub(super) fn record_upload(&self, cmd: vk::CommandBuffer, stages: vk::PipelineStageFlags2) {
-        if let Self::Image(image) = self { image.upload(cmd, stages); }
+        if let Self::Image(image, true) = self { image.upload(cmd, stages); }
     }
 
     pub(super) fn written_bytes(&self) -> Option<(GuestRange, &[u8])> {
         if let Self::Buffer(b) = self && b.written {
             // The caller observes only after the batch's shader-to-host
             // dependency and successful fence on a coherent allocation.
-            return Some((b.range, unsafe { std::slice::from_raw_parts(b.buffer.mapped(), b.range.len as usize) }));
+            return Some((b.range, unsafe { std::slice::from_raw_parts(b.buffer.mapped().add(b.offset as usize), b.range.len as usize) }));
         }
         None
     }
 }
 
 pub(super) struct BufferBinding {
-    buffer: Buffer,
+    buffer: Arc<Buffer>,
+    offset: u64,
+    allocation: u64,
     range: GuestRange,
     texel: Option<Texel>,
     written: bool,
@@ -754,7 +847,7 @@ impl Drop for BufferBinding {
 }
 
 pub(super) struct ImageBinding {
-    staging: Buffer,
+    staging: Option<Buffer>,
     spec: ImageSpec,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -764,12 +857,14 @@ pub(super) struct ImageBinding {
 }
 
 impl ImageBinding {
-    fn create(c: &'static device::Ctx, spec: ImageSpec, source: Source) -> Result<Self, &'static str> {
+    fn create(c: &'static device::Ctx, spec: ImageSpec, staging: Option<Buffer>) -> Result<Self, &'static str> {
         let info = spec.create_info()?;
         let offer = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, info.format, info.image_type, info.tiling, info.usage, info.flags) }
             .map_err(|_| "probe_sampled_image_format_usage_unoffered")?;
         if !image_fits(&spec, offer) { return Err("probe_sampled_image_offer_limits"); }
-        let staging = source.prepare(spec.bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        if spec.storage {
+            storage_image_access(&spec, format_features2(c, spec.format).optimal_tiling_features)?;
+        }
         let mut made = Self { staging, spec, image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), allocation: 0, device: &c.device };
         let s = &made.spec;
         unsafe {
@@ -789,28 +884,80 @@ impl ImageBinding {
         Ok(made)
     }
 
-    fn upload(&self, cmd: vk::CommandBuffer, stages: vk::PipelineStageFlags2) {
-        let barrier = vk::ImageMemoryBarrier2::default().image(self.image).subresource_range(self.spec.range)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-        let to_copy = [barrier.old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-        let to_sample = [barrier.old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(stages).dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-        unsafe {
-            let d = self.device;
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_copy));
-            d.cmd_copy_buffer_to_image(cmd, self.staging.handle(), self.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &self.spec.copies);
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_sample));
-        }
+    fn layout(&self) -> vk::ImageLayout {
+        if self.spec.storage { vk::ImageLayout::GENERAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }
     }
+
+    fn barrier(&self) -> vk::ImageMemoryBarrier2<'static> {
+        vk::ImageMemoryBarrier2::default().image(self.image)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: self.spec.aspects, ..self.spec.range })
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+    }
+
+    fn begin_copy(&self, cmd: vk::CommandBuffer) {
+        let to_copy = [self.barrier().old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe { self.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_copy)); }
+    }
+
+    fn finish_copy(&self, cmd: vk::CommandBuffer, stages: vk::PipelineStageFlags2) {
+        let access = if self.spec.storage {
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE
+        } else {
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+        };
+        let ready = [self.barrier().old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(self.layout())
+            .src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(stages).dst_access_mask(access)];
+        unsafe { self.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&ready)); }
+    }
+
+    fn upload(&self, cmd: vk::CommandBuffer, stages: vk::PipelineStageFlags2) {
+        let Some(staging) = &self.staging else { return; };
+        self.begin_copy(cmd);
+        unsafe { self.device.cmd_copy_buffer_to_image(cmd, staging.handle(), self.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &self.spec.copies); }
+        self.finish_copy(cmd, stages);
+    }
+
+    fn copy_from_image(&self, cmd: vk::CommandBuffer, source: vk::Image) {
+        // vkCmdCopyImage VUID-srcImage-00136: "The sample count of
+        // srcImage and dstImage must match". The copy preserves samples.
+        let copies: Vec<_> = self.spec.copies.iter().map(|copy| vk::ImageCopy {
+            src_subresource: copy.image_subresource,
+            dst_subresource: copy.image_subresource,
+            extent: copy.image_extent,
+            ..Default::default()
+        }).collect();
+        self.begin_copy(cmd);
+        unsafe { self.device.cmd_copy_image(cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            self.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies); }
+        self.finish_copy(cmd, vk::PipelineStageFlags2::ALL_COMMANDS);
+    }
+}
+
+fn storage_image_access(spec: &ImageSpec, features: vk::FormatFeatureFlags2) -> Result<(), &'static str> {
+    use vk::FormatFeatureFlags2 as F;
+    if !features.contains(F::STORAGE_IMAGE) {
+        return Err("probe_storage_image_usage_unoffered");
+    }
+    // Vulkan VkFormatFeatureFlagBits2: STORAGE_IMAGE_ATOMIC "specifies
+    // that an image view can be used as storage image with atomic operations".
+    if spec.atomic {
+        return features.contains(F::STORAGE_IMAGE_ATOMIC).then_some(()).ok_or("probe_storage_image_atomic_unoffered");
+    }
+    let required = if spec.storage_read {
+        F::STORAGE_READ_WITHOUT_FORMAT | F::STORAGE_WRITE_WITHOUT_FORMAT
+    } else {
+        F::STORAGE_WRITE_WITHOUT_FORMAT
+    };
+    features.contains(required).then_some(()).ok_or("probe_storage_image_formatless_access_unoffered")
 }
 
 fn image_fits(spec: &ImageSpec, offer: vk::ImageFormatProperties) -> bool {
     let (need, max) = (spec.extent, offer.max_extent);
     need.width <= max.width && need.height <= max.height && need.depth <= max.depth
         && spec.levels <= offer.max_mip_levels && spec.layers <= offer.max_array_layers
-        && spec.bytes <= offer.max_resource_size && offer.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
+        && spec.bytes <= offer.max_resource_size && offer.sample_counts.contains(spec.samples)
 }
 
 impl Drop for ImageBinding {
@@ -937,6 +1084,7 @@ mod tests {
         let spec = ImageSpec {
             kind: vk::ImageType::TYPE_2D, view: vk::ImageViewType::TYPE_2D, flags: vk::ImageCreateFlags::empty(),
             format: vk::Format::R32_SFLOAT, extent: vk::Extent3D { width: 2, height: 2, depth: 1 }, levels: 2, layers: 6,
+            samples: vk::SampleCountFlags::TYPE_1, aspects: COLOR, storage: false, atomic: false, storage_read: false,
             range: vk::ImageSubresourceRange::default().aspect_mask(COLOR).level_count(2).layer_count(6),
             swizzle: vk::ComponentMapping::default(), copies: Vec::new(), bytes: 120,
         };

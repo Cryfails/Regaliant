@@ -27,6 +27,7 @@ pub(super) enum Field<'a> {
     PlanFormats(u64),
     ProgramHalves { regs: &'a super::Regs, lo: u32 },
     UserCount { regs: &'a super::Regs, rsrc: u32 },
+    UserWord { regs: &'a super::Regs, reg: u32 },
     UserBlock { regs: &'a super::Regs, base: u32, count: u16 },
     SurveySample(Option<bool>),
     SurveyBarycentric(bool),
@@ -160,6 +161,12 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
                 return rdna::decide!(P, evaluation, "translation.field.user_count.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.user_count.fail", false)
+        }
+        Field::UserWord { regs, reg } => {
+            if regs.proven(Space::Sh, reg) {
+                return rdna::decide!(P, evaluation, "translation.field.user_word.pass", true);
+            }
+            rdna::decide!(P, evaluation, "translation.field.user_word.fail", false)
         }
         Field::UserBlock { regs, base, count } => {
             if (base..base + u32::from(count)).all(|reg| regs.proven(Space::Sh, reg)) {
@@ -321,6 +328,7 @@ impl Field<'_> {
             Self::UserCount { .. } => ("proof of the stage resource register naming USER_SGPR", &[
                 ("observe_unprepared", "site.107b9798a078.5", "reached reader or stage decision under the named prerequisites", false),
             ]),
+            Self::UserWord { .. } => ("an individual proof bit in the declared user SGPR block", &[]),
             Self::UserBlock { .. } => ("proof bits of the declared contiguous user SGPR block", &[
                 ("observe_unprepared", "site.107b9798a078.7", "reached reader or stage decision under the named prerequisites", false),
             ]),

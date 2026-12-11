@@ -1572,6 +1572,17 @@ fn descriptors_fit(limits: &vk::PhysicalDeviceLimits, bindings: &[(u32, Descript
         && bindings.iter().all(|(_, d)| !matches!(d, Descriptor::Buffer(ty, b) if *ty == Ty::STORAGE_BUFFER && b.range > u64::from(limits.max_storage_buffer_range)))
 }
 
+fn storage_stage_offer(stage: Stage, offer: Option<&crate::gpu::offer::Offer>) -> Result<(), &'static str> {
+    // Vulkan RuntimeSpirv: vertexPipelineStoresAndAtomics enables stores
+    // and atomics in vertex stages, fragmentStoresAndAtomics in fragment.
+    if stage != Stage::Compute
+        && offer.is_none_or(|offer| offer.stage_stores_refusal(stage == Stage::Vertex, stage == Stage::Fragment, true).is_some())
+    {
+        return Err("probe_stage_storage_unoffered");
+    }
+    Ok(())
+}
+
 fn prepare(mut job: Job, samplers: &mut readback::SamplerCache) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
     let stage = job.spec.stage;
@@ -1609,17 +1620,7 @@ fn prepare(mut job: Job, samplers: &mut readback::SamplerCache) -> Result<Prepar
     {
         return Err("probe_stage_offer_unavailable");
     }
-    // Vulkan RuntimeSpirv: storage writes from vertex or fragment require
-    // vertexPipelineStoresAndAtomics or fragmentStoresAndAtomics respectively.
-    if stage != Stage::Compute
-        && crate::gpu::offer::current().is_none_or(|offer| {
-            offer
-                .stage_stores_refusal(stage == Stage::Vertex, stage == Stage::Fragment, true)
-                .is_some()
-        })
-    {
-        return Err("probe_stage_storage_unoffered");
-    }
+    storage_stage_offer(stage, crate::gpu::offer::current())?;
     let modes = offer_modes::current();
     let classes = job.graphics.as_ref().map(GraphicsInputs::texel_classes).unwrap_or_default();
     let out = translate::translate_private_probe_with_texels(

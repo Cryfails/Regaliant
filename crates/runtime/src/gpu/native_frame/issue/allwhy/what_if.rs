@@ -443,6 +443,7 @@ pub(crate) struct Scope {
     table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
     table_probes: wifrange::table_probe::Queue,
     table_slots_observed: BTreeSet<(At, usize)>,
+    pub(in crate::gpu::native_frame) stage_writers: Option<super::StageWriterView>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
     rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,

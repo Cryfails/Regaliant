@@ -2299,6 +2299,8 @@ pub trait ImageStore {
     fn guest_sync_branch(&self, _arena: &dyn Arena, _r: GuestRange) -> Option<super::super::draw::DrawBranch> {
         None
     }
+    /// The same preflight decided under a sealed evaluation (the run-all diagnostics only).
+    fn guest_sync_sealed(&self, _evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>, _arena: &dyn Arena, _r: GuestRange) {}
     /// Puts the guest-layout bytes of every image whose newest copy is the image's and whose guest memory meets `r` into the arena's device
     /// copy, in the recorder's order, before a buffer reader of `r` (an indirect argument, a V#, a texel buffer, a pointer, an index or a
     /// vertex fetch): `vkCmdCopyImageToBuffer` of each level and layer, then the engine's tile kernel into the arena run, then the memory is

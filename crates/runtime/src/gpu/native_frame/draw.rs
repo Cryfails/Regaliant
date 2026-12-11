@@ -3067,11 +3067,32 @@ fn table_entry_admission<const OBSERVE: bool>(
     unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore,
     entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach, shadow: Option<&mut DrawVisit<'_>>,
 ) -> ProductionCheck<Result<(), &'static str>> {
-    let result = match entry {
-        Some(entry) => table_entry_unproven_with::<OBSERVE>(unrun, images, &entry.raw, reach, shadow).map_or(Ok(()), Err),
-        None => Err("unusable_in_prepare"),
-    };
+    let unproven = entry.and_then(|entry| table_entry_unproven_with::<OBSERVE>(unrun, images, &entry.raw, reach, shadow));
+    let result = admit_table_entry(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), entry.is_some(), unproven);
     ProductionCheck::new::<OBSERVE>("draw.rs::table_entry_admission", result, |result| *result)
+}
+
+/// The slot the shader selects: no T# in it is the null slot (`unusable_in_prepare`), a T# whose contents a skipped command may
+/// have written is refused by that command's name, any other is admitted.
+#[inline]
+fn table_entry_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, present: bool, unproven: Option<&'static str>,
+) -> Result<(), &'static str> {
+    if !present {
+        rdna::decide!(P, evaluation, "draw.stage.device_selection.unusable", Err("unusable_in_prepare"))
+    } else if let Some(name) = unproven {
+        rdna::decide!(P, evaluation, "draw.stage.device_selection.unproven", Err(name))
+    } else {
+        rdna::decide!(P, evaluation, "draw.stage.device_selection.admitted", Ok(()))
+    }
+}
+
+#[inline]
+fn admit_table_entry<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, present: bool, unproven: Option<&'static str>,
+) -> Result<(), &'static str> {
+    let result = table_entry_predicate(evaluation, present, unproven);
+    rdna::consume_decision!(P, evaluation, "draw.stage.device_selection.consume", result)
 }
 
 pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
@@ -8791,6 +8812,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let mut launches = Vec::new();
             let limit = indexed_batch_limit(&*self.dev, issue);
             let first = first_instance_of(issue, pair);
+            // The ordered writer log at this draw's read position, held for the table's descriptor reads after the fence.
+            let writers = cx.io.rec.writer_log().and_then(|log| log.read_view(cx.unrun.what_if_replay_book()));
             for _ in 0..=u32::from(split) {
                 for_each_draw_call(issue, c.num_instances, first, indirect_at, limit, |call| {
                     let arguments = call.arguments();
@@ -8799,10 +8822,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if index == 1 && rasterizer_discard {
                             return Err("table_probe_rasterizer_discard");
                         }
-                        visit.scope.shader_probe.begin_graphics(
+                        let mut ticket = visit.scope.shader_probe.begin_graphics(
                             *at, first_launch, cb, probe.stage, sgpr_addrs[index], cx.io.rec.write_epoch(),
                             &probe.lookups, arguments, &probe.shader.sites, probe.shader.seal,
-                        ).map(Some)
+                        )?;
+                        if let Some(view) = &writers {
+                            let stage = if index == 0 { Some(&pair.vertex) } else { pair.pixel.as_ref() };
+                            ticket.hold_stage_reads(view.clone(), stage.map(|io| io.reads.clone()).unwrap_or_default());
+                        }
+                        Ok(Some(ticket))
                     });
                     if probes[1].as_ref().ok().and_then(Option::as_ref).is_some_and(|probe| probe.reads_draw_index)
                         && !matches!(tickets[0], Ok(Some(_))) && matches!(tickets[1], Ok(Some(_)))

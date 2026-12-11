@@ -49,6 +49,54 @@ pub(in crate::gpu::native_frame) fn ordered_resource_from<'a>(
     visit.resource_evaluation(row, ORDERED_SCENARIO, class, provenance, 0, 0, row.check)
 }
 
+/// The stage's reads asked of the ordered log once, for every decision the stage makes over them (a table's slots). A candidate
+/// set or an unrecorded writer is the named refusal and no evaluation is made.
+pub(in crate::gpu::native_frame) fn ordered_provenance(
+    visit: &mut Visit<'_>, rule: DrawRule, reads: &[(u64, u64)],
+) -> Option<rdna::seal::Provenance> {
+    let view = visit.scope.stage_writers.clone()?;
+    ordered_provenance_from(visit, &view, rule, reads)
+}
+
+pub(in crate::gpu::native_frame) fn ordered_provenance_from(
+    visit: &mut Visit<'_>, view: &WriterView, rule: DrawRule, reads: &[(u64, u64)],
+) -> Option<rdna::seal::Provenance> {
+    let run = visit.scope.sealed_run?;
+    let spans = reads.iter().filter(|&&(_, len)| len != 0)
+        .map(|&(base, len)| base..base.saturating_add(len)).collect::<Vec<_>>();
+    if spans.is_empty() {
+        return None;
+    }
+    match read_operands(view, run, spans.iter().cloned()) {
+        Ok(provenance) => Some(provenance),
+        Err(stop) if stop.name == "writer_unrecorded" => None,
+        Err(stop) => {
+            stop.report(visit, rule, spans[0].start);
+            None
+        }
+    }
+}
+
+/// The reads' operands at the held prefix, for a consumer that decides after the fence: the exact writers, or the refusal name. A
+/// range no executed command wrote is the game's own memory (`writer_unrecorded`): the exact evaluations witness it, not this.
+pub(in crate::gpu::native_frame) fn ordered_operands(
+    view: &WriterView, run: rdna::seal::Run, reads: &[(u64, u64)],
+) -> Result<rdna::seal::Provenance, &'static str> {
+    let spans = reads.iter().filter(|&&(_, len)| len != 0)
+        .map(|&(base, len)| base..base.saturating_add(len)).collect::<Vec<_>>();
+    if spans.is_empty() {
+        return Err("writer_unrecorded");
+    }
+    read_operands(view, run, spans).map_err(|stop| stop.name)
+}
+
+/// One decision of the stage made under the provenance `ordered_provenance` returned.
+pub(in crate::gpu::native_frame) fn ordered_decision<'a>(
+    visit: &'a mut Visit<'_>, row: RowKey<'static>, stage: &str, provenance: rdna::seal::Provenance,
+) -> Option<Evaluation<'a, On>> {
+    visit.resource_evaluation(row, ORDERED_SCENARIO, stage_class(stage)?, provenance, 0, 0, row.check)
+}
+
 /// The T instance the unit audit requires, built from the fixture's own writer.
 #[cfg(test)]
 pub(in crate::gpu::native_frame) fn expected_input(

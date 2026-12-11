@@ -327,16 +327,18 @@ fn check_target_guards(sources: &BTreeMap<String, String>, guards: &[(&str, &str
                 let end = until(f.body, i + 4, &[")"]);
                 let field = f.body.get(end.saturating_sub(1)).map_or("", |t| t.text);
                 let key = (file.as_str(), f.name, field);
-                if !guards.contains(&key) {
+                let Some(rule) = guards.iter().position(|rule| *rule == key) else {
                     errors.push(format!("{file}:{} unclassified target guard {} {field}", tokens[0].line, f.name));
-                } else if !seen.insert(key) {
+                    continue;
+                };
+                if !seen.insert(rule) {
                     errors.push(format!("{file}:{} duplicate target guard {} {field}", tokens[0].line, f.name));
                 }
             }
         }
     }
-    for &rule in guards {
-        if !seen.contains(&rule) { errors.push(format!("stale target guard {rule:?}")); }
+    for (index, rule) in guards.iter().enumerate() {
+        if !seen.contains(&index) { errors.push(format!("stale target guard {rule:?}")); }
     }
     errors
 }

@@ -606,7 +606,7 @@ fn observe_stored_lod(
     scope: &mut Scope, at: At, program: u64, words: &[u32],
     specialized: Result<Spec, StoredSpecError>,
 ) {
-    use translate::what_if::{Verdict, Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES}};
+    use translate::what_if::{Verdict, Visit, pops_checks::LOD_OFFSET};
     let mut offset = |verdict| super::wiftrans_rdna::record(scope, at, COMPUTE, Visit {
         site: LOD_OFFSET, operand: None, verdict,
     });
@@ -631,32 +631,22 @@ fn observe_stored_lod(
     }
     // One native lowering per distinct captured program and stored spec. No
     // shader object creation, submission or access to GPU-produced payloads.
+    let capture = scope.sealed_capture;
+    let mut batch = rdna::seal::WitnessBatch::default();
     let result = scope.shader_checks.translation(TranslationRoute::StoredComputeLod, program, words, spec, |spec| {
-        let mut visits = Vec::new();
-        let lowered = crate::gpu::shaders::observe_native_code_unkept(words, program, spec.clone(), |row| {
-            if [LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site) {
-                visits.push(row);
-            }
+        let lowered = crate::gpu::shaders::translate_native_code_unkept_with(words, program, spec.clone(), |code, plan, spec| {
+            super::translation_seal::translate::<true>(capture, at, COMPUTE, &mut batch, code, plan, spec,
+                "stored compute dispatch specialization", |_| {})
         });
-        if visits.iter().all(|row| row.site != LOD_OFFSET) {
-            visits.push(Visit {
-                site: LOD_OFFSET, operand: None,
-                verdict: Verdict::NotApplicable(if lowered.is_ok() {
-                    "no_table_operand_reaches_lod_feedback"
-                } else {
-                    "stored_compute_lod_predecessor_refused"
-                }),
-            });
-        }
         Translation {
-            translated: lowered.is_ok(), offer: None, visits: [None; 3], emission: visits,
+            translated: lowered.is_ok(), offer: None, visits: [None; 3], emission: Vec::new(),
             detail: lowered.err().into_iter().map(Into::into).collect(),
         }
     });
     scope.shader_checks.detail(at, COMPUTE, &result.detail);
     record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, "-");
-    for &row in &result.emission {
-        super::wiftrans_rdna::record(scope, at, COMPUTE, row);
+    if batch.events().next().is_some() {
+        scope.sealed_translations.push(batch);
     }
 }
 
@@ -720,10 +710,21 @@ fn compute_lowering(
     // dispatch, descriptor substitution or store writes.
     let modes = offer_modes::current();
     let spec = native_store::specialization_spec(&regs, wave64, resources, bindless, false, code, plan, &modes.lod_offer());
+    let capture = scope.sealed_capture;
+    let mut batch = rdna::seal::WitnessBatch::default();
     let result = scope.shader_checks.translation(TranslationRoute::ComputeLowering, hash, words, spec, |spec| {
         let mut lowering = Vec::new();
         let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
-            .and_then(|_| native_store::translate_specialization_observed(words, hash, spec.clone(), &mut lowering));
+            .and_then(|_| native_store::specialize(spec.clone(), |candidate| {
+                // Padding can replace a candidate. Keep only the result the
+                // specialization adopted, including a final named refusal.
+                lowering.clear();
+                batch = rdna::seal::WitnessBatch::default();
+                crate::gpu::shaders::translate_native_code_unkept_with(words, hash, candidate, |code, plan, spec| {
+                    super::translation_seal::translate::<false>(capture, at, COMPUTE, &mut batch, code, plan, spec,
+                        "compute lowering specialization", |visit| lowering.push(visit))
+                })
+            }));
         match result {
             Ok((_, compiled)) => {
                 Translation { translated: true, offer: None, detail: compiled.out.warnings.into_iter().map(Into::into).collect(), visits: [None; 3], emission: lowering }
@@ -740,6 +741,9 @@ fn compute_lowering(
     }
     let reason = if result.translated { "-" } else { "compute_native_lowering_refused" };
     record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, reason);
+    if batch.events().next().is_some() {
+        scope.sealed_translations.push(batch);
+    }
 }
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
@@ -2063,7 +2067,8 @@ mod tests {
         let mut text = String::new();
         scope.report(0, &mut text, &mut Summary::default());
         let fixed = super::super::wiftrans_rdna::check_templates(&text, "site.5b6bf41f51eb.1");
-        assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("outcome=PASS") && outcome.contains("compute store selects the fixed form")), "{fixed:?}");
+        assert!(text.lines().any(|line| line.starts_with("shader_estimate=site.5b6bf41f51eb.1 outcome=Pass ")
+            && line.contains("compute store selects the fixed form")), "{text}");
         assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("stage_or_binding_specialization_unproved")), "{fixed:?}");
     }
 
@@ -2105,8 +2110,7 @@ mod tests {
         scope.report(0, &mut report, &mut Summary::default());
         let checks = super::super::wiftrans_rdna::check_templates;
         for id in ["site.163f7da8ba85.1", "site.6655f9bcd4ff.1"] {
-            let rows = checks(&report, id);
-            assert!(rows.iter().any(|&(part, row)| part == COMPUTE && row.contains(&format!("branch={id}:pass"))), "{rows:?}");
+            assert!(report.lines().any(|line| line.starts_with(&format!("shader_estimate={id} outcome=Pass "))), "{report}");
         }
         let rows = checks(&report, "shader.translation.output");
         let summaries: Vec<_> = rows.iter().filter(|(_, row)| row.contains("domain=compute_descriptor_specializations")).collect();
@@ -2166,7 +2170,7 @@ mod tests {
         use crate::gpu::native_frame::issue::seam::{GraphicsKey, GraphicsProgram};
         use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeIndex, lower_offered};
         use translate::{ImageDim, NumClass, ResSpec, lodfeed::LodOffer};
-        use translate::what_if::{Verdict, pops_checks::LOD_OFFSET};
+        use translate::what_if::pops_checks::LOD_OFFSET;
 
         struct Store(ComputeIndex);
         impl compute::ComputeStore for Store {
@@ -2295,32 +2299,24 @@ mod tests {
                     assert!(spec.bindless && spec.addresses);
                     let normal = crate::gpu::shaders::translate_native_code_unkept(&words, hash, spec.clone()).unwrap();
                     assert_eq!(crate::gpu::spirv_code::module_code_for_objects(&normal.out.spirv).as_ref(), spirv.as_slice());
-                    let mut visits = Vec::new();
-                    let replay = crate::gpu::shaders::observe_native_code_unkept(&words, hash, spec.clone(), |row| {
-                        if row.site == LOD_OFFSET {
-                            visits.push(row);
-                        }
-                    }).unwrap();
-                    assert_eq!(normal.out.spirv, replay.out.spirv);
-                    assert_eq!(visits.len(), usize::from(enabled));
-                    if let Some(row) = visits.first() {
-                        assert_eq!(row.operand, Some(12u64 << 32));
-                        let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
-                        assert_eq!(native.branch_id(), Some(LOD_OFFSET.id));
-                        assert!(native.passed() && native.uniform_domain());
-                    }
                     let mut scope = Scope::default();
                     observe_stored_lod(&mut scope, at, hash, &words, Ok(spec));
                     let rows: Vec<_> = scope.shader_test_rows(at, offset).collect();
-                    assert_eq!(rows.len(), 1);
+                    let mut offsets = scope.sealed_translations.iter().flat_map(|batch| batch.events())
+                        .filter(|(event, _, _)| event.predicate() == "lod.table_offset");
                     if enabled {
-                        assert!(matches!(rows[0], (COMPUTE, Outcome::RdnaNative(check), _)
-                            if check.branch_id() == Some(LOD_OFFSET.id) && check.passed() && check.uniform_domain()));
+                        assert!(rows.is_empty());
+                        let (event, _, input) = offsets.next().expect("sealed native table offset");
+                        assert_eq!(event.branch(), "lod.table_offset.pass");
+                        assert_eq!(event.outcome(), rdna::seal::Outcome::Pass);
+                        assert_eq!(input.occurrence.version, 12u64 << 32);
+                        assert_eq!(input.row.check, LOD_OFFSET.id);
                         assert!(matches!(scope.shader_test_rows(at, Check::Translation).next(),
                             Some((COMPUTE, Outcome::Exact(true), _))));
                     } else {
-                        assert!(matches!(rows[0], (COMPUTE, Outcome::NotApplicable("stored_compute_lod_disabled"), _)));
+                        assert!(matches!(rows.as_slice(), [(COMPUTE, Outcome::NotApplicable("stored_compute_lod_disabled"), _)]));
                     }
+                    assert!(offsets.next().is_none());
                 }
 
                 let header = headers[0];

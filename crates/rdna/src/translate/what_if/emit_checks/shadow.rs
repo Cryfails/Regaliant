@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::analysis::ResKind;
-use crate::translate::{ResSpec, fmtplan::Form, mem, pops};
+use crate::translate::{ResSpec, fmtplan::Form, mem, pops, preflight};
 use std::collections::BTreeSet;
 
 pub struct EmissionInputs<'a> {
@@ -149,6 +149,7 @@ struct ShadowBuilder<'a> {
 }
 
 impl EmissionHook for ShadowBuilder<'_> {
+    type Seal = crate::seal::Off;
     const ACTIVE: bool = true;
     const SHADOW: bool = true;
 

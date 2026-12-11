@@ -10,7 +10,7 @@ use crate::gpu::native_frame::{
     compute::At,
     issue::{
         allwhy::what_if::{
-            Outcome, Scope, wiftrans_rdna,
+            Outcome, Scope, translation_seal, wiftrans_rdna,
             wiftrans::{Check, Translation, TranslationRoute, finite, record, record_stage},
             wiftrans_stage as sites,
         },
@@ -3087,13 +3087,25 @@ impl Visit<'_, '_> {
     fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, mut spec: Spec, origin: Option<&'static str>, assumed: bool) {
         spec.code_base = 0;
         let observed = |pass| reported_spec_result(pass, origin, assumed);
+        let capture = self.scope.sealed_capture;
+        let at = self.at;
+        let mut batches = Vec::new();
         let result = self
             .scope
             .shader_checks
             .translation(TranslationRoute::Graphics, code.hash, &code.words, spec, |spec| {
                 let modes = crate::gpu::offer_modes::current();
-                let lower = |spec: &Spec, visits: &mut Vec<_>| {
-                    modes.translate_replay_observed(&code.insts, plan, spec, |row| visits.push(row))
+                let mut lower = |spec: &Spec, visits: &mut Vec<_>| {
+                    if assumed || origin.is_some() {
+                        return modes.translate_replay_observed(&code.insts, plan, spec, |row| visits.push(row));
+                    }
+                    let mut batch = rdna::seal::WitnessBatch::default();
+                    let result = translation_seal::translate::<true>(capture, at, stage.part, &mut batch,
+                        &code.insts, plan, spec, "resolved graphics stage specialization", |row| visits.push(row));
+                    if batch.events().next().is_some() {
+                        batches.push(batch);
+                    }
+                    result
                 };
                 let mut emission = Vec::new();
                 let (translated, output) = predicate::output(lower(&plain_spec(spec), &mut emission));
@@ -3150,6 +3162,7 @@ impl Visit<'_, '_> {
                     }
                 }
             });
+        self.scope.sealed_translations.extend(batches);
         wiftrans_rdna::emission(self.scope, self.at, stage.part, &result.emission);
         self.scope
             .shader_checks

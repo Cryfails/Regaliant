@@ -409,8 +409,9 @@ pub(super) struct SampleIn<'a> {
 pub(super) fn table_admitted<const REPLAY: bool>(
     resource: &crate::analysis::Resource, index: usize, lod_stats: bool,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+    emission: &mut impl EmissionHook,
 ) -> bool {
-    let admitted = table_admission_evaluated(&mut Evaluation::<Off>::off(), resource);
+    let admitted = emission.lod_table_admission(resource, index);
     if REPLAY && lod_stats {
         observer.survey(LOD_TABLE_WRITES, index as u64, admitted);
     }
@@ -467,6 +468,7 @@ struct TraceOffsets<'a, F> {
 }
 
 impl<F: FnMut(u32, u32) -> Input> EmissionHook for TraceOffsets<'_, F> {
+    type Seal = Off;
     const ACTIVE: bool = false;
 
     fn visit(&mut self, _: Visit) {}

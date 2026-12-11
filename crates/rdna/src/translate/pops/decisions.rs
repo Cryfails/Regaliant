@@ -528,12 +528,10 @@ pub(super) fn read_successor<P: EvaluationPolicy>(
         None if live == 0 && !in_region => {
             crate::decide!(P, evaluation, "pops.read_successor.terminal", Ok([None; 2]))
         }
-        None if in_region => crate::decide!(
-            P,
-            evaluation,
-            "pops.read_successor.fail",
-            Err(WAIT_SEQUENCE.into())
-        ),
+        // In an admitted ordered region prove_boundaries has already read the
+        // same successors for every instruction outside the removed poll.
+        // An unknown edge is refused there before check_reads can reach here.
+        None if in_region => Err(WAIT_SEQUENCE.into()),
         None => crate::decide!(
             P,
             evaluation,

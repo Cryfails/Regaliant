@@ -5,7 +5,7 @@ use crate::translate::{
     ImageDim, ResSpec, T, TestsDeclare,
     tests::{cs_spec, ps_spec},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const END: u32 = 0xbf81_0000;
 const CATALOGUE: &str =
@@ -14,7 +14,7 @@ const RULES: &str = include_str!("../emit_checks.rs");
 
 #[derive(Default)]
 struct Witnesses {
-    by_site: BTreeMap<&'static str, u8>,
+    diagnostics: BTreeSet<&'static str>,
     fixture: &'static str,
     invalid: BTreeSet<(&'static str, &'static str)>,
 }
@@ -29,9 +29,6 @@ impl Witnesses {
             return;
         };
         let decision = checked.decision();
-        let Some(production_pass) = decision.production_pass() else {
-            return;
-        };
         let pass = match checked.mode() {
             NativeEmissionMode::AssumeProof { pass, proof, .. } => {
                 assert!(!proof.is_empty());
@@ -46,22 +43,11 @@ impl Witnesses {
                 actual_pass
             }
         };
-        if decision.predicate != row.site.id || production_pass != pass {
+        if decision.predicate != row.site.id || decision.pass != pass || decision.is_production() {
             self.invalid.insert((row.site.id, self.fixture));
             return;
         }
-        *self.by_site.entry(decision.predicate).or_default() |= if production_pass { 1 } else { 2 };
-    }
-
-    fn missing(&self, expected: BTreeSet<&'static str>) -> Vec<(&'static str, &'static str)> {
-        expected.into_iter()
-            .filter_map(|id| match self.by_site.get(id) {
-                Some(3) => None,
-                Some(1) => Some((id, "fail")),
-                Some(2) => Some((id, "pass")),
-                _ => Some((id, "pass and fail")),
-            })
-            .collect()
+        self.diagnostics.insert(decision.predicate);
     }
 }
 
@@ -333,6 +319,7 @@ struct FixtureHook<'a> {
 }
 
 impl EmissionHook for FixtureHook<'_> {
+    type Seal = crate::seal::Off;
     const ACTIVE: bool = true;
     fn visit(&mut self, row: Visit) {
         self.rows.see(row);
@@ -728,7 +715,7 @@ fn append_fixtures(found: &mut Witnesses) {
 }
 
 #[test]
-fn emission_witness_audit() {
+fn emission_diagnostic_fixture_parity() {
     let expected: BTreeSet<_> = ["proof!(", "field!("]
         .into_iter()
         .flat_map(|marker| RULES.split(marker).skip(1))
@@ -760,16 +747,12 @@ fn emission_witness_audit() {
     translation_fixtures(&mut found);
     emitter_fixtures(&mut found);
     append_fixtures(&mut found);
-    let missing = found.missing(expected);
-    assert!(
-        missing.is_empty() && found.invalid.is_empty(),
-        "missing native emission witnesses {missing:#?}; unmarked witnesses {:#?}",
-        found.invalid
-    );
+    assert_eq!(found.diagnostics, expected);
+    assert!(found.invalid.is_empty(), "invalid diagnostic estimates {:#?}", found.invalid);
 }
 
 #[test]
-fn shadow_only_early_depth_witness_fails_the_production_audit() {
+fn shadow_early_depth_stays_an_estimate() {
     let code = decode(&[0xf800_0081, 0, END]);
     let mut spec = ps_spec(&[]);
     spec.tests_declare = TestsDeclare::EarlyFragmentTests;
@@ -787,15 +770,14 @@ fn shadow_only_early_depth_witness_fails_the_production_audit() {
         found.see(row);
     });
     assert_eq!(shadow_branches, [false, true].into_iter().collect());
-    let expected = BTreeSet::from([EARLY_DEPTH.site.id]);
-    assert_eq!(found.missing(expected.clone()), [(EARLY_DEPTH.site.id, "pass and fail")]);
+    assert!(found.diagnostics.contains(EARLY_DEPTH.site.id));
+    assert!(found.invalid.is_empty());
 
     let plan = plan(&code, &spec);
     compare_translation(&code, &plan, &spec, false, &mut found);
-    assert_eq!(found.missing(expected.clone()), [(EARLY_DEPTH.site.id, "pass")]);
     spec.tests_declare = TestsDeclare::Nothing;
     compare_translation(&code, &plan, &spec, false, &mut found);
-    assert!(found.missing(expected).is_empty());
+    assert!(found.invalid.is_empty());
 }
 
 #[test]
@@ -1213,6 +1195,7 @@ fn shadow_restarts_past_a_refused_instruction_and_uses_native_hoist_state() {
 fn shadow_writer_partitions_visit_the_same_fixed_and_subgroup_predicates() {
     struct MissingDeclarations<'a>(&'a mut Vec<Visit>);
     impl EmissionHook for MissingDeclarations<'_> {
+        type Seal = crate::seal::Off;
         const ACTIVE: bool = true;
         fn visit(&mut self, row: Visit) {
             self.0.push(row);
@@ -1251,7 +1234,7 @@ fn shadow_writer_partitions_visit_the_same_fixed_and_subgroup_predicates() {
                 unproven && uses_subgroup
             );
             assert!(matches!(direct[0].verdict, Verdict::NativeEmission(proof)
-                if proof.decision() == NativeDecision::new(PARTIAL_SUBGROUP.site.id, !(unproven && uses_subgroup), false)
+                if proof.decision() == NativeDecision::new(PARTIAL_SUBGROUP.site.id, !(unproven && uses_subgroup), true)
                 && proof.prerequisites()[0].is_none()));
         }
     }

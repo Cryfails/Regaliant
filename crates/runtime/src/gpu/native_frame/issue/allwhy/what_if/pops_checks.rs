@@ -13,6 +13,8 @@ use rdna::translate::{
     RSRC2_LOAD_INTRAWAVE_COLLISION as QUAD, ResSpec, SgFrame, Stage, lodfeed, pops,
 };
 
+const CROSSWALK: &str = include_str!("../catalogue/wiftrans.seal.tsv");
+mod protocol;
 const COLLISION: &str = "site.c46f020341c4.1";
 const DELIVERY: &str = "site.f41b53c0c61c.1";
 const LOD_OFFSET: &str = "site.f43a5afb3b55.1";
@@ -34,7 +36,7 @@ const START_PREMISES: &str = "The native POPS boundary walk reached the declared
 const COMPLETED_PREMISES: &str =
     "The native POPS boundary walk reached completion with a proved forward graph";
 
-pub(crate) fn owns(check: &str) -> bool {
+fn owns(check: &str) -> bool {
     matches!(
         check,
         COLLISION | DELIVERY | LOD_OFFSET | TABLE_WRITE | VALID_USE | START_PHASE | COMPLETED
@@ -131,11 +133,11 @@ fn collision_domain(classes: &[(&str, &str)], premises: &str) -> bool {
         && walk_collision_inputs(|_, _, _| {})
 }
 
-fn lod_program(
+pub(super) fn lod_program(
     scalar_buffer: bool,
     writes_table: bool,
 ) -> (Vec<rdna::Inst>, rdna::analysis::Plan, translate::Spec) {
-    let scalar_op = |name, imm| {
+    let scalar_op = |name, imm: u32| {
         let op = rdna::tables::SOP2
             .iter()
             .find(|(_, entry)| *entry == name)
@@ -201,7 +203,11 @@ fn lod_domain(classes: &[(&str, &str)], premises: &str) -> bool {
         })
 }
 
-fn ordered_program(combined_end: bool) -> Vec<rdna::Inst> {
+fn ordered_words(combined_end: bool) -> Vec<u32> {
+    ordered_words_for(combined_end, 1)
+}
+
+pub(super) fn ordered_words_for(combined_end: bool, wave: u32) -> Vec<u32> {
     use rdna::tables::{SOP1, SOP2, SOPC, SOPK, SOPP, Table};
     let opcode = |table: Table, name| {
         u32::from(
@@ -212,23 +218,23 @@ fn ordered_program(combined_end: bool) -> Vec<rdna::Inst> {
                 .0,
         )
     };
-    let sop1 = |name, dst, src| 0xbe80_0000 | dst << 16 | opcode(SOP1, name) << 8 | src;
+    let sop1 = |name, dst: u32, src: u32| 0xbe80_0000 | dst << 16 | opcode(SOP1, name) << 8 | src;
     let sop2 =
-        |name, dst, lo, hi| 0x8000_0000 | opcode(SOP2, name) << 23 | dst << 16 | hi << 8 | lo;
-    let sopc = |name, lo, hi| 0xbf00_0000 | opcode(SOPC, name) << 16 | hi << 8 | lo;
+        |name, dst: u32, lo: u32, hi: u32| 0x8000_0000 | opcode(SOP2, name) << 23 | dst << 16 | hi << 8 | lo;
+    let sopc = |name, lo: u32, hi: u32| 0xbf00_0000 | opcode(SOPC, name) << 16 | hi << 8 | lo;
     let sopp = |name, imm: u16| 0xbf80_0000 | opcode(SOPP, name) << 16 | u32::from(imm);
     let packer = 0xb000_0000 | opcode(SOPK, "s_setreg_b32") << 23 | 10 << 16 | 25 | (2 << 11);
     let mut words = vec![
         sop1("s_mov_b32", 30, 130),
-        sopc("s_bitcmp1_b32", 1, 159),
+        sopc("s_bitcmp1_b32", wave, 159),
         sopp("s_cbranch_scc0", 14),
-        sop2("s_bfe_u32", 10, 1, 255),
+        sop2("s_bfe_u32", 10, wave, 255),
         0x2001c,
         sop2("s_lshl1_add_u32", 10, 10, 129),
         packer,
-        sop2("s_bfe_u32", 11, 1, 255),
+        sop2("s_bfe_u32", 11, wave, 255),
         0xa0010,
-        sop2("s_nand_b32", 12, 1, 255),
+        sop2("s_nand_b32", 12, wave, 255),
         0x3ff,
         sop2("s_add_i32", 11, 11, 12),
         sop2("s_add_i32", 13, 239, 12),
@@ -243,10 +249,14 @@ fn ordered_program(combined_end: bool) -> Vec<rdna::Inst> {
     } else {
         words.extend([sopp("s_sendmsg", 7), 0xbf81_0000]);
     }
-    rdna::decode_native_program(&words).unwrap()
+    words
 }
 
-fn protocol_spec(wave64: bool) -> translate::Spec {
+fn ordered_program(combined_end: bool) -> Vec<rdna::Inst> {
+    rdna::decode_native_program(&ordered_words(combined_end)).unwrap()
+}
+
+pub(super) fn protocol_spec(wave64: bool) -> translate::Spec {
     let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
     spec.cs_rsrc2 = WAVE;
     spec.wave64 = wave64;
@@ -281,8 +291,16 @@ fn completed_domain(classes: &[(&str, &str)], premises: &str) -> bool {
     classes == COMPLETED_CLASSES && premises == COMPLETED_PREMISES && check_ordered_domain()
 }
 
-pub(crate) fn fixtures(rows: &[Row<'static>]) -> (WitnessBatch, [DomainProof<'static>; 5]) {
+pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
+    let mut rows = Vec::new();
+    for entry in rdna::seal::registry::parse("wiftrans", CROSSWALK).unwrap() {
+        if owns(entry.row.check) && !rows.iter().any(|row: &Row<'_>| row.key == entry.row) {
+            rows.push(Row { key: entry.row, kinds: entry.kind.code(), source: entry.source });
+        }
+    }
+    let rows = rows.as_slice();
     let mut batch = WitnessBatch::default();
+    protocol::fixtures(&mut batch);
     let collision = keys(rows, COLLISION);
     let ordinary = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
     let ordered = rdna::decode_native_program(&[0xbf9e_0000]).unwrap();

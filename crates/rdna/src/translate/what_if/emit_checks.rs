@@ -2,9 +2,9 @@
 
 use super::{Projection, Site, Verdict, Visit};
 use crate::analysis::Plan;
+use crate::seal::{Evaluation, EvaluationPolicy, Off};
 use crate::translate::{
     self, Binding, BindingKind, NumClass, Output, R, SgFrame, Spec, Stage, Types, fmtplan,
-    preflight,
 };
 use crate::{Enc, Inst};
 use rspirv::spirv::Word;
@@ -27,8 +27,7 @@ pub enum NativeEmissionMode {
     },
 }
 
-/// Evidence produced with the same operands and predicate as the native rule.
-/// Its private field keeps the report consumer from constructing evidence.
+/// Legacy report details. Migrated rows use these only as shadow estimates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NativeEmission(
     NativeEmissionMode,
@@ -104,10 +103,21 @@ fn shadow_visit(mut row: Visit) -> Visit {
 
 /// Statically select emission instrumentation at the translation entry point.
 pub(crate) trait EmissionHook {
+    type Seal: EvaluationPolicy;
     const ACTIVE: bool;
     const LOWERING: bool = false;
     const SHADOW: bool = false;
     fn visit(&mut self, row: Visit);
+
+    #[inline(always)]
+    fn evaluate<T>(
+        &mut self, _: &'static str, _: u64,
+        decide: impl FnOnce(&mut Evaluation<'_, Self::Seal>) -> T,
+    ) -> T {
+        let mut batch = <Self::Seal as EvaluationPolicy>::Batch::default();
+        let mut evaluation = Evaluation::<Self::Seal>::begin(&mut batch, || unreachable!());
+        decide(&mut evaluation)
+    }
 
     fn skip_instruction(&self, _: u32) -> bool {
         false
@@ -124,6 +134,20 @@ pub(crate) trait EmissionHook {
         translate::lodfeed::table_offset_evaluated(&mut Evaluation::<Off>::off(), offsets, instruction_pc, load_pc)
     }
 
+    #[inline(always)]
+    fn lod_table_admission(&mut self, resource: &crate::analysis::Resource, _: usize) -> bool {
+        use crate::seal::{Evaluation, Off};
+        translate::lodfeed::table_admission_evaluated(&mut Evaluation::<Off>::off(), resource)
+    }
+
+    #[inline(always)]
+    fn mark_ordered<const REPLAY: bool>(
+        &mut self, module: &mut rspirv::dr::Module,
+        observer: &mut super::pops_checks::Observer<REPLAY, impl FnMut(Visit)>,
+    ) -> R<()> {
+        translate::pops::mark_ordered_accesses(module, observer)
+    }
+
     #[cfg(test)]
     fn before_body(_: &mut translate::T<'_, Self>) -> R<()>
     where
@@ -136,6 +160,7 @@ pub(crate) trait EmissionHook {
 pub(crate) struct NoEmissionVisits;
 
 impl EmissionHook for NoEmissionVisits {
+    type Seal = Off;
     const ACTIVE: bool = false;
     #[inline(always)]
     fn visit(&mut self, _: Visit) {}
@@ -144,6 +169,7 @@ impl EmissionHook for NoEmissionVisits {
 pub(in crate::translate) struct ReportEmission<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
+    type Seal = Off;
     const ACTIVE: bool = true;
     fn visit(&mut self, row: Visit) {
         (self.0)(row);
@@ -153,6 +179,7 @@ impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
 pub(in crate::translate) struct ReportLowering<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportLowering<F> {
+    type Seal = Off;
     const ACTIVE: bool = false;
     const LOWERING: bool = true;
 
@@ -168,6 +195,56 @@ pub(in crate::translate) struct Proof {
 }
 
 impl Proof {
+    #[inline(always)]
+    pub(in crate::translate) fn native_option<T, H: EmissionHook>(
+        &'static self, operand: u32, hook: &mut H, pass_on_none: bool,
+        decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> Option<T>,
+    ) -> Option<T> {
+        let result = hook.evaluate(self.site.id, u64::from(operand), decide);
+        if H::ACTIVE {
+            self.decision(operand, result.is_none() == pass_on_none, hook);
+        }
+        result
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn native_continue<H: EmissionHook>(
+        &'static self, operand: u32, first_error: &mut Option<&'static str>, hook: &mut H,
+        decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> bool,
+    ) -> Result<(), &'static str> {
+        if !self.native_guard(operand, hook, decide) {
+            if !H::ACTIVE {
+                return Err(self.site.refusal);
+            }
+            first_error.get_or_insert(self.site.refusal);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn native_result<T, H: EmissionHook>(
+        &'static self, operand: u32, hook: &mut H,
+        decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let result = hook.evaluate(self.site.id, u64::from(operand), decide);
+        if H::ACTIVE {
+            self.decision(operand, result.is_ok(), hook);
+        }
+        result
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn native_guard<H: EmissionHook>(
+        &'static self, operand: u32, hook: &mut H,
+        decide: impl FnOnce(&mut Evaluation<'_, H::Seal>) -> bool,
+    ) -> bool {
+        let pass = hook.evaluate(self.site.id, u64::from(operand), decide);
+        if H::ACTIVE {
+            self.decision(operand, pass, hook);
+        }
+        pass
+    }
+
     #[inline(always)]
     pub(in crate::translate) fn continue_proof<H: EmissionHook>(
         &'static self,
@@ -244,7 +321,7 @@ impl Proof {
                     advisory: self.advisory,
                 },
                 [None; 4],
-                NativeDecision::new(self.site.id, pass, H::SHADOW),
+                NativeDecision::new(self.site.id, pass, true),
             )),
         });
     }
@@ -776,25 +853,9 @@ pub(in crate::translate) fn fixed_inputs(
     plan: &Plan,
     hook: &mut impl EmissionHook,
 ) -> Option<&'static str> {
-    let refusal = if preflight::uses_gds(code) {
-        Some("gds")
-    } else if preflight::write_marks(spec, plan) {
-        Some("marks")
-    } else if preflight::debug_binding(spec) {
-        Some("debug")
-    } else if cfg!(feature = "loop-watchdog")
-        && code
-            .iter()
-            .any(|i| i.branch_target().is_some_and(|t| t <= i.pc))
-    {
-        Some("watchdog")
-    } else if preflight::requires_buffer_descriptor(spec, plan) {
-        Some("buffer_descriptor")
-    } else {
-        None
-    };
-    FIXED_INPUTS.accepts(0, refusal.is_none(), hook);
-    refusal
+    FIXED_INPUTS.native_option(0, hook, true, |evaluation| {
+        translate::emission_seal::fixed_inputs(evaluation, code, spec, plan)
+    })
 }
 
 #[inline]
@@ -802,20 +863,9 @@ pub(in crate::translate) fn fixed_binding<'a>(
     bindings: &'a [Binding],
     hook: &mut impl EmissionHook,
 ) -> Option<&'a Binding> {
-    let refusal = bindings.iter().find(|b| {
-        matches!(
-            b.kind,
-            BindingKind::SgprUniform
-                | BindingKind::Buffer(_)
-                | BindingKind::Gds
-                | BindingKind::Debug
-                | BindingKind::Watchdog
-                | BindingKind::LodStats
-                | BindingKind::Marks
-        )
-    });
-    FIXED_BINDINGS.accepts(0, refusal.is_none(), hook);
-    refusal
+    FIXED_BINDINGS.native_option(0, hook, true, |evaluation| {
+        translate::emission_seal::fixed_binding(evaluation, bindings)
+    })
 }
 
 /// An omitted declaration can only add binding kinds to the builder's list.
@@ -861,7 +911,9 @@ pub(in crate::translate) fn partial_subgroup(
     uses_subgroup: bool,
     hook: &mut impl EmissionHook,
 ) -> bool {
-    !PARTIAL_SUBGROUP.accepts(0, !(unproven_identity && uses_subgroup), hook)
+    !PARTIAL_SUBGROUP.native_guard(0, hook, |evaluation| {
+        translate::emission_seal::partial_subgroup(evaluation, unproven_identity, uses_subgroup)
+    })
 }
 
 pub(in crate::translate) fn shadow_partial_subgroup(
@@ -902,14 +954,10 @@ pub(in crate::translate) fn image_sample_type(
     index: usize,
     hook: &mut impl EmissionHook,
 ) -> R<u32> {
-    let ty = match class {
-        NumClass::Float => Some(types.f32),
-        NumClass::Sint => Some(types.i32),
-        NumClass::Uint => Some(types.u32),
-        NumClass::Any => None,
-    };
     IMAGE_EMIT_CLASS
-        .get(index as u32, ty, hook)
+        .native_result(index as u32, hook, |evaluation| {
+            translate::emission_seal::image_sample_type(evaluation, class, types)
+        })
         .map_err(|_| format!("image resource {index}: no number class"))
 }
 
@@ -919,25 +967,38 @@ pub(in crate::translate) fn texel_access(
     index: usize,
     hook: &mut impl EmissionHook,
 ) -> R<(NumClass, bool)> {
-    Ok(TEXEL_ACCESS.get(index as u32, plan.texel_of(index), hook)?)
+    Ok(TEXEL_ACCESS.native_result(index as u32, hook, |evaluation| {
+        translate::emission_seal::texel_access(evaluation, plan, index)
+    })?)
 }
 
 #[inline]
-pub(in crate::translate) fn host_selection(
+pub(in crate::translate) fn host_selection<H: EmissionHook>(
     check: &'static Proof,
     addr: u64,
     value: Option<&str>,
     default: bool,
     separators: &[char],
-    hook: &mut impl EmissionHook,
+    hook: &mut H,
 ) -> bool {
-    match check.get(0, value, hook) {
-        Err(_) => default,
-        Ok(value) => value.split(separators).any(|a| {
-            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16)
-                .is_ok_and(|x| x == addr && x != 0)
-        }),
-    }
+    let selected = if H::Seal::SEALED_EVALUATION {
+        use translate::emission_seal;
+        match check.site.id {
+            "site.399a3252f471.1" => check.native_option(0, hook, false, |evaluation| {
+                emission_seal::wave_mask_env(evaluation, value)
+            }),
+            "site.d0f52e53ff19.1" => check.native_option(0, hook, false, |evaluation| {
+                emission_seal::subgroup_wave_env(evaluation, value)
+            }),
+            "site.eb88492a4681.1" => check.native_option(0, hook, false, |evaluation| {
+                emission_seal::lockstep_env(evaluation, value)
+            }),
+            _ => unreachable!(),
+        }
+    } else {
+        check.get(0, value, hook).ok()
+    };
+    translate::emission_seal::host_address_selected(selected, addr, default, separators)
 }
 
 struct Field {
@@ -975,7 +1036,7 @@ impl Field {
                     domain,
                 },
                 [None; 4],
-                NativeDecision::new(self.site.id, pass, H::SHADOW),
+                NativeDecision::new(self.site.id, pass, H::SHADOW || self.site.id.starts_with("site.")),
             )),
         });
     }
@@ -1124,7 +1185,7 @@ pub(in crate::translate) enum OperandForm {
     Unsupported,
 }
 
-fn operand_form(op: u16, stage: Stage, strict: bool) -> OperandForm {
+pub(in crate::translate) fn operand_form(op: u16, stage: Stage, strict: bool) -> OperandForm {
     use OperandForm::*;
     match op {
         0..=127 => Sgpr,
@@ -1157,7 +1218,16 @@ pub(in crate::translate) fn operand<H: EmissionHook>(
     strict: bool,
     hook: &mut H,
 ) -> OperandForm {
-    let form = operand_form(op, stage, strict);
+    let form = hook.evaluate(POPS_OPERAND.site.id, u64::from(op), |evaluation| {
+        translate::emission_seal::pops_operand(evaluation, op, stage, strict)
+    });
+    let form = if !H::Seal::SEALED_EVALUATION || matches!(form, OperandForm::PopsDenied) {
+        form
+    } else {
+        hook.evaluate(UNSUPPORTED_OPERAND.site.id, u64::from(op), |evaluation| {
+            translate::emission_seal::supported_operand(evaluation, form)
+        })
+    };
     if H::ACTIVE {
         static DOMAINS: [OnceLock<[Projection; 2]>; 6] = [const { OnceLock::new() }; 6];
         let stage_index = match stage {
@@ -1222,7 +1292,7 @@ pub(in crate::translate) enum BranchForm {
     Unsupported,
 }
 
-fn branch_form(name: &str) -> BranchForm {
+pub(in crate::translate) fn branch_form(name: &str) -> BranchForm {
     use BranchForm::*;
     match name {
         "s_branch" => Always,
@@ -1254,7 +1324,9 @@ pub(in crate::translate) fn direct_branch<H: EmissionHook>(
     name: &str,
     hook: &mut H,
 ) -> BranchForm {
-    let form = branch_form(name);
+    let form = hook.evaluate(SOPP_BRANCH.site.id, u64::from(ins.op), |evaluation| {
+        translate::emission_seal::sopp_branch(evaluation, name)
+    });
     if H::ACTIVE && ins.enc == Enc::Sopp {
         static DOMAINS: OnceLock<[Projection; 2]> = OnceLock::new();
         // SOPP OP is seven bits. Only opcodes admitted by the translator's
@@ -1327,7 +1399,9 @@ pub(in crate::translate) fn flat_segment<H: EmissionHook>(
         },
         hook,
     )?;
-    let pass = flat_supported(ins.enc);
+    let pass = hook.evaluate(FLAT_SEGMENT.site.id, u64::from(seg), |evaluation| {
+        translate::emission_seal::flat_segment(evaluation, ins.enc)
+    });
     if H::ACTIVE {
         let mut domain = Projection {
             fields: "FLAT SEG: 0=flat,1=scratch,2=global,3=reserved (ISA does not name a segment)",

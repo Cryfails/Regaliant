@@ -753,7 +753,7 @@ pub(crate) fn translate_specialization_observed(
     })
 }
 
-fn specialize(
+pub(crate) fn specialize(
     mut spec: Spec,
     mut translate: impl FnMut(Spec) -> Result<shaders::Translated, String>,
 ) -> Result<(Spec, shaders::Translated), Refusal> {

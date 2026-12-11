@@ -1630,8 +1630,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if !same_pops {
                 evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
             }
-            let delivery = production(shadow.as_deref_mut(), PIXEL_POPS_PROOF, 1, None,
-                targets::pops_delivery_check::<true>(c.regs, program.pops_delivery_mask));
+            let delivery = targets::pops_delivery_check::<false>(c.regs, program.pops_delivery_mask).value;
+            if let Some(visit) = &mut shadow {
+                visit.result(PIXEL_POPS_PROOF, 1, &delivery, None);
+                if program.pops_delivery_mask != 0 && !c.regs.proven_addr(targets::PA_SC_SHADER_CONTROL) {
+                    missing_pops_delivery(visit, program.pops_delivery_mask);
+                }
+            }
             observe_result(delivery, evidence);
         }
         if pair.pixel_off.is_none() {
@@ -1927,6 +1932,7 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
     assert_eq!(index_type_partition(&mut visit), 3);
     missing_count_delivery(&mut visit);
     missing_set_base_delivery(&mut visit);
+    missing_pops_delivery(&mut visit, rdna::translate::pops::WAVE_DELIVERY);
     for width in [2, 4] {
         alignment_partition(&mut visit, INDEX_BASE_ALIGN, 0, width);
         alignment_partition(&mut visit, RANGE_ALIGN, 0, width);
@@ -2156,6 +2162,18 @@ pub(super) fn pixel_test_partition(visit: &mut DrawVisit<'_>, program: &Graphics
         bits |= u64::from(matches) << u32::from(writes);
     }
     bits
+}
+
+fn missing_pops_delivery(visit: &mut DrawVisit<'_>, required: u32) {
+    // PA_SC_SHADER_CONTROL was not delivered in this snapshot. All required
+    // bits set are one class, and any required bit missing is the other.
+    // Known other operands of the draw and the required mask stay fixed.
+    let one_bit = required & required.wrapping_neg();
+    for control in [required, required & !one_bit] {
+        if let Some(mut evaluation) = visit.pops_delivery_evaluation() {
+            let _ = rdna::translate::pops::admit_pops_delivery(&mut evaluation, required, control);
+        }
+    }
 }
 
 fn missing_count_delivery(visit: &mut DrawVisit<'_>) {

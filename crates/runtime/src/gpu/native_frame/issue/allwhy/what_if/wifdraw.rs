@@ -800,6 +800,15 @@ impl Visit<'_> {
         }, 0, "native_target_selection")
     }
 
+    pub(crate) fn pops_delivery_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
+        let row = RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => targets.rs::pops_delivery_check",
+            check: "draw.program.pixel_interlock_delivery", part: "predicate part", prerequisite: "shader requires POPS register delivery" };
+        self.evaluation(row, "missing_pixel_control", "required_pops_bits", Provenance::Premise {
+            missing: "PA_SC_SHADER_CONTROL delivery bits",
+            preserved: "actual stored shader's required collision input mask and selected pixel stage",
+        }, 0, "pixel_interlock_delivery")
+    }
+
     pub(crate) fn draw_delivery_evaluation(&mut self, check: &str) -> Option<Evaluation<'_, On>> {
         let (row, missing) = match check {
             "draw.instances.proof" => (

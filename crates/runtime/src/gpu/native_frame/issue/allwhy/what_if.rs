@@ -207,6 +207,9 @@ pub(crate) struct Scope {
     transfer_unavailable: Option<&'static str>,
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
+    cp_completion: Vec<(At, usize)>,
+    pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
+    proof_shapes: BTreeMap<(u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
 }
 
@@ -235,6 +238,25 @@ impl Scope {
 
     pub(crate) fn tail(&mut self, at: At, cause: &'static str) {
         self.tails.insert((at, cause));
+    }
+
+    /// Defer completion to the same native fence the recorded operation uses.
+    pub(crate) fn cp_completion(&mut self, at: At, outcome: Outcome) {
+        let visits = self.checks.entry(at).or_default();
+        if outcome == Outcome::Unresolved("cp_completion_pending") {
+            self.cp_completion.push((at, visits.len()));
+        }
+        visits.push(Check {
+            rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
+            reason: None, guard: Vec::new(), blockers: Vec::new(),
+        });
+    }
+
+    pub(crate) fn cp_fence(&mut self, result: Result<(), &'static str>) {
+        for (at, index) in self.cp_completion.drain(..) {
+            let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
+            visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
+        }
     }
 
     pub(crate) fn fence(&mut self) {
@@ -499,6 +521,7 @@ impl Scope {
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
         }
+        wifcomp::catalogue_coverage(&self, text);
         for rule in used {
             let (id, _, source) = rule.metadata();
             let _ = writeln!(text, "rule={id} source={source:?}");

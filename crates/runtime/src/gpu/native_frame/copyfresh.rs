@@ -39,6 +39,7 @@
 //!
 //! Ranges are `(start, length)` in bytes (the shape `Arena::unchanged_since` takes); a zero length is nothing.
 
+use super::issue::allwhy::what_if::wifcomp::{Check, ProofTrace};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -250,24 +251,31 @@ impl Inner {
         })
     }
 
-    fn verdict(&mut self, ranges: &[(u64, u64)], stamp: u64, basis: Basis, still_read_only: &dyn Fn(&[(u64, u64)]) -> bool) -> Verdict {
+    fn verdict<const OBSERVE: bool>(
+        &mut self, ranges: &[(u64, u64)], stamp: u64, basis: Basis,
+        still_read_only: &dyn Fn(&[(u64, u64)]) -> bool, proof: &mut ProofTrace<'_, OBSERVE>,
+    ) -> Verdict {
         self.n.lookups += 1;
         let wired = sources_of(basis).is_some_and(|need| need.iter().all(|s| self.wired & s.bit() != 0));
-        if !wired {
+        if !proof.check(Check::HeldCopySources, 0, 0, wired, UNPROVEN) {
             self.n.unproven += 1;
             return Verdict::Rebuild(Cause::Unproven);
         }
-        if stamp < self.floor || stamp < self.prune.to {
+        let history = stamp >= self.floor && stamp >= self.prune.to;
+        if !proof.check(Check::HeldCopyHistory, 0, 0, history, Cause::EventsDropped.name()) {
             // (Events up to `prune.to` were pruned as no holder's copy could be named by them: a reader that is none of the
             // holders and is older than that cannot be told, the safe side.)
             self.n.rebuilt_dropped += 1;
             return Verdict::Rebuild(Cause::EventsDropped);
         }
-        if self.newer(ranges, stamp) {
+        let unchanged = !self.newer(ranges, stamp);
+        if !proof.check(Check::HeldCopyChanged, 0, 0, unchanged, Cause::Event.name()) {
             self.n.rebuilt_event += 1;
             return Verdict::Rebuild(Cause::Event);
         }
-        if basis == Basis::ReadOnlyPages && !still_read_only(ranges) {
+        if basis == Basis::ReadOnlyPages
+            && !proof.check(Check::HeldCopyProtection, 0, 0, still_read_only(ranges), Cause::Protection.name())
+        {
             self.n.rebuilt_protection += 1;
             return Verdict::Rebuild(Cause::Protection);
         }
@@ -392,24 +400,34 @@ impl Freshness {
     /// May the held copy be used again? `still_read_only` is asked only for a `ReadOnlyPages` copy that nothing else
     /// disproved, with the copy's ranges (the caller asks the memory map).
     pub fn reuse(&self, id: CopyId, still_read_only: &dyn Fn(&[(u64, u64)]) -> bool) -> Verdict {
+        self.reuse_with(id, still_read_only, &mut ProofTrace::<false>(None))
+    }
+
+    // Replay owns saved versions in GpuArena. Only the held-copy test can
+    // select the observer for these live-only predicates.
+    fn reuse_with<const OBSERVE: bool>(
+        &self, id: CopyId, still_read_only: &dyn Fn(&[(u64, u64)]) -> bool, proof: &mut ProofTrace<'_, OBSERVE>,
+    ) -> Verdict {
         let mut g = self.lock();
-        let Some(c) = g.copies.get(&id.0) else {
+        let found = g.copies.get(&id.0);
+        proof.check(Check::HeldCopyPresent, 0, 0, found.is_some(), Cause::NoCopy.name());
+        let Some(c) = found else {
             g.n.lookups += 1;
             return Verdict::Rebuild(Cause::NoCopy);
         };
         let (ranges, stamp, basis, gap) = (c.ranges.clone(), c.stamp, c.basis, c.gap);
-        if gap {
+        if !proof.check(Check::HeldCopyGap, 0, 0, !gap, Cause::Event.name()) {
             // A label write the table skipped may have touched it before it was held: the safe side (never fresh).
             g.n.lookups += 1;
             g.n.rebuilt_event += 1;
             return Verdict::Rebuild(Cause::Event);
         }
-        g.verdict(&ranges, stamp, basis, still_read_only)
+        g.verdict(&ranges, stamp, basis, still_read_only, proof)
     }
 
     /// The same answer for a reader that keeps its own `(ranges, stamp)` (the stage-decode memo: `Arena::unchanged_since`).
     pub fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis, still_read_only: &dyn Fn(&[(u64, u64)]) -> bool) -> Verdict {
-        self.lock().verdict(ranges, stamp, basis, still_read_only)
+        self.lock().verdict(ranges, stamp, basis, still_read_only, &mut ProofTrace::<false>(None))
     }
 
     /// The counts, for the `NFRAME LIVE` status row.
@@ -498,6 +516,51 @@ mod tests {
     }
 
     /// Where the change matters: an event over a held range makes the next use rebuild.
+    #[test]
+    fn observations_match_held_copy_reuse_for_each_rebuild_cause() {
+        use super::super::issue::allwhy::what_if::Outcome;
+
+        for (step, rule, cause) in [
+            (0, Check::HeldCopyPresent, Cause::NoCopy),
+            (1, Check::HeldCopyGap, Cause::Event),
+            (2, Check::HeldCopySources, Cause::Unproven),
+            (3, Check::HeldCopyHistory, Cause::EventsDropped),
+            (4, Check::HeldCopyChanged, Cause::Event),
+            (5, Check::HeldCopyProtection, Cause::Protection),
+        ] {
+            let rig = || {
+                let f = if step == 2 { Freshness::new() } else { ready() };
+                let stamp = f.stamp();
+                let range = [(0x1000, 8)];
+                (f, stamp, range)
+            };
+            for pass in [false, true] {
+                let (f, stamp, range) = rig();
+                if !pass && step == 1 {
+                    assert!(!f.invalidate_label(range[0].0, 4, Event::PortWrite));
+                }
+                let id = f.insert_copy(&range, stamp, Basis::ReadOnlyPages);
+                let still_read_only = |_: &[(u64, u64)]| pass || step != 5;
+                match (step, pass) {
+                    (0, false) => f.release(id),
+                    (2, true) => {
+                        f.wire(Source::PortWrites);
+                        f.wire(Source::ProtectionChanges);
+                    }
+                    (3, false) => f.invalidate_all(),
+                    (4, false) => f.invalidate(range[0].0 + 7, 1, Event::PortWrite),
+                    (4, true) => f.invalidate(range[0].0 + 8, 1, Event::PortWrite),
+                    _ => {}
+                }
+                let mut visits = Vec::new();
+                let answer = f.reuse_with(id, &still_read_only, &mut ProofTrace::<true>(Some(&mut visits)));
+                assert_eq!(answer, f.reuse(id, &still_read_only));
+                assert_eq!(answer, if pass { Verdict::Fresh } else { Verdict::Rebuild(cause) });
+                assert!(visits.iter().any(|v| v.matches(rule, Outcome::Exact(pass))), "{rule:?}, {pass}");
+            }
+        }
+    }
+
     #[test]
     fn an_event_over_a_held_range_makes_the_next_use_rebuild() {
         let f = ready();

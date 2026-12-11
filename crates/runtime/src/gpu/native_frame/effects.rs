@@ -25,6 +25,7 @@ use super::savefmt::DataBase;
 #[path = "dma_ranges.rs"]
 mod dma_ranges;
 use dma_ranges::DmaRanges;
+use dma_stream::wait_compare_outcome;
 
 /// The most disjoint copy ranges the label book keeps (the tests fill past it).
 #[cfg(test)]
@@ -1148,6 +1149,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
 
     /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
     pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32, compute_type: bool) {
+        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -1205,10 +1207,13 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 self.note_skip(name::DMA_DATA_INDIRECT_FROM_BASE5);
             }
         }
+        self.observe_dma_check(Check::DmaEmpty, 0, Outcome::Selector { taken: bytes == 0, route: "empty_dma" }, Some(bytes));
         if bytes == 0 {
             return;
         }
-        if dst_sel == 1 || das {
+        let register = dst_sel == 1 || das;
+        self.observe_dma_check(Check::DmaDstSpace, 0, Outcome::Exact(!register), Some(u64::from(dst_sel)));
+        if register {
             self.note_skip(name::DMA_DATA_DST_REGISTER_OR_GDS);
             if das && dst_sel != 1 {
                 // PAL `PM4_ME_DMA_DATA` ordinal7 `das` 1 is a register destination (`daic` holds its address): the write is not carried out, so
@@ -1224,6 +1229,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
+        self.observe_dma_check(Check::DmaNowhere, 0, Outcome::Selector { taken: dst_sel == 2, route: "dma_destination_nowhere" }, None);
         if dst_sel == 2 {
             return;
         }
@@ -1233,7 +1239,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         let dst_len = if daic { 4 } else { bytes };
-        if !self.host.mapped(dst, dst_len) {
+        let dst_mapped = self.host.mapped(dst, dst_len);
+        self.observe_dma_check(Check::DmaDstMap, 0, Outcome::Exact(dst_mapped), Some(dst));
+        if !dst_mapped {
             self.note_skip(name::DMA_DATA_DST_OUTSIDE_MEMORY);
             return;
         }
@@ -1269,7 +1277,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             0 | 3 if !sas => {
                 self.counts.copies += 1;
                 let src_len = if saic { 4 } else { bytes };
-                if !self.host.mapped(src, src_len) {
+                let src_mapped = self.host.mapped(src, src_len);
+                self.observe_dma_check(Check::DmaSrcMap, 0, Outcome::Exact(src_mapped), Some(src));
+                if !src_mapped {
                     self.note_skip(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
                     return;
                 }
@@ -1286,6 +1296,11 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     return;
                 }
                 if saic || daic {
+                    if <D::WhatIf as Policy>::ENABLED {
+                        let bypass = Outcome::NotApplicable("replay_has_no_live_cp");
+                        self.observe_dma_check(Check::DmaStreamPlan, 0, bypass, None);
+                        self.observe_dma_check(Check::DmaStreamCopy, 0, bypass, None);
+                    }
                     let dwords = bytes / 4;
                     let read_len = if saic { 4 } else { dwords * 4 };
                     if dwords != 0 && !self.before_cpu_read(src, read_len) {
@@ -1344,6 +1359,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     self.host.wr32(dst, v);
                     self.host.note_cpu_label(dst, 4);
                 } else {
+                    if <D::WhatIf as Policy>::ENABLED {
+                        self.observe_dma_check(Check::DmaStreamFill, 0, Outcome::NotApplicable("replay_has_no_live_cp"), None);
+                    }
                     self.host.fill32(dst, v, (bytes / 4).max(1));
                 }
             }
@@ -1609,13 +1627,22 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             host.check_read(a, bytes, name::WAIT_WORD_SHADER_WRITTEN)
                 .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
         };
-        let Some(mut value) = read() else { return Flow::Next };
+        use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
+        let value = read();
+        self.observe_dma_check(Check::DmaWaitRead, 0, Outcome::Exact(value.is_some()), Some(a));
+        let Some(mut value) = value else {
+            self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::NotApplicable("wait_initial_read_refused"), None);
+            return Flow::Next;
+        };
         // A word the CPU rewrote in the frame holds the value from before its write: the wait does not pass on it
         // (`wait_word_cpu_rewritten`); it passes on a write the walk makes of the word, which then holds the frame's own.
         let mut stale = host.frame_start_stale(a, bytes);
         let met = !stale && compare(func, value & mask, reference & mask);
+        self.observe_dma_check(Check::DmaWaitStale, 0, Outcome::Exact(!stale), Some(a));
+        self.observe_dma_check(Check::DmaWaitCompare, 0, wait_compare_outcome(stale, met), Some(value));
         host.wait_packet(self.cur_packet, a, reference, met);
         if met {
+            self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::Selector { taken: false, route: "wait_compare_met_immediately" }, Some(0));
             return Flow::Next;
         }
         let budget = host.wait_budget();
@@ -1626,6 +1653,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let mut spins = 0u32;
         let mut passed = false;
         let mut stopped = false;
+        let mut lost_read = false;
         while !budget.is_zero() {
             if host.shutting_down() {
                 stopped = true;
@@ -1634,6 +1662,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             host.pause(spins);
             spins = spins.wrapping_add(1);
             let Some(v) = read() else {
+                lost_read = true;
                 passed = true; // The replay host already recorded the hole.
                 break;
             };
@@ -1653,19 +1682,22 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let waited = start.elapsed().as_nanos() as u64;
         self.counts.wait_ns += waited;
         self.in_wait_ns += waited;
+        if <D::WhatIf as Policy>::ENABLED {
+            let reread = if spins == 0 { Outcome::NotApplicable("wait_ended_before_poll") } else { Outcome::Exact(!lost_read) };
+            self.observe_dma_check(Check::DmaWaitRead, 1, reread, Some(a));
+            let end = if stopped { "wait_baton_stopped" } else if lost_read { "wait_read_refused" }
+                else if passed { "wait_compare_met" } else { "wait_budget_exhausted" };
+            self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::Selector { taken: stopped, route: end }, Some(u64::from(spins)));
+            if !lost_read && !stopped && spins != 0 {
+                self.observe_dma_check(Check::DmaWaitStale, 1, Outcome::Exact(!stale), Some(a));
+                self.observe_dma_check(Check::DmaWaitCompare, 1, wait_compare_outcome(stale, passed), Some(value));
+            }
+        }
         if stopped {
             return Flow::Stop;
         }
         if !passed {
-            let n = if stale {
-                name::WAIT_WORD_CPU_REWRITTEN
-            } else if self.book.known(a) {
-                name::WAIT_TIMEOUT
-            } else if self.book.block_written(a, bytes) {
-                name::DMA_LABEL_BOOK_NOT_REACHED
-            } else {
-                name::WAIT_WORD_NO_WRITER
-            };
+            let n = self.classify_dma_timeout(a, bytes, stale);
             if self.skips.count(n) < 4 {
                 crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {value:#x}", self.name, self.cur_packet, waited / 1_000_000);
             }

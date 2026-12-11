@@ -29,9 +29,13 @@ pub(super) struct Launch<'a> {
 /// The stores of one storage image resource the proof holds, when it is one the dispatch only stores to.
 pub(super) fn stores_only<'a>(res: &Resource, stores: Option<&'a Result<Vec<StoreShape>, &'static str>>) -> Option<&'a [StoreShape]> {
     match stores {
-        Some(Ok(shapes)) if res.kind == ResKind::Image && res.written && !res.read && !res.atomic => Some(shapes),
+        Some(Ok(shapes)) if write_only_image(res) => Some(shapes),
         _ => None,
     }
+}
+
+fn write_only_image(res: &Resource) -> bool {
+    res.kind == ResKind::Image && res.written && !res.read && !res.atomic
 }
 
 /// The (layer, rectangle) pairs the stores overwrite at `rel` levels above the T#'s base level, in texels of that level.
@@ -48,8 +52,23 @@ fn observe_gate<const WHAT_IF: bool>(
 ) {
     let instance = (resource as u64) << 32 | u64::from(rel);
     let part = u8::from(stage == ShadowCheck::OverwriteDone);
+    for (field, taken) in [res.kind == ResKind::Image, res.written, !res.read, !res.atomic].into_iter().enumerate() {
+        trace.indexed(ShadowCheck::OverwriteWriteOnly, instance, part * 4 + field as u8,
+            ShadowOutcome::Selector { taken, route: "overwrite_resource_flag" }, None);
+    }
+    let eligible = write_only_image(res);
+    let shape = if !eligible {
+        ShadowOutcome::NotApplicable("resource_not_storage_write_only")
+    } else {
+        match stores {
+            Some(Ok(_)) => ShadowOutcome::Exact(true),
+            Some(Err(_)) => ShadowOutcome::Exact(false),
+            None => ShadowOutcome::Unresolved("overwrite_store_shape_missing"),
+        }
+    };
+    trace.indexed(ShadowCheck::OverwriteShape, instance, part, shape, stores.and_then(|s| s.as_ref().err().copied()));
     let shapes = stores_only(res, stores);
-    let eligibility = if res.kind != ResKind::Image || !res.written || res.read || res.atomic {
+    let eligibility = if !eligible {
         ShadowOutcome::NotApplicable("resource_not_storage_write_only")
     } else if shapes.is_none() {
         ShadowOutcome::Unresolved("overwrite_store_shape_unproved")
@@ -57,6 +76,12 @@ fn observe_gate<const WHAT_IF: bool>(
         ShadowOutcome::Exact(true)
     };
     trace.indexed(ShadowCheck::OverwriteEligible, instance, part, eligibility, None);
+    let whole = if shapes.is_some() {
+        ShadowOutcome::Selector { taken: whole_groups, route: "overwrite_launch_whole_groups" }
+    } else {
+        ShadowOutcome::NotApplicable("store_shape_unavailable")
+    };
+    trace.indexed(ShadowCheck::OverwriteWhole, instance, part, whole, None);
     let outcome = if shapes.is_none() {
         eligibility
     } else if !whole_groups {
@@ -132,7 +157,10 @@ fn observe_rects<const WHAT_IF: bool>(trace: &mut ShadowTrace<'_, WHAT_IF>, reso
     let outcome = count.map_or(ShadowOutcome::NotApplicable("image_store_did_not_request_rectangles"), |n| {
         ShadowOutcome::Selector { taken: n != 0, route: "proved_overwrite_rectangles" }
     });
-    trace.indexed(ShadowCheck::OverwriteRects, (resource as u64) << 32 | u64::from(rel), part, outcome, None);
+    let instance = (resource as u64) << 32 | u64::from(rel);
+    trace.indexed(ShadowCheck::OverwriteRequest, instance, part,
+        ShadowOutcome::Selector { taken: count.is_some(), route: "image_store_requested_rectangles" }, None);
+    trace.indexed(ShadowCheck::OverwriteRects, instance, part, outcome, None);
 }
 
 #[cfg(test)]
@@ -236,6 +264,41 @@ mod tests {
             done(&mut n, &r, Some(&stores), 1, 0, &W, 0, &launch(&[], true));
         }
         assert!(n.armed.is_empty() && n.done.is_empty(), "{:?} {:?}", n.armed, n.done);
+    }
+
+    #[test]
+    fn overwrite_visits_match_actual_requests_at_proved_and_missing_levels() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::Scope;
+        let shape = plane(Level::Base, Slice::Plane);
+        let valid = Ok(vec![shape]);
+        let refusal = Err("store_proof_branch");
+        let res = res(ResKind::Image, true, false, false);
+        let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 1, seq: 2, packet: 3 };
+        for (store, whole, rel, can_mark) in [
+            (Some(&valid), true, 0, true),
+            (Some(&valid), true, 1, false),
+            (Some(&valid), false, 0, false),
+            (Some(&refusal), true, 0, false),
+            (None, true, 0, false),
+        ] {
+            let mut observed = Note::default();
+            let mut canonical = Note::default();
+            let launch = launch(&[], whole);
+            let mut scope = Scope::default();
+            let mut trace = ShadowTrace::<true>::new(Some(&mut scope), at);
+            arm_with(&mut observed, &res, store, &W, rel, &launch, 0, Some(&mut trace));
+            arm(&mut canonical, &res, store, &W, rel, &launch);
+            assert_eq!(canonical.armed, observed.armed);
+            done_with(&mut observed, &res, store, 1, rel, &W, rel, &launch, 0, Some(&mut trace));
+            done(&mut canonical, &res, store, 1, rel, &W, rel, &launch);
+            assert_eq!(canonical.done, observed.done);
+            assert_eq!(observed.done.iter().any(|(_, _, cells)| !cells.is_empty()), can_mark);
+            if whole && store.is_some_and(|store| store.is_ok()) {
+                assert!(trace.has_outcome(ShadowCheck::OverwriteRects, ShadowOutcome::Selector {
+                    taken: can_mark, route: "proved_overwrite_rectangles",
+                }));
+            }
+        }
     }
 
     #[test]

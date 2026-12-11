@@ -2981,8 +2981,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         self.facts.get(&key).cloned().unwrap_or_else(|| Self::analyse(arena, program, addr, rsrc2, seeds)).map_err(|n| Why::at(n, addr))
     }
 
-    fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
-        let user_sgprs = (rsrc2 >> 1) & 0x1F;
+    fn decode_program(arena: &dyn Arena, program: u64, addr: u64) -> Result<Vec<rdna::Inst>, &'static str> {
         let mut read_any = false;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
@@ -3004,31 +3003,36 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            let insts = rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
-            let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
-            if !plan.errors.is_empty() {
-                return Err(refusal::PLAN_ERRORS);
-            }
-            let order = wave_order(&insts);
-            let image_uses = super::images::image_uses(&insts, &plan);
-            let fetches = super::images::fetches(&insts, &plan);
-            let fill = super::fillproof::prove(&insts, user_sgprs as u16);
-            let copy = super::copyproof::prove(&insts, user_sgprs as u16);
-            let unbounded_store = rdna::analysis::unbounded_store(&insts);
-            let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
-                if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
-            }).collect();
-            let stores = plan.resources.iter().enumerate().map(|(i, r)| {
-                if r.kind == ResKind::Image && r.written { super::storeproof::prove(&insts, &plan, i, rsrc2) } else { Ok(Vec::new()) }
-            }).collect();
-            let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
-            let mimg = rdna::translate::mimg_facts(&insts, &plan);
-            let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
-            let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
-            let compare_pairs = compare::compare_pairs(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }));
+            return rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE);
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
+    }
+
+    fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
+        let user_sgprs = (rsrc2 >> 1) & 0x1F;
+        let insts = Self::decode_program(arena, program, addr)?;
+        let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
+        if !plan.errors.is_empty() {
+            return Err(refusal::PLAN_ERRORS);
+        }
+        let order = wave_order(&insts);
+        let image_uses = super::images::image_uses(&insts, &plan);
+        let fetches = super::images::fetches(&insts, &plan);
+        let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+        let copy = super::copyproof::prove(&insts, user_sgprs as u16);
+        let unbounded_store = rdna::analysis::unbounded_store(&insts);
+        let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
+            if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
+        }).collect();
+        let stores = plan.resources.iter().enumerate().map(|(i, r)| {
+            if r.kind == ResKind::Image && r.written { super::storeproof::prove(&insts, &plan, i, rsrc2) } else { Ok(Vec::new()) }
+        }).collect();
+        let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
+        let mimg = rdna::translate::mimg_facts(&insts, &plan);
+        let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
+        let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
+        let compare_pairs = compare::compare_pairs(&insts, &plan);
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -4640,9 +4644,6 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // word need not be one repeated byte for that (an HTILE clear word is not).
                     cx.images.meta_filled(f.range, f.word);
                     let uniform = super::fillproof::uniform_byte(f.word);
-                    if WHAT_IF {
-                        trace.result(ShadowCheck::FillByte, &uniform.ok_or(super::images::name::FILL_VALUE_UNPROVEN));
-                    }
                     match uniform {
                         Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
                         None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),

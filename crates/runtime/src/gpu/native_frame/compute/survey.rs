@@ -261,6 +261,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 return;
             }
         };
+        if WHAT_IF {
+            if regs.proven_addr(sh_address(REG_RSRC2))
+                && ptr_registers_proved(&rdna::analysis::Ptr::Pc(0), regs)
+            {
+                trace.program_shapes(program, user_sgprs as u16, || Self::decode_program(cx.io.arena, program, code_base));
+            } else {
+                trace.note(ShadowCheck::CopyShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
+                trace.note(ShadowCheck::FillShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
+            }
+        }
         let plan = &analysed.plan;
         for (rule, applies, na, name) in [
             (ShadowCheck::GfxOrder, at.queue == crate::gpu::GFX, "compute_queue", refusal::GFX_DISPATCH_ORDER_UNPROVEN),
@@ -513,7 +523,17 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             continue;
                         }
                     };
-                    let placement = self.place(cx.io.arena, super::GuestRange { base, len }, !addressed);
+                    let resource_range = super::GuestRange { base, len };
+                    if WHAT_IF && !addressed && descriptor_known {
+                        let offer = super::super::issue::allwhy::what_if::wifcomp::StorageReport {
+                            max_range: self.gpu.max_range(),
+                            alignment: self.gpu.storage_align(),
+                            null_descriptor: self.gpu.null_storage(),
+                        };
+                        let offset = if len == 0 { None } else { cx.io.arena.locate(resource_range).ok().map(|buf| buf.offset) };
+                        offer.observe(trace, resource, len, offset);
+                    }
+                    let placement = self.place(cx.io.arena, resource_range, !addressed);
                     if descriptor_known {
                         trace.indexed_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {

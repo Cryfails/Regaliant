@@ -18,6 +18,50 @@ pub(crate) enum Check {
     CopyShape,
     CopyLaunch,
     CopyWhole,
+    CopyProgEnd,
+    CopyProgDecode,
+    CopyProgBranch,
+    CopyProgScalar,
+    CopyProgGuard,
+    CopyProgMod,
+    CopyProgVector,
+    CopyProgScalarLoad,
+    CopyProgMemory,
+    CopyProgFlow,
+    CopyProgStores,
+    FillProgEnd,
+    FillProgOpcode,
+    FillProgModifiers,
+    FillProgLinear,
+    FillProgStores,
+    FillProgForm,
+    FillProgIndex,
+    FillProgData,
+    FillProgDesc,
+    CopyStoreNonempty,
+    CopyStoreCoeff,
+    CopyStoreHoles,
+    CopyGuardForm,
+    CopyGuardLane,
+    CopyGuardRank,
+    CopyGuardBound,
+    CopyGuardBoundEnd,
+    CopyStoreDesc,
+    CopyStoreDescFlags,
+    CopyStoreBase,
+    CopyStoreExtent,
+    CopyStoreStride,
+    CopySourceSlot,
+    CopySourceLoad,
+    CopySourceAddress,
+    CopySourceDesc,
+    CopySourceDescFlags,
+    CopySourceBufferSize,
+    CopySourceBufferOffset,
+    CopySourceExtent,
+    CopySourceStride,
+    CopySourceEnd,
+    CopySourceNonempty,
     CopyLanes,
     CopyStoreAddress,
     CopyStoreSpan,
@@ -61,14 +105,49 @@ pub(crate) enum Check {
     FillWord,
     CopyCpuStale,
     CpPlacement,
+    HeldCopyPresent,
+    HeldCopyGap,
+    HeldCopySources,
+    HeldCopyHistory,
+    HeldCopyChanged,
+    HeldCopyProtection,
+    StorageNull,
+    StorageExtent,
+    StorageWindow,
+    CpHeap,
+    CpQueue,
     WriteAlignment,
     DmaEncoding,
+    DmaEmpty,
+    DmaNowhere,
+    DmaDstSpace,
+    DmaSrcMap,
+    DmaDstMap,
+    DmaStreamPlan,
+    DmaStreamCopy,
+    DmaStreamFill,
     DmaSpace,
     DmaGds,
     DmaDwords,
     DmaRegIncrement,
     DmaRangeInsert,
+    DmaRangeOverflow,
+    DmaRangeEnd,
+    DmaRangeNonempty,
+    DmaRangeCovers,
+    DmaWaitRead,
+    DmaWaitStale,
+    DmaWaitCompare,
+    DmaWaitStop,
+    DmaWaitLabel,
+    CpNewRun,
+    CpWritten,
+    CpCompletion,
     OverwriteEligible,
+    OverwriteWriteOnly,
+    OverwriteShape,
+    OverwriteWhole,
+    OverwriteRequest,
     OverwriteRects,
     OverwriteArm,
     OverwriteDone,
@@ -129,6 +208,50 @@ impl Check {
             Self::FillShape => ("dispatch.proof.fill_shape", "-", "AMD RDNA2 ISA typed buffer stores and fillproof::prove"),
             Self::FillLaunch => ("dispatch.proof.fill_launch", "-", "AMD RDNA2 ISA section 8.1.5 and fillproof::dispatch_fill"),
             Self::CopyShape => ("dispatch.proof.copy_shape", "-", "AMD RDNA2 ISA section 8.1.5 and copyproof::prove"),
+            Self::CopyStoreNonempty => ("dispatch.proof.copy.store_nonempty", "-", "Native CopyShape stores"),
+            Self::CopyStoreCoeff => ("dispatch.proof.copy.store_coefficient", "-", "Native dense mixed-radix dword layout"),
+            Self::CopyStoreHoles => ("dispatch.proof.copy.store_tile_complete", "-", "Native exact dword tiling"),
+            Self::CopyGuardForm => ("dispatch.proof.copy.guard_form", "-", "AMD RDNA2 ISA V_CMP and V_CMPX"),
+            Self::CopyGuardLane => ("dispatch.proof.copy.guard_lane", "-", "AMD RDNA2 ISA initial wave state and native rank expression"),
+            Self::CopyGuardRank => ("dispatch.proof.copy.guard_rank", "-", "Native rank must be affine without wrap"),
+            Self::CopyGuardBound => ("dispatch.proof.copy.guard_bound", "-", "AMD RDNA2 ISA unsigned V_CMP and V_CMPX"),
+            Self::CopyGuardBoundEnd => ("dispatch.proof.copy.guard_bound_end", "-", "Native checked inclusive range endpoint"),
+            Self::CopyStoreDesc => ("dispatch.proof.copy.store_descriptor", "-", "AMD RDNA2 ISA Table 33"),
+            Self::CopyStoreDescFlags => ("dispatch.proof.copy.store_descriptor_flags", "-", "AMD RDNA2 ISA sections 8.1.5 and 8.1.8"),
+            Self::CopyStoreBase => ("dispatch.proof.copy.store_descriptor_base", "-", "AMD RDNA2 ISA section 8.1.5"),
+            Self::CopyStoreExtent => ("dispatch.proof.copy.store_descriptor_extent", "-", "AMD RDNA2 ISA Table 35 out-of-bounds stores"),
+            Self::CopyStoreStride => ("dispatch.proof.copy.store_record_stride", "-", "AMD RDNA2 ISA Table 35"),
+            Self::CopySourceSlot => ("dispatch.proof.copy.source_slot", "-", "Native exact dword tiling"),
+            Self::CopySourceLoad => ("dispatch.proof.copy.source_load", "-", "Native CopyShape and AMD RDNA2 ISA load/store dataflow"),
+            Self::CopySourceAddress => ("dispatch.proof.copy.source_address", "-", "AMD RDNA2 ISA section 8.1.5"),
+            Self::CopySourceDesc => ("dispatch.proof.copy.source_descriptor", "-", "AMD RDNA2 ISA Table 33"),
+            Self::CopySourceDescFlags => ("dispatch.proof.copy.source_descriptor_flags", "-", "AMD RDNA2 ISA sections 8.1.5 and 8.1.8"),
+            Self::CopySourceBufferSize => ("dispatch.proof.copy.source_buffer_size", "-", "AMD RDNA2 ISA Table 35 and native Vsharp::isa_bytes"),
+            Self::CopySourceBufferOffset => ("dispatch.proof.copy.source_buffer_offset", "-", "AMD RDNA2 ISA section 8.1.5 byte and record offsets"),
+            Self::CopySourceExtent => ("dispatch.proof.copy.source_descriptor_extent", "-", "AMD RDNA2 ISA Table 35 out-of-bounds loads"),
+            Self::CopySourceStride => ("dispatch.proof.copy.source_record_stride", "-", "AMD RDNA2 ISA Table 35"),
+            Self::CopySourceEnd => ("dispatch.proof.copy.source_endpoint", "-", "Native representable source address interval"),
+            Self::CopySourceNonempty => ("dispatch.proof.copy.source_nonempty", "-", "Native nonempty half-open byte interval"),
+            Self::CopyProgEnd => ("dispatch.proof.copy.program.end", "-", "AMD RDNA2 ISA S_ENDPGM"),
+            Self::CopyProgDecode => ("dispatch.proof.copy.program.opcode", "-", "AMD RDNA2 ISA opcode formats"),
+            Self::CopyProgBranch => ("dispatch.proof.copy.program.branch", "-", "AMD RDNA2 ISA S_CBRANCH_EXECZ and S_OR_B32/B64"),
+            Self::CopyProgScalar => ("dispatch.proof.copy.program.scalar", "-", "AMD RDNA2 ISA SOP instructions and initial wave state"),
+            Self::CopyProgGuard => ("dispatch.proof.copy.program.guard", "-", "AMD RDNA2 ISA V_CMP/V_CMPX and S_AND_SAVEEXEC"),
+            Self::CopyProgMod => ("dispatch.proof.copy.program.modifiers", "-", "AMD RDNA2 ISA VOP modifiers and encodings"),
+            Self::CopyProgVector => ("dispatch.proof.copy.program.vector", "-", "AMD RDNA2 ISA VOP instructions"),
+            Self::CopyProgScalarLoad => ("dispatch.proof.copy.program.scalar_load", "-", "AMD RDNA2 ISA scalar memory instructions"),
+            Self::CopyProgMemory => ("dispatch.proof.copy.program.memory", "-", "AMD RDNA2 ISA MUBUF and GLOBAL instructions"),
+            Self::CopyProgFlow => ("dispatch.proof.copy.program.memory_flow", "-", "AMD RDNA2 ISA MUBUF and GLOBAL operand registers"),
+            Self::CopyProgStores => ("dispatch.proof.copy.program.stores", "-", "Native copy proof requires at least one store"),
+            Self::FillProgEnd => ("dispatch.proof.fill.program.end", "-", "AMD RDNA2 ISA S_ENDPGM"),
+            Self::FillProgOpcode => ("dispatch.proof.fill.program.opcode", "-", "AMD RDNA2 ISA opcode formats"),
+            Self::FillProgModifiers => ("dispatch.proof.fill.program.modifiers", "-", "AMD RDNA2 ISA VOP modifiers and encodings"),
+            Self::FillProgLinear => ("dispatch.proof.fill.program.linear", "-", "AMD RDNA2 ISA V_LSHL_ADD_U32"),
+            Self::FillProgStores => ("dispatch.proof.fill.program.stores", "-", "Native fill proof requires exactly one store"),
+            Self::FillProgForm => ("dispatch.proof.fill.program.form", "-", "AMD RDNA2 ISA typed MUBUF operands"),
+            Self::FillProgIndex => ("dispatch.proof.fill.program.index", "-", "AMD RDNA2 ISA MUBUF index and initial wave state"),
+            Self::FillProgData => ("dispatch.proof.fill.program.data", "-", "AMD RDNA2 ISA typed MUBUF and initial SGPR state"),
+            Self::FillProgDesc => ("dispatch.proof.fill.program.descriptor", "-", "AMD RDNA2 ISA Table 33 and initial SGPR state"),
             Self::CopyWhole => ("dispatch.proof.copy.whole_groups", "-", "AMD RDNA2 ISA 3.12.2 initial wave state"),
             Self::CopyLanes => ("dispatch.proof.copy.lanes", "-", "Vulkan VkDispatchIndirectCommand and native launch shape"),
             Self::CopyStoreAddress => ("dispatch.proof.copy.store_address", "-", "AMD RDNA2 ISA 8.1.5 address expressions"),
@@ -173,16 +296,51 @@ impl Check {
             Self::CpuRead => ("cp.cpu_read.current", "-", "Replay Written ledger"),
             Self::FillWord => ("cp.fill.word", "-", "Vulkan vkCmdFillBuffer data parameter"),
             Self::CopyCpuStale => ("cp.copy.cpu_stale", "-", "Replay Written ledger"),
+            Self::StorageNull => ("dispatch.device.storage_null", "-", "Vulkan nullDescriptor and VkDescriptorBufferInfo buffer"),
+            Self::StorageExtent => ("dispatch.device.storage_extent", "-", "Vulkan VkPhysicalDeviceLimits.maxStorageBufferRange"),
+            Self::StorageWindow => ("dispatch.device.storage_window", "-", "Vulkan minStorageBufferOffsetAlignment and VUID-VkWriteDescriptorSet-descriptorType-00333"),
+            Self::CpHeap => ("cp.device.heap", "-", "Vulkan VkPhysicalDeviceMemoryProperties heap size and device-local memory type"),
+            Self::CpQueue => ("cp.device.queue", "-", "Vulkan VUID-vkCmdCopyBuffer-commandBuffer-cmdpool"),
+            Self::HeldCopyPresent => ("cp.held_copy.present", "-", "Native Freshness copy registration"),
+            Self::HeldCopyGap => ("cp.held_copy.label_gap", "-", "Native Freshness::hold_copy skipped label intervals"),
+            Self::HeldCopySources => ("cp.held_copy.sources", "-", "Freshness::sources_of and wired event mask"),
+            Self::HeldCopyHistory => ("cp.held_copy.history", "-", "Freshness floor and prune boundary"),
+            Self::HeldCopyChanged => ("cp.held_copy.changed", "-", "Freshness overlapping ordered event intervals"),
+            Self::HeldCopyProtection => ("cp.held_copy.protection", "-", "Freshness read-only page contract"),
             Self::CpPlacement => ("cp.record.placement", "-", "Replay FrameSpace::place_write and cp_target"),
             Self::WriteAlignment => ("cp.write.alignment", "-", "Vulkan VUID-vkCmdUpdateBuffer-dstOffset-00036"),
+            Self::DmaEmpty => ("cp.dma.form.empty", "-", "AMD PAL PM4_ME_DMA_DATA ORDINAL7 byte_count"),
+            Self::DmaNowhere => ("cp.dma.form.nowhere", "-", "AMD PAL PM4_ME_DMA_DATA DST_SEL dst_nowhere"),
+            Self::DmaDstSpace => ("cp.dma.form.destination_space", "-", "AMD PAL PM4_ME_DMA_DATA DST_SEL and DAS"),
+            Self::DmaSrcMap => ("cp.dma.source_mapped", "-", "Native Host::mapped and PAL DMA_DATA SAIC"),
+            Self::DmaDstMap => ("cp.dma.destination_mapped", "-", "Native Host::mapped and PAL DMA_DATA DAIC"),
+            Self::DmaStreamPlan => ("cp.dma.stream.plan", "-", "AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC and Vulkan VUID-vkCmdCopyBuffer-pRegions-00117"),
+            Self::DmaStreamCopy => ("cp.dma.stream.copy_record", "-", "Actual LiveCp::copy result"),
+            Self::DmaStreamFill => ("cp.dma.stream.fill_record", "-", "Actual LiveCp::fill result"),
             Self::DmaEncoding => ("cp.dma.form.encoding", "-", "AMD PAL PM4_ME_DMA_DATA ordinal2 and ordinal7"),
             Self::DmaSpace => ("cp.dma.form.source_space", "-", "AMD PAL PM4_ME_DMA_DATA src_sel/SAS"),
             Self::DmaGds => ("cp.dma.form.gds", "-", "AMD PAL PM4_ME_DMA_DATA src_sel"),
             Self::DmaDwords => ("cp.dma.form.dwords", "-", "AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC"),
+            Self::OverwriteWriteOnly => ("dispatch.overwrite.write_only", "-", "AMD RDNA2 ISA MIMG and translated storage resource flags"),
+            Self::OverwriteShape => ("dispatch.overwrite.shape", "-", "Native StoreShape analysis and lookup"),
+            Self::OverwriteWhole => ("dispatch.overwrite.whole", "-", "Native StoreShape whole-group dispatch contract"),
+            Self::OverwriteRequest => ("dispatch.overwrite.request", "-", "Native ImageStore lazy rectangle request"),
             Self::OverwriteEligible => ("dispatch.overwrite.eligible", "-", "AMD RDNA2 ISA MIMG and translated store/read/atomic flags"),
             Self::OverwriteRects => ("dispatch.overwrite.rectangles", "-", "Native StoreShape::dispatch_rects and requested relative mip"),
             Self::OverwriteArm => ("dispatch.overwrite.arm", "-", "Native ImageStore::refill_overwrite"),
             Self::OverwriteDone => ("dispatch.overwrite.done", "-", "Native ImageStore::refill_overwritten"),
+            Self::DmaRangeOverflow => ("cp.dma.range.overflow", "-", "Native bounded half-open interval ledger and overflow fallback"),
+            Self::DmaRangeEnd => ("cp.dma.range.end", "-", "Native checked half-open byte interval endpoint"),
+            Self::DmaRangeNonempty => ("cp.dma.range.nonempty", "-", "Native half-open byte interval has no bytes when empty"),
+            Self::DmaRangeCovers => ("cp.dma.range.covers", "-", "Native half-open overlap and overflow fallback"),
+            Self::DmaWaitRead => ("cp.dma.wait.read", "-", "Replay Host::check_read and ordered CPU view"),
+            Self::DmaWaitStale => ("cp.dma.wait.stale", "-", "Replay frame-start CPU-writer ledger"),
+            Self::DmaWaitCompare => ("cp.dma.wait.compare", "-", "AMD PAL ME_WAIT_REG_MEM function and mask"),
+            Self::DmaWaitStop => ("cp.dma.wait.stop", "-", "Replay QueueHost baton shutdown and host budget"),
+            Self::DmaWaitLabel => ("cp.dma.wait.label", "-", "Native LabelBook written-word history"),
+            Self::CpNewRun => ("cp.record.new_run", "-", "Replay GpuArena::cp_target frame-space placement"),
+            Self::CpWritten => ("cp.record.written", "-", "Replay GpuArena::note_cp_written follows cp_op success"),
+            Self::CpCompletion => ("cp.record.completion", "-", "Vulkan vkQueueSubmit2 and vkWaitForFences"),
             Self::DmaRangeInsert => ("cp.dma.range.insert", "-", "Native bounded half-open byte interval ledger"),
             Self::DmaRegIncrement => ("cp.dma.form.register_increment", "-", "AMD PAL PM4_ME_DMA_DATA SAS/SAIC"),
         }
@@ -197,6 +355,51 @@ pub(crate) fn note(scope: &mut Scope, at: At, check: Check, part: u8, outcome: O
     scope.check(at, check.rule(), part, outcome, value);
 }
 
+/// The decisions made while analysing an identified program. Replay shares
+/// these immutable visits across occurrences of the same program and SGPR layout.
+#[derive(Clone, Copy)]
+pub(crate) struct ProofVisit {
+    rule: Check,
+    pc: u64,
+    part: u8,
+    outcome: Outcome,
+    reason: Option<&'static str>,
+}
+
+#[cfg(test)]
+impl ProofVisit {
+    pub(crate) fn matches(&self, rule: Check, outcome: Outcome) -> bool {
+        self.rule == rule && self.outcome == outcome
+    }
+}
+
+pub(crate) struct ProofTrace<'a, const ENABLED: bool>(pub(crate) Option<&'a mut Vec<ProofVisit>>);
+
+impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
+    #[inline(always)]
+    pub(crate) fn check(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
+        if ENABLED && let Some(visits) = &mut self.0 {
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason) });
+        }
+        pass
+    }
+
+    #[inline(always)]
+    pub(crate) fn capture<T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        if ENABLED && let Some(visits) = &mut self.0 {
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied() });
+        }
+        result
+    }
+
+    #[inline(always)]
+    pub(crate) fn selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
+        if ENABLED && let Some(visits) = &mut self.0 {
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None });
+        }
+    }
+}
+
 /// A replay-only observer. Callers select the path before running a command.
 pub(crate) struct Trace<'a, const ENABLED: bool> {
     scope: Option<&'a mut Scope>,
@@ -207,6 +410,47 @@ pub(crate) struct Trace<'a, const ENABLED: bool> {
 impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
         Self { scope, at, reached: 0 }
+    }
+
+    pub(crate) fn program_shapes(
+        &mut self, program: u64, user_sgprs: u16,
+        decode: impl FnOnce() -> Result<Vec<rdna::Inst>, &'static str>,
+    ) {
+        if !ENABLED {
+            return;
+        }
+        let Some(scope) = &mut self.scope else { return };
+        let key = (program, user_sgprs);
+        let visits = match scope.proof_shapes.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let insts = match decode() {
+                    Ok(insts) => insts,
+                    Err(reason) => {
+                        scope.check(self.at, Check::CopyShape.rule(), 1, Outcome::Unresolved(reason), None);
+                        scope.check(self.at, Check::FillShape.rule(), 1, Outcome::Unresolved(reason), None);
+                        return;
+                    }
+                };
+                let mut visits = Vec::new();
+                let mut trace = ProofTrace::<true>(Some(&mut visits));
+                use crate::gpu::native_frame::{copyproof, fillproof};
+                let _ = copyproof::prove_with(&insts, user_sgprs, &mut trace);
+                let _ = fillproof::prove_with(&insts, user_sgprs, &mut trace);
+                entry.insert(visits)
+            }
+        };
+        let checks = scope.checks.entry(self.at).or_default();
+        checks.extend(visits.iter().map(|v| super::Check {
+            rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            guard: Vec::new(), blockers: Vec::new(),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_outcome(&self, rule: Check, outcome: Outcome) -> bool {
+        self.scope.as_ref().and_then(|scope| scope.checks.get(&self.at))
+            .is_some_and(|checks| checks.iter().any(|check| check.rule == rule.rule() && check.outcome == outcome))
     }
 
     pub(crate) fn scope(&mut self) -> Option<&mut Scope> {
@@ -233,6 +477,14 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
 
     pub(crate) fn indexed_result<T>(&mut self, check: Check, index: u64, part: u8, result: &Result<T, &'static str>) {
         self.indexed(check, index, part, Outcome::Exact(result.is_ok()), result.as_ref().err().copied());
+    }
+
+    #[inline(always)]
+    pub(crate) fn capture<T>(&mut self, check: Check, index: u64, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        if ENABLED {
+            self.indexed_result(check, index, part, &result);
+        }
+        result
     }
 
     const RECORD_STAGES: [Check; 3] = [Check::RecordCmd, Check::RecordSgpr, Check::RecordLaunch];
@@ -268,6 +520,7 @@ pub(crate) enum Domain {
     DwordOffset,
     DwordOffsetAndLength(u64),
     TrapOrZero { trap: u32, field: u32 },
+    UniformByte,
 }
 
 impl Domain {
@@ -279,7 +532,7 @@ impl Domain {
             Self::StartAndLocal => true,
             Self::DirectEmpty { can_be_empty, .. } => can_be_empty,
             Self::EndFits { dim, limit } => limit != 0 && dim > limit && dim.div_ceil(limit) <= u16::MAX as u32,
-            Self::DwordOffset | Self::TrapOrZero { .. } => true,
+            Self::DwordOffset | Self::TrapOrZero { .. } | Self::UniformByte => true,
             Self::DwordOffsetAndLength(len) => len % 4 == 0,
         }
     }
@@ -297,6 +550,7 @@ impl Domain {
     pub(super) fn template(self, reason: &str) -> String {
         let (domain, pass, fail) = match self {
             Self::TrapOrZero { trap, field } => ("COMPUTE_PGM_RSRC2:u32", format!("word&{trap:#x}==0||word&{field:#x}==0"), format!("word&{trap:#x}!=0&&word&{field:#x}!=0")),
+            Self::UniformByte => ("fill_word:u32", "word==(word&255)*0x01010101".to_owned(), "word!=(word&255)*0x01010101".to_owned()),
             Self::DwordOffset => ("device_offset:u64", "offset%4==0".to_owned(), "offset%4!=0".to_owned()),
             Self::DwordOffsetAndLength(len) => ("device_offset:u64", format!("{len}%4==0&&offset%4==0"), format!("{len}%4!=0||offset%4!=0")),
             Self::StartAndLocal => ("START:u32,FULL:u16", "START%max(FULL,1)==0".to_owned(), "START%max(FULL,1)!=0".to_owned()),
@@ -318,6 +572,103 @@ impl Domain {
     }
 }
 
+
+/// Report visit coverage independently of the command verdict and domain closure.
+pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
+    use std::{collections::BTreeMap, fmt::Write};
+    const CATALOGUE: &str = include_str!("../catalogue/wifcomp.tsv");
+    let mut observed = BTreeMap::new();
+    for visit in scope.checks.values().flatten() {
+        let entry = observed.entry(visit.rule.metadata().0).or_insert(None);
+        if let Outcome::Unresolved(reason) = visit.outcome {
+            *entry = Some(reason);
+        }
+    }
+
+    let (mut rows, mut visits, mut open, mut excluded) = (0, 0, 0, 0);
+    for line in CATALOGUE.lines().skip(1) {
+        let mut columns = line.split('\t').skip(1);
+        let (Some(id), Some(guard)) = (columns.next(), columns.next()) else { continue };
+        rows += 1;
+        let state = observed.get(id);
+        visits += usize::from(state.is_some());
+        let reason = match state {
+            Some(None) => continue,
+            Some(Some(reason)) => *reason,
+            None if guard.starts_with("live-only") => {
+                excluded += 1;
+                let _ = writeln!(text, "wifcomp_rule={id} coverage=inapplicable reason=live_only_route");
+                continue;
+            }
+            None => "check_not_reached",
+        };
+        open += 1;
+        let _ = writeln!(text, "wifcomp_rule={id} coverage=open reason={reason}");
+    }
+    let _ = writeln!(text, "wifcomp_coverage catalogue={rows} visited={visits} open={open} inapplicable={excluded}");
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StorageReport {
+    pub(crate) max_range: u64,
+    pub(crate) alignment: u64,
+    pub(crate) null_descriptor: bool,
+}
+
+impl StorageReport {
+    pub(crate) fn observe<const ENABLED: bool>(
+        self, trace: &mut Trace<'_, ENABLED>, resource: u64, len: u64, offset: Option<u64>,
+    ) {
+        if !ENABLED {
+            return;
+        }
+        let (empty, range_applies) = ("empty_storage_binding", "storage_binding_has_bytes");
+        trace.indexed(Check::StorageNull, resource, 0, if len == 0 {
+            Outcome::Exact(self.null_descriptor)
+        } else {
+            Outcome::NotApplicable(range_applies)
+        }, Some("buffer_null_descriptor_unavailable"));
+        trace.indexed(Check::StorageExtent, resource, 0, if len == 0 {
+            Outcome::NotApplicable(empty)
+        } else {
+            Outcome::Exact(len <= self.max_range)
+        }, Some("buffer_over_device_range"));
+        let window = match offset {
+            _ if len == 0 => Outcome::NotApplicable(empty),
+            Some(offset) => Outcome::Exact(crate::gpu::native_frame::ranges::storage_window(
+                offset, len, self.alignment.max(4), self.max_range,
+            ).is_ok()),
+            None => Outcome::Unresolved("storage_buffer_offset_unproved"),
+        };
+        trace.indexed(Check::StorageWindow, resource, 0, window, Some("buffer_over_device_range"));
+    }
+}
+
+/// These are necessary device-report predicates. The buffer's memoryTypeBits
+/// and the driver's allocation result remain the authority for actual placement.
+#[derive(Clone, Copy)]
+pub(crate) struct CpDeviceReport {
+    pub(crate) transfer: bool,
+    pub(crate) heap_fits: bool,
+}
+
+impl CpDeviceReport {
+    pub(crate) fn from_properties(
+        queues: &[ash::vk::QueueFamilyProperties], family: u32,
+        memory: &ash::vk::PhysicalDeviceMemoryProperties, bytes: u64,
+    ) -> Self {
+        use ash::vk::{MemoryPropertyFlags, QueueFlags};
+        // VUID-vkCmdCopyBuffer-commandBuffer-cmdpool: the command pool must
+        // support "VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, or VK_QUEUE_TRANSFER_BIT".
+        let transfer = queues.get(family as usize).is_some_and(|queue| queue.queue_count > 0
+            && queue.queue_flags.intersects(QueueFlags::COMPUTE | QueueFlags::GRAPHICS | QueueFlags::TRANSFER));
+        let heap_fits = memory.memory_types[..memory.memory_type_count as usize].iter().any(|ty|
+            ty.property_flags.contains(MemoryPropertyFlags::DEVICE_LOCAL)
+                && memory.memory_heaps[..memory.memory_heap_count as usize]
+                    .get(ty.heap_index as usize).is_some_and(|heap| bytes <= heap.size));
+        Self { transfer, heap_fits }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -415,6 +766,151 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn device_group_limits_follow_fabricated_reports_and_the_real_dispatch_gate() {
+        let mut regs = Regs::new();
+        for axis in 0..3 {
+            regs.set(Space::Sh, compute::REG_START_X + axis, if axis == 0 { 2 } else { 0 });
+            regs.set(Space::Sh, compute::REG_NUM_THREAD_X + axis, 1);
+        }
+        let init = compute::INITIATOR_COMPUTE_SHADER_EN;
+        let packet = compute::DispatchPacket { groups: Some([19, 1, 1]), indirect: None, initiator: init, predicated: false };
+        for limit in [18, 19, 20] {
+            let report = [limit, 1, 1];
+            let mut scope = Scope::default();
+            compute::what_if_packet(AT, &regs, &Ok(packet.clone()), Some(report), &mut scope);
+            let row = scope.checks[&AT].iter().find(|v| v.rule == Rule::DirectBase && v.part == 0).unwrap();
+            assert_eq!(row.outcome, Outcome::Exact(limit >= 19));
+            assert_eq!(row.outcome, Outcome::Exact(
+                compute::direct_launch([19, 1, 1], [2, 0, 0], init, [1; 3], report).is_ok(),
+            ));
+            let indirect = super::super::indirect_group_outcome(Some(19), false, None, limit);
+            assert_eq!(indirect, Outcome::Exact(limit >= 19));
+            assert_eq!(super::super::indirect_group_outcome(None, false, None, limit), Outcome::Interval { pass_through: limit });
+        }
+    }
+
+    #[test]
+    fn storage_limits_alignments_and_null_offer_follow_fabricated_reports() {
+        for (max_range, alignment, null_descriptor) in [(64, 4, false), (63, 4, true), (64, 16, true), (70, 16, false)] {
+            let report = StorageReport { max_range, alignment, null_descriptor };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+            report.observe(&mut trace, 1, 64, Some(6));
+            let check = |rule: Check| scope.checks[&AT].iter().find(|v| v.rule == rule.rule()).unwrap().outcome;
+            assert_eq!(check(Check::StorageExtent), Outcome::Exact(max_range >= 64));
+            let needed = 64 + 6 % alignment;
+            assert_eq!(check(Check::StorageWindow), Outcome::Exact(needed <= max_range));
+            assert_eq!(check(Check::StorageNull), Outcome::NotApplicable("storage_binding_has_bytes"));
+
+            let mut scope = Scope::default();
+            report.observe(&mut Trace::<true>::new(Some(&mut scope), AT), 2, 0, None);
+            let null = scope.checks[&AT].iter().find(|v| v.rule == Check::StorageNull.rule()).unwrap();
+            assert_eq!(null.outcome, Outcome::Exact(null_descriptor));
+        }
+    }
+
+    #[test]
+    fn cp_queue_and_heap_each_require_their_reported_support() {
+        use ash::vk;
+        let mut properties = vk::PhysicalDeviceMemoryProperties::default();
+        properties.memory_type_count = 1;
+        properties.memory_heap_count = 1;
+        for size in [4095, 4096, 4097] {
+            properties.memory_heaps[0].size = size;
+            for device_local in [false, true] {
+                properties.memory_types[0].property_flags = if device_local {
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL
+                } else {
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                };
+                for flags in [vk::QueueFlags::empty(), vk::QueueFlags::GRAPHICS, vk::QueueFlags::COMPUTE, vk::QueueFlags::TRANSFER, vk::QueueFlags::SPARSE_BINDING] {
+                    for count in [0, 1] {
+                        let queues = [vk::QueueFamilyProperties { queue_flags: flags, queue_count: count, ..Default::default() }];
+                        let report = CpDeviceReport::from_properties(&queues, 0, &properties, 4096);
+                        assert_eq!(report.heap_fits, device_local && size >= 4096);
+                        assert_eq!(report.transfer, count != 0 && !flags.is_empty() && flags != vk::QueueFlags::SPARSE_BINDING);
+                        assert!(!CpDeviceReport::from_properties(&queues, 1, &properties, 4096).transfer);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cp_completion_uses_the_matching_fence_and_leaves_failed_attempts_unresolved() {
+        let mut scope = Scope::default();
+        let (a, b, c, d) = (AT, At { seq: 4, ..AT }, At { queue: 2, ..AT }, At { seq: 5, ..AT });
+        let pending = Outcome::Unresolved("cp_completion_pending");
+        scope.cp_completion(a, pending);
+        scope.cp_completion(b, pending);
+        scope.cp_completion(c, Outcome::NotApplicable("empty_cp_operation"));
+        assert_eq!(scope.checks[&a][0].outcome, pending);
+        scope.cp_fence(Err("vk_wait_failed"));
+        scope.cp_completion(d, pending);
+        scope.cp_fence(Ok(()));
+        for at in [a, b] {
+            assert_eq!(scope.checks[&at][0].outcome, Outcome::Unresolved("vk_wait_failed"));
+        }
+        assert_eq!(scope.checks[&c][0].outcome, Outcome::NotApplicable("empty_cp_operation"));
+        assert_eq!(scope.checks[&d][0].outcome, Outcome::Exact(true));
+    }
+
+    #[test]
+    fn wait_timeout_reports_dma_range_coverage_without_proving_completion() {
+        use crate::gpu::native_frame::{effects::{LabelBook, SparseHost}, issue::allwhy::CollectWithWhatIf,
+            name, reader::{CommandCtx, CommandHook, Reader}};
+        use crate::hle::libs::agc_cmd::op;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct Hook(Arc<Mutex<Scope>>);
+        impl CommandHook for Hook {
+            fn command(&mut self, _: &CommandCtx) {}
+            fn what_if_dma_check(&mut self, at: At, check: Check, part: u8, value: Outcome, operand: Option<u64>) {
+                note(&mut self.0.lock().unwrap(), at, check, part, value, operand);
+            }
+        }
+        let addr = 0x20_0000;
+        let stream = 0x30_0000;
+        for (which, reason, expected) in [
+            (0, name::WAIT_WORD_NO_WRITER, Some(Outcome::Exact(false))),
+            (1, name::DMA_LABEL_BOOK_NOT_REACHED, Some(Outcome::Exact(true))),
+            (2, name::DMA_LABEL_BOOK_NOT_REACHED, Some(Outcome::Unresolved("dma_history_overflowed"))),
+            (3, name::WAIT_TIMEOUT, Some(Outcome::NotApplicable("wait_label_has_writer"))),
+            (4, name::WAIT_WORD_CPU_REWRITTEN, None),
+            (5, "", None),
+        ] {
+            let host = Arc::new(SparseHost::new());
+            host.set_wait_budget(Duration::ZERO);
+            host.put(addr, &[u32::from(which == 5), 0]);
+            host.put(stream, &[(3 << 30) | (5 << 16) | (op::WAIT_REG_MEM << 8), 0x13, addr as u32, 0, 1, !0, 0]);
+            let book = Arc::new(LabelBook::default());
+            match which {
+                1 => { book.note_block_write(addr + 3, 1); }
+                2 => { book.note_block_write(u64::MAX, 4); }
+                3 => book.note(addr),
+                4 => host.mark_stale(addr),
+                _ => {}
+            }
+            let scope = Arc::new(Mutex::new(Scope::default()));
+            let mut reader = Reader::<CollectWithWhatIf>::with_diagnostics("what-if-dma-wait", 1, false, host.clone(), book);
+            reader.hook = Some(Box::new(Hook(scope.clone())));
+            reader.run(stream, 7);
+            if !reason.is_empty() {
+                assert_eq!(reader.skips.count(reason), 1, "{which}");
+            }
+            let scope = scope.lock().unwrap();
+            let visits = scope.checks.values().flatten().collect::<Vec<_>>();
+            let coverage = visits.iter().find(|visit| visit.rule == Check::DmaRangeCovers.rule()).map(|visit| visit.outcome);
+            assert_eq!(coverage, expected, "{which}");
+            let cmp = visits.iter().find(|visit| visit.rule == Check::DmaWaitCompare.rule()).unwrap();
+            let expected_cmp = if which == 4 { Outcome::Unresolved("wait_current_word_unproved") } else { Outcome::Exact(which == 5) };
+            assert_eq!(cmp.outcome, expected_cmp);
+            assert_eq!(host.get(addr), u32::from(which == 5));
         }
     }
 

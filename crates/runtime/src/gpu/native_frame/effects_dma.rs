@@ -230,7 +230,56 @@ pub(super) fn plan_copy(dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) 
     Ok(steps)
 }
 
+pub(super) fn wait_compare_outcome(stale: bool, met: bool) -> super::super::issue::allwhy::what_if::Outcome {
+    use super::super::issue::allwhy::what_if::Outcome;
+    if stale { Outcome::Unresolved("wait_current_word_unproved") } else { Outcome::Exact(met) }
+}
+
 impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
+    /// The range ledger describes possible writers, even when a booked copy later refused.
+    pub(super) fn classify_dma_timeout(&mut self, a: u64, bytes: u64, stale: bool) -> &'static str {
+        use super::dma_ranges::Coverage;
+        use super::super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
+        use crate::gpu::native_frame::name;
+
+        if stale {
+            self.observe_dma_check(Check::DmaWaitLabel, 0, Outcome::NotApplicable("wait_value_stale"), Some(a));
+            return name::WAIT_WORD_CPU_REWRITTEN;
+        }
+        let known = self.book.known(a);
+        self.observe_dma_check(Check::DmaWaitLabel, 0, Outcome::Exact(known), Some(a));
+        if known {
+            self.observe_dma_check(Check::DmaRangeCovers, 0, Outcome::NotApplicable("wait_label_has_writer"), Some(a));
+            return name::WAIT_TIMEOUT;
+        }
+        let may_cover = if <D::WhatIf as Policy>::ENABLED {
+            let coverage = self.book.block_written.lock().coverage(a, bytes);
+            self.observe_dma_check(Check::DmaRangeOverflow, 0, Outcome::Exact(coverage != Coverage::Overflowed), Some(a));
+            let end = match coverage {
+                Coverage::Overflowed => Outcome::NotApplicable("dma_history_overflowed"),
+                Coverage::Wrapped => Outcome::Exact(false),
+                _ => Outcome::Exact(true),
+            };
+            self.observe_dma_check(Check::DmaRangeEnd, 0, end, Some(bytes));
+            let nonempty = if end == Outcome::Exact(true) {
+                Outcome::Exact(coverage != Coverage::Empty)
+            } else {
+                Outcome::NotApplicable("dma_range_end_unproved")
+            };
+            self.observe_dma_check(Check::DmaRangeNonempty, 0, nonempty, Some(bytes));
+            let outcome = match coverage {
+                Coverage::Overflowed => Outcome::Unresolved("dma_history_overflowed"),
+                Coverage::Wrapped => Outcome::Unresolved("dma_range_wraps"),
+                _ => Outcome::Exact(coverage.may_cover()),
+            };
+            self.observe_dma_check(Check::DmaRangeCovers, 0, outcome, Some(a));
+            coverage.may_cover()
+        } else {
+            self.book.block_written(a, bytes)
+        };
+        if may_cover { name::DMA_LABEL_BOOK_NOT_REACHED } else { name::WAIT_WORD_NO_WRITER }
+    }
+
     /// A DMA_DATA memory copy with `saic` or `daic` behind recorded GPU work: in the stream (see the module comment). A step the
     /// stream refuses is named and the steps after it are not recorded (the live queue books the destination it could not record).
     pub(super) fn dma_copy_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) {

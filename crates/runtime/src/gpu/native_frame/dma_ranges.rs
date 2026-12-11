@@ -22,6 +22,21 @@ pub enum Insert {
     Disjoint,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Coverage {
+    Overflowed,
+    Wrapped,
+    Empty,
+    Disjoint,
+    Overlap,
+}
+
+impl Coverage {
+    pub(super) fn may_cover(self) -> bool {
+        matches!(self, Self::Overflowed | Self::Wrapped | Self::Overlap)
+    }
+}
+
 #[derive(Default)]
 pub struct DmaRanges {
     /// Sorted by start; disjoint and not touching (touching and overlapping intervals are merged on insert).
@@ -63,13 +78,24 @@ impl DmaRanges {
 
     /// Whether a copy may have written a byte of `[at, at + len)`.
     pub fn covers(&self, at: u64, len: u64) -> bool {
+        self.coverage(at, len).may_cover()
+    }
+
+    pub(super) fn coverage(&self, at: u64, len: u64) -> Coverage {
         if self.overflowed {
-            return true;
+            return Coverage::Overflowed;
         }
-        let Some(end) = at.checked_add(len) else { return true };
+        let Some(end) = at.checked_add(len) else { return Coverage::Wrapped };
+        if len == 0 {
+            return Coverage::Empty;
+        }
         // The first interval that ends after `at`: it overlaps when it starts before `end`.
         let i = self.ranges.partition_point(|r| r.1 <= at);
-        len != 0 && self.ranges.get(i).is_some_and(|r| r.0 < end)
+        if self.ranges.get(i).is_some_and(|r| r.0 < end) {
+            Coverage::Overlap
+        } else {
+            Coverage::Disjoint
+        }
     }
 
     #[cfg(test)]
@@ -151,6 +177,24 @@ mod tests {
         r.insert(MAX_RANGES as u64 * 0x100, 0x10);
         assert!(r.overflowed() && r.len() == MAX_RANGES);
         assert!(r.covers(0x50, 4) && r.covers(u64::MAX - 1, 8));
+    }
+
+    #[test]
+    fn coverage_routes_keep_empty_wrap_and_overflow_separate() {
+        let mut ranges = DmaRanges::default();
+        ranges.insert(100, 4);
+        for (base, len, expected) in [
+            (99, 2, Coverage::Overlap),
+            (104, 1, Coverage::Disjoint),
+            (100, 0, Coverage::Empty),
+            (u64::MAX, 1, Coverage::Wrapped),
+        ] {
+            assert_eq!(ranges.coverage(base, len), expected);
+            assert_eq!(ranges.covers(base, len), matches!(expected, Coverage::Overlap | Coverage::Wrapped));
+        }
+        ranges.insert(u64::MAX, 1);
+        assert_eq!(ranges.coverage(100, 0), Coverage::Overflowed);
+        assert!(ranges.covers(100, 0));
     }
 
     #[test]

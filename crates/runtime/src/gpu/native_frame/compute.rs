@@ -2275,15 +2275,19 @@ pub enum ReplayResourceSpec {
     Refused(&'static str),
     // The native descriptor walk proved the sources. WhatIf takes their
     // command-time value before the canonical dispatch can overwrite them.
-    Device(Vec<Result<[Src; 8], &'static str>>),
+    Device(Vec<ReplayImageSources>),
+    Captured(Vec<CapturedImageWords>),
     Unavailable(&'static str),
     EmptyTable,
 }
 
+pub type ReplayImageSources = [Result<Src, &'static str>; 8];
+pub type CapturedImageWords = [Result<u32, &'static str>; 8];
+
 fn replay_resource_specs(
     guest: &super::guest::GuestReader<'_, true>, plan: &Plan, user: &[u32], known: u32, code_base: u64,
 ) -> Vec<ReplayResourceSpec> {
-    use ReplayResourceSpec::{Device, EmptyTable, Known, Missing, Refused};
+    use ReplayResourceSpec::{Device, Known, Missing, Refused};
     use std::borrow::Cow;
 
     // A missing SGPR cannot contribute a table's source or an independent
@@ -2307,65 +2311,67 @@ fn replay_resource_specs(
         ResKind::Buffer => Known(buffer_shader_spec(res.formatted)),
         ResKind::Global => Known(ResSpec::Global),
         ResKind::Sampler => Known(ResSpec::Sampler),
-        _ if missing[i] => Missing("compute_descriptor_user_sgpr_unproved"),
         ResKind::Image => {
             if res.dwords.len() != 8 {
                 return Missing("compute_image_descriptor_extent_unproved");
             }
-            let mut sources = [const { Src::Known(0) }; 8];
-            for (source, prov) in sources.iter_mut().zip(&res.dwords) {
-                match guest.chain_prov(prov, user, code_base) {
-                    Ok(value) => *source = value.src(),
-                    Err(why) => return Missing(why.verdict),
+            let sources = std::array::from_fn(|word| {
+                let prov = &res.dwords[word];
+                if !descriptor_user_proved(prov, known) {
+                    return Err("compute_descriptor_user_sgpr_unproved");
                 }
-            }
+                guest.chain_prov(prov, user, code_base).map(|v| v.src()).map_err(|why| why.verdict)
+            });
             replay_image_words(&sources)
-                .map_or_else(|| Device(vec![Ok(sources)]), |words| {
+                .map_or_else(|| Device(vec![sources]), |words| {
                     image_spec(&Tsharp::decode(&words)).map_or_else(Refused, Known)
                 })
         }
         ResKind::ImageTable => {
+            if missing[i] {
+                return Missing("compute_descriptor_user_sgpr_unproved");
+            }
             let source = prove_table_source::<true, ()>(guest, &readable, i, &bindings, user, code_base);
             let source = match source {
                 Ok(source) => source,
                 Err(why) => return Missing(why.verdict),
             };
-            if source.device_owned(guest) {
-                return replay_device_table(guest, &source);
-            }
-            match read_table(guest, source, false) {
-                Ok(TableRead::Device(_)) => unreachable!("checked descriptor table ownership"),
-                Ok(TableRead::Cpu(entries, unread)) => {
-                    let first = entries.iter().position(Option::is_some).unwrap_or(entries.len());
-                    if let Some(&(_, why)) = unread.iter().find(|&&(slot, _)| (slot as usize) < first) {
-                        return Missing(why);
-                    }
-                    table_spec(&entries).map_or(EmptyTable, Known)
-                }
-                Err(why) => Missing(why.verdict),
-            }
+            replay_table(guest, &source)
         }
     }).collect()
 }
 
-fn replay_device_table(guest: &super::guest::GuestReader<'_, true>, source: &TableSource) -> ReplayResourceSpec {
-    use ReplayResourceSpec::{Device, EmptyTable, Known, Missing, Unavailable};
+fn replay_table(guest: &super::guest::GuestReader<'_, true>, source: &TableSource) -> ReplayResourceSpec {
+    use ReplayResourceSpec::{Device, EmptyTable, Known, Unavailable};
     if let Err(reason) = super::bindless::table_gate(source.entries) {
         return Unavailable(reason);
     }
     let limit = super::issue::allwhy::what_if::shader_probe::MAX_DESCRIPTOR_ROWS;
     let mut prefix = Vec::new();
-    for k in 0..source.entries.min(limit) {
-        let words = match source.entry_sources(guest, k) {
-            Ok(words) => words,
-            Err(why) if prefix.is_empty() => return Missing(why.verdict),
-            Err(why) => {
-                prefix.push(Err(why.verdict));
-                return Device(prefix);
+    let mut device_rows = 0;
+    for k in 0..source.entries {
+        // An indirect address requires the device for every word. Beyond
+        // the budget all remaining entries have the same unread domain.
+        if matches!(&source.addr, Addr::Gpu(_)) && device_rows == limit {
+            prefix.push(std::array::from_fn(|_| Err("descriptor_snapshot_table_budget")));
+            break;
+        }
+        let mut words = std::array::from_fn(|j| {
+            source.entry_word_source(guest, k, j as u64).map_err(|why| why.verdict)
+        });
+        if words.iter().any(|word| matches!(word, Ok(Src::Chain(_)))) {
+            if device_rows == limit {
+                for word in &mut words {
+                    if matches!(word, Ok(Src::Chain(_))) {
+                        *word = Err("descriptor_snapshot_table_budget");
+                    }
+                }
+            } else {
+                device_rows += 1;
             }
-        };
+        }
         let Some(known) = replay_image_words(&words) else {
-            prefix.push(Ok(words));
+            prefix.push(words);
             continue;
         };
         match replay_table_entry(known) {
@@ -2373,32 +2379,20 @@ fn replay_device_table(guest: &super::guest::GuestReader<'_, true>, source: &Tab
             Ok(Some(_)) => {
                 // Whatever earlier candidates contain, the first usable
                 // entry lies in this prefix.
-                prefix.push(Ok(words));
+                prefix.push(words);
                 return Device(prefix);
             }
             Ok(None) => {}
-            Err(reason) if prefix.is_empty() => return Unavailable(reason),
-            Err(reason) => {
-                prefix.push(Err(reason));
-                return Device(prefix);
-            }
+            Err(_) => prefix.push(words),
         }
-    }
-    if source.entries > limit {
-        if prefix.is_empty() {
-            return Unavailable("descriptor_snapshot_table_budget");
-        }
-        // A usable captured entry can still specialize the table. If the
-        // recorded prefix has none, the next entry is beyond the bound.
-        prefix.push(Err("descriptor_snapshot_table_budget"));
     }
     if prefix.is_empty() { EmptyTable } else { Device(prefix) }
 }
 
-pub(super) fn replay_image_words(sources: &[Src; 8]) -> Option<[u32; 8]> {
+fn replay_image_words(sources: &ReplayImageSources) -> Option<[u32; 8]> {
     let mut words = [0; 8];
     for (word, source) in words.iter_mut().zip(sources) {
-        let Src::Known(value) = source else { return None };
+        let Ok(Src::Known(value)) = source else { return None };
         *word = *value;
     }
     Some(words)
@@ -2582,21 +2576,28 @@ impl<P> TableSource<P> {
     ) -> Result<[Src; 8], Why> {
         let mut words = [const { Src::Known(0) }; 8];
         for (j, word) in words.iter_mut().enumerate() {
-            let off = self.bias + 32 * k + 4 * j as u64;
-            *word = match &self.addr {
-                Addr::Known(_) => guest.word_src(self.base + 32 * k + 4 * j as u64)?,
-                Addr::Gpu(c) => {
-                    if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
-                        return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
-                    }
-                    let mut c = c.clone();
-                    c.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(off)
-                        .map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
-                    Src::Chain(c)
-                }
-            };
+            *word = self.entry_word_source(guest, k, j as u64)?;
         }
         Ok(words)
+    }
+
+    #[inline]
+    fn entry_word_source<const OBSERVE: bool>(
+        &self, guest: &super::guest::GuestReader<'_, OBSERVE>, k: u64, j: u64,
+    ) -> Result<Src, Why> {
+        let off = 32 * k + 4 * j;
+        match &self.addr {
+            Addr::Known(_) => guest.word_src(self.base + off),
+            Addr::Gpu(c) => {
+                if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
+                    return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
+                }
+                let mut c = c.clone();
+                c.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(self.bias + off)
+                    .map_err(|_| Why::at(super::resolve::refusal::REFUSED, c.base))?));
+                Ok(Src::Chain(c))
+            }
+        }
     }
 
     pub(super) fn include_backing(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize) {

@@ -4,7 +4,7 @@
 use super::{MAX_ALLOCATION, MAX_JOBS, ReplayResourceSpec, compute};
 use crate::gpu::{
     native_frame::{
-        compute::GuestRange,
+        compute::{CapturedImageWords, GuestRange, ReplayImageSources},
         hostlife::vk_lost,
         issue::{arena::DevRun, seam::Ctx},
         resolve::{self, Op, Src},
@@ -20,7 +20,8 @@ use super::Buffer;
 
 const HEADER_BYTES: u64 = 16;
 const JOB_BYTES: u64 = kernels::RESOLVE_JOB_DWORDS as u64 * 4;
-const RESULT_BYTES: u64 = 9 * 4;
+const WORD_RESULT_BYTES: u64 = 2 * 4;
+const RESULT_BYTES: u64 = 8 * WORD_RESULT_BYTES;
 const RUN_BYTES: u64 = kernels::RESOLVE_RUN_DWORDS as u64 * 4;
 const RANGE_QUERIES: usize = 1024;
 pub(super) const MAX_ROWS: u64 = (MAX_ALLOCATION - HEADER_BYTES) / (JOB_BYTES + RESULT_BYTES);
@@ -38,10 +39,25 @@ pub(super) enum Resource {
     Device(Vec<Row>),
 }
 
-pub(super) enum Row {
-    Known([u32; 8]),
+type Row = [Word; 8];
+
+#[derive(Clone, Copy)]
+pub(super) enum Word {
+    Known(u32),
     Snapshot(u64),
     Unavailable(&'static str),
+}
+
+pub(super) fn has_chains(sources: &ReplayImageSources) -> bool {
+    sources.iter().any(|src| matches!(src, Ok(Src::Chain(_))))
+}
+
+pub(super) fn cpu_words(sources: &ReplayImageSources, reason: &'static str) -> CapturedImageWords {
+    sources.each_ref().map(|src| match src {
+        Ok(Src::Known(value)) => Ok(*value),
+        Ok(Src::Chain(_)) => Err(reason),
+        Err(reason) => Err(*reason),
+    })
 }
 
 impl Probe {
@@ -60,10 +76,7 @@ impl Probe {
             .filter_map(|spec| match spec {
                 ReplayResourceSpec::Device(rows) => Some(
                     rows.iter()
-                        .filter(|r| {
-                            r.as_ref()
-                                .is_ok_and(|words| compute::replay_image_words(words).is_none())
-                        })
+                        .filter(|row| has_chains(row))
                         .count() as u64,
                 ),
                 _ => None,
@@ -84,8 +97,8 @@ impl Probe {
                 _ => None,
             })
             .flatten()
-            .filter_map(|row| row.as_ref().ok())
             .flatten()
+            .filter_map(|source| source.as_ref().ok())
             .filter_map(|source| match source {
                 Src::Chain(chain) => Some(chain),
                 Src::Known(_) => None,
@@ -97,9 +110,9 @@ impl Probe {
         if run_capacity == 0 {
             return Err("descriptor_snapshot_frame_budget");
         }
-        let indirect = sources
-            .clone()
-            .any(|chain| chain.ops.iter().any(|op| matches!(op, Op::Deref64(_))));
+        let indirect = sources.clone().any(|chain| {
+            !matches!(chain.ops.as_slice(), [Op::Deref32(_) | Op::AlignedDeref32(_)])
+        });
         let runs = if indirect {
             proved_runs(&all_runs.runs, run_capacity as usize, |range| {
                 readable(cx, range)
@@ -112,12 +125,11 @@ impl Probe {
                 let (off, align) = match chain.ops.as_slice() {
                     [Op::Deref32(off)] => (*off, false),
                     [Op::AlignedDeref32(off)] => (*off, true),
-                    _ => return Err("descriptor_snapshot_direct_chain_unproved"),
+                    _ => unreachable!("checked direct chain operations"),
                 };
-                let addr = chain
-                    .base
-                    .checked_add(u64::from(off))
-                    .ok_or("descriptor_snapshot_source_extent")?;
+                let Some(addr) = chain.base.checked_add(u64::from(off)) else {
+                    continue;
+                };
                 let base = if align { addr & !3 } else { addr };
                 let range = GuestRange { base, len: 4 };
                 if base % 4 == 0
@@ -135,9 +147,6 @@ impl Probe {
             direct.dedup();
             direct
         };
-        if runs.is_empty() {
-            return Err("descriptor_snapshot_source_version_unproved");
-        }
         if runs.len() as u64 > run_capacity {
             return Err("descriptor_snapshot_run_budget");
         }
@@ -172,24 +181,42 @@ impl Probe {
                 let rows = rows
                     .iter()
                     .map(|row| {
-                        let row = match row {
-                            Ok(words) => words,
-                            Err(reason) => return Ok(Row::Unavailable(reason)),
-                        };
-                        if let Some(words) = compute::replay_image_words(row) {
-                            return Ok(Row::Known(words));
+                        if !has_chains(row) {
+                            return Ok(cpu_words(row, "descriptor_snapshot_not_evaluated")
+                                .map(|word| word.map_or_else(Word::Unavailable, Word::Known)));
                         }
                         // The private entry point consumes only the encoded sources
                         // and destination. It never uses the image job's bind fields.
-                        jobs.extend(resolve::encode(
-                            &resolve::Job::image(row.to_vec(), 0, 0),
-                            base + next_output,
-                            0,
-                            0,
-                        )?);
                         let slot = next_output;
+                        let mut status = row.each_ref().map(|src| match src {
+                            Ok(Src::Known(value)) => Word::Known(*value),
+                            Ok(Src::Chain(_)) => Word::Snapshot(slot),
+                            Err(reason) => Word::Unavailable(reason),
+                        });
+                        // Substitutes occupy private job slots only. Their
+                        // returned bits can never replace a missing word.
+                        let mut input = row.each_ref().map(|src| src.as_ref().ok().cloned().unwrap_or(Src::Known(0)));
+                        let encode = |words| resolve::encode(&resolve::Job::image(words, 0, 0), base + slot, 0, 0);
+                        let job = match encode(input.to_vec()) {
+                            Ok(job) => job,
+                            Err(_) => {
+                                for (source, word) in input.iter_mut().zip(&mut status) {
+                                    if matches!(word, Word::Snapshot(_))
+                                        && let Err(reason) = encode(vec![source.clone()])
+                                    {
+                                        *word = Word::Unavailable(reason);
+                                        *source = Src::Known(0);
+                                    }
+                                }
+                                encode(input.to_vec())?
+                            }
+                        };
+                        jobs.extend(job);
                         next_output += RESULT_BYTES;
-                        Ok(Row::Snapshot(slot))
+                        Ok(std::array::from_fn(|i| match status[i] {
+                            Word::Snapshot(slot) => Word::Snapshot(slot + i as u64 * WORD_RESULT_BYTES),
+                            other => other,
+                        }))
                     })
                     .collect::<Result<Vec<_>, &'static str>>()?;
                 Ok(Resource::Device(rows))
@@ -267,30 +294,30 @@ impl Probe {
         self.buffer.as_ref().map_or(0, |b| b.allocation)
     }
 
-    pub(super) fn words(&self, fenced: bool, row: Row) -> Result<[u32; 8], &'static str> {
-        match row {
-            Row::Known(words) => Ok(words),
-            Row::Unavailable(reason) => Err(reason),
-            Row::Snapshot(_) if !fenced => Err("descriptor_snapshot_fence_unobserved"),
-            Row::Snapshot(slot) => {
+    pub(super) fn words(&self, fenced: bool, row: Row) -> CapturedImageWords {
+        row.map(|word| match word {
+            Word::Known(value) => Ok(value),
+            Word::Unavailable(reason) => Err(reason),
+            Word::Snapshot(_) if !fenced => Err("descriptor_snapshot_fence_unobserved"),
+            Word::Snapshot(slot) => {
                 let buffer = self
                     .buffer
                     .as_ref()
                     .ok_or("descriptor_snapshot_result_unavailable")?;
                 // Host-coherent slot owned by this probe. The replay fence
                 // and the shader-to-host dependency have both completed.
-                let words = unsafe {
-                    std::slice::from_raw_parts(buffer.mapped().add(slot as usize).cast(), 9)
+                let pair = unsafe {
+                    buffer.mapped().add(slot as usize).cast::<[u32; 2]>().read()
                 };
-                completed(words)
+                completed(pair)
             }
-        }
+        })
     }
 }
 
-fn completed(words: &[u32]) -> Result<[u32; 8], &'static str> {
-    match words[0] {
-        1 => Ok(words[1..].try_into().unwrap()),
+fn completed([status, value]: [u32; 2]) -> Result<u32, &'static str> {
+    match status {
+        1 => Ok(value),
         0 => Err("descriptor_snapshot_completion_missing"),
         n if n == kernels::CODE_POINTER_HIGH_BITS => Err(compute::refusal::POINTER_HIGH_BITS),
         _ => Err("descriptor_snapshot_chain_source_unproved"),
@@ -323,9 +350,9 @@ fn proved_runs(
     let mut proved = Vec::new();
     let mut queries = RANGE_QUERIES;
     // Probe full runs first, then bisect ranges with an unproved writer or
-    // unavailable save bytes. Split on dword-pair boundaries so a proved
-    // pointer can still be read atomically by the resolver. Never include a
-    // hole in the device run table. The kernel bounds every dereference.
+    // unavailable save bytes. Prefer dword-pair boundaries, then try the
+    // individual dwords. Adjacent proved spans in a run are coalesced so
+    // the resolver can still require all eight bytes for a pointer read.
     for &run in all {
         let first = proved.len();
         let mut pending = vec![run];
@@ -350,7 +377,9 @@ fn proved_runs(
                 proved.push(run);
                 continue;
             }
-            let middle = (run.start + (run.end - run.start) / 2) & !7;
+            let center = run.start + (run.end - run.start) / 2;
+            let pair = center & !7;
+            let middle = if pair > run.start && pair < run.end { pair } else { center & !3 };
             if middle > run.start && middle < run.end {
                 pending.push(DevRun {
                     start: middle,
@@ -479,25 +508,27 @@ mod tests {
 
     #[test]
     fn descriptor_snapshot_checks_completion_and_preserves_zero_words() {
-        let mut words = [0; 9];
         assert_eq!(
-            completed(&words),
+            completed([0, 9]),
             Err("descriptor_snapshot_completion_missing")
         );
-        words[0] = kernels::CODE_POINTER_HIGH_BITS;
-        assert_eq!(completed(&words), Err(compute::refusal::POINTER_HIGH_BITS));
-        words[0] = rdna::translate::ring::CODE_DESC_GPU_UNMAPPED;
         assert_eq!(
-            completed(&words),
+            completed([kernels::CODE_POINTER_HIGH_BITS, 9]),
+            Err(compute::refusal::POINTER_HIGH_BITS)
+        );
+        assert_eq!(
+            completed([rdna::translate::ring::CODE_DESC_GPU_UNMAPPED, 9]),
             Err("descriptor_snapshot_chain_source_unproved")
         );
-        words[0] = 1;
-        assert_eq!(completed(&words), Ok([0; 8]));
-        words[4] = 0xc001_d00d;
-        assert_eq!(completed(&words).unwrap()[3], 0xc001_d00d);
+        assert_eq!(completed([1, 0]), Ok(0));
+        assert_eq!(completed([1, 0xc001_d00d]), Ok(0xc001_d00d));
+        let mut row = [Word::Known(0xc001_d00d); 8];
+        row[0] = Word::Snapshot(0);
+        let mut expected = [Ok(0xc001_d00d); 8];
+        expected[0] = Err("descriptor_snapshot_fence_unobserved");
         assert_eq!(
-            Probe::default().words(false, Row::Snapshot(0)),
-            Err("descriptor_snapshot_fence_unobserved")
+            Probe::default().words(false, row),
+            expected
         );
     }
 
@@ -545,7 +576,7 @@ mod tests {
         };
         use std::sync::Arc;
 
-        struct TestArena(DeviceRuns);
+        struct TestArena(DeviceRuns, Option<u64>);
         impl Arena for TestArena {
             fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> {
                 Err("fixture_uses_device_addresses")
@@ -553,8 +584,9 @@ mod tests {
             fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
                 Err("fixture_has_no_cpu_descriptor")
             }
-            fn save_hole(&self, _: GuestRange) -> Option<&str> {
-                None
+            fn save_hole(&self, range: GuestRange) -> Option<&str> {
+                self.1.filter(|&hole| range.base < hole + 4 && hole < range.base + range.len)
+                    .map(|_| "fixture_unread_word")
             }
             fn device_runs(&self) -> Option<DeviceRuns> {
                 Some(self.0.clone())
@@ -585,14 +617,16 @@ mod tests {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let (buffer, memory, dev) = c.device_buffer_addressed(64, usage).unwrap();
         let base = 0x1000;
-        let arena = TestArena(DeviceRuns {
+        let runs = DeviceRuns {
             version: 1,
             runs: Arc::new(vec![DevRun {
                 start: base,
                 end: base + 64,
                 dev,
             }]),
-        });
+        };
+        let arena = TestArena(runs.clone(), None);
+        let partial = TestArena(runs, Some(base + 20));
         let ptr = BufRef {
             buffer,
             offset: 0,
@@ -606,21 +640,21 @@ mod tests {
         let first = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         let second = [0x1000, 57 << 20, 0, 10 << 28, 1, 0, 1, 0];
         rec.cp_write(ptr, &[(base + t.offset) as u32, 0]).unwrap();
-        let mut observe = |rec: &mut VkRecorder, chained| {
+        let mut observe = |rec: &mut VkRecorder, arena: &TestArena, chained| {
             let row = std::array::from_fn(|i| {
                 let (base, ops) = if chained {
                     (base, vec![Op::Deref64(0), Op::AlignedDeref32(4 * i as u32)])
                 } else {
                     (base + t.offset, vec![Op::Deref32(4 * i as u32)])
                 };
-                Src::Chain(resolve::Chain { base, ops })
+                Ok(Src::Chain(resolve::Chain { base, ops }))
             });
             let mut holes = HoleList::default();
             let mut images = NoImages;
             let mut unrun = Unrun::default();
             let cx = Ctx::replay(
                 Io {
-                    arena: &arena,
+                    arena,
                     rec,
                     holes: &mut holes,
                 },
@@ -629,7 +663,7 @@ mod tests {
                 &mut unrun,
             );
             let snapshot = probe
-                .record(&cx, &[ReplayResourceSpec::Device(vec![Ok(row)])])
+                .record(&cx, &[ReplayResourceSpec::Device(vec![row])])
                 .unwrap();
             let Resource::Device(mut rows) = snapshot.into_iter().next().unwrap() else {
                 panic!("expected snapshot");
@@ -637,14 +671,20 @@ mod tests {
             rows.pop().unwrap()
         };
         rec.cp_write(t, &first).unwrap();
-        let prior = observe(&mut rec, false);
+        let prior = observe(&mut rec, &arena, false);
         rec.cp_write(t, &second).unwrap();
-        let current = observe(&mut rec, true);
+        let current = observe(&mut rec, &arena, true);
+        let partial_direct = observe(&mut rec, &partial, false);
+        let partial_chained = observe(&mut rec, &partial, true);
         rec.cp_fill(t, u32::MAX).unwrap();
         rec.submit_wait().unwrap();
-        assert_eq!(probe.words(true, prior), Ok(first));
-        assert_eq!(probe.words(true, current), Ok(second));
-        assert_eq!((probe.batches, probe.rows, rec.submits), (2, 2, 1));
+        assert_eq!(probe.words(true, prior), first.map(Ok));
+        assert_eq!(probe.words(true, current), second.map(Ok));
+        let mut expected = second.map(Ok);
+        expected[1] = Err("descriptor_snapshot_chain_source_unproved");
+        assert_eq!(probe.words(true, partial_direct), expected);
+        assert_eq!(probe.words(true, partial_chained), expected);
+        assert_eq!((probe.batches, probe.rows, rec.submits), (4, 4, 1));
         unsafe {
             c.device.destroy_buffer(buffer, None);
             c.device.free_memory(memory, None);

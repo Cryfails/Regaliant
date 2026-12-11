@@ -1409,8 +1409,9 @@ mod seam_consumer {
 
     #[test]
     fn replay_compute_uses_every_tsharp_type_and_format_and_independent_sgpr_proof() {
+        use super::super::resolve::Src;
         use rdna::analysis::{Plan, Prov, ResKind};
-        use ReplayResourceSpec::{Known, Missing, Refused};
+        use ReplayResourceSpec::{Device, Known, Refused};
         let mut t = rig(vec![]);
         let mut regs = Regs::unwritten();
         regs.set(Space::Sh, REG_RSRC2, 18);
@@ -1439,7 +1440,10 @@ mod seam_consumer {
         }
         regs.unprove_range(Space::Sh, REG_USER_DATA + 2, 1);
         let specs = t.c.what_if_resource_specs(&at(), &regs, &cx, &plan);
-        assert_eq!(specs[1], Missing("compute_descriptor_user_sgpr_unproved"));
+        let words = [0x1000, 511 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        let mut expected = words.map(|word| Ok(Src::Known(word)));
+        expected[1] = Err("compute_descriptor_user_sgpr_unproved");
+        assert_eq!(specs[1], Device(vec![expected]));
         assert_eq!(specs[0], Known(ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0 }));
     }
 
@@ -1479,21 +1483,25 @@ mod seam_consumer {
         let arena = WithWriter(&t.arena);
         let cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes },
             &mut t.images, &t.store, &mut t.unrun);
-        let mut sources = words.map(Src::Known);
-        sources[3] = Src::Chain(Chain { base: TABLE, ops: vec![Op::Deref32(12)] });
+        let mut sources = words.map(|word| Ok(Src::Known(word)));
+        sources[3] = Ok(Src::Chain(Chain { base: TABLE, ops: vec![Op::Deref32(12)] }));
         assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan),
-            [ReplayResourceSpec::Device(vec![Ok(sources)])]);
+            [ReplayResourceSpec::Device(vec![sources])]);
     }
 
     #[test]
     fn replay_compute_table_uses_its_first_captured_entry_and_names_an_unrun_writer() {
+        use super::super::resolve::Src;
         use rdna::analysis::{Plan, Prov, ResKind};
-        use ReplayResourceSpec::{Known, Missing};
+        use ReplayResourceSpec::{Device, Known};
         let _device = crate::gpu::offer_modes::test_scope::without_device();
         let mut t = rig(vec![]);
         let words = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         put(&mut t.arena.bytes, TABLE, &words);
-        put(&mut t.arena.bytes, TABLE + 32, &[0x1000, 56 << 20, 0, 10 << 28, 0, 0, 0, 0]);
+        let later = [0x1000, 56 << 20, 0, 10 << 28, 0, 0, 0, 0];
+        put(&mut t.arena.bytes, TABLE + 32, &later);
+        let mut partial = words.map(|word| Ok(Src::Known(word)));
+        partial[0] = Err(refusal::UNRUN_WRITER_READ);
         let mut table = replay_resource(ResKind::ImageTable, vsharp(TABLE, 64).into_iter().map(Prov::Const).collect());
         table.table = Some(0);
         let mut plan = Plan { resources: vec![table], ..Plan::default() };
@@ -1501,7 +1509,7 @@ mod seam_consumer {
         let regs = Regs::unwritten();
         for (written, expected) in [
             (false, Known(image_spec(&crate::gpu::desc::Tsharp::decode(&words)).unwrap())),
-            (true, Missing(refusal::UNRUN_WRITER_READ)),
+            (true, Device(vec![partial, later.map(|word| Ok(Src::Known(word)))])),
         ] {
             if written {
                 t.unrun.note(GuestRange { base: TABLE, len: 4 });

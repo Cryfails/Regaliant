@@ -3930,7 +3930,7 @@ pub fn desc_resolve_pictures() -> Vec<u32> {
 
 /// WhatIf's command-time descriptor snapshot. It uses the native chain
 /// evaluator with the supplied proved run table, and writes only private
-/// raw words and a status marker. It has no binding-key or refusal-ring use.
+/// raw words and one status per word. It has no binding-key or refusal-ring use.
 pub fn desc_resolve_probe() -> Vec<u32> {
     build_desc_resolve::<false, true>().expect("descriptor readback kernel")
 }
@@ -4445,19 +4445,21 @@ fn build_desc_resolve<const PICTURES: bool, const PROBE: bool>() -> Rr<Vec<u32>>
             let (lo, hi) = (k.ld_at(job, 8)?, k.ld_at(job, 12)?);
             let dst = k.join(lo, hi)?;
             let zero = k.c(0);
-            k.put32(k.g_fail, zero)?;
+            let ready = k.c(1);
             for i in 0..8u64 {
+                k.put32(k.g_fail, zero)?;
                 let rec = k.at(job, 4 * (u64::from(RESOLVE_WORDS_AT) + i * u64::from(RESOLVE_WORD_DWORDS)))?;
                 let bits = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
                 let bits = k.lo(bits)?;
-                let word = k.at(dst, 4 * (i + 1))?;
+                let failure = k.get32(k.g_fail)?;
+                let ok = k.eq(failure, zero)?;
+                let status = k.b.select(k.u32t, None, ok, ready, failure)?;
+                let marker = k.at(dst, 8 * i)?;
+                k.st(marker, status)?;
+                let word = k.at(dst, 8 * i + 4)?;
                 k.st(word, bits)?;
             }
-            let failure = k.get32(k.g_fail)?;
-            let ok = k.eq(failure, zero)?;
-            let ready = k.c(1);
-            let status = k.b.select(k.u32t, None, ok, ready, failure)?;
-            k.st(dst, status)
+            Ok(())
         })?;
         k.b.ret()?;
         k.b.end_function()?;

@@ -482,10 +482,10 @@ pub(in crate::gpu::native_frame) fn dispatch(
         if let Err(reason) = extent {
             super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
             let mut prefix = Vec::new();
-            let _ = rdna::visit_native_program(&words, |inst| {
-                visit_inst(scope, at, &inst, None);
-                prefix.push(inst);
-            });
+            let _ = super::wiftrans_rdna::visit_captured_prefix(scope, at, COMPUTE, &words, true, |inst| prefix.push(inst));
+            for inst in &prefix {
+                visit_inst(scope, at, inst, None);
+            }
             super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, &words, &prefix, None, EmissionInputs {
                 stage: Stage::Compute, plan: None, spec: None, wave64: Some(wave64), local: None,
                 pops_memory_model: offer_modes::current().pops_memory_model, prefix_only: true, spec_assumption: None,
@@ -497,7 +497,8 @@ pub(in crate::gpu::native_frame) fn dispatch(
             return Err("probe_program_hash_differs");
         }
         super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
-        let code = rdna::decode_native_program(&words).map_err(|_| "probe_program_undecodable")?;
+        let code = super::wiftrans_rdna::decode_captured_program(scope, at, COMPUTE, &words, true)
+            .map_err(|_| "probe_program_undecodable")?;
         Ok((words, code))
     });
     let (words, code) = match code {

@@ -52,11 +52,9 @@ fn flat_class(seg: u16) -> Option<(&'static str, ExpectedOutcome<'static>)> {
 pub(super) fn validate_registry(entries: &[registry::Entry<'_>]) {
     use ExpectedOutcome::{Fail, Pass};
     use rdna::translate::{TestsDeclare, emission_seal::domain};
+    let base = entries.iter().filter(|entry| entry.proof != super::super::translator_inputs::TEST);
     let mut predicates = BTreeSet::new();
-    for binding in entries
-        .iter()
-        .filter(|entry| entry.binding.predicate.starts_with("emit."))
-    {
+    for binding in base.clone().filter(|entry| entry.binding.predicate.starts_with("emit.")) {
         let predicate = binding.binding.predicate;
         if !predicates.insert(predicate) {
             continue;
@@ -132,8 +130,7 @@ pub(super) fn validate_registry(entries: &[registry::Entry<'_>]) {
                 [("premise", Pass), ("premise", Fail)].into_iter().collect()
             }
         };
-        let registered: BTreeSet<_> = entries
-            .iter()
+        let registered: BTreeSet<_> = base.clone()
             .filter(|entry| entry.binding.predicate == predicate)
             .map(|entry| (entry.class, entry.binding.outcome))
             .collect();
@@ -339,7 +336,8 @@ fn proved(predicate: &str) -> bool {
     let structured = ordered(
         TRANSLATOR,
         &[
-            "match emission.prepare_pops(code, spec)",
+            "let prepared = emission.prepare_pops(code, spec)",
+            "|evaluation| emission_seal::pops_preparation(evaluation, prepared)",
             "let lowered = pops_region.map(|r| r.body(code))",
             "let code = lowered.as_deref().unwrap_or(code)",
         ],

@@ -15,6 +15,7 @@ use super::{Output, R, SgFrame, Spec, lodfeed};
 pub mod domain;
 
 /// A native consumer has reached this operand during the translation.
+#[derive(Clone, Copy)]
 pub enum TranslationDecision {
     AdmitLodTable(usize),
     LodTableOffset { instruction_pc: u32, load_pc: u32 },
@@ -22,13 +23,20 @@ pub enum TranslationDecision {
     Pops { row: &'static str, operand: u64, class: &'static str },
 }
 
-struct Trace<'a, F, V> {
+struct Trace<'a, F, Related, V> {
     batch: &'a mut WitnessBatch,
     input: F,
+    related: Related,
+    capture_pops: bool,
     visit: V,
 }
 
-impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for Trace<'_, F, V> {
+impl<F, Related, V> EmissionHook for Trace<'_, F, Related, V>
+where
+    F: FnMut(TranslationDecision) -> Option<Input>,
+    Related: FnMut(&Input) -> Vec<Input>,
+    V: FnMut(Visit),
+{
     type Seal = On;
     const ACTIVE: bool = false;
     const LOWERING: bool = true;
@@ -43,33 +51,33 @@ impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for T
         operand: u64,
         decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
     ) -> T {
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            (self.input)(TranslationDecision::Emission { row, operand, class: None })
-        });
-        let result = decide(&mut evaluation);
-        adopt(&mut evaluation, result)
+        let input = (self.input)(TranslationDecision::Emission { row, operand, class: None });
+        evaluate_input(self.batch, input, &mut self.related, decide)
     }
 
     fn evaluate_case<T>(&mut self, row: &'static str, operand: u64, class: impl FnOnce() -> &'static str,
         decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
     ) -> T {
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            (self.input)(TranslationDecision::Emission { row, operand, class: Some(class()) })
-        });
-        let result = decide(&mut evaluation);
-        adopt(&mut evaluation, result)
+        let input = (self.input)(TranslationDecision::Emission { row, operand, class: Some(class()) });
+        evaluate_input(self.batch, input, &mut self.related, decide)
     }
 
     fn lod_table_admission(&mut self, resource: &Resource, index: usize) -> bool {
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            (self.input)(TranslationDecision::AdmitLodTable(index))
-        });
-        lodfeed::table_admission_evaluated(&mut evaluation, resource)
+        if let Some(input) = (self.input)(TranslationDecision::AdmitLodTable(index)) {
+            let mut evaluation = Evaluation::<On>::begin(self.batch, || input);
+            lodfeed::table_admission_evaluated(&mut evaluation, resource)
+        } else {
+            lodfeed::table_admission_evaluated(&mut Evaluation::off(), resource)
+        }
     }
 
     fn prepare_pops(&mut self, code: &[Inst], spec: &Spec) -> R<Option<super::pops::Region>> {
+        if !self.capture_pops {
+            return super::pops::prepare(code, spec);
+        }
         super::pops::prepare_traced(code, spec, self.batch, |site, operand, class| {
             (self.input)(TranslationDecision::Pops { row: site.id, operand, class })
+                .expect("ordered pixel capture requested without an operand provider")
         })
     }
 
@@ -79,33 +87,85 @@ impl<F: FnMut(TranslationDecision) -> Input, V: FnMut(Visit)> EmissionHook for T
         instruction_pc: u32,
         load_pc: u32,
     ) -> R<Word> {
-        let mut evaluation = Evaluation::<On>::begin(self.batch, || {
-            (self.input)(TranslationDecision::LodTableOffset {
-                instruction_pc,
-                load_pc,
-            })
-        });
-        lodfeed::table_offset_evaluated(&mut evaluation, offsets, instruction_pc, load_pc)
+        let decision = TranslationDecision::LodTableOffset { instruction_pc, load_pc };
+        if let Some(input) = (self.input)(decision) {
+            let mut evaluation = Evaluation::<On>::begin(self.batch, || input);
+            lodfeed::table_offset_evaluated(&mut evaluation, offsets, instruction_pc, load_pc)
+        } else {
+            lodfeed::table_offset_evaluated(&mut Evaluation::off(), offsets, instruction_pc, load_pc)
+        }
     }
 
     fn mark_ordered<const REPLAY: bool>(
         &mut self,
         module: &mut rspirv::dr::Module,
-        _: &mut Observer<REPLAY, impl FnMut(Visit)>,
+        observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
     ) -> R<()> {
+        if !self.capture_pops {
+            return super::pops::mark_ordered_accesses(module, observer);
+        }
         super::pops::mark_ordered_traced(module, self.batch, |site, operand, class| {
-            (self.input)(TranslationDecision::Pops {
-                row: site.id,
-                operand,
-                class,
-            })
+            (self.input)(TranslationDecision::Pops { row: site.id, operand, class })
+                .expect("ordered pixel capture requested without an operand provider")
         })
+    }
+}
+
+pub(super) fn evaluate_input<T>(
+    batch: &mut WitnessBatch, input: Option<Input>, related: impl FnOnce(&Input) -> Vec<Input>,
+    decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
+) -> T {
+    let mut evaluation = if let Some(input) = input {
+        let related = related(&input);
+        Evaluation::begin(batch, || input).with_related_inputs(related)
+    } else {
+        Evaluation::begin_routed(batch, Vec::new())
+    };
+    let result = decide(&mut evaluation);
+    adopt(&mut evaluation, result)
+}
+
+pub(crate) fn input_trace<'a>(
+    batch: &'a mut WitnessBatch, mut input: impl FnMut(&'static str, u64) -> Option<Input> + 'a,
+) -> impl EmissionHook<Seal = On> + 'a {
+    Trace {
+        batch,
+        input: move |decision| match decision {
+            TranslationDecision::Emission { row, operand, .. } => input(row, operand),
+            _ => unreachable!("input trace only evaluates input predicates"),
+        },
+        related: |_: &Input| Vec::new(),
+        capture_pops: false,
+        visit: |_: Visit| {},
     }
 }
 
 #[inline(always)]
 fn adopt<P: EvaluationPolicy, T>(evaluation: &mut Evaluation<'_, P>, result: T) -> T {
     crate::consume_decision!(P, evaluation, "emit.consume", result)
+}
+
+#[inline(always)]
+pub(super) fn translation_result<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, translate: impl FnOnce() -> R<Output>,
+) -> R<Output> {
+    match translate() {
+        Ok(shader) => crate::decide!(P, evaluation, "translation.input.result.pass", Ok(shader)),
+        Err(why) => crate::decide!(P, evaluation, "translation.input.result.fail", Err(why)),
+    }
+}
+
+pub(super) fn evaluate_translation(
+    batch: &mut WitnessBatch, input: Option<Input>,
+    translate: impl FnOnce(&mut WitnessBatch) -> R<Output>,
+) -> R<Output> {
+    let Some(input) = input else { return translate(batch) };
+    let mut summary = batch.take_scratch();
+    let result = evaluate_input(&mut summary, Some(input), |_| Vec::new(), |evaluation| {
+        translation_result(evaluation, || translate(batch))
+    });
+    batch.return_scratch(summary);
+    result
 }
 
 /// Lower with the normal native policy and collect the reached return arms in
@@ -121,15 +181,7 @@ pub fn translate(
     input: impl FnMut(TranslationDecision) -> Input,
 ) -> R<Output> {
     translate_observed::<false>(
-        code,
-        plan,
-        spec,
-        frame,
-        subgroup_lanes,
-        pops_memory_model,
-        batch,
-        input,
-        |_| {},
+        code, plan, spec, frame, subgroup_lanes, pops_memory_model, batch, input, |_| {},
     )
 }
 
@@ -141,25 +193,122 @@ pub fn translate_observed<const REPLAY: bool>(
     subgroup_lanes: u32,
     pops_memory_model: bool,
     batch: &mut WitnessBatch,
-    input: impl FnMut(TranslationDecision) -> Input,
+    mut input: impl FnMut(TranslationDecision) -> Input,
+    visit: impl FnMut(Visit),
+) -> R<Output> {
+    translate_inputs::<REPLAY>(
+        code, plan, spec, frame, subgroup_lanes, pops_memory_model, batch,
+        true, |decision| Some(input(decision)), |_| Vec::new(), visit,
+    )
+}
+
+/// Select which input predicates the operand provider can certify. Related rows
+/// must describe the same native decision and are bound before it executes.
+pub fn translate_inputs<const REPLAY: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    pops_memory_model: bool, batch: &mut WitnessBatch, capture_pops: bool,
+    mut input: impl FnMut(TranslationDecision) -> Option<Input>,
+    related: impl FnMut(&Input) -> Vec<Input>,
     visit: impl FnMut(Visit),
 ) -> R<Output> {
     let visit = std::cell::RefCell::new(visit);
-    super::translate_with_checks(
-        code,
-        plan,
-        spec,
-        frame,
-        subgroup_lanes,
-        true,
-        pops_memory_model,
-        Trace {
-            batch,
-            input,
-            visit: |row| visit.borrow_mut()(row),
-        },
-        &mut Observer::<REPLAY, _>(|row| visit.borrow_mut()(row)),
-    )
+    let summary = input(TranslationDecision::Emission { row: "shader.translation.inputs:-", operand: 0, class: None });
+    evaluate_translation(batch, summary, |batch| super::translate_with_checks(
+            code,
+            plan,
+            spec,
+            frame,
+            subgroup_lanes,
+            true,
+            pops_memory_model,
+            Trace {
+                batch,
+                input,
+                related,
+                capture_pops,
+                visit: |row| visit.borrow_mut()(row),
+            },
+            &mut Observer::<REPLAY, _>(|row| visit.borrow_mut()(row)),
+        ))
+}
+
+#[inline(always)]
+pub(super) fn program_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, code: &[Inst]) -> bool {
+    if !super::preflight::empty_program(code) {
+        crate::decide!(P, evaluation, "translation.input.program_extent.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+pub(super) fn address_mode<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, spec: &Spec) -> bool {
+    if !super::preflight::missing_device_addresses(spec) {
+        crate::decide!(P, evaluation, "translation.input.address_mode.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "translation.input.address_mode.fail", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn global_lds<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, inst: &Inst) -> bool {
+    if !super::preflight::global_lds(inst) {
+        crate::decide!(P, evaluation, "translation.input.global_lds.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "translation.input.global_lds.fail", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn runtime_image_class<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, class: super::NumClass) -> bool {
+    if !super::preflight::runtime_image_without_class(class) {
+        crate::decide!(P, evaluation, "translation.input.runtime_image_class.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "translation.input.runtime_image_class.fail", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn table_class<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, class: super::NumClass, bindless: bool) -> bool {
+    if !super::preflight::table_class_unusable(class, bindless) {
+        crate::decide!(P, evaluation, "translation.input.table_class.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "translation.input.table_class.fail", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn image_specialization<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, kind: crate::analysis::ResKind, spec: &'a Spec, index: usize,
+) -> Option<&'a super::ResSpec> {
+    let specialization = super::preflight::image_spec(spec, index);
+    match (kind, specialization) {
+        (crate::analysis::ResKind::Image | crate::analysis::ResKind::ImageTable, Some(image)) =>
+            crate::decide!(P, evaluation, "translation.input.image_specialization.pass", Some(image)),
+        (crate::analysis::ResKind::Image | crate::analysis::ResKind::ImageTable, None) =>
+            crate::decide!(P, evaluation, "translation.input.image_specialization.fail", None),
+        _ => specialization,
+    }
+}
+
+#[inline(always)]
+pub(super) fn format_plan_result<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, result: Result<super::fmtplan::FormatPlan, &'static str>,
+) -> Result<super::fmtplan::FormatPlan, &'static str> {
+    match result {
+        Ok(plan) => crate::decide!(P, evaluation, "translation.input.format_plan.pass", Ok(plan)),
+        Err(why) => crate::decide!(P, evaluation, "translation.input.format_plan.fail", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(super) fn pops_preparation<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, result: R<Option<super::pops::Region>>,
+) -> R<Option<super::pops::Region>> {
+    match result {
+        Ok(region) => crate::decide!(P, evaluation, "translation.input.pops_preparation.pass", Ok(region)),
+        Err(why) => crate::decide!(P, evaluation, "translation.input.pops_preparation.fail", Err(why)),
+    }
 }
 
 #[inline(always)]
@@ -848,33 +997,81 @@ pub(super) fn append_lane_result<P: EvaluationPolicy>(
 }
 
 #[inline(always)]
-pub(super) fn fixed_inputs<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>,
-    code: &[Inst],
-    spec: &Spec,
-    plan: &Plan,
+pub(super) fn fixed_input_refusal(
+    code: &[Inst], spec: &Spec, plan: &Plan, emission: &mut impl EmissionHook,
 ) -> Option<&'static str> {
-    use super::preflight;
-    let refusal = if preflight::uses_gds(code) {
-        Some("gds")
-    } else if preflight::write_marks(spec, plan) {
-        Some("marks")
-    } else if preflight::debug_binding(spec) {
-        Some("debug")
-    } else if cfg!(feature = "loop-watchdog")
-        && code
-            .iter()
-            .any(|i| i.branch_target().is_some_and(|target| target <= i.pc))
+    if let Some(why) = emission.evaluate("shader.translation.inputs:layout_fixed_unsupported:gds", 0,
+        |evaluation| fixed_input_gds(evaluation, code)) {
+        return Some(why);
+    }
+    if let Some(why) = emission.evaluate("shader.translation.inputs:layout_fixed_unsupported:marks", 0,
+        |evaluation| fixed_input_marks(evaluation, spec, plan)) {
+        return Some(why);
+    }
+    if let Some(why) = emission.evaluate("shader.translation.inputs:layout_fixed_unsupported:debug", 0,
+        |evaluation| fixed_input_debug(evaluation, spec)) {
+        return Some(why);
+    }
+    if cfg!(feature = "loop-watchdog")
+        && code.iter().any(|inst| inst.branch_target().is_some_and(|target| target <= inst.pc))
     {
-        Some("watchdog")
-    } else if preflight::requires_buffer_descriptor(spec, plan) {
-        Some("buffer_descriptor")
-    } else {
-        None
-    };
+        return Some("watchdog");
+    }
+    emission.evaluate("shader.translation.inputs:layout_fixed_unsupported:buffer_descriptor", 0,
+        |evaluation| fixed_input_buffer_descriptor(evaluation, spec, plan))
+}
+
+#[inline(always)]
+pub(super) fn fixed_inputs<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, refusal: Option<&'static str>,
+) -> Option<&'static str> {
     match refusal {
         None => crate::decide!(P, evaluation, "emit.fixed_inputs.pass", None),
         Some(reason) => crate::decide!(P, evaluation, "emit.fixed_inputs.fail", Some(reason)),
+    }
+}
+
+#[inline(always)]
+fn fixed_input_gds<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, code: &[Inst],
+) -> Option<&'static str> {
+    if super::preflight::uses_gds(code) {
+        crate::decide!(P, evaluation, "translation.input.fixed_gds.fail", Some("gds"))
+    } else {
+        crate::decide!(P, evaluation, "translation.input.fixed_gds.pass", None)
+    }
+}
+
+#[inline(always)]
+fn fixed_input_marks<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, spec: &Spec, plan: &Plan,
+) -> Option<&'static str> {
+    if super::preflight::write_marks(spec, plan) {
+        crate::decide!(P, evaluation, "translation.input.fixed_marks.fail", Some("marks"))
+    } else {
+        crate::decide!(P, evaluation, "translation.input.fixed_marks.pass", None)
+    }
+}
+
+#[inline(always)]
+fn fixed_input_debug<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, spec: &Spec,
+) -> Option<&'static str> {
+    if super::preflight::debug_binding(spec) {
+        crate::decide!(P, evaluation, "translation.input.fixed_debug.fail", Some("debug"))
+    } else {
+        crate::decide!(P, evaluation, "translation.input.fixed_debug.pass", None)
+    }
+}
+
+#[inline(always)]
+fn fixed_input_buffer_descriptor<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, spec: &Spec, plan: &Plan,
+) -> Option<&'static str> {
+    if super::preflight::requires_buffer_descriptor(spec, plan) {
+        crate::decide!(P, evaluation, "translation.input.fixed_buffer_descriptor.fail", Some("buffer_descriptor"))
+    } else {
+        crate::decide!(P, evaluation, "translation.input.fixed_buffer_descriptor.pass", None)
     }
 }
 

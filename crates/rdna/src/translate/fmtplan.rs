@@ -24,6 +24,8 @@
 //! format's class and refuses a mismatch by name. Everything here is a function of the code and the plan, so the translator and the
 //! runtime agree without a spec word that depends on a descriptor.
 
+use crate::seal::{Evaluation, EvaluationPolicy};
+use super::{EmissionHook, what_if::emit_checks::NoEmissionVisits};
 use super::export_class::{self, Access, ALL, F, IX_INSTANCE, IX_VERTEX, S, U};
 use super::NumClass;
 use crate::analysis::{Plan, ResKind};
@@ -413,12 +415,18 @@ fn attribute_like(a: &Access) -> bool {
 ///
 /// Cost: compile time (one data flow over the program, `export_class::fetch_accesses`), once per program.
 pub fn format_plan(code: &[Inst], plan: &Plan, vertex: bool) -> Result<FormatPlan, &'static str> {
+    format_plan_native(code, plan, vertex, &mut NoEmissionVisits)
+}
+
+pub(super) fn format_plan_native(
+    code: &[Inst], plan: &Plan, vertex: bool, emission: &mut impl EmissionHook,
+) -> Result<FormatPlan, &'static str> {
     if !plan.resources.iter().any(|r| r.kind == ResKind::Buffer && r.formatted) {
         return Ok(FormatPlan::default());
     }
     let accesses = export_class::fetch_accesses(code, vertex);
     let formatted: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Buffer && r.formatted).map(|(i, _)| i).collect();
-    decide(&accesses, &formatted, &|pc| plan.inst_res.get(&pc).map(|&(r, _)| r), vertex)
+    decide(&accesses, &formatted, &|pc| plan.inst_res.get(&pc).map(|&(r, _)| r), vertex, emission)
 }
 
 pub(super) fn formatted_flags_bad(access: &Access) -> bool {
@@ -429,16 +437,35 @@ pub(super) fn formatted_d16_bad(access: &Access) -> bool {
     access.d16
 }
 
+#[inline(always)]
+fn formatted_flags<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, access: &Access) -> Result<(), &'static str> {
+    if formatted_flags_bad(access) {
+        crate::decide!(P, evaluation, "format.flags.fail", Err(refusal::LDS_TFE))
+    } else {
+        crate::decide!(P, evaluation, "format.flags.pass", Ok(()))
+    }
+}
+
+#[inline(always)]
+fn formatted_width<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, access: &Access) -> Result<(), &'static str> {
+    if formatted_d16_bad(access) {
+        crate::decide!(P, evaluation, "format.width.fail", Err(refusal::D16))
+    } else {
+        crate::decide!(P, evaluation, "format.width.pass", Ok(()))
+    }
+}
+
 /// The form of each formatted resource from its accesses (`res_of`: the resource an instruction at a pc reads).
-fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Option<usize>, vertex: bool) -> Result<FormatPlan, &'static str> {
+fn decide(
+    accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Option<usize>,
+    vertex: bool, emission: &mut impl EmissionHook,
+) -> Result<FormatPlan, &'static str> {
     let mut out = FormatPlan::default();
     for a in accesses {
-        if formatted_flags_bad(a) {
-            return Err(refusal::LDS_TFE);
-        }
-        if formatted_d16_bad(a) {
-            return Err(refusal::D16);
-        }
+        emission.evaluate("site.d554ee53d352.1", u64::from(a.pc),
+            |evaluation| formatted_flags(evaluation, a))?;
+        emission.evaluate("site.8ed4ffe3f79b.1", u64::from(a.pc),
+            |evaluation| formatted_width(evaluation, a))?;
     }
     for &i in formatted {
         let mine: Vec<&Access> = accesses.iter().filter(|a| res_of(a.pc) == Some(i)).collect();
@@ -509,7 +536,7 @@ mod tests {
 
     fn plan_of(accesses: &[Access], vertex: bool) -> Result<FormatPlan, &'static str> {
         // Every access reads resource `srsrc / 4`.
-        decide(accesses, &[0, 1, 2], &|pc| accesses.iter().find(|a| a.pc == pc).map(|a| usize::from(a.srsrc / 4)), vertex)
+        decide(accesses, &[0, 1, 2], &|pc| accesses.iter().find(|a| a.pc == pc).map(|a| usize::from(a.srsrc / 4)), vertex, &mut NoEmissionVisits)
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub(crate) mod pops_checks;
 #[cfg(test)]
 pub(crate) mod emission_checks;
 #[cfg(test)]
+pub(crate) mod translator_inputs;
+#[cfg(test)]
 pub(crate) mod witness_audit;
 mod transfer;
 #[cfg(not(test))]

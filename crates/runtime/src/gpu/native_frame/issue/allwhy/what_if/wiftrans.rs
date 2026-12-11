@@ -267,6 +267,12 @@ pub(crate) fn record(
     value: Option<u64>,
     reason: &'static str,
 ) {
+    if matches!(check, Check::TranslationInputs | Check::Instruction)
+        && !matches!(outcome, Outcome::Unresolved(_) | Outcome::NotApplicable(_))
+        && scope.translation_shadows.record_named_input(check.metadata().0, reason)
+    {
+        return;
+    }
     scope.named(
         at,
         Rule::WifTrans(check),

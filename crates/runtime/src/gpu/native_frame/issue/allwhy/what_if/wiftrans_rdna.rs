@@ -184,6 +184,28 @@ pub(crate) fn program_words(scope: &mut Scope, at: At, part: u8, words: &[u32]) 
     }
 }
 
+pub(crate) fn decode_captured_program(
+    scope: &mut Scope, at: At, part: u8, words: &[u32], exact: bool,
+) -> Result<Vec<rdna::Inst>, rdna::DecodeError> {
+    if exact && scope.shader_checks.seal_run().is_some() {
+        let source = scope.translation_seal.operands(at.cmd(), part, 0, "selected native program extent");
+        rdna::decode_native_program_sealed(words, &mut scope.sealed, |check, operand| source.check(check, operand))
+    } else {
+        rdna::decode_native_program(words)
+    }
+}
+
+pub(crate) fn visit_captured_prefix(
+    scope: &mut Scope, at: At, part: u8, words: &[u32], exact: bool, visit: impl FnMut(rdna::Inst),
+) -> Result<(), rdna::DecodeError> {
+    if exact && scope.shader_checks.seal_run().is_some() {
+        let source = scope.translation_seal.operands(at.cmd(), part, 0, "selected bounded native prefix");
+        rdna::visit_native_program_sealed(words, visit, &mut scope.sealed, |check, operand| source.check(check, operand))
+    } else {
+        rdna::visit_native_program(words, visit)
+    }
+}
+
 pub(crate) fn compute_emission(
     scope: &mut Scope,
     at: At,
@@ -1100,20 +1122,14 @@ mod tests {
         let mut text = String::new();
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut text, &mut Summary::default());
-        assert_eq!(text.matches("check=site.9e36f12e0ee0.1 ").count(), 4);
-        assert_eq!(text.matches("check=site.7c0715457389.1 ").count(), 2);
-        assert!(
-            text.contains("mode=EXACT outcome=FAIL reason=vs_out_device:shaderOutputLayer"),
-            "{text}"
-        );
-        assert!(
-            text.contains("mode=OVER-VALUES outcome=FAILS-FOR-ALL domain=\"PA_CL_VS_OUT_CNTL"),
-            "{text}"
-        );
-        assert!(
-            text.contains("rule=site.7c0715457389.1 stand_in=V source="),
-            "{text}"
-        );
+        // Sealed sites (the first-word decoder site and the layer offer site) are witnessed by the seal
+        // audit's translator fixtures; their old visitor credits are deleted, so the report keeps no row for them.
+        assert_eq!(text.matches("check=site.9e36f12e0ee0.1 ").count(), 0, "{text}");
+        assert_eq!(text.matches("check=site.7c0715457389.1 ").count(), 0, "{text}");
+        assert!(text.contains("shader_survey=site.9e36f12e0ee0.1 "), "{text}");
+        assert!(text.contains("shader_survey=site.7c0715457389.1 "), "{text}");
+        // A sealed offer row the layout does not name stays reported as not applicable (only decided verdicts are dropped).
+        assert_eq!(text.matches("check=site.906e5da653c8.1 ").count(), 1, "{text}");
         assert!(text.contains("visited_unregistered=0"), "{text}");
     }
 

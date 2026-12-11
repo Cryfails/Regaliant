@@ -231,9 +231,10 @@ impl Modes {
         visit: impl FnMut(rdna::translate::what_if::Visit),
     ) -> Result<rdna::translate::Output, String> {
         let flags = stage_flags(spec.stage);
-        rdna::translate::translate_lowering_sealed::<REPLAY>(
+        rdna::translate::translate_lowering_inputs_sealed::<REPLAY>(
             code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model, batch,
             |check, pc| source.check(check, pc.map_or(u64::from(u32::MAX) + 1, u64::from)),
+            crate::seal_audit::translation_replay::related_input,
             |pc| source.wave(pc), visit,
         )
     }

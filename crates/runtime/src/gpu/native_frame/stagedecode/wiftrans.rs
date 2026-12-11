@@ -23,6 +23,32 @@ use crate::gpu::native_frame::{
 };
 
 #[allow(clippy::too_many_arguments)]
+fn captured_vertex_output<C: Census>(
+    scope: &mut Scope, at: At, part: u8, stages: &NativeStages<C>, regs: &Regs, insts: &[rdna::Inst], spec: &mut Spec,
+) -> Option<Result<Option<u32>, Refuse>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    scope.shader_checks.seal_run()?;
+    let mut identity = DefaultHasher::new();
+    stages.device.vs_out.hash(&mut identity);
+    let source = scope.translation_seal.operands(at.cmd(), part, identity.finish(), "selected native vertex output offer");
+    let mut position = scope.sealed.take_scratch();
+    let result = outcome_seal::replay_one(scope, at, outcome_seal::VERTEX_OUTPUT_E[0], |evaluation| {
+        stages.finish_vertex_output(regs, insts, spec, evaluation, |insts, word, device| {
+            vs_out_spec_with(insts, word, |layout| {
+                {
+                    let input = source.check("site.301fe9b4930c.1", u64::from(word))
+                        .expect("position layout registered with the translation audit");
+                    let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::begin(&mut position, || input);
+                    layout.check_evaluated(&mut evaluation)?;
+                }
+                layout.check_offer_sealed(&device.vs_out, 2, &mut position, |check, operand| source.check(check, operand))
+            })
+        })
+    });
+    scope.sealed.return_scratch(position);
+    result
+}
+
 fn record_site(
     scope: &mut Scope,
     at: At,
@@ -2570,7 +2596,9 @@ impl Visit<'_, '_> {
             if let Some(code) = cached {
                 Ok(code.clone())
             } else {
-                NativeStages::<C>::decode_words(words, hash)
+                NativeStages::<C>::decode_words_with(words, hash, |words| {
+                    wiftrans_rdna::decode_captured_program(self.scope, self.at, stage.part, words, !tainted)
+                })
             }
         });
         let code = code.map_err(failed);
@@ -2669,12 +2697,13 @@ impl Visit<'_, '_> {
                 );
                 if let Some(Ok(words)) = raw {
                     wiftrans_rdna::program_words(self.scope, self.at, stage.part, &words);
-                    let mut end = 0;
                     let mut prefix = Vec::new();
-                    let result = rdna::visit_native_program(&words, |inst| {
-                        end = inst.pc + 4 * u32::from(inst.len);
-                        prefix.push(inst);
-                        translate::preflight::instruction(&inst, None, |guard| {
+                    let result = wiftrans_rdna::visit_captured_prefix(
+                        self.scope, self.at, stage.part, &words, !tainted, |inst| prefix.push(inst),
+                    );
+                    let end = prefix.last().map_or(0, |inst| inst.pc + 4 * u32::from(inst.len));
+                    for inst in &prefix {
+                        translate::preflight::instruction(inst, None, |guard| {
                             wiftrans_rdna::preflight(self.scope, self.at, stage.part, guard, false);
                             self.check(
                                 stage,
@@ -2687,7 +2716,7 @@ impl Visit<'_, '_> {
                                 guard.name,
                             );
                         });
-                    });
+                    }
                     let kind = if stage.part == VERTEX.part { StageKind::Vertex } else { StageKind::Fragment };
                     wiftrans_rdna::graphics_emission(self.scope, self.at, stage.part, &words, &prefix, None, translate::what_if::EmissionInputs {
                         stage: kind,
@@ -3188,12 +3217,10 @@ impl Visit<'_, '_> {
                 |field| replay_field(&mut scope.borrow_mut(), self.at, field, false),
                 |spec| {
                     let output = if inputs.proven_addr(PA_CL_VS_OUT_CNTL) && stand_in.is_none() {
-                        outcome_seal::replay_one(&mut scope.borrow_mut(), self.at, outcome_seal::VERTEX_OUTPUT_E[0],
-                            |evaluation| stages.finish_vertex_output(inputs, &code.insts, spec, evaluation),
-                        )
+                        captured_vertex_output(&mut scope.borrow_mut(), self.at, stage.part, stages, inputs, &code.insts, spec)
                     } else {
                         None
-                    }.unwrap_or_else(|| stages.finish_vertex_output(inputs, &code.insts, spec, &mut rdna::seal::Evaluation::off()));
+                    }.unwrap_or_else(|| stages.finish_vertex_output(inputs, &code.insts, spec, &mut rdna::seal::Evaluation::off(), vs_out_spec));
                     let mut scope = scope.borrow_mut();
                     record_stage(&mut scope, self.at, stage.part, predicate::vertex_output_visit(output.is_ok()),
                         context(inputs, PA_CL_VS_OUT_CNTL).map(u64::from),

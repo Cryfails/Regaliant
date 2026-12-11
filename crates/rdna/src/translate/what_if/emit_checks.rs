@@ -243,21 +243,23 @@ impl<F: FnMut(Visit)> EmissionHook for ReportLowering<F> {
     }
 }
 
-pub(in crate::translate) struct SealedLowering<'a, F, W, V> {
+pub(in crate::translate) struct SealedLowering<'a, F, R, W, V> {
     pub batch: &'a mut WitnessBatch,
     pub provide: F,
+    pub related: R,
     pub wave_inputs: W,
     pub prepared_reads: Option<waveor::PreparedReads>,
     pub visit: V,
 }
 
-impl<F, W, V> EmissionHook for SealedLowering<'_, F, W, V>
+impl<F, Related, W, V> EmissionHook for SealedLowering<'_, F, Related, W, V>
 where
     F: FnMut(&'static str, Option<u32>) -> Option<Input>,
+    Related: FnMut(&Input) -> Vec<Input>,
     W: FnMut(u32) -> Vec<(&'static str, Input)>,
     V: FnMut(Visit),
 {
-    type Seal = Off;
+    type Seal = On;
     const ACTIVE: bool = false;
     const LOWERING: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
     const SEALED_DECISIONS: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
@@ -280,6 +282,14 @@ where
             let mut evaluation = Evaluation::begin_routed(self.batch, inputs);
             prepared.read(pc, &mut evaluation)
         }
+    }
+
+    fn evaluate<T>(
+        &mut self, check: &'static str, operand: u64,
+        decide: impl FnOnce(&mut Evaluation<'_, On>) -> T,
+    ) -> T {
+        let input = (self.provide)(check, u32::try_from(operand).ok());
+        translate::emission_seal::evaluate_input(self.batch, input, &mut self.related, decide)
     }
 
     fn seal_input(&mut self, check: &'static str, pc: Option<u32>) -> Option<Evaluation<'_, On>> {
@@ -993,8 +1003,9 @@ pub(in crate::translate) fn fixed_inputs(
     plan: &Plan,
     hook: &mut impl EmissionHook,
 ) -> Option<&'static str> {
+    let refusal = translate::emission_seal::fixed_input_refusal(code, spec, plan, hook);
     FIXED_INPUTS.native_option(0, hook, true, |evaluation| {
-        translate::emission_seal::fixed_inputs(evaluation, code, spec, plan)
+        translate::emission_seal::fixed_inputs(evaluation, refusal)
     })
 }
 

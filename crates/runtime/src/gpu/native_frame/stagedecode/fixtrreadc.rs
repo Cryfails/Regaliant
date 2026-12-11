@@ -323,7 +323,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
                 regs.set(space, index, word);
                 let mut spec = stages.common_spec(StageKind::Vertex);
                 let result = scenario(&mut batch, Run::Fixture, at, key, provenance.clone(),
-                    |evaluation| stages.finish_vertex_output(&regs, &code, &mut spec, evaluation));
+                    |evaluation| stages.finish_vertex_output(&regs, &code, &mut spec, evaluation, vs_out_spec));
                 assert_eq!(result, vs_out_spec(&code, word, &stages.device));
                 assert!(spec.clip_planes);
                 if let Ok(layout) = result {

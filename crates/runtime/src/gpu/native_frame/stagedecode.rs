@@ -1296,12 +1296,21 @@ fn native_pixel_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &
 /// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
 /// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
 pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    use rdna::translate::posexport::{Layout, spec_word};
-    spec_word(insts, word).map(|word| {
-        let layout = Layout::of(word);
+    vs_out_spec_with(insts, word, |layout| {
         layout.check()?;
         // The two base Z planes already consume clip-distance budget.
-        layout.check_offer(&device.vs_out, 2)?;
+        layout.check_offer(&device.vs_out, 2)
+    })
+}
+
+#[inline]
+fn vs_out_spec_with(
+    insts: &[rdna::Inst], word: u32,
+    check: impl FnOnce(rdna::translate::posexport::Layout) -> Result<(), &'static str>,
+) -> Result<Option<u32>, Refuse> {
+    use rdna::translate::posexport::{Layout, spec_word};
+    spec_word(insts, word).map(|word| {
+        check(Layout::of(word))?;
         Ok(word)
     }).transpose().map_err(failed)
 }
@@ -2501,7 +2510,14 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
-        let insts = rdna::decode_native_program(&words).map_err(|error| error.native_refusal().unwrap_or(cs_refusal::PGM_UNDECODABLE))?;
+        Self::decode_words_with(words, hash, rdna::decode_native_program)
+    }
+
+    #[inline]
+    fn decode_words_with(
+        words: Vec<u32>, hash: u64, decode: impl FnOnce(&[u32]) -> Result<Vec<rdna::Inst>, rdna::DecodeError>,
+    ) -> Result<Arc<Code>, &'static str> {
+        let insts = decode(&words).map_err(|error| error.native_refusal().unwrap_or(cs_refusal::PGM_UNDECODABLE))?;
         let writes_memory = translate::writes_memory(&insts);
         let mrtz_alpha = translate::mrtz_alpha(&insts);
         Ok(Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha }))
@@ -2955,7 +2971,7 @@ impl<C: Census> NativeStages<C> {
 
     fn finish_stage_spec_observed_with<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str), watch: impl Watch) -> Result<(), Refuse> {
         self.finish_stage_spec_with::<OBSERVE>(code, planned, spec, field_seal::native_field,
-            |spec| self.finish_vertex_output(regs, &code.insts, spec, &mut rdna::seal::Evaluation::off()),
+            |spec| self.finish_vertex_output(regs, &code.insts, spec, &mut rdna::seal::Evaluation::off(), vs_out_spec),
             |resources, images, compared| outcome_seal::adopt_image_form_with(
                 &mut rdna::seal::Evaluation::off(), resources, images, compared, watch,
             ), visit)
@@ -2964,8 +2980,9 @@ impl<C: Census> NativeStages<C> {
     #[inline(always)]
     fn check_vertex_output<P: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, insts: &[rdna::Inst], evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        position: impl FnOnce(&[rdna::Inst], u32, &DeviceFacts) -> Result<Option<u32>, Refuse>,
     ) -> Result<Option<u32>, Refuse> {
-        match vs_out_spec(insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
+        match position(insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
             Ok(word) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.accepted", Ok(word)),
             Err(reason) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.refused", Err(reason)),
         }
@@ -2974,9 +2991,10 @@ impl<C: Census> NativeStages<C> {
     #[inline(always)]
     fn finish_vertex_output<P: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, insts: &[rdna::Inst], spec: &mut Spec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        position: impl FnOnce(&[rdna::Inst], u32, &DeviceFacts) -> Result<Option<u32>, Refuse>,
     ) -> Result<Option<u32>, Refuse> {
         spec.clip_planes = true;
-        let result = self.check_vertex_output(regs, insts, evaluation);
+        let result = self.check_vertex_output(regs, insts, evaluation, position);
         if let Ok(word) = result {
             spec.vs_out = word;
         }

@@ -43,6 +43,7 @@
 //!
 //! The module carries what it asked for in an `OpModuleProcessed` word (`MARKER`) so the device-facing step can read it without the Spec.
 
+use crate::seal::{Evaluation, EvaluationPolicy};
 use super::EmissionHook;
 use super::{e, Stage, R, T};
 use rspirv::spirv::{self, Capability, ExecutionMode, Word};
@@ -221,19 +222,36 @@ impl HwReg {
     }
 }
 
-/// What `s_getreg_b32` of MODE returns: the field's bits of the program's static MODE register, at bit 0 (`D.u32 = hardware_reg[id][offset+size-1:offset]`).
+/// The register bits read by S_GETREG_B32 of MODE, at bit 0.
 pub fn getreg_mode(fm: FloatMode, simm16: u16) -> Result<u32, &'static str> {
-    let hw = HwReg::decode(simm16);
-    let mask = hw.mask().ok_or(refusal::HWREG_PAST_BIT_31)?;
-    Ok((fm.mode_register() & mask) >> hw.offset)
+    getreg_mode_evaluated(&mut Evaluation::off(), fm, simm16)
 }
 
-/// Whether an `s_setreg` of MODE that writes the low `size` bits of `value` at `offset` leaves MODE as it is (then it is no change); an error where
-/// the field runs past bit 31.
-pub fn setreg_mode_is_no_change(fm: FloatMode, simm16: u16, value: u32) -> Result<bool, &'static str> {
+#[inline(always)]
+fn getreg_mode_evaluated<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, fm: FloatMode, simm16: u16,
+) -> Result<u32, &'static str> {
     let hw = HwReg::decode(simm16);
-    let mask = hw.mask().ok_or(refusal::HWREG_PAST_BIT_31)?;
-    Ok((value << hw.offset) & mask == fm.mode_register() & mask)
+    match hw.mask() {
+        Some(mask) => crate::decide!(P, evaluation, "float.get_field.pass", Ok((fm.mode_register() & mask) >> hw.offset)),
+        None => Err(refusal::HWREG_PAST_BIT_31),
+    }
+}
+
+/// Whether a static write to MODE leaves the bits of the addressed field unchanged.
+pub fn setreg_mode_is_no_change(fm: FloatMode, simm16: u16, value: u32) -> Result<bool, &'static str> {
+    setreg_mode_evaluated(&mut Evaluation::off(), fm, simm16, value)
+}
+
+#[inline(always)]
+fn setreg_mode_evaluated<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, fm: FloatMode, simm16: u16, value: u32,
+) -> Result<bool, &'static str> {
+    let hw = HwReg::decode(simm16);
+    match hw.mask() {
+        Some(mask) => crate::decide!(P, evaluation, "float.set_field.pass", Ok((value << hw.offset) & mask == fm.mode_register() & mask)),
+        None => Err(refusal::HWREG_PAST_BIT_31),
+    }
 }
 
 /// The translation's float-mode state: the f16 types, once made, and whether the module uses them.
@@ -334,8 +352,20 @@ pub(crate) fn f16_result_clamp<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R
 /// equals the launch value is a no-op, any other is `mode_changed_in_program`. (`s_setreg` and `s_getreg` of MODE: `mode_setreg`, `mode_getreg`.)
 pub(crate) fn mode_sop<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, name: &str, simm16: u16) {
     let Some(fm) = tr.spec.float_mode else { return };
-    if sop_mode_matches(fm, name, simm16) == Some(false) {
+    if !tr.emission.evaluate("site.be0134524897.1", u64::from(pc),
+        |evaluation| sop_no_change(evaluation, fm, name, simm16)) {
         tr.warn(format!("{pc:#x}: {}: {name} {simm16:#x}", refusal::MODE_CHANGED));
+    }
+}
+
+#[inline(always)]
+fn sop_no_change<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, fm: FloatMode, name: &str, simm16: u16,
+) -> bool {
+    if sop_mode_matches(fm, name, simm16) == Some(false) {
+        crate::decide!(P, evaluation, "float.sop_mode.fail", false)
+    } else {
+        crate::decide!(P, evaluation, "float.sop_mode.pass", true)
     }
 }
 
@@ -357,7 +387,15 @@ pub(crate) fn mode_setreg<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, name: &st
     if !is_mode_register(simm16) {
         return;
     }
-    match setreg_verdict(fm, name, simm16, lit) {
+    let verdict = match (name, lit) {
+        ("s_setreg_imm32_b32", Some(value)) => tr.emission.evaluate("site.59e493d3c599.1", u64::from(pc),
+            |evaluation| setreg_mode_evaluated(evaluation, fm, simm16, value))
+            .map(|same| (!same).then_some(refusal::MODE_CHANGED)),
+        _ => tr.emission.evaluate("site.7c46683b6c23.1", u64::from(pc),
+            |evaluation| dynamic_set_field(evaluation, simm16)),
+    };
+    match tr.emission.evaluate("site.b13581babd3f.1", u64::from(pc),
+        |evaluation| setreg_warning(evaluation, verdict)) {
         Ok(None) => {}
         Ok(Some(name_of)) | Err(name_of) => tr.warn(format!("{pc:#x}: {name_of}: {name} {simm16:#x}")),
     }
@@ -366,7 +404,28 @@ pub(crate) fn mode_setreg<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, name: &st
 pub(super) fn setreg_verdict(fm: FloatMode, name: &str, simm16: u16, lit: Option<u32>) -> Result<Option<&'static str>, &'static str> {
     match (name, lit) {
         ("s_setreg_imm32_b32", Some(v)) => setreg_mode_is_no_change(fm, simm16, v).map(|same| (!same).then_some(refusal::MODE_CHANGED)),
-        _ => HwReg::decode(simm16).mask().map(|_| Some(refusal::MODE_CHANGED)).ok_or(refusal::HWREG_PAST_BIT_31),
+        _ => dynamic_set_field(&mut Evaluation::off(), simm16),
+    }
+}
+
+#[inline(always)]
+fn dynamic_set_field<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, simm16: u16,
+) -> Result<Option<&'static str>, &'static str> {
+    match HwReg::decode(simm16).mask() {
+        Some(_) => crate::decide!(P, evaluation, "float.dynamic_field.pass", Ok(Some(refusal::MODE_CHANGED))),
+        None => Err(refusal::HWREG_PAST_BIT_31),
+    }
+}
+
+#[inline(always)]
+fn setreg_warning<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, verdict: Result<Option<&'static str>, &'static str>,
+) -> Result<Option<&'static str>, &'static str> {
+    match verdict {
+        Ok(None) => crate::decide!(P, evaluation, "float.set_warning.pass", Ok(None)),
+        Ok(Some(changed)) => crate::decide!(P, evaluation, "float.set_warning.changed", Ok(Some(changed))),
+        Err(invalid) => Err(invalid),
     }
 }
 
@@ -382,11 +441,23 @@ pub(crate) fn mode_getreg<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, simm16: u
     if !is_mode_register(simm16) {
         return None;
     }
-    let got = getreg_mode(fm, simm16);
-    if let Err(name) = got {
+    let got = tr.emission.evaluate("site.eecd2fc6cd24.1", u64::from(pc),
+        |evaluation| getreg_mode_evaluated(evaluation, fm, simm16));
+    if let Some(name) = tr.emission.evaluate("site.9619b36131ae.1", u64::from(pc),
+        |evaluation| getreg_warning(evaluation, got)) {
         tr.warn(format!("{pc:#x}: {name}: s_getreg_b32 {simm16:#x}"));
     }
     Some(got)
+}
+
+#[inline(always)]
+fn getreg_warning<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, got: Result<u32, &'static str>,
+) -> Option<&'static str> {
+    match got {
+        Ok(_) => crate::decide!(P, evaluation, "float.get_warning.pass", None),
+        Err(name) => Some(name),
+    }
 }
 
 /// The instructions that flush denormals whatever the mode says (RDNA 1 ISA, Table 80 "v_mad_f32: denormals are flushed"; v_rcp_f32 and
@@ -398,11 +469,33 @@ fn always_flushes(name: &str) -> bool {
 /// The refusals the program's mode and code give before any instruction is translated.
 pub(crate) fn check_program<H: EmissionHook>(tr: &mut T<'_, H>, code: &[crate::Inst]) {
     let Some(fm) = tr.spec.float_mode else { return };
-    if let Some(name) = fm.refusal() {
+    if let Some(name) = tr.emission.evaluate("site.536a3704d5af.1", 0,
+        |evaluation| program_mode_refusal(evaluation, fm)) {
         tr.warn(format!("{name}: FLOAT_MODE {:#x}", fm.mode));
     }
-    if let Some(i) = flush_in_preserve(fm, code) {
+    if let Some(i) = tr.emission.evaluate("site.0edb7a09bfe8.1", 0,
+        |evaluation| program_flush_refusal(evaluation, fm, code)) {
         tr.warn(format!("{:#x}: {}: {}", i.pc, refusal::FLUSH_OP_IN_PRESERVE, i.base_name().unwrap_or("")));
+    }
+}
+
+#[inline(always)]
+fn program_mode_refusal<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, fm: FloatMode,
+) -> Option<&'static str> {
+    match fm.refusal() {
+        None => crate::decide!(P, evaluation, "float.program_mode.pass", None),
+        Some(why) => crate::decide!(P, evaluation, "float.program_mode.fail", Some(why)),
+    }
+}
+
+#[inline(always)]
+fn program_flush_refusal<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, fm: FloatMode, code: &'a [crate::Inst],
+) -> Option<&'a crate::Inst> {
+    match flush_in_preserve(fm, code) {
+        None => crate::decide!(P, evaluation, "float.program_flush.pass", None),
+        Some(inst) => crate::decide!(P, evaluation, "float.program_flush.fail", Some(inst)),
     }
 }
 

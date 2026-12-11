@@ -32,7 +32,9 @@
 //! [`SEMANTIC_LOCATIONS`] would be 25 more on average) and in a pixel stage one uniform dword load, one bit test and one select
 //! for each interpolation.
 
-use super::PsInput;
+use super::{EmissionHook, PsInput};
+use super::what_if::emit_checks::NoEmissionVisits;
+use crate::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
 use super::what_if::NativePredicate;
 
 /// The Locations a semantic can name: the semantics `0..SEMANTIC_LOCATIONS` are their own Locations.
@@ -85,22 +87,63 @@ pub fn out_location(list: &[(u8, u8)], param: u32) -> Option<u32> {
 /// A pixel stage's inputs from its own semantic words: the Location of each (`PsInput::param`), whether it is flat, and
 /// DEFAULT_VAL taken when the vertex stage lacks the semantic.
 pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
-    inputs
-        .iter()
-        .map(|&w| {
-            if !input_control(w).passed() {
-                return Err(INPUT_CONTROL);
-            }
-            let location = semantic_location((w & 0xFF) as u8).ok_or(OVER_LOCATIONS)?;
-            Ok(PsInput::selected(location as u8, (w >> 22) & 1 != 0 || (w >> 24) & 1 != 0, ((w >> 28) & 3) as u8))
-        })
-        .collect()
+    ps_inputs_native(inputs, &mut NoEmissionVisits)
+}
+
+pub fn ps_inputs_sealed(
+    inputs: &[u32], batch: &mut WitnessBatch, input: impl FnMut(&'static str, u64) -> Option<Input>,
+) -> Result<Vec<PsInput>, &'static str> {
+    ps_inputs_native(inputs, &mut super::emission_seal::input_trace(batch, input))
+}
+
+fn ps_inputs_native(inputs: &[u32], emission: &mut impl EmissionHook) -> Result<Vec<PsInput>, &'static str> {
+    inputs.iter().map(|&w| {
+        emission.evaluate("site.b1c693ad404f.1", u64::from(w), |evaluation| check_control(evaluation, w))?;
+        let location = emission.evaluate("site.2c71667dc1a5.1", u64::from(w),
+            |evaluation| checked_location(evaluation, (w & 0xff) as u8))?;
+        Ok(PsInput::selected(location as u8, (w >> 22) & 1 != 0 || (w >> 24) & 1 != 0, ((w >> 28) & 3) as u8))
+    }).collect()
+}
+
+#[inline(always)]
+fn check_control<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32) -> Result<(), &'static str> {
+    if input_control(word).passed() {
+        crate::decide!(P, evaluation, "semantic.control.pass", Ok(()))
+    } else {
+        crate::decide!(P, evaluation, "semantic.control.fail", Err(INPUT_CONTROL))
+    }
+}
+
+#[inline(always)]
+fn checked_location<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, semantic: u8) -> Result<u32, &'static str> {
+    match semantic_location(semantic) {
+        Some(location) => crate::decide!(P, evaluation, "semantic.location.pass", Ok(location)),
+        None => crate::decide!(P, evaluation, "semantic.location.fail", Err(OVER_LOCATIONS)),
+    }
 }
 
 /// Every pixel input has a vertex output word of its semantic, or its semantic is one the vertex stage writes as zero.
 pub fn check(outputs: &[u32], inputs: &[u32]) -> Result<(), &'static str> {
+    check_evaluated(&mut Evaluation::off(), outputs, inputs)
+}
+
+pub fn check_evaluated<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, outputs: &[u32], inputs: &[u32],
+) -> Result<(), &'static str> {
+    let result = check_outputs(evaluation, outputs, inputs);
+    crate::consume_decision!(P, evaluation, "semantic.outputs.consume", result)
+}
+
+#[inline(always)]
+fn check_outputs<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, outputs: &[u32], inputs: &[u32],
+) -> Result<(), &'static str> {
     let have = output_semantics(outputs);
-    if inputs.iter().all(|&word| input_has_output(&have, word).passed()) { Ok(()) } else { Err(ABSENT) }
+    if inputs.iter().all(|&word| input_has_output(&have, word).passed()) {
+        crate::decide!(P, evaluation, "semantic.outputs.pass", Ok(()))
+    } else {
+        crate::decide!(P, evaluation, "semantic.outputs.fail", Err(ABSENT))
+    }
 }
 
 pub(super) fn input_control(word: u32) -> NativePredicate {

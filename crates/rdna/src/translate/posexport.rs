@@ -29,6 +29,7 @@
 use super::EmissionHook;
 use super::what_if::{Visit, pops_checks::{Observer, POSITION_MISSING}};
 use crate::{Enc, Inst};
+use crate::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
 
 /// Bits of PA_CL_VS_OUT_CNTL the layout reads: the clip and cull enables (0..15), the four USE_VTX outputs (16..19) and the three
 /// vector enables (21..23). The kill flag (20), the side bus (24), the GS cut flag (25), the line width (27) and the shading rate bits
@@ -69,7 +70,7 @@ pub mod refusal {
 
 /// What a device offers the vertex stage's outputs: Vulkan's reported features, properties and limits, nothing keyed to a card
 /// (owner G372). All false and zero (a made-up device with nothing) refuses every output but the point size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Offer {
     /// `shaderClipDistance` (enabled).
     pub clip_distance: bool,
@@ -203,7 +204,22 @@ impl Layout {
 
     /// The layout's own consistency: an enabled distance sits in an enabled vector.
     pub fn check(self) -> Result<(), &'static str> {
-        self.distance_vectors_present().then_some(()).ok_or(refusal::DISTANCE_VECTOR_OFF)
+        self.check_evaluated(&mut Evaluation::off())
+    }
+
+    /// Check the recorded position layout while retaining its adopted decision.
+    pub fn check_evaluated<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        let result = self.decide_layout(evaluation);
+        crate::consume_decision!(P, evaluation, "position.layout.consume", result)
+    }
+
+    #[inline(always)]
+    fn decide_layout<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        if self.distance_vectors_present() {
+            crate::decide!(P, evaluation, "position.layout.pass", Ok(()))
+        } else {
+            crate::decide!(P, evaluation, "position.layout.fail", Err(refusal::DISTANCE_VECTOR_OFF))
+        }
     }
 
     pub(super) fn distance_vectors_present(self) -> bool {
@@ -214,8 +230,23 @@ impl Layout {
     /// What the device must offer for this layout, as a named refusal of the first thing it lacks.
     /// The two Z planes count toward the device limits when the stage writes them.
     pub fn check_offer(self, offer: &Offer, planes: u32) -> Result<(), &'static str> {
+        self.check_offer_native(offer, planes, &mut super::what_if::emit_checks::NoEmissionVisits)
+    }
+
+    pub fn check_offer_sealed(
+        self, offer: &Offer, planes: u32, batch: &mut WitnessBatch, input: impl FnMut(&'static str, u64) -> Option<Input>,
+    ) -> Result<(), &'static str> {
+        let mut emission = super::emission_seal::input_trace(batch, input);
+        self.check_offer_native(offer, planes, &mut emission)
+    }
+
+    #[inline(always)]
+    fn check_offer_native(
+        self, offer: &Offer, planes: u32, emission: &mut impl EmissionHook,
+    ) -> Result<(), &'static str> {
         self.check_offer_with(offer, planes, |check, verdict| {
-            if verdict == Some(false) { Err(check.refusal()) } else { Ok(()) }
+            let Some(offered) = verdict else { return Ok(()) };
+            emission.evaluate(check.row(), u64::from(self.0), |evaluation| check.decide(evaluation, offered))
         })
     }
 
@@ -269,18 +300,45 @@ pub(super) enum OfferCheck {
 }
 
 impl OfferCheck {
-    fn refusal(self) -> &'static str {
+    #[inline(always)]
+    fn row(self) -> &'static str {
         match self {
-            Self::Clip => refusal::DEVICE_CLIP,
-            Self::MaxClip => refusal::DEVICE_MAX_CLIP,
-            Self::Cull => refusal::DEVICE_CULL,
-            Self::MaxCull => refusal::DEVICE_MAX_CULL,
-            Self::Combined => refusal::DEVICE_MAX_COMBINED,
-            Self::Layer => refusal::DEVICE_LAYER,
-            Self::Viewport => refusal::DEVICE_VIEWPORT,
-            Self::ViewportLayerExt => refusal::DEVICE_VIEWPORT_LAYER_EXT,
-            Self::MultiViewport => refusal::DEVICE_MULTI_VIEWPORT,
-            Self::MaxViewports => refusal::DEVICE_MAX_VIEWPORTS,
+            Self::Clip => "site.906e5da653c8.1",
+            Self::MaxClip => "site.3533311820a4.1",
+            Self::Cull => "site.0d27375d91a3.1",
+            Self::MaxCull => "site.e78b15ea2b5f.1",
+            Self::Combined => "site.0e6c92a6630c.1",
+            Self::Layer => "site.7c0715457389.1",
+            Self::Viewport => "site.5adf44166e64.1",
+            Self::ViewportLayerExt => "site.1ada4d437ceb.1",
+            Self::MultiViewport => "site.25a1c0c1f4a6.1",
+            Self::MaxViewports => "site.6f9a5ba6fa86.1",
+        }
+    }
+
+    #[inline(always)]
+    fn decide<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, offered: bool) -> Result<(), &'static str> {
+        match (self, offered) {
+            (Self::Clip, true) => crate::decide!(P, evaluation, "position.offer.clip.pass", Ok(())),
+            (Self::Clip, false) => crate::decide!(P, evaluation, "position.offer.clip.fail", Err(refusal::DEVICE_CLIP)),
+            (Self::MaxClip, true) => crate::decide!(P, evaluation, "position.offer.max_clip.pass", Ok(())),
+            (Self::MaxClip, false) => crate::decide!(P, evaluation, "position.offer.max_clip.fail", Err(refusal::DEVICE_MAX_CLIP)),
+            (Self::Cull, true) => crate::decide!(P, evaluation, "position.offer.cull.pass", Ok(())),
+            (Self::Cull, false) => crate::decide!(P, evaluation, "position.offer.cull.fail", Err(refusal::DEVICE_CULL)),
+            (Self::MaxCull, true) => crate::decide!(P, evaluation, "position.offer.max_cull.pass", Ok(())),
+            (Self::MaxCull, false) => crate::decide!(P, evaluation, "position.offer.max_cull.fail", Err(refusal::DEVICE_MAX_CULL)),
+            (Self::Combined, true) => crate::decide!(P, evaluation, "position.offer.combined.pass", Ok(())),
+            (Self::Combined, false) => crate::decide!(P, evaluation, "position.offer.combined.fail", Err(refusal::DEVICE_MAX_COMBINED)),
+            (Self::Layer, true) => crate::decide!(P, evaluation, "position.offer.layer.pass", Ok(())),
+            (Self::Layer, false) => crate::decide!(P, evaluation, "position.offer.layer.fail", Err(refusal::DEVICE_LAYER)),
+            (Self::Viewport, true) => crate::decide!(P, evaluation, "position.offer.viewport.pass", Ok(())),
+            (Self::Viewport, false) => crate::decide!(P, evaluation, "position.offer.viewport.fail", Err(refusal::DEVICE_VIEWPORT)),
+            (Self::ViewportLayerExt, true) => crate::decide!(P, evaluation, "position.offer.viewport_layer_ext.pass", Ok(())),
+            (Self::ViewportLayerExt, false) => crate::decide!(P, evaluation, "position.offer.viewport_layer_ext.fail", Err(refusal::DEVICE_VIEWPORT_LAYER_EXT)),
+            (Self::MultiViewport, true) => crate::decide!(P, evaluation, "position.offer.multi_viewport.pass", Ok(())),
+            (Self::MultiViewport, false) => crate::decide!(P, evaluation, "position.offer.multi_viewport.fail", Err(refusal::DEVICE_MULTI_VIEWPORT)),
+            (Self::MaxViewports, true) => crate::decide!(P, evaluation, "position.offer.max_viewports.pass", Ok(())),
+            (Self::MaxViewports, false) => crate::decide!(P, evaluation, "position.offer.max_viewports.fail", Err(refusal::DEVICE_MAX_VIEWPORTS)),
         }
     }
 }
@@ -336,6 +394,41 @@ pub(super) fn position_channel_enabled(en: u32, channel: u32) -> bool {
     en >> channel & 1 != 0
 }
 
+#[inline(always)]
+fn compression<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ins: &Inst) -> bool {
+    if uncompressed_position(ins) {
+        crate::decide!(P, evaluation, "position.compression.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "position.compression.fail", false)
+    }
+}
+
+#[inline(always)]
+fn export_vector<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: Layout, target: u32) -> Option<Vector> {
+    match layout.vector_at(target) {
+        Some(vector) => crate::decide!(P, evaluation, "position.vector.pass", Some(vector)),
+        None => crate::decide!(P, evaluation, "position.vector.fail", None),
+    }
+}
+
+#[inline(always)]
+fn enabled_channel<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, en: u32, channel: u32) -> bool {
+    if position_channel_enabled(en, channel) {
+        crate::decide!(P, evaluation, "position.channel.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "position.channel.fail", false)
+    }
+}
+
+#[inline(always)]
+fn output_written<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, seen: u32, bit: u32) -> bool {
+    if seen & bit != 0 {
+        crate::decide!(P, evaluation, "position.written.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "position.written.fail", false)
+    }
+}
+
 /// An export to POS1 to POS3 of a stage with a layout (`Spec::vs_out`): the vector the layout puts at that target, into the built-ins
 /// it carries (the module's doc). Cost: no work beyond the stores of the outputs the layout names (one scalar store per enabled
 /// distance, point size, layer and viewport index; a bit-field extract for the layer and the viewport index); a stage with no such
@@ -344,11 +437,11 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
     let tgt = ins.exp_target();
     let l = Layout::of(w);
     let pos = tgt - POS1 + 1;
-    if !uncompressed_position(ins) {
+    if !tr.emission.evaluate("site.4d4f2f99cbe6.1", u64::from(ins.pc), |evaluation| compression(evaluation, ins)) {
         tr.warn(format!("{:#x}: export to pos{pos} is compressed: export_pos_compressed (the position exports are 32-bit)", ins.pc));
         return Ok(());
     }
-    let Some(vector) = l.vector_at(tgt) else {
+    let Some(vector) = tr.emission.evaluate("site.dcbed3d88a89.1", u64::from(ins.pc), |evaluation| export_vector(evaluation, l, tgt)) else {
         tr.warn(format!(
             "{:#x}: export to pos{pos} ignored: export_pos_unconsumed (no vector of PA_CL_VS_OUT_CNTL {w:#x} lands in it)",
             ins.pc
@@ -356,8 +449,9 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
         return Ok(());
     };
     let en = ins.exp_en();
-    let channel = |tr: &mut T<'_, H>, c: u32, what: &str| {
-        let on = position_channel_enabled(en, c);
+    let channel = |tr: &mut T<'_, H>, c: u32, slot: u32, what: &str| {
+        let on = tr.emission.evaluate("site.ea6acfba2747.1", u64::from((ins.pc << 4) | slot),
+            |evaluation| enabled_channel(evaluation, en, c));
         if !on {
             tr.warn(format!("{:#x}: export to pos{pos} does not enable the channel of {what}: export_pos_channel_disabled", ins.pc));
         }
@@ -365,7 +459,7 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
     };
     match vector {
         Vector::Misc => {
-            if l.point_size() && channel(tr, 0, "the point size") {
+            if l.point_size() && channel(tr, 0, 8, "the point size") {
                 let var = point_size_var(tr);
                 let x = tr.to_f(vals[0])?;
                 ok(tr.b.store(var, x, None, []))?;
@@ -374,7 +468,7 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
             // (The edge flag, channel 1, is no built-in: Vulkan has none ("VK_POLYGON_MODE_LINE specifies that polygon edges are drawn as
             // line segments", primsrast.adoc, Polygon Mode: every edge), so a draw takes it only where the polygon mode is fill, where it
             // is inert, `drawstate::vs_out_outputs`.)
-            if l.layer() && channel(tr, 2, "the layer") {
+            if l.layer() && channel(tr, 2, 9, "the layer") {
                 let u = tr.t.u32;
                 let var = match tr.out_layer {
                     Some(v) => v,
@@ -391,7 +485,7 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
                 ok(tr.b.store(var, layer, None, []))?;
                 tr.pos_seen |= SEEN_LAYER;
             }
-            if l.viewport() && channel(tr, 2, "the viewport index") {
+            if l.viewport() && channel(tr, 2, 10, "the viewport index") {
                 let u = tr.t.u32;
                 let var = match tr.out_viewport {
                     Some(v) => v,
@@ -418,7 +512,7 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
                 if clip.is_none() && cull.is_none() {
                     continue;
                 }
-                if !channel(tr, c, &format!("distance {slot}")) {
+                if !channel(tr, c, slot, &format!("distance {slot}")) {
                     continue;
                 }
                 let f = tr.t.f32;
@@ -495,7 +589,8 @@ pub(super) fn finish<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, obs
     let mut missing = Vec::new();
     for slot in 0..8u32 {
         if l.slots() >> slot & 1 != 0 && l.has(Layout::distance_vector(slot)) {
-            let written = seen >> slot & 1 != 0;
+            let written = tr.emission.evaluate("site.fccd5fc08883.1", u64::from(slot),
+                |evaluation| output_written(evaluation, seen, 1 << slot));
             if REPLAY {
                 observer.check(POSITION_MISSING, u64::from(slot), written);
             }
@@ -506,7 +601,8 @@ pub(super) fn finish<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, obs
     }
     for (on, bit, what) in [(l.point_size(), SEEN_PSIZE, "the point size"), (l.layer(), SEEN_LAYER, "the layer"), (l.viewport(), SEEN_VIEWPORT, "the viewport index")] {
         if on {
-            let written = seen & bit != 0;
+            let written = tr.emission.evaluate("site.fccd5fc08883.1", u64::from(bit.trailing_zeros()),
+                |evaluation| output_written(evaluation, seen, bit));
             if REPLAY {
                 observer.check(POSITION_MISSING, u64::from(bit.trailing_zeros()), written);
             }

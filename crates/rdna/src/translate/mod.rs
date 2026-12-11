@@ -91,7 +91,8 @@ pub mod what_if;
 use what_if::{Visit, pops_checks::Observer};
 
 use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
-use what_if::emit_checks::{self as emit, EmissionHook, NoEmissionVisits};
+use what_if::emit_checks as emit;
+pub(crate) use what_if::emit_checks::{EmissionHook, NoEmissionVisits};
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
 use rspirv::binary::Assemble;
@@ -4596,7 +4597,9 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    emission_seal::translation_result(&mut Evaluation::off(), || {
+        translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    })
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
@@ -4804,12 +4807,36 @@ pub fn translate_lowering_sealed<const REPLAY: bool>(
     wave_inputs: impl FnMut(u32) -> Vec<(&'static str, Input)>,
     visit: impl FnMut(what_if::Visit),
 ) -> R<Output> {
-    let visit = std::cell::RefCell::new(visit);
-    translate_with_checks(
-        code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
-        emit::SealedLowering { batch, provide, wave_inputs, prepared_reads: None, visit: |row| visit.borrow_mut()(row) },
-        &mut Observer::<REPLAY, _>(|row| visit.borrow_mut()(row)),
+    translate_lowering_inputs_sealed::<REPLAY>(
+        code, plan, spec, frame, subgroup_lanes, pops_memory_model, batch, provide, |_| Vec::new(),
+        wave_inputs, visit,
     )
+}
+
+pub fn translate_lowering_inputs_sealed<const REPLAY: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    pops_memory_model: bool, batch: &mut WitnessBatch,
+    mut provide: impl FnMut(&'static str, Option<u32>) -> Option<Input>,
+    related: impl FnMut(&Input) -> Vec<Input>,
+    wave_inputs: impl FnMut(u32) -> Vec<(&'static str, Input)>,
+    visit: impl FnMut(what_if::Visit),
+) -> R<Output> {
+    let summary = provide("shader.translation.inputs:-", Some(0));
+    let visit = std::cell::RefCell::new(visit);
+    emission_seal::evaluate_translation(batch, summary, |batch| translate_with_checks(
+        code,
+        plan,
+        spec,
+        frame,
+        subgroup_lanes,
+        true,
+        pops_memory_model,
+        emit::SealedLowering {
+            batch, provide, related, wave_inputs, prepared_reads: None,
+            visit: |row| visit.borrow_mut()(row),
+        },
+        &mut Observer::<REPLAY, _>(|row| visit.borrow_mut()(row)),
+    ))
 }
 
 pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
@@ -4829,13 +4856,15 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     mut emission: H,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
-    if preflight::empty_program(code) {
+    if !emission.evaluate("site.28840bfa027b.1", 0,
+        |evaluation| emission_seal::program_extent(evaluation, code)) {
         return Err("empty program".into());
     }
     // The diagnostic instantiation builds only to visit native predicates.
     // Policy refusals that leave the lowering operands intact need not stop
     // its private builder. It can never return a shader.
-    if preflight::missing_device_addresses(spec) && !H::SHADOW {
+    if !emission.evaluate("site.934480649bdc.1", 0,
+        |evaluation| emission_seal::address_mode(evaluation, spec)) && !H::SHADOW {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| {
@@ -4845,7 +4874,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     let probe_table = table_probe_bits.is_some();
     let (pops_region, shadow_pops_missing) = if strict_pops {
-        match emission.prepare_pops(code, spec) {
+        let prepared = emission.prepare_pops(code, spec);
+        match emission.evaluate("shader.translation.inputs:translation_pops_sequence", 0,
+            |evaluation| emission_seal::pops_preparation(evaluation, prepared)) {
             Ok(region) => (region, false),
             Err(_) if H::SHADOW => {
                 emission.missing_builder_input("pops_protocol_region_unproved");
@@ -5218,7 +5249,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     };
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
-        match (r.kind, preflight::image_spec(spec, i)) {
+        let image = tr.emission.evaluate("site.b126851277fc.1", i as u64,
+            |evaluation| emission_seal::image_specialization(evaluation, r.kind, spec, i));
+        match (r.kind, image) {
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
@@ -5237,7 +5270,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             }
             (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
-                if preflight::runtime_image_without_class(class) {
+                if !tr.emission.evaluate("site.a6e25b9f7e42.1", i as u64,
+                    |evaluation| emission_seal::runtime_image_class(evaluation, class)) {
                     if H::SHADOW {
                         tr.emission.missing_builder_input("runtime_image_number_class_unproved");
                         continue;
@@ -5375,7 +5409,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
                     return Err(format!("image table {i} is written (storage tables unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);
-                if preflight::table_class_unusable(class, tr.spec.bindless) {
+                if !tr.emission.evaluate("site.991d33a4b47b.1", i as u64,
+                    |evaluation| emission_seal::table_class(evaluation, class, tr.spec.bindless)) {
                     if H::SHADOW {
                         tr.emission.missing_builder_input("image_table_class_unproved_for_binding_form");
                         continue;
@@ -5549,7 +5584,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.fmt_table = Some(id);
     }
     let format_plan = if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
-        match fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex) {
+        let format = fmtplan::format_plan_native(code, plan, tr.spec.stage == Stage::Vertex, &mut tr.emission);
+        match tr.emission.evaluate("shader.translation.inputs:translation_format_plan", 0,
+            |evaluation| emission_seal::format_plan_result(evaluation, format)) {
             Ok(form) => Some(form),
             Err(why) if H::SHADOW => {
                 tr.emission.missing_builder_input(why);
@@ -7402,7 +7439,8 @@ fn translate_one<const TABLE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(t
             if !supported {
                 tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
                 Ok(())
-            } else if preflight::global_lds(ins) {
+            } else if !tr.emission.evaluate("site.18f14f4b193c.1", u64::from(ins.pc),
+                |evaluation| emission_seal::global_lds(evaluation, ins)) {
                 tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
                 Ok(())
             } else {

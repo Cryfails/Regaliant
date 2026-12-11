@@ -521,6 +521,9 @@ fn uses_literal(srcs: &[u16]) -> bool {
     srcs.contains(&OP_LITERAL)
 }
 
+use seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
+use translate::{EmissionHook, NoEmissionVisits};
+
 /// Decodes the instruction at dword index `i` of `code`.
 pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
     decode_with(code, i, &mut |_, _, _| {})
@@ -545,7 +548,72 @@ fn decode_with<V: FnMut(DecodeCheck, usize, bool)>(
     i: usize,
     visit: &mut V,
 ) -> Result<Inst, DecodeError> {
-    decode_with_mode::<false, V>(code, i, visit)
+    decode_with_mode::<false, V>(code, i, visit, &mut NoEmissionVisits)
+}
+
+#[derive(Clone, Copy)]
+enum DecodeFormat {
+    ScalarShort(Enc),
+    ScalarImmediate,
+    ScalarBinary,
+    VectorShort(Enc),
+    Wide(Enc),
+}
+
+#[inline(always)]
+fn first_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, word: Option<&u32>, i: usize,
+) -> Result<u32, DecodeError> {
+    match word {
+        Some(&word) => crate::decide!(P, evaluation, "decoder.first_word.pass", Ok(word)),
+        // A raw single-instruction request may address past the segment.
+        // The native program walker never enters the decoder at that offset.
+        None => Err(DecodeError(format!("pc {:#x} past end", i * 4))),
+    }
+}
+
+#[inline(always)]
+fn extension_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, word: Option<u32>, i: usize,
+) -> Result<u32, DecodeError> {
+    match word {
+        Some(word) => crate::decide!(P, evaluation, "decoder.extension_word.pass", Ok(word)),
+        None => crate::decide!(P, evaluation, "decoder.extension_word.fail",
+            Err(DecodeError(format!("truncated instruction at {:#x}", i * 4)))),
+    }
+}
+
+#[inline(always)]
+fn decode_format<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, word: u32, pc: u32,
+) -> Result<DecodeFormat, DecodeError> {
+    use DecodeFormat::*;
+    let format = match word >> 23 {
+        0x17d => ScalarShort(Enc::Sop1),
+        0x17e => ScalarShort(Enc::Sopc),
+        0x17f => ScalarShort(Enc::Sopp),
+        _ if word >> 28 == 0xb => ScalarImmediate,
+        _ if word >> 30 == 0b10 => ScalarBinary,
+        _ if word >> 31 == 0 => VectorShort(match word >> 25 {
+            0x3f => Enc::Vop1,
+            0x3e => Enc::Vopc,
+            _ => Enc::Vop2,
+        }),
+        _ => Wide(match word >> 26 {
+            0x3d => Enc::Smem,
+            0x35 => Enc::Vop3,
+            0x33 if word >> 24 == 0xcc => Enc::Vop3p,
+            0x32 => Enc::Vintrp,
+            0x36 => Enc::Ds,
+            0x38 => Enc::Mubuf,
+            0x3a => Enc::Mtbuf,
+            0x3c => Enc::Mimg,
+            0x3e => Enc::Exp,
+            0x37 => Enc::Flat,
+            _ => return Err(DecodeError(format!("unknown encoding {word:#010x} at {pc:#x}"))),
+        }),
+    };
+    crate::decide!(P, evaluation, "decoder.encoding.pass", Ok(format))
 }
 
 #[inline]
@@ -553,104 +621,98 @@ fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
     code: &[u32],
     i: usize,
     visit: &mut V,
+    emission: &mut impl EmissionHook,
 ) -> Result<Inst, DecodeError> {
     let first = code.get(i);
     visit(DecodeCheck::FirstWord, i, first.is_some());
-    let w0 = *first.ok_or_else(|| DecodeError(format!("pc {:#x} past end", i * 4)))?;
-    let next = |k: usize, visit: &mut V| {
+    let w0 = emission.evaluate("site.9e36f12e0ee0.1", i as u64,
+        |evaluation| first_word(evaluation, first, i))?;
+    let pc = (i * 4) as u32;
+    let format = emission.evaluate("site.814f55aa562a.1", u64::from(pc),
+        |evaluation| decode_format(evaluation, w0, pc));
+    visit(DecodeCheck::Encoding, i, format.is_ok());
+    let format = format?;
+    let mut next = |k: usize, visit: &mut V| {
         let word = code.get(i + k).copied();
         visit(DecodeCheck::NextWord, i + k, word.is_some());
-        word.ok_or_else(|| DecodeError(format!("truncated instruction at {:#x}", i * 4)))
+        emission.evaluate("site.eb22d84f459b.1", (i + k) as u64,
+            |evaluation| extension_word(evaluation, word, i))
     };
-    let pc = (i * 4) as u32;
     let mut inst = Inst { enc: Enc::Sopp, op: 0, pc, len: 1, w0, w1: 0, lit: None, ext: Ext::None, nsa: [0; 12] };
-    let top9 = w0 >> 23;
-    let top6 = w0 >> 26;
-    if top9 == 0x17D || top9 == 0x17E || top9 == 0x17F {
-        visit(DecodeCheck::Encoding, i, true);
-        inst.enc = match top9 {
-            0x17D => Enc::Sop1,
-            0x17E => Enc::Sopc,
-            _ => Enc::Sopp,
-        };
-        inst.op = match inst.enc {
-            Enc::Sop1 => bits(w0, 8, 8),
-            Enc::Sopc => bits(w0, 16, 7),
-            _ => bits(w0, 16, 7),
-        } as u16;
-        let srcs: Vec<u16> = match inst.enc {
-            Enc::Sop1 => vec![inst.ssrc0()],
-            Enc::Sopc => vec![inst.ssrc0(), inst.ssrc1()],
-            _ => vec![],
-        };
-        if uses_literal(&srcs) {
-            inst.lit = Some(next(1, visit)?);
-            inst.len = 2;
-        }
-    } else if w0 >> 28 == 0xB {
-        visit(DecodeCheck::Encoding, i, true);
-        inst.enc = Enc::Sopk;
-        inst.op = bits(w0, 23, 5) as u16;
-        // s_setreg_imm32_b32 carries a 32-bit immediate.
-        if inst.name() == Some("s_setreg_imm32_b32") {
-            inst.lit = Some(next(1, visit)?);
-            inst.len = 2;
-        }
-    } else if w0 >> 30 == 0b10 {
-        visit(DecodeCheck::Encoding, i, true);
-        inst.enc = Enc::Sop2;
-        inst.op = bits(w0, 23, 7) as u16;
-        if uses_literal(&[inst.ssrc0(), inst.ssrc1()]) {
-            inst.lit = Some(next(1, visit)?);
-            inst.len = 2;
-        }
-    } else if w0 >> 31 == 0 {
-        visit(DecodeCheck::Encoding, i, true);
-        let top7 = w0 >> 25;
-        inst.enc = match top7 {
-            0x3F => Enc::Vop1,
-            0x3E => Enc::Vopc,
-            _ => Enc::Vop2,
-        };
-        inst.op = match inst.enc {
-            Enc::Vop1 => bits(w0, 9, 8),
-            Enc::Vopc => bits(w0, 17, 8),
-            _ => bits(w0, 25, 6),
-        } as u16;
-        let s0 = inst.src(0);
-        match s0 {
-            OP_DPP16 => {
-                inst.ext = Ext::Dpp16(next(1, visit)?);
+    match format {
+        DecodeFormat::ScalarShort(enc) => {
+            inst.enc = enc;
+            inst.op = match inst.enc {
+                Enc::Sop1 => bits(w0, 8, 8),
+                Enc::Sopc => bits(w0, 16, 7),
+                _ => bits(w0, 16, 7),
+            } as u16;
+            let srcs: Vec<u16> = match inst.enc {
+                Enc::Sop1 => vec![inst.ssrc0()],
+                Enc::Sopc => vec![inst.ssrc0(), inst.ssrc1()],
+                _ => vec![],
+            };
+            if uses_literal(&srcs) {
+                inst.lit = Some(next(1, visit)?);
                 inst.len = 2;
             }
-            OP_DPP8 | OP_DPP8FI => {
-                inst.ext = Ext::Dpp8(next(1, visit)?, s0 == OP_DPP8FI);
+        }
+        DecodeFormat::ScalarImmediate => {
+            inst.enc = Enc::Sopk;
+            inst.op = bits(w0, 23, 5) as u16;
+            // s_setreg_imm32_b32 carries a 32-bit immediate.
+            if inst.name() == Some("s_setreg_imm32_b32") {
+                inst.lit = Some(next(1, visit)?);
                 inst.len = 2;
             }
-            OP_SDWA => {
-                inst.ext = Ext::Sdwa(next(1, visit)?);
+        }
+        DecodeFormat::ScalarBinary => {
+            inst.enc = Enc::Sop2;
+            inst.op = bits(w0, 23, 7) as u16;
+            if uses_literal(&[inst.ssrc0(), inst.ssrc1()]) {
+                inst.lit = Some(next(1, visit)?);
                 inst.len = 2;
             }
-            _ => {
-                // VOP2 madmk/madak/fmamk/fmaak always carry a literal.
-                let always = matches!(inst.enc, Enc::Vop2) && inst.name().is_some_and(|n| n.ends_with("mk_f32") || n.ends_with("ak_f32") || n.ends_with("mk_f16") || n.ends_with("ak_f16"));
-                if s0 == OP_LITERAL || always {
-                    inst.lit = Some(next(1, visit)?);
+        }
+        DecodeFormat::VectorShort(enc) => {
+            inst.enc = enc;
+            inst.op = match inst.enc {
+                Enc::Vop1 => bits(w0, 9, 8),
+                Enc::Vopc => bits(w0, 17, 8),
+                _ => bits(w0, 25, 6),
+            } as u16;
+            let s0 = inst.src(0);
+            match s0 {
+                OP_DPP16 => {
+                    inst.ext = Ext::Dpp16(next(1, visit)?);
                     inst.len = 2;
+                }
+                OP_DPP8 | OP_DPP8FI => {
+                    inst.ext = Ext::Dpp8(next(1, visit)?, s0 == OP_DPP8FI);
+                    inst.len = 2;
+                }
+                OP_SDWA => {
+                    inst.ext = Ext::Sdwa(next(1, visit)?);
+                    inst.len = 2;
+                }
+                _ => {
+                    // VOP2 madmk/madak/fmamk/fmaak always carry a literal.
+                    let always = matches!(inst.enc, Enc::Vop2) && inst.name().is_some_and(|n| n.ends_with("mk_f32") || n.ends_with("ak_f32") || n.ends_with("mk_f16") || n.ends_with("ak_f16"));
+                    if s0 == OP_LITERAL || always {
+                        inst.lit = Some(next(1, visit)?);
+                        inst.len = 2;
+                    }
                 }
             }
         }
-    } else {
-        match top6 {
-            0x3D => {
-                visit(DecodeCheck::Encoding, i, true);
+        DecodeFormat::Wide(enc) => match enc {
+            Enc::Smem => {
                 inst.enc = Enc::Smem;
                 inst.op = bits(w0, 18, 8) as u16;
                 inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            0x35 => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Vop3 => {
                 inst.enc = Enc::Vop3;
                 inst.op = bits(w0, 16, 10) as u16;
                 inst.w1 = next(1, visit)?;
@@ -660,8 +722,7 @@ fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
                     inst.len = 3;
                 }
             }
-            0x33 if w0 >> 24 == 0xCC => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Vop3p => {
                 inst.enc = Enc::Vop3p;
                 inst.op = bits(w0, 16, 7) as u16;
                 inst.w1 = next(1, visit)?;
@@ -671,34 +732,29 @@ fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
                     inst.len = 3;
                 }
             }
-            0x32 => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Vintrp => {
                 inst.enc = Enc::Vintrp;
                 inst.op = bits(w0, 16, 2) as u16;
             }
-            0x36 => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Ds => {
                 inst.enc = Enc::Ds;
                 inst.op = bits(w0, 18, 8) as u16;
                 inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            0x38 => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Mubuf => {
                 inst.enc = Enc::Mubuf;
                 inst.op = bits(w0, 18, 8) as u16;
                 inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            0x3A => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Mtbuf => {
                 inst.enc = Enc::Mtbuf;
                 inst.w1 = next(1, visit)?;
                 inst.op = (bits(w0, 16, 3) | (bits(inst.w1, 21, 1) << 3)) as u16;
                 inst.len = 2;
             }
-            0x3C => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Mimg => {
                 inst.enc = Enc::Mimg;
                 inst.op = (bits(w0, 18, 7) | (bits(w0, 0, 1) << 7)) as u16;
                 inst.w1 = next(1, visit)?;
@@ -711,14 +767,12 @@ fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
                     }
                 }
             }
-            0x3E => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Exp => {
                 inst.enc = Enc::Exp;
                 inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            0x37 => {
-                visit(DecodeCheck::Encoding, i, true);
+            Enc::Flat => {
                 inst.enc = match flat_segment_bits(w0) {
                     0 => Enc::Flat,
                     1 => Enc::Scratch,
@@ -732,11 +786,8 @@ fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
                 inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            _ => {
-                visit(DecodeCheck::Encoding, i, false);
-                return Err(DecodeError(format!("unknown encoding {w0:#010x} at {pc:#x}")));
-            }
-        }
+            _ => unreachable!("wide instruction prefix"),
+        },
     }
     Ok(inst)
 }
@@ -764,17 +815,63 @@ pub fn native_end_word(word: u32) -> bool {
 fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
     if native {
-        walk_program(code, true, |words, i| decode_with_mode::<true, _>(words, i, &mut |_, _, _| {}), |inst| out.push(inst))?;
+        decode_native_into(code, &mut out, &mut NoEmissionVisits)?;
     } else {
         walk_program(code, false, decode, |inst| out.push(inst))?;
     }
     Ok(out)
 }
 
+/// Decode the selected native program with command-bound replay operands.
+pub fn decode_native_program_sealed(
+    code: &[u32], batch: &mut WitnessBatch,
+    input: impl FnMut(&'static str, u64) -> Option<Input>,
+) -> Result<Vec<Inst>, DecodeError> {
+    let mut out = Vec::new();
+    decode_native_into(code, &mut out, &mut translate::emission_seal::input_trace(batch, input))?;
+    Ok(out)
+}
+
+#[inline]
+fn decode_native_into(
+    code: &[u32], out: &mut Vec<Inst>, emission: &mut impl EmissionHook,
+) -> Result<(), DecodeError> {
+    walk_program(code, true,
+        |words, i| decode_with_mode::<true, _>(words, i, &mut |_, _, _| {}, emission),
+        |inst| out.push(inst))
+}
+
 /// Visit the established instruction boundaries of the readable native prefix.
 /// A reserved FLAT segment still has a known boundary and can be reported.
 pub fn visit_native_program(code: &[u32], visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
-    walk_program(code, true, decode, visit)
+    visit_native_prefix(code, visit, &mut NoEmissionVisits)
+}
+
+pub fn visit_native_program_sealed(
+    code: &[u32], visit: impl FnMut(Inst), batch: &mut WitnessBatch,
+    input: impl FnMut(&'static str, u64) -> Option<Input>,
+) -> Result<(), DecodeError> {
+    visit_native_prefix(code, visit, &mut translate::emission_seal::input_trace(batch, input))
+}
+
+#[inline]
+fn visit_native_prefix(
+    code: &[u32], visit: impl FnMut(Inst), emission: &mut impl EmissionHook,
+) -> Result<(), DecodeError> {
+    let result = walk_program(code, true,
+        |words, i| decode_with_mode::<false, _>(words, i, &mut |_, _, _| {}, emission), visit);
+    emission.evaluate("shader.translation.instruction:-", 0,
+        |evaluation| prefix_result(evaluation, result))
+}
+
+#[inline(always)]
+fn prefix_result<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, result: Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    match result {
+        Ok(()) => crate::decide!(P, evaluation, "decoder.prefix.pass", Ok(())),
+        Err(why) => crate::decide!(P, evaluation, "decoder.prefix.fail", Err(why)),
+    }
 }
 
 fn walk_program(

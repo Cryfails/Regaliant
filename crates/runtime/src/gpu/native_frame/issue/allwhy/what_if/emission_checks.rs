@@ -45,7 +45,7 @@ impl Fixtures {
         self.command += 1;
         let before =
             translate::translate_for_stage(code, plan, spec, SgFrame::Exact32, 32, memory_model);
-        let after = emission_seal::translate(
+        let after = emission_seal::translate_inputs::<false>(
             code,
             plan,
             spec,
@@ -53,6 +53,7 @@ impl Fixtures {
             32,
             memory_model,
             &mut self.batch,
+            true,
             |decision| {
                 let (check, version, class) = super::translation_seal::operand(decision, code, plan);
                 let entry = self
@@ -60,6 +61,9 @@ impl Fixtures {
                     .iter()
                     .find(|entry| entry.row.check == check)
                     .unwrap();
+                if entry.proof == "seal_audit::tests::translator_input_seals" {
+                    return None;
+                }
                 let provenance = match entry.kind {
                     InputKind::Premise => Provenance::Premise {
                         missing: premise,
@@ -74,7 +78,7 @@ impl Fixtures {
                         facts: "native fixture operand at the table consumer",
                     },
                 };
-                Input {
+                Some(Input {
                     row: entry.row,
                     scenario: entry.scenario,
                     class,
@@ -87,8 +91,10 @@ impl Fixtures {
                     provenance,
                     device_offer: u64::from(memory_model),
                     specialization: premise,
-                }
+                })
             },
+            |_| Vec::new(),
+            |_| {},
         );
         match (before, after) {
             (Ok(before), Ok(after)) => {
@@ -898,7 +904,7 @@ fn fixtrem3_sealed_rows_have_no_gaps() {
 
     let mut entries = registry::parse("wiftrans", CROSSWALK).unwrap();
     entries.retain(|entry| {
-        matches!(
+        entry.proof != "seal_audit::tests::translator_input_seals" && matches!(
             entry.binding.production.file,
             "crates/rdna/src/translate/emission_seal.rs"
                 | "crates/rdna/src/translate/pops.rs"

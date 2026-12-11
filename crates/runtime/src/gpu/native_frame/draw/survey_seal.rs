@@ -244,6 +244,42 @@ pub(super) const RESOURCE_DESCENDANTS: RowKey<'static> = row(
     "strict stage plans; input_version, items, buffer_descriptor, range placement and writer, buffer_image_sync, empty_buffer, image_descriptor, image_storage_stage, non_attachment_views, table_descriptor, image_table_extent, image_table_selection, sampler_descriptor, device_selection",
 );
 
+pub(super) const DEVICE_SELECTION: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::table_entry_admission",
+    "draw.stage.device_selection",
+    "predicate part",
+    "device-selected descriptor and versioned operands",
+);
+
+pub(super) const BUFFER_IMAGE_SYNC: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => images/guestsync.rs::guest_sync_check",
+    "draw.stage.buffer_image_sync",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
+/// The buffer read whose bytes an image of the store may own, decided on the store's exact facts.
+pub(super) fn buffer_image_sync<'a>(visit: &'a mut DrawVisit<'_>, class: &'static str) -> Option<Evaluation<'a, On>> {
+    exact(visit, BUFFER_IMAGE_SYNC, class, "buffer read range with the store's surfaces, the save's holes and the recorded writes", 0)
+}
+
+/// Any slot of the image table the shader may select: the slot holds no T# or one.
+pub(super) fn device_selected_slot<'a>(visit: &'a mut DrawVisit<'_>, present: bool) -> Option<Evaluation<'a, On>> {
+    let class = if present { "held_slot" } else { "empty_slot" };
+    visit.evaluation(
+        DEVICE_SELECTION,
+        "varied_operand",
+        class,
+        Provenance::Varied {
+            domain: "every slot of the bound image table: no T# in it, or a decoded T#",
+            representative: class,
+            preserved: "table, stage and the slot's own decoded T#",
+        },
+        0,
+        DEVICE_SELECTION.check,
+    )
+}
+
 pub(super) const EMPTY_BUFFER: RowKey<'static> = row(
     "draw/survey.rs::observe_stage_items => draw.rs::DrawLane::empty_buffer",
     "draw.stage.empty_buffer",

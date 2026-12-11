@@ -43,6 +43,10 @@ pub(crate) use create::{cube_extent_domains, fiximga_domains, fiximga_witnesses,
 #[cfg(test)]
 mod fixm2a2_writers;
 #[cfg(test)]
+mod fixm3b3_guestsync;
+#[cfg(test)]
+pub(crate) use fixm3b3_guestsync::sync_cases as fixm3b3_sync_cases;
+#[cfg(test)]
 pub(crate) use fixm2a2_writers::sparse_layout_refused_batch as fixm2a2_sparse_layout_refused;
 mod diagnostics;
 pub(super) mod depth_layout;
@@ -2050,6 +2054,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn guest_sync_branch(&self, arena: &dyn Arena, r: GuestRange) -> Option<super::draw::DrawBranch> {
         Some(NativeImages::guest_sync_branch(self, arena, r))
+    }
+
+    fn guest_sync_sealed(&self, evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>, arena: &dyn Arena, r: GuestRange) {
+        let _ = self.adopt_guest_sync::<rdna::seal::On, false>(evaluation, arena, r);
     }
 
     fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {

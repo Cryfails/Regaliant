@@ -560,17 +560,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(plan)
     }
 
+    /// The buffer reader's preflight decision: nothing to give for an empty range, a refusal by name when an auxiliary buffer or a
+    /// save hole no surface covers meets the range or a layer cannot be given exactly, else the layers owed (maybe none).
+    #[inline]
+    fn guest_sync_predicate<P: rdna::seal::EvaluationPolicy, const COLLECT: bool>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn Arena, r: GuestRange,
+    ) -> Result<Vec<(u64, Vec<u32>)>, &'static str> {
+        if r.len == 0 {
+            rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.empty", Ok(Vec::new()))
+        } else if let Some(reason) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r)) {
+            rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.range_refused", Err(reason))
+        } else {
+            let layers = self.guest_sync_layers::<COLLECT>(arena, r);
+            if layers.is_ok() {
+                rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.layers_given", layers)
+            } else {
+                rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.layer_refused", layers)
+            }
+        }
+    }
+
+    /// The decision as the draw (or the sync before a reader) adopts it.
+    #[inline]
+    pub(super) fn adopt_guest_sync<P: rdna::seal::EvaluationPolicy, const COLLECT: bool>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn Arena, r: GuestRange,
+    ) -> Result<Vec<(u64, Vec<u32>)>, &'static str> {
+        let result = self.guest_sync_predicate::<P, COLLECT>(evaluation, arena, r);
+        rdna::consume_decision!(P, evaluation, "draw.stage.buffer_image_sync.consume", result)
+    }
+
     #[inline]
     fn guest_sync_check<const COLLECT: bool, const OBSERVE: bool>(
         &self, arena: &dyn Arena, r: GuestRange,
     ) -> super::super::draw::ProductionCheck<Result<Vec<(u64, Vec<u32>)>, &'static str>> {
-        let result = if r.len == 0 {
-            Ok(Vec::new())
-        } else if let Some(reason) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r)) {
-            Err(reason)
-        } else {
-            self.guest_sync_layers::<COLLECT>(arena, r)
-        };
+        let result = self.adopt_guest_sync::<rdna::seal::Off, COLLECT>(&mut rdna::seal::Evaluation::off(), arena, r);
         super::super::draw::ProductionCheck::new::<OBSERVE>("images/guestsync.rs::guest_sync_check", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }

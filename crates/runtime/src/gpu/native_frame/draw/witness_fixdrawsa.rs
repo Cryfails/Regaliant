@@ -1097,6 +1097,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     ordered_items(&mut visit);
     empty_buffers(&mut visit);
     storage_stages(&mut visit);
+    super::witness_fixm3b3::witnesses(&mut visit);
     table_extents(&mut visit);
     draw_states(&mut visit);
     samplers(&mut visit);

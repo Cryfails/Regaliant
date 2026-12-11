@@ -96,6 +96,25 @@ impl StageFixture {
         Self { module, object, stage, seal, resource, table, dwords, sites }
     }
 
+    /// The unobserved-selection row's inputs: the same markers under the ordered writer log's answer for the stage's reads.
+    fn expected_ordered(&self, inputs: &mut Vec<Input>, at: At, epoch: u64, slot: Option<u32>, provenance: &Provenance) {
+        let (scenario, specialization) = if self.stage == Stage::Vertex { ("ordered_graphics_vertex", "vertex") } else { ("ordered_graphics_pixel", "pixel") };
+        let classes: &[&'static str] = match slot {
+            Some(0) => &["inside", "null"],
+            Some(_) => &["inside", "bound"],
+            None => &["outside"],
+        };
+        for _site in &self.sites {
+            for &class in classes {
+                inputs.push(Input {
+                    row: super::UNOBSERVED_SELECTION, scenario, class,
+                    occurrence: Occurrence { command: at.cmd(), version: epoch, generation: 0 },
+                    run: Run::Fixture, provenance: provenance.clone(), device_offer: 1, specialization,
+                });
+            }
+        }
+    }
+
     fn expected(&self, inputs: &mut Vec<Input>, at: At, epoch: u64, entries: u32, index: u32, slot: Option<u32>) {
         use super::super::wifrange::replay_row;
         let (scenario, specialization) = if self.stage == Stage::Vertex { ("graphics-vertex", "vertex") } else { ("graphics-pixel", "pixel") };
@@ -223,6 +242,12 @@ fn record_with_index(
     rec.cp_write(range, &args).unwrap();
     rec.buffer_use(range, Use::Indirect);
     rec.buffer_use(BufRef { offset: 124, len: 4, ..range }, Use::Read);
+    // The stage's descriptor words were written by one executed command: the writer log held at every draw's read.
+    let reads = vec![(crate::mem::GUEST_BASE, 16)];
+    let (view, ordered) = super::super::wifdraw::indirect::with_fixture_view_held(|view, reader| {
+        let provenance = super::super::wifdraw::stage_t::expected_input(view, reader, super::UNOBSERVED_SELECTION, "vertex", &reads).provenance;
+        (view.clone(), provenance)
+    });
     let fixed = tr::IMAGE_TABLE_LEN;
     let limit = tr::IMAGE_TABLE_MAX;
     let cases = [
@@ -282,13 +307,16 @@ fn record_with_index(
             }
             if seq < 100 + cases.len() as u64 {
                 stage.expected(inputs, at, epoch, entries, index, selected);
+                stage.expected_ordered(inputs, at, epoch, selected, &ordered);
             }
             let (buffer, offset) = gpu.upload_resolved(cb, &block).unwrap();
             let address = gpu.address_of(buffer).unwrap() + offset;
-            scope.shader_probe.begin_graphics(
+            let mut ticket = scope.shader_probe.begin_graphics(
                 at, launch, cb, stage.stage, address, epoch,
                 &[Lookup { table: stage.resource, entries: entries as usize }], arguments, &stage.sites, stage.seal,
-            ).unwrap()
+            ).unwrap();
+            ticket.hold_stage_reads(view.clone(), reads.clone());
+            ticket
         });
         if seq == 108 || seq == 109 {
             scope.shader_probe.test_limit_sites(cb, &tickets[0], (draw - 8) as u32);

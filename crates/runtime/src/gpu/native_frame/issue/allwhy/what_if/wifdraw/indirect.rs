@@ -39,7 +39,7 @@ fn field_row(field: DrawArgField) -> (RowKey<'static>, &'static str) {
 }
 
 pub(super) struct WriterStop {
-    pub(super) name: &'static str,
+    pub(in crate::gpu::native_frame) name: &'static str,
     candidates: Vec<Blocker>,
 }
 
@@ -275,6 +275,13 @@ impl Snapshot {
 /// receives the held view and the reader position; the device buffer is freed after.
 #[cfg(test)]
 pub(in crate::gpu::native_frame) fn with_fixture_view<R>(f: impl FnOnce(&WriterView, At) -> R) -> R {
+    let _stream = crate::gpu::native_frame::bindless::one_stream();
+    with_fixture_view_held(f)
+}
+
+/// The same fixture for a caller that already holds the device stream (the table capture does).
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn with_fixture_view_held<R>(f: impl FnOnce(&WriterView, At) -> R) -> R {
     use super::super::super::writer_log::{Predication, Strength, WriterFence, WriterFences, WriterOwner};
     use super::super::super::{CollectWithWhatIf, ReplayDiagnostics};
     use crate::gpu::native_frame::{compute::GuestRange, bindless, issue::{arena::Written, barrier::VkRecorder, seam::Unrun}};
@@ -284,7 +291,6 @@ pub(in crate::gpu::native_frame) fn with_fixture_view<R>(f: impl FnOnce(&WriterV
 
     const BASE: u64 = crate::mem::GUEST_BASE;
     const READER: At = At { queue: 0, submit: 0, seq: 3, packet: 0x40 };
-    let _stream = bindless::one_stream();
     crate::gpu::vk::init().expect("device for the executed-write fixture");
     let device = crate::gpu::vk::ctx();
     let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;

@@ -639,9 +639,9 @@ const STAGE_BUFFER: DrawRule = DrawRule::new("draw.stage.buffer_descriptor", "-"
 const STAGE_IMAGE: DrawRule = DrawRule::new("draw.stage.image_descriptor", "-", "AMD RDNA2 ISA Tables 45/47 and native shader image access");
 const STAGE_TABLE: DrawRule = DrawRule::new("draw.stage.table_descriptor", "-", STAGE_SOURCE);
 const STAGE_SAMPLER: DrawRule = DrawRule::new("draw.stage.sampler_descriptor", "-", "AMD RDNA2 ISA Table 46; native Vulkan sampler");
-const STAGE_DYNAMIC: DrawRule = DrawRule::new("draw.stage.device_selection", "-", STAGE_SOURCE);
+pub(super) const STAGE_DYNAMIC: DrawRule = DrawRule::new("draw.stage.device_selection", "-", STAGE_SOURCE);
 const RESOURCE_DESCENDANTS: DrawRule = DrawRule::new("draw.stage.resource_descendants", "-", STAGE_SOURCE);
-const STAGE_GUEST_SYNC: DrawRule = DrawRule::new("draw.stage.buffer_image_sync", "-", "Vulkan buffer/image copy availability and native image ledger");
+pub(super) const STAGE_GUEST_SYNC: DrawRule = DrawRule::new("draw.stage.buffer_image_sync", "-", "Vulkan buffer/image copy availability and native image ledger");
 const STAGE_SLOT: DrawRule = DrawRule::new("draw.stage.instance_location", "-", PACKET);
 const STAGE_BIND: DrawRule = DrawRule::new("draw.program.stage_bindings", refusal::STORE_BINDINGS_DIFFER, STAGE_SOURCE);
 const STAGE_SAMPLER_USE: DrawRule = DrawRule::new("draw.program.sampler_view_use", "-", "AMD RDNA2 ISA Table 46 and sampled image/sampler pair");
@@ -1461,6 +1461,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 } else {
                                     visit.check(STAGE_GUEST_SYNC, part, Outcome::Unresolved("guest_sync_preflight_unavailable"), Some(r.base));
                                 }
+                                // The same preflight under its sealed evaluations: the exact facts, then the ordered writer log's
+                                // answer for the bytes read.
+                                if let Some(mut evaluation) = survey_seal::buffer_image_sync(visit, "nonempty_range") {
+                                    cx.images.guest_sync_sealed(&mut evaluation, cx.io.arena, r);
+                                }
+                                if let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::BUFFER_IMAGE_SYNC, STAGE_GUEST_SYNC, stage, &[(r.base, r.len)]) {
+                                    cx.images.guest_sync_sealed(&mut ordered, cx.io.arena, r);
+                                }
                             }
                         }
                         let located = capture_decision(shadow.as_deref_mut(), part + 3, Some(r.base), draw_range_placement::<true>(cx.io.arena, r));
@@ -1523,12 +1531,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if let Some(visit) = &mut shadow {
                             what_if_table_selection(visit, part, res, entries.len(), None);
                             let mut private = allwhy::Evidence::default();
+                            // The descriptor bytes of the stage asked of the ordered writer log once for every slot decision below.
+                            let ordered = wifdraw::stage_t::ordered_provenance(visit, STAGE_DYNAMIC, &io.reads);
                             for (i, entry) in entries.iter().enumerate() {
                                 let which = ((res as u64) << 32) | i as u64;
                                 visit.guarded("table_slot_selected", |visit| {
                                     let uses = io.image_uses_of(res);
                                     let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, entry.as_ref(), uses.reach, None);
                                     visit.result(STAGE_DYNAMIC, part, &admission.value, Some(which));
+                                    // The shader may select any slot: the same admission under the varied slot class and, when an
+                                    // executed command wrote the descriptor bytes, under the ordered writer log's answer.
+                                    let present = entry.is_some();
+                                    let unproven = if present { admission.value.err() } else { None };
+                                    if let Some(mut evaluation) = survey_seal::device_selected_slot(visit, present) {
+                                        let _ = admit_table_entry(&mut evaluation, present, unproven);
+                                    }
+                                    if let Some(provenance) = &ordered
+                                        && let Some(mut evaluation) = wifdraw::stage_t::ordered_decision(visit, survey_seal::DEVICE_SELECTION, stage, provenance.clone())
+                                    {
+                                        let _ = admit_table_entry(&mut evaluation, present, unproven);
+                                    }
                                     if let Some(entry) = entry {
                                         observe_image(cx, &entry.raw, false, true, uses, &mut private, Some(visit));
                                     }

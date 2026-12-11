@@ -13,6 +13,7 @@ use rdna::translate::{Stage, TableLookupSite, TableProbeDrawIndex, TABLE_PROBE_E
 use rdna::kernels::{TABLE_ADDRESS_REFUSED, TABLE_ADDRESS_RESOLVED, TABLE_RESOLVER_MARK_OFFSET,
     TABLE_WORDS_READ, TABLE_WORDS_REFUSED, DISPATCH_GROUP_ACCEPTED, DISPATCH_GROUP_REFUSED};
 use crate::gpu::native_frame::{compute::GuestRange, issue::allwhy::{WriterView, writer_log::ReadWriters}};
+use super::wifdraw::stage_t;
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, TablePartition, TableProbeSeal};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
@@ -40,6 +41,12 @@ const TABLE_SELECTION: RowKey<'static> = RowKey {
     check: "dispatch.resource.table_selection",
     prerequisite: "active shader lookup selected a binding, null, or out-of-range index",
     ..TABLE_ADDRESS
+};
+
+const UNOBSERVED_SELECTION: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "draw/survey.rs::observe_stage_items", part: "missing input",
+    check: "draw.stage.unobserved_device_selection",
+    prerequisite: "descriptor chain or scalar-load words were not saved at this command version; slot index bounds evaluated independently",
 };
 
 fn resolver_input(
@@ -218,10 +225,17 @@ pub(in crate::gpu::native_frame) struct Ticket {
     selection: Result<TableProbeSeal, &'static str>,
     epoch: u64,
     address: u64,
+    /// The draw's descriptor reads of this stage and the writer log held at the draw's read.
+    stage_reads: Option<(WriterView, Vec<(u64, u64)>)>,
 }
 
 impl Ticket {
     pub fn address(&self) -> u64 { self.address }
+
+    /// The stage's descriptor reads, asked of the ordered writer log at the draw's read position when the markers are adopted.
+    pub fn hold_stage_reads(&mut self, view: WriterView, reads: Vec<(u64, u64)>) {
+        self.stage_reads = Some((view, reads));
+    }
 
     pub fn graphics_address(&self) -> u64 {
         debug_assert!(self.stage != Stage::Compute);
@@ -494,7 +508,7 @@ impl Probe {
             device: device_requests, device_offset, args, texture_publications: HashMap::new(),
             #[cfg(test)]
             writer: None,
-            selection: selection.map(|(_, seal)| seal), address,
+            selection: selection.map(|(_, seal)| seal), address, stage_reads: None,
         })
     }
 
@@ -763,7 +777,7 @@ impl Probe {
                         } else if let Some(ticket) = &ticket && let Ok(seal) = ticket.selection {
                             FencedSelection { seal, mask }.record(
                                 scope, ticket.at, readback.first_launch + u64::from(draw),
-                                ticket.epoch, ticket.stage, region, entry, payload, fixture,
+                                ticket.epoch, ticket.stage, region, entry, payload, fixture, ticket.stage_reads.as_ref(),
                             );
                             matched = true;
                         }
@@ -1003,6 +1017,7 @@ impl FencedSelection {
     }
     fn record(
         &self, scope: &mut Scope, at: At, launch: u64, epoch: u64, stage: Stage, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
+        stage_reads: Option<&(WriterView, Vec<(u64, u64)>)>,
     ) {
         let lookup = region.lookup;
         let [extent, selection] = region.partitions;
@@ -1030,6 +1045,33 @@ impl FencedSelection {
                 adopt_lookup(mask, if bound { "bound" } else { "null" }, "table.read.selected_slot");
             } else {
                 adopt_lookup(TABLE_PROBE_OUTSIDE_BIT, "outside", "table.select.index_domain");
+            }
+        }
+        if !compute && (inside || outside) {
+            // The stage's descriptor words were not saved at this command: the GPU's own lookup decided the slot. The same marker is
+            // adopted for the unobserved-selection row, as a device observation and under the ordered writer log's answer.
+            let lookups: &[(u32, &'static str, &'static str)] = if inside {
+                &[(TABLE_PROBE_INSIDE_BIT, "inside", "table.select.index_domain"), (mask, if bound { "bound" } else { "null" }, "table.read.selected_slot")]
+            } else {
+                &[(TABLE_PROBE_OUTSIDE_BIT, "outside", "table.select.index_domain")]
+            };
+            let ordered = stage_reads.map(|(view, reads)| stage_t::ordered_operands(view, run, reads));
+            if let Some(Err(reason)) = &ordered && *reason != "writer_unrecorded" {
+                scope.replay_finding(at, Some(UNOBSERVED_SELECTION), "native_stage_descriptor_lookup", reason, format_args!("launch={launch} stage={stage:?}"));
+            }
+            for &(mask, class, predicate) in lookups {
+                let mut adopt_as = |scenario, provenance| {
+                    let input = Input {
+                        row: UNOBSERVED_SELECTION, scenario, class, occurrence, run, provenance, device_offer, specialization,
+                    };
+                    adopt(scope, input, &FencedSelection { seal: self.seal, mask }, predicate);
+                };
+                adopt_as(scenario, Provenance::DeviceTableLookup {
+                    resource: lookup.table, index, entries: lookup.entries as u32, slot: inside.then_some(payload),
+                });
+                if let Some(Ok(provenance)) = &ordered {
+                    adopt_as(if stage == Stage::Vertex { "ordered_graphics_vertex" } else { "ordered_graphics_pixel" }, provenance.clone());
+                }
             }
         }
         let rows = [

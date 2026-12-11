@@ -2055,7 +2055,7 @@ pub(crate) fn limit_vertex_inputs(spec: &mut Spec, fmt: &translate::fmtplan::For
 /// fragment output Locations (`rdna::translate::mrt_fit`: a stage that already fits is unchanged).
 pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     one_form_mrt_unfit(mrt, code);
-    translate::mrt_fit(mrt, translate::mrt_exports(code), output_location_limit());
+    translate::mrt_fit(mrt, translate::mrt_exports_written(code), output_location_limit());
 }
 
 /// The spec of a second form of a pixel stage (`forms`): the stored translation's spec with the colour slots the key names. Each
@@ -2065,7 +2065,7 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
 /// slot 1 as the second blend source (`translate::MRT_SRC1`) and no other slot; it needs both slots exported and slot 1 able to be a
 /// float (the second source of a blend is never an integer). Translation time only; nothing per draw.
 pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::forms::FormKey) -> Result<Spec, &'static str> {
-    let exported = translate::mrt_exports(code);
+    let exported = translate::mrt_exports_written(code);
     let mut unfit = stored.mrt;
     one_form_mrt_unfit(&mut unfit, code);
     let mut spec = stored.clone();

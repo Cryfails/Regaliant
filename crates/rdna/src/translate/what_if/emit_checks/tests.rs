@@ -974,7 +974,8 @@ fn export_target_and_enable_domains_refuse_undefined_forms() {
                     Err(EXP_TARGET.site.refusal)
                 } else if packed && !matches!(en, 0 | 3 | 12 | 15) {
                     Err(EXP_COMPRESSED_EN.site.refusal)
-                } else if en == 0 && target != 9 {
+                } else if en == 0 && target > 9 {
+                    // export_enable_empty_color_no_write: EN=0 writes no channel for MRT0-7, MRTZ and NULL; POS, PRIM and PARAM stay named.
                     Err(EXP_EMPTY_EN.site.refusal)
                 } else {
                     Ok(())
@@ -990,7 +991,7 @@ fn export_target_and_enable_domains_refuse_undefined_forms() {
     for (word, refusal) in [
         (0xf800_00af, EXP_TARGET),
         (0xf800_0401, EXP_COMPRESSED_EN),
-        (0xf800_0000, EXP_EMPTY_EN),
+        (0xf800_00c0, EXP_EMPTY_EN),
     ] {
         let code = decode(&[word, 0, END]);
         let actual = translate::translate_for_stage(
@@ -1003,6 +1004,110 @@ fn export_target_and_enable_domains_refuse_undefined_forms() {
         );
         assert!(actual.err().unwrap().starts_with(refusal.site.refusal));
     }
+}
+
+/// Output-class variables of a module that carry a Location (the fragment colour outputs).
+fn colour_output_locations(spirv: &[u32]) -> Vec<u32> {
+    let mut loader = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+    let m = loader.module();
+    let mut found = Vec::new();
+    for v in m.types_global_values.iter().filter(|i| i.class.opcode == rspirv::spirv::Op::Variable) {
+        if !matches!(v.operands.first(), Some(rspirv::dr::Operand::StorageClass(rspirv::spirv::StorageClass::Output))) {
+            continue;
+        }
+        let id = v.result_id.unwrap();
+        for i in &m.annotations {
+            if let (Some(rspirv::dr::Operand::IdRef(x)), Some(rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::Location)), Some(rspirv::dr::Operand::LiteralBit32(l))) =
+                (i.operands.first(), i.operands.get(1), i.operands.get(2))
+                && *x == id
+            {
+                found.push(*l);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+fn export_output(words: &[u32], spec: &Spec) -> Result<Output, String> {
+    let code = decode(words);
+    translate::translate_for_stage(&code, &Plan::default(), spec, SgFrame::Exact32, 32, false)
+}
+
+/// `export_enable_empty_color_no_write` (owner G391, best evidence: the NULL target's EN=0 meaning in ISA Table 106, the game's own
+/// `exp mrt0 off,off,off,off done`, LLVM gfx10_exp.txt): EN=0 to MRT0-7 or MRTZ lowers as no write for every slot, with COMPR 0 and 1, DONE
+/// and VM kept; POS, PRIM and PARAM stay refused by name; a real export is unchanged.
+#[test]
+fn empty_enable_colour_and_depth_exports_lower_as_no_write_exports() {
+    let mut spec = ps_spec(&[]);
+    for slot in 0..8 {
+        spec.mrt[slot] = translate::MrtSpec { export_format: 1, class: 0 };
+    }
+    let word = |target: u32, compr: u32, en: u32, done: u32, vm: u32| 0xf800_0000 | vm << 12 | done << 11 | compr << 10 | target << 4 | en;
+    for target in 0..=8u32 {
+        for compr in 0..2 {
+            for (done, vm) in [(0, 0), (1, 0), (1, 1)] {
+                let out = export_output(&[word(target, compr, 0, done, vm), 0, END], &spec)
+                    .unwrap_or_else(|why| panic!("target {target} COMPR={compr}: {why}"));
+                assert_eq!(out.mrt_mask, 0, "target {target}: no slot is exported");
+                assert!(!out.writes_depth, "target {target}: no depth written");
+                assert!(colour_output_locations(&out.spirv).is_empty(), "target {target}: no output declared");
+                assert!(out.warnings.iter().all(|w| !w.contains("export_enable_empty")), "{:?}", out.warnings);
+                // The same program without any export is the same module as one with the no-write export, but for the VM kill.
+                if vm == 0 {
+                    let bare = export_output(&[END], &spec).unwrap();
+                    assert_eq!(out.mrt_mask, bare.mrt_mask);
+                    assert_eq!(colour_output_locations(&out.spirv), colour_output_locations(&bare.spirv));
+                }
+            }
+        }
+    }
+    // The NULL target keeps its meaning and POS0-4, PRIM and PARAM keep the named refusal.
+    export_output(&[word(9, 0, 0, 1, 0), 0, END], &spec).unwrap();
+    for target in [12, 13, 14, 15, 16, 20, 32, 33, 63] {
+        let why = export_output(&[word(target, 0, 0, 1, 0), 0, END], &spec).err().unwrap();
+        assert!(why.starts_with("export_enable_empty_non_null"), "target {target}: {why}");
+    }
+    // A real export is unchanged: slot 0 with EN=0xf is exported, declares its one output at Location 0, with no refusal.
+    let real = export_output(&[word(0, 0, 0xf, 1, 0), 0, END], &spec).unwrap();
+    assert_eq!(real.mrt_mask, 1);
+    assert_eq!(colour_output_locations(&real.spirv), vec![0]);
+    // A no-write export after a real one to the same slot leaves the real one: slot 0 stays exported, one output.
+    let both = export_output(&[word(0, 0, 0xf, 0, 0), 0, word(0, 0, 0, 1, 0), 0, END], &spec).unwrap();
+    assert_eq!(both.mrt_mask, 1);
+    assert_eq!(colour_output_locations(&both.spirv), vec![0]);
+    // A slot only a no-write export names has no Location of its own (`mrt_locations` over the exported slots, the same function the
+    // draw's remap runs over `mrt_mask`). With slots 0 and 1 both split (three Locations each), slot 1 takes Locations 0 to 2 when slot 0
+    // has only a no-write export, whichever export comes first, and 3 to 5 when slot 0 has a real one.
+    let mut split = spec.clone();
+    split.mrt[0] = translate::MrtSpec { export_format: 1, class: translate::MRT_SPLIT };
+    split.mrt[1] = split.mrt[0];
+    for words in [
+        vec![word(0, 0, 0, 0, 0), 0, word(1, 0, 0xf, 1, 0), 0, END],
+        vec![word(1, 0, 0xf, 0, 0), 0, word(0, 0, 0, 1, 0), 0, END],
+    ] {
+        let out = export_output(&words, &split).unwrap();
+        assert_eq!(out.mrt_mask, 0b10);
+        assert_eq!(colour_output_locations(&out.spirv), vec![0, 1, 2]);
+        let plain = export_output(&words, &spec).unwrap();
+        assert_eq!(colour_output_locations(&plain.spirv), vec![1]);
+    }
+    let out = export_output(&[word(0, 0, 0xf, 0, 0), 0, word(1, 0, 0xf, 1, 0), 0, END], &split).unwrap();
+    assert_eq!(out.mrt_mask, 0b11);
+    assert_eq!(colour_output_locations(&out.spirv), vec![0, 1, 2, 3, 4, 5]);
+    // The unstrict (live) form keeps counting the slot: slot 1 follows slot 0's three Locations.
+    let live = translate::translate_for_subgroup(&decode(&[word(0, 0, 0, 0, 0), 0, word(1, 0, 0xf, 1, 0), 0, END]), &Plan::default(), &split, 32).unwrap();
+    assert_eq!(live.mrt_mask, 0b11);
+    // The helpers the native side asks.
+    let code = decode(&[word(0, 0, 0, 1, 0), 0, word(2, 0, 3, 1, 0), 0, END]);
+    assert_eq!(translate::mrt_exports(&code), 0b101);
+    assert_eq!(translate::mrt_exports_written(&code), 0b100);
+    assert!(translate::export_writes_nothing(&code[0]) && !translate::export_writes_nothing(&code[1]));
+    // Unstrict (live) translation is as it was: the export still declares its output.
+    let code = decode(&[word(0, 0, 0, 1, 0), 0, END]);
+    let live = translate::translate_for_subgroup(&code, &Plan::default(), &spec, 32).unwrap();
+    assert_eq!(live.mrt_mask, 1);
 }
 
 #[test]

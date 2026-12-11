@@ -491,5 +491,5 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
 fn output_locations(program: &super::Program) -> u32 {
     let Some(ps) = &program.ps else { return 0 };
     let (Ok(spec), Ok(code)) = (ps.key_spec(), rdna::decode_program(&ps.code)) else { return 0 };
-    rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports(&code))
+    rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports_written(&code))
 }

@@ -79,7 +79,7 @@ pub mod sgframe;
 pub use sgframe::{translate_for_stage, translate_in_frame, SgFrame};
 pub mod pops;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
-pub use mem::{mrtz_alpha, NGG_WAVE_INFO};
+pub use mem::{export_writes_nothing, mrtz_alpha, EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE, NGG_WAVE_INFO};
 #[cfg(any(test, feature = "swz-marks-unrolled"))]
 pub use mem::set_swz_marks_unrolled;
 pub mod native;
@@ -383,6 +383,12 @@ pub fn mrt_slot_classes(m: &MrtSpec) -> &'static [u8] {
 /// The colour slots (bit each) a program exports (the export target field of EXP, RDNA 2 ISA section 13.8: 0 to 7).
 pub fn mrt_exports(code: &[Inst]) -> u32 {
     code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
+}
+
+/// The colour slots (bit each) a strict translation writes: `mrt_exports` without the exports `export_enable_empty_color_no_write` makes
+/// no-write (a slot only such an export names has no output, no Location and no attachment write). Cost: one pass at stage preparation.
+pub fn mrt_exports_written(code: &[Inst]) -> u32 {
+    code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8 && !export_writes_nothing(i)).fold(0u32, |m, i| m | 1 << i.exp_target())
 }
 
 /// Whether the pixel program exports a sample mask: an export to the Z target (target 8) that carries it, as `mem::mrtz` reads the export (Mesa
@@ -5091,7 +5097,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         out_mrt_split: HashMap::default(),
-        mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
+        // A strict translation names no Location for a slot only a no-write export (`EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`) names, as the
+        // draw's remap (`mrt_locations` over `Output::mrt_mask`) does not.
+        mrt_at: mrt_locations(&spec.mrt, if strict_pops { mrt_exports_written(code) } else { mrt_exports(code) }),
         clip_var: None,
         cull_var: None,
         out_psize: None,

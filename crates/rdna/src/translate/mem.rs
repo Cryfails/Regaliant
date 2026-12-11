@@ -6815,10 +6815,27 @@ pub fn mrtz_alpha(insts: &[Inst]) -> bool {
     insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
 }
 
+/// The rule for an export with EN=0 to a colour target (MRT0-7) or MRTZ, named `export_enable_empty_color_no_write`. Best evidence (owner
+/// G391: no console to ask, a general answer is taken): RDNA 2 ISA Table 106 (EXP EN) and Table 56 give EN=0 the meaning "no channel
+/// is written" for the NULL pixel shader export; the game's own compiled pixel programs emit `exp mrt0 off,off,off,off done` and the
+/// console runs them; LLVM's AMDGPU gfx10 disassembler test (`gfx10_exp.txt`) accepts the form. So the export writes no channel of its
+/// target: no output is declared or stored for the location, DONE still ends the export sequence and VM keeps its meaning (a lane the
+/// valid mask names inactive is killed). Vulkan leaves a colour attachment's value undefined where the fragment program writes nothing
+/// to its location, so the draw gives such a location no attachment write (`ColorSelect::mask` follows `Output::mrt_mask`, which only
+/// an export with a channel sets). EN=0 to POS0-4, PRIM and PARAM stays the refusal `export_enable_empty_non_null`. Strict translation
+/// only; the unstrict (live) form is unchanged. Cost: none per draw; one compare per export at translation time.
+pub const EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE: &str = "export_enable_empty_color_no_write";
+
+/// An export `export_enable_empty_color_no_write` applies to: no enabled channel, to MRT0-7 or MRTZ.
+pub fn export_writes_nothing(ins: &Inst) -> bool {
+    ins.enc == Enc::Exp && ins.exp_target() <= 8 && ins.exp_en() == 0
+}
+
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     if tr.strict_pops {
         super::emit::export_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
     }
+    let no_write = tr.strict_pops && export_writes_nothing(ins);
     // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
     // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
     // translation (`exp_done` is read by no rule: both values give the same module). Cost: none.
@@ -6827,6 +6844,9 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let f = tr.t.f32;
     let mut vals = Vec::new();
     for k in 0..4 {
+        if no_write {
+            break; // no channel is enabled: no source register is read
+        }
         let v = tr.vreg(ins.exp_src(k) as u32)?;
         vals.push(v);
     }
@@ -6842,6 +6862,10 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         super::pops_end(tr)?;
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
+    }
+    if no_write {
+        // `EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`: DONE and VM were handled above; nothing is written and no output is declared.
+        return Ok(());
     }
     match decisions::export_target(&mut tr.emission, Some(ins.pc), tgt) {
         ExportTarget::Color => {

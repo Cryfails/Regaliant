@@ -615,7 +615,8 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
         // The export target field of EXP (RDNA 2 ISA, section 13.8 "Export"): 0 to 7 are the colour targets.
         if inst.enc == rdna::Enc::Exp {
             let target = inst.exp_target();
-            if target < 8 {
+            // An export with no enabled channel writes nothing (`export_enable_empty_color_no_write`): it does not export its slot.
+            if target < 8 && !rdna::translate::export_writes_nothing(inst) {
                 f.exports |= 1 << target;
             }
         }

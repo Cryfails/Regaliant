@@ -596,7 +596,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
         Outcome::AssumedSelector { taken, proof, route } => format!("mode=ASSUMED({proof}) selector={route} taken={taken}"),
         Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
-        Outcome::ImageTainted { pass, specimen } => format!("mode=ASSUMED({specimen}) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::ImageTainted { pass, specimen } => format!("mode=ASSUMED({specimen}) outcome={} tainted=true sample_only=true reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -639,7 +639,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::MaskEqual { .. } => Some(4),
         Outcome::ImageDomain(domain) if domain.depends() => Some(4),
         Outcome::ImageFenceDomain(domain) if domain.depends() => Some(4),
-        Outcome::ImageFenceDomain(wifimg::fence::Domain::TableCount { index: u32::MAX }) => Some(2),
+        Outcome::ImageFenceDomain(domain) if domain.fails_for_all() => Some(2),
         Outcome::Tainted { pass: false } | Outcome::ImageTainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,

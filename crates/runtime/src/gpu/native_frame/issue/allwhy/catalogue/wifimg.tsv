@@ -83,7 +83,7 @@ images/refill.rs::refill_plan_with	image.refill.cell	8	depth format and transfer
 images/refill.rs::refill_plan_with	image.refill.cell	9	colour format texel size	V	VkFormat and native format table
 images/refill.rs::refill_plan_with	image.refill.cell	10	one level and layer	V	native Entry::reach and layer range
 images/refill.rs::refill_plan_with	image.refill.cell	11	device-written source	P	actual native detile pipeline offer
-images/refill.rs::refill_plan_with	image.refill.gpu_written_newer	0	cell range and write stamp	T	Arena::gpu_written_newer
+images/refill.rs::refill_plan_with	image.refill.gpu_written_newer	0|1	cell range and write stamp	T	Arena::gpu_written_newer
 images/refill.rs::refill_plan_with	image.refill.cpu_or_gpu_route	0	cell range	T	Arena::gpu_written
 images/refill.rs::refill_plan_with	image.refill.sync_requirement	0|1	newer held image can own bytes	T	native guestsync and range
 images/depth_restore.rs::restore_saved_depth	image.depth.restore.route	0	sample count	V	Vulkan sample flags and native single-sample/HTILE route
@@ -162,7 +162,7 @@ images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.restore.so
 images/sparse/depth_remap.rs::restore_single_sample_htile	forward:single_sample_sources	0|1	per applicable plane and layer	T	image.depth.restore.source
 images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.restore.batch	3	CPU/clear commands and actual result	P	Vulkan Copy Commands and native clear recording
 images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.pending_htile_fill	0	HTILE range and pending writes	T	native metaclear::Pending
-images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.single_sample_ingest	0	known raw layout and region	T	native ingest_incoming
+images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.single_sample_ingest	0|1	known raw layout and region or a pending metadata encoding	T	native ingest_incoming and AMD PAL Gfx9Htile
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	7	nonempty transfer list	P	Vulkan depth/stencil copy queue requirements
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	8	queue permits transfer	P	upload_single_sample_remap actual result
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	9	sample jobs and held state	P	restore_samples_to_held actual result
@@ -181,10 +181,10 @@ resolve.rs::strict_check_observed	image.fence.writer_prefix	0	buffer/load USE an
 resolve.rs::strict_check_observed	image.fence.observed_stencil_or_colour_slot	0	image USE refers to a selected slot	T	resolver mark identity
 resolve.rs::strict_check_observed	image.fence.global_taint	0	first actual resolver failure	T	native ring_taints_after
 resolve.rs::record_picture_batches	image.fence.picture_jobs	0	resolver selected picture route	P	native jobs and reported ring limit
-resolve.rs::record_picture_batches	image.fence.picture_batch_begin	0	picture ring can start next batch	P	native descriptor_ring pending fence
+resolve.rs::record_picture_batches	image.fence.picture_batch_begin	0|1	picture ring and next job layout after previous batch fence	P	native descriptor_ring pending fence and resolver job ABI
 resolve.rs::record_picture_batches	image.fence.picture_batch_record	0|1	actual job record	P	Vulkan recorder and resolver return
-resolve.rs::record_picture_batches	image.fence.picture_intermediate_wait	0	nonfinal batch	P	vkWaitForFences actual return
+resolve.rs::record_picture_batches	image.fence.picture_intermediate_wait	0|1	nonfinal batch and next job layout	P	vkWaitForFences actual return and resolver job ABI
 resolve.rs::record_picture_batches	image.fence.picture_wait	0	resolver advertised device picture reads	P	Vulkan vkWaitForFences and native scheduler
 prtpics/descriptor.rs::drain_after_fence	image.fence.picture_drain	0	successful picture fence and pending batch	P	Vulkan Host Synchronization and native picture ring pending bit
 prtpics/descriptor.rs::drain_after_fence	image.fence.picture_drain	1	mapped descriptor ring count and overflow	V	native picture ring capacity and kernel ABI
-prtpics/descriptor.rs::drain_after_fence	image.fence.picture_batch_entries	0	successful picture fence and readable entry interval	T	rdna::translate::ring USE ABI
+prtpics/descriptor.rs::drain_after_fence	image.fence.picture_batch_entries	0|1	successful picture fence, readable entry interval and overflow censoring	T	rdna::translate::ring USE ABI

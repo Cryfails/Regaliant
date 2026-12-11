@@ -2483,6 +2483,12 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 mod tests;
 
 #[cfg(test)]
+pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    tests::wifimg_fence_witnesses(witnesses);
+    sparse::wifimg_fence_witnesses(witnesses);
+}
+
+#[cfg(test)]
 pub(super) use tests::planes::fast_clear::with_depthfix_clear;
 
 #[cfg(test)]

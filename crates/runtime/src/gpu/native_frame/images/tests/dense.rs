@@ -221,8 +221,8 @@ fn a_change_outside_the_covered_bytes_changes_nothing() {
     assert_eq!(dense::changes(&d, &[(l1.0 + mid - 8, l1.0 + mid + 8)]), vec![(1, Action::Refill)]);
 }
 
-#[test]
-fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_real_proofs() {
+pub(super) fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_real_proofs(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
     use super::refill::{entry, layout_of};
     let base = 0x60_0000;
     let layout = layout_of(24, 56, 256, 256, 1, 2);
@@ -233,12 +233,17 @@ fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_real_proofs() 
     assert!(touches(base - 16, base + 1));
     assert!(touches(end - 1, end));
     assert!(!touches(end, end + 16));
+    witnesses.record(wf::DENSE_DEPTH, [(base - 16, base), (end - 1, end)].map(|(lo, hi)|
+        wf::assumed(touches(lo, hi), "tracked_depth_plane_identity")));
     for samples in [1, 2, 4, 8, 16] {
         for offered in [false, true] {
             assert_eq!(msaaimg::store_refusal_of(samples, vk::Format::D32_SFLOAT, offered),
                 (samples > 1).then_some(name::IMAGE_MSAA_DEPTH));
-            assert_eq!(msaaimg::store_refusal_of(samples, vk::Format::R8G8B8A8_UNORM, offered),
-                (samples > 1 && !offered).then_some(name::IMAGE_MSAA_STORAGE));
+            let color = msaaimg::store_refusal_of(samples, vk::Format::R8G8B8A8_UNORM, offered);
+            assert_eq!(color, (samples > 1 && !offered).then_some(name::IMAGE_MSAA_STORAGE));
+            if samples > 1 {
+                witnesses.record(wf::DENSE_MSAA, [wf::assumed(color.is_none(), "msaa_fragment_layout_available")]);
+            }
         }
     }
 }

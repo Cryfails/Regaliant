@@ -151,6 +151,8 @@ pub(crate) struct Visit {
 pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
+    pub(in crate::gpu::native_frame) sparse_host_offer: crate::gpu::native_frame::images::sparse::make::ProbeMemo,
+    pub(in crate::gpu::native_frame) stencil_modes: BTreeMap<(u32, u32, u32, u32), u64>,
 }
 
 impl Visits {

@@ -86,7 +86,7 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
     let mut visits = if W::ENABLED { images.picture_what_if_visits() } else { None };
     let mut chunks = jobs.chunks(limit).peekable();
     if W::ENABLED && let Some(v) = &mut visits {
-        v.check(wf::PICTURE_JOBS, 0, wf::selector(!jobs.is_empty(), "nonempty_resolver_jobs"), Some(jobs.len() as u64), None);
+        v.check(wf::PICTURE_JOBS, 0, wf::assumed(!jobs.is_empty() && (1..=MAX_JOBS).contains(&limit), "resolver_selected_picture_route"), Some(jobs.len() as u64), None);
     }
     let mut batch = 0;
     while let Some(chunk) = chunks.next() {
@@ -94,7 +94,14 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
         if W::ENABLED && let Some(v) = &mut visits {
             v.result(wf::PICTURE_BEGIN, 0, &opened, Some(batch as u64));
             if opened.is_err() {
-                wf::residual(v, wf::PICTURE_RECORD, "available_picture_descriptor_batch", Some(batch as u64));
+                let result = check_picture_job_layout(chunk);
+                v.check(wf::PICTURE_BEGIN, 1, wf::assumed(result.is_ok(), "prior_picture_batch_has_fenced"), Some(batch as u64), result.err());
+                v.check(wf::PICTURE_RECORD, 0, wf::assumed(result.is_ok(), "picture_batch_available_for_encoding"), Some(batch as u64), result.err());
+                wf::residual(v, wf::PICTURE_RECORD, "picture_vulkan_recording_unattempted", Some(batch as u64));
+                if let Some(next) = chunks.peek() {
+                    observe_next_picture_layout(v, next, batch as u64);
+                    wf::residual(v, wf::PICTURE_WAIT, "picture_submission_unattempted", Some(batch as u64));
+                }
             }
         }
         let ring = opened?;
@@ -104,16 +111,20 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
         if W::ENABLED && let Some(v) = &mut visits {
             v.result(wf::PICTURE_RECORD, 0, &recorded, Some(batch as u64));
             if let Ok(dispatched) = recorded {
-                v.check(wf::PICTURE_RECORD, 1, wf::selector(dispatched, "resolver_dispatched"), Some(batch as u64), None);
+                v.check(wf::PICTURE_RECORD, 1, Outcome::Exact(dispatched), Some(batch as u64), None);
+            } else if let Some(next) = chunks.peek() {
+                observe_next_picture_layout(v, next, batch as u64);
+                wf::residual(v, wf::PICTURE_WAIT, "picture_submission_unattempted", Some(batch as u64));
             }
         }
         recorded?;
-        if chunks.peek().is_some() {
+        if let Some(next) = chunks.peek() {
             // Vulkan vkWaitForFences: "If the condition is satisfied when
             // vkWaitForFences is called, then it returns immediately."
             let waited = rec.wait_picture_resolve();
             if W::ENABLED && let Some(v) = &mut visits {
                 v.result(wf::PICTURE_WAIT, 0, &waited, Some(batch as u64));
+                observe_next_picture_layout(v, next, batch as u64);
                 if waited.is_err() {
                     wf::residual(v, wf::PICTURE_ENTRIES, "successful_intermediate_picture_fence", Some(batch as u64));
                 }
@@ -125,6 +136,14 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
         if W::ENABLED { batch += 1; }
     }
     Ok(())
+}
+
+fn observe_next_picture_layout(
+    v: &mut super::issue::allwhy::what_if::wifimg::Visits, next: &[Job], batch: u64,
+) {
+    use super::issue::allwhy::what_if::wifimg::fence as wf;
+    let result = check_picture_job_layout(next);
+    v.check(wf::PICTURE_WAIT, 1, wf::assumed(result.is_ok(), "intermediate_picture_fence_completed"), Some(batch + 1), result.err());
 }
 
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
@@ -396,7 +415,7 @@ pub fn sampler_view(mut imgs: Vec<usize>, t_of: impl Fn(usize) -> Option<[u32; 8
 /// record cannot hold.
 pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
     let mut r = vec![0u32; rdna::kernels::RESOLVE_JOB_DWORDS as usize];
-    if job.words.len() > 8 {
+    if !word_count_fits(job) {
         return Err(refusal::REFUSED);
     }
     let p = job.purposes;
@@ -452,7 +471,7 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
                 r[at + 1] = *v;
             }
             Src::Chain(c) => {
-                if c.ops.len() > rdna::kernels::RESOLVE_MAX_OPS {
+                if !op_count_fits(c) {
                     return Err(refusal::REFUSED);
                 }
                 r[at] = 1 | (c.ops.len() as u32) << 8;
@@ -469,7 +488,7 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
                         Op::Lo(v) => (rdna::kernels::OP_LO, v),
                         Op::Hi(v) => (rdna::kernels::OP_HI, v),
                     };
-                    if v >= 1 << 30 {
+                    if !op_value_fits(v) {
                         return Err(refusal::REFUSED);
                     }
                     r[at + 3 + i] = code << 30 | v;
@@ -478,6 +497,34 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
         }
     }
     Ok(r)
+}
+
+fn word_count_fits(job: &Job) -> bool { job.words.len() <= 8 }
+fn op_count_fits(chain: &Chain) -> bool { chain.ops.len() <= rdna::kernels::RESOLVE_MAX_OPS }
+fn op_value_fits(value: u32) -> bool { value < 1 << 30 }
+
+/// The resolver ABI checks still have all their operands before a batch can
+/// begin or after its preceding wait fails. API and record outcomes still
+/// require a real recording. No encoded job is made during this evaluation.
+fn check_picture_job_layout(jobs: &[Job]) -> Result<(), &'static str> {
+    for job in jobs {
+        if !word_count_fits(job) {
+            return Err(refusal::REFUSED);
+        }
+        if job.args.is_some() {
+            continue;
+        }
+        for src in &job.words {
+            let Src::Chain(chain) = src else { continue };
+            if !op_count_fits(chain) || chain.ops.iter().any(|op| {
+                let (Op::Deref64(value) | Op::Deref32(value) | Op::AlignedDeref32(value) | Op::Lo(value) | Op::Hi(value)) = *op;
+                !op_value_fits(value)
+            }) {
+                return Err(refusal::REFUSED);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The kernel's run table records: `{start, end, device address}` of each run, 8 dwords each.
@@ -1080,7 +1127,7 @@ pub(super) fn strict_check_observed(uses: &[UseEntry], unrun: &Unrun, frame: &mu
     strict_check_into::<true, false>(uses, unrun, Some(frame), |_, _| {})
 }
 
-pub(super) fn strict_check_what_if(uses: &[UseEntry], unrun: &Unrun, frame: &mut super::issue::allwhy::Frame) -> (Vec<Hole>, super::issue::allwhy::what_if::wifimg::Visits) {
+pub(super) fn strict_check_what_if(uses: &[UseEntry], unrun: &Unrun, frame: &mut super::issue::allwhy::Frame, complete_uses: bool) -> (Vec<Hole>, super::issue::allwhy::what_if::wifimg::Visits) {
     use super::issue::allwhy::what_if::{Outcome, wifimg as w};
     let mut visits = w::Visits::default();
     let mut failed = false;
@@ -1090,7 +1137,8 @@ pub(super) fn strict_check_what_if(uses: &[UseEntry], unrun: &Unrun, frame: &mut
             UseVisit::Prefix { writer, unknown } => {
                 let pass = writer.is_none() && unknown == 0;
                 let reason = (!pass).then_some(super::compute::refusal::UNRUN_WRITER_READ);
-                visits.ring(entry.queue, entry.seq, wf::WRITER_PREFIX, Outcome::Exact(pass), entry.addr, reason);
+                visits.ring(entry.queue, entry.seq, wf::WRITER_PREFIX,
+                    wf::tainted(pass, "fenced_buffer_use_and_command_time_writer_prefix"), entry.addr, reason);
                 if !pass {
                     visits.ring(entry.queue, entry.seq, wf::WRITER_PREFIX,
                         Outcome::Unresolved("repaired_writer_bytes_at_resolver_read"), entry.extra, reason);
@@ -1099,21 +1147,25 @@ pub(super) fn strict_check_what_if(uses: &[UseEntry], unrun: &Unrun, frame: &mut
             }
             UseVisit::Slot { unproven } => {
                 visits.ring(entry.queue, entry.seq, wf::OBSERVED_SLOT,
-                    if unproven { wf::tainted(false, "use_image_equals_fenced_binding_and_slot") } else { Outcome::Exact(true) },
+                    wf::tainted(!unproven, "use_image_equals_fenced_binding_and_slot"),
                     (entry.addr << 32) | u64::from(entry.extra as u32), unproven.then_some("ring_image_command_time_refusal"));
                 return;
             }
             UseVisit::First => {
                 failed = true;
-                visits.ring(entry.queue, entry.seq, wf::GLOBAL_TAINT, Outcome::Exact(false), u64::from(entry.seq),
+                visits.ring(entry.queue, entry.seq, wf::GLOBAL_TAINT, wf::tainted(false, "fenced_uses_and_command_time_marks"), u64::from(entry.seq),
                     Some("ring_taints_after"));
                 return;
             }
             UseVisit::Checked { marked, hole } => observe_result(&mut visits, entry, marked, hole),
         }
     });
-    if !failed {
-        visits.check(w::fence::GLOBAL_TAINT, 0, Outcome::Exact(true), None, None);
+    if !complete_uses {
+        for rule in [w::fence::WRITER_PREFIX, w::fence::OBSERVED_SLOT, w::fence::GLOBAL_TAINT] {
+            w::fence::residual(&mut visits, rule, "canonical_ring_dropped_resolver_entries", None);
+        }
+    } else if !failed {
+        visits.check(w::fence::GLOBAL_TAINT, 0, w::fence::tainted(true, "fenced_uses_and_command_time_marks"), None, None);
     }
     (checked, visits)
 }
@@ -1230,7 +1282,7 @@ fn strict_check_into<const ALL_WHY: bool, const OBSERVE: bool>(uses: &[UseEntry]
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     fn picture_resolver_preserves_saturated_canonical_ring_and_native_binding() {
         use super::*;
@@ -1521,8 +1573,7 @@ mod tests {
         assert_eq!(encode(&far, 0, 0, 0), Err(refusal::REFUSED));
     }
 
-    #[test]
-    fn the_strict_check_names_the_cpus_own_hole_and_taints_after_the_first() {
+    pub(in crate::gpu::native_frame) fn the_strict_check_names_the_cpus_own_hole_and_taints_after_the_first(witnesses: &mut super::super::issue::allwhy::what_if::wifimg::fence::Witnesses) {
         use super::super::compute::GuestRange;
         let mut unrun = Unrun::default();
         unrun.cmd = 5;
@@ -1555,24 +1606,34 @@ mod tests {
         use super::super::issue::allwhy::{CollectWithWhatIf, ReplayDiagnostics, what_if::{Outcome, wifimg::fence as wf}};
         let mut frame = CollectWithWhatIf::start(&Default::default(), 2);
         *MARKS.lock() = Some(marks());
-        let (observed, visits) = strict_check_what_if(&uses, &unrun, CollectWithWhatIf::collecting(&mut frame));
+        let (observed, visits) = strict_check_what_if(&uses, &unrun, CollectWithWhatIf::collecting(&mut frame), true);
         assert_eq!(observed.iter().map(ToString::to_string).collect::<Vec<_>>(),
             h.iter().map(ToString::to_string).collect::<Vec<_>>());
         let unknown = Outcome::Unresolved("repaired_writer_bytes_at_resolver_read");
+        let prefix = |pass| wf::tainted(pass, "fenced_buffer_use_and_command_time_writer_prefix");
+        let taint = |pass| wf::tainted(pass, "fenced_uses_and_command_time_marks");
         assert_eq!(visits.fence_outcomes(wf::WRITER_PREFIX), [
-            Outcome::Exact(true), Outcome::Exact(false), unknown, Outcome::Exact(true), Outcome::Exact(false), unknown,
+            prefix(true), prefix(false), unknown, prefix(true), prefix(false), unknown,
         ]);
         assert_eq!(visits.fence_outcomes(wf::OBSERVED_SLOT), [
-            wf::tainted(false, "use_image_equals_fenced_binding_and_slot"), Outcome::Exact(true),
+            wf::tainted(false, "use_image_equals_fenced_binding_and_slot"), wf::tainted(true, "use_image_equals_fenced_binding_and_slot"),
         ]);
-        assert_eq!(visits.fence_outcomes(wf::GLOBAL_TAINT), [Outcome::Exact(false)]);
+        assert_eq!(visits.fence_outcomes(wf::GLOBAL_TAINT), [taint(false)]);
+        for rule in [wf::WRITER_PREFIX, wf::OBSERVED_SLOT, wf::GLOBAL_TAINT] {
+            witnesses.record(rule, visits.fence_outcomes(rule));
+        }
         // Nothing wrong: no hole and no taint.
         *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
         let clean = [use_(4, rc::USE_BUFFER, 0x1080, 8)];
-        let (holes, visits) = strict_check_what_if(&clean, &unrun, CollectWithWhatIf::collecting(&mut frame));
+        let (holes, visits) = strict_check_what_if(&clean, &unrun, CollectWithWhatIf::collecting(&mut frame), true);
         assert!(holes.is_empty());
-        assert_eq!(visits.fence_outcomes(wf::WRITER_PREFIX), [Outcome::Exact(true)]);
-        assert_eq!(visits.fence_outcomes(wf::GLOBAL_TAINT), [Outcome::Exact(true)]);
+        assert_eq!(visits.fence_outcomes(wf::WRITER_PREFIX), [prefix(true)]);
+        assert_eq!(visits.fence_outcomes(wf::GLOBAL_TAINT), [taint(true)]);
+        witnesses.record(wf::GLOBAL_TAINT, visits.fence_outcomes(wf::GLOBAL_TAINT));
+        *MARKS.lock() = Some(marks());
+        let (holes, incomplete) = strict_check_what_if(&clean, &unrun, CollectWithWhatIf::collecting(&mut frame), false);
+        assert!(holes.is_empty());
+        assert_eq!(incomplete.fence_outcomes(wf::GLOBAL_TAINT), [Outcome::Unresolved("canonical_ring_dropped_resolver_entries")]);
         // The kernel's canonical pointer count (`USE_POINTER_CANONICAL`) is a census row, never a read the CPU's books must prove: it names nothing.
         *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
         assert!(strict_check(&[use_(4, rdna::kernels::USE_POINTER_CANONICAL, 0xFFFF_8000_0000_1000, 0)], &unrun).is_empty());

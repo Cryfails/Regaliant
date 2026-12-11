@@ -49,12 +49,24 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(in crate::gpu::native_frame) fn observe_range_only_replay(
     changes: &[(u64, u64, u64)], scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
 ) {
-    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence::REPLAY_BACKING};
-    for &(generation, start, end) in changes {
-        let outcome = Outcome::Unresolved("mapchg_resulting_backing_and_plane_identity");
-        for (part, operand) in [(0, generation), (1, start), (2, end)] {
-            scope.image_ring(None, REPLAY_BACKING, part, outcome, Some(operand), None);
-        }
+    for &event in changes {
+        // savefmt::parse_mapchg and its producer serialize only three words.
+        // maps/nonres describe the hold. ReplayHost supplies no direct_backing
+        // log or distinct plane data for the event's resulting generation.
+        observe_replay_backing(scope, event, None);
+    }
+}
+
+fn observe_replay_backing(
+    scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
+    (generation, start, end): (u64, u64, u64), incoming: Option<UnitBacking>,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
+    let outcome = incoming.map_or(Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"), |key| {
+        wf::tainted(key.primary.is_some(), "map_change_primary_backing_at_event_generation")
+    });
+    for (part, operand) in [(0, generation), (1, start), (2, end)] {
+        scope.image_ring(None, wf::REPLAY_BACKING, part, outcome, Some(operand), None);
     }
 }
 
@@ -710,7 +722,7 @@ impl SparseLane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Tail, Unit};
     use super::*;
     use ash::vk::Handle;
@@ -844,6 +856,57 @@ mod tests {
 
     fn all_resident(n: u32) -> Vec<(Part, Residency)> {
         (0..n).map(|l| (unit(l), Residency::Resident)).collect()
+    }
+
+    pub(in crate::gpu::native_frame) fn wifimg_fence_feed_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence as wf};
+        use crate::gpu::native_frame::savefmt::parse_mapchg;
+        use crate::mem::DirectBacking;
+        struct BackingLog(Log, Cell<Option<DirectBacking>>);
+        impl MapLog for BackingLog {
+            fn generation(&self) -> u64 { self.0.generation() }
+            fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> { self.0.changes_since(generation) }
+            fn direct_backing(&self, (base, _): (u64, u64)) -> Option<DirectBacking> {
+                if base == BASE { self.1.get() } else { None }
+            }
+        }
+        let start = DirectBacking { physical: 0x20000, len: SLOT, lifetime: 4, exposure: 1 };
+        let next = DirectBacking { physical: 0x30000, len: SLOT, lifetime: 5, exposure: 1 };
+        let line = format!("1 {BASE:x} {:x}", BASE + SLOT);
+        let encoded = parse_mapchg(0, &|key| (key == "mapchg.0.0").then_some(line.as_str())).unwrap();
+        for mapped in [false, true] {
+            let log = BackingLog(Log::new(4), Cell::new(Some(start)));
+            let id = SparseId(1);
+            let mut f = Feed::new();
+            f.register(id, vk::Image::from_raw(7), BASE, BASE + SLOT, Box::new(Slots { base: BASE, n: 1 }), all_resident(1), 0);
+            let mut scope = Scope::default();
+            observe_range_only_replay(&encoded, &mut scope);
+            assert_eq!(f.replay_changes(&encoded), 1);
+            assert_eq!(scope.fence_outcomes(wf::REPLAY_BACKING), vec![Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"); 3]);
+            assert_eq!(f.images[&(BASE, id)].state[&unit(0)], Residency::Resident);
+            // The same saved event can describe either replacement or unmap.
+            // Only the real generation's backing feed distinguishes the two.
+            f.register_depth(&log, BASE, id, 0, None);
+            let start_backing = f.images[&(BASE, id)].depth.as_ref().unwrap()[&unit(0)].primary;
+            assert_eq!(start_backing, Some(start));
+            log.1.set(mapped.then_some(next));
+            log.0.change(BASE, BASE + SLOT);
+            let spans = if mapped { vec![] } else { vec![slot(0)] };
+            let mem = Mem::new(&spans);
+            let mut binder = Rec::default();
+            let changes = f.poll(&log, &mem.answer(), &mut binder).changes;
+            assert_eq!(changes.len(), 1);
+            let incoming = changes[0].depth[0].incoming;
+            assert_eq!(incoming.primary, mapped.then_some(next));
+            let mut complete = Scope::default();
+            observe_replay_backing(&mut complete, encoded[0], Some(incoming));
+            witnesses.record(wf::REPLAY_BACKING, complete.fence_outcomes(wf::REPLAY_BACKING));
+            // A generation that cannot match the registered backing cannot
+            // supply any preservation keys, even when the address is present.
+            f.register_depth(&log, BASE, id, u64::from(mapped), None);
+            let keys = f.images[&(BASE, id)].depth.as_ref().unwrap();
+            assert_eq!(!keys.is_empty(), mapped);
+        }
     }
 
     #[test]
@@ -1069,7 +1132,7 @@ mod tests {
         assert!(scope.fence_outcomes(REPLAY_BACKING).is_empty());
         observe_range_only_replay(&lines, &mut scope);
         assert_eq!(scope.fence_outcomes(REPLAY_BACKING),
-            vec![Outcome::Unresolved("mapchg_resulting_backing_and_plane_identity"); lines.len() * 3]);
+            vec![Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"); lines.len() * 3]);
         assert_eq!(f.take_notes().replay_units, 2);
         assert_eq!(f.replay_changes(&lines), 0, "counted once for the same images and lines");
         assert_eq!(f.replay_changes(&[]), 0);

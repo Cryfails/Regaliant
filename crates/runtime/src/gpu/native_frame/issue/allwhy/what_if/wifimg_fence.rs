@@ -6,6 +6,8 @@ use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
 macro_rules! rules {
     ($($name:ident: $id:literal, $source:literal;)*) => {
         $(pub(crate) const $name: Rule = Rule { id: $id, reason: "-", source: $source };)*
+        #[cfg(test)]
+        const OWNED: &[Rule] = &[$($name),*];
     };
 }
 
@@ -48,29 +50,66 @@ pub(crate) enum Domain {
     CopyAspects { graphics_queue: bool },
     /// The index is known and the command's note did not supply its entry count.
     TableCount { index: u32 },
+    /// The note gives the count and the table gate supplies a u32 index.
+    TableIndex { count: u32 },
+    /// Each bit in the u64 is independently a null table entry.
+    TableMask,
+    /// `read_holes_with` keys by queue, sequence, normalized code and value.
+    FoldIdentity { empty_prefix: bool },
+    /// Only compatible reports can advance to the guest-plane check.
+    StencilRequirement { guest_plane: bool },
+    /// Missing layout with a known registered plane. The native plane check
+    /// partitions candidates by exact shape and backing equivalence.
+    RemapLayout { matching_layout_possible: bool },
+    /// Colour has no DB-plane identity check once a native layout is present.
+    RemapColour,
 }
 
 impl Domain {
     pub(in super::super) fn depends(self) -> bool {
-        !matches!(self, Self::CopyAspects { graphics_queue: true } | Self::TableCount { index: u32::MAX })
+        self.class() == "DEPENDS"
+    }
+
+    pub(in super::super) fn fails_for_all(self) -> bool {
+        self.class() == "FAILS-FOR-ALL"
+    }
+
+    fn class(self) -> &'static str {
+        match self {
+            Self::CopyAspects { graphics_queue: true } | Self::FoldIdentity { empty_prefix: true } | Self::RemapColour => "PASSES-FOR-ALL",
+            Self::TableCount { index: u32::MAX } | Self::TableIndex { count: 0 }
+            | Self::StencilRequirement { guest_plane: false }
+            | Self::RemapLayout { matching_layout_possible: false } => "FAILS-FOR-ALL",
+            _ => "DEPENDS",
+        }
     }
 
     pub(in super::super) fn template(self, reason: &str) -> String {
-        let (outcome, partition) = match self {
+        let partition = match self {
             Self::CopyAspects { graphics_queue } => {
-                let partition = format!("domain=COLOR|DEPTH|STENCIL_subsets pass={} fail={} graphics_queue={graphics_queue}",
-                    if graphics_queue { "all" } else { "mask&6==0" }, if graphics_queue { "empty" } else { "mask&6!=0" });
-                (if graphics_queue { "PASSES-FOR-ALL" } else { "DEPENDS" }, partition)
+                format!("domain=COLOR|DEPTH|STENCIL_subsets pass={} fail={} graphics_queue={graphics_queue}",
+                    if graphics_queue { "all" } else { "mask&6==0" }, if graphics_queue { "empty" } else { "mask&6!=0" })
             }
-            Self::TableCount { index: u32::MAX } => ("FAILS-FOR-ALL", "domain=u32 count pass=empty fail=all".to_owned()),
-            Self::TableCount { index } => ("DEPENDS", format!("domain=u32 count pass={}..=4294967295 fail=0..={index}", index + 1)),
+            Self::TableCount { index: u32::MAX } => "domain=u32 field=count pass=empty fail=all".to_owned(),
+            Self::TableCount { index } => format!("domain=u32 field=count index={index} pass={}..=4294967295 fail=0..={index}", index + 1),
+            Self::TableIndex { count: 0 } => "domain=u32 field=index pass=empty fail=all".to_owned(),
+            Self::TableIndex { count } => format!("domain=u32 field=index count={count} pass=0..{} fail={count}..=4294967295", count - 1),
+            Self::TableMask => "domain=u64 field=entry_mask pass=1..=18446744073709551615 fail=0".to_owned(),
+            Self::FoldIdentity { empty_prefix: true } => "domain=queue,seq,code,key pass=all fail=empty prefix=empty".to_owned(),
+            Self::FoldIdentity { empty_prefix: false } =>
+                "domain=queue,seq,code,key pass=identity_absent_from_ring_prefix fail=identity_present_in_ring_prefix".to_owned(),
+            Self::StencilRequirement { guest_plane: false } =>
+                "domain=combined_image_sparse_requirements pass=empty fail=all guest_stencil_layout=unavailable".to_owned(),
+            Self::StencilRequirement { guest_plane: true } =>
+                "domain=combined_image_sparse_requirements pass=nonzero_granularity,format_offer_match,one_shared_or_unique_depth_and_stencil,at_most_one_metadata fail=any_condition_false guard=guest_stencil_layout_known".to_owned(),
+            Self::RemapLayout { matching_layout_possible: false } =>
+                "domain=native_layout_candidates pass=empty fail=all held_plane_check=failed".to_owned(),
+            Self::RemapLayout { matching_layout_possible: true } =>
+                "domain=native_layout_candidates pass=non_repacked_thin_layout,matching_base,dimensions,swizzle,element_width,pitch,stride,samples,levels,layers fail=any_condition_false guard=registered_plane_and_copy_route".to_owned(),
+            Self::RemapColour => "domain=native_layout_candidates pass=all fail=empty guard=colour_without_db_plane".to_owned(),
         };
-        format!("mode=OVER-VALUES outcome={outcome} {partition} coverage=exact_partition reason={reason}")
+        format!("mode=OVER-VALUES outcome={} {partition} coverage=exact_partition reason={reason}", self.class())
     }
-}
-
-pub(crate) fn selector(taken: bool, route: &'static str) -> Outcome {
-    Outcome::Selector { taken, route }
 }
 
 pub(crate) fn residual(visits: &mut Visits, rule: Rule, input: &'static str, value: Option<u64>) {
@@ -79,6 +118,10 @@ pub(crate) fn residual(visits: &mut Visits, rule: Rule, input: &'static str, val
 
 pub(crate) fn tainted(pass: bool, specimen: &'static str) -> Outcome {
     Outcome::ImageTainted { pass, specimen }
+}
+
+pub(crate) fn assumed(pass: bool, proof: &'static str) -> Outcome {
+    Outcome::Assumed { pass, proof }
 }
 
 #[cfg(test)]
@@ -93,4 +136,72 @@ impl super::Scope {
     pub(crate) fn fence_outcomes(&self, rule: Rule) -> Vec<Outcome> {
         self.image_visits.iter().filter(|visit| visit.rule == rule).map(|visit| visit.outcome).collect()
     }
+
+    pub(crate) fn fence_part_outcomes(&self, rule: Rule, part: u8) -> Vec<Outcome> {
+        self.image_visits.iter().filter(|visit| visit.rule == rule && visit.part == part).map(|visit| visit.outcome).collect()
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct Witnesses(std::collections::BTreeMap<&'static str, Witness>);
+
+#[cfg(test)]
+#[derive(Default)]
+struct Witness {
+    modes: std::collections::BTreeSet<char>,
+    cases: std::collections::BTreeSet<(char, bool)>,
+}
+
+#[cfg(test)]
+impl Witnesses {
+    pub(in crate::gpu::native_frame) fn record(&mut self, rule: Rule, outcomes: impl IntoIterator<Item = Outcome>) {
+        let record = self.0.entry(rule.id).or_default();
+        for outcome in outcomes {
+            let (mode, pass) = match outcome {
+                Outcome::Exact(pass) => ('E', pass),
+                Outcome::Assumed { pass, .. } => ('P', pass),
+                Outcome::ImageTainted { pass, .. } => ('T', pass),
+                Outcome::ImageFenceDomain(_) | Outcome::Finite { .. } => {
+                    record.modes.insert('V');
+                    continue;
+                }
+                _ => continue,
+            };
+            record.modes.insert(mode);
+            record.cases.insert((mode, pass));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wifimg_fence_witness_audit() {
+    use crate::gpu::native_frame::{images, prtpics, resolve, ring};
+    let mut witnesses = Witnesses::default();
+    ring::tests::wifimg_fence_table_proof_and_folds_keep_queue_identity(&mut witnesses);
+    resolve::tests::the_strict_check_names_the_cpus_own_hole_and_taints_after_the_first(&mut witnesses);
+    prtpics::descriptor::tests::wifimg_fence_wait_and_overflow_witnesses(&mut witnesses);
+    images::wifimg_fence_witnesses(&mut witnesses);
+
+    let owned: std::collections::BTreeSet<_> = OWNED.iter().map(|rule| rule.id).collect();
+    assert_eq!(owned.len(), 29);
+    let mut missing = Vec::new();
+    let mut found = std::collections::BTreeSet::new();
+    for line in super::CATALOGUE.lines().skip(1) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if !owned.contains(fields[1]) { continue; }
+        let id = fields[1];
+        let mode = fields[4].chars().next().unwrap_or('?');
+        if !found.insert(id) { missing.push(format!("{id}: duplicate catalogue row")); }
+        let witness = witnesses.0.get(id);
+        if !witness.is_some_and(|w| fields[4].len() == 1 && w.modes.contains(&mode)) {
+            missing.push(format!("{id}: missing {mode} evaluation"));
+        }
+        let fixture_mode = if mode == 'V' { 'E' } else { mode };
+        if !witness.is_some_and(|w| w.cases.contains(&(fixture_mode, true))) { missing.push(format!("{id}: missing pass witness")); }
+        if !witness.is_some_and(|w| w.cases.contains(&(fixture_mode, false))) { missing.push(format!("{id}: missing fail witness")); }
+    }
+    for id in owned.difference(&found) { missing.push(format!("{id}: missing catalogue row")); }
+    assert!(missing.is_empty(), "wifimg3b witness audit:\n{}", missing.join("\n"));
 }

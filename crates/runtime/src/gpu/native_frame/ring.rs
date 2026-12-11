@@ -208,22 +208,40 @@ fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::
             scope.image_ring(None, rule, 0, Outcome::Unresolved("unrecorded_refusal_ring_entry"), None, None);
         }
     }
+    let mut fold_prefix_empty = true;
     read_holes_with::<DiagnosticTableKey, true>(b, notes, |queue, seq, event| {
         use w::fence as wf;
         let origin = Some((queue, seq));
         let (origin, rule, outcome, value) = match event {
             HoleVisit::Kind { code, known } => (origin.filter(|_| known), w::RING_KIND, Outcome::Exact(known), u64::from(code)),
-            HoleVisit::TableNote { entry, matched } => (
-                origin, wf::TABLE_NOTE, if matched { Outcome::Exact(true) } else { Outcome::Unresolved("matching_command_table_note") }, u64::from(entry)
-            ),
-            HoleVisit::TableIndex { index, fits } => (
-                origin, wf::TABLE_FORM, match fits {
-                    Some(pass) => Outcome::Exact(pass),
-                    None => Outcome::ImageFenceDomain(wf::Domain::TableCount { index }),
-                }, u64::from(index)
-            ),
-            HoleVisit::TableMask(mask) => (origin, wf::TABLE_FORM, wf::selector(mask != 0, "encoded_table_mask_has_entries"), mask),
-            HoleVisit::Fold { key, first } => (origin, wf::FOLD_DUPLICATE, wf::selector(first, "first_diagnostic_identity"), key),
+            HoleVisit::TableEntry { index, count } => {
+                let (checked, domain) = match count {
+                    Some(count) => (
+                        wf::assumed(table_index_fits(index, count), "matching_command_table_note"),
+                        wf::Domain::TableIndex { count },
+                    ),
+                    None => (
+                        Outcome::Unresolved("matching_command_table_note_and_count"),
+                        wf::Domain::TableCount { index },
+                    ),
+                };
+                scope.image_ring(origin, wf::TABLE_NOTE, 0, checked, Some(u64::from(index)), None);
+                scope.image_ring(origin, wf::TABLE_FORM, 0, Outcome::ImageFenceDomain(domain), Some(u64::from(index)), None);
+                if let Some(count) = count {
+                    scope.image_ring(origin, wf::TABLE_FORM, 0, Outcome::Exact(table_index_fits(index, count)), Some(u64::from(index)), None);
+                }
+                return;
+            }
+            HoleVisit::TableMask(mask) => {
+                scope.image_ring(origin, wf::TABLE_FORM, 0, Outcome::ImageFenceDomain(wf::Domain::TableMask), Some(mask), None);
+                (origin, wf::TABLE_FORM, Outcome::Exact(mask != 0), mask)
+            }
+            HoleVisit::Fold { key, first } => {
+                let domain = wf::Domain::FoldIdentity { empty_prefix: fold_prefix_empty };
+                fold_prefix_empty = false;
+                scope.image_ring(origin, wf::FOLD_DUPLICATE, 0, Outcome::ImageFenceDomain(domain), Some(key), None);
+                (origin, wf::FOLD_DUPLICATE, Outcome::Exact(first), key)
+            }
         };
         scope.image_ring(origin, rule, 0, outcome, Some(value), None);
     })
@@ -240,8 +258,7 @@ fn overflows(count: u32, room: u32, first: u32) -> bool {
 #[derive(Clone, Copy)]
 enum HoleVisit {
     Kind { code: u32, known: bool },
-    TableNote { entry: u32, matched: bool },
-    TableIndex { index: u32, fits: Option<bool> },
+    TableEntry { index: u32, count: Option<u32> },
     TableMask(u64),
     Fold { key: u64, first: bool },
 }
@@ -272,8 +289,7 @@ fn read_holes_with<K: TableKey, const OBSERVE: bool>(
         let mut h = Hole::new(format!("image_table_entry:{why}"), base);
         h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
         if OBSERVE {
-            visit(detail, seq, HoleVisit::TableNote { entry, matched: note.is_some() });
-            visit(detail, seq, HoleVisit::TableIndex { index: entry, fits: note.map(|n| table_index_fits(entry, n.entries)) });
+            visit(detail, seq, HoleVisit::TableEntry { index: entry, count: note.map(|n| n.entries) });
         }
         h
     };
@@ -647,7 +663,7 @@ impl Drop for Ring {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn ring_bytes(count: u32, cap: u32, overflow: u32, entries: &[(u32, u32, u64, u32, u32)]) -> Vec<u8> {
@@ -836,8 +852,7 @@ mod tests {
         b
     }
 
-    #[test]
-    fn wifimg_fence_table_proof_and_folds_keep_queue_identity() {
+    pub(in crate::gpu::native_frame) fn wifimg_fence_table_proof_and_folds_keep_queue_identity(witnesses: &mut super::super::issue::allwhy::what_if::wifimg::fence::Witnesses) {
         use super::super::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence as wf};
         let mut b = empty_ring(8);
         let at = At { queue: 3, seq: 9, packet: 0x100, submit: 1 };
@@ -855,15 +870,19 @@ mod tests {
                 plain.iter().map(ToString::to_string).collect::<Vec<_>>());
             assert_eq!(observed.len(), 2);
             assert_eq!(scope.fence_outcomes(wf::TABLE_NOTE), [
-                Outcome::Exact(true), Outcome::Unresolved("matching_command_table_note"),
+                wf::assumed(count > 61, "matching_command_table_note"), Outcome::Unresolved("matching_command_table_note_and_count"),
             ]);
             assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::Exact(count > 61)));
             assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableCount { index: 61 })));
+            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableIndex { count })));
             assert_eq!(scope.fence_outcomes(wf::FOLD_DUPLICATE), [
-                wf::selector(true, "first_diagnostic_identity"),
-                wf::selector(false, "first_diagnostic_identity"),
-                wf::selector(true, "first_diagnostic_identity"),
+                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: true }), Outcome::Exact(true),
+                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: false }), Outcome::Exact(false),
+                Outcome::ImageFenceDomain(wf::Domain::FoldIdentity { empty_prefix: false }), Outcome::Exact(true),
             ]);
+            for rule in [wf::TABLE_NOTE, wf::TABLE_FORM, wf::FOLD_DUPLICATE] {
+                witnesses.record(rule, scope.fence_outcomes(rule));
+            }
         }
         for index in 0..64 {
             for bit in 0..64 {
@@ -875,6 +894,22 @@ mod tests {
             assert_eq!(table_index_fits(interior, count), count > interior);
         }
         assert!(!table_index_fits(u32::MAX, u32::MAX));
+
+        let mut mask_ring = empty_ring(2);
+        let mut mask_entry = |i: usize, mask: u64| {
+            let off = HEADER_BYTES + i * ENTRY_BYTES;
+            mask_ring[off + 4..off + 8].copy_from_slice(&CODE_IMAGE_TABLE_ENTRY_MASK.to_le_bytes());
+            mask_ring[off + 24..off + 32].copy_from_slice(&mask.to_le_bytes());
+        };
+        mask_entry(0, 0);
+        mask_entry(1, 1 << 61);
+        mask_ring[..4].copy_from_slice(&2u32.to_le_bytes());
+        let mut scope = Scope::default();
+        assert_eq!(read_observed_holes(&mask_ring, &[], &mut scope).len(), 1);
+        for pass in [false, true] {
+            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::Exact(pass)));
+        }
+        assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableMask)));
     }
 
     /// The frame that overflowed the ring (1-1 under `--run-all`): a draw whose lanes all select a null image table entry. 100000 lanes

@@ -9,7 +9,7 @@ const STENCIL: u64 = BASE + 0x20_0000;
 const W: u32 = 65;
 const H: u32 = 67;
 
-pub(super) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
+pub(in crate::gpu::native_frame::images) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
     let mut regs = Regs::new();
     for (address, value) in [
         (0x28008, 1 << 13), (0x2801c, ((H - 1) << 16) | (W - 1)),

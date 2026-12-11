@@ -599,6 +599,8 @@ pub struct VkRecorder<P: PicturePolicy = PicturesOff> {
     /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
     ring: Ring,
     picture_descriptors: P::Ring,
+    #[cfg(test)]
+    picture_wait_error: Option<vk::Result>,
     /// The ring has not been reset for the frame being recorded.
     ring_reset: bool,
     /// What the recorder owes after a read or a write through an address no range names, and the write epoch (`Unbounded`).
@@ -642,6 +644,10 @@ impl VkRecorder<super::super::prtpics::policy::Record> {
     pub(in crate::gpu::native_frame) fn set_test_picture_descriptors(&mut self, ring: super::super::prtpics::descriptor::Ring) {
         self.picture_descriptors.install_test_ring(ring);
     }
+
+    pub(in crate::gpu::native_frame) fn fail_next_picture_wait(&mut self) {
+        self.picture_wait_error = Some(vk::Result::TIMEOUT);
+    }
 }
 
 impl<P: PicturePolicy> VkRecorder<P> {
@@ -674,7 +680,10 @@ impl<P: PicturePolicy> VkRecorder<P> {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
+                #[cfg(test)]
+                picture_wait_error: None,
+            })
         }
     }
 
@@ -880,7 +889,12 @@ impl<P: PicturePolicy> VkRecorder<P> {
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
             self.submitted = true;
-            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
+            let waited = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences"));
+            // Complete the real submission for safe cleanup before exercising
+            // the production wait-error branch in a unit test.
+            #[cfg(test)]
+            let waited = waited.and_then(|()| self.picture_wait_error.take().map_or(Ok(()), Err));
+            if let Err(e) = waited {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));

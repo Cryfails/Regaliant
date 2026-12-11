@@ -1334,7 +1334,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
-            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+            if super::alias::alias_needs_pending(e) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
                 pushed = true;
             }

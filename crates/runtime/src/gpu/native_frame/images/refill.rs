@@ -576,8 +576,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let device = arena.gpu_written(abs);
             let route = if device { Route::Device } else { Route::Cpu };
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_NEWER, 0, wf::selector(newer, "complete_arena_write_newer_than_image_layer"), Some(abs.base), None);
-                v.check(wf::REFILL_ROUTE, 0, wf::selector(device, "arena_device_route"), Some(abs.base), None);
+                v.check(wf::REFILL_NEWER, 0, wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"), Some(abs.base), None);
+                v.check(wf::REFILL_NEWER, 1, wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"), Some(stamp), None);
+                v.check(wf::REFILL_ROUTE, 0, wf::tainted(device, "arena_source_equals_command_time_writer"), Some(abs.base), None);
             });
             if route == Route::Device {
                 if OBSERVE {
@@ -604,14 +605,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let refusal = self.guest_sync_refusal_of(arena, r);
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_SYNC, 0, Outcome::Exact(refusal.is_none()), Some(r.base), refusal);
+                v.check(wf::REFILL_SYNC, 0, wf::tainted(refusal.is_none(), "held_image_and_arena_writer_versions"), Some(r.base), refusal);
             });
             if let Some(n) = refusal {
                 return Err(n);
             }
             let owed = self.guest_sync_owed_of(arena, r);
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_SYNC, 1, wf::selector(owed, "held_image_bytes_owed"), Some(r.base), None);
+                v.check(wf::REFILL_SYNC, 1, wf::tainted(owed, "held_image_bytes_owed_at_read"), Some(r.base), None);
             });
             if owed {
                 plan.sync.push(r);

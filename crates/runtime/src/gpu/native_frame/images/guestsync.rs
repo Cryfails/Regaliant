@@ -571,12 +571,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         if needs_pipeline {
                             wf::residual(v, wf::REFILL_SYNC, "msaa_copy_pipeline", Some(start));
                         }
+                        let proof = if needs_pipeline { "observed_writer_versions_if_msaa_pipeline_available" }
+                            else { "held_image_and_arena_writer_versions" };
+                        let refusal = match answer { Verdict::Refuse(why) => Some(why), _ => None };
+                        v.check(wf::REFILL_SYNC, 0, wf::tainted(refusal.is_none(), proof), Some(start), refusal);
                         match answer {
-                            Verdict::Refuse(why) => v.check(wf::REFILL_SYNC, 0, Outcome::Exact(false), Some(start), Some(why)),
-                            Verdict::Image => v.check(wf::REFILL_SYNC, 1,
-                                if needs_pipeline { Outcome::Assumed { pass: true, proof: "msaa_copy_pipeline_available" } }
-                                else { wf::selector(true, "held_image_bytes_owed") }, Some(start), None),
-                            Verdict::Arena => v.check(wf::REFILL_SYNC, 1, wf::selector(false, "held_image_bytes_owed"), Some(start), None),
+                            Verdict::Refuse(_) => {}
+                            Verdict::Image | Verdict::Arena => v.check(wf::REFILL_SYNC, 1,
+                                wf::tainted(matches!(answer, Verdict::Image), proof), Some(start), None),
                         }
                     });
                 }
@@ -593,7 +595,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let uncovered = self.uncovered_hole(arena, r);
         for why in [auxiliary.map(|(_, why)| why), uncovered].into_iter().flatten() {
             if REFILL {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::REFILL_SYNC, 0, Outcome::Exact(false), Some(r.base), Some(why)));
+                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::REFILL_SYNC, 0, wf::tainted(false, "held_image_and_arena_writer_versions"), Some(r.base), Some(why)));
             }
             evidence.failure(why);
         }

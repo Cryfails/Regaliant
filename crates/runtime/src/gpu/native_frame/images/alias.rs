@@ -245,7 +245,7 @@ impl Entry {
     }
 }
 
-fn alias_needs_pending(e: &Entry) -> bool {
+pub(super) fn alias_needs_pending(e: &Entry) -> bool {
     e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN)
 }
 
@@ -444,17 +444,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         match marks {
-            Marks::Whole => self.unprove_shared(base),
+            Marks::Whole => {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    if let Some(e) = self.active.surfaces.get(&base) {
+                        v.check(wf::ALIAS_PENDING, 0, wf::assumed(alias_needs_pending(e), "alias_cells_invalidated"), Some(base), None);
+                    } else {
+                        v.check(wf::ALIAS_PENDING, 0, Outcome::NotApplicable("alias_incarnation_retired"), Some(base), None);
+                    }
+                });
+                self.unprove_shared(base);
+            }
             Marks::Cells(cells) => {
                 if cells.is_empty() {
                     self.contents.ledger.diagnostics.what_if(|v| {
                         v.check(w::ALIAS_MARK, 2, Outcome::NotApplicable("no_alias_cells_after_residency_filter"), Some(base), None);
                         if let Some(e) = self.active.surfaces.get(&base) {
                             v.check(wf::ALIAS_PENDING, 0,
-                                Outcome::AssumedSelector {
-                                    taken: alias_needs_pending(e), proof: "alias_cells_invalidated",
-                                    route: "nontexture_alias_needs_contents_refusal",
-                                },
+                                wf::assumed(alias_needs_pending(e), "alias_cells_invalidated"),
                                 Some(base), None);
                         }
                     });
@@ -464,7 +470,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     e.alias_holes.cells.extend(cells);
                     let needs_pending = alias_needs_pending(e);
                     self.contents.ledger.diagnostics.what_if(|v| {
-                        v.check(wf::ALIAS_PENDING, 0, wf::selector(needs_pending, "nontexture_alias_needs_contents_refusal"), Some(base), None);
+                        v.check(wf::ALIAS_PENDING, 0, wf::assumed(needs_pending, "alias_cells_invalidated"), Some(base), None);
                     });
                     if needs_pending {
                         e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());

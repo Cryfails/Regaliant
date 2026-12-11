@@ -407,11 +407,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut depth = Vec::new();
         for (base, e) in self.active.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
-            if e.depth_layout.is_some() {
+            let depth_image = e.depth_layout.is_some();
+            self.contents.ledger.diagnostics.what_if(|v| {
+                if depth_image || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+                    let meets = super::depth_remap::depth_meets(e, events);
+                    v.check(wf::DENSE_DEPTH, 0, wf::assumed(meets, "tracked_depth_plane_identity"), Some(*base), None);
+                    if !depth_image {
+                        wf::residual(v, wf::DENSE_DEPTH, "untracked_depth_plane_and_metadata_ranges", Some(*base));
+                    }
+                }
+                if e.samples > 1 && e.layout.is_err() {
+                    let why = msaaimg::store_refusal(e);
+                    v.check(wf::DENSE_MSAA, 0, wf::assumed(why.is_none(), "msaa_fragment_layout_available"), Some(*base), why);
+                }
+            });
+            if depth_image {
                 let meets = super::depth_remap::depth_meets(e, events);
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    v.check(wf::DENSE_DEPTH, 0, wf::selector(meets, "tracked_depth_or_stencil_changed"), Some(*base), None);
-                });
                 if meets {
                     depth.push(*base);
                 }
@@ -461,7 +472,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // multisampled storage images are supported".
                 let msaa_refusal = msaaimg::store_refusal(e);
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    v.check(wf::DENSE_MSAA, 0, Outcome::Exact(msaa_refusal.is_none()), Some(*base), msaa_refusal);
+                    v.check(wf::DENSE_MSAA, 0, wf::assumed(msaa_refusal.is_none(), "msaa_fragment_layout_available"), Some(*base), msaa_refusal);
                 });
                 if let Some(why) = msaa_refusal {
                     let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
@@ -478,12 +489,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 6, &range, Some(*base)));
             if let Err(why) = range {
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    if !regions.is_empty() {
+                    if !regions.is_empty() || (!zero.is_empty() && !zero_plan(layout, &d.mips, &zero).regions.is_empty()) {
                         let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
                         v.check(wf::DENSE_QUEUE, 0, Outcome::Assumed { pass: queue.is_ok(), proof: "depth_copy_bytes_in_range" },
                             Some(u64::from(aspect.as_raw())), queue.err());
-                    } else if !zero.is_empty() {
-                        wf::residual(v, wf::DENSE_QUEUE, "nonempty_dense_copy_regions", Some(*base));
+                    } else {
+                        v.check(wf::DENSE_QUEUE, 0, Outcome::NotApplicable("no_dense_copy_regions"), Some(*base), None);
                     }
                 });
                 refused.push((*base, why));

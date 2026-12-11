@@ -135,7 +135,7 @@ pub(super) fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, leve
 }
 
 /// A surface the store holds at `base`, with no device image (the handles are null).
-pub(super) fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels: u32, layers: u32) -> Entry {
+pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels: u32, layers: u32) -> Entry {
     let ss = layout.slice_size;
     let depth = vkformat::is_depth_stencil(format);
     let (width, height) = (layout.mips[0].texel_w, layout.mips[0].texel_h);
@@ -259,9 +259,8 @@ fn allwhy_refill_observes_compression_and_format_without_changing_the_plan() {
     done(s);
 }
 
-#[test]
-fn wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation() {
-    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
+pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
     use crate::gpu::native_frame::images::alias::Marks;
     let tex_layout = || layout_of(27, 56, 256, 256, 2, 2);
     for device_len in [0, 8, u64::MAX] {
@@ -281,11 +280,24 @@ fn wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation() {
         assert_eq!(p.cells[0].route, if device { owed::Route::Device } else { owed::Route::Cpu });
         assert_eq!(p.sync.is_empty(), newer);
         let visits = s.picture_what_if_visits().unwrap();
-        assert_eq!(visits.fence_outcomes(wf::REFILL_NEWER), [wf::selector(newer, "complete_arena_write_newer_than_image_layer")]);
-        assert_eq!(visits.fence_outcomes(wf::REFILL_ROUTE), [wf::selector(device, "arena_device_route")]);
+        assert_eq!(visits.fence_outcomes(wf::REFILL_NEWER), [wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"); 2]);
+        assert_eq!(visits.fence_outcomes(wf::REFILL_ROUTE), [wf::tainted(device, "arena_source_equals_command_time_writer")]);
         assert_eq!(visits.fence_outcomes(wf::REFILL_SYNC), if newer { vec![] }
-            else { vec![Outcome::Exact(true), wf::selector(true, "held_image_bytes_owed")] });
+            else { vec![wf::tainted(true, "held_image_and_arena_writer_versions"), wf::tainted(true, "held_image_bytes_owed_at_read")] });
+        for rule in [wf::REFILL_NEWER, wf::REFILL_ROUTE, wf::REFILL_SYNC] {
+            witnesses.record(rule, visits.fence_outcomes(rule));
+        }
         assert!(s.refill_plan(&arena, BASE, (0, 0), (1, 1), TransferCaps::default(), &|| true).unwrap().is_none());
+        if !newer {
+            s.active.surfaces.get_mut(&BASE).unwrap().filled = (1, 1);
+            s.contents.ledger.unprove_cell(&(BASE, 0, 0));
+            let r = GuestRange { base: BASE, len: hi - lo };
+            let mut e = crate::gpu::native_frame::issue::allwhy::Evidence::default();
+            s.observe_guest_sync_with::<true>(&arena, r, &mut e);
+            let outcomes = s.picture_what_if_visits().unwrap().fence_outcomes(wf::REFILL_SYNC);
+            assert!(outcomes.contains(&wf::tainted(false, "held_image_and_arena_writer_versions")));
+            witnesses.record(wf::REFILL_SYNC, outcomes);
+        }
         s.active.surfaces.clear();
     }
 
@@ -297,10 +309,10 @@ fn wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation() {
         assert!(s.active.surfaces[&BASE].pending.is_empty());
         s.apply_marks(BASE, Marks::Cells([(1, 0)].into()));
         assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
-        assert_eq!(s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING), [
-            Outcome::AssumedSelector { taken: !texture, proof: "alias_cells_invalidated", route: "nontexture_alias_needs_contents_refusal" },
-            wf::selector(!texture, "nontexture_alias_needs_contents_refusal"),
-        ]);
+        assert_eq!(s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING), [wf::assumed(!texture, "alias_cells_invalidated"); 2]);
+        s.apply_marks(BASE, Marks::Whole);
+        assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
+        witnesses.record(wf::ALIAS_PENDING, s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING));
         s.active.surfaces.clear();
     }
 }

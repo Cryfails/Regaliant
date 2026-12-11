@@ -269,9 +269,11 @@ pub struct CtxProbe<'a> {
 /// The creation limits of a (format, usage, flags, 3D) as the device reports them: the smaller of `maxExtent.width` and `maxExtent.height`,
 /// `maxExtent.depth`, `maxArrayLayers`, `maxMipLevels`, and the sample counts the combination is made with (`sampleCounts`); None when the device
 /// cannot make the image at all.
-type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<((u32, u32, u32, u32), vk::SampleCountFlags)>>;
+pub(in crate::gpu::native_frame) type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<((u32, u32, u32, u32), vk::SampleCountFlags)>>;
 
-impl CtxProbe<'_> {
+impl<'a> CtxProbe<'a> {
+    pub(super) fn shadow(memo: &'a mut ProbeMemo) -> Self { Self { memo } }
+
     /// The format's sparse entries for `ask` (at the ask's sample count: the block shape of a multisampled image is its own), or the name of the dense route.
     /// Vulkan's sparse image format query returns zero entries when sparse residency is unsupported for the requested arguments.
     pub fn entries(&mut self, ask: &Ask) -> Result<Vec<FormatEntry>, &'static str> {

@@ -499,6 +499,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
+        let complete_uses = <D::WhatIf as WhatIfPolicy>::ENABLED
+            && found.last().is_none_or(|hole| hole.name != super::super::ring::RING_OVERFLOW);
         self.holes.0.extend(found);
         // The canonical pointers the resolver kernel took at their low 48 bits join the census row `pointer_canonical_high` (a count, not a read).
         crate::gpu::native_frame::guest::add_pointer_canonical_high(uses.iter().filter(|u| u.code == rdna::kernels::USE_POINTER_CANONICAL).count() as u64);
@@ -507,7 +509,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let checked = if D::ENABLED {
             let observed = D::collecting(&mut self.allwhy);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed);
+                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed, complete_uses);
                 visits.drain_to(D::what_if(&mut self.allwhy));
                 checked
             } else {

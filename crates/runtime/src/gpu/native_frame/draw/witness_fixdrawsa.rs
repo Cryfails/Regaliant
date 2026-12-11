@@ -786,6 +786,39 @@ fn items(visit: &mut DrawVisit<'_>) {
 
 /// The stage's descriptor bytes were written by an executed command of the
 /// frame: the decision is made under the ordered writer log's answer.
+fn empty_buffers(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    // The made-up device reports are the rig's null-descriptor offer, read through the lane's own device.
+    let mut r = rig();
+    let buffer = Item::Buffer { binding: 0, res: 0 };
+    let cases = [
+        (Item::Address { res: 0 }, false, "address_item", true),
+        (buffer, true, "descriptor_null_offered", true),
+        (buffer, false, "descriptor_null_unoffered", false),
+    ];
+    for (item, offered, class, accepted) in cases {
+        r.null_descriptor.set(offered);
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.empty_buffer", u64::from(offered), Some(class)).unwrap();
+        assert_eq!(r.lane.admit_empty_item(&mut evaluation, item).is_ok(), accepted, "{class}");
+    }
+    let reads = [(crate::mem::GUEST_BASE, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, EMPTY_BUFFER, stage_name, &reads));
+            for (item, offered, _, accepted) in cases {
+                r.null_descriptor.set(offered);
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, EMPTY_BUFFER, survey::STAGE_EMPTY_BUFFER, stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                assert_eq!(r.lane.admit_empty_item(&mut evaluation, item).is_ok(), accepted);
+            }
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+    r.close();
+}
+
 fn ordered_items(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     let mut io = stage();
@@ -974,6 +1007,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     descriptors(&mut visit);
     items(&mut visit);
     ordered_items(&mut visit);
+    empty_buffers(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

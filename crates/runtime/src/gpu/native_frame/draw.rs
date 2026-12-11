@@ -4050,6 +4050,27 @@ enum EmptyBuffer {
     Descriptor,
 }
 
+#[inline]
+fn empty_buffer_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, address: bool, null_descriptors: bool,
+) -> Result<EmptyBuffer, &'static str> {
+    if address {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.address", Ok(EmptyBuffer::Address))
+    } else if null_descriptors {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.descriptor", Ok(EmptyBuffer::Descriptor))
+    } else {
+        rdna::decide!(P, evaluation, "draw.stage.empty_buffer.refused", Err(refusal::BUFFER_EMPTY))
+    }
+}
+
+#[inline]
+fn admit_empty_buffer<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, address: bool, null_descriptors: bool,
+) -> Result<EmptyBuffer, &'static str> {
+    let result = empty_buffer_predicate(evaluation, address, null_descriptors);
+    rdna::consume_decision!(P, evaluation, "draw.stage.empty_buffer.consume", result)
+}
+
 pub(super) struct ProductionCheck<T> {
     pub(super) value: T,
     pub(super) branch: Option<DrawBranch>,
@@ -6228,17 +6249,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         false
     }
 
+    #[inline]
+    fn admit_empty_item<Q: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, Q>, item: Item,
+    ) -> Result<EmptyBuffer, &'static str> {
+        admit_empty_buffer(evaluation, matches!(item, Item::Address { .. }), self.dev.null_descriptors())
+    }
+
     /// Empty buffer address items use the zero-page path. Descriptor items
     /// need the device's null-descriptor offer.
     #[inline]
     fn empty_buffer<const OBSERVE: bool>(&self, item: Item) -> DrawDecision<EmptyBuffer> {
-        let result = if matches!(item, Item::Address { .. }) {
-            Ok(EmptyBuffer::Address)
-        } else if self.dev.null_descriptors() {
-            Ok(EmptyBuffer::Descriptor)
-        } else {
-            Err(refusal::BUFFER_EMPTY)
-        };
+        let result = self.admit_empty_item(&mut rdna::seal::Evaluation::off(), item);
         DrawDecision::new::<OBSERVE>(DrawGate::EmptyBuffer, result)
     }
 
@@ -8928,7 +8950,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2). Read by address its entry is the zero page's and
                         // there is nothing to place; any other form binds the null descriptor (`null_buffer`) where the device has one.
                         let placed = if r.len == 0 {
-                            match self.empty_buffer::<false>(*item).result? {
+                            let address = matches!(*item, Item::Address { .. });
+                            let null = self.dev.null_descriptors();
+                            let empty = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                                visit.exact_guard_evaluation("draw.stage.empty_buffer", u64::from(null), Some(
+                                    if address { "address_item" } else if null { "descriptor_null_offered" } else { "descriptor_null_unoffered" }))
+                            }) {
+                                admit_empty_buffer(&mut evaluation, address, null)
+                            } else {
+                                self.empty_buffer::<false>(*item).result
+                            };
+                            // The descriptor words this stage read, asked of the ordered writer log when an executed command wrote them.
+                            if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                                && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::EMPTY_BUFFER, survey::STAGE_EMPTY_BUFFER, stage, &io.reads)
+                            {
+                                let _ = admit_empty_buffer(&mut ordered, address, null);
+                            }
+                            match empty? {
                                 EmptyBuffer::Address => continue,
                                 EmptyBuffer::Descriptor => null_buffer(),
                             }

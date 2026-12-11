@@ -244,6 +244,13 @@ pub(super) const RESOURCE_DESCENDANTS: RowKey<'static> = row(
     "strict stage plans; input_version, items, buffer_descriptor, range placement and writer, buffer_image_sync, empty_buffer, image_descriptor, image_storage_stage, non_attachment_views, table_descriptor, image_table_extent, image_table_selection, sampler_descriptor, device_selection",
 );
 
+pub(super) const EMPTY_BUFFER: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::DrawLane::empty_buffer",
+    "draw.stage.empty_buffer",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
 pub(super) const SAMPLER_USE: RowKey<'static> = row(
     "draw/survey.rs::observe_samplers => draw.rs::StageIo::sampler_use",
     "draw.program.sampler_view_use",

@@ -948,6 +948,11 @@ impl Visit<'_> {
 
     pub(crate) fn exact_guard_evaluation(&mut self, rule: &str, offer: u64, input_class: Option<&'static str>) -> Option<Evaluation<'_, On>> {
         let (row, class, facts) = match rule {
+            "draw.stage.empty_buffer" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stage_items => draw.rs::DrawLane::empty_buffer", check: "draw.stage.empty_buffer",
+                    part: "vertex or pixel/resource occurrence", prerequisite: "applicable resource item" },
+                input_class?, "bound buffer item with no byte in range and the device's null-descriptor offer",
+            ),
             "draw.packet.required_words" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_packet_body", check: "draw.packet.required_words", part: "predicate part",
                     prerequisite: "selected geometry opcode and original payload span" },

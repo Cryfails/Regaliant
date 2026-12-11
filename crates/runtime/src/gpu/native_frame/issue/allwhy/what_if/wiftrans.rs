@@ -1,7 +1,7 @@
 //! Stage and translation check IDs. Rule operands come from the command-time view.
 
 use super::{Outcome, Rule, Scope};
-use crate::gpu::native_frame::compute::At;
+use crate::gpu::native_frame::{compute::{At, Lookup}, stagedecode::StageObject};
 use rdna::translate::Spec;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -10,6 +10,57 @@ use std::{
 };
 
 const CATALOGUE: &str = include_str!("../catalogue/wiftrans.tsv");
+
+pub(super) fn indirect_start_domain(start: [Option<u32>; 3]) -> Outcome {
+    use crate::gpu::native_frame::compute::indirect_start;
+
+    // VkDispatchIndirectCommand contains only counts. The native check reads
+    // START solely as an all-zero test. Preserve every known axis. Zero in
+    // every unknown axis represents the first class; if it passes, setting
+    // any one unknown axis to 1 represents every remaining completion.
+    let zero = start.map(Option::unwrap_or_default);
+    let pass = indirect_start(zero).is_ok();
+    match (pass, start.iter().position(Option::is_none)) {
+        (true, Some(axis)) => {
+            let mut nonzero = zero;
+            nonzero[axis] = 1;
+            Outcome::InterfaceDomain {
+                success_possible: true,
+                failure_possible: indirect_start(nonzero).is_err(),
+            }
+        }
+        _ => Outcome::Exact(pass),
+    }
+}
+
+#[test]
+fn indirect_start_partition_runs_the_native_check_for_every_axis_class() {
+    use crate::gpu::native_frame::compute::{indirect_start, refusal};
+    let classes = [None, Some(0), Some(1), Some(u32::MAX)];
+    for x in classes {
+        for y in classes {
+            for z in classes {
+                let start = [x, y, z];
+                let known_nonzero = start.iter().flatten().any(|&word| word != 0);
+                let expected = if known_nonzero {
+                    Outcome::Exact(false)
+                } else if start.contains(&None) {
+                    Outcome::InterfaceDomain { success_possible: true, failure_possible: true }
+                } else {
+                    Outcome::Exact(true)
+                };
+                assert_eq!(indirect_start_domain(start), expected, "{start:?}");
+                if let [Some(x), Some(y), Some(z)] = start {
+                    assert_eq!(indirect_start([x, y, z]), if known_nonzero {
+                        Err(refusal::INDIRECT_DISPATCH_START_OFFSET)
+                    } else {
+                        Ok(())
+                    });
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Check {
@@ -305,7 +356,7 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
     let mut residuals = 0;
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
-        if fields[5] == "visitor" || fields[5] == "disposition" || fields[5].starts_with("static:") {
+        if fields[5] == "visitor" || fields[5] == "disposition" || fields[5].starts_with("static:") || fields[5].starts_with("decision:") {
             registered.insert(fields[1]);
         } else if let Some(reason) = fields[5].strip_prefix("live-only:") {
             registered.insert(fields[1]);
@@ -348,7 +399,13 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
 pub(crate) struct ShaderChecks {
     by_hash: HashMap<u64, Vec<Cached>>,
     plan_domains: HashMap<(u64, u16), Vec<PlanDomain>>,
+    headers: HashMap<(u64, Option<u32>), HeaderInspection>,
     detail: BTreeMap<(At, u8), Vec<Arc<str>>>,
+}
+
+struct HeaderInspection {
+    version: (u64, usize, u64),
+    object: (StageObject, Lookup),
 }
 
 struct PlanDomain {
@@ -371,6 +428,27 @@ pub(crate) struct Translation {
 }
 
 impl ShaderChecks {
+    pub(crate) fn header(
+        &mut self,
+        addr: u64,
+        sub: Option<u32>,
+        version: Option<(u64, usize, u64)>,
+        inspect: impl FnOnce() -> Option<(StageObject, Lookup)>,
+    ) -> Option<(StageObject, Lookup)> {
+        let Some(version) = version else { return inspect() };
+        let key = (addr, sub);
+        if let Some(entry) = self.headers.get(&key).filter(|entry| entry.version == version) {
+            return Some(entry.object);
+        }
+        let result = inspect()?;
+        // Missing metadata can become available during the walk. Retain only
+        // a positively identified object, for this exact submission version.
+        if matches!(result, (StageObject::Found { slot_check: Ok(_), .. }, Lookup::Registered { .. })) {
+            self.headers.insert(key, HeaderInspection { version, object: result });
+        }
+        Some(result)
+    }
+
     pub(crate) fn plan_domain(
         &mut self,
         hash: u64,

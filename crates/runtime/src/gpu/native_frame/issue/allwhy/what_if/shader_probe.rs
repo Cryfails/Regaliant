@@ -97,28 +97,48 @@ fn scenarios(args: &Indirect) -> Result<Vec<[u32; 3]>, &'static str> {
     if args.values.into_iter().all(|value| value.is_some()) {
         return Err("probe_no_missing_group_count");
     }
-    if args.threads || args.start != [Some(0); 3] || args.local != [Some(1); 3] {
-        return Err("probe_launch_not_proved_one_invocation");
+    match super::wiftrans::indirect_start_domain(args.start) {
+        Outcome::Exact(true) => {}
+        Outcome::Exact(false) => return Err(compute::refusal::INDIRECT_DISPATCH_START_OFFSET),
+        _ => return Err("probe_indirect_start_requires_zero_class"),
     }
-    // VkCmdDispatch limits each axis to the device's maxComputeWorkGroupCount.
-    // The private batch also caps the product. No known axis is ever clamped.
-    let fits = |axis: usize, n| {
+    let [Some(x), Some(y), Some(z)] = args.local else { return Err("probe_local_size_unproved") };
+    let local = [x, y, z];
+    let local_invocations = local.into_iter().try_fold(1, u32::checked_mul)
+        .filter(|&n| n > 0 && n <= MAX_GROUP_INVOCATIONS)
+        .ok_or("probe_local_size_outside_budget")?;
+    let group_budget = MAX_GROUP_INVOCATIONS / local_invocations;
+    // VkCmdDispatch limits each axis to maxComputeWorkGroupCount. AMD's
+    // USE_THREAD_DIMENSIONS converts the raw end count by ceil(n/local),
+    // exactly as compute::groups and the native JOB_ARGS kernel do.
+    // For a nonzero group ordinal g the inverse interval is
+    // ((g - 1) * local + 1)..=(g * local). A candidate must have a raw
+    // argument matching every known bit. Zero stays an empty-launch class.
+    let fits = |axis: usize, groups| {
         let (mask, value) = args.partial[axis];
-        args.values[axis].is_none_or(|known| n == known) && n & mask == value
+        let (lo, hi) = if args.threads {
+            ((groups - 1) * local[axis] + 1, groups * local[axis])
+        } else {
+            (groups, groups)
+        };
+        if let Some(word) = args.values[axis] {
+            return (lo..=hi).contains(&word) && word & mask == value;
+        }
+        (lo..=hi).any(|word| word & mask == value)
     };
     let mut minimum = [1; 3];
     for axis in 0..3 {
-        minimum[axis] = (1..=args.max_groups[axis].min(MAX_GROUP_INVOCATIONS))
+        minimum[axis] = (1..=args.max_groups[axis].min(group_budget))
             .find(|&n| fits(axis, n))
             .ok_or("probe_nonzero_groups_outside_envelope")?;
     }
     let product = minimum.iter().product::<u32>();
-    if product > MAX_GROUP_INVOCATIONS {
+    if product > group_budget {
         return Err("probe_invocation_budget");
     }
     let mut cases = vec![minimum];
     for axis in 0..3 {
-        let cap = args.max_groups[axis].min(MAX_GROUP_INVOCATIONS / (product / minimum[axis]));
+        let cap = args.max_groups[axis].min(group_budget / (product / minimum[axis]));
         if let Some(n) = (minimum[axis] + 1..=cap).rev().find(|&n| fits(axis, n)) {
             let mut groups = minimum;
             groups[axis] = n;
@@ -170,21 +190,39 @@ fn bounded_loop(code: &[Inst], branch: usize, header: usize) -> bool {
         .any(|(i, ins)| i != branch && ins.branch_target().is_some_and(|pc| region.contains(&pc)))
 }
 
-fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<PrivateProbe> {
-    let (last, body) = code.split_last()?;
-    if last.name() != Some("s_endpgm")
-        || body.is_empty()
-        || !plan.loads.is_empty()
-        || !plan.errors.is_empty()
-        || plan.resources.len() > 1
-        || plan
-            .resources
-            .iter()
-            .any(|r| r.kind != ResKind::Buffer || r.written || r.formatted || r.atomic)
-    {
-        return None;
+fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Result<PrivateProbe, &'static str> {
+    let (last, body) = code.split_last().ok_or("probe_instruction_bytes_absent")?;
+    if last.name() != Some("s_endpgm") || body.is_empty() {
+        return Err("probe_ordinary_end_or_observation_point_absent");
     }
-    let users = spec.user_base..spec.user_base.checked_add(spec.user_sgprs)?;
+    if !plan.errors.is_empty() {
+        return Err("probe_native_resource_plan_refused");
+    }
+    if !plan.loads.is_empty() {
+        return Err("probe_scalar_load_payload_has_no_private_binding");
+    }
+    if plan.resources.len() > 1 {
+        return Err("probe_multiple_resources_have_no_private_bindings");
+    }
+    // RDNA2 ISA §§7–9 classify the sources the native plan found.
+    // Only the read-only raw V# class below has a private allocation.
+    if let Some(resource) = plan.resources.first() {
+        match resource.kind {
+            ResKind::Image => return Err("probe_image_has_no_private_view"),
+            ResKind::ImageTable => return Err("probe_image_table_has_no_private_extent"),
+            ResKind::Sampler => return Err("probe_sampler_has_no_private_pair"),
+            ResKind::Global => return Err("probe_global_address_has_no_private_range"),
+            ResKind::Buffer => {}
+        }
+        if resource.written || resource.atomic {
+            return Err("probe_buffer_write_or_atomic_has_no_private_backing");
+        }
+        if resource.formatted {
+            return Err("probe_formatted_buffer_has_no_private_view");
+        }
+    }
+    let users = spec.user_base..spec.user_base.checked_add(spec.user_sgprs)
+        .ok_or("probe_user_sgpr_range_overflow")?;
     let read = |ins: &Inst, src: u16| {
         users.contains(&src)
             || (128..=208).contains(&src)
@@ -213,11 +251,12 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<PrivateProbe> {
                 None
             }
             (Enc::Sopp, Some("s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1")) => {
-                let pc = ins.branch_target()?;
-                let target = code.binary_search_by_key(&pc, |ins| ins.pc).ok()?;
+                let pc = ins.branch_target().ok_or("probe_branch_target_unproved")?;
+                let target = code.binary_search_by_key(&pc, |ins| ins.pc)
+                    .map_err(|_| "probe_branch_leaves_captured_program")?;
                 if target <= i {
                     if back_edge || !bounded_loop(code, i, target) {
-                        return None;
+                        return Err("probe_loop_has_no_proven_execution_bound");
                     }
                     back_edge = true;
                 }
@@ -238,15 +277,19 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<PrivateProbe> {
             {
                 Some(0)
             }
-            _ => return None,
+            (Enc::Mubuf, _) => return Err("probe_buffer_access_has_no_private_byte_range"),
+            (Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Vop1, _) => {
+                return Err("probe_instruction_operands_have_no_proven_private_source");
+            }
+            _ => return Err("probe_instruction_has_no_private_execution_proof"),
         };
         result = dest;
     }
     // The last ordinary instruction is outside any admitted back edge.
     // A path that bypasses it leaves the result marker absent.
-    Some(PrivateProbe {
-        pc: body.last()?.pc,
-        register_word: result?,
+    Ok(PrivateProbe {
+        pc: body.last().expect("nonempty body checked above").pc,
+        register_word: result.ok_or("probe_last_instruction_has_no_result_word")?,
         slots: RESULT_SLOTS,
     })
 }
@@ -471,12 +514,11 @@ fn capture(
     }
     let sh = |reg| regs.get(Space::Sh, reg);
     let users = regs_of_code.user_sgprs();
-    if users == 0
-        || users > compute::MAX_USER_SGPRS
-        || regs_of_code.lds_dwords() != 0
-        || regs_of_code.num_thread != [1; 3]
-    {
-        return Err("probe_SGPR_or_LDS_envelope");
+    if users > compute::MAX_USER_SGPRS {
+        return Err("probe_user_sgpr_count_outside_envelope");
+    }
+    if regs_of_code.lds_dwords() != 0 {
+        return Err("probe_workgroup_storage_not_private");
     }
     let mut user = [0; translate::SGPR_DATA_USER as usize];
     for index in 0..users {
@@ -497,7 +539,10 @@ fn capture(
         })
         .collect();
     let spec = native_spec(&regs_of_code, wave64, resources);
-    let probe = envelope(&code, &spec, &plan).ok_or("probe_shader_access_envelope_unproved")?;
+    if args.local != spec.cs_local_size.map(Some) {
+        return Err("probe_local_size_differs_from_translation");
+    }
+    let probe = envelope(&code, &spec, &plan)?;
     Ok(candidates
         .into_iter()
         .map(|groups| Job {
@@ -542,28 +587,45 @@ pub(in crate::gpu::native_frame) fn graphics(
     words: &[u32],
     code: &[Inst],
     plan: &Plan,
-    spec: Spec,
+    mut spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
     missing_users: u32,
 ) {
     let part = stage_part(spec.stage);
-    if words.len() > MAX_WORDS
-        || !plan.resources.is_empty()
-        || spec.bindless
-        || spec.addresses
-        || spec.ps_input_addr != 0
-        || !spec.ps_inputs.is_empty()
-        || spec.pops_interlock
-        || spec.bary_gs
-        || spec.sample_mode != translate::SampleMode::Single
-    {
-        residual(scope, at, part, "probe_graphics_interface_unproved");
+    // Each exclusion identifies the missing private Vulkan state. The
+    // stage survey separately evaluates the native format, POPS and sample
+    // field partitions without issuing a replacement graphics pipeline.
+    let unresolved = if words.len() > MAX_WORDS {
+        Some("probe_instruction_budget")
+    } else if spec.bindless || spec.addresses {
+        Some("probe_fixed_or_addressed_bindings_have_no_private_graph")
+    } else if spec.ps_input_addr != 0 || !spec.ps_inputs.is_empty() {
+        Some("probe_pixel_inputs_have_no_matching_private_vertex_output")
+    } else if spec.pops_interlock {
+        Some("probe_ordered_pixels_have_no_private_interlock_scenario")
+    } else if spec.bary_gs {
+        Some("probe_geometry_barycentrics_have_no_matching_private_stage")
+    } else if spec.sample_mode != translate::SampleMode::Single {
+        Some("probe_sampled_pixels_have_no_private_multisample_state")
+    } else {
+        None
+    };
+    if let Some(reason) = unresolved {
+        residual(scope, at, part, reason);
         return;
     }
-    let Some(probe) = envelope(code, &spec, plan) else {
-        residual(scope, at, part, "probe_shader_access_envelope_unproved");
-        return;
+    let probe = match envelope(code, &spec, plan) {
+        Ok(probe) => probe,
+        Err(reason) => {
+            residual(scope, at, part, reason);
+            return;
+        }
     };
+    // The envelope proved that any resource is a raw load at a bounded,
+    // aligned byte offset. It gets a private storage descriptor, with bias
+    // zero, under the same layout as the compute probe. The raw instruction
+    // consumes neither FORMAT nor DST_SEL (RDNA2 ISA 8.1.5, MUBUF opcode 12).
+    spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
     if !scope.shader_probes.enqueue(
         Job {
             code: code.to_vec(),
@@ -739,22 +801,40 @@ fn offer_fits(
         && u64::from(limits.max_storage_buffer_range) >= result_bytes
 }
 
+fn compute_probe_fits(local: [u32; 3], groups: [u32; 3], limits: &vk::PhysicalDeviceLimits) -> bool {
+    // RuntimeSpirv-x-06432 and 06429..06431 bound the declared local size.
+    // vkCmdDispatch group counts are checked separately by offer_fits.
+    if !local.into_iter().zip(limits.max_compute_work_group_size)
+        .all(|(size, limit)| size != 0 && size <= limit)
+    {
+        return false;
+    }
+    local.into_iter().try_fold(1, u32::checked_mul).is_some_and(|size| {
+        size <= limits.max_compute_work_group_invocations
+            && groups.into_iter().try_fold(size, u32::checked_mul)
+                .is_some_and(|total| total != 0 && total <= MAX_GROUP_INVOCATIONS)
+    })
+}
+
 fn prepare(job: Job) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
     let stage = job.spec.stage;
-    if stage == Stage::Compute && (job.spec.cs_local_size != [1; 3] || job.spec.lane_pad) {
-        return Err("probe_launch_not_proved_one_invocation");
+    if stage == Stage::Compute {
+        if job.spec.lane_pad {
+            return Err("probe_workgroup_padding_unproved");
+        }
+        if !compute_probe_fits(job.spec.cs_local_size, job.groups, &c.limits) {
+            return Err("probe_workgroup_limits_or_budget");
+        }
     }
     let result_bytes = result_bytes(job.probe.slots);
-    let (flags, queue, storage) = match stage {
-        Stage::Compute => (
-            vk::ShaderStageFlags::COMPUTE,
-            vk::QueueFlags::COMPUTE,
-            1 + job.plan.resources.len() as u32,
-        ),
-        Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS, 1),
-        Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS, 1),
+    let (flags, queue) = match stage {
+        Stage::Compute => (vk::ShaderStageFlags::COMPUTE, vk::QueueFlags::COMPUTE),
+        Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS),
+        Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS),
     };
+    let storage = 1 + job.plan.resources.len() as u32;
+    let storage_bytes = if storage == 2 { result_bytes.max(INPUT_BYTES) } else { result_bytes };
     let sgpr_bytes = u64::from(translate::sgpr_data_dwords(&job.plan).next_multiple_of(4)) * 4;
     if hostlife::is_lost()
         || UNCONFIRMED_BATCH.load(Ordering::Acquire)
@@ -765,7 +845,7 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
             job.draw,
             sgpr_bytes,
             storage,
-            result_bytes,
+            storage_bytes,
         )
         || !c.queue_family_properties[c.queue_family as usize]
             .queue_flags
@@ -843,6 +923,7 @@ struct Prepared {
     probe: PrivateProbe,
     stage: Stage,
     groups: [u32; 3],
+    local_invocations: u32,
     draw: Draw,
     missing_users: u32,
 }
@@ -906,6 +987,12 @@ impl Prepared {
             probe: job.probe,
             stage: job.spec.stage,
             groups: job.groups,
+            local_invocations: if job.spec.stage == Stage::Compute {
+                // Checked by compute_probe_fits before construction.
+                job.spec.cs_local_size.into_iter().product()
+            } else {
+                0
+            },
             draw: job.draw,
             missing_users: job.missing_users,
         };
@@ -1310,7 +1397,7 @@ impl Batch {
             for (job, _) in jobs {
                 match job.stage {
                     Stage::Compute => {
-                        cost.compute_invocations += job.groups.iter().product::<u32>()
+                        cost.compute_invocations += job.groups.into_iter().product::<u32>() * job.local_invocations
                     }
                     Stage::Vertex => cost.vertices += 3 * job.draw.instances,
                     Stage::Fragment => {
@@ -1378,6 +1465,32 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_probe_partitions_thread_counts_before_enforcing_invocation_budget() {
+        for local in 1..=8 {
+            for mask in [0, 1, 3, 7, 0x8000_0000] {
+                let args = Indirect {
+                    threads: true,
+                    local: [Some(local), Some(1), Some(1)],
+                    max_groups: [64, 1, 1],
+                    partial: [(mask, mask), (u32::MAX, 1), (u32::MAX, 1)],
+                    ..indirect()
+                };
+                let candidates: Vec<_> = (1u32..=64)
+                    .filter(|word| word & mask == mask)
+                    .map(|word| word.div_ceil(local))
+                    .filter(|groups| groups * local <= MAX_GROUP_INVOCATIONS)
+                    .collect();
+                if let (Some(&min), Some(&max)) = (candidates.first(), candidates.last()) {
+                    let expected = if min == max { vec![[min, 1, 1]] } else { vec![[min, 1, 1], [max, 1, 1]] };
+                    assert_eq!(scenarios(&args), Ok(expected));
+                } else {
+                    assert_eq!(scenarios(&args), Err("probe_nonzero_groups_outside_envelope"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn probe_rejects_known_conflicting_bits_unknown_launch_and_each_tight_device_limit() {
         assert_eq!(scenarios(&indirect()), Ok(vec![[1; 3]]));
         assert_eq!(
@@ -1392,7 +1505,7 @@ mod tests {
                 start: [None, Some(0), Some(0)],
                 ..indirect()
             }),
-            Err("probe_launch_not_proved_one_invocation")
+            Err("probe_indirect_start_requires_zero_class")
         );
         assert_eq!(
             scenarios(&Indirect {
@@ -1507,7 +1620,7 @@ mod tests {
             .collect();
         let mut spec = native_spec(&regs, false, resources);
         spec.stage = stage;
-        let probe = envelope(&code, &spec, &plan)?;
+        let probe = envelope(&code, &spec, &plan).ok()?;
         Some(Job {
             code,
             words: words.to_vec(),
@@ -1575,6 +1688,31 @@ mod tests {
     }
 
     #[test]
+    fn graphics_probe_names_every_resource_kind_outside_its_private_buffer_envelope() {
+        let job = fixture(&LOAD, Stage::Fragment, 4, [1; 3]).unwrap();
+        let mut plan = job.plan.clone();
+        for (kind, reason) in [
+            (ResKind::Image, "probe_image_has_no_private_view"),
+            (ResKind::ImageTable, "probe_image_table_has_no_private_extent"),
+            (ResKind::Sampler, "probe_sampler_has_no_private_pair"),
+            (ResKind::Global, "probe_global_address_has_no_private_range"),
+        ] {
+            plan.resources[0].kind = kind;
+            assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some(reason));
+        }
+        let mut plan = job.plan.clone();
+        plan.resources[0].formatted = true;
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_formatted_buffer_has_no_private_view"));
+        plan.resources[0].formatted = false;
+        plan.resources[0].written = true;
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_buffer_write_or_atomic_has_no_private_backing"));
+        plan.resources[0].written = false;
+        assert!(envelope(&job.code, &job.spec, &plan).is_ok());
+        plan.resources.push(plan.resources[0].clone());
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_multiple_resources_have_no_private_bindings"));
+    }
+
+    #[test]
     fn private_probe_reports_distinct_compute_vertex_and_pixel_invocations_and_overflow() {
         use std::io::Write;
 
@@ -1587,8 +1725,9 @@ mod tests {
             (&MOVE[..], Stage::Compute, 1, [1; 3], Some(42)),
             (&LOOP[..], Stage::Compute, 2, [5, 1, 1], Some(5)),
             (&LOAD[..], Stage::Compute, 4, [3, 1, 1], Some(input_word(3))),
-            (&MOVE[..], Stage::Vertex, 1, [1; 3], Some(42)),
-            (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
+            (&MOVE[..], Stage::Compute, 1, [2, 1, 1], Some(42)),
+            (&LOAD[..], Stage::Vertex, 4, [1; 3], Some(input_word(3))),
+            (&LOAD[..], Stage::Fragment, 4, [1; 3], Some(input_word(3))),
             (&SKIP_MOVE[..], Stage::Fragment, 1, [1; 3], None),
             (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
         ];
@@ -1597,11 +1736,22 @@ mod tests {
         let overflow_case = cases.len() - 1;
         for (index, (words, stage, users, groups, value)) in cases.into_iter().enumerate() {
             let mut job = fixture(words, stage, users, groups).expect("closed fixture shader");
+            if stage == Stage::Compute && groups == [2, 1, 1] {
+                job.spec.cs_local_size = [2, 1, 1];
+            }
             if stage == Stage::Fragment {
                 job.draw = Draw {
                     size: [3, 2],
                     instances: 2,
                 };
+            }
+            if stage != Stage::Compute && words == LOAD {
+                let mut scope = Scope::default();
+                let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+                graphics(&mut scope, at, words, &job.code, &job.plan, job.spec.clone(), job.user, 0);
+                let [(mut admitted, _)] = scope.shader_probes.0.try_into().ok().expect("one admitted resource-backed probe");
+                admitted.draw = job.draw;
+                job = admitted;
             }
             if index == overflow_case {
                 job.probe.slots = 3;
@@ -1664,7 +1814,7 @@ mod tests {
                     ids.sort_unstable();
                     assert_eq!(
                         ids,
-                        (0..job.groups[0]).map(|x| [x, 0, 0]).collect::<Vec<_>>()
+                        (0..job.groups[0] * job.local_invocations).map(|x| [x, 0, 0]).collect::<Vec<_>>()
                     );
                 }
                 Stage::Vertex => {

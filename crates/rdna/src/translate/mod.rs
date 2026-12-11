@@ -6940,8 +6940,12 @@ fn reserve_private_probe_slot(tr: &mut T, probe: PrivateProbe) -> R<()> {
             ok(tr.b.store(slot, first, None, []))?;
             let id = match tr.spec.stage {
                 Stage::Compute => {
-                    let group = tr.wg_id.unwrap();
-                    [0, 1, 2].map(|axis| e(tr.b.composite_extract(u, None, group, [axis])))
+                    // Vulkan GlobalInvocationId: each component is the workgroup index
+                    // multiplied by its size "plus LocalInvocationId". Adjacent
+                    // invocations in a multi-invocation workgroup have distinct IDs.
+                    let input = tr.input(tr.t.v3u, Some(BuiltIn::GlobalInvocationId), None);
+                    let id = e(tr.b.load(tr.t.v3u, None, input, None, []))?;
+                    [0, 1, 2].map(|axis| e(tr.b.composite_extract(u, None, id, [axis])))
                 }
                 Stage::Vertex => {
                     let (vertex, instance) = tr.vertex_ids.unwrap();

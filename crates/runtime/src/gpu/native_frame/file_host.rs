@@ -1058,6 +1058,31 @@ impl FileHost {
         Ok(())
     }
 
+    /// Replay metadata can lie outside the device arena's listed ranges.
+    /// Read bytes the host actually holds, loading their saved block if needed.
+    /// An incomplete read leaves the canonical hole ledger alone.
+    pub(super) fn what_if_metadata(&self, addr: u64, mut out: &mut [u8]) -> Option<()> {
+        addr.checked_add(out.len() as u64)?;
+        let mut addr = addr;
+        while !out.is_empty() {
+            let base = addr & BLOCK_MASK;
+            let offset = (addr - base) as usize;
+            let len = out.len().min(BLOCK_BYTES as usize - offset);
+            let block = self.mem.find(base).filter(|block| block.known_range(offset, len));
+            let block = block.or_else(|| self.block_for_read(&self.st.lock(), base))?;
+            if !block.known_range(offset, len) {
+                return None;
+            }
+            // Match fast(): these bytes can also be present in the host's CPU writes.
+            for (i, byte) in out[..len].iter_mut().enumerate() {
+                *byte = unsafe { std::ptr::read_volatile(block.ptr(offset + i)) };
+            }
+            out = &mut out[len..];
+            addr += len as u64;
+        }
+        Some(())
+    }
+
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
         self.wrote.lock().add(a, a.saturating_add(data.len() as u64));

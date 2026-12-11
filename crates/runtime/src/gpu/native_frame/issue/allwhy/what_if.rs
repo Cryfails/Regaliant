@@ -180,6 +180,8 @@ pub(crate) enum Outcome {
     TaintedPredicate { pass: bool, source: &'static str },
     /// A value supplied by the existing lax replay route, with its original refusal.
     TaintedWord(&'static str),
+    StageTainted { pass: bool, source: &'static str },
+    StaticPolicy { taken: bool, proof: &'static str },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -814,6 +816,12 @@ impl Scope {
                 start.map(u64::from), None, Vec::new(),
             ));
         }
+        checks.push(Check {
+            rule: Rule::DispatchStart, part: 3,
+            outcome: wiftrans::indirect_start_domain(facts.start),
+            value: None, reason: Some("native_indirect_start_domain"), guards: Vec::new(), blockers: Vec::new(),
+            native_predicate: None,
+        });
         // The argument job checks every dimension even when a different dimension is zero.
         // The zero work predicate is separate from the argument job's validity predicates.
         let zero = if facts.values.contains(&Some(0)) {
@@ -1192,6 +1200,8 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::TaintedPredicate { pass, source } =>
             format!("mode=TAINTED outcome={} sample_only=true source={source} reason={reason}", label(pass)),
         Outcome::TaintedWord(source) => format!("mode=TAINTED outcome=PASS sample_only=true source={source} reason={reason}"),
+        Outcome::StageTainted { pass, source } => format!("mode=ASSUMED({source}) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::StaticPolicy { taken, proof } => format!("mode=OVER-VALUES outcome={} proof={proof}", if taken { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" }),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -1347,6 +1357,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
         Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),
         Outcome::BranchTargets { feasible, pass, .. } if pass != feasible => Some(if pass == 0 { 2 } else { 4 }),
+        Outcome::StageTainted { pass: false, .. } => Some(8),
         Outcome::ProbeObserved { .. } | Outcome::ProbeOverflow { .. } => Some(8),
         _ => None,
     }

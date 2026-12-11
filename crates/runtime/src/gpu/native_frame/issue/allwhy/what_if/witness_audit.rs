@@ -40,6 +40,7 @@ pub(crate) fn collect(scope: &Scope) {
             match row.outcome {
                 Outcome::Assumed { .. } => witnesses.proof = true,
                 Outcome::Tainted { .. } => witnesses.tainted = true,
+                Outcome::StageTainted { .. } => witnesses.tainted = true,
                 Outcome::Finite { .. }
                 | Outcome::MaskEqual { .. }
                 | Outcome::WordEquality
@@ -123,6 +124,9 @@ fn owned(owner: &str) -> bool {
 
 #[test]
 fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals() {
+    // The decisions use branch markers keyed by source and mode. A reader
+    // partition or an independent proof visit cannot satisfy those rows.
+    crate::gpu::native_frame::stagedecode::translation_checks::translation_refusal_audit_visits_deciding_branches();
     AUDIT.with_borrow_mut(|audit| *audit = Some(BTreeMap::new()));
     super::wiftrans::tests::audit_reader_fixtures();
     crate::gpu::native_frame::reader::wiftrans4b1::audit_reader_fixtures();
@@ -158,6 +162,11 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
                 "{reason}"
             );
             residuals += 1;
+            continue;
+        }
+        if let Some(decision) = status.strip_prefix("decision:") {
+            assert!(crate::gpu::native_frame::stagedecode::translation_checks::owns_catalogue_rule(id, mode, decision),
+                "unknown translation decision {id} {decision}");
             continue;
         }
         let witness = witnesses.get(id);

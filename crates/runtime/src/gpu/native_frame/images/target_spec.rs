@@ -259,13 +259,20 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
         if !OBSERVE {
             return Err(name);
         }
-        self.first.get_or_insert(name);
+        // The first refusal is where the native decode stops (`Err` above, same order). Every later field is the research pass's:
+        // its own predicate on the same command-time register words, labelled, no witness (`prior_pass` gates them), no effect on
+        // the result, which stays the first refusal.
+        let research = self.first.is_some();
+        let stop = *self.first.get_or_insert(name);
         if let Some(evidence) = &mut self.evidence {
             evidence.failure(name);
             evidence.detail(name, match self.slot {
                 Some(slot) => format!("color slot {slot}: {field}"),
                 None => format!("depth target: {field}"),
             });
+            if research {
+                evidence.detail(name, format!("research: {field}: after native stop at {stop}"));
+            }
         }
         Ok(false)
     }

@@ -39,6 +39,30 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     assert!(depth.contains(DEPTH_BASE_UNPROVEN));
 }
 
+/// The native decode stops at its first refused field; the run-all report keeps every later failing field, each labelled research
+/// after that stop, and the first is not labelled. A clean decode has no research line (must change nothing).
+#[test]
+fn fixm3b4b_target_decode_labels_findings_after_the_native_stop() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let mut regs = Regs::new();
+    set(&mut regs, 0x28808, 1 << 4);
+    set(&mut regs, 0x28C60, 0x100);
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8));
+    set(&mut regs, 0x28EC0, 63 << 14 | 63);
+    let mut clean = Evidence::default();
+    assert!(observe_target_spec(&regs, Some(0), &mut clean).is_ok());
+    assert!(clean.reason_lines().iter().all(|line| !line.contains("research")), "{:#?}", clean.reason_lines());
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1);
+    set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
+    let mut evidence = Evidence::default();
+    assert_eq!(color_target_spec(&regs, 0), Err(name::TARGET_ENDIAN));
+    assert_eq!(observe_target_spec(&regs, Some(0), &mut evidence), Err(name::TARGET_ENDIAN));
+    let lines = evidence.reason_lines();
+    let line = |name: &str| lines.iter().find(|line| line.starts_with(&format!("failure {name} "))).cloned().unwrap_or_default();
+    assert!(!line(name::TARGET_ENDIAN).contains("research"), "{lines:#?}");
+    assert!(line(name::TARGET_MSAA_EQAA).contains(&format!("after native stop at {}", name::TARGET_ENDIAN)), "{lines:#?}");
+}
+
 #[test]
 fn color_target_from_cb_registers() {
     let mut r = Regs::new();

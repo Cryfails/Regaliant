@@ -6,7 +6,7 @@ use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
     posexport::Offer,
-    what_if::{self, Bounded, Masked, NativeEmission, NativeEmissionMode, Projection, Verdict, Visit},
+    what_if::{self, Bounded, EmissionInputs, Masked, NativeEmission, NativeEmissionMode, Projection, Verdict, Visit},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -38,6 +38,10 @@ pub(crate) fn emission(scope: &mut Scope, at: At, part: u8, rows: &[Visit]) {
     }
 }
 
+pub(crate) fn graphics_emission(scope: &mut Scope, at: At, part: u8, words: &[u32], code: &[rdna::Inst], plan_key: Option<(u16, u16)>, inputs: EmissionInputs<'_>) {
+    cached_emission(scope, at, part, words, code, EmissionCacheKind::Graphics(plan_key), inputs);
+}
+
 pub(crate) fn translate_emission(
     code: &[rdna::Inst],
     plan: &rdna::analysis::Plan,
@@ -57,7 +61,8 @@ pub(super) fn describe_emission(check: NativeEmission, reason: &str) -> String {
     match check.mode() {
         NativeEmissionMode::AssumeProof { pass, proof, advisory } => {
             let result = if pass { "PASS" } else { "FAIL" };
-            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native advisory={advisory} reason={reason}")
+            let prerequisite: String = check.prerequisites().into_iter().flatten().map(|p| format!(" prerequisite={p:?}")).collect();
+            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native advisory={advisory}{prerequisite} reason={reason}")
         }
         NativeEmissionMode::Encodings { actual_pass, domain } => {
             let result = describe_projection(domain, reason);
@@ -86,7 +91,26 @@ struct Program {
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
     pops_instructions: [Option<Arc<[Visit]>>; 2],
     pops: Vec<(Spec, Arc<[Visit]>)>,
-    append: HashMap<(bool, [u32; 3]), Arc<[Visit]>>,
+    emission: Vec<(EmissionCacheKey, Arc<[Visit]>)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum EmissionCacheKind {
+    Graphics(Option<(u16, u16)>),
+    Compute,
+}
+
+#[derive(PartialEq, Eq)]
+struct EmissionCacheKey {
+    kind: EmissionCacheKind,
+    stage: Stage,
+    spec: Option<Spec>,
+    wave64: Option<bool>,
+    local: Option<[u32; 3]>,
+    usable_plan: bool,
+    pops_memory_model: bool,
+    prefix_only: bool,
+    assumption: Option<&'static str>,
 }
 
 impl Programs {
@@ -107,7 +131,7 @@ impl Programs {
             wave_or: Vec::new(),
             pops_instructions: [None, None],
             pops: Vec::new(),
-            append: HashMap::new(),
+            emission: Vec::new(),
         });
         entries.last_mut().unwrap()
     }
@@ -120,26 +144,43 @@ pub(crate) fn program_words(scope: &mut Scope, at: At, part: u8, words: &[u32]) 
     }
 }
 
-pub(crate) fn append_proofs(
+pub(crate) fn compute_emission(
     scope: &mut Scope,
     at: At,
     part: u8,
     words: &[u32],
     insts: &[rdna::Inst],
-    wave64: bool,
-    local: [u32; 3],
+    inputs: EmissionInputs<'_>,
 ) {
-    let program = scope.rdna_programs.program(words);
-    let rows = Arc::clone(program.append.entry((wave64, local)).or_insert_with(|| {
-        let mut rows = Vec::new();
-        what_if::append_proofs(insts, Stage::Compute, wave64, local, |row| rows.push(row));
-        rows.into()
-    }));
-    emission(scope, at, part, &rows);
+    cached_emission(scope, at, part, words, insts, EmissionCacheKind::Compute, inputs);
 }
 
-pub(crate) fn memory_segment(scope: &mut Scope, at: At, part: u8, inst: &rdna::Inst) {
-    what_if::memory_segment(inst, |row| record(scope, at, part, row));
+fn cached_emission(
+    scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst], kind: EmissionCacheKind, inputs: EmissionInputs<'_>,
+) {
+    let program = scope.rdna_programs.program(words);
+    let compute = kind == EmissionCacheKind::Compute;
+    let key = EmissionCacheKey { kind, stage: inputs.stage, spec: inputs.spec.cloned(), wave64: inputs.wave64, local: inputs.local,
+        usable_plan: inputs.plan.is_some(), pops_memory_model: inputs.pops_memory_model, prefix_only: inputs.prefix_only, assumption: inputs.spec_assumption };
+    let rows = if let Some((_, rows)) = program.emission.iter().find(|(cached, _)| *cached == key) {
+        Arc::clone(rows)
+    } else {
+        let mut rows = Vec::new();
+        if compute && !inputs.prefix_only && let (Some(plan), Some(spec), Some(proof)) = (inputs.plan, inputs.spec, inputs.spec_assumption)
+            && spec.resources.len() == plan.resources.len()
+        {
+            let modes = crate::gpu::offer_modes::current();
+            let stage = ash::vk::ShaderStageFlags::COMPUTE;
+            what_if::emission_candidate(insts, plan, spec, modes.frame(stage), modes.stage_lanes(stage),
+                inputs.pops_memory_model, proof, |row| rows.push(row));
+        } else {
+            what_if::emission_inputs(insts, inputs, |row| rows.push(row));
+        }
+        let rows: Arc<[Visit]> = rows.into();
+        program.emission.push((key, Arc::clone(&rows)));
+        rows
+    };
+    emission(scope, at, part, &rows);
 }
 
 pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {
@@ -429,6 +470,33 @@ pub(super) fn category(domain: Projection, conditional: bool) -> Option<u8> {
 mod tests {
     use super::super::{Frame, Summary};
     use super::*;
+
+    #[test]
+    fn rdna_emission_prefix_reports_three_refusals_for_graphics_and_compute() {
+        let words = [0xdc30_c00c, 0x0130_0001, 0xc803_fc00, 0xc802_0003, 0xbf81_0000];
+        assert_eq!(crate::gpu::native_frame::compute::program_extent(&words), Err("translation_flat_segment_reserved"));
+        let mut instructions = Vec::new();
+        rdna::visit_native_program(&words, |inst| instructions.push(inst)).unwrap();
+        let mut scope = Scope::default();
+        for (part, stage) in [(1, Stage::Fragment), (2, Stage::Compute)] {
+            let at = At { queue: 0, submit: 2, seq: u64::from(part), packet: 0x1000 };
+            let inputs = EmissionInputs { stage, spec: None, plan: None, wave64: None, local: None,
+                pops_memory_model: false, prefix_only: true, spec_assumption: None };
+            if stage == Stage::Compute {
+                compute_emission(&mut scope, at, part, &words, &instructions, inputs);
+            } else {
+                graphics_emission(&mut scope, at, part, &words, &instructions, None, inputs);
+            }
+        }
+        let mut text = String::new();
+        scope.canonical(&Frame::new(0));
+        scope.report(0, &mut text, &mut Summary::default());
+        for id in ["rdna.emission.flat.reserved_segment", "rdna.emission.vintrp.op", "rdna.emission.vintrp.attr", "rdna.emission.vintrp.mov_source"] {
+            assert_eq!(text.matches(&format!("check={id} ")).count(), 2, "{id}");
+        }
+        assert_eq!(text.matches("outcome=FAILS-FOR-ALL domain=\"FLAT SEG=3").count(), 2);
+        assert!(text.contains("stage_or_binding_specialization_unproved"));
+    }
 
     #[test]
     fn rdna_replay_report_keeps_exact_and_projected_occurrences() {

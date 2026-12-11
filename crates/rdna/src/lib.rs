@@ -102,6 +102,13 @@ pub const OP_VGPR0: u16 = 256;
 #[derive(Debug)]
 pub struct DecodeError(pub String);
 
+impl DecodeError {
+    /// A native field refusal whose identity survives an enclosing decode step.
+    pub fn native_refusal(&self) -> Option<&'static str> {
+        self.0.starts_with(FLAT_SEGMENT_RESERVED).then_some(FLAT_SEGMENT_RESERVED)
+    }
+}
+
 pub fn bits(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1u32 << n) - 1)
 }
@@ -521,8 +528,23 @@ pub(crate) enum DecodeCheck {
     Encoding,
 }
 
+pub(crate) const FLAT_SEGMENT_RESERVED: &str = "translation_flat_segment_reserved";
+
+pub(crate) fn flat_segment_bits(word: u32) -> u32 {
+    bits(word, 14, 2)
+}
+
 #[inline]
 fn decode_with<V: FnMut(DecodeCheck, usize, bool)>(
+    code: &[u32],
+    i: usize,
+    visit: &mut V,
+) -> Result<Inst, DecodeError> {
+    decode_with_mode::<false, V>(code, i, visit)
+}
+
+#[inline]
+fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
     code: &[u32],
     i: usize,
     visit: &mut V,
@@ -692,9 +714,13 @@ fn decode_with<V: FnMut(DecodeCheck, usize, bool)>(
             }
             0x37 => {
                 visit(DecodeCheck::Encoding, i, true);
-                inst.enc = match bits(w0, 14, 2) {
+                inst.enc = match flat_segment_bits(w0) {
                     0 => Enc::Flat,
                     1 => Enc::Scratch,
+                    2 => Enc::Global,
+                    // AMD RDNA2 ISA §9.1 and §13.8.1 Table 102. The structural
+                    // visitor retains the two-word boundary for WhatIf.
+                    _ if NATIVE => return Err(DecodeError(format!("{FLAT_SEGMENT_RESERVED} at {pc:#x}"))),
                     _ => Enc::Global,
                 };
                 inst.op = bits(w0, 18, 7) as u16;
@@ -732,12 +758,16 @@ pub fn native_end_word(word: u32) -> bool {
 
 fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
-    walk_program(code, native, decode, |inst| out.push(inst))?;
+    if native {
+        walk_program(code, true, |words, i| decode_with_mode::<true, _>(words, i, &mut |_, _, _| {}), |inst| out.push(inst))?;
+    } else {
+        walk_program(code, false, decode, |inst| out.push(inst))?;
+    }
     Ok(out)
 }
 
 /// Visit the established instruction boundaries of the readable native prefix.
-/// Stop at the same end, or first undecodable word, as the full decoder.
+/// A reserved FLAT segment still has a known boundary and can be reported.
 pub fn visit_native_program(code: &[u32], visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
     walk_program(code, true, decode, visit)
 }

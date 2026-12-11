@@ -996,7 +996,7 @@ pub fn content_hash(words: &[u32]) -> u64 {
 
 /// How many leading words of `code` the program covers: up to its last decoded instruction.
 pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
-    let insts = rdna::decode_native_program(code).map_err(|_| refusal::PGM_UNDECODABLE)?;
+    let insts = rdna::decode_native_program(code).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE))?;
     let last = insts.last().ok_or(refusal::PGM_EMPTY)?;
     if insts.iter().filter_map(rdna::Inst::branch_target).any(|pc| insts.binary_search_by_key(&pc, |i| i.pc).is_err()) {
         return Err(refusal::PGM_UNDECODABLE);
@@ -2914,12 +2914,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             tried = bytes.len() as u64;
             read_any = true;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-            let Ok(n) = program_extent(&words) else { continue };
+            let n = match program_extent(&words) {
+                Ok(n) => n,
+                Err(refusal::PGM_UNDECODABLE | refusal::PGM_EMPTY) => continue,
+                Err(name) => return Err(name),
+            };
             // `program` 0: a program no registration names (the code at the address is what runs).
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            let insts = rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
+            let insts = rdna::decode_native_program(&words[..n]).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE))?;
             let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);

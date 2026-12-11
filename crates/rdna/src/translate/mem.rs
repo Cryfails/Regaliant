@@ -1237,6 +1237,9 @@ fn attr_input<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32) -> R<Option<Word>> 
 /// v_interp_p1/p2/mov: the interpolated (or flat) attribute value is
 /// written by each step; the barycentric arithmetic is done by the host.
 pub fn interp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    if tr.strict_pops {
+        super::emit::vintrp_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
+    }
     let attr = ins.intrp_attr();
     let chan = ins.intrp_chan();
     if super::attr_location(tr.spec, attr).is_some_and(|(loc, _)| tr.per_vertex_locs.contains(&loc)) {
@@ -4766,6 +4769,10 @@ fn cube_dir<H: EmissionHook>(tr: &mut T<'_, H>, s: Word, t: Word, face: Word) ->
 }
 
 pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    if tr.strict_pops {
+        super::emit::image_dmask(ins, name, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
+    }
     // A `NumClass::Any` resource: the float, sint or uint variable by the class dword the draw wrote into the resource's
     // info block (0, 1, 2; any other value takes the float one). One uniform switch per instruction; the path that runs is
     // the instruction translated for that class, as a resource of that class would have it.
@@ -4788,7 +4795,7 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             for (block, variant) in [(b_float, main), (b_sint, sint), (b_uint, uint)] {
                 e(tr.b.begin_block(Some(block)))?;
                 tr.images.insert(ri, variant);
-                let r = image_with(tr, ins);
+                let r = image_with(tr, ins, name);
                 tr.images.insert(ri, main);
                 r?;
                 ok(tr.b.branch(merge))?;
@@ -4817,7 +4824,7 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(else_b)))?;
             tr.images.insert(ri, alt);
-            let r = image_with(tr, ins);
+                let r = image_with(tr, ins, name);
             tr.images.insert(ri, main);
             r?;
             ok(tr.b.branch(merge))?;
@@ -4825,12 +4832,11 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             return Ok(());
         }
     }
-    image_with(tr, ins)
+    image_with(tr, ins, name)
 }
 
 /// An image instruction on the variable `tr.images` holds for its resource.
-fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
-    let name = ins.name().unwrap_or("");
+fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let Some((ri, si)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
@@ -6627,6 +6633,9 @@ pub fn mrtz_alpha(insts: &[Inst]) -> bool {
 }
 
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    if tr.strict_pops {
+        super::emit::export_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
+    }
     // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
     // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
     // translation (`exp_done` is read by no rule: both values give the same module). Cost: none.

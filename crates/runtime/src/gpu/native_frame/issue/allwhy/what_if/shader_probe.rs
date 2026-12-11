@@ -15,7 +15,7 @@ use crate::gpu::{
         regs::{Regs, Space},
     },
     native_pass::direct::{
-        store::compute::{ComputeRegs, native_spec},
+        store::compute::{ComputeRegs, MAX_WORKGROUP, default_resource, native_spec},
         work,
     },
     offer_modes, vk as device,
@@ -24,7 +24,7 @@ use ash::vk;
 use rdna::{
     Enc, Inst,
     analysis::{self, Plan},
-    translate::{self, BindingKind, Spec},
+    translate::{self, BindingKind, Spec, Stage, what_if::EmissionInputs},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -138,12 +138,21 @@ pub(in crate::gpu::native_frame) fn dispatch(
     }
     let rsrc2 = regs.proven(Space::Sh, compute::REG_RSRC2).then(|| regs.get(Space::Sh, compute::REG_RSRC2));
     super::wiftrans_rdna::lds_size(scope, at, COMPUTE, rsrc2);
+    let wave64 = packet.initiator & compute::INITIATOR_W32 == 0;
     let raw = current_words(program, regs, cx, registry);
     let code = raw.and_then(|mut words| {
         let extent = compute::program_extent(&words);
         if let Err(reason) = extent {
             super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
-            let _ = rdna::visit_native_program(&words, |inst| visit_inst(scope, at, &inst, None));
+            let mut prefix = Vec::new();
+            let _ = rdna::visit_native_program(&words, |inst| {
+                visit_inst(scope, at, &inst, None);
+                prefix.push(inst);
+            });
+            super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, &words, &prefix, EmissionInputs {
+                stage: Stage::Compute, plan: None, spec: None, wave64: Some(wave64), local: None,
+                pops_memory_model: offer_modes::current().pops_memory_model, prefix_only: true, spec_assumption: None,
+            });
             return Err(reason);
         }
         words.truncate(extent.unwrap());
@@ -212,15 +221,6 @@ pub(in crate::gpu::native_frame) fn dispatch(
             rsrc2: sh(compute::REG_RSRC2),
             num_thread: std::array::from_fn(|axis| sh(compute::REG_NUM_THREAD_X + axis as u32)),
         });
-    if let Some(regs) = &compute_regs {
-        // The local-size words also carry partial-group fields. Only take the
-        // ordinary form that the store's lower_offered accepts here.
-        let local = regs.num_thread;
-        let threads = local.iter().map(|&n| u64::from(n)).try_fold(1u64, u64::checked_mul);
-        if local.iter().all(|&n| n != 0 && n >> 16 == 0) && threads.is_some_and(|n| n <= u64::from(u32::MAX)) {
-            super::wiftrans_rdna::append_proofs(scope, at, COMPUTE, &words, &code, packet.initiator & compute::INITIATOR_W32 == 0, local);
-        }
-    }
     let plan = compute_regs
         .as_ref()
         .map(|regs| analysis::analyze_native(&code, regs.user_sgprs() as u16, 0, &regs.seeds()));
@@ -237,6 +237,9 @@ pub(in crate::gpu::native_frame) fn dispatch(
         "plan_errors",
     );
     let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
+    // RSRC1 is required for full emission, independently of the plan's
+    // narrower register read set. A missing RSRC1 cannot invent a float mode.
+    observe_emission(scope, at, &words, &code, usable, compute_regs.as_ref(), rsrc1.is_some(), wave64);
     super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     if let Some(plan) = usable {
@@ -276,7 +279,6 @@ pub(in crate::gpu::native_frame) fn dispatch(
 }
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
-    super::wiftrans_rdna::memory_segment(scope, at, COMPUTE, inst);
     translate::preflight::instruction(inst, plan, |guard| {
         super::wiftrans_rdna::preflight(scope, at, COMPUTE, guard, false);
         let outcome = guard.pass.map_or(
@@ -293,6 +295,40 @@ fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
             guard.name,
         );
     });
+}
+
+fn observe_emission(scope: &mut Scope, at: At, words: &[u32], code: &[Inst], plan: Option<&Plan>, regs: Option<&ComputeRegs>, rsrc1_proved: bool, wave64: bool) {
+    let modes = offer_modes::current();
+    let geometry = regs.map(|regs| regs.num_thread).filter(|local| {
+        local.iter().all(|&n| n != 0 && n >> 16 == 0)
+            && local.iter().map(|&n| u64::from(n)).product::<u64>() <= MAX_WORKGROUP
+    });
+    let regs = regs.filter(|regs| rsrc1_proved && regs.user_sgprs() <= compute::MAX_USER_SGPRS);
+    let (Some(plan), Some(regs), Some(local)) = (plan, regs, geometry) else {
+        super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, words, code, EmissionInputs {
+            stage: Stage::Compute, plan, spec: None, wave64: Some(wave64), local: geometry,
+            pops_memory_model: modes.pops_memory_model, prefix_only: false, spec_assumption: None,
+        });
+        return;
+    };
+    let resources = plan.resources.iter().map(default_resource).collect::<Option<Vec<_>>>();
+    let base = native_spec(regs, wave64, resources.clone().unwrap_or_default());
+    let fixed_needs_addresses = plan.resources.iter().any(|r| matches!(r.kind, analysis::ResKind::Buffer | analysis::ResKind::Global));
+    // Store form is not observed by this probe. Evaluate each feasible form
+    // separately, while keeping the native dispatch's resolution untouched.
+    for (bindless, addresses, proof) in [
+        (false, false, "compute store selects the ordinary binding form before lane padding"),
+        (true, false, "compute store selects the fixed form without physical buffer addresses before lane padding"),
+        (true, true, "compute store selects the fixed form with physical buffer addresses before lane padding"),
+    ] {
+        if bindless && !addresses && fixed_needs_addresses { continue; }
+        let mut spec = Spec { bindless, addresses, ..base.clone() };
+        spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(&modes.lod_offer(), bindless, code, Stage::Compute);
+        super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, words, code, EmissionInputs {
+            stage: Stage::Compute, plan: Some(plan), spec: Some(&spec), wave64: Some(wave64), local: Some(local),
+            pops_memory_model: modes.pops_memory_model, prefix_only: false, spec_assumption: Some(proof),
+        });
+    }
 }
 
 fn current_words(
@@ -816,6 +852,26 @@ impl Drop for Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_emission_checks_the_builder_when_specialization_is_known() {
+        use super::super::{Frame, Summary};
+        let _device = offer_modes::test_scope::without_device();
+        let at = At { queue: 0, submit: 1, packet: 0x1000, seq: 0 };
+        let words = [0xbe80_03aa, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let regs = ComputeRegs { rsrc1: 0, rsrc2: 2, num_thread: [32, 1, 1] };
+        let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
+        let mut scope = Scope::default();
+        observe_emission(&mut scope, at, &words, &code, Some(&plan), Some(&regs), true, false);
+        observe_emission(&mut scope, At { seq: 1, ..at }, &words, &code, Some(&plan), Some(&regs), false, false);
+        scope.canonical(&Frame::new(0));
+        let mut text = String::new();
+        scope.report(0, &mut text, &mut Summary::default());
+        let fixed: Vec<_> = text.lines().filter(|line| line.contains("check=site.5b6bf41f51eb.1 ")).collect();
+        assert!(fixed.iter().any(|line| line.contains("outcome=PASS") && line.contains("compute store selects the fixed form")), "{fixed:?}");
+        assert!(fixed.iter().any(|line| line.contains("native_builder_state_unavailable_after_refusal")), "{fixed:?}");
+    }
 
     fn indirect() -> Indirect {
         Indirect {

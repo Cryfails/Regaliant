@@ -21,6 +21,9 @@ struct Witnesses {
 
 impl Witnesses {
     fn see(&mut self, row: Visit) {
+        if !row.site.id.starts_with("site.") || matches!(row.verdict, Verdict::Residual(_)) {
+            return;
+        }
         let Verdict::NativeEmission(checked) = row.verdict else {
             self.invalid.insert((row.site.id, self.fixture));
             return;
@@ -151,14 +154,15 @@ fn translation_fixtures(found: &mut Witnesses) {
     spec.gpu_res = 0;
     for segment in [0, 1, 2, 3] {
         let load = 0xdc30_000c | segment << 14;
-        let code = decode(&[
+        let code = crate::decode_program(&[
             0xf408_0c00,
             0xfa00_0008,
             0x7e02_0280,
             load,
             0x0130_0001,
             END,
-        ]);
+        ])
+        .unwrap();
         compare_translation(&code, &plan(&code, &spec), &spec, false, found);
     }
 
@@ -448,7 +452,9 @@ fn instruction_guards(tr: &mut T<'_, FixtureHook<'_>>) -> R<()> {
         for source in 0..512 {
             assert_eq!(
                 tr.operand(&code[0], source).is_err(),
-                strict && source == crate::OP_POPS_EXITING_WAVE_ID
+                strict
+                    && (source == crate::OP_POPS_EXITING_WAVE_ID
+                        || reserved_operand(&code[0], source))
             );
         }
     }
@@ -690,7 +696,9 @@ fn emission_witness_audit() {
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split('\t').collect();
-            if !fields[0].starts_with("crates/rdna/src/translate/mod.rs::") || !expected.contains(fields[1]) {
+            if !fields[0].starts_with("crates/rdna/src/translate/mod.rs::")
+                || !expected.contains(fields[1])
+            {
                 return None;
             }
             assert_eq!(fields[5], "visitor", "{}", fields[1]);
@@ -719,4 +727,330 @@ fn emission_witness_audit() {
         "missing native emission witnesses {missing:#?}; unmarked witnesses {:#?}",
         found.invalid
     );
+}
+
+#[test]
+fn flat_segment_domain_preserves_the_legacy_decoder_and_refuses_three_natively() {
+    let spec = cs_spec([32, 1, 1]);
+    for (seg, enc) in [Enc::Flat, Enc::Scratch, Enc::Global, Enc::Global]
+        .into_iter()
+        .enumerate()
+    {
+        let words = [0xdc30_000c | (seg as u32) << 14, 0x0130_0001, END];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].enc, enc);
+        let decoded = crate::decode_native_program(&words);
+        let lowered = translate::translate_for_stage(
+            &code,
+            &Plan::default(),
+            &spec,
+            SgFrame::Exact32,
+            32,
+            false,
+        );
+        let mut prefix = Vec::new();
+        crate::visit_native_program(&words, |inst| prefix.push(inst.pc)).unwrap();
+        assert_eq!(prefix, [0, 8]);
+        let mut rows = Vec::new();
+        memory_segment(&code[0], |row| rows.push(row));
+        let rule = rows
+            .iter()
+            .find(|row| row.site == &FLAT_RESERVED.site)
+            .unwrap();
+        let Verdict::NativeEmission(NativeEmission(
+            NativeEmissionMode::Encodings {
+                actual_pass,
+                domain,
+            },
+            _,
+        )) = rule.verdict
+        else {
+            panic!("{rule:?}")
+        };
+        assert_eq!(actual_pass, seg < 3);
+        if seg == 3 {
+            assert_eq!(
+                decoded.unwrap_err().native_refusal(),
+                Some(crate::FLAT_SEGMENT_RESERVED)
+            );
+            assert!(
+                lowered
+                    .err()
+                    .unwrap()
+                    .starts_with(crate::FLAT_SEGMENT_RESERVED)
+            );
+            assert_eq!((domain.applicable_bits, domain.pass_bits), (1, 0));
+        } else {
+            assert_eq!(decoded.unwrap()[0].enc, enc);
+            let legacy = translate::translate(&code, &Plan::default(), &spec).unwrap();
+            assert_eq!(legacy.spirv, lowered.unwrap().spirv);
+            assert_eq!((domain.applicable_bits, domain.pass_bits), (7, 7));
+        }
+    }
+}
+
+#[test]
+fn vintrp_op_attribute_and_move_selector_domains_are_independent() {
+    let spec = ps_spec(&[]);
+    for op in 0..4 {
+        for attr in 0..64 {
+            let words = [0xc800_0000 | (op << 16) | (attr << 10) | (1 << 18), END];
+            let code = decode(&words);
+            let actual = translate::translate_for_stage(
+                &code,
+                &Plan::default(),
+                &spec,
+                SgFrame::Exact32,
+                32,
+                false,
+            );
+            let expected = if op == 3 {
+                Some(VINTRP_OP.site.refusal)
+            } else if attr > 32 {
+                Some(VINTRP_ATTR.site.refusal)
+            } else {
+                None
+            };
+            assert_eq!(
+                actual
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.split_whitespace().next()),
+                expected,
+                "op {op}, attr {attr}"
+            );
+        }
+    }
+    for src in 0..256 {
+        let code = decode(&[0xc802_0000 | (1 << 18) | src, END]);
+        let actual = translate::translate_for_stage(
+            &code,
+            &Plan::default(),
+            &spec,
+            SgFrame::Exact32,
+            32,
+            false,
+        );
+        assert_eq!(
+            actual
+                .as_ref()
+                .err()
+                .and_then(|e| e.split_whitespace().next()),
+            (src & 3 == 3).then_some(VINTRP_MOV_SRC.site.refusal),
+            "VSRC {src}"
+        );
+    }
+}
+
+#[test]
+fn image_dmask_decodes_every_gather_and_atomic_encoding() {
+    for (name, one_word, two_words) in [
+        ("image_atomic_add", 1, 3),
+        ("image_atomic_cmpswap", 3, 15),
+        ("image_atomic_fcmpswap", 3, 15),
+        ("image_gather4", 0, 0),
+        ("image_gather4_c", 0, 0),
+    ] {
+        for mask in 0u32..16 {
+            let opcode = op(crate::tables::MIMG, name);
+            let code = decode(&[
+                0xf000_0000 | (opcode & 127) << 18 | opcode >> 7 | mask << 8,
+                0,
+                END,
+            ]);
+            let mut rows = Vec::new();
+            let result = image_dmask(&code[0], name, &mut ReportEmission(|row| rows.push(row)));
+            let expected = if one_word == 0 {
+                if mask.is_power_of_two() {
+                    Ok(())
+                } else {
+                    Err(GATHER_DMASK.site.refusal)
+                }
+            } else if mask == one_word {
+                Ok(())
+            } else if mask == two_words {
+                Err(ATOMIC_WIDTH.site.refusal)
+            } else {
+                Err(ATOMIC_DMASK.site.refusal)
+            };
+            assert_eq!(result, expected, "{name}, DMASK={mask:#x}");
+            assert!(!rows.is_empty());
+            if let Err(refusal) = expected {
+                let spec = cs_spec([32, 1, 1]);
+                let result = translate::translate_for_stage(
+                    &code,
+                    &Plan::default(),
+                    &spec,
+                    SgFrame::Exact32,
+                    32,
+                    false,
+                );
+                assert!(result.err().unwrap().starts_with(refusal));
+            }
+        }
+    }
+    for name in [
+        "image_load",
+        "image_load_mip",
+        "image_store",
+        "image_store_mip",
+        "image_sample",
+        "image_get_resinfo",
+        "image_get_lod",
+    ] {
+        for mask in 0..16 {
+            let opcode = op(crate::tables::MIMG, name);
+            let code = decode(&[0xf000_0000 | opcode << 18 | mask << 8, 0, END]);
+            let actual = image_dmask(&code[0], name, &mut NoEmissionVisits);
+            assert_eq!(actual, Ok(()), "{name}, DMASK={mask:#x}");
+        }
+    }
+}
+
+#[test]
+fn export_target_and_enable_domains_refuse_undefined_forms() {
+    let spec = ps_spec(&[]);
+    for target in 0..64 {
+        for packed in [false, true] {
+            for en in 0..16 {
+                let code = decode(&[
+                    0xf800_0000 | target << 4 | u32::from(packed) << 10 | en,
+                    0,
+                    END,
+                ]);
+                let expected = if !matches!(target, 0..=9 | 12..=16 | 20 | 32..=63) {
+                    Err(EXP_TARGET.site.refusal)
+                } else if packed && !matches!(en, 0 | 3 | 12 | 15) {
+                    Err(EXP_COMPRESSED_EN.site.refusal)
+                } else if en == 0 && target != 9 {
+                    Err(EXP_EMPTY_EN.site.refusal)
+                } else {
+                    Ok(())
+                };
+                let actual = export_fields(&code[0], &mut ReportEmission(|_| {}));
+                assert_eq!(
+                    actual, expected,
+                    "target {target}, COMPR={packed}, EN={en:#x}"
+                );
+            }
+        }
+    }
+    for (word, refusal) in [
+        (0xf800_00af, EXP_TARGET),
+        (0xf800_0401, EXP_COMPRESSED_EN),
+        (0xf800_0000, EXP_EMPTY_EN),
+    ] {
+        let code = decode(&[word, 0, END]);
+        let actual = translate::translate_for_stage(
+            &code,
+            &Plan::default(),
+            &spec,
+            SgFrame::Exact32,
+            32,
+            false,
+        );
+        assert!(actual.err().unwrap().starts_with(refusal.site.refusal));
+    }
+}
+
+#[test]
+fn sdwa_checks_only_the_selectors_present_in_each_instruction_form() {
+    let vop1 = 0x7e00_0200 | u32::from(crate::OP_SDWA);
+    let vop2 = op(crate::tables::VOP2, "v_add_f32") << 25 | u32::from(crate::OP_SDWA);
+    let vopc = 0x7c00_0000 | op(VOPC, "v_cmp_eq_u32") << 17 | u32::from(crate::OP_SDWA);
+    let extension = 6 << 8 | 6 << 16 | 6 << 24;
+    let spec = cs_spec([32, 1, 1]);
+    for (word0, enc) in [(vop1, Enc::Vop1), (vop2, Enc::Vop2), (vopc, Enc::Vopc)] {
+        for (rule, shift, width) in [
+            (SDWA_DST_SEL, 8, 3),
+            (SDWA_DST_U, 11, 2),
+            (SDWA_SRC0_SEL, 16, 3),
+            (SDWA_SRC1_SEL, 24, 3),
+        ] {
+            let reserved = (1 << width) - 1;
+            let applicable = (enc != Enc::Vopc || shift >= 16) && (enc != Enc::Vop1 || shift != 24);
+            for value in 0..=reserved {
+                let word1 = (extension & !(reserved << shift)) | value << shift;
+                let code = decode(&[word0, word1, END]);
+                let expected = (applicable && value == reserved).then_some(rule.site.refusal);
+                let result = translate::translate_for_stage(
+                    &code,
+                    &Plan::default(),
+                    &spec,
+                    SgFrame::Exact32,
+                    32,
+                    false,
+                );
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.split_whitespace().next()),
+                    expected,
+                    "{enc:?} field {} value {value}",
+                    rule.site.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn graphics_and_compute_report_three_failures_behind_the_same_first_refusal() {
+    let code = decode(&[
+        0xf408_0c00,
+        0xfa00_0008,
+        0x7e02_0280,
+        0xdc30_800c,
+        0x0130_0001,
+        END,
+    ]);
+    for mut spec in [cs_spec([32, 1, 1]), ps_spec(&[])] {
+        spec.addresses = true;
+        spec.resources = vec![ResSpec::Global];
+        let mut plan = plan(&code, &spec);
+        assert_eq!(plan.resources[0].kind, ResKind::Global);
+        plan.resources[0].proven_extent = None;
+        let mut witness = Witnesses::default();
+        compare_translation(&code, &plan, &spec, false, &mut witness);
+
+        spec.bindless = true;
+        spec.batched = true;
+        spec.gpu_res = 1;
+        let mut rows = Vec::new();
+        let result = emission(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+            rows.push(row)
+        });
+        assert_eq!(
+            result.err().as_deref(),
+            Some("GPU-resolved resource 0 is not a read-only buffer")
+        );
+        for proof in [RESOLVED_RESOURCE, RING_BATCHED, FIXED_BATCHED] {
+            let checked = rows
+                .iter()
+                .find_map(|row| match row.verdict {
+                    Verdict::NativeEmission(check)
+                        if row.site == &proof.site
+                            && matches!(
+                                check.mode(),
+                                NativeEmissionMode::AssumeProof { pass: false, .. }
+                            ) =>
+                    {
+                        Some(check)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{proof_name} missing for {stage:?}",
+                        proof_name = proof.site.refusal,
+                        stage = spec.stage
+                    )
+                });
+            assert_eq!(
+                checked.prerequisites()[0].is_some(),
+                proof.site != RESOLVED_RESOURCE.site
+            );
+        }
+    }
 }

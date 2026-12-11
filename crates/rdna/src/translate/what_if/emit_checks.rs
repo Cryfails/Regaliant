@@ -9,6 +9,9 @@ use crate::translate::{
 use crate::{Enc, Inst};
 use std::sync::OnceLock;
 
+mod shadow;
+pub use shadow::{EmissionInputs, emission_inputs};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NativeEmissionMode {
     AssumeProof {
@@ -25,11 +28,15 @@ pub enum NativeEmissionMode {
 /// Evidence produced with the same operands and predicate as the native rule.
 /// Its private field keeps the report consumer from constructing evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NativeEmission(NativeEmissionMode);
+pub struct NativeEmission(NativeEmissionMode, [Option<&'static str>; 2]);
 
 impl NativeEmission {
     pub fn mode(self) -> NativeEmissionMode {
         self.0
+    }
+
+    pub fn prerequisites(self) -> [Option<&'static str>; 2] {
+        self.1
     }
 }
 
@@ -108,7 +115,11 @@ impl Proof {
         value: Option<T>,
         hook: &mut H,
     ) -> Result<T, &'static str> {
-        self.require(operand, value, &mut |row| hook.visit(row))
+        if H::ACTIVE {
+            self.require(operand, value, &mut |row| hook.visit(row))
+        } else {
+            value.ok_or(self.site.refusal)
+        }
     }
 
     /// The strict instantiation supplies an empty callback. It takes the same
@@ -123,14 +134,30 @@ impl Proof {
         visit(Visit {
             site: &self.site,
             operand: Some(u64::from(operand)),
-            verdict: Verdict::NativeEmission(NativeEmission(NativeEmissionMode::AssumeProof {
-                pass: value.is_some(),
-                proof: self.assumption,
-                advisory: self.advisory,
-            })),
+            verdict: Verdict::NativeEmission(NativeEmission(
+                NativeEmissionMode::AssumeProof {
+                    pass: value.is_some(),
+                    proof: self.assumption,
+                    advisory: self.advisory,
+                },
+                [None; 2],
+            )),
         });
         value.ok_or(self.site.refusal)
     }
+}
+
+#[inline]
+pub(in crate::translate) fn batch_input_ok(spec: &Spec) -> bool {
+    !spec
+        .ps_inputs
+        .iter()
+        .any(|i| i.constant().is_none() && u32::from(i.param) == translate::BATCH_VARYING)
+}
+
+#[inline]
+pub(in crate::translate) fn early_depth_ok(spec: &Spec, exports: bool) -> bool {
+    spec.tests_declare == translate::TestsDeclare::Nothing || !exports
 }
 
 macro_rules! proof {
@@ -738,6 +765,20 @@ struct Field {
 }
 
 impl Field {
+    #[inline]
+    fn check<H: EmissionHook>(
+        &'static self,
+        value: u32,
+        pass: bool,
+        domain: impl FnOnce() -> Projection,
+        hook: &mut H,
+    ) -> Result<(), &'static str> {
+        if H::ACTIVE {
+            self.report(value, pass, domain(), hook);
+        }
+        pass.then_some(()).ok_or(self.site.refusal)
+    }
+
     fn report(
         &'static self,
         operand: u32,
@@ -748,10 +789,13 @@ impl Field {
         hook.visit(Visit {
             site: &self.site,
             operand: Some(u64::from(operand)),
-            verdict: Verdict::NativeEmission(NativeEmission(NativeEmissionMode::Encodings {
-                actual_pass: pass,
-                domain,
-            })),
+            verdict: Verdict::NativeEmission(NativeEmission(
+                NativeEmissionMode::Encodings {
+                    actual_pass: pass,
+                    domain,
+                },
+                [None; 2],
+            )),
         });
     }
 }
@@ -782,6 +826,12 @@ field!(
     "AMD RDNA2 ISA §§6.2, 13 instruction source encodings"
 );
 field!(
+    RESERVED_OPERAND,
+    "rdna.emission.source.reserved",
+    "translation_operand_encoding_reserved",
+    "AMD RDNA2 ISA §5.2 Table 10 and §6.2 Table 20, scalar and vector source encodings"
+);
+field!(
     SOPP_BRANCH,
     "site.3ce50eaa67ce.1",
     "unsupported_sopp_branch",
@@ -792,6 +842,90 @@ field!(
     "site.b96d22d31596.1",
     "translation_flat_scratch_unsupported",
     "AMD RDNA2 ISA §13.8.1 Table 102 FLAT SEG"
+);
+field!(
+    FLAT_RESERVED,
+    "rdna.emission.flat.reserved_segment",
+    crate::FLAT_SEGMENT_RESERVED,
+    "AMD RDNA2 ISA §9.1 Table 51 and §13.8.1 Table 102 FLAT SEG"
+);
+field!(
+    VINTRP_OP,
+    "rdna.emission.vintrp.op",
+    "translation_vintrp_opcode_reserved",
+    "AMD RDNA2 ISA §10.4.2 Table 53 and §13.4.1 Table 93 VINTRP OP"
+);
+field!(
+    VINTRP_ATTR,
+    "rdna.emission.vintrp.attr",
+    "translation_vintrp_attribute_undefined",
+    "AMD RDNA2 ISA §10.4.2 Table 53 and §13.4.1 Table 93 VINTRP ATTR"
+);
+field!(
+    VINTRP_MOV_SRC,
+    "rdna.emission.vintrp.mov_source",
+    "translation_vintrp_mov_selector_reserved",
+    "AMD RDNA2 ISA §10.4.2 Table 53 VINTRP MOV VSRC[1:0]"
+);
+field!(
+    ATOMIC_DMASK,
+    "rdna.emission.mimg.atomic_dmask",
+    "translation_image_atomic_dmask_reserved",
+    "AMD RDNA2 ISA §8.2 MIMG atomic DMASK, and §12.16 MIMG opcodes"
+);
+field!(
+    ATOMIC_WIDTH,
+    "rdna.emission.mimg.atomic_width",
+    "translation_image_atomic_64bit_unsupported",
+    "AMD RDNA2 ISA §8.2 MIMG atomic DMASK; Vulkan SPIR-V Image Format requirements"
+);
+field!(
+    GATHER_DMASK,
+    "rdna.emission.mimg.gather_dmask",
+    "translation_image_gather_dmask_undefined",
+    "AMD RDNA2 ISA §§8.2, 12.16; AMD ROCm AMDGPU modifier syntax, dmask; LLVM validateMIMGGatherDMask"
+);
+field!(
+    EXP_TARGET,
+    "rdna.emission.exp.target",
+    "export_target_undefined",
+    "AMD RDNA2 ISA §11.1 Table 56 and §13.9 Table 106 EXP TARGET"
+);
+field!(
+    EXP_COMPRESSED_EN,
+    "rdna.emission.exp.compressed_en",
+    "export_compressed_enable_reserved",
+    "AMD RDNA2 ISA §13.9 Table 106 EXP COMPR=1 EN"
+);
+field!(
+    EXP_EMPTY_EN,
+    "rdna.emission.exp.empty_en",
+    "export_enable_empty_non_null",
+    "AMD RDNA2 ISA §13.9 Table 106 EXP EN and NULL pixel shader export"
+);
+field!(
+    SDWA_DST_SEL,
+    "rdna.emission.sdwa.dst_sel",
+    "translation_sdwa_dst_sel_reserved",
+    "AMD RDNA2 ISA §13.3.7 Table 88 SDWA DST_SEL"
+);
+field!(
+    SDWA_DST_U,
+    "rdna.emission.sdwa.dst_u",
+    "translation_sdwa_dst_unused_reserved",
+    "AMD RDNA2 ISA §13.3.7 Table 88 SDWA DST_U"
+);
+field!(
+    SDWA_SRC0_SEL,
+    "rdna.emission.sdwa.src0_sel",
+    "translation_sdwa_src0_sel_reserved",
+    "AMD RDNA2 ISA §13.3.7 Table 88 and §13.3.8 Table 89 SDWA/SDWAB SRC0_SEL"
+);
+field!(
+    SDWA_SRC1_SEL,
+    "rdna.emission.sdwa.src1_sel",
+    "translation_sdwa_src1_sel_reserved",
+    "AMD RDNA2 ISA §13.3.7 Table 88 and §13.3.8 Table 89 SDWA/SDWAB SRC1_SEL"
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,6 +970,7 @@ fn operand_form(op: u16, stage: Stage, strict: bool) -> OperandForm {
 
 #[inline]
 pub(in crate::translate) fn operand<H: EmissionHook>(
+    ins: &Inst,
     op: u16,
     stage: Stage,
     strict: bool,
@@ -871,9 +1006,31 @@ pub(in crate::translate) fn operand<H: EmissionHook>(
         for ((site, rejected), &domain) in rules.into_iter().zip(domains) {
             site.report(u32::from(op), form != rejected, domain, hook);
         }
+        if reserved_operand(ins, op) {
+            RESERVED_OPERAND.report(
+                u32::from(op),
+                false,
+                Projection {
+                    fields: "reserved normalized source encoding (source format held fixed)",
+                    encodings: 1,
+                    applicable_bits: 1,
+                    pass_bits: 0,
+                },
+                hook,
+            );
+        }
     }
     form
 }
+
+// Extension selectors have already been normalized to their actual source.
+pub(in crate::translate) fn reserved_operand(ins: &Inst, op: u16) -> bool {
+    (209..=232).contains(&op)
+        || matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc)
+            && matches!(op, 233 | 234 | 249 | 250 | 254)
+}
+
+pub(in crate::translate) const RESERVED_OPERAND_NAME: &str = RESERVED_OPERAND.site.refusal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::translate) enum BranchForm {
@@ -964,12 +1121,31 @@ pub(in crate::translate) fn direct_branch<H: EmissionHook>(
     form
 }
 
-fn flat_supported(enc: Enc) -> bool {
+pub(in crate::translate) fn flat_supported(enc: Enc) -> bool {
     !matches!(enc, Enc::Flat | Enc::Scratch)
 }
 
 #[inline]
-pub(in crate::translate) fn flat_segment<H: EmissionHook>(ins: &Inst, hook: &mut H) -> bool {
+pub(in crate::translate) fn flat_segment<H: EmissionHook>(
+    ins: &Inst,
+    hook: &mut H,
+) -> Result<bool, &'static str> {
+    let seg = crate::flat_segment_bits(ins.w0);
+    FLAT_RESERVED.check(
+        seg,
+        seg != 3,
+        || Projection {
+            fields: if seg == 3 {
+                "FLAT SEG=3 (reserved)"
+            } else {
+                "FLAT SEG=0,1,2 (defined)"
+            },
+            encodings: if seg == 3 { 1 } else { 3 },
+            applicable_bits: if seg == 3 { 1 } else { 0b0111 },
+            pass_bits: if seg == 3 { 0 } else { 0b0111 },
+        },
+        hook,
+    )?;
     let pass = flat_supported(ins.enc);
     if H::ACTIVE {
         let mut domain = Projection {
@@ -984,9 +1160,203 @@ pub(in crate::translate) fn flat_segment<H: EmissionHook>(ins: &Inst, hook: &mut
         {
             domain.observe(index as u8, Some(flat_supported(enc)));
         }
-        FLAT_SEGMENT.report(crate::bits(ins.w0, 14, 2), pass, domain, hook);
+        FLAT_SEGMENT.report(seg, pass, domain, hook);
     }
-    pass
+    Ok(pass)
+}
+
+fn field_domain(fields: &'static str, encodings: u8, pass_bits: u64) -> Projection {
+    Projection {
+        fields,
+        encodings,
+        applicable_bits: u64::MAX >> (64 - encodings),
+        pass_bits,
+    }
+}
+
+#[inline]
+pub(in crate::translate) fn sdwa_fields<H: EmissionHook>(
+    ins: &Inst,
+    word: u32,
+    hook: &mut H,
+) -> Result<(), &'static str> {
+    // SDWAB uses these destination bits for its scalar destination. VOP1
+    // has no second source. The selector codes in the other fields are
+    // identical in SDWA and SDWAB.
+    let mut first_error = None;
+    for (rule, field, shift, width) in [
+        (SDWA_DST_SEL, "SDWA DST_SEL", 8, 3),
+        (SDWA_DST_U, "SDWA DST_U", 11, 2),
+        (SDWA_SRC0_SEL, "SDWA/SDWAB SRC0_SEL", 16, 3),
+        (SDWA_SRC1_SEL, "SDWA/SDWAB SRC1_SEL", 24, 3),
+    ] {
+        if (shift < 16 && ins.enc == Enc::Vopc) || (shift == 24 && ins.enc == Enc::Vop1) {
+            continue;
+        }
+        let value = crate::bits(word, shift, width);
+        let reserved = (1 << width) - 1;
+        if let Err(why) = rule.check(
+            value,
+            value < reserved,
+            || field_domain(field, reserved as u8 + 1, (1 << reserved) - 1),
+            hook,
+        ) {
+            if !H::ACTIVE {
+                return Err(why);
+            }
+            first_error.get_or_insert(why);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[inline]
+pub(in crate::translate) fn vintrp_fields<H: EmissionHook>(
+    ins: &Inst,
+    hook: &mut H,
+) -> Result<(), &'static str> {
+    let opcode = u32::from(ins.op);
+    let op = VINTRP_OP.check(
+        opcode,
+        opcode < 3,
+        || field_domain("VINTRP OP", 4, 0b0111),
+        hook,
+    );
+    if !H::ACTIVE {
+        op?;
+    }
+    let attr = ins.intrp_attr();
+    let attr = VINTRP_ATTR.check(
+        attr,
+        attr <= 32,
+        || field_domain("VINTRP ATTR", 64, (1 << 33) - 1),
+        hook,
+    );
+    if !H::ACTIVE {
+        attr?;
+    }
+    let source = if opcode == 2 {
+        let selector = u32::from(ins.intrp_vsrc() & 3);
+        VINTRP_MOV_SRC.check(
+            selector,
+            selector < 3,
+            || field_domain("VINTRP MOV VSRC[1:0]", 4, 0b0111),
+            hook,
+        )
+    } else {
+        Ok(())
+    };
+    op.and(attr).and(source)
+}
+
+#[inline]
+pub(in crate::translate) fn image_dmask<H: EmissionHook>(
+    ins: &Inst,
+    name: &str,
+    hook: &mut H,
+) -> Result<(), &'static str> {
+    let mask = ins.mimg_dmask();
+    if let Some(atomic) = name.strip_prefix("image_atomic_") {
+        let (word, pair) = if matches!(atomic, "cmpswap" | "fcmpswap") {
+            (3, 15)
+        } else {
+            (1, 3)
+        };
+        let legal = (1 << word) | (1 << pair);
+        ATOMIC_DMASK.check(
+            mask,
+            legal & (1 << mask) != 0,
+            || {
+                field_domain(
+                    if word == 3 {
+                        "MIMG compare-swap DMASK"
+                    } else {
+                        "MIMG other atomic DMASK"
+                    },
+                    16,
+                    legal,
+                )
+            },
+            hook,
+        )?;
+        ATOMIC_WIDTH.check(
+            mask,
+            mask == word,
+            || Projection {
+                fields: if word == 3 {
+                    "MIMG compare-swap DMASK (defined widths)"
+                } else {
+                    "MIMG other atomic DMASK (defined widths)"
+                },
+                encodings: 16,
+                applicable_bits: legal,
+                pass_bits: 1 << word,
+            },
+            hook,
+        )?;
+    } else if name.starts_with("image_gather4") {
+        GATHER_DMASK.check(
+            mask,
+            mask.is_power_of_two(),
+            || field_domain("MIMG gather DMASK", 16, 0x116),
+            hook,
+        )?;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(in crate::translate) fn export_fields<H: EmissionHook>(
+    ins: &Inst,
+    hook: &mut H,
+) -> Result<(), &'static str> {
+    use translate::mem::{self, ExportTarget};
+    let target = ins.exp_target();
+    let defined = EXP_TARGET.check(
+        target,
+        mem::export_target(target) != ExportTarget::Undefined,
+        || {
+            let bits = (0..64)
+                .filter(|&n| mem::export_target(n) != ExportTarget::Undefined)
+                .fold(0, |mask, n| mask | 1 << n);
+            field_domain("EXP TARGET", 64, bits)
+        },
+        hook,
+    );
+    if !H::ACTIVE {
+        defined?;
+    }
+    let mask = ins.exp_en();
+    let packed = if ins.exp_compr() {
+        EXP_COMPRESSED_EN.check(
+            mask,
+            mem::packed_export_enable_supported(mask),
+            || field_domain("EXP COMPR=1 EN", 16, 0x9009),
+            hook,
+        )
+    } else {
+        Ok(())
+    };
+    if !H::ACTIVE {
+        packed?;
+    }
+    let empty = EXP_EMPTY_EN.check(
+        mask,
+        mask != 0 || target == 9,
+        || {
+            field_domain(
+                if target == 9 {
+                    "EXP EN (NULL target)"
+                } else {
+                    "EXP EN (data target)"
+                },
+                16,
+                if target == 9 { 0xffff } else { 0xfffe },
+            )
+        },
+        hook,
+    );
+    defined.and(packed).and(empty)
 }
 
 /// The append proof reads only the known stage, wave and group geometry.
@@ -1013,7 +1383,7 @@ pub fn append_proofs(
 /// complete translation. No address or resource operands enter SEG's check.
 pub fn memory_segment(ins: &Inst, visit: impl FnMut(Visit)) {
     if matches!(ins.enc, Enc::Flat | Enc::Scratch | Enc::Global) {
-        flat_segment(ins, &mut ReportEmission(visit));
+        let _ = flat_segment(ins, &mut ReportEmission(visit));
     }
 }
 
@@ -1025,9 +1395,10 @@ pub fn emission(
     frame: SgFrame,
     subgroup_lanes: u32,
     pops_memory_model: bool,
-    visit: impl FnMut(Visit),
+    mut visit: impl FnMut(Visit),
 ) -> R<Output> {
-    translate::translate_emission(
+    let mut observed = Vec::new();
+    let result = translate::translate_emission(
         code,
         plan,
         spec,
@@ -1035,8 +1406,51 @@ pub fn emission(
         subgroup_lanes,
         true,
         pops_memory_model,
-        ReportEmission(visit),
-    )
+        ReportEmission(|row| observed.push(row)),
+    );
+    if result.is_err() {
+        shadow::after_refusal(
+            code,
+            EmissionInputs {
+                stage: spec.stage,
+                plan: Some(plan),
+                spec: Some(spec),
+                wave64: Some(spec.wave64),
+                local: Some(spec.cs_local_size),
+                pops_memory_model,
+                prefix_only: false,
+                spec_assumption: None,
+            },
+            &mut observed,
+        );
+    }
+    observed.into_iter().for_each(&mut visit);
+    result
+}
+
+/// Evaluate a fully typed candidate form which the replay has not observed
+/// the store selecting. This never supplies a shader to the dispatch.
+pub fn emission_candidate(
+    code: &[Inst],
+    plan: &Plan,
+    spec: &Spec,
+    frame: SgFrame,
+    subgroup_lanes: u32,
+    pops_memory_model: bool,
+    assumption: &'static str,
+    mut visit: impl FnMut(Visit),
+) {
+    let _ = emission(
+        code,
+        plan,
+        spec,
+        frame,
+        subgroup_lanes,
+        pops_memory_model,
+        |row| {
+            visit(shadow::conditional(row, assumption));
+        },
+    );
 }
 
 #[cfg(test)]

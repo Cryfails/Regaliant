@@ -211,7 +211,7 @@ fn is_done(i: &Inst) -> bool {
     i.enc == Enc::Sopp && (i.op == 30 || (i.op == 16 && i.simm16() == 7))
 }
 
-fn scalar_slots(i: &Inst) -> [u16; 3] {
+pub(super) fn scalar_slots(i: &Inst) -> [u16; 3] {
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc => match i.ext {
             Ext::Sdwa(w) => [

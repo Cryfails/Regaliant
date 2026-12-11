@@ -2939,7 +2939,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// 32-bit value of an operand (SGPR, VGPR, inline constant, literal, special).
     pub fn operand(&mut self, ins: &Inst, op: u16) -> R<Word> {
         use emit::OperandForm::*;
-        Ok(match emit::operand(op, self.spec.stage, self.strict_pops, &mut self.emission) {
+        Ok(match emit::operand(ins, op, self.spec.stage, self.strict_pops, &mut self.emission) {
             Sgpr => self.sreg(op as u32)?,
             UnsignedInline => self.u((op - 128) as u32),
             SignedInline => self.u((-((op - 192) as i32)) as u32),
@@ -2964,6 +2964,9 @@ impl<'a, H: EmissionHook> T<'a, H> {
             Literal => self.u(ins.lit.unwrap_or(0)),
             Vgpr => self.vreg((op - 256) as u32)?,
             Unsupported => {
+                if self.strict_pops && emit::reserved_operand(ins, op) {
+                    return Err(format!("{}: source {op} at {:#x}", emit::RESERVED_OPERAND_NAME, ins.pc));
+                }
                 self.warn(format!("{:#x}: unsupported operand {}", ins.pc, crate::operand_name(op)));
                 self.u(0)
             }
@@ -4449,6 +4452,17 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
+#[inline]
+fn uses_structured_body(code: &[Inst], spec: &Spec) -> bool {
+    let starts = block_starts(code);
+    starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
+}
+
+#[inline]
+fn emission_ring_writes(plan: &Plan, spec: &Spec) -> bool {
+    spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec)
+}
+
 fn emit_body<H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst]) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
@@ -4508,6 +4522,57 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     translate_emission(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, NoEmissionVisits)
 }
 
+struct EmissionModes {
+    sg: Appends,
+    sg_why: Option<&'static str>,
+    lockstep: bool,
+    wave_masks: bool,
+    sg_waves: bool,
+    sg_waves_why: Option<&'static str>,
+}
+
+#[inline(always)]
+fn emission_modes<H: EmissionHook>(code: &[Inst], spec: &Spec, emission: &mut H) -> EmissionModes {
+    // Wave-aggregated appends per subgroup: structured translations only
+    // (each subgroup runs the appends' blocks together).
+    let structured = uses_structured_body(code, spec);
+    let (sg, sg_why) = match spec.sg_appends {
+        false => (Appends::default(), None),
+        true if !structured => (Appends::default(), Some("a dispatcher translation")),
+        true => {
+            let proof = subgroup_appends_with(code, spec, emission);
+            emit::APPEND_ATTEMPT.accepts(0, proof.is_ok(), emission);
+            match proof {
+                Ok(a) => (a, None),
+                Err(why) => (Appends::default(), Some(why)),
+            }
+        }
+    };
+    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots, emission);
+    // Wave-mask mode for a single wave that reads a lane mask as a value
+    // (a ballot it stores or counts); one that reads none runs on votes, as
+    // several waves do: each vote one workgroup barrier at a lane-dependent
+    // branch, `masked_skip` sparing most, against a ballot at every compare
+    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
+    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
+    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base, emission) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    // (In wave-mask mode the appends are exact.)
+    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
+    let sg = if wave_masks { Appends::default() } else { sg };
+    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
+    // too, by address), where the translation allows.
+    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base, emission);
+    let sg_waves_why = if !sg_waves_asked {
+        None
+    } else if !wave_masks {
+        Some("not in wave-mask mode")
+    } else {
+        sg_waves_refusal(spec, code, structured)
+    };
+    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why }
+}
+
 fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, mut emission: H) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
@@ -4548,7 +4613,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
     // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec);
+    let ring_writes = emission_ring_writes(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if !emit::RING_BATCHED.accepts(0, !preflight::ring_batched(ring_writes, spec), &mut emission) {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -4607,46 +4672,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
         sb_u32: b.type_pointer(None, StorageClass::StorageBuffer, u32t),
     };
     let sampler_ty = b.type_sampler();
-    // Wave-aggregated appends per subgroup: structured translations only
-    // (each subgroup runs the appends' blocks together).
-    let structured = {
-        let starts = block_starts(code);
-        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
-    };
-    let (sg, sg_why) = match spec.sg_appends {
-        false => (Appends::default(), None),
-        true if !structured => (Appends::default(), Some("a dispatcher translation")),
-        true => {
-            let proof = subgroup_appends_with(code, spec, &mut emission);
-            emit::APPEND_ATTEMPT.accepts(0, proof.is_ok(), &mut emission);
-            match proof {
-                Ok(a) => (a, None),
-                Err(why) => (Appends::default(), Some(why)),
-            }
-        }
-    };
-    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots, &mut emission);
-    // Wave-mask mode for a single wave that reads a lane mask as a value
-    // (a ballot it stores or counts); one that reads none runs on votes, as
-    // several waves do: each vote one workgroup barrier at a lane-dependent
-    // branch, `masked_skip` sparing most, against a ballot at every compare
-    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
-    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base, &mut emission) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
-    // (In wave-mask mode the appends are exact.)
-    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
-    let sg = if wave_masks { Appends::default() } else { sg };
-    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
-    // too, by address), where the translation allows.
-    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base, &mut emission);
-    let sg_waves_why = if !sg_waves_asked {
-        None
-    } else if !wave_masks {
-        Some("not in wave-mask mode")
-    } else {
-        sg_waves_refusal(spec, code, structured)
-    };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes(code, spec, &mut emission);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
     if !emit::CYL_WRAP.accepts(0, !preflight::wrap_unoffered(spec), &mut emission) {
@@ -5371,7 +5397,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
         // the runtime then prepares the pair unbatched).
-        if !emit::BATCH_INPUT.accepts(0, !spec.ps_inputs.iter().any(|i| i.constant().is_none() && i.param as u32 == BATCH_VARYING), &mut tr.emission) {
+        if !emit::BATCH_INPUT.accepts(0, emit::batch_input_ok(spec), &mut tr.emission) {
             return Err(format!("a batched pixel stage reads parameter {BATCH_VARYING}, the batched draw's varying"));
         }
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
@@ -5599,7 +5625,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
             // A declared order of the tests (`Spec::tests_declare`, one execution mode, no cost at run time beyond what the mode itself
             // gives): not with a depth or stencil export, whose early tests are not the ones declared, refused by name.
             let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
-            if !emit::EARLY_DEPTH.accepts(0, spec.tests_declare == TestsDeclare::Nothing || !exports, &mut tr.emission) {
+            if !emit::EARLY_DEPTH.accepts(0, emit::early_depth_ok(spec, exports), &mut tr.emission) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
             // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi
@@ -6794,7 +6820,12 @@ fn emit_dump<H: EmissionHook>(tr: &mut T<'_, H>, g: [u32; 3]) -> R<()> {
 fn translate_one<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
-        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            if tr.strict_pops && let crate::Ext::Sdwa(word) = ins.ext {
+                emit::sdwa_fields(ins, word, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
+            }
+            alu::vector(tr, ins)
+        }
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),
@@ -6805,7 +6836,12 @@ fn translate_one<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
         // instruction at translation; nothing in the shader.
         Enc::Global | Enc::Flat | Enc::Scratch => {
-            if !emit::flat_segment(ins, &mut tr.emission) {
+            let supported = if tr.strict_pops {
+                emit::flat_segment(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?
+            } else {
+                emit::flat_supported(ins.enc)
+            };
+            if !supported {
                 tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
                 Ok(())
             } else if preflight::global_lds(ins) {

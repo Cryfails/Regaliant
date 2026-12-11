@@ -1323,7 +1323,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 (Ptr::Mem(Box::new(lo.clone()), *a), 0),
             _ => return Err("global_range_needs_command_entry_pointer_dwords"),
         };
-        let halves = pointer_words(guest, regs, user, code_base, &ptr);
+        let halves = pointer_words(guest, regs, user, code_base, &ptr)?;
         let runs = guest.arena.device_runs().ok_or("global_lookup_needs_arena_run_table")?;
         let len = table_bytes.unwrap_or_else(|| super::global_extent(res));
         let align = if res.scalar || table_bytes.is_some() { 4 } else { 1 };
@@ -1359,11 +1359,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 {
                     continue;
                 }
-                if !candidate.dwords.iter().all(|p| prov_registers_proved(p, regs)) {
+                let Ok(words) = <&[Prov; 4]>::try_from(candidate.dwords.as_slice()) else { continue };
+                if !words.iter().all(|p| prov_registers_proved(p, regs)) {
                     return Err("global_lookup_needs_command_entry_target_descriptor_sgprs");
                 }
-                let Ok(words) = <&[Prov; 4]>::try_from(candidate.dwords.as_slice()) else { continue };
-                let Ok(v) = guest.binding_vsharp(words, user, code_base) else { continue };
+                // An unresolved declaration can clip the shader extent,
+                // supply its length, or make the target ambiguous. Omitting
+                // it would prove a different input to native placement.
+                let v = guest.binding_vsharp(words, user, code_base)
+                    .map_err(|_| "global_lookup_needs_command_entry_target_descriptor_dwords")?;
                 // Only cuts are needed here. RecordedBindings::target itself
                 // decides which declarations apply, including ambiguous ones.
                 // These two spans include every possible native declaration.
@@ -1416,13 +1420,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         scope.guarded(at, "global_pointer_over_command_entry_addresses", |scope| {
             let mut trace = ShadowTrace::<true>::new(Some(scope), at);
             for range in representatives.into_iter().flatten() {
-                let _ = self.place_with::<true>(guest.arena, range, !addressed, Some((&mut trace, resource)));
+                let _ = self.place_with::<true>(guest.arena, range, !addressed, Some((&mut trace, resource)), (), ());
             }
         });
         if halves.iter().all(Option::is_some) {
             return Ok(String::new());
         }
-        let input = match pointer_slot(guest, regs, user, code_base, &ptr) {
+        let input = match pointer_slot(guest, regs, user, code_base, &ptr)? {
             Some(slot) => halves.into_iter().enumerate().filter(|(_, half)| half.is_none())
                 .map(|(idx, _)| format!("dword@{:#x}", slot + 4 * idx as u64)).collect::<Vec<_>>().join(","),
             None => match recorded.pointer(guest, &res.dwords, user, code_base) {
@@ -1471,39 +1475,49 @@ fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -
 fn pointer_words<const OBSERVE: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
     ptr: &rdna::analysis::Ptr,
-) -> [Option<u32>; 2] {
+) -> Result<[Option<u32>; 2], &'static str> {
     use rdna::analysis::Ptr;
     if let Ptr::User(index) = ptr {
-        return std::array::from_fn(|half| {
+        return Ok(std::array::from_fn(|half| {
             let index = usize::from(*index) + half;
             user.get(index).copied().filter(|_| regs.proven_addr(sh_address(REG_USER_DATA + index as u32)))
-        });
+        }));
     }
     if !ptr_registers_proved(ptr, regs) {
-        return [None; 2];
+        return Ok([None; 2]);
     }
     if let Ptr::Pc(_) = ptr {
-        return guest.ptr(ptr, user, code_base).ok().map_or([None; 2], |raw| {
+        return Ok(guest.ptr(ptr, user, code_base).ok().map_or([None; 2], |raw| {
             [Some(raw as u32), Some((raw >> 32) as u32)]
-        });
+        }));
     }
-    let slot = pointer_slot(guest, regs, user, code_base, ptr);
-    std::array::from_fn(|half| slot.and_then(|slot| guest.word(slot + half as u64 * 4).ok()))
+    let slot = pointer_slot(guest, regs, user, code_base, ptr)?;
+    Ok(std::array::from_fn(|half| slot.and_then(|slot| guest.word(slot + half as u64 * 4).ok())))
 }
 
 fn pointer_slot<const OBSERVE: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
     ptr: &rdna::analysis::Ptr,
-) -> Option<u64> {
+) -> Result<Option<u64>, &'static str> {
     use rdna::analysis::Ptr;
     if !ptr_registers_proved(ptr, regs) {
-        return None;
+        return Ok(None);
     }
     match ptr {
-        Ptr::Mem(parent, offset) => guest.ptr_addr(parent, user, code_base).ok().map(|base| base + u64::from(*offset)),
-        Ptr::Buffer(words, offset) => guest.scalar_binding(words, user, code_base).ok()
-            .and_then(|range| guest.pointer_slot(range, *offset).ok()),
-        Ptr::User(_) | Ptr::Pc(_) => None,
+        Ptr::Mem(parent, offset) => match guest.ptr_addr(parent, user, code_base) {
+            Ok(base) => Ok(Some(base + u64::from(*offset))),
+            Err(why) if why.verdict == refusal::IMAGE_TABLE_EXTENT => {
+                // Preserve a proved scalar slot refusal through a nested load.
+                pointer_slot(guest, regs, user, code_base, parent)?;
+                Ok(None)
+            }
+            Err(_) => Ok(None),
+        },
+        Ptr::Buffer(words, offset) => match guest.scalar_binding(words, user, code_base) {
+            Ok(range) => guest.pointer_slot(range, *offset).map(Some).map_err(|why| why.verdict),
+            Err(_) => Ok(None),
+        },
+        Ptr::User(_) | Ptr::Pc(_) => Ok(None),
     }
 }
 
@@ -1587,31 +1601,31 @@ impl<'a> DwordInput<'a> {
 fn buffer_memory_input<'a, const OBSERVE: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
     ptr: &'a rdna::analysis::Ptr, offset: u32,
-) -> DwordInput<'a> {
+) -> Result<DwordInput<'a>, &'static str> {
     let offset = u64::from(offset);
     let known = ptr_registers_proved(ptr, regs).then(|| guest.ptr_addr(ptr, user, code_base).ok()).flatten();
-    match known {
+    Ok(match known {
         Some(base) => DwordInput::new(ByteOrigin::Guest, base + offset),
-        None => DwordInput::new(ByteOrigin::Relative(ptr, pointer_words(guest, regs, user, code_base, ptr)), offset),
-    }
+        None => DwordInput::new(ByteOrigin::Relative(ptr, pointer_words(guest, regs, user, code_base, ptr)?), offset),
+    })
 }
 
 fn buffer_pointer_input<'a, const OBSERVE: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
     ptr: &'a rdna::analysis::Ptr,
-) -> [DwordInput<'a>; 2] {
+) -> Result<[DwordInput<'a>; 2], &'static str> {
     use rdna::analysis::Ptr;
     let base = match ptr {
         Ptr::User(i) => DwordInput::new(ByteOrigin::User, 4 * u64::from(*i)),
         // This is an immediate address, not a load at that address.
         Ptr::Pc(offset) => DwordInput::new(ByteOrigin::Pc(*offset), 0),
-        Ptr::Mem(parent, offset) => buffer_memory_input(guest, regs, user, code_base, parent, *offset),
-        Ptr::Buffer(words, offset) => pointer_slot(guest, regs, user, code_base, ptr)
+        Ptr::Mem(parent, offset) => buffer_memory_input(guest, regs, user, code_base, parent, *offset)?,
+        Ptr::Buffer(words, offset) => pointer_slot(guest, regs, user, code_base, ptr)?
             .map_or(DwordInput::new(ByteOrigin::Binding(words), u64::from(*offset)),
                 |slot| DwordInput::new(ByteOrigin::Guest, slot)),
     };
-    let saved = pointer_words(guest, regs, user, code_base, ptr);
-    std::array::from_fn(|i| DwordInput { offset: base.offset + 4 * i as u64, saved: saved[i], ..base })
+    let saved = pointer_words(guest, regs, user, code_base, ptr)?;
+    Ok(std::array::from_fn(|i| DwordInput { offset: base.offset + 4 * i as u64, saved: saved[i], ..base }))
 }
 
 #[derive(Clone, Copy)]
@@ -2052,8 +2066,8 @@ struct BufferPartitions {
 
 fn joint_buffer_range<'a>(
     words: &[u32; 8], unseen: u8, res: &'a rdna::analysis::Resource,
-    mut pointer: impl FnMut(&'a rdna::analysis::Ptr) -> [DwordInput<'a>; 2],
-    mut memory: impl FnMut(&'a rdna::analysis::Ptr, u32) -> DwordInput<'a>,
+    mut pointer: impl FnMut(&'a rdna::analysis::Ptr) -> Result<[DwordInput<'a>; 2], &'static str>,
+    mut memory: impl FnMut(&'a rdna::analysis::Ptr, u32) -> Result<DwordInput<'a>, &'static str>,
     mut accepts: impl FnMut(&Vsharp) -> bool,
 ) -> Result<BufferPartitions, &'static str> {
     use rdna::analysis::{Prov, Ptr};
@@ -2067,22 +2081,22 @@ fn joint_buffer_range<'a>(
     });
     let mut held = [HeldBits::default(); 4];
     let mut missing_program_address = false;
-    let input = std::array::from_fn(|i| {
-        let explicit = match &dwords[i] {
-            Prov::User(i) => DwordInput::new(ByteOrigin::User, 4 * u64::from(*i)),
-            Prov::Mem(ptr, offset) => memory(ptr, *offset),
+    let mut input = [BufferInput::Word(DwordInput::new(ByteOrigin::Independent(0), 0)); 4];
+    for (i, (source, input)) in dwords.iter().zip(&mut input).enumerate() {
+        *input = match source {
+            Prov::User(index) => BufferInput::Word(DwordInput::new(ByteOrigin::User, 4 * u64::from(*index))),
+            Prov::Mem(ptr, offset) => BufferInput::Word(memory(ptr, *offset)?),
             Prov::PtrLo(ptr, bias) | Prov::PtrHi(ptr, bias) => {
-                let halves = pointer(ptr);
+                let halves = pointer(ptr)?;
                 // Different s_getpc_b64 sites share the same program base.
                 // Without it, independent raw address values would invent
                 // relationships among immediate PC-derived words.
                 missing_program_address |= matches!(ptr, Ptr::Pc(_)) && halves.iter().any(|half| half.saved.is_none());
-                return BufferInput::Add { halves, bias: *bias, high: matches!(dwords[i], Prov::PtrHi(..)) };
+                BufferInput::Add { halves, bias: *bias, high: matches!(source, Prov::PtrHi(..)) }
             }
-            _ => DwordInput::new(ByteOrigin::Independent(i as u8), 0),
+            _ => BufferInput::Word(DwordInput::new(ByteOrigin::Independent(i as u8), 0)),
         };
-        BufferInput::Word(explicit)
-    });
+    }
     if missing_program_address {
         return Err("buffer_descriptor_needs_command_entry_program_address");
     }
@@ -2437,7 +2451,7 @@ fn vsharp_pc_values_do_not_alias_their_instruction_addresses() {
             ..DwordInput::new(ByteOrigin::Pc(offset), 4 * i as u64)
         })
     };
-    let partition = joint_buffer_range(&[0, 0, 4, 2, 0, 0, 0, 0], 1, &res, ptr, |_, _| unreachable!(),
+    let partition = joint_buffer_range(&[0, 0, 4, 2, 0, 0, 0, 0], 1, &res, |p| Ok(ptr(p)), |_, _| unreachable!(),
         |v| super::buffer_range(v, &res, true, false).is_ok()).unwrap();
     assert!(!partition.unknown_aliases);
     assert!(matches!(partition.separated, ShadowDomain::BufferJointRange { pass: true, fail: false, .. }));

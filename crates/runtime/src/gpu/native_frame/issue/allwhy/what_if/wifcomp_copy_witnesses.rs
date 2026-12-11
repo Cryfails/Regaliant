@@ -18,6 +18,77 @@ pub(in crate::gpu::native_frame) fn visit(mut record: impl FnMut(&Scope)) {
     dma_intervals(&mut record);
 }
 
+pub(in crate::gpu::native_frame) fn copy_layout_seal_fixtures() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::Input>) {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+
+    let mut batch = WitnessBatch::default();
+    let mut expected = Vec::new();
+    let mut input = |check, prerequisite, class, facts| {
+        let input = Input {
+            row: RowKey { family: "wifcomp", owner: "copyproof.rs::dispatch_copy", check, part: "0", prerequisite },
+            scenario: "copy-layout",
+            class,
+            occurrence: Occurrence { command: expected.len() as u64 + 1, version: 0, generation: 0 },
+            run: Run::Fixture,
+            provenance: Provenance::Exact { facts },
+            device_offer: 0,
+            specialization: "native copy address proof",
+        };
+        expected.push(input.clone());
+        input
+    };
+
+    // The native mixed-radix layout admits exactly positive multiples of
+    // four. Sweep every remainder on both sides of zero.
+    for coefficient in -8..=8 {
+        let (class, accepted) = if coefficient <= 0 {
+            ("nonpositive", false)
+        } else if coefficient & 3 != 0 {
+            ("unaligned", false)
+        } else {
+            ("dword", true)
+        };
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+            "dispatch.proof.copy.store_coefficient", "each varying lane axis", class, "proved affine lane coefficient",
+        ));
+        assert_eq!(store_coefficient_with(coefficient, &mut evaluation), accepted);
+    }
+
+    // Table 35. A native store writes one to four dwords. Once the
+    // descriptor base is admitted, the first store ends at offset + width.
+    for width in [4, 8, 12, 16] {
+        for (offset, slack) in [0, u64::from(u32::MAX) - 16].into_iter().flat_map(|offset| {
+            [-1, 0, 1].into_iter().map(move |slack| (offset, slack))
+        }) {
+            let extent = (offset + width).checked_add_signed(slack).unwrap();
+            let class = if slack < 0 { "outside" } else { "fits" };
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+                "dispatch.proof.copy.store_descriptor_extent", "store starts within its address space",
+                class, "checked base, dword width and descriptor extent",
+            ));
+            assert_eq!(first_store_in_extent_with(offset, width, extent, &mut evaluation), slack >= 0);
+        }
+    }
+
+    // Slot zero contains the store at the lowest address. The other
+    // three slots can be owned or missing. Assignment has already ruled
+    // out overlap and writes outside the tile.
+    for mask in (1..16u32).step_by(2) {
+        let owner: [Option<(usize, usize)>; 4] = std::array::from_fn(|slot| {
+            (mask & (1 << slot) != 0).then_some((0, slot))
+        });
+        let full = mask == 15;
+        let class = if full { "full" } else { "hole" };
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+            "dispatch.proof.copy.store_tile_complete", "each store dword assigned to a slot",
+            class, "ownership of assigned tile dwords",
+        ));
+        let actual = store_tile_completion_with(owner.iter().all(Option::is_some), &mut evaluation);
+        assert_eq!(actual, if full { Ok(()) } else { Err(why::STORES_GAP) });
+    }
+    (batch, expected)
+}
+
 /// This builds a specimen of the normal CopyShape input. Individually replacing
 /// an operand probes a dispatch predicate even where prove() would reject the
 /// original instruction first. Program forms themselves go through the decoder.

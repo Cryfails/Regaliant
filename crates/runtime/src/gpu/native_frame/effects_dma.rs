@@ -44,6 +44,7 @@
 
 use super::LiveCp;
 use crate::gpu::native_frame::reader::Reader;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use std::sync::Arc;
 
 /// A DMA_DATA copy with an increment flag whose source and destination ranges overlap: no source states the result.
@@ -110,20 +111,64 @@ struct SourceForm {
 }
 
 impl SourceForm {
+    #[inline(always)]
     fn known_selector(self) -> bool {
-        self.src_sel <= SRC_SEL_SRC_ADDR_USING_L2
+        self.known_selector_with(&mut Evaluation::off())
     }
 
+    #[inline(always)]
+    fn known_selector_with<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        let result = self.decide_known_selector(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.encoding.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_known_selector<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.src_sel <= SRC_SEL_SRC_ADDR_USING_L2 {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.encoding.decoded", true);
+        }
+        false
+    }
+
+    #[inline(always)]
     fn source_space_refusal(self) -> Option<&'static str> {
+        self.source_space_refusal_with(&mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn source_space_refusal_with<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Option<&'static str> {
+        let refusal = self.decide_source_space(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.source_space.use", refusal)
+    }
+
+    #[inline(always)]
+    fn decide_source_space<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> Option<&'static str> {
         match (self.src_sel, self.sas) {
-            (SRC_SEL_GDS, true) => Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
-            (SRC_SEL_DATA, true) => Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA),
-            _ => None,
+            (SRC_SEL_GDS, true) => rdna::decide!(P, evaluation, "wifcomp.dma.source_space.gds_sas",
+                Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS)),
+            (SRC_SEL_DATA, true) => rdna::decide!(P, evaluation, "wifcomp.dma.source_space.data_sas",
+                Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA)),
+            _ => rdna::decide!(P, evaluation, "wifcomp.dma.source_space.allowed", None),
         }
     }
 
+    #[inline(always)]
     fn supports_source(self) -> bool {
-        self.src_sel != SRC_SEL_GDS
+        self.supports_source_with(&mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn supports_source_with<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        let result = self.decide_supports_source(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.gds.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_supports_source<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.src_sel != SRC_SEL_GDS {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.gds.memory_or_immediate", true);
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dma.gds.gds", false)
     }
 
     fn register(self) -> bool {
@@ -135,12 +180,42 @@ impl SourceForm {
             || (matches!(self.src_sel, SRC_SEL_SRC_ADDR_USING_SAS | SRC_SEL_SRC_ADDR_USING_L2) && (self.saic || self.daic))
     }
 
+    #[inline(always)]
     fn whole_dwords(self) -> bool {
-        self.bytes % 4 == 0
+        self.whole_dwords_with(&mut Evaluation::off())
     }
 
+    #[inline(always)]
+    fn whole_dwords_with<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        let result = self.decide_whole_dwords(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.dwords.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_whole_dwords<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.bytes % 4 == 0 {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.dwords.whole", true);
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dma.dwords.trailing_bytes", false)
+    }
+
+    #[inline(always)]
     fn register_increment(self) -> bool {
-        self.register() && !self.saic && self.bytes > 4
+        self.register_increment_with(&mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn register_increment_with<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        let result = self.decide_register_increment(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.register_increment.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_register_increment<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.register() && !self.saic && self.bytes > 4 {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.register_increment.increment_unproved", true);
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dma.register_increment.single_or_no_increment", false)
     }
 }
 
@@ -213,6 +288,128 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
             scope.native_receipt(at, rule.rule(), 1, domain, None, Some(reason), predicate);
         }
     }
+}
+
+#[cfg(test)]
+const ENCODING_PREMISE: &str = "PAL ordinal2 supplies exactly two source-selector bits";
+
+#[cfg(test)]
+const ENCODING_CLASSES: &[(&str, &str)] = &[("dma-source", "decoded")];
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn dma_source_encoding_proof() -> crate::seal_audit::DomainProof<'static> {
+    use crate::seal_audit::{Direction, DomainProof};
+    use rdna::seal::RowKey;
+
+    DomainProof {
+        row: RowKey { family: "wifcomp", owner: "effects_dma.rs::refuse_form", check: "cp.dma.form.encoding",
+            part: "0", prerequisite: "DMA_DATA fields decode" },
+        direction: Direction::PassesForAll,
+        predicate: "wifcomp.dma.encoding",
+        branch: "wifcomp.dma.encoding.decoded",
+        source: "AMD PAL PM4_ME_DMA_DATA ordinal2 and ordinal7",
+        premises: ENCODING_PREMISE,
+        classes: ENCODING_CLASSES,
+        exclusion: "all four two-bit encodings are named; the undefined selector arm requires a wider input",
+        test: "dma_source_encoding_domain",
+        executable: dma_source_encoding_domain,
+        earlier_stop: None,
+        stop_inputs: &[],
+    }
+}
+
+#[cfg(test)]
+fn dma_source_encoding_domain(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == ENCODING_CLASSES && premises == ENCODING_PREMISE
+        && (0..4).all(|src_sel| SourceForm { src_sel, sas: false, bytes: 4, saic: false, daic: false }.known_selector())
+        && !SourceForm { src_sel: 4, sas: false, bytes: 4, saic: false, daic: false }.known_selector()
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn dma_source_seal_fixtures() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::Input>) {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+
+    let mut batch = WitnessBatch::default();
+    let mut expected = Vec::new();
+    let mut input = |check, prerequisite, class, domain, representative| {
+        let input = Input {
+            row: RowKey { family: "wifcomp", owner: "effects_dma.rs::refuse_form", check, part: "0", prerequisite },
+            scenario: "dma-source",
+            class,
+            occurrence: Occurrence { command: expected.len() as u64 + 1, version: 0, generation: 0 },
+            run: Run::Fixture,
+            provenance: Provenance::Varied { domain, representative, preserved: "nonempty memory destination and earlier source guards" },
+            device_offer: 0,
+            specialization: "PAL DMA_DATA source",
+        };
+        expected.push(input.clone());
+        input
+    };
+
+    let form = SourceForm { src_sel: 0, sas: false, bytes: 4, saic: false, daic: false };
+    for src_sel in 0..4 {
+        let candidate = SourceForm { src_sel, ..form };
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+            "cp.dma.form.encoding", "DMA_DATA fields decode", "decoded", "PAL ordinal2 source selector",
+            "one of all four two-bit values",
+        ));
+        assert!(candidate.known_selector_with(&mut evaluation));
+    }
+    assert_eq!(refuse_form(4, false, 4, false, false), Some(DMA_DATA_SRC_SEL_UNDEFINED));
+
+    for (src_sel, sas, class, refusal) in [
+        (1, false, "allowed", None), (1, true, "gds_sas", Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS)),
+        (2, false, "allowed", None), (2, true, "data_sas", Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA)),
+    ] {
+        let candidate = SourceForm { src_sel, sas, ..form };
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+            "cp.dma.form.source_space", "DMA_DATA source GDS or immediate", class,
+            "PAL source selector GDS or immediate crossed with both SAS values", "one of all four legal field tuples",
+        ));
+        assert_eq!(candidate.source_space_refusal_with(&mut evaluation), refusal);
+    }
+
+    for src_sel in 0..4 {
+        let candidate = SourceForm { src_sel, ..form };
+        let supported = src_sel != 1;
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+            "cp.dma.form.gds", "DMA_DATA source selector", if supported { "memory_or_immediate" } else { "gds" },
+            "PAL src_sel after the source-space guard", "SAS clear permits each selector to reach this decision",
+        ));
+        assert_eq!(candidate.supports_source_with(&mut evaluation), supported);
+    }
+
+    for (src_sel, sas, saic, daic) in [(2, false, false, false), (0, true, false, false),
+        (0, false, true, false), (0, false, false, true), (3, false, true, true)]
+    {
+        for bytes in [1, 2, 3, 4, 5, 6, 7, (1 << 26) - 4, (1 << 26) - 1] {
+            let candidate = SourceForm { src_sel, sas, saic, daic, bytes };
+            assert!(candidate.needs_whole_dwords());
+            let whole = bytes & 3 == 0;
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+                "cp.dma.form.dwords", "DMA_DATA immediate register or no-increment form",
+                if whole { "whole" } else { "trailing_bytes" }, "nonempty PAL ordinal7 byte_count[25:0]",
+                "all residues modulo a dword for each earlier form",
+            ));
+            assert_eq!(candidate.whole_dwords_with(&mut evaluation), whole);
+        }
+    }
+
+    for saic in [false, true] {
+        for bytes in [4, 8, (1 << 26) - 4] {
+            let candidate = SourceForm { src_sel: 0, sas: true, bytes, saic, daic: false };
+            let increment = !saic && bytes > 4;
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(
+                "cp.dma.form.register_increment", "DMA_DATA register source",
+                if increment { "increment_unproved" } else { "single_or_no_increment" },
+                "positive whole dword count crossed with SAIC", "both SAIC values and both sides of the one-dword limit",
+            ));
+            assert_eq!(candidate.register_increment_with(&mut evaluation), increment);
+            assert_eq!(refuse_form(0, true, bytes, saic, false),
+                increment.then_some(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED));
+        }
+    }
+    (batch, expected)
 }
 
 /// One device copy of the plan: `(dst, src, bytes)`.

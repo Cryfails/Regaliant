@@ -14,6 +14,8 @@ mod dma_stream;
 pub use dma_ranges::Insert as DmaInsert;
 pub(super) use dma_stream::{DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2, what_if_dma_form};
 #[cfg(test)]
+pub(super) use dma_stream::{dma_source_encoding_proof, dma_source_seal_fixtures};
+#[cfg(test)]
 #[path = "effects_dma_tests.rs"]
 mod dma_stream_tests;
 

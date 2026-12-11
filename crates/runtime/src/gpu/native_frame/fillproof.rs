@@ -14,6 +14,7 @@
 
 use super::compute::GuestRange;
 use crate::gpu::desc::Vsharp;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use rdna::{Enc, Ext, Inst};
 
 /// What the program does, in terms of user data (every index below is a user SGPR number).
@@ -281,25 +282,81 @@ fn dispatch_fill_with<const OBSERVE: bool>(
 
 #[inline(always)]
 fn fill_stride(shape: &FillShape, stride: u32, components: u32) -> bool {
-    stride == 4 * components && u32::from(shape.comps) >= components
+    fill_stride_with(shape, stride, components, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_stride_with<P: EvaluationPolicy>(shape: &FillShape, stride: u32, components: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_stride(shape, stride, components, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.stride.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_stride<P: EvaluationPolicy>(shape: &FillShape, stride: u32, components: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if stride == 4 * components && u32::from(shape.comps) >= components {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.stride.full", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.stride.partial", false)
 }
 
 // RDNA2 ISA 3.12.2 and V_LSHL_ADD_U32. The topology check separately
 // requires a power of two. This predicate sees exactly the low-bit run.
 #[inline(always)]
 fn fill_group_size(shape: &FillShape, lx: u32) -> bool {
-    lx.trailing_zeros() == shape.shift
+    fill_group_size_with(shape, lx, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_group_size_with<P: EvaluationPolicy>(shape: &FillShape, lx: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_group_size(shape, lx, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.group_size.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_group_size<P: EvaluationPolicy>(shape: &FillShape, lx: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if lx.trailing_zeros() == shape.shift {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.group_size.matching_shift", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.group_size.different_shift", false)
 }
 
 // gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7; USER_SGPR bits 5:1.
 #[inline(always)]
 fn fill_group_id(shape: &FillShape, rsrc2: u32) -> bool {
-    rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys
+    fill_group_id_with(shape, rsrc2, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_group_id_with<P: EvaluationPolicy>(shape: &FillShape, rsrc2: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_group_id(shape, rsrc2, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.group_id.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_group_id<P: EvaluationPolicy>(shape: &FillShape, rsrc2: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.group_id.enabled_match", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.group_id.unavailable", false)
 }
 
 #[inline(always)]
 fn fill_float_word(float: bool, word: u32) -> bool {
-    !float || word == 0
+    fill_float_word_with(float, word, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_float_word_with<P: EvaluationPolicy>(float: bool, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_float_word(float, word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.float_word.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_float_word<P: EvaluationPolicy>(float: bool, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !float || word == 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.float_word.preserved", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.float_word.unproved", false)
 }
 
 struct FillFormatDomain {
@@ -351,10 +408,25 @@ pub(super) fn fill_group_domains(shape: &FillShape) -> [(Check, Domain, &'static
 }
 
 fn fill_format(code: u8) -> Option<rdna::format::Format> {
-    rdna::format::gfx10(u16::from(code)).filter(|f| {
-        let n = f.components();
-        n != 0 && f.bits.iter().take(n as usize).all(|&bits| bits == 32)
-    })
+    fill_format_with(code, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_format_with<P: EvaluationPolicy>(code: u8, evaluation: &mut Evaluation<'_, P>) -> Option<rdna::format::Format> {
+    let format = decide_fill_format(code, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.format.use", format)
+}
+
+#[inline(always)]
+fn decide_fill_format<P: EvaluationPolicy>(code: u8, evaluation: &mut Evaluation<'_, P>) -> Option<rdna::format::Format> {
+    let Some(format) = rdna::format::gfx10(u16::from(code)) else {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.format.unlisted", None);
+    };
+    let components = format.components();
+    if components == 0 || !format.bits[..components].iter().all(|&bits| bits == 32) {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.format.wrong_width", None);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.format.dwords", Some(format))
 }
 
 /// Evaluate the independent predicates of a known fill shape with absent user
@@ -494,8 +566,22 @@ pub(super) fn observe_partial_fill(
 
 /// The byte every byte of `word` is, if they are all one value.
 pub fn uniform_byte(word: u32) -> Option<u8> {
-    let b = (word & 0xFF) as u8;
-    (word == u32::from_ne_bytes([b; 4])).then_some(b)
+    uniform_byte_with(word, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn uniform_byte_with<P: EvaluationPolicy>(word: u32, evaluation: &mut Evaluation<'_, P>) -> Option<u8> {
+    let byte = decide_uniform_byte(word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.uniform_byte.use", byte)
+}
+
+#[inline(always)]
+fn decide_uniform_byte<P: EvaluationPolicy>(word: u32, evaluation: &mut Evaluation<'_, P>) -> Option<u8> {
+    let byte = (word & 0xFF) as u8;
+    if word == u32::from_ne_bytes([byte; 4]) {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.uniform_byte.repeated", Some(byte));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.uniform_byte.mixed", None)
 }
 
 #[cfg(test)]

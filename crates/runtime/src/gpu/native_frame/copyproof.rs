@@ -1897,14 +1897,47 @@ fn copy_decision<const WHAT_IF: bool, T>(
     result
 }
 
+use rdna::seal::{Evaluation, EvaluationPolicy};
+
 #[inline(always)]
 fn store_coefficient(coefficient: i128) -> bool {
-    coefficient > 0 && coefficient % 4 == 0
+    store_coefficient_with(coefficient, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_coefficient_with<P: EvaluationPolicy>(coefficient: i128, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let aligned = decide_store_coefficient(coefficient, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_coefficient.use", aligned)
+}
+
+#[inline(always)]
+fn decide_store_coefficient<P: EvaluationPolicy>(coefficient: i128, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if coefficient <= 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.nonpositive", false);
+    }
+    if coefficient % 4 != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.unaligned", false);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.dword", true)
 }
 
 #[inline(always)]
 fn first_store_in_extent(offset: u64, bytes: u64, extent: u64) -> bool {
-    offset + bytes <= extent
+    first_store_in_extent_with(offset, bytes, extent, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn first_store_in_extent_with<P: EvaluationPolicy>(offset: u64, bytes: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let in_extent = decide_first_store_in_extent(offset, bytes, extent, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.first_store_extent.use", in_extent)
+}
+
+#[inline(always)]
+fn decide_first_store_in_extent<P: EvaluationPolicy>(offset: u64, bytes: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if offset + bytes <= extent {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.first_store_extent.fits", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.first_store_extent.outside", false)
 }
 
 #[inline(always)]
@@ -1916,8 +1949,22 @@ fn store_tiles_complete<const WHAT_IF: bool>(
 
 #[inline(always)]
 fn store_tile_completion<const WHAT_IF: bool>(complete: bool, trace: &mut Trace<'_, WHAT_IF>) -> Result<(), &'static str> {
-    let result = complete.then_some(()).ok_or(why::STORES_GAP);
+    let result = store_tile_completion_with(complete, &mut Evaluation::off());
     copy_decision(trace, Check::CopyStoreHoles, 0, 0, "store_tile_complete", result)
+}
+
+#[inline(always)]
+fn store_tile_completion_with<P: EvaluationPolicy>(complete: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_tile_completion(complete, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_tile_completion.use", result)
+}
+
+#[inline(always)]
+fn decide_store_tile_completion<P: EvaluationPolicy>(complete: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if complete {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_tile_completion.full", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_tile_completion.hole", Err(why::STORES_GAP))
 }
 
 #[inline(always)]

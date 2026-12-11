@@ -2116,7 +2116,26 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
 }
 
 pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
-    super::fmtbuf::v_sharp_fields(v)?;
+    buffer_range_evaluated(v, res, addressed, wave64, watch, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
+    let range = decide_buffer_range(v, res, addressed, wave64, watch, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.vsharp.range.use", range)
+}
+
+#[inline(always)]
+fn decide_buffer_range<P: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<Option<u64>, &'static str> {
+    if let Err(reason) = super::fmtbuf::v_sharp_fields(v) {
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.fields_refused", Err(reason));
+    }
     let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
@@ -2130,9 +2149,11 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
     }
     if linear {
         if res.scalar {
-            return Ok(Some(super::ranges::scalar_span(v).len));
+            return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_scalar",
+                Ok(Some(super::ranges::scalar_span(v).len)));
         }
-        return Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch));
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_vector",
+            Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch)));
     }
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
@@ -2140,10 +2161,12 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
         });
     }
     if !addressed {
-        return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.addressing_refused",
+            Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING));
     }
     if res.scalar {
-        return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.scalar_refused",
+            Err(super::fmtbuf::refusal::SWIZZLED_SCALAR));
     }
     let result = super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 });
     if watch.enabled() {
@@ -2159,7 +2182,10 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
             }, None, None);
         });
     }
-    result
+    match result {
+        Ok(bytes) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_accepted", Ok(bytes)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_refused", Err(reason)),
+    }
 }
 
 fn buffer_range_with<const WHAT_IF: bool>(

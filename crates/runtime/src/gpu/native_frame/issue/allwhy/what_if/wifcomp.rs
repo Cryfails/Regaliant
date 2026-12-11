@@ -1176,6 +1176,76 @@ mod witnesses;
 #[path = "wifcomp_cp_witnesses.rs"]
 mod cp_witnesses;
 
+fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
+    use crate::seal_audit::LiveOnlyProof;
+    use rdna::seal::registry::SiteOwner;
+
+    // QueueHost has neither a LiveCp recorder nor the live held-copy
+    // registration table. These boundaries are reachable in the game.
+    rows.iter().filter_map(|row| {
+        let (file, function, reason) = match (row.key.owner, row.key.check) {
+            ("effects_dma.rs::plan_copy", "cp.dma.stream.plan") =>
+                ("effects_dma", "plan_copy", "the live command stream plans increment-controlled copies"),
+            ("effects_dma.rs::dma_copy_in_stream", "cp.dma.stream.copy_record") =>
+                ("effects_dma", "dma_copy_in_stream", "the live recorder owns the ordered copy commands"),
+            ("effects_dma.rs::dma_fill_in_stream", "cp.dma.stream.fill_record") =>
+                ("effects_dma", "dma_fill_in_stream", "the live recorder owns the ordered fill command"),
+            ("copyfresh.rs::Freshness::reuse", "cp.held_copy.present") =>
+                ("copyfresh", "Freshness::reuse", "only the live host looks up a held-copy registration"),
+            ("copyfresh.rs::Freshness::reuse", "cp.held_copy.label_gap") =>
+                ("copyfresh", "Freshness::reuse", "only the live registration has skipped-label intervals"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.sources") =>
+                ("copyfresh", "Inner::verdict", "only the live registration tracks the wired event masks"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.history") =>
+                ("copyfresh", "Inner::verdict", "only the live registration has a live history floor"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.changed") =>
+                ("copyfresh", "Inner::verdict", "only the live registration tracks later live writes"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.protection") =>
+                ("copyfresh", "Inner::verdict", "only the live registration holds the live read-only page contract"),
+            _ => return None,
+        };
+        let file = match file {
+            "effects_dma" => "crates/runtime/src/gpu/native_frame/effects_dma.rs",
+            "copyfresh" => "crates/runtime/src/gpu/native_frame/copyfresh.rs",
+            _ => unreachable!(),
+        };
+        Some(LiveOnlyProof { row: row.key, boundary: SiteOwner { file, function }, reason,
+            reference: "issue/sched.rs::QueueHost and effects.rs::Reader::live_recording" })
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn seal_fixture_batches() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna::seal::Input>) {
+    let (copy, mut expected) = crate::gpu::native_frame::copyproof::copy_witnesses::copy_layout_seal_fixtures();
+    let (fill, fill_inputs) = cp_witnesses::fill_operand_seal_fixtures();
+    let (ranges, range_inputs) = crate::gpu::native_frame::compute_tests::seam_consumer::
+        dispatch_witnesses::vsharp_range_seal_fixtures();
+    let (dma, dma_inputs) = crate::gpu::native_frame::effects::dma_source_seal_fixtures();
+    expected.extend(fill_inputs);
+    expected.extend(range_inputs);
+    expected.extend(dma_inputs);
+    (vec![copy, fill, ranges, dma], expected)
+}
+
+#[cfg(test)]
+#[test]
+fn wifcomp_seal_audit() {
+    use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+
+    let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifcomp").unwrap();
+    let rows = catalogue.catalogue_rows().unwrap();
+    let entries = catalogue.entries().unwrap();
+    let live_only = live_only_proofs(&rows);
+    let domains = [crate::gpu::native_frame::effects::dma_source_encoding_proof()];
+    let (batches, expected) = seal_fixture_batches();
+    let audit = verify(rows.iter().copied(), &entries, &batches, AuditMode::Unit { expected: &expected },
+        &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
+    let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)
+        .chain(live_only.iter().map(|proof| proof.row)).collect();
+    println!("{}", audit.report());
+    assert_eq!(audit.gap_rows(), rows.len() - covered.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

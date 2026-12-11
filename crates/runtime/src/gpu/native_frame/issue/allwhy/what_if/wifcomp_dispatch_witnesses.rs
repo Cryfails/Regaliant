@@ -23,6 +23,49 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     compute::overwrite::tests::overwrite_witnesses(visit);
 }
 
+pub(in crate::gpu::native_frame) fn vsharp_range_seal_fixtures() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::Input>) {
+    use crate::gpu::desc::Vsharp;
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+
+    let mut batch = WitnessBatch::default();
+    let mut expected = Vec::new();
+    let cases = [
+        (["fields_refused:wave32", "fields_refused:wave64"], 0, 1 << 30, false, true, false),
+        (["linear_scalar:wave32", "linear_scalar:wave64"], 0, 3 << 28, true, true, true),
+        (["linear_vector:wave32", "linear_vector:wave64"], 0, 3 << 28, false, true, true),
+        (["addressing_refused:wave32", "addressing_refused:wave64"], 16 << 16 | 1 << 31, 0, false, false, false),
+        (["scalar_refused:wave32", "scalar_refused:wave64"], 16 << 16 | 1 << 31, 0, true, true, false),
+        (["swizzled_accepted:wave32", "swizzled_accepted:wave64"], 16 << 16 | 1 << 31, 0, false, true, true),
+        (["swizzled_refused:wave32", "swizzled_refused:wave64"], 6 << 16 | 1 << 31, 0, false, true, false),
+    ];
+    for (classes, word1, word3, scalar, addressed, pass) in cases {
+        for (class, wave64) in classes.into_iter().zip([false, true]) {
+            let mut res = resource(ResKind::Buffer, constants(&vsharp(BUFFER, 20)));
+            res.scalar = scalar;
+            let words = [BUFFER as u32, (BUFFER >> 32) as u32 | word1, 20, word3];
+            let v = Vsharp::decode(&words);
+            let input = Input {
+                row: RowKey { family: "wifcomp", owner: "compute/survey.rs::survey_resources",
+                    check: "dispatch.resource.buffer_range", part: "0", prerequisite: "decoded V# or known global access" },
+                scenario: "vsharp-range",
+                class,
+                occurrence: Occurrence { command: expected.len() as u64 + 1, version: 0, generation: 0 },
+                run: Run::Fixture,
+                provenance: Provenance::Varied { domain: "V# validity, native layout, addressing, scalar use and wave size",
+                    representative: "descriptor and resource tuple", preserved: "independently decoded four-word descriptor" },
+                device_offer: 0,
+                specialization: if wave64 { "wave64" } else { "wave32" },
+            };
+            expected.push(input.clone());
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input);
+            let result = compute::buffer_range_evaluated(&v, &res, addressed, wave64, (), &mut evaluation);
+            assert_eq!(result.is_ok(), pass, "{class}");
+            assert_eq!(result, compute::buffer_range(&v, &res, addressed, wave64));
+        }
+    }
+    (batch, expected)
+}
+
 fn packet_witnesses(visit: &mut impl FnMut(&Scope)) {
     use crate::gpu::native_frame::reader::{CommandCtx, CommandHook};
     use parking_lot::Mutex;
@@ -565,6 +608,20 @@ fn gpu_only_global_placement_witnesses(visit: &mut impl FnMut(&Scope)) {
             visit(scope);
         });
     }
+    // The target's record count shares the GPU-written dword. Even with
+    // the shader's fixed reach, a declaration could cut it short. A second
+    // known declaration makes ambiguity observable if the first is omitted.
+    g.proven_extent = Some(4);
+    let mut unknown = constants(&vsharp(BUFFER, 16));
+    unknown[2] = Prov::Mem(Ptr::User(0), 0);
+    let plan = Plan { resources: vec![g.clone(), resource(ResKind::Buffer, unknown),
+        resource(ResKind::Buffer, constants(&vsharp(BUFFER, 16)))], ..Default::default() };
+    observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, true, &mut |scope| {
+        assert_global_lookups(scope, false, false);
+        visit(scope);
+    });
+
+    g.proven_extent = None;
     let plan = Plan { resources: vec![g], ..Default::default() };
     observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, true, &mut |scope| {
         assert_global_lookups(scope, false, false);
@@ -599,6 +656,26 @@ fn joint_vsharp_alias_witnesses(visit: &mut impl FnMut(&Scope)) {
         // Without the source SGPR's proof, include both additional-alias
         // and separate-address classes for the same two bias expressions.
         regs.unprove_addr(0xb000 + 4 * REG_USER_DATA);
+    }
+}
+
+#[test]
+fn proved_pointer_slot_refusal_precedes_vsharp_alias_and_carry_classes() {
+    let regs = regs_for(READER_AT, ARGS);
+    for (offset, may_vary) in [(8, true), (12, false), (9, false)] {
+        let mut t = rig(vec![]);
+        let ptr = Ptr::Buffer(Box::new(vsharp(ARGS, 16).map(Prov::Const)), offset);
+        let descriptor = resource(ResKind::Buffer, vec![Prov::Const(0), Prov::Const(0),
+            Prov::PtrLo(ptr.clone(), 4), Prov::PtrHi(ptr, 4)]);
+        let plan = Plan { resources: vec![descriptor], ..Default::default() };
+        put(&mut t.arena.bytes, ARGS + 8, &[u32::MAX, (3 << 28) - 1]);
+        record_pointer_low_write(&mut t, ARGS + 8);
+        let mut varied = false;
+        observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+            varied |= scope.native_outcomes(Check::BufferRange.rule(), 0)
+                .any(|outcome| matches!(outcome, Outcome::WifComp(Domain::BufferJointRange { .. })));
+        });
+        assert_eq!(varied, may_vary, "16-byte declaration, pointer offset {offset}");
     }
 }
 

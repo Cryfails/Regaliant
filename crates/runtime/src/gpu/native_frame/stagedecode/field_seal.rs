@@ -315,10 +315,10 @@ pub(super) fn trial_field(
             continue;
         }
         let owner = match owner {
-            "observe_stage_registers" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_stage_registers",
+            "observe_stage_registers" => "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pre",
             "pixel_spec_with" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with",
             "make_plan" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::make_plan",
-            "observe_unprepared" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared",
+            "observe_unprepared" => "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair",
             "stage_pre" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::stage_pre",
             "vertex_spec" => "crates/runtime/src/gpu/native_frame/stagedecode.rs::vertex_spec",
             _ => unreachable!("unregistered stage field owner"),
@@ -356,7 +356,7 @@ pub(super) fn replay_field(
 }
 
 pub(super) const FIRST_FRAME_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
-    family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared",
+    family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair",
     check: "stage.program.changed", part: "0", prerequisite: "versioned code",
 };
 

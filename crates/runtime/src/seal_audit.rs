@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
 pub(crate) mod catalogues;
+pub(crate) mod renames;
 pub(crate) mod replay;
+pub(crate) mod retired;
 pub(crate) mod translation_replay;
 #[cfg(test)]
 mod tests;
@@ -363,6 +365,9 @@ impl Audit {
             self.unregistered_kinds
         )
         .unwrap();
+        if !self.retired.is_empty() {
+            writeln!(report, "retired rows ({}):", self.retired.len()).unwrap();
+        }
         for row in &self.retired {
             writeln!(report, "{row}").unwrap();
         }

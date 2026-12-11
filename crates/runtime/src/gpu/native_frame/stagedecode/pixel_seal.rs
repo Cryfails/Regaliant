@@ -69,7 +69,7 @@ fn adopt_control<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: 
 }
 
 const OWNER: &str = "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with";
-const SURVEY_OWNER: &str = "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_stage_registers";
+const SURVEY_OWNER: &str = "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pre";
 const REACHED: &str = "reached reader or stage decision under the named prerequisites";
 const FIELD: &str = "applicable stage or decoded packet";
 const VALUE: &str = "reader or stage operands available, or the named proof/value domain";

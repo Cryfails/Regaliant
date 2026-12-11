@@ -224,16 +224,16 @@ pub(super) const INTERFACE_E: &[RowKey<'static>] = &[
 ];
 
 pub(super) const OBJECT_E: &[RowKey<'static>] = &[
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "stage.program.registration", part: "0", prerequisite: "both program address halves proved" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.7b82e1ea889f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.db38f6822cc3.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.107b9798a078.3", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "stage.program.registration", part: "0", prerequisite: "both program address halves proved" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.7b82e1ea889f.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.db38f6822cc3.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.107b9798a078.3", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
 pub(super) const PROGRAM_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::stage_pre", check: "site.0ad7a1c40140.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.aab03c0340d9.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.107b9798a078.4", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.aab03c0340d9.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.107b9798a078.4", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
 pub(super) const VERTEX_OUTPUT_V: &[RowKey<'static>] = &[
@@ -241,7 +241,7 @@ pub(super) const VERTEX_OUTPUT_V: &[RowKey<'static>] = &[
 ];
 pub(super) const VERTEX_OUTPUT_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::stage_pre", check: "site.a5aeb80fe119.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.2eb979c4be29.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.2eb979c4be29.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
 pub(super) const POPS_FORM_V: &[RowKey<'static>] = &[
@@ -274,7 +274,7 @@ pub(super) fn replay_mrt_class(scope: &mut Scope, at: At, slot: u8, info: u32) -
 }
 
 pub(super) const FORMAT_E: &[RowKey<'static>] = &[
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.8fb6a63f63b4.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.8fb6a63f63b4.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
 
 pub(super) const FORMAT_V: &[RowKey<'static>] = &[
@@ -294,5 +294,5 @@ pub(super) const IMAGE_FORM_E: &[RowKey<'static>] = &[
 ];
 
 pub(super) const DECODE_CACHE_E: &[RowKey<'static>] = &[
-    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.2b49ed1e7fe5.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
+    RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair", check: "site.2b49ed1e7fe5.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];

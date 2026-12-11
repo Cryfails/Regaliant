@@ -411,7 +411,9 @@ pub(in crate::gpu::native_frame) mod tests {
                 assert!(report.contains(rule.id), "missing {}", rule.id);
             }
         } else {
-            assert!(!report.contains(wf::PICTURE_BEGIN.id));
+            // The run-all audit names every catalogue row it did not witness (`seal_gap`, `seal_row`); a recorded check does not appear.
+            let lines: Vec<_> = report.lines().filter(|line| !line.starts_with("seal_") && line.contains(wf::PICTURE_BEGIN.id)).collect();
+            assert!(lines.is_empty(), "{lines:#?}");
         }
         ParityOutput {
             report: report.split("# WHATIF v1").next().unwrap().to_owned(),

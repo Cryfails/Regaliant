@@ -2196,9 +2196,21 @@ impl Visit<'_, '_> {
             } else {
                 close_seal::adopt_post(&mut rdna::seal::Evaluation::off(), inputs, Some(|row| emission.push(row)), offers)
             };
-            // The plain draw translation strips LOD feedback. Observe
-            // its stored form separately, using the same fixed-layout
-            // selector and the already resolved table and sampler spec.
+            let (output, offer) = match adoption {
+                Ok(output) => (output, recorded_offer.map(|_| Ok(()))),
+                Err(close_seal::PostRefusal::Offer { output, reason }) => (output, Some(Err(reason.detail))),
+                Err(close_seal::PostRefusal::Lowering(reason)) => {
+                    let (_, output) = predicate::output(Err::<Output, _>(reason.clone()));
+                    let (_, post) = predicate::result(Err::<(), _>(&reason), sites::POST_TRANSLATION);
+                    return Translation {
+                        translated: false, offer: None, detail: vec![reason.into()],
+                        visits: [Some(output), None, Some(post)], emission,
+                    };
+                }
+            };
+            // The plain draw translation strips LOD feedback. Once it lowered, observe its
+            // stored form separately, using the same fixed-layout selector and the already
+            // resolved table and sampler spec. A refused plain lowering never reaches here.
             // The cache runs this once per established code/spec pair.
             if spec.lod_stats && store_form_bindless(spec)
                 && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable)
@@ -2216,18 +2228,6 @@ impl Visit<'_, '_> {
                     });
                 }
             }
-            let (output, offer) = match adoption {
-                Ok(output) => (output, recorded_offer.map(|_| Ok(()))),
-                Err(close_seal::PostRefusal::Offer { output, reason }) => (output, Some(Err(reason.detail))),
-                Err(close_seal::PostRefusal::Lowering(reason)) => {
-                    let (_, output) = predicate::output(Err::<Output, _>(reason.clone()));
-                    let (_, post) = predicate::result(Err::<(), _>(&reason), sites::POST_TRANSLATION);
-                    return Translation {
-                        translated: false, offer: None, detail: vec![reason.into()],
-                        visits: [Some(output), None, Some(post)], emission,
-                    };
-                }
-            };
             if let Some(run) = run && let Some((shader, physical)) = recorded_offer {
                 // This is the same native offer predicate reached by adopt_post.
                 let sealed = offer_seal::observed(&output.spirv, spec.stage, plan, shader, physical, batch, run, at);

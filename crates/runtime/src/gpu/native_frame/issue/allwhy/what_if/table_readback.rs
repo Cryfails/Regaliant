@@ -665,7 +665,22 @@ impl Probe {
     }
 
     /// Read once after the replay's existing successful fence.
+    /// Reads everything this fence completed, then hands each new gap, fault and zero-work launch to
+    /// the run-all frame audit as a runtime gap. A resolver whose completion marker is missing is reported here even
+    /// when no probe ticket arrives for its launch.
     pub(super) fn after_fence(&mut self, scope: &mut Scope) {
+        let before = [self.launch_gaps.len(), self.lookup_gaps.len(), self.lookup_faults.len()];
+        self.inspect_fence(scope);
+        for gap in &self.launch_gaps[before[0]..] {
+            scope.replay_finding(gap.at, None, "fenced_launch_expectation", gap.reason, gap);
+        }
+        // A zero-work launch has no lookup to mark: it is a proved zero, counted in the report line, not a gap.
+        for row in self.lookup_gaps[before[1]..].iter().chain(&self.lookup_faults[before[2]..]) {
+            scope.replay_finding(row.at, None, "fenced_shader_lookup", row.reason, row);
+        }
+    }
+
+    fn inspect_fence(&mut self, scope: &mut Scope) {
         let copied = std::mem::take(&mut self.copies_recorded);
         for batch in self.resolvers.drain(..) {
             self.resolver_expected += 1;

@@ -3827,6 +3827,42 @@ impl<C: Census> NativeStages<C> {
 }
 
 #[cfg(test)]
+impl<C: Census> NativeStages<C> {
+    /// The pixel stage's plan and descriptor facts through the native operand provider, which carries the
+    /// range decisions (`binding.plan` and the resource rows). The descriptor witnesses drive it under a
+    /// capture that is not a native replay and with only the program, user count and user data set, so the
+    /// decisions run with the inputs of the research survey.
+    pub(super) fn prepare_pixel_with_range_decisions(&mut self, regs: &Regs, mem: &StageMem<'_>,
+        unrun: Option<super::issue::seam::BookRef<'_>>, capture: &super::issue::allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Result<(), Refuse> {
+        use stage_prepare::Operands as _;
+        let addr = pixel_addr(regs);
+        let (_, lookup) = self.inspect_object(addr).ok_or_else(|| failed("stage_program_registration_unproved"))?;
+        let code = self.observe_program(mem, addr, lookup).map_err(failed)?;
+        let mut lower = lower_checked_stage;
+        let mut ops = stage_prepare::Native::new(self, capture, &mut lower);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+        spec.user_sgprs = user_count(sh(regs, PS_RSRC2));
+        spec.user_base = 0;
+        let planned = ops.plan(&code, &spec);
+        // The research survey states the plan's evaluation mode; a native replay's plan is sealed instead.
+        capture.assumed(R::ResourcePlan, 0, planned.is_ok(), "stage_program_and_user_sgpr_count_are_proven",
+            Some(u64::from(spec.user_sgprs)), planned.as_ref().err().map(|refuse| refuse.name));
+        let planned = planned?;
+        let user = stage_user(regs, PS_USER_DATA, spec.user_sgprs);
+        let facts = ops.facts(regs, mem, &code, &planned, &user, addr, &spec).map(|_| ());
+        // The run-all observation reads the same descriptors again, sampling the words it cannot prove.
+        let guest = super::guest::GuestReader::<true, _> {
+            arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch: capture,
+        };
+        let mut evidence = Evidence::default();
+        let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some(("pixel", &mut evidence)),
+            Some((mem.images, &super::images::fetches(&code.insts, &planned.plan))));
+        facts
+    }
+}
+
+#[cfg(test)]
 pub(super) fn descriptor_witness_regs(program: u64, user: &[u32]) -> Regs {
     use super::regs::Space::Sh;
     let mut regs = Regs::new();

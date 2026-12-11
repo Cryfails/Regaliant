@@ -701,7 +701,7 @@ fn graphics_bindings(batch: &mut WitnessBatch) {
     // The AMD RDNA2 SMEM address needs user SGPRs this stage was not given.
     let code = [(vec![0xbf81_0000], true), (vec![0xf40c_0200, 0x0400_0000, 0xbf81_0000], false)];
     for (command, (words, accepted)) in code.into_iter().enumerate() {
-        let mut evaluation = exercise(batch, "stagedecode.rs::NativeStages::observe_unprepared_with",
+        let mut evaluation = exercise(batch, "stagedecode/stage_prepare.rs::Native::plan",
             "binding.plan", class(accepted), "whether the selected program can analyse under its SGPR allocation",
             "native stage program and user SGPR allocation", command as u64);
         assert_eq!(stages.range_plan_fixture(words, 0, &mut evaluation), accepted);

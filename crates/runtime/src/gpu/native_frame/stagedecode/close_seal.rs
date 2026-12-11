@@ -193,11 +193,11 @@ pub(super) const RESOURCE_INPUT: Provenance = Provenance::Exact { facts: "native
 pub(super) const POST_INPUT: Provenance = Provenance::Exact { facts: "native stage plan, loaded program and recorded Vulkan offer" };
 
 const UNPREPARED: RowKey<'static> = RowKey {
-    family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared",
+    family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair",
     check: "", part: "0", prerequisite: PREREQ,
 };
 pub(super) const CONTEXT: RowKey<'static> = RowKey {
-    owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_stage_registers",
+    owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pre",
     check: "site.c049fb21eae8.1", ..UNPREPARED
 };
 pub(super) const PROGRAM_HALVES: RowKey<'static> = RowKey { check: "site.e0b6c2d747d7.1", ..UNPREPARED };

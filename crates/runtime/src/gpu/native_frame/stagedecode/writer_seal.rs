@@ -7,7 +7,7 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Provenance, Ro
 
 const PROGRAM: RowKey<'static> = RowKey {
     family: "wiftrans",
-    owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared",
+    owner: "crates/runtime/src/gpu/native_frame/stagedecode/stage_prepare.rs::pair",
     check: "stage.program.bytes",
     part: "0",
     prerequisite: "registered extent or closed prefix",

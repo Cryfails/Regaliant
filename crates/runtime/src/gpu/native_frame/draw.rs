@@ -1097,6 +1097,12 @@ pub trait DrawDevice {
         unreachable!("picture resolution requires the replay draw device")
     }
 
+    /// Whether commands recorded for this device run on the replay's Vulkan device. A table probe resolver
+    /// writes its completion marker into the command buffer, so a device with no real recorder skips it.
+    fn records_table_probe(&self) -> bool {
+        false
+    }
+
     fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _marker: u64, _evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<resolve::TexturePublication>), &'static str> {
         Err("table_probe_resolver_unavailable")
     }
@@ -1383,6 +1389,10 @@ fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes:
 }
 
 impl DrawDevice for VkDraw {
+    fn records_table_probe(&self) -> bool {
+        true
+    }
+
     fn caps(&self) -> Capabilities {
         crate::gpu::vk::ctx().direct.as_ref().map(|d| d.capabilities).unwrap_or_default()
     }
@@ -7889,7 +7899,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let image_jobs = has_image_jobs(pair);
         let storage_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.kind == resolve::Kind::Image && g.written));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
-        let probe_resolver = WHAT_IF && cx.unrun.run_all() && shadow.is_some();
+        let probe_resolver = WHAT_IF && cx.unrun.run_all() && shadow.is_some() && self.dev.records_table_probe();
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())

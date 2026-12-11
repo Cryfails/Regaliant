@@ -200,22 +200,11 @@ fn depth_coverage() -> rdna::seal::WitnessBatch {
     scope.take_sealed()
 }
 
+/// The VGT rows of `catalogue/retired.tsv`: the file holds each row's key and covering refusals, and
+/// this names the check that proves the census has no draw consumer.
 pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
-    vgt::ANY_COUNTED.iter().map(|&(addr, _, name)| RetiredProof {
-        row: vgt::census_row(name),
-        // Native draws use the packet initiator, index type/range and instance
-        // count. Native primitive topology comes from VGT_PRIMITIVE_TYPE.
-        replacements: match addr {
-            0x287E4 | 0x287E8 | 0x28A74 | 0x28A78 => &[refusal::DRAW_OPCODE_UNSUPPORTED, refusal::INDEX_BASE_MISALIGNED],
-            0x28A7C => &[refusal::INDEX_TYPE_UNSUPPORTED],
-            0x28A88 => &[refusal::NUM_INSTANCES_UNSET, refusal::DRAW_INSTANCES],
-            0x28A10 | 0x28A24 | 0x28A28 | 0x28A2C | 0x28A30 | 0x28A34 | 0x28A38 | 0x28A3C | 0x28A50 | 0x28A70 =>
-                &[refusal::PRIMITIVE_UNSUPPORTED],
-            _ => &[refusal::DRAW_INITIATOR, refusal::DRAW_OPCODE_UNSUPPORTED],
-        },
-        test: "vgt_census_has_no_draw_consumer",
-        executable: || *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer),
-    }).collect()
+    crate::seal_audit::retired::proofs("wifdraw", |test| (test == "vgt_census_has_no_draw_consumer")
+        .then_some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool))
 }
 
 static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

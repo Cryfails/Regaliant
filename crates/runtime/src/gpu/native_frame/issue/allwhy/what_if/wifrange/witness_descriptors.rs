@@ -17,8 +17,8 @@ use rdna::analysis::{Plan, Ptr, ScalarLoad};
 use rdna::translate::{self as tr, NumClass, fmtplan::TexelAccess};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) const OWNERS: [&str; 8] = [
-    "images/tsharp.rs", "../native_pass/rres_sampler.rs", "stagedecode.rs", "fmtbuf.rs",
+pub(super) const OWNERS: [&str; 9] = [
+    "images/tsharp.rs", "../native_pass/rres_sampler.rs", "stagedecode.rs", "stagedecode/stage_prepare.rs", "fmtbuf.rs",
     "bindless.rs", "issue/allwhy/what_if.rs", "../desc.rs", "images/srgbpair.rs",
 ];
 
@@ -259,10 +259,13 @@ fn stage_checks(watch: &Capture<'_>) {
         NativeStages::<images::NoDiag>::with_objects(false, DeviceFacts::default(), registry.clone(), registry)
     };
     let replay = Unrun { run_all: true, ..Default::default() };
-    let stages = world(std::mem::size_of_val(&load));
+    let mut stages = world(std::mem::size_of_val(&load));
     let absent = Memory::new();
     let regs = stagedecode::descriptor_witness_regs(PROGRAM, &[DESCRIPTOR as u32, 0]);
     stages.observe_binding_ranges(&regs, &StageMem {
+        arena: &absent, images: &NoImages, sub: None, shaders: None,
+    }, None, watch);
+    let _ = stages.prepare_pixel_with_range_decisions(&regs, &StageMem {
         arena: &absent, images: &NoImages, sub: None, shaders: None,
     }, None, watch);
     for (ty, hole, device) in [
@@ -275,8 +278,10 @@ fn stage_checks(watch: &Capture<'_>) {
         let regs = stagedecode::descriptor_witness_regs(PROGRAM, &[DESCRIPTOR as u32, 0]);
         let mem = StageMem { arena: &arena, images: &NoImages, sub: Some(5), shaders: None };
         stages.observe_binding_ranges(&regs, &mem, Some(BookRef::Plain(&replay)), watch);
+        let _ = stages.prepare_pixel_with_range_decisions(&regs, &mem, Some(BookRef::Plain(&replay)), watch);
         let regs = stagedecode::descriptor_witness_regs(PROGRAM, &[]);
         stages.observe_binding_ranges(&regs, &mem, Some(BookRef::Plain(&replay)), watch);
+        let _ = stages.prepare_pixel_with_range_decisions(&regs, &mem, Some(BookRef::Plain(&replay)), watch);
     }
 
     let plan = Plan { loads: vec![ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 2 }], ..Default::default() };

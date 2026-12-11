@@ -429,9 +429,12 @@ fn all_five_catalogues_use_one_audit() {
             };
             catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)], &draw_retired).unwrap();
         } else if *family == "wiftrans" {
-            catalogues::reconcile(&family_rows, &guards, &[], std::slice::from_ref(&translation_retired)).unwrap();
+            let renames = renames::reviewed(family, &guards, &family_rows);
+            assert!(!renames.is_empty(), "the stage preparation owners are renamed");
+            catalogues::reconcile(&family_rows, &guards, &renames, std::slice::from_ref(&translation_retired)).unwrap();
         } else {
-            catalogues::reconcile(&family_rows, &guards, &[], &[]).unwrap();
+            let renames = renames::reviewed(family, &guards, &family_rows);
+            catalogues::reconcile(&family_rows, &guards, &renames, &[]).unwrap();
         }
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
@@ -977,18 +980,13 @@ const FETCH_COPY_KEYS: &[&str] = &[
 ];
 
 fn fetch_retirement() -> RetiredProof<'static> {
-    RetiredProof {
-        row: RowKey {
-            family: "wiftrans",
-            owner: "crates/rdna/src/analysis.rs::fetched_bits",
-            check: "site.aeac9a67430f.1",
-            part: "0",
-            prerequisite: "reached native branch and predicate operands",
-        },
-        replacements: FETCH_COPY_KEYS,
-        test: "seal_audit::tests::retired_fetched_bits_has_no_production_consumer",
-        executable: fetched_bits_is_research_only,
-    }
+    const TEST: &str = "seal_audit::tests::retired_fetched_bits_has_no_production_consumer";
+    let mut proofs = retired::proofs("wiftrans", |test| (test == TEST).then_some(fetched_bits_is_research_only as fn() -> bool));
+    assert_eq!(proofs.len(), 1, "one wiftrans retirement in retired.tsv");
+    let proof = proofs.pop().unwrap();
+    assert_eq!(proof.row.owner, "crates/rdna/src/analysis.rs::fetched_bits");
+    assert_eq!(proof.replacements, FETCH_COPY_KEYS);
+    proof
 }
 
 fn fetched_bits_is_research_only() -> bool {

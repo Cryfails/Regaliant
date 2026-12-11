@@ -151,7 +151,7 @@ impl<C: Census, W: Watch, L: FnMut(&Code, &Plan, &Spec, bool) -> Result<translat
     #[inline]
     fn plan(&mut self, code: &Code, spec: &Spec) -> Result<Arc<Planned>, Refuse> {
         super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
-            self.watch, "stagedecode.rs::NativeStages::observe_unprepared_with", "binding.plan",
+            self.watch, "stagedecode/stage_prepare.rs::Native::plan", "binding.plan",
             "registered graphics program and adopted user SGPR allocation",
             NativeStages::<C>::plan_evaluated, &mut *self.stages, code, spec.user_sgprs, spec.user_base)
     }

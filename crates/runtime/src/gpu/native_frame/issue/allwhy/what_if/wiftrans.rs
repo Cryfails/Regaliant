@@ -1272,7 +1272,7 @@ pub(super) mod tests {
         }));
         assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=false"));
         assert!(outcome(&report, sites::WALK_FLOW).contains("outcome=DISPOSITION route=next_packet"));
-        assert!(report.contains("packet=0x1000 opcode="));
+        assert!(report.lines().any(|line| line.contains("packet=0x1000 id=") && line.contains(" opcode=")));
 
         // A copied buffer reads the same packet arguments from its saved prefix.
         let report = whole(&words[..3]);

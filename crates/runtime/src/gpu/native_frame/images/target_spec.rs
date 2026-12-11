@@ -269,15 +269,7 @@ mod view_tests {
 
     #[test]
     fn target_creation_extent_uses_fabricated_device_offer_on_each_boundary() {
-        use crate::gpu::offer::{Offer, Report};
-        let req = Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false,
-            width: 373, height: 181, depth: 1, levels: 1, layers: 17 };
-        for (dimension, layers, pass) in [(373, 17, true), (372, 17, false), (373, 16, false), (374, 18, true)] {
-            let mut report = Report::everything();
-            report.limits.max_image_dimension_2d = dimension;
-            report.limits.max_image_array_layers = layers;
-            assert_eq!(req.extent_fits(&Offer::from_report(report), false), pass);
-        }
+        super::what_if_target_extent_witnesses(&mut |_| {});
     }
 
     /// CB_COLORn_VIEW (row ctx-1000, ctx-0999): SLICE_MAX is bits 25:13, so bits 24 and 25 are slice bits and bits 31:30 are no field;
@@ -687,6 +679,50 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
     }
 }
 
+const CREATE_EXTENT: DrawRule = DrawRule::new(
+    "draw.target.creation_extent_offer", name::IMAGE_OVER_LIMIT,
+    "Vulkan VkPhysicalDeviceLimits image extent and array layer limits",
+);
+
+fn what_if_target_extent(req: &Request, offer: Option<&crate::gpu::offer::Offer>, samples: u32, part: u8, base: u64, visit: &mut Visit<'_>) {
+    let Some(offer) = offer else {
+        visit.check(CREATE_EXTENT, part, Outcome::Unresolved("device_extent_offer_missing"), Some(base));
+        return;
+    };
+    // VkPhysicalDeviceLimits: maxImageDimension2D is the maximum 2D image width or height.
+    let evaluate = |visit: &mut Visit<'_>, cube| {
+        let check = offer.check_image_extent(req.kind(), cube, [req.width, req.height, req.depth], req.layers);
+        visit.target_extent(CREATE_EXTENT, part, Some(base), check);
+    };
+    let can_request_cube = samples == 1 && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height);
+    if can_request_cube {
+        // CreateInfo selects the cube-compatible form using the format/usage report.
+        visit.guarded("create_info_is_cube_compatible", |visit| evaluate(visit, true));
+        visit.guarded("create_info_is_plain_2d", |visit| evaluate(visit, false));
+    } else {
+        evaluate(visit, false);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn what_if_target_extent_witnesses(record: &mut dyn FnMut(&Scope)) {
+    use crate::gpu::{offer::{Offer, Report}, native_frame::{compute::At, issue::allwhy::what_if::wifdraw::test_checks}};
+    let req = Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false,
+        width: 373, height: 181, depth: 1, levels: 1, layers: 17 };
+    let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+    for (dimension, layers, pass) in [(373, 17, true), (372, 17, false), (373, 16, false), (374, 18, true)] {
+        let mut report = Report::everything();
+        report.limits.max_image_dimension_2d = dimension;
+        report.limits.max_image_array_layers = layers;
+        let offer = Offer::from_report(report);
+        let mut scope = Scope::default();
+        assert_eq!(req.extent_fits(&offer, false), pass);
+        what_if_target_extent(&req, Some(&offer), 1, 1, 0x1000, &mut Visit { at, scope: &mut scope });
+        assert_eq!(test_checks(&scope, at, "draw.target.creation_extent_offer"), [(1, Outcome::Exact(pass), Some(0x1000))]);
+        record(&scope);
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut Evidence, mut shadow: Option<&mut Visit<'_>>) {
         const SPEC: DrawRule = DrawRule::new("draw.target.bind_description", "-", ADDRLIB);
@@ -698,7 +734,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         const GROW: DrawRule = DrawRule::new("draw.depth.resize_preflight", "-", ADDRLIB);
         const IMPORT: DrawRule = DrawRule::new("draw.depth.import_layout_resize", "-", ADDRLIB);
         const CREATE: DrawRule = DrawRule::new("draw.target.create_attempt", "-", "VkImageCreateInfo, real device offer and native creation attempt");
-        const EXTENT: DrawRule = DrawRule::new("draw.target.creation_extent_offer", "-", "Vulkan VkPhysicalDeviceLimits image extent and array layer limits");
         let part = slot.unwrap_or(8) as u8;
         let description = observe_target_spec(regs, slot, evidence);
         if let Some(visit) = &mut shadow {
@@ -770,12 +805,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if held.is_none() {
             let work = super::super::issue::allwhy::ImageWork::Target(slot);
+            let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
+            if let Some(visit) = &mut shadow {
+                what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
+            }
             if slot.is_some() || t.samples == 1 || locations.is_some() {
-                let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
-                if let Some(visit) = &mut shadow {
-                    let fits = crate::gpu::offer::current().map(|offer| req.extent_fits(offer, false));
-                    visit.check(EXTENT, part, fits.map_or(Outcome::Unresolved("device_extent_offer_missing"), Outcome::Exact), Some(t.base));
-                }
                 self.observe_create_request(&req, t.samples, locations.unwrap_or(false), work, evidence);
             } else {
                 evidence.unevaluated("depth_target_create:sample_locations");
@@ -783,7 +817,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             evidence.image_pending(work, ImageCheck::TargetMemoryBind);
             evidence.image_pending(work, ImageCheck::TargetInitialContents);
             if let Some(visit) = &mut shadow {
-                visit.check(CREATE, part, Outcome::Unresolved("physical_image_creation_outcome_not_observed_at_preflight"), Some(t.base));
+                visit.check(CREATE, part, Outcome::Unresolved("native_image_allocation_or_bind_result_not_attempted"), Some(t.base));
             }
         } else if let Some(visit) = &mut shadow {
             visit.check(CREATE, part, Outcome::NotApplicable("held_incarnation_available_at_preflight"), Some(t.base));

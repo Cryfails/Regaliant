@@ -83,9 +83,37 @@ fn out_prim_class(prim: u32) -> Option<u32> {
     }
 }
 
+mod predicate {
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::gpu::native_frame) struct VgtFieldCheck {
+        rule: super::super::allwhy::what_if::Rule,
+        part: u8,
+        reason: &'static str,
+        pass: bool,
+    }
+
+    impl VgtFieldCheck {
+        pub(in crate::gpu::native_frame) fn rule(self) -> super::super::allwhy::what_if::Rule { self.rule }
+        pub(in crate::gpu::native_frame) fn part(self) -> u8 { self.part }
+        pub(in crate::gpu::native_frame) fn reason(self) -> &'static str { self.reason }
+        pub(in crate::gpu::native_frame) fn passed(self) -> bool { self.pass }
+    }
+
+    #[inline]
+    pub(super) fn changed(word: u32, mask: u32, expected: u32) -> u32 {
+        (word ^ expected) & mask
+    }
+
+    pub(super) fn check(rule: super::super::allwhy::what_if::Rule, part: u8, reason: &'static str, word: u32, mask: u32, expected: u32) -> VgtFieldCheck {
+        VgtFieldCheck { rule, part, reason, pass: changed(word, mask, expected) == 0 }
+    }
+}
+
+pub(in crate::gpu::native_frame) use predicate::VgtFieldCheck;
+
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
 pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
-    if ctx(regs, 0x28B54) & STAGE_MASK != STAGE_OK {
+    if predicate::changed(ctx(regs, 0x28B54), STAGE_MASK, STAGE_OK) != 0 {
         return Err(stage_name(ctx(regs, 0x28B54)));
     }
     if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
@@ -99,13 +127,13 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     let unsupported_restart = restart_bits(regs, indexed);
     let mut left = unsupported_restart;
     for &(a, want, _) in INDEX_IDENTITY {
-        left |= ctx(regs, a) ^ want;
+        left |= predicate::changed(ctx(regs, a), u32::MAX, want);
     }
     for &(a, m, _) in ZERO_CTX {
-        left |= ctx(regs, a) & m;
+        left |= predicate::changed(ctx(regs, a), m, 0);
     }
     for &(a, m, _) in ZERO_UC {
-        left |= regs.get(Space::Uc, (a - 0x30000) / 4) & m;
+        left |= predicate::changed(regs.get(Space::Uc, (a - 0x30000) / 4), m, 0);
     }
     if left != 0 {
         return Err(state_name(regs, unsupported_restart != 0));
@@ -208,7 +236,7 @@ pub(in crate::gpu::native_frame) fn no_effect_nonzero(regs: &Regs) -> Vec<&'stat
 /// or to its bits 7 to 28, and NOT_EOP only paces the end-of-pipe event, which the engine does not model (it refuses it as it
 /// always did). Exactly one value is accepted, as before; only the name is finer. Cost: five bit tests per draw.
 pub(super) fn initiator(v: u32, source: u32) -> Result<(), &'static str> {
-    if v == source {
+    if predicate::changed(v, u32::MAX, source) == 0 {
         return Ok(());
     }
     Err(initiator_name(v, source))
@@ -225,7 +253,7 @@ const INITIATOR_FIELDS: &[(u32, &'static str)] = &[
 ];
 
 fn bad_initiator_fields(v: u32, source: u32) -> impl Iterator<Item = &'static str> {
-    INITIATOR_FIELDS.iter().filter_map(move |&(mask, name)| ((v ^ source) & mask != 0).then_some(name))
+    INITIATOR_FIELDS.iter().filter_map(move |&(mask, name)| (predicate::changed(v, mask, source) != 0).then_some(name))
 }
 
 #[cold]
@@ -242,8 +270,11 @@ pub(super) fn observe_initiator(v: u32, source: u32, evidence: &mut super::allwh
 pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Option<u32>, shadow: &mut super::allwhy::what_if::Scope) {
     use super::allwhy::what_if::{Outcome, Rule, wifdraw::{DrawRule, REGISTERS, Visit, field}};
     let mut check = |rule, part, word: Option<u32>, mask, expected, name| {
-        let outcome = word.map_or(Outcome::MaskEqual { mask, expected }, |value| Outcome::Exact(value & mask == expected));
-        shadow.named(at, rule, part, outcome, word.map(u64::from), Some(name));
+        if let Some(word) = word {
+            Visit { at, scope: shadow }.vgt_field(predicate::check(rule, part, name, word, mask, expected), u64::from(word));
+        } else {
+            shadow.named(at, rule, part, Outcome::MaskEqual { mask, expected }, None, Some(name));
+        }
     };
     let source = if indexed { 0 } else { 2 };
     for (part, &(mask, name)) in INITIATOR_FIELDS.iter().enumerate() {
@@ -288,6 +319,46 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
                 Visit { at, scope: shadow }.check(rule, 0, Outcome::NotApplicable("primitive_has_no_vgt_output_class"), None);
             });
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn what_if_vgt_witnesses(record: &mut dyn FnMut(&super::allwhy::what_if::Scope)) {
+    use super::{At, allwhy::what_if::Scope};
+    let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+    let mut regs = Regs::new();
+    let set = |regs: &mut Regs, addr, word| {
+        if addr >= 0x30000 { regs.set(Space::Uc, (addr - 0x30000) / 4, word); }
+        else { regs.set(Space::Ctx, (addr - 0x28000) / 4, word); }
+    };
+    set(&mut regs, 0x28b54, STAGE_OK);
+    set(&mut regs, 0x30908, 4);
+    set(&mut regs, 0x28a6c, 2);
+    for &(addr, value, _) in INDEX_IDENTITY {
+        set(&mut regs, addr, value);
+    }
+    let evaluate = |regs: &Regs, word, record: &mut dyn FnMut(&Scope)| {
+        let mut scope = Scope::default();
+        what_if(at, regs, true, Some(word), &mut scope);
+        record(&scope);
+    };
+    assert_eq!(gate(&regs, true), Ok(()));
+    assert_eq!(initiator(0, 0), Ok(()));
+    evaluate(&regs, 0, record);
+    for &(mask, reason) in INITIATOR_FIELDS {
+        let wrong = 1 << mask.trailing_zeros();
+        assert_eq!(initiator(wrong, 0), Err(reason));
+        evaluate(&regs, wrong, record);
+    }
+    for (addr, mask, reason) in STAGE_RULES.iter().map(|&(mask, _, reason)| (0x28b54, mask, reason))
+        .chain(INDEX_IDENTITY.iter().map(|&(addr, _, reason)| (addr, u32::MAX, reason)))
+        .chain(ZERO_CTX.iter().chain(ZERO_UC).copied())
+        .chain([(0x28a94, 2, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN")])
+    {
+        let mut unsupported = regs.clone();
+        set(&mut unsupported, addr, regs.by_addr(addr) ^ (1 << mask.trailing_zeros()));
+        assert_eq!(gate(&unsupported, true), Err(reason));
+        evaluate(&unsupported, 0, record);
     }
 }
 

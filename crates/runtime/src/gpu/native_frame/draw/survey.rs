@@ -691,54 +691,61 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.check(INDEX_EMPTY, 0, Outcome::Exact(c.index_count != 0), Some(u64::from(c.index_count)));
             self.what_if_index_range(c, cx, Some(c.index_base), Some(0), Some(c.index_count), visit);
         }
-        // One symbolic row per check for every selected record. The CPU packet gives the
-        // capacity, not the device count word or a snapshot of the argument array.
+        // The packet count bounds the array even when the execution-time count word is missing.
+        // AMD PAL palCmdBuffer.h: DrawIndirectArgs and DrawIndexedIndirectArgs. An unsaved span
+        // has the same word domains at every ordinal; evaluate it once and retain its exact extent.
+        let sub = cx.io.arena.submission(c.queue, c.submit);
         let count_enabled = if multi { word(3).map(|flags| flags & (1 << 30) != 0) } else { Some(false) };
         let selected = match count_enabled {
             Some(false) => count,
             Some(true) => word(5).zip(word(6)).and_then(|(lo, hi)| {
                 let address = u64::from(lo) | (u64::from(hi) << 32);
-                read_argument_word(cx, cx.io.arena.submission(c.queue, c.submit), address).zip(count).map(|(word, max)| word.min(max))
+                read_argument_word(cx, sub, address).exact.zip(count).map(|(word, max)| word.min(max))
             }),
             None => None,
         };
         visit.guarded("argument_resolver_reached", |visit| {
-            let mut complete = false;
-            if let Some(n) = selected {
-                visit.check(INDIRECT_RECORDS, 0, Outcome::Selector { taken: n != 0, route: "selected_indirect_records" }, Some(u64::from(n)));
-            }
-            if let Some((n, base, stride)) = selected.zip(base).zip(stride).map(|((n, base), stride)| (n, base, stride)) {
-                const MAX_CPU_RECORDS: u32 = 32;
-                let sub = cx.io.arena.submission(c.queue, c.submit);
-                let inspected = n.min(MAX_CPU_RECORDS);
-                for i in 0..inspected {
-                    let addr = base.checked_add(u64::from(i) * u64::from(stride));
-                    let read = |offset| addr.and_then(|addr| addr.checked_add(offset)).and_then(|addr| read_argument_word(cx, sub, addr));
-                    let raw: [Option<u32>; 5] = std::array::from_fn(|j| {
-                        if j == 1 || (j == 4 && !indexed) { None } else { read(j as u64 * 4) }
+            let selection = selected.map_or_else(
+                || Outcome::DrawDomain(Domain::IndirectSelection { max: count }),
+                |n| Outcome::Selector { taken: n != 0, route: "selected_indirect_records" },
+            );
+            visit.check(INDIRECT_RECORDS, 0, selection, selected.map(u64::from));
+            let evaluate_records = |visit: &mut DrawVisit<'_>| {
+                let inspect = |visit: &mut DrawVisit<'_>, first, end, address: Option<u64>| {
+                    visit.indirect_records(first, end, |visit| {
+                        let args: [ArgumentWord; 5] = std::array::from_fn(|i| {
+                            if i == 4 && !indexed {
+                                return ArgumentWord::default();
+                            }
+                            address.and_then(|addr: u64| addr.checked_add(i as u64 * 4))
+                                .map_or_else(ArgumentWord::default, |addr| read_argument_word(cx, sub, addr))
+                        });
+                        let actual_fields = &args[..(record / 4) as usize];
+                        let complete = actual_fields.iter().all(|arg| arg.exact.is_some());
+                        visit.check(INDIRECT_RECORDS, 1, Outcome::Exact(complete), address);
+                        visit_indirect_record(visit, indexed, word(2), c.index_count, args);
                     });
-                    visit.check(INDIRECT_RECORDS, 1, if raw[0].is_some() && raw[2].is_some() && raw[3].is_some() && (!indexed || raw[4].is_some()) {
-                        Outcome::Exact(true)
-                    } else { Outcome::Unresolved("resolved_argument_word_version_absent") }, addr);
-                    visit_indirect_record(visit, i as u8, indexed, word(2), c.index_count, raw);
-                }
-                if n > inspected {
-                    visit.check(INDIRECT_RECORDS, 2, Outcome::Unresolved("remaining_records_beyond_cpu_budget"), Some(u64::from(n - inspected)));
-                } else {
-                    complete = true;
-                }
-            }
-            if !complete && selected != Some(0) {
-                let records = |visit: &mut DrawVisit<'_>| {
-                    visit_indirect_record(visit, u8::MAX, indexed, word(2), c.index_count, [None; 5]);
                 };
-                let (missing, guard) = if selected.is_some() {
-                    ("record_values_not_read_or_beyond_cpu_budget", "uninspected_record_ordinal<selected_count")
-                } else {
-                    ("selected_record_count_not_versioned", "record_ordinal<runtime_selected_count")
-                };
-                visit.check(INDIRECT_RECORDS, 3, Outcome::Unresolved(missing), selected.map(u64::from));
-                visit.guarded(guard, records);
+                let n = selected.or(count);
+                if n == Some(0) {
+                    return;
+                }
+                match (n, base, stride) {
+                    (Some(n), Some(base), Some(stride)) if indirect_stride_ok(stride, record) => {
+                        walk_argument_array(cx.io.arena, base, u64::from(stride), record, n, |first, end, address| {
+                            inspect(visit, first, Some(end), address);
+                        });
+                    }
+                    (_, _, Some(stride)) if count.is_some_and(|n| n > 1) && !indirect_stride_ok(stride, record) => {
+                        visit.check(INDIRECT_RECORDS, 1, Outcome::NotApplicable("invalid_indirect_stride"), None);
+                    }
+                    _ => inspect(visit, 0, n, None),
+                }
+            };
+            if selected.is_some() {
+                evaluate_records(visit);
+            } else {
+                visit.guarded("record_ordinal<runtime_selected_count", evaluate_records);
             }
         });
     }
@@ -951,15 +958,14 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     pub(super) fn observe_stages(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, pair: &StagePair, strict_inputs: bool, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) {
         let regs = c.regs;
         if !strict_inputs {
-            if let Some(visit) = &mut shadow {
-                unknown_draw_state(visit, "pixel_exports_and_stage_inputs_tainted");
-                visit.check(STAGE_ITEM, 0, Outcome::Unresolved("strict_stage_inputs_tainted"), None);
-                visit.check(STAGE_ITEM, 1, Outcome::Unresolved("strict_stage_inputs_tainted"), None);
-                visit.check(RESOURCE_DESCENDANTS, 0, Outcome::Unresolved("strict_vertex_bindings_absent"), None);
-                visit.check(RESOURCE_DESCENDANTS, 1, Outcome::Unresolved("strict_pixel_bindings_absent"), None);
-            }
             Self::unknown_stages(evidence, "stage_stand_in");
             targets::observe_geometry(regs, None, &crate::gpu::offer_modes::current(), evidence);
+            if let Some(visit) = &mut shadow {
+                let mut private = allwhy::Evidence::default();
+                visit.with_tainted_inputs("tainted_run_all_stage_inputs", |visit| {
+                    self.observe_stages(at, c, cx, pair, true, &mut private, Some(visit));
+                });
+            }
             return;
         }
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
@@ -1097,7 +1103,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 None => {
                     if let Some(visit) = shadow {
-                        visit.check(RESOURCE_DESCENDANTS, 1, Outcome::Unresolved("pixel_invocation_unproved"), None);
+                        let mut private = allwhy::Evidence::default();
+                        visit.assuming("pixel_stage_is_invoked", |visit| {
+                            self.observe_stage_items(cx, sub, p, "pixel", &mut private, Some(visit));
+                        });
                     }
                     evidence.unevaluated("draw_pixel_resources:pixel_invocation");
                 }
@@ -1127,11 +1136,6 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             }
         }
         if !known {
-            if let Some(visit) = &mut shadow {
-                for rule in [RESOURCE_DESCENDANTS, STAGE_ITEM, STAGE_BUFFER, STAGE_IMAGE, STAGE_TABLE, STAGE_SAMPLER] {
-                    visit.check(rule, part, Outcome::Unresolved("stage_descriptor_version_unproved"), None);
-                }
-            }
             if let Ok(items) = io.items() {
                 for item in io.cpu_items(items) {
                     evidence.unevaluated(format!("draw_{stage}_binding:{item:?}:stage_words"));
@@ -1139,10 +1143,47 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             } else {
                 evidence.unevaluated(format!("draw_{stage}_bindings:stage_words"));
             }
+            if let Some(visit) = shadow {
+                let mut private = allwhy::Evidence::default();
+                visit.with_tainted_inputs("tainted_stage_descriptor_version", |visit| {
+                    self.observe_stage_values(cx, io, stage, &mut private, Some(visit));
+                });
+            }
             return;
         }
+        self.observe_stage_values(cx, io, stage, evidence, shadow);
+    }
+
+    fn observe_stage_values(&self, cx: &Ctx<'_>, io: &StageIo, stage: &str, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) {
+        let part = u8::from(stage == "pixel");
         if !io.gpu_loads.is_empty() || !io.gpu_res.is_empty() {
-            if let Some(visit) = &mut shadow { visit.check(STAGE_DYNAMIC, part, Outcome::Unresolved("device_selection_not_yet_observed"), None); }
+            if let Some(visit) = &mut shadow {
+                for g in &io.gpu_res {
+                    if g.table {
+                        match io.table_extent_len(g.res) {
+                            Ok(len) => what_if_table_selection(visit, part, g.res, len),
+                            Err(name) => visit.named(STAGE_TABLE_SHAPE, part, Outcome::Exact(false), Some(g.res as u64), name),
+                        }
+                    }
+                    let stride = if g.table { 8 } else { g.words.len().max(1) };
+                    for (slot, words) in g.words.chunks(stride).enumerate() {
+                        let which = ((g.res as u64) << 32) | slot as u64;
+                        if words.iter().any(|word| matches!(word, resolve::Src::Chain(_))) {
+                            visit.check(STAGE_DYNAMIC, part, Outcome::Unresolved("resolver_chain_words_absent_at_command"), Some(which));
+                        } else if g.kind == resolve::Kind::Image && let Ok(words) = <&[_; 8]>::try_from(words) {
+                            let raw = words.each_ref().map(|word| match word {
+                                resolve::Src::Known(value) => *value,
+                                resolve::Src::Chain(_) => unreachable!(),
+                            });
+                            let mut private = allwhy::Evidence::default();
+                            observe_image(cx, &raw, g.written, !g.written || io.is_read(g.res), io.image_uses_of(g.res), &mut private, Some(visit));
+                        }
+                    }
+                }
+                if !io.gpu_loads.is_empty() {
+                    visit.check(STAGE_DYNAMIC, part, Outcome::Unresolved("shader_scalar_load_device_words_absent_at_command"), None);
+                }
+            }
             evidence.unevaluated(format!("draw_{stage}_resources:device_selected_words"));
         }
         let decoded = io.items();
@@ -1227,13 +1268,31 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     if let Some(visit) = &mut shadow { visit.result(STAGE_TABLE, part, &descriptor, Some(res as u64)); }
                     match descriptor {
                     Ok(entries) => {
-                        let len = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64;
-                        let gate = super::super::bindless::table_gate(len);
+                        let len = entries.len() as u64;
+                        let gate = super::super::bindless::table_gate(len.min(u64::from(tr::IMAGE_TABLE_LEN)));
                         if let Some(visit) = &mut shadow {
-                            visit.result(STAGE_TABLE_SHAPE, part, &gate, Some(len));
-                            let selection = if entries.is_empty() { Outcome::NotApplicable("no_image_table_entries") }
-                                else { Outcome::Unresolved("invocation_selected_table_index_and_descriptor_missing") };
-                            visit.check(STAGE_TABLE_SELECTION, part, selection, Some(res as u64));
+                            let full_gate = super::super::bindless::table_gate(len);
+                            visit.result(STAGE_TABLE_SHAPE, part, &full_gate, Some(len));
+                            what_if_table_selection(visit, part, res, entries.len());
+                            let mut private = allwhy::Evidence::default();
+                            for (i, entry) in entries.iter().enumerate() {
+                                let which = ((res as u64) << 32) | i as u64;
+                                let Some(entry) = entry else {
+                                    // The actual bind pass leaves this row at the null slot.
+                                    visit.guarded("table_slot_selected", |visit| {
+                                        visit.named(STAGE_DYNAMIC, part, Outcome::Exact(false), Some(which), "image_table_entry:unusable_in_prepare");
+                                    });
+                                    continue;
+                                };
+                                if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &entry.raw, io.image_uses_of(res).reach) {
+                                    visit.guarded("table_slot_selected", |visit| {
+                                        visit.named(STAGE_DYNAMIC, part, Outcome::Exact(false), Some(which), name);
+                                    });
+                                }
+                                visit.guarded("table_slot_selected", |visit| {
+                                    observe_image(cx, &entry.raw, false, true, io.image_uses_of(res), &mut private, Some(visit));
+                                });
+                            }
                         }
                         observe_result(gate, evidence);
                         // These entries are selected by the GPU. A bad unused entry is not a command refusal.
@@ -1467,15 +1526,47 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     }
 }
 
+const RESOLVE_RECORDING_EXTENT: DrawRule = DrawRule::new(
+    "draw.resolve.recording_extent", "resolve_render_area_over_device",
+    "VUID-VkRenderingInfo-pNext-07815 and VUID-VkRenderingInfo-pNext-07816",
+);
+
+pub(super) fn what_if_resolve_render_area(pair: &super::super::msaa::ResolvePair, limits: (u32, u32), proof: Option<&'static str>, visit: &mut DrawVisit<'_>) {
+    let (w, h) = (pair.source.width, pair.source.height);
+    // VkRenderingInfo: the render area extent plus its offset must fit maxFramebufferWidth/Height.
+    // This resolve uses offset (0, 0) with one layer.
+    let pass = framebuffer_fits((w, h), limits);
+    let outcome = proof.map_or(Outcome::Exact(pass), |proof| Outcome::Assumed { pass, proof });
+    visit.check(RESOLVE_RECORDING_EXTENT, 0, outcome, Some((u64::from(w) << 32) | u64::from(h)));
+}
+
+const RESOLVE_UNREACHED: DrawRule = DrawRule::new(
+    "draw.resolve.unreached_environment", "-", "Vulkan VkRenderingInfo and native recording",
+);
+
+pub(super) fn what_if_unreached_resolve_operations(visit: &mut DrawVisit<'_>, from: u8, cause: &'static str) {
+    for (part, operation) in [(0, "resolve_image_use_result_absent"),
+        (1, "resolve_command_buffer_result_absent"), (2, "resolve_begin_pass_result_absent")]
+    {
+        if part >= from {
+            visit.guarded(cause, |visit| visit.check(RESOLVE_UNREACHED, part, Outcome::Unresolved(operation), None));
+        }
+    }
+}
+
 pub(super) fn what_if_resolve_views(src: &Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str>, dst: &Result<Surface, &'static str>, visit: &mut DrawVisit<'_>) {
     for (part, failure) in [(0, src.as_ref().err()), (1, dst.as_ref().err())] {
         visit.named(RESOLVE_VIEW, part, Outcome::Exact(failure.is_none()), None, failure.copied().unwrap_or("-"));
     }
     let alias = match (src, dst) {
         (Ok((src, _)), Ok(dst)) => Outcome::Exact(src.image != dst.image),
-        _ => Outcome::Unresolved("resolve_view_identity_unavailable"),
+        _ => Outcome::DrawDomain(Domain::ResolveImages),
     };
-    visit.check(RESOLVE_ALIAS, 0, alias, None);
+    if src.is_ok() && dst.is_ok() {
+        visit.check(RESOLVE_ALIAS, 0, alias, None);
+    } else {
+        visit.guarded("source_and_destination_views_bind", |visit| visit.check(RESOLVE_ALIAS, 0, alias, None));
+    }
 }
 
 pub(super) fn what_if_target_decode(result: &Result<(Targets, DsFacts), &'static str>, tainted: bool, visit: &mut DrawVisit<'_>) {
@@ -1503,49 +1594,125 @@ fn observe_target(cx: &Ctx<'_>, regs: &Regs, slot: Option<u32>, locations: Optio
     }
 }
 
+// rdna::translate::mem::table_entry shifts the u32 byte offset right by five,
+// then tests the resulting ordinal against the full bound row length.
+fn what_if_table_selection(visit: &mut DrawVisit<'_>, part: u8, res: usize, entries: usize) {
+    if entries > tr::IMAGE_TABLE_MAX as usize {
+        visit.check(STAGE_TABLE_SELECTION, part, Outcome::NotApplicable("table_extent_refused"), Some(res as u64));
+    } else {
+        visit.named(STAGE_TABLE_SELECTION, part, Outcome::DrawDomain(Domain::TableIndex { entries: entries as u32 }),
+            Some(res as u64), super::super::ring::IMAGE_TABLE_INDEX_OUT_OF_RANGE);
+    }
+}
+
 fn what_if_zero(visit: &mut DrawVisit<'_>, count: Option<u32>) {
     let outcome = count.map_or(Outcome::ZeroDepends, |count| Outcome::Selector { taken: count == 0, route: "zero_work" });
     visit.check(ZERO_WORK, 0, outcome, count.map(u64::from));
 }
 
-fn read_argument_word(cx: &Ctx<'_>, sub: Option<u32>, base: u64) -> Option<u32> {
-    if base & 3 != 0 || base.checked_add(4).is_none() { return None; }
-    let range = GuestRange { base, len: 4 };
-    let arena = cx.io.arena;
-    if cx.unrun.covers_memory(range) || arena.gpu_written(range) || cx.images.guest_sync_owed(arena, range) {
-        return None;
-    }
-    if let Some(kind) = arena.save_hole(range) {
-        return super::super::guest::rewrote_version(arena, sub, range, kind);
-    }
-    // This query only takes bytes already resident at this occurrence. It does
-    // not fetch an absent page or change the canonical host's hole ledger.
-    Some(u32::from_le_bytes([
-        arena.what_if_byte(base)?, arena.what_if_byte(base + 1)?,
-        arena.what_if_byte(base + 2)?, arena.what_if_byte(base + 3)?,
-    ]))
+#[derive(Clone, Copy, Default)]
+struct ArgumentWord {
+    exact: Option<u32>,
+    // Run-all may consume the saved bytes in place of a refused writer's output.
+    // Do not substitute these for device-written bytes or an unexecuted CPU page version.
+    tainted: Option<u32>,
 }
 
-fn visit_indirect_record(visit: &mut DrawVisit<'_>, part: u8, indexed: bool, slot: Option<u32>, limit: u32, raw: [Option<u32>; 5]) {
+fn read_argument_word(cx: &Ctx<'_>, sub: Option<u32>, base: u64) -> ArgumentWord {
+    let unavailable = ArgumentWord::default();
+    if base & 3 != 0 || base.checked_add(4).is_none() { return unavailable; }
+    let range = GuestRange { base, len: 4 };
+    let arena = cx.io.arena;
+    if arena.gpu_written(range) || cx.images.guest_sync_owed(arena, range) {
+        return unavailable;
+    }
+    let word = match arena.save_hole(range) {
+        Some(kind) => super::super::guest::rewrote_version(arena, sub, range, kind),
+        None => arena.what_if_word(base),
+    };
+    if cx.unrun.covers(range) {
+        ArgumentWord { exact: None, tainted: word }
+    } else {
+        ArgumentWord { exact: word, tainted: None }
+    }
+}
+
+/// Visit each ordinal overlapping candidate guest bytes once. Gaps share a
+/// symbolic interval and cost one visit, even for a u32::MAX packet count.
+pub(super) fn walk_argument_array(
+    arena: &dyn super::super::issue::seam::Arena,
+    base: u64,
+    stride: u64,
+    record: u64,
+    count: u32,
+    mut visit: impl FnMut(u32, u32, Option<u64>),
+) {
+    let byte_end = base.saturating_add(u64::from(count - 1) * stride + record);
+    // A record can straddle a gap. Use byte spans to find candidate ordinals,
+    // then read each candidate's individual words on their own merits.
+    let mut next = 0;
+    let mut cursor = base;
+    while next < count {
+        let Some((lo, hi)) = arena.what_if_next_span(cursor, byte_end) else { break };
+        let first = ((lo - base).saturating_sub(record - 1)).div_ceil(stride).max(u64::from(next));
+        let end = (hi - base).div_ceil(stride).min(u64::from(count));
+        if first < end {
+            let first = first as u32;
+            let end = end as u32;
+            if next < first {
+                visit(next, first, None);
+            }
+            for i in first..end {
+                visit(i, i + 1, base.checked_add(u64::from(i) * stride));
+            }
+            next = end;
+        }
+        cursor = hi;
+    }
+    if next < count {
+        visit(next, count, None);
+    }
+}
+
+fn visit_indirect_record(visit: &mut DrawVisit<'_>, indexed: bool, slot: Option<u32>, limit: u32, raw: [ArgumentWord; 5]) {
+    use rdna::kernels::{draw_arg_index_end, draw_arg_instance, draw_arg_vertex};
     let first = raw[2];
     let vertex = if indexed { raw[3] } else { first };
     let instance = if indexed { raw[4] } else { raw[3] };
-    visit.check(INDIRECT_RECORD_VERTEX, part, wifdraw::mask(vertex, u32::MAX, 0), vertex.map(u64::from));
-    let instance_zero = |visit: &mut DrawVisit<'_>| visit.check(INDIRECT_RECORD_INSTANCE, part, wifdraw::mask(instance, u32::MAX, 0), instance.map(u64::from));
+    visit_argument_zero(visit, INDIRECT_RECORD_VERTEX, vertex, draw_arg_vertex);
+    let instance_zero = |visit: &mut DrawVisit<'_>| {
+        visit_argument_zero(visit, INDIRECT_RECORD_INSTANCE, instance, |word| draw_arg_instance(true, word));
+    };
     match slot {
         Some(0) => instance_zero(visit),
-        Some(loc) if indirect_start_loc(loc) => visit.check(INDIRECT_RECORD_INSTANCE, part, Outcome::NotApplicable("packet_names_start_instance_slot"), None),
-        Some(_) => visit.check(INDIRECT_RECORD_INSTANCE, part, Outcome::NotApplicable("invalid_packet_start_instance_slot"), None),
+        Some(loc) if indirect_start_loc(loc) => visit.check(INDIRECT_RECORD_INSTANCE, 0, Outcome::NotApplicable("packet_names_start_instance_slot"), None),
+        Some(_) => visit.check(INDIRECT_RECORD_INSTANCE, 0, Outcome::NotApplicable("invalid_packet_start_instance_slot"), None),
         None => visit.guarded("start_instance_location=0", instance_zero),
     }
     if indexed {
-        let (outcome, value) = match first.zip(raw[0]) {
-            Some((first, count)) => (Outcome::Exact(count == 0 || u64::from(first) + u64::from(count) <= u64::from(limit)), Some(u64::from(first) << 32 | u64::from(count))),
-            None => (Outcome::DrawDomain(Domain::IndirectIndexEnd { limit, first, count: raw[0] }), None),
-        };
-        visit.check(INDIRECT_RECORD_INDEX, part, outcome, value);
+        let count = raw[0];
+        let pack = |first, count| (u64::from(first) << 32) | u64::from(count);
+        if let Some((first, count)) = first.exact.zip(count.exact) {
+            visit.argument_check(INDIRECT_RECORD_INDEX, pack(first, count), draw_arg_index_end(first, count, limit), false);
+        } else {
+            visit.check(INDIRECT_RECORD_INDEX, 0, Outcome::DrawDomain(Domain::IndirectIndexEnd { limit, first: first.exact, count: count.exact }), None);
+            if let Some((first, count)) = first.exact.or(first.tainted).zip(count.exact.or(count.tainted)) {
+                visit.argument_check(INDIRECT_RECORD_INDEX, pack(first, count), draw_arg_index_end(first, count, limit), true);
+            }
+        }
     } else {
-        visit.check(INDIRECT_RECORD_INDEX, part, Outcome::NotApplicable("nonindexed_record"), None);
+        visit.check(INDIRECT_RECORD_INDEX, 0, Outcome::NotApplicable("nonindexed_record"), None);
+    }
+}
+
+fn visit_argument_zero(visit: &mut DrawVisit<'_>, rule: DrawRule, word: ArgumentWord, predicate: impl Fn(u32) -> rdna::kernels::DrawArgWitness) {
+    if let Some(word) = word.exact {
+        visit.argument_check(rule, u64::from(word), predicate(word), false);
+    } else {
+        visit.check(rule, 0, wifdraw::mask(None, u32::MAX, 0), None);
+        if let Some(word) = word.tainted {
+            visit.argument_check(rule, u64::from(word), predicate(word), true);
+        }
     }
 }
 

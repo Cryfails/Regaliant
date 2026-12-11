@@ -42,6 +42,8 @@ mod samplercap;
 pub mod sparse;
 pub mod stagingretire;
 mod target_spec;
+#[cfg(test)]
+pub(in crate::gpu::native_frame) use target_spec::what_if_target_extent_witnesses;
 mod tsharp;
 
 use create::{createinfo, memplace};

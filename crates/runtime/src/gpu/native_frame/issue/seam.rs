@@ -270,6 +270,15 @@ pub trait Arena {
     fn what_if_byte(&self, _addr: u64) -> Option<u8> {
         None
     }
+    /// Replay-only view of an aligned argument word. Missing bytes never enter the hole ledger.
+    fn what_if_word(&self, _addr: u64) -> Option<u32> {
+        None
+    }
+    /// Next span of candidate bytes for WhatIf, clipped to the requested half-open interval.
+    /// Spans may include bytes whose version or contents are unproven.
+    fn what_if_next_span(&self, _start: u64, _end: u64) -> Option<(u64, u64)> {
+        None
+    }
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
     /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
     /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is

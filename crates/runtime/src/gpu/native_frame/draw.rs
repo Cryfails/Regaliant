@@ -4348,7 +4348,8 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             survey::what_if_resolve_views(&src, &dst, visit);
         }
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
-            visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::Unresolved("bound_resolve_views_absent"), None);
+            survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), Some("resolve_views_bound"), visit);
+            survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = (src?, dst?);
         if src.image == dst.image {
@@ -4367,7 +4368,8 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 visit.result(survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
             }
             if plan.is_err() {
-                visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::Unresolved("resolve_load_plan_refused"), None);
+                survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), Some("resolve_source_load_plan_legal"), visit);
+                survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
             }
         }
         let plan = plan?;
@@ -4377,13 +4379,20 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         ]);
         let used = cx.io.rec.failed().map_or(Ok(()), Err);
         if OBSERVE && let Some(visit) = &mut shadow {
+            survey::what_if_resolve_render_area(&pair, self.dev.max_framebuffer(), None, visit);
             visit.result(survey::RESOLVE_RECORDING, 0, &used, None);
+            if used.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 1, "resolve_image_use_succeeds");
+            }
         }
         used?;
         let cb = cx.io.rec.cmd();
         let recorded = cx.io.rec.failed().or_else(|| (cb == vk::CommandBuffer::null()).then_some(refusal::DRAW_NO_COMMAND_BUFFER)).map_or(Ok(()), Err);
         if OBSERVE && let Some(visit) = &mut shadow {
             visit.result(survey::RESOLVE_RECORDING, 1, &recorded, None);
+            if recorded.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 2, "resolve_has_recording_command_buffer");
+            }
         }
         recorded?;
         let clears = clear.as_slice();
@@ -6794,7 +6803,7 @@ pub(in crate::gpu::native_frame) mod vgt;
 mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
-mod tests;
+pub(in crate::gpu::native_frame) mod tests;
 
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {

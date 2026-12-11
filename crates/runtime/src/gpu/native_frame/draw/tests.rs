@@ -324,6 +324,16 @@ impl seam::Arena for Spy {
     fn what_if_byte(&self, addr: u64) -> Option<u8> {
         self.inner.bytes.get(usize::try_from(addr.checked_sub(self.inner.base)?).ok()?).copied()
     }
+    fn what_if_word(&self, addr: u64) -> Option<u32> {
+        let offset = usize::try_from(addr.checked_sub(self.inner.base)?).ok()?;
+        let bytes = self.inner.bytes.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+    fn what_if_next_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let lo = self.inner.base.max(start);
+        let hi = (self.inner.base + self.inner.bytes.len() as u64).min(end);
+        (lo < hi).then_some((lo, hi))
+    }
     fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         self.inner.read(r, out)
@@ -3561,22 +3571,30 @@ fn what_if_inert_code_and_refused_writer_visits_follow_real_stage_results() {
 
 #[test]
 fn what_if_indirect_rare_late_record_and_fabricated_device_limits() {
-    use allwhy::what_if::{Outcome, wifdraw::test_checks};
+    what_if_indirect_witnesses(&mut |_| {});
+}
+
+pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mut dyn FnMut(&allwhy::what_if::Scope)) {
+    use allwhy::what_if::{Outcome, wifdraw::{test_checks, test_records}};
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let mut bytes = vec![0; 0x4000];
     let record = [4096u32, 1, 0, 0, 0];
-    for i in 0..32 {
+    const COUNT: u32 = 300;
+    const LATE: u32 = 275;
+    for i in 0..COUNT as usize {
         for (j, value) in record.into_iter().enumerate() {
             let offset = i * 20 + j * 4;
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
-    let late = 31 * 20;
+    let late = LATE as usize * 20;
     bytes[late + 8..late + 12].copy_from_slice(&1u32.to_le_bytes());
-    let payload = [0, 0, 0, 1 << 30, 32, 0x102000, 0, 20, 0];
-    bytes[0x2000..0x2004].copy_from_slice(&32u32.to_le_bytes());
-    for (limit, offered) in [(32, true), (31, false)] {
+    bytes[late + 12..late + 16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    bytes[late + 16..late + 20].copy_from_slice(&0x74d0_2e37u32.to_le_bytes());
+    let payload = [0, 0, 0, 1 << 30, COUNT, 0x102000, 0, 20, 0];
+    bytes[0x2000..0x2004].copy_from_slice(&COUNT.to_le_bytes());
+    for (limit, offered) in [(COUNT, true), (COUNT - 1, false)] {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.index_base = r.arena.inner.base + 0x1000;
@@ -3587,14 +3605,41 @@ fn what_if_indirect_rare_late_record_and_fabricated_device_limits() {
         r.indirect.set((limit, offered));
         r.count_feature.set(offered);
         let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_INDIRECT_MULTI, &payload);
-        assert_eq!(test_checks(&scope, at, "draw.indirect.max_draw_count"), [(0, Outcome::Exact(offered), Some(32))]);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.max_draw_count"), [(0, Outcome::Exact(offered), Some(u64::from(COUNT)))]);
         assert_eq!(test_checks(&scope, at, "draw.indirect.count_feature"), [(0, Outcome::Exact(offered), None)]);
         assert_eq!(test_checks(&scope, at, "draw.indirect.first_instance_offer"), [(0, Outcome::Exact(offered), None)]);
-        let checks = test_checks(&scope, at, "draw.indirect.record_index_end");
-        assert_eq!(checks.len(), 32);
-        assert!(checks[..31].iter().all(|&(_, outcome, value)| outcome == Outcome::Exact(true) && value == Some(4096)));
-        assert_eq!(checks[31], (31, Outcome::Exact(false), Some((1 << 32) | 4096)));
+        let checks = test_records(&scope, at, "draw.indirect.record_index_end");
+        assert_eq!(checks.len(), COUNT as usize);
+        for (ordinal, (first, end, outcome, value)) in checks.into_iter().enumerate() {
+            let i = ordinal as u32;
+            assert_eq!((first, end), (i, Some(i + 1)));
+            assert_eq!(outcome, Outcome::Exact(i != LATE));
+            assert_eq!(value, Some(if i == LATE { (1 << 32) | 4096 } else { 4096 }));
+        }
+        for (id, failed) in [("draw.indirect.record_vertex_word", 0x8000_0000), ("draw.indirect.record_instance_word", 0x74d0_2e37)] {
+            let values = test_records(&scope, at, id);
+            assert_eq!(values.len(), COUNT as usize);
+            assert_eq!(values[LATE as usize], (LATE, Some(LATE + 1), Outcome::Exact(false), Some(failed)));
+            assert_eq!(values[LATE as usize + 1], (LATE + 1, Some(LATE + 2), Outcome::Exact(true), Some(0)));
+        }
+        record_scope(&scope);
     }
+}
+
+#[test]
+fn what_if_argument_array_skips_absent_ordinal_spans_and_keeps_later_records() {
+    let r = rig();
+    let base = r.arena.inner.base - 100;
+    let mut calls = Vec::new();
+    survey::walk_argument_array(&r.arena, base, 20, 20, u32::MAX, |first, end, address| {
+        calls.push((first, end, address));
+    });
+    let bytes = r.arena.inner.bytes.len() as u32;
+    let first_after = 5 + bytes.div_ceil(20);
+    assert_eq!(calls[0], (0, 5, None));
+    assert_eq!(calls[1], (5, 6, Some(r.arena.inner.base)));
+    assert_eq!(calls.last(), Some(&(first_after, u32::MAX, None)));
+    assert_eq!(calls.len(), bytes.div_ceil(20) as usize + 2);
 }
 
 #[test]
@@ -4110,6 +4155,12 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
         assert_eq!(recording[0], (0, Outcome::Exact(true), None));
         assert_eq!(recording[1], (1, Outcome::Exact(cb != 0), None));
         assert_eq!(recording.len(), if cb == 0 { 2 } else { 3 });
+        let unreached = test_checks(&scope, at, "draw.resolve.unreached_environment");
+        if cb == 0 {
+            assert_eq!(unreached, [(2, Outcome::Unresolved("resolve_begin_pass_result_absent"), None)]);
+        } else {
+            assert!(unreached.is_empty());
+        }
         assert_eq!(diagnostic.take(), real.take());
     }
     for covered in [0, width - 1, width] {

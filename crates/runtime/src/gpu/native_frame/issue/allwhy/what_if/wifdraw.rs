@@ -2,7 +2,9 @@
 //! These visits carry scoped evidence and never grant a native proof.
 
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
-use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
+use crate::gpu::native_frame::{issue::seam::{BookRef, UnrunBook}, regs::regvalid::RegisterDelivery};
+use rdna::kernels::{DrawArgField, DrawArgWitness};
+use crate::gpu::native_frame::draw::vgt::VgtFieldCheck;
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
@@ -77,6 +79,8 @@ pub(crate) enum Domain {
     ZeroOrRange { first: u32, last: u32 },
     /// Byte stride is at least one record and is a multiple of four.
     Stride { min: u32 },
+    /// Every possible execution-time count word selects a prefix.
+    IndirectSelection { max: Option<u32> },
     /// For every unknown value of the two correlated endpoints from the same view word.
     OrderedEndpoints { max: u32 },
     /// The same known max applies to the sum of two independent u32 operands.
@@ -88,6 +92,11 @@ pub(crate) enum Domain {
     /// CB/DB base is a 40-bit encoded address in 256-byte units.
     PlaneBase { lo: Option<u32>, hi: Option<u8>, low_mask: u32 },
     EnumSubset { feasible: u64, pass: u64 },
+    /// A u32 image-table byte offset divided by the 32-byte descriptor size.
+    TableIndex { entries: u32 },
+    ResolveImages,
+    /// An unknown nonempty write may be anywhere the guest memory map permits.
+    WriterOverlap { read: Option<(u64, u64)> },
 }
 
 impl Domain {
@@ -95,6 +104,12 @@ impl Domain {
         let (result, relation) = match self {
             Self::ZeroOrRange { first, last } => ("DEPENDS", format!("domain=u32 pass=(word==0)||(word in {first}..={last}) fail=(word!=0)&&(word outside {first}..={last})")),
             Self::Stride { min } => ("DEPENDS", format!("domain=u32 pass=(word>={min})&&(word%4==0) fail=(word<{min})||(word%4!=0)")),
+            Self::IndirectSelection { max } => {
+                let limit = max.unwrap_or(u32::MAX);
+                (if limit == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" },
+                    format!("domain=count_word:u32 selected=min(count_word,{}) pass=selected>0 fail=selected==0",
+                        max.map_or_else(|| "declared_count:u32".to_owned(), |max| max.to_string())))
+            }
             Self::OrderedEndpoints { max } => ("DEPENDS", format!("domain=first,last:0..={max} pass=last>=first fail=last<first")),
             Self::IndexEnd { max, offset, count } => {
                 let field = |word: Option<u32>| word.map_or_else(|| "u32".to_owned(), |word| word.to_string());
@@ -112,6 +127,20 @@ impl Domain {
                 let hi = hi.map_or_else(|| "u8".to_owned(), |n| n.to_string());
                 (if self.fails_for_all() { "FAILS-FOR-ALL" } else if self.passes_for_all() { "PASSES-FOR-ALL" } else { "DEPENDS" },
                     format!("domain=encoded_low:{lo},encoded_high:{hi} pass=((lo|hi)!=0)&&((lo&{low_mask:#x})==0) fail=((lo|hi)==0)||((lo&{low_mask:#x})!=0)"))
+            }
+            Self::TableIndex { entries } => {
+                let max = u32::MAX >> 5;
+                let outcome = if entries == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
+                (outcome, format!("domain=table_slot:0..={max} pass=slot<{entries} fail=slot>={entries}"))
+            }
+            Self::ResolveImages => ("DEPENDS", "domain=native_image_identity pass=distinct fail=same_image".to_owned()),
+            Self::WriterOverlap { read } => {
+                let (lo, hi) = (crate::mem::GUEST_BASE, crate::mem::GUEST_END);
+                let outcome = if self.passes_for_all() { "PASSES-FOR-ALL" } else if self.fails_for_all() { "FAILS-FOR-ALL" } else { "DEPENDS" };
+                match read {
+                    Some((start, end)) => (outcome, format!("domain={lo:#x}<=first<last<={hi:#x} read={start:#x}..{end:#x} pass=(last<={start:#x})||(first>={end:#x}) fail=(last>{start:#x})&&(first<{end:#x})")),
+                    None => (outcome, format!("domain={lo:#x}<=first<last<={hi:#x} pass=destination_disjoint_from_dependent_read fail=destination_overlaps_dependent_read")),
+                }
             }
             Self::EnumSubset { feasible, pass } => {
                 let fail = feasible & !pass;
@@ -131,7 +160,8 @@ impl Domain {
                 if count != 0 && u64::from(first.unwrap_or(0)) + u64::from(count) > u64::from(limit))
             || matches!(self, Self::PlaneBase { lo: Some(lo), low_mask, .. } if lo & low_mask != 0)
             || matches!(self, Self::PlaneBase { lo: Some(0), hi: Some(0), .. })
-            || matches!(self, Self::EnumSubset { pass: 0, .. })
+            || matches!(self, Self::TableIndex { entries: 0 } | Self::IndirectSelection { max: Some(0) } | Self::EnumSubset { pass: 0, .. })
+            || matches!(self, Self::WriterOverlap { read: Some((start, end)) } if start <= crate::mem::GUEST_BASE && end >= crate::mem::GUEST_END)
     }
 
     fn passes_for_all(self) -> bool {
@@ -142,12 +172,82 @@ impl Domain {
             || matches!(self, Self::PlaneBase { lo, hi, low_mask }
                 if lo.map_or(low_mask == 0, |lo| lo & low_mask == 0) && (lo.unwrap_or(0) != 0 || hi.unwrap_or(0) != 0))
             || matches!(self, Self::EnumSubset { feasible, pass } if feasible == pass)
+            || matches!(self, Self::WriterOverlap { read: Some((start, end)) }
+                if start >= end || end <= crate::mem::GUEST_BASE || start >= crate::mem::GUEST_END)
     }
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         if self.passes_for_all() { None } else if self.fails_for_all() { Some(if conditional { 2 } else { 1 }) } else { Some(4) }
     }
 }
+
+/// Ordinals are packet-relative. A gap shares one set of predicates for every ordinal in
+/// the gap. A missing packet count has the full u32 domain and an applicability guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RecordSet {
+    first: u32,
+    end: Option<u32>,
+}
+
+impl RecordSet {
+    pub(super) fn write_to(self, out: &mut String) {
+        use std::fmt::Write;
+        match self.end {
+            Some(end) if end - self.first == 1 => { let _ = write!(out, " record={}", self.first); }
+            Some(end) => { let _ = write!(out, " records={}..{end}", self.first); }
+            None => { let _ = write!(out, " records={}..declared_count", self.first); }
+        }
+    }
+}
+
+/// Only a typed result from a production predicate can carry this marker.
+mod native {
+    use super::{DrawArgField, DrawArgWitness, DrawRule, RegisterDelivery, Rule, VgtFieldCheck};
+    use crate::gpu::offer::ImageExtentCheck;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in super::super) struct NativePredicate {
+        rule: &'static str,
+        passed: bool,
+    }
+
+    impl NativePredicate {
+        pub(super) fn register(check: RegisterDelivery) -> Self {
+            Self { rule: check.id(), passed: check.passed() }
+        }
+
+        pub(super) fn argument(check: DrawArgWitness) -> Self {
+            let rule = match check.field() {
+                DrawArgField::Vertex => "draw.indirect.record_vertex_word",
+                DrawArgField::Instance => "draw.indirect.record_instance_word",
+                DrawArgField::IndexEnd => "draw.indirect.record_index_end",
+            };
+            Self { rule, passed: check.passed() }
+        }
+
+        pub(super) fn vgt(check: VgtFieldCheck) -> Self {
+            let rule = match check.rule() {
+                Rule::DrawVgtState => "draw.vgt.field",
+                Rule::DrawInitiator => "draw.initiator.field",
+                _ => unreachable!("not a VGT field rule"),
+            };
+            Self { rule, passed: check.passed() }
+        }
+
+        pub(super) fn target_extent(check: ImageExtentCheck) -> Self {
+            Self { rule: "draw.target.creation_extent_offer", passed: check.passed() }
+        }
+
+        pub(super) fn id(self) -> &'static str { self.rule }
+        pub(super) fn passed(self) -> bool { self.passed }
+
+        pub(super) fn agrees(self, rule: DrawRule) -> bool {
+            self.rule == rule.id
+        }
+    }
+}
+
+pub(super) use native::NativePredicate;
 
 pub(crate) struct Visit<'a> {
     pub(crate) at: At,
@@ -160,6 +260,15 @@ pub(crate) struct CarryCheck {
     /// Active is 0. Parked entries are numbered by their slot at this base.
     pub(crate) incarnation: usize,
     pub(crate) verdict: Result<(), &'static str>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<u32>, Outcome, Option<u64>)> {
+    scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
+        let Rule::DrawCoverage(rule) = check.rule else { return None };
+        let records = check.records?;
+        (scope.draw_rules.get(rule).id == id).then_some((records.first, records.end, check.outcome, check.value))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -189,8 +298,80 @@ impl Visit<'_> {
         self.named(rule, part, Outcome::Exact(result.is_ok()), value, result.as_ref().err().copied().unwrap_or(rule.reason));
     }
 
+    pub(crate) fn register_delivery(&mut self, check: RegisterDelivery, part: u8, value: Option<u64>, reason: &'static str) {
+        let native = NativePredicate::register(check);
+        let rule = DrawRule::new(native.id(), native.id(), REGISTERS);
+        self.marked(rule, part, value, reason, native, None);
+    }
+
+    pub(crate) fn vgt_field(&mut self, check: VgtFieldCheck, operand: u64) {
+        let native = NativePredicate::vgt(check);
+        self.record_marked(check.rule(), check.part(), Some(operand), check.reason(), native, None);
+    }
+
+    pub(crate) fn target_extent(&mut self, rule: DrawRule, part: u8, value: Option<u64>, check: crate::gpu::offer::ImageExtentCheck) {
+        self.marked(rule, part, value, rule.reason, NativePredicate::target_extent(check), None);
+    }
+
+    pub(crate) fn argument_check(&mut self, rule: DrawRule, value: u64, check: DrawArgWitness, tainted: bool) {
+        let native = NativePredicate::argument(check);
+        let stand_in = tainted.then_some("saved_argument_word_before_refused_writer");
+        self.marked(rule, 0, Some(value), rule.reason, native, stand_in);
+    }
+
+    fn marked(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: &'static str, native: NativePredicate, stand_in: Option<&'static str>) {
+        assert!(native.agrees(rule));
+        let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+        self.record_marked(rule, part, value, reason, native, stand_in);
+    }
+
+    fn record_marked(&mut self, rule: Rule, part: u8, value: Option<u64>, reason: &'static str, native: NativePredicate, stand_in: Option<&'static str>) {
+        let outcome = match stand_in {
+            Some(evidence) => Outcome::DrawTainted { pass: native.passed(), evidence },
+            None => Outcome::Exact(native.passed()),
+        };
+        self.scope.checks.entry(self.at).or_default().push(Check {
+            rule, part, records: None, native: Some(native), outcome, value, reason: Some(reason),
+            guard: Default::default(), blockers: Vec::new(),
+        });
+    }
+
     pub(crate) fn guarded(&mut self, guard: &'static str, visit: impl FnOnce(&mut Visit<'_>)) {
         self.scope.guarded(self.at, guard, |scope| visit(&mut Visit { at: self.at, scope }));
+    }
+
+    pub(crate) fn with_tainted_inputs(&mut self, evidence: &'static str, evaluate: impl FnOnce(&mut Visit<'_>)) {
+        let start = self.scope.checks.get(&self.at).map_or(0, Vec::len);
+        evaluate(self);
+        if let Some(checks) = self.scope.checks.get_mut(&self.at) {
+            for check in &mut checks[start..] {
+                if let Outcome::Exact(pass) = check.outcome {
+                    check.outcome = Outcome::DrawTainted { pass, evidence };
+                }
+            }
+        }
+    }
+
+    pub(crate) fn assuming(&mut self, proof: &'static str, evaluate: impl FnOnce(&mut Visit<'_>)) {
+        let start = self.scope.checks.get(&self.at).map_or(0, Vec::len);
+        self.guarded(proof, evaluate);
+        if let Some(checks) = self.scope.checks.get_mut(&self.at) {
+            for check in &mut checks[start..] {
+                if let Outcome::Exact(pass) = check.outcome {
+                    check.outcome = Outcome::Assumed { pass, proof };
+                }
+            }
+        }
+    }
+
+    pub(crate) fn indirect_records(&mut self, first: u32, end: Option<u32>, evaluate: impl FnOnce(&mut Visit<'_>)) {
+        let start = self.scope.checks.get(&self.at).map_or(0, Vec::len);
+        evaluate(self);
+        if let Some(checks) = self.scope.checks.get_mut(&self.at) {
+            for check in &mut checks[start..] {
+                check.records = Some(RecordSet { first, end });
+            }
+        }
     }
 
     pub(crate) fn writer(&mut self, rule: DrawRule, part: u8, range: GuestRange, book: BookRef<'_>, reason: &'static str, epoch: u64) {
@@ -217,14 +398,25 @@ impl Visit<'_> {
             }
         }
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
-        self.scope.checks.entry(self.at).or_default().push(Check {
-            rule, part, outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
+        let checks = self.scope.checks.entry(self.at).or_default();
+        if book.unknown > 0 && !book.covers_known(range) {
+            let read = (range.base, range.base.saturating_add(range.len));
+            checks.push(Check {
+                rule, part, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }),
+                value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers: blockers.clone(),
+            });
+        }
+        checks.push(Check {
+            rule, part, records: None, native: None, outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
         });
     }
 }
 
-/// Record only the writes attributed by the canonical refusal path. No writer
-/// result is available when that path can only raise an unknown extent.
+const UNKNOWN_DESTINATION: DrawRule = DrawRule::new(
+    "draw.refused_writer_unbounded_destination", "-", "guest memory map; command-ordered native Unrun range and image ledger",
+);
+
+/// Keep declared ranges and bound any unknown remainder by the guest memory map.
 #[derive(Clone, Copy)]
 pub(crate) struct WriterMark {
     log: usize,
@@ -250,15 +442,23 @@ impl WriterMark {
                 epoch,
             });
         }
-        let outcome = if book.unknown > self.unknown {
-            Outcome::Unresolved("refused_writer_destination_or_extent_missing")
-        } else {
-            Outcome::Exact(true)
-        };
+        let unknown = book.unknown > self.unknown;
+        let count = blockers.len() as u64;
         visit.scope.checks.entry(visit.at).or_default().push(Check {
-            rule, part: 0, outcome, value: Some(blockers.len() as u64),
+            rule, part: 0, records: None, native: None, outcome: Outcome::Exact(!unknown), value: Some(count),
             reason: Some(cause), guard: Default::default(), blockers,
         });
+        if unknown {
+            let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(UNKNOWN_DESTINATION));
+            visit.scope.checks.entry(visit.at).or_default().push(Check {
+                rule, part: 0, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: None }),
+                value: None, reason: Some(cause), guard: Default::default(), blockers: vec![Blocker {
+                    source: "refused_writer_destination_envelope",
+                    writer: (book.cmd != Unrun::NO_CMD).then_some(book.cmd),
+                    base: crate::mem::GUEST_BASE, len: crate::mem::GUEST_END - crate::mem::GUEST_BASE, epoch,
+                }],
+            });
+        }
     }
 }
 
@@ -286,6 +486,87 @@ mod tests {
     use crate::gpu::native_frame::{images, regs::{Regs, Space}};
 
     const CATALOGUE: &str = include_str!("../catalogue/wifdraw.tsv");
+
+    #[derive(Default)]
+    struct Witnesses(std::collections::BTreeMap<(&'static str, u8), u8>);
+
+    impl Witnesses {
+        fn observe(&mut self, scope: &Scope) {
+            for check in scope.checks.values().flatten() {
+                let Some(native) = check.native else { continue };
+                let (id, _, _) = check.rule.metadata(&scope.draw_rules);
+                let pass = match check.outcome {
+                    Outcome::Exact(pass) => pass,
+                    _ => continue, // only concrete inputs establish both sides of a rule
+                };
+                assert_eq!((id, pass), (native.id(), native.passed()));
+                *self.0.entry((id, check.part)).or_default() |= if pass { 1 } else { 2 };
+            }
+        }
+
+        fn missing(&self, catalogue: &str) -> Vec<String> {
+            let mut errors = Vec::new();
+            for (i, line) in catalogue.lines().enumerate().skip(1) {
+                let row = i + 1;
+                let cols: Vec<_> = line.split('\t').collect();
+                let [owner, id, rationale, modes, authority, part, status] = cols.as_slice() else {
+                    errors.push(format!("{row}: invalid catalogue row"));
+                    continue;
+                };
+                match *status {
+                    "census only" => continue,
+                    "residual" if !id.is_empty() && !rationale.is_empty() && !authority.is_empty() => continue,
+                    "visit" => {
+                        if modes.is_empty() || modes.split('/').any(|mode| !matches!(mode, "E" | "P" | "T" | "V" | "G")) {
+                            errors.push(format!("{row}: {id} [{part}] missing evaluation mode"));
+                        }
+                    }
+                    _ => {
+                        errors.push(format!("{row}: {id} [{part}] missing named disposition or residual reason"));
+                        continue;
+                    }
+                }
+                let numeric_part = part.parse::<u8>().ok();
+                let pass = self.0.iter().filter(|((found, p), _)| *found == *id && numeric_part.is_none_or(|want| want == *p))
+                    .fold(0, |bits, (_, supported)| bits | supported);
+                if pass != 3 {
+                    let needs = ["pass and fail", "fail", "pass"][pass as usize];
+                    errors.push(format!("{row}: {owner} {id} [{part}] missing native {needs} witness"));
+                }
+            }
+            errors
+        }
+    }
+
+    #[test]
+    fn draw_catalogue_requires_native_pass_and_fail_witnesses() {
+        use crate::gpu::native_frame::{draw, regs::regvalid};
+        let mut witnesses = Witnesses::default();
+        let mut collect = |scope: &Scope| witnesses.observe(scope);
+        regvalid::what_if_register_witnesses(&mut collect);
+        draw::vgt::what_if_vgt_witnesses(&mut collect);
+        draw::tests::what_if_indirect_witnesses(&mut collect);
+        images::what_if_target_extent_witnesses(&mut collect);
+        let missing = witnesses.missing(CATALOGUE);
+        assert!(missing.is_empty(), "{} catalogue witness gaps:\n{}", missing.len(), missing.join("\n"));
+    }
+
+    #[test]
+    fn draw_witness_audit_rejects_scripted_outcomes_and_observed_mode() {
+        let mut scope = Scope::default();
+        let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+        let rule = DrawRule::new("draw.indirect.record_vertex_word", "-", PACKET);
+        let mut visit = Visit { at, scope: &mut scope };
+        visit.check(rule, 0, Outcome::Exact(true), Some(0));
+        visit.check(rule, 0, Outcome::Exact(false), Some(1));
+        let mut witnesses = Witnesses::default();
+        witnesses.observe(&scope);
+        let row = "header\nfixture\tdraw.indirect.record_vertex_word\tindexed\tobserved\tAMD PAL\t0\tvisit";
+        let errors = witnesses.missing(row);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].contains("missing evaluation mode"));
+        assert!(errors[1].contains("missing native pass and fail witness"));
+    }
 
     #[test]
     fn target_type_partition_matches_real_views_including_the_interior_encoding() {
@@ -359,14 +640,20 @@ mod tests {
             book.note_image(GuestRange { base: 0x1004, len: 8 });
             if epoch == 8 { book.raise("destination_not_known"); }
             mark.visit(&mut visit, rule, &book, epoch, "fixture_refusal");
-            let [check] = &scope.checks[&at][..] else { panic!("expected one refused writer set") };
+            let checks = &scope.checks[&at];
+            let check = &checks[0];
+            assert_eq!(checks.len(), if epoch == 7 { 1 } else { 2 });
             assert_eq!(check.value, Some(1));
             assert_eq!(check.blockers, [Blocker {
                 source: "refused_image_writer", writer: Some(11), base: 0x1004, len: 8, epoch,
             }]);
-            assert_eq!(check.outcome, if epoch == 7 { Outcome::Exact(true) } else {
-                Outcome::Unresolved("refused_writer_destination_or_extent_missing")
-            });
+            assert_eq!(check.outcome, Outcome::Exact(epoch == 7));
+            if epoch == 8 {
+                let bound = &checks[1];
+                assert_eq!(bound.outcome, Outcome::DrawDomain(Domain::WriterOverlap { read: None }));
+                assert_eq!((bound.blockers[0].base, bound.blockers[0].len, bound.blockers[0].writer),
+                    (crate::mem::GUEST_BASE, crate::mem::GUEST_END - crate::mem::GUEST_BASE, Some(11)));
+            }
         }
     }
 

@@ -339,13 +339,15 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             w.flush_pending();
             w.close_draw();
             if let Some(d) = display {
-                let (rgba, real) = final_copy(&mut w, d)?;
+                let copied = final_copy(&mut w, d);
+                w.cp_readback_fence(copied.as_ref().map(|_| ()).map_err(|_| "cp_display_readback_fence_unobserved"));
+                let (rgba, real) = copied?;
                 picture = Some(rgba);
                 display_written = real;
             }
-            w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
+            w.finish_dispatches();
             // Everything recorded is on the card before the arena goes.
-            w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            w.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             w.holes_after_fence();
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).

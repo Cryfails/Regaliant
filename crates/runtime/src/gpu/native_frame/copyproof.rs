@@ -363,6 +363,12 @@ fn alu(op: Op, a: u32, b: u32) -> u32 {
 
 /// The proof for a decoded program run with `user_sgprs` words of user data.
 pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str> {
+    prove_with(insts, user_sgprs, &mut ProofTrace::<false>(None))
+}
+
+pub(super) fn prove_with<const WHAT_IF: bool>(
+    insts: &[Inst], user_sgprs: u16, proof: &mut ProofTrace<'_, WHAT_IF>,
+) -> Result<CopyShape, &'static str> {
     let mut b = Build::new();
     let mut sgpr = vec![UNK; 128];
     for n in 0..106u16 {
@@ -381,10 +387,10 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
     let mut loaded = false;
     let mut ended = false;
     for i in insts {
-        if ended {
+        if !proof.check_origin::<true>(Check::CopyProgEnd, i.pc, 0, !ended, pw::BRANCH) {
             return Err(pw::BRANCH);
         }
-        let name = i.base_name().ok_or(pw::UNLISTED)?;
+        let name = proof.capture_origin::<true, _>(Check::CopyProgDecode, i.pc, 0, i.base_name().ok_or(pw::UNLISTED))?;
         let form = |why: &'static str| named(why, name);
         if branch_to == Some(i.pc) {
             after = true;
@@ -404,7 +410,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
         // After the guard's branch target only the exec restore and the end may run.
         if after && !matches!((i.enc, name), (Enc::Sopp, "s_endpgm" | "s_nop" | "s_waitcnt") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt")) {
             let restore = matches!((i.enc, name), (Enc::Sop2, "s_or_b32" | "s_or_b64")) && matches!(i.sdst(), 126 | 127) && Some(i.ssrc1()) == saved_exec;
-            if !restore {
+            if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 0, restore, pw::AFTER_GUARD) {
                 return Err(form(pw::AFTER_GUARD));
             }
             continue;
@@ -414,20 +420,20 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
             (Enc::Sopp, "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
             // The lanes the guard turned off skip to the end of the program (RDNA2 ISA: S_CBRANCH_EXECZ branches when EXEC is zero).
             (Enc::Sopp, "s_cbranch_execz") => {
-                let to = i.branch_target().ok_or_else(|| form(pw::BRANCH))?;
-                if guards.is_empty() || branch_to.is_some() || to <= i.pc {
+                let to = proof.capture_origin::<true, _>(Check::CopyProgBranch, i.pc, 1, i.branch_target().ok_or_else(|| form(pw::BRANCH)))?;
+                if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 2, !guards.is_empty() && branch_to.is_none() && to > i.pc, pw::BRANCH) {
                     return Err(form(pw::BRANCH));
                 }
                 branch_to = Some(to);
             }
-            (Enc::Sopp, _) => return Err(form(pw::BRANCH)),
+            (Enc::Sopp, _) => return proof.capture_origin::<true, _>(Check::CopyProgBranch, i.pc, 3, Err(form(pw::BRANCH))),
             (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, _) => {
                 let s0 = raw(i.ssrc0(), &mut b, &sgpr, &vgpr);
                 let s1 = raw(i.ssrc1(), &mut b, &sgpr, &vgpr);
                 let d = i.sdst() as usize;
                 // A scalar op that writes EXEC changes the lanes that run in a way this proof does not follow (the guard's own
                 // `s_and_saveexec` is the one rule for it; the restore after the branch is allowed above).
-                if matches!(d, 126 | 127) && !matches!(name, "s_and_saveexec_b32" | "s_and_saveexec_b64") {
+                if !proof.check_origin::<true>(Check::CopyProgScalar, i.pc, 0, !matches!(d, 126 | 127) || matches!(name, "s_and_saveexec_b32" | "s_and_saveexec_b64"), pw::GUARD) {
                     return Err(form(pw::GUARD));
                 }
                 let set = |sgpr: &mut Vec<Id>, v: Id| {
@@ -449,7 +455,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     (Enc::Sop1, "s_and_saveexec_b32" | "s_and_saveexec_b64") => {
                         // EXEC := EXEC & VCC: the lanes the compare left on.
                         let vcc = sgpr[106];
-                        if i.ssrc0() != rdna::OP_VCC_LO || !matches!(b.nodes[vcc as usize], Nd::Cmp(..)) || !prefix_cmp(&b, vcc) {
+                        if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 0, i.ssrc0() == rdna::OP_VCC_LO && matches!(b.nodes[vcc as usize], Nd::Cmp(..)) && prefix_cmp(&b, vcc), pw::GUARD) {
                             return Err(form(pw::GUARD));
                         }
                         guards.push(vcc);
@@ -521,8 +527,9 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                             sgpr[d] = UNK;
                         }
                     }
-                    _ => return Err(form(pw::UNLISTED)),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgScalar, i.pc, 1, Err(form(pw::UNLISTED))),
                 }
+                proof.check_origin::<true>(Check::CopyProgScalar, i.pc, 1, true, pw::UNLISTED);
             }
             (Enc::Smem, n) if n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword") => {
                 let buffer = n.starts_with("s_buffer");
@@ -532,14 +539,15 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     "x4" => 4,
                     "x8" => 8,
                     "x16" => 16,
-                    _ => return Err(form(pw::CBUF)),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgScalarLoad, i.pc, 0, Err(form(pw::CBUF))),
                 };
+                proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 0, true, pw::CBUF);
                 let at = i.smem_sbase();
-                if i.smem_offset() < 0 || !matches!(i.smem_soffset(), 128 | rdna::OP_NULL) {
+                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 1, i.smem_offset() >= 0 && matches!(i.smem_soffset(), 128 | rdna::OP_NULL), pw::CBUF) {
                     return Err(form(pw::CBUF));
                 }
                 let (base, req) = if buffer {
-                    if !(0..4).all(|k| sgpr[at as usize + k] == b.mk(Nd::User(at + k as u16))) || at + 4 > 106 {
+                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 2, (0..4).all(|k| sgpr[at as usize + k] == b.mk(Nd::User(at + k as u16))) && at + 4 <= 106, pw::CBUF) {
                         return Err(form(pw::CBUF));
                     }
                     let base = b.mk(Nd::VBase(at));
@@ -547,13 +555,13 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     (base, r)
                 } else {
                     let (lo, hi) = (b.mk(Nd::User(at)), b.mk(Nd::User(at + 1)));
-                    if at + 2 > 106 || sgpr[at as usize] != lo || sgpr[at as usize + 1] != hi {
+                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 3, at + 2 <= 106 && sgpr[at as usize] == lo && sgpr[at as usize + 1] == hi, pw::CBUF) {
                         return Err(form(pw::CBUF));
                     }
                     (b.mk(Nd::User64(at)), b.req(Req::None))
                 };
                 let d = i.sdst() as usize;
-                if d + words as usize > 124 {
+                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 4, d + words as usize <= 124, pw::CBUF) {
                     return Err(form(pw::CBUF));
                 }
                 for k in 0..words {
@@ -564,10 +572,10 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                 loaded = true;
             }
             (Enc::Vopc, _) | (Enc::Vop3, "v_cmp_lt_u32" | "v_cmp_le_u32" | "v_cmp_gt_u32" | "v_cmp_ge_u32") if name.starts_with("v_cmp") => {
-                if !plain {
+                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 0, plain, pw::MODIFIERS) {
                     return Err(form(pw::MODIFIERS));
                 }
-                if i.enc == Enc::Vop3 && i.vop3_sdst() != rdna::OP_VCC_LO {
+                if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 1, i.enc != Enc::Vop3 || i.vop3_sdst() == rdna::OP_VCC_LO, pw::GUARD) {
                     return Err(form(pw::GUARD));
                 }
                 let (a, c) = (raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr));
@@ -577,8 +585,9 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     "le_u32" => CmpOp::Le,
                     "gt_u32" => CmpOp::Gt,
                     "ge_u32" => CmpOp::Ge,
-                    _ => return Err(form(pw::GUARD)),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgGuard, i.pc, 2, Err(form(pw::GUARD))),
                 };
+                proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 2, true, pw::GUARD);
                 // `d <= r` of the remainder expansion is a stage of it, not a lane mask.
                 let stage = match (op, b.nodes[a as usize], b.nodes[c as usize]) {
                     (CmpOp::Le, d, Nd::St(Stage::R, e, x, k)) if k < 2 && !exec && b.arith(a) == e && d != Nd::Unknown => Some(b.mk(Nd::St(Stage::Cond, e, x, k))),
@@ -592,7 +601,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     let (a, c) = (b.arith(a), b.arith(c));
                     let m = if a == UNK || c == UNK { UNK } else { b.mk(Nd::Cmp(op, a, c)) };
                     if exec {
-                        if m == UNK || !prefix_cmp(&b, m) {
+                        if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 3, m != UNK && prefix_cmp(&b, m), pw::GUARD) {
                             return Err(form(pw::GUARD));
                         }
                         guards.push(m);
@@ -603,7 +612,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                 }
             }
             (Enc::Vop1 | Enc::Vop2 | Enc::Vop3, _) => {
-                if !plain {
+                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 1, plain, pw::MODIFIERS) {
                     return Err(form(pw::MODIFIERS));
                 }
                 let s = [raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr), if i.enc == Enc::Vop3 { raw(i.src(2), &mut b, &sgpr, &vgpr) } else { UNK }];
@@ -714,8 +723,12 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                         }
                         _ => UNK,
                     },
-                    _ => return Err(form(pw::UNLISTED)),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgVector, i.pc, 0, Err(form(pw::UNLISTED))),
                 };
+                proof.check_origin::<true>(Check::CopyProgVector, i.pc, 0, true, pw::UNLISTED);
+                if WHAT_IF {
+                    proof.selector(Check::CopyProgVector, i.pc, v != UNK, "copy_vector_value_known");
+                }
                 let d = i.vdst() as usize;
                 if name == "v_readfirstlane_b32" {
                     if d < 126 {
@@ -737,15 +750,17 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     "format_xy" => (2, true),
                     "format_xyz" => (3, true),
                     "format_xyzw" => (4, true),
-                    _ => return Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 0, Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM }))),
                 };
+                proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 0, true, pw::LOAD_FORM);
                 let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
+                let address_reason = if store { pw::STORE_ADDR } else { pw::LOAD_ADDR };
                 // No LDS destination, no texture-fail dword, no scalar offset (the range rule then reduces NumRecords by it).
-                if bits1(i.w0, 16) || bits1(i.w1, 23) || !matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 1, !bits1(i.w0, 16) && !bits1(i.w1, 23) && matches!(i.buf_soffset(), 128 | rdna::OP_NULL), why) {
                     return Err(form(why));
                 }
                 let vs = i.buf_srsrc();
-                if vs + 4 > 106 || !(0..4).all(|k| sgpr[vs as usize + k as usize] == b.mk(Nd::User(vs + k))) {
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 2, vs + 4 <= 106 && (0..4).all(|k| sgpr[vs as usize + k as usize] == b.mk(Nd::User(vs + k))), pw::DESC) {
                     return Err(form(pw::DESC));
                 }
                 let (idx_en, off_en) = (i.buf_idxen(), i.buf_offen());
@@ -758,7 +773,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     (false, false) => (UNK, UNK),
                 };
                 let (idx, voff) = (if idx_en { b.arith(idx) } else { UNK }, if off_en { b.arith(voff) } else { UNK });
-                if (idx_en && idx == UNK) || (off_en && voff == UNK) {
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 3, (!idx_en || idx != UNK) && (!off_en || voff != UNK), address_reason) {
                     return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
                 }
                 let inst_off = b.konst(u64::from(i.buf_offset()));
@@ -773,7 +788,7 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                 let base = b.mk(Nd::VBase(vs));
                 let addr = b.mk(Nd::Add64(base, off));
                 let req = Req::Buf { vs, off, inner, dwords, idx: idx_en, typed };
-                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, req, &mut stores, &mut loaded)?;
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, req, &mut stores, &mut loaded, proof)?;
             }
             (Enc::Global, n) if n.starts_with("global_load_dword") || n.starts_with("global_store_dword") => {
                 let store = n.starts_with("global_store");
@@ -782,37 +797,40 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
                     "x2" => 2,
                     "x3" => 3,
                     "x4" => 4,
-                    _ => return Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })),
+                    _ => return proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 4, Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM }))),
                 };
+                proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 4, true, pw::LOAD_FORM);
                 let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
+                let address_reason = if store { pw::STORE_ADDR } else { pw::LOAD_ADDR };
                 // A scalar base (a user pointer) and a 32-bit offset VGPR; an address held in a VGPR pair is not followed.
                 let sa = i.flat_saddr();
-                if sa == 125 || sa + 2 > 106 || !(0..2).all(|k| sgpr[sa as usize + k as usize] == b.mk(Nd::User(sa + k))) {
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 5, sa != 125 && sa + 2 <= 106 && (0..2).all(|k| sgpr[sa as usize + k as usize] == b.mk(Nd::User(sa + k))), why) {
                     return Err(form(why));
                 }
                 let voff = {
                     let v = vgpr[i.flat_addr() as usize];
                     b.arith(v)
                 };
-                if voff == UNK {
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 6, voff != UNK, address_reason) {
                     return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
                 }
                 let base = b.mk(Nd::User64(sa));
                 let imm = i.flat_offset();
                 let imm = if imm < 0 { None } else { Some(imm as u64) };
-                let Some(imm) = imm else { return Err(form(why)) };
+                let imm = proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 7, imm.ok_or_else(|| form(why)))?;
                 let o = b.konst(imm);
                 let a = b.mk(Nd::Add64(base, voff));
                 let addr = b.mk(Nd::Add64(a, o));
-                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, Req::None, &mut stores, &mut loaded)?;
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, Req::None, &mut stores, &mut loaded, proof)?;
             }
-            _ => return Err(form(pw::UNLISTED)),
+            _ => return proof.capture_origin::<true, _>(Check::CopyProgDecode, i.pc, 1, Err(form(pw::UNLISTED))),
         }
+        proof.check_origin::<true>(Check::CopyProgDecode, i.pc, 1, true, pw::UNLISTED);
     }
-    if !ended {
+    if !proof.check_origin::<true>(Check::CopyProgEnd, u32::MAX, 1, ended, pw::BRANCH) {
         return Err(pw::BRANCH);
     }
-    if stores.is_empty() {
+    if !proof.check_origin::<true>(Check::CopyProgStores, u32::MAX, 0, !stores.is_empty(), pw::NO_STORE) {
         return Err(pw::NO_STORE);
     }
     Ok(CopyShape { nodes: b.nodes.into(), dep: b.dep.into(), reqs: b.reqs.into(), guards, stores })
@@ -844,7 +862,7 @@ fn is_plain_salu(n: &str) -> bool {
 
 /// The register effects of one load or store of `dwords` dwords at `addr`.
 #[allow(clippy::too_many_arguments)]
-fn memory_op(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, addr: Id, req: Req, stores: &mut Vec<StoreRec>, loaded: &mut bool) -> Result<(), &'static str> {
+fn memory_op<const WHAT_IF: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, addr: Id, req: Req, stores: &mut Vec<StoreRec>, loaded: &mut bool, proof: &mut ProofTrace<'_, WHAT_IF>) -> Result<(), &'static str> {
     let r = b.req(req);
     let name = i.base_name().unwrap_or("");
     if store {
@@ -852,7 +870,7 @@ fn memory_op(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, 
         let mut data = Vec::new();
         for k in 0..dwords as usize {
             let v = vgpr.get(data0 + k).copied().unwrap_or(UNK);
-            if !matches!(b.nodes[v as usize], Nd::Ld(..)) {
+            if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, k as u8, matches!(b.nodes[v as usize], Nd::Ld(..)), pw::STORE_DATA) {
                 return Err(named(pw::STORE_DATA, name));
             }
             data.push(v);
@@ -860,11 +878,11 @@ fn memory_op(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, 
         let _ = r;
         stores.push(StoreRec { addr, req, data });
     } else {
-        if !stores.is_empty() {
+        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 4, stores.is_empty(), pw::MEMORY_AFTER_STORE) {
             return Err(named(pw::MEMORY_AFTER_STORE, name));
         }
         let d0 = i.vdst() as usize;
-        if d0 + dwords as usize > 256 {
+        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 5, d0 + dwords as usize <= 256, pw::LOAD_FORM) {
             return Err(named(pw::LOAD_FORM, name));
         }
         for k in 0..dwords as u64 {
@@ -884,6 +902,7 @@ fn memory_op(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, 
 /// The dispatch's refusal names, one each.
 pub mod why {
     pub const USER_SHORT: &str = "copy_user_data_short";
+    pub(in crate::gpu::native_frame) const USER_ABSENT: &str = "copy_user_register_value_unavailable";
     pub const FORMAT: &str = "copy_format_not_32_bit_integer_components";
     pub const SWIZZLE: &str = "copy_descriptor_swizzled_components";
     pub const ADDRESSING: &str = "copy_descriptor_thread_id_or_swizzled_addressing";
@@ -1003,6 +1022,7 @@ impl Copied {
 struct Env<'a> {
     shape: &'a CopyShape,
     user: &'a [u32],
+    known_user: Option<&'a [Option<u32>]>,
     word: &'a dyn Fn(u64) -> Result<u32, &'static str>,
     /// System SGPR number -> workgroup id axis; thread id components initialised.
     sys: [Option<u16>; 3],
@@ -1012,13 +1032,132 @@ struct Env<'a> {
     lowered: HashMap<Id, u32>,
 }
 
+// compute/survey.rs::what_if derives these words from proven command-entry
+// COMPUTE_USER_DATA registers. A skipped writer can leave them unavailable.
+const STORE_STRIDE_SOURCE: &str =
+    "absent-input:producer:store-vsharp-word1-stride@run-all-command-entry-user-sgpr";
+
+/// Evaluate both independent children for WhatIf, retaining the native first-error order.
+#[inline(always)]
+fn operands<const WHAT_IF: bool, T>(
+    left: u32, right: u32, mut evaluate: impl FnMut(u32) -> Result<T, &'static str>,
+) -> Result<(T, T), &'static str> {
+    let left = evaluate(left);
+    if !WHAT_IF {
+        return Ok((left?, evaluate(right)?));
+    }
+    let right = evaluate(right);
+    Ok((left?, right?))
+}
+
 impl<'a> Env<'a> {
-    fn user_v(&self, vs: u16) -> Result<Vsharp, &'static str> {
-        let at = vs as usize;
-        if self.user.len() < at + 4 {
-            return Err(why::USER_SHORT);
+    fn user_word<const WHAT_IF: bool>(&self, slot: u16) -> Result<u32, &'static str> {
+        let at = usize::from(slot);
+        if WHAT_IF && let Some(words) = self.known_user {
+            return words.get(at).ok_or(why::USER_SHORT)?.ok_or(why::USER_ABSENT);
         }
-        Ok(Vsharp::decode(&self.user[at..at + 4]))
+        self.user.get(at).copied().ok_or(why::USER_SHORT)
+    }
+
+    fn user_v<const WHAT_IF: bool>(&self, vs: u16) -> Result<Vsharp, &'static str> {
+        if WHAT_IF && self.known_user.is_some() {
+            let words = [self.user_word::<WHAT_IF>(vs)?, self.user_word::<WHAT_IF>(vs + 1)?,
+                self.user_word::<WHAT_IF>(vs + 2)?, self.user_word::<WHAT_IF>(vs + 3)?];
+            return Ok(Vsharp::decode(&words));
+        }
+        let at = usize::from(vs);
+        let words = self.user.get(at..at + 4).ok_or(why::USER_SHORT)?;
+        Ok(Vsharp::decode(words))
+    }
+
+    fn observe_missing_store_stride<const WHAT_IF: bool>(
+        &self, store: &StoreRec, index: usize, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF>,
+    ) {
+        let Req::Buf { vs, idx: true, .. } = store.req else { return };
+        if self.user_word::<true>(vs + 1) != Err(why::USER_ABSENT) {
+            return;
+        }
+        // Coefficients come from the first store, after address agreement.
+        // Without that agreement for a multi-store shape, keep the source
+        // residual. This projection never invents a descriptor or a read.
+        if self.shape.stores.len() == 1
+            && let Some((idx, inner)) = self.store_stride_terms(store, ext)
+        {
+            let mut reached = StrideSet::FULL;
+            for (axis, _) in ext.iter().enumerate().filter(|(_, count)| **count > 1) {
+                // The production loop stops at the first failed coefficient.
+                // Each later axis can run only for the earlier pass set.
+                if reached.is_empty() {
+                    break;
+                }
+                let (partition, pass) = CopyPartition::indexed_stride_coefficient(
+                    reached, idx[axis], inner[axis], store_coefficient);
+                trace.copy_predicate(Check::CopyStoreCoeff, axis as u64, 0,
+                    Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
+                reached = pass;
+            }
+            return;
+        }
+        trace.copy_predicate(Check::CopyStoreCoeff, index as u64, 0,
+            Outcome::Unresolved(STORE_STRIDE_SOURCE), Some(why::USER_ABSENT));
+    }
+
+    /// ISA 8.1.5 and Tables 32, 33 and 37: base + u32 index * 14-bit
+    /// stride + u32 offset fits u64 for every base and stride encoding.
+    /// Use the already lowered operands and native span and affine proofs.
+    /// On any varying axis the coefficient is a*s+b, where a and b are
+    /// differences of two u32 values at successive points on that axis.
+    fn store_stride_terms(&self, store: &StoreRec, ext: [u64; 6]) -> Option<([i64; 6], [i64; 6])> {
+        let Req::Buf { vs, off, inner, idx: true, .. } = store.req else { return None };
+        let nodes = &self.shape.nodes;
+        let Nd::Add64(base, addr_off) = nodes[store.addr as usize] else { return None };
+        let Nd::Add64(product, byte_offset) = nodes[off as usize] else { return None };
+        let Nd::Mul64(idx, stride) = nodes[product as usize] else { return None };
+        if nodes[base as usize] != Nd::VBase(vs) || addr_off != off
+            || nodes[stride as usize] != Nd::VStride(vs) || byte_offset != inner
+        {
+            return None;
+        }
+        let mut no_trace = Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 });
+        let mut spans = Spans { nodes: &self.low, ext, clip: Vec::new(), memo: HashMap::new() };
+        let mut terms = |id| {
+            if let Some(&value) = self.vals.get(&id) {
+                return (value <= u64::from(u32::MAX)).then_some([0; 6]);
+            }
+            let &lowered = self.lowered.get(&id)?;
+            if spans.iv(lowered, &mut no_trace).ok()?.1 > U32 {
+                return None;
+            }
+            let (form, _) = affine::<true>(&self.low, lowered)?;
+            let mut result = [0; 6];
+            for (coefficient, term) in result.iter_mut().zip(form) {
+                *coefficient = i64::try_from(term).ok()?;
+            }
+            Some(result)
+        };
+        Some((terms(idx)?, terms(inner)?))
+    }
+
+    /// With the base, stride, flags and layout known, the record count is
+    /// the only missing operand of the first-store extent check.
+    fn observe_missing_store_extent<const WHAT_IF: bool>(
+        &self, vs: u16, address: u64, typed: bool, dwords: u8, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+    ) {
+        let (Ok(lo), Ok(hi), Err(why::USER_ABSENT), Ok(format)) = (
+            self.user_word::<true>(vs), self.user_word::<true>(vs + 1),
+            self.user_word::<true>(vs + 2), self.user_word::<true>(vs + 3),
+        ) else { return };
+        let mut v = Vsharp::decode(&[lo, hi, 0, format]);
+        let Some(offset) = address.checked_sub(v.base) else { return };
+        if buffer_flags(&v, typed, dwords).is_err() {
+            return;
+        }
+        let partition = CopyPartition::first_passing_count(|records| {
+            v.num_records = records;
+            first_store_in_extent(offset, 4 * u64::from(dwords), v.extent())
+        });
+        trace.copy_predicate(Check::CopyStoreExtent, index, 0,
+            Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
     }
 
     fn dep(&self, id: Id) -> bool {
@@ -1026,72 +1165,139 @@ impl<'a> Env<'a> {
     }
 
     /// A value the same in every lane.
-    fn uni(&mut self, id: Id) -> Result<u64, &'static str> {
+    fn uni<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u64, &'static str> {
         if let Some(&v) = self.vals.get(&id) {
             return Ok(v);
         }
         let v = match self.shape.nodes[id as usize] {
             Nd::Const(c) => c,
-            Nd::User(n) => u64::from(*self.user.get(n as usize).ok_or(why::USER_SHORT)?),
+            Nd::User(n) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0,
+                self.user_word::<WHAT_IF>(n))?),
             Nd::User64(n) => {
-                let (lo, hi) = (self.user.get(n as usize), self.user.get(n as usize + 1));
-                match (lo, hi) {
-                    (Some(&lo), Some(&hi)) => u64::from(lo) | u64::from(hi) << 32,
-                    _ => return Err(why::USER_SHORT),
-                }
+                let (lo, hi) = operands::<WHAT_IF, _>(u32::from(n), u32::from(n) + 1, |slot| {
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(n)) as u8,
+                        self.user_word::<WHAT_IF>(slot as u16))
+                })?;
+                u64::from(lo) | u64::from(hi) << 32
             }
-            Nd::VBase(vs) => self.user_v(vs)?.base,
-            Nd::VStride(vs) => u64::from(self.user_v(vs)?.stride),
+            Nd::VBase(vs) if WHAT_IF && self.known_user.is_some() => {
+                // RDNA2 ISA Table 37: BASE_ADDRESS occupies only words 0 and 1.
+                let (lo, hi) = operands::<WHAT_IF, _>(u32::from(vs), u32::from(vs) + 1, |slot| {
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(vs)) as u8,
+                        self.user_word::<WHAT_IF>(slot as u16))
+                })?;
+                crate::gpu::desc::buffer_address(lo, hi)
+            }
+            Nd::VStride(vs) if WHAT_IF && self.known_user.is_some() => {
+                // RDNA2 ISA Table 37: STRIDE is word 1 bits 29:16.
+                let hi = trace.capture(Check::CopyAddressInput, u64::from(id), 1, self.user_word::<WHAT_IF>(vs + 1))?;
+                u64::from((hi >> 16) & 0x3fff)
+            }
+            Nd::VBase(vs) => trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.base,
+            Nd::VStride(vs) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.stride),
             Nd::Bin(op, a, c) => {
-                let (a, c) = (self.uni(a)?, self.uni(c)?);
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
                 u64::from(alu(op, a as u32, c as u32))
             }
-            Nd::Mod(x, d) => {
-                let (x, d) = (self.uni(x)?, self.uni(d)?);
-                if d == 0 {
-                    return Err(why::MODULUS_ZERO);
+            node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                let x = self.uni(x, trace);
+                if !WHAT_IF && x.is_err() {
+                    return x;
                 }
-                x % d
+                let divisor = self.uni(d, trace).and_then(|d| {
+                    trace.capture(Check::CopyAddressDivisor, u64::from(id), 0,
+                        (d != 0).then_some(d).ok_or(why::MODULUS_ZERO))
+                });
+                let (x, d) = (x?, divisor?);
+                if matches!(node, Nd::Mod(..)) { x % d } else { x / d }
             }
-            Nd::Div(x, d) => {
-                let (x, d) = (self.uni(x)?, self.uni(d)?);
-                if d == 0 {
-                    return Err(why::MODULUS_ZERO);
-                }
-                x / d
-            }
-            Nd::Add64(a, c) => self.uni(a)?.checked_add(self.uni(c)?).ok_or(why::WRAP)?,
-            Nd::Mul64(a, c) => self.uni(a)?.checked_mul(self.uni(c)?).ok_or(why::WRAP)?,
+            Nd::Add64(a, c) => {
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_add(c).ok_or(why::WRAP))?
+            },
+            Nd::Mul64(a, c) => {
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_mul(c).ok_or(why::WRAP))?
+            },
             Nd::Rd(a, r) => {
-                let at = self.uni(a)?;
-                if let Req::SBuf { vs, off, dwords } = self.shape.reqs[r as usize] {
-                    let v = self.user_v(vs)?;
-                    if v.add_tid || v.raw[1] >> 30 != 0 {
-                        return Err(why::ADDRESSING);
-                    }
-                    // A scalar buffer load reads inside the descriptor's range (RDNA2 ISA 8.1, Table 35); outside it the load returns 0,
-                    // which no copy is built on.
-                    let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
-                    if u64::from(off) + 4 * u64::from(dwords) > bytes {
-                        return Err(why::CONSTANT_BUFFER);
-                    }
+                let address = self.uni(a, trace);
+                if !WHAT_IF && address.is_err() {
+                    return address;
                 }
-                if let Req::Buf { vs, off, inner, dwords, idx, typed } = self.shape.reqs[r as usize] {
-                    // A vector load every lane makes at one address: the same range rule as any lane's.
-                    let v = self.user_v(vs)?;
-                    buffer_flags(&v, typed, dwords)?;
-                    let (off, inner) = (self.uni(off)?, self.uni(inner)?);
-                    if u128::from(off) + 4 * u128::from(dwords) > u128::from(v.extent()) || (v.stride != 0 && (idx || v.oob_select == 0) && u128::from(inner) + 4 * u128::from(dwords) > u128::from(v.stride)) {
-                        return Err(why::SOURCE_RANGE);
-                    }
+                let bounds = self.uniform_read_bounds(id, self.shape.reqs[r as usize], trace);
+                let at = address?;
+                bounds?;
+                // A failed address or access proof must never cause a read.
+                let word = (self.word)(at).map_err(|_| why::CONSTANT_UNREAD);
+                if WHAT_IF {
+                    // This asks whether the replay source supplies the command-entry word.
+                    // The value remains unavailable on refusal.
+                    trace.copy_predicate(Check::CopyAddressRead, u64::from(id), 0,
+                        Outcome::Exact(word.is_ok()), word.as_ref().err().copied());
                 }
-                u64::from((self.word)(at).map_err(|_| why::CONSTANT_UNREAD)?)
+                u64::from(word?)
             }
             Nd::Tid(_) | Nd::Sys(_) => return Err(why::NOT_UNIFORM),
             Nd::Ld(..) | Nd::Unknown | Nd::St(..) | Nd::Cmp(..) => return Err(why::EXPANSION),
         };
         self.vals.insert(id, v);
         Ok(v)
+    }
+
+    fn uniform_read_bounds<const WHAT_IF: bool>(
+        &mut self, id: Id, req: Req, trace: &mut Trace<'_, WHAT_IF>,
+    ) -> Result<(), &'static str> {
+        let node = u64::from(id);
+        match req {
+            Req::None => Ok(()),
+            Req::SBuf { vs, off, dwords } => {
+                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
+                let flags = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
+                if !WHAT_IF {
+                    flags?;
+                }
+                trace.indexed_result(Check::CopyAddressFlags, node, 0, &flags);
+                // RDNA2 ISA 8.1, Table 35: out-of-range scalar buffer reads
+                // get zero, which cannot prove the uniform address.
+                let bytes = trace.capture(Check::CopyAddressExtent, node, 0,
+                    v.isa_bytes().ok_or(why::CONSTANT_BUFFER));
+                let bytes = match (flags, bytes) {
+                    (_, Ok(bytes)) => bytes,
+                    (Err(err), _) | (_, Err(err)) => return Err(err),
+                };
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
+                    (u64::from(off) + 4 * u64::from(dwords) <= bytes)
+                        .then_some(()).ok_or(why::CONSTANT_BUFFER));
+                flags.and(extent)
+            }
+            Req::Buf { vs, off, inner, dwords, idx, typed } => {
+                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
+                let flags = trace.capture(Check::CopyAddressFlags, node, 0, buffer_flags(&v, typed, dwords));
+                if !WHAT_IF {
+                    flags?;
+                }
+                let offsets = operands::<WHAT_IF, _>(off, inner, |child| self.uni(child, trace));
+                let (off, inner) = match (flags, offsets) {
+                    (_, Ok(offsets)) => offsets,
+                    (Err(err), _) | (_, Err(err)) => return Err(err),
+                };
+                let size = 4 * u128::from(dwords);
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
+                    (u128::from(off) + size <= u128::from(v.extent()))
+                        .then_some(()).ok_or(why::SOURCE_RANGE));
+                if !WHAT_IF {
+                    extent?;
+                }
+                let stride = if v.stride != 0 && (idx || v.oob_select == 0) {
+                    trace.capture(Check::CopyAddressStride, node, 0,
+                        (u128::from(inner) + size <= u128::from(v.stride))
+                            .then_some(()).ok_or(why::SOURCE_RANGE))
+                } else {
+                    Ok(())
+                };
+                flags.and(extent).and(stride)
+            }
+        }
     }
 
     fn add_low(&mut self, f: Fnd) -> u32 {
@@ -1103,53 +1309,52 @@ impl<'a> Env<'a> {
     }
 
     /// The expression of `id` with every value the dispatch fixes a constant.
-    fn lower(&mut self, id: Id) -> Result<u32, &'static str> {
+    fn lower<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u32, &'static str> {
         if let Some(&l) = self.lowered.get(&id) {
             return Ok(l);
         }
         let l = if !self.dep(id) {
-            let v = self.uni(id)?;
+            let v = self.uni(id, trace)?;
             self.add_low(Fnd::Const(v))
         } else {
             match self.shape.nodes[id as usize] {
                 Nd::Tid(a) => {
-                    if a >= self.tid_comps {
-                        return Err(why::THREAD_ID);
-                    }
+                    trace.capture(Check::CopyAddressLane, u64::from(id), 0,
+                        (a < self.tid_comps).then_some(()).ok_or(why::THREAD_ID))?;
                     self.add_low(Fnd::Leaf(a))
                 }
-                Nd::Sys(n) => match self.sys.iter().position(|&s| s == Some(n)) {
-                    Some(axis) => self.add_low(Fnd::Leaf(3 + axis as u8)),
-                    None => return Err(why::THREAD_ID),
+                Nd::Sys(n) => {
+                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0,
+                        self.sys.iter().position(|&s| s == Some(n)).ok_or(why::THREAD_ID))?;
+                    self.add_low(Fnd::Leaf(3 + axis as u8))
                 },
                 Nd::Bin(op, a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Bin(op, a, c))
                 }
-                Nd::Mod(x, d) => {
-                    let (x, d) = (self.lower(x)?, self.lower(d)?);
-                    match self.low[d as usize] {
-                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
-                        Fnd::Const(_) => {}
-                        _ => return Err(why::NOT_UNIFORM),
+                node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                    let x = self.lower(x, trace);
+                    if !WHAT_IF && x.is_err() {
+                        return x;
                     }
-                    self.add_low(Fnd::Mod(x, d))
-                }
-                Nd::Div(x, d) => {
-                    let (x, d) = (self.lower(x)?, self.lower(d)?);
-                    match self.low[d as usize] {
-                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
-                        Fnd::Const(_) => {}
-                        _ => return Err(why::NOT_UNIFORM),
-                    }
-                    self.add_low(Fnd::Div(x, d))
+                    let divisor = self.lower(d, trace).and_then(|d| {
+                        let fixed = match self.low[d as usize] {
+                            Fnd::Const(0) => Err(why::MODULUS_ZERO),
+                            Fnd::Const(_) => Ok(d),
+                            _ => Err(why::NOT_UNIFORM),
+                        };
+                        trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
+                    });
+                    let (x, d) = (x?, divisor?);
+                    let expression = if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) };
+                    self.add_low(expression)
                 }
                 Nd::Add64(a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Add64(a, c))
                 }
                 Nd::Mul64(a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Mul64(a, c))
                 }
                 _ => return Err(why::EXPANSION),
@@ -1172,7 +1377,7 @@ struct Spans<'a> {
 const U32: u128 = u32::MAX as u128;
 
 impl Spans<'_> {
-    fn iv(&mut self, id: u32) -> Result<(u128, u128), &'static str> {
+    fn iv<const WHAT_IF: bool>(&mut self, id: u32, trace: &mut Trace<'_, WHAT_IF>) -> Result<(u128, u128), &'static str> {
         if let Some(&r) = self.memo.get(&id) {
             return Ok(r);
         }
@@ -1180,27 +1385,31 @@ impl Spans<'_> {
             Fnd::Const(c) => (u128::from(c), u128::from(c)),
             Fnd::Leaf(l) => (0, u128::from(self.ext[l as usize]) - 1),
             Fnd::Bin(op, a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                match op {
-                    Op::Add => wrap32((la + lb, ha + hb))?,
-                    Op::Sub => {
-                        if la < hb {
-                            return Err(why::WRAP);
-                        }
-                        (la - hb, ha - lb)
+                let left = self.iv(a, trace);
+                if !WHAT_IF && left.is_err() {
+                    return left;
+                }
+                let right = self.iv(b, trace).and_then(|(lo, hi)| {
+                    if matches!(op, Op::Shl | Op::Shr) {
+                        trace.capture(Check::CopyIntervalShift, u64::from(id), 0,
+                            (lo == hi).then_some((lo, hi)).ok_or(why::SHIFT))
+                    } else {
+                        Ok((lo, hi))
                     }
-                    Op::Mul => wrap32((la * lb, ha * hb))?,
+                });
+                let ((la, ha), (lb, hb)) = (left?, right?);
+                match op {
+                    Op::Add => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la + lb, ha + hb)))?,
+                    Op::Sub => {
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0,
+                            (la >= hb).then(|| (la - hb, ha - lb)).ok_or(why::WRAP))?
+                    }
+                    Op::Mul => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la * lb, ha * hb)))?,
                     Op::MulHi => ((la * lb) >> 32, (ha * hb) >> 32),
                     Op::Shl => {
-                        if lb != hb {
-                            return Err(why::SHIFT);
-                        }
-                        wrap32((la << (lb & 31), ha << (lb & 31)))?
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la << (lb & 31), ha << (lb & 31))))?
                     }
                     Op::Shr => {
-                        if lb != hb {
-                            return Err(why::SHIFT);
-                        }
                         (la >> (lb & 31), ha >> (lb & 31))
                     }
                     Op::And => (0, ha.min(hb)),
@@ -1210,20 +1419,20 @@ impl Spans<'_> {
                 }
             }
             Fnd::Mod(x, d) => {
-                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                let ((lx, hx), (dv, _)) = operands::<WHAT_IF, _>(x, d, |child| self.iv(child, trace))?;
                 if hx < dv { (lx, hx) } else { (0, dv - 1) }
             }
             Fnd::Div(x, d) => {
-                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                let ((lx, hx), (dv, _)) = operands::<WHAT_IF, _>(x, d, |child| self.iv(child, trace))?;
                 (lx / dv, hx / dv)
             }
             Fnd::Add64(a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                wrap64((la + lb, ha + hb))?
+                let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la + lb, ha + hb)))?
             }
             Fnd::Mul64(a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                wrap64((la * lb, ha * hb))?
+                let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la * lb, ha * hb)))?
             }
         };
         for &(n, hi) in &self.clip {
@@ -1246,7 +1455,30 @@ fn wrap64(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
 }
 
 /// The exact linear form of a lowered expression over the six leaves: `terms[leaf] * leaf + konst`, or None (not affine).
-fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
+type Linear = ([i128; 6], i128);
+
+fn affine<const WHAT_IF: bool>(nodes: &[Fnd], id: u32) -> Option<Linear> {
+    let mut memo = WHAT_IF.then(HashMap::new);
+    affine_node::<WHAT_IF>(nodes, id, &mut memo)
+}
+
+#[inline]
+fn affine_node<const WHAT_IF: bool>(
+    nodes: &[Fnd], id: u32, memo: &mut Option<HashMap<u32, Option<Linear>>>,
+) -> Option<Linear> {
+    if let Some(&result) = memo.as_ref().and_then(|memo| memo.get(&id)) {
+        return result;
+    }
+    let result = affine_form::<WHAT_IF>(nodes, id, memo);
+    if let Some(memo) = memo {
+        memo.insert(id, result);
+    }
+    result
+}
+
+fn affine_form<const WHAT_IF: bool>(
+    nodes: &[Fnd], id: u32, memo: &mut Option<HashMap<u32, Option<Linear>>>,
+) -> Option<Linear> {
     let mut t = [0i128; 6];
     match nodes[id as usize] {
         Fnd::Const(c) => return Some((t, i128::from(c))),
@@ -1255,37 +1487,37 @@ fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
             return Some((t, 0));
         }
         Fnd::Bin(Op::Add, a, b) | Fnd::Add64(a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             for k in 0..6 {
-                t[k] = ta[k] + tb[k];
+                t[k] = if WHAT_IF { ta[k].checked_add(tb[k])? } else { ta[k] + tb[k] };
             }
-            return Some((t, ca + cb));
+            return Some((t, if WHAT_IF { ca.checked_add(cb)? } else { ca + cb }));
         }
         Fnd::Bin(Op::Sub, a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             for k in 0..6 {
-                t[k] = ta[k] - tb[k];
+                t[k] = if WHAT_IF { ta[k].checked_sub(tb[k])? } else { ta[k] - tb[k] };
             }
-            return Some((t, ca - cb));
+            return Some((t, if WHAT_IF { ca.checked_sub(cb)? } else { ca - cb }));
         }
         Fnd::Bin(Op::Mul, a, b) | Fnd::Mul64(a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             let (scale, (tt, cc)) = if ta.iter().all(|&x| x == 0) { (ca, (tb, cb)) } else if tb.iter().all(|&x| x == 0) { (cb, (ta, ca)) } else { return None };
             for k in 0..6 {
-                t[k] = tt[k] * scale;
+                t[k] = if WHAT_IF { tt[k].checked_mul(scale)? } else { tt[k] * scale };
             }
-            return Some((t, cc * scale));
+            return Some((t, if WHAT_IF { cc.checked_mul(scale)? } else { cc * scale }));
         }
         Fnd::Bin(Op::Shl, a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             if !tb.iter().all(|&x| x == 0) {
                 return None;
             }
             let s = 1i128 << (cb & 31);
             for k in 0..6 {
-                t[k] = ta[k] * s;
+                t[k] = if WHAT_IF { ta[k].checked_mul(s)? } else { ta[k] * s };
             }
-            return Some((t, ca * s));
+            return Some((t, if WHAT_IF { ca.checked_mul(s)? } else { ca * s }));
         }
         _ => {}
     }
@@ -1296,8 +1528,53 @@ fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a whole number
 /// of groups and no start offset was set. `word`: a dword of memory the walk holds (a constant buffer's), or why it does not.
 pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>) -> Result<Copied, &'static str> {
-    if !whole_groups {
-        return Err(why::LAUNCH);
+    dispatch_copy_with(shape, user, rsrc2, groups, local, whole_groups, word, &mut Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 }))
+}
+
+use super::compute::At;
+use super::issue::allwhy::what_if::{
+    Outcome,
+    wifcomp::{Check, Domain, ProofTrace, Trace},
+};
+
+mod partition;
+pub(in crate::gpu::native_frame) use partition::CopyPartition;
+use partition::StrideSet;
+
+pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    dispatch_copy_inputs(shape, user, None, rsrc2, groups, local, whole_groups, word, trace)
+}
+
+pub(super) fn dispatch_copy_known<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[Option<u32>], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    dispatch_copy_inputs(shape, &[], Some(user), rsrc2, groups, local, whole_groups, word, trace)
+}
+
+fn dispatch_copy_inputs<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[u32], known_user: Option<&[Option<u32>]>, rsrc2: u32,
+    groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>,
+    trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    if WHAT_IF && shape.nodes.len() > 512 {
+        return Err("copy_observation_budget");
+    }
+    let whole = if whole_groups { Ok(()) } else { Err(why::LAUNCH) };
+    // Vulkan VkDispatchIndirectCommand: "uint32_t x; uint32_t y; uint32_t z;"
+    // COMPUTE_NUM_THREAD full counts are clamped to at least one below.
+    let nonzero = || if groups.contains(&0) { Err(why::EMPTY) } else { Ok(()) };
+    if WHAT_IF {
+        trace.result(Check::CopyWhole, &whole);
+        let lanes = copy_partition(trace, Check::CopyLanes, 0, 0, CopyPartition::Groups, nonzero());
+        whole?;
+        lanes?;
+    } else {
+        whole?;
+        nonzero()?;
     }
     let l = [local[0].max(1), local[1].max(1), local[2].max(1)];
     // The system SGPRs follow the user data, one per enabled axis (RDNA2 ISA 3.12.2); VGPR0 to 2 hold the thread ids of the first
@@ -1311,11 +1588,8 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
         }
     }
     let tid_comps = (((rsrc2 >> 11) & 3) as u8 + 1).min(3);
-    let mut env = Env { shape, user, word, sys, tid_comps, vals: HashMap::new(), low: Vec::new(), lowered: HashMap::new() };
+    let mut env = Env { shape, user, known_user, word, sys, tid_comps, vals: HashMap::new(), low: Vec::new(), lowered: HashMap::new() };
     let ext = [u64::from(l[0]), u64::from(l[1]), u64::from(l[2]), u64::from(groups[0]), u64::from(groups[1]), u64::from(groups[2])];
-    if ext.iter().any(|&e| e == 0) {
-        return Err(why::EMPTY);
-    }
 
     // The stores: where each writes, as a linear form of the lanes.
     struct Shaped {
@@ -1326,33 +1600,49 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
         data: Vec<Id>,
     }
     let mut shaped: Vec<Shaped> = Vec::new();
-    for s in &shape.stores {
-        let a = env.lower(s.addr)?;
-        let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-        sp.iv(a)?;
-        let (terms, konst) = affine(&env.low, a).ok_or(why::STORE_LAYOUT)?;
-        if konst < 0 {
-            return Err(why::STORE_LAYOUT);
+    let mut store_error = None;
+    for (index, s) in shape.stores.iter().enumerate() {
+        let mut probe = || -> Result<Shaped, &'static str> {
+            let lowered = env.lower(s.addr, trace);
+            if WHAT_IF && lowered == Err(why::USER_ABSENT) {
+                env.observe_missing_store_stride(s, index, ext, trace);
+            }
+            let a = copy_decision(trace, Check::CopyStoreAddress, index as u64, 0, "store_address_lowered", lowered)?;
+            let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
+            let span = sp.iv(a, trace);
+            copy_decision(trace, Check::CopyStoreSpan, index as u64, 0, "store_address_span", span)?;
+            let address = affine::<WHAT_IF>(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
+            let (terms, konst) = copy_decision(trace, Check::CopyStoreAffine, index as u64, 0, "store_address_affine", address)?;
+            Ok(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() })
+        };
+        match probe() {
+            Ok(store) => shaped.push(store),
+            Err(error) if WHAT_IF => { store_error.get_or_insert(error); }
+            Err(error) => return Err(error),
         }
-        shaped.push(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() });
+    }
+    if WHAT_IF && let Some(error) = store_error {
+        return Err(error);
     }
     // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
-    let first = shaped.first().ok_or(why::STORE_LAYOUT)?;
-    if shaped.iter().any(|s| s.terms != first.terms) {
-        return Err(why::STORES_DIFFER);
-    }
+    let first = trace.copy_capture(Check::CopyStoreNonempty, 0, 0, shaped.first().ok_or(why::STORE_LAYOUT))?;
+    let agreement = if shaped.iter().any(|s| s.terms != first.terms) { Err(why::STORES_DIFFER) } else { Ok(()) };
+    copy_partition(trace, Check::CopyStoreAgree, 0, 0, CopyPartition::Agreement(shaped.len() > 1), agreement)?;
     let mut digits: Vec<Digit> = Vec::new();
     for leaf in 0..6usize {
         if ext[leaf] > 1 {
             let c = first.terms[leaf];
-            if c <= 0 || c % 4 != 0 {
-                return Err(why::STORE_LAYOUT);
-            }
+            let aligned = store_coefficient(c).then_some(()).ok_or(why::STORE_LAYOUT);
+            copy_decision(trace, Check::CopyStoreCoeff, leaf as u64, 0, "store_dword_coefficient", aligned)?;
             digits.push(Digit { leaf: leaf as u8, coeff: c as u64, extent: ext[leaf] });
         }
     }
     digits.sort_by_key(|d| d.coeff);
-    let lanes: u64 = ext.iter().product();
+    let lanes = if WHAT_IF {
+        ext.iter().try_fold(1u64, |total, &count| total.checked_mul(count)).ok_or("copy_observation_budget")?
+    } else {
+        ext.iter().product()
+    };
     let elem = match digits.first() {
         Some(d) => d.coeff,
         // One lane: the element is what its stores write.
@@ -1360,158 +1650,312 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
     };
     let mut step = elem;
     for d in &digits {
-        if d.coeff != step {
-            return Err(why::STORE_LAYOUT);
-        }
-        step = step.checked_mul(d.extent).ok_or(why::WRAP)?;
+        let dense = if d.coeff == step { Ok(()) } else { Err(why::STORE_LAYOUT) };
+        copy_partition(trace, Check::CopyStoreStep, u64::from(d.leaf), 0, CopyPartition::Coefficient(step), dense)?;
+        let next = step.checked_mul(d.extent).ok_or(why::WRAP);
+        step = copy_partition(trace, Check::CopyStoreStep, u64::from(d.leaf), 1, CopyPartition::StepExtent(step), next)?;
     }
     // The dwords of one element are tiled exactly by the stores' dwords.
     let dmin = shaped.iter().map(|s| s.base).min().unwrap_or(0);
-    let mut owner: Vec<Option<(usize, usize)>> = vec![None; (elem / 4) as usize];
+    let slots = elem / 4;
+    // A very large stride can imply an enormous, necessarily incomplete
+    // tile. Replay checks its actual writes with at most one entry per dword.
+    let sparse = WHAT_IF && slots > shape.stores.iter().map(|s| s.data.len() as u64).sum();
+    let mut sparse_owner = WHAT_IF.then(HashMap::new);
+    let mut owner: Vec<Option<(usize, usize)>> = if sparse { Vec::new() } else { vec![None; slots as usize] };
     for (si, s) in shaped.iter().enumerate() {
         for k in 0..s.data.len() {
             let pos = s.base + 4 * k as u64 - dmin;
-            let slot = owner.get_mut((pos / 4) as usize).ok_or(why::STORES_GAP)?;
-            if pos % 4 != 0 || slot.is_some() {
-                return Err(why::STORES_GAP);
-            }
-            *slot = Some((si, k));
+            let slot = if sparse {
+                (pos / 4 < slots).then(|| sparse_owner.as_mut().unwrap().entry(pos / 4).or_insert(None))
+            } else {
+                owner.get_mut((pos / 4) as usize)
+            };
+            let vacant = slot.filter(|slot| pos % 4 == 0 && slot.is_none()).ok_or(why::STORES_GAP);
+            *copy_partition(trace, Check::CopyStoreTile, (si as u64) << 32 | k as u64, 0,
+                CopyPartition::Tile(slots), vacant)? = Some((si, k));
         }
     }
-    if owner.iter().any(|o| o.is_none()) {
-        return Err(why::STORES_GAP);
+    if sparse {
+        // Each visit wrote a distinct valid slot; the map cannot cover the tile.
+        store_tile_completion(false, trace)?;
+    } else {
+        store_tiles_complete(&owner, trace)?;
     }
     // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
     // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
-    let is_rank = |nodes: &[Fnd], id: u32| {
+    let is_rank = |nodes: &[Fnd], id: u32, trace: &mut Trace<'_, WHAT_IF>| {
         // A leaf that counts one value (a launch of one group, say) is 0 whatever its step: only the leaves that count more matter.
-        affine(nodes, id).is_some_and(|(t, c)| c == 0 && (0..6).all(|k| ext[k] <= 1 || t[k] == rank_terms[k])) && Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }.iv(id).is_ok()
+        // A refused interval leaves no safe affine arithmetic for the replay
+        // visitor. Keep the native order for the strict copy proof.
+        if WHAT_IF && (Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }).iv(id, trace).is_err() {
+            return false;
+        }
+        affine::<WHAT_IF>(nodes, id).is_some_and(|(t, c)| c == 0 && (0..6).all(|k| ext[k] <= 1 || t[k] == rank_terms[k]))
+            && (WHAT_IF || (Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }).iv(id, trace).is_ok())
     };
 
     // The lanes that store: every guard keeps a prefix (`rank < n`), and a buffer store drops what is out of its descriptor's range.
     let mut elements = lanes;
-    for &g in &shape.guards {
-        let Nd::Cmp(op, x, y) = shape.nodes[g as usize] else { return Err(why::GUARD_RANK) };
+    for (index, &g) in shape.guards.iter().enumerate() {
+        let index = index as u64;
+        let compare = match shape.nodes[g as usize] {
+            Nd::Cmp(op, x, y) => Ok((op, x, y)),
+            _ => Err(why::GUARD_RANK),
+        };
+        let (op, x, y) = trace.copy_capture(Check::CopyGuardForm, index, 0, compare)?;
         let (lane, bound, inclusive) = match op {
             CmpOp::Lt => (x, y, false),
             CmpOp::Le => (x, y, true),
             CmpOp::Gt => (y, x, false),
             CmpOp::Ge => (y, x, true),
         };
-        let lane = env.lower(lane)?;
-        if !is_rank(&env.low, lane) {
-            return Err(why::GUARD_RANK);
-        }
-        let bound = env.uni(bound)?.checked_add(u64::from(inclusive)).ok_or(why::WRAP)?;
+        let lane = env.lower(lane, trace);
+        let lane = trace.copy_capture(Check::CopyGuardLane, index, 0, lane)?;
+        let rank = if is_rank(&env.low, lane, trace) { Ok(()) } else { Err(why::GUARD_RANK) };
+        copy_decision(trace, Check::CopyGuardRank, index, 0, "guard_uses_store_lane_rank", rank)?;
+        let bound = env.uni(bound, trace);
+        let bound = trace.copy_capture(Check::CopyGuardBound, index, 0, bound)?;
+        let bound = trace.copy_capture(Check::CopyGuardBoundEnd, index, 0, bound.checked_add(u64::from(inclusive)).ok_or(why::WRAP))?;
         elements = elements.min(bound);
     }
-    for s in &shaped {
-        if let Req::Buf { vs, dwords, typed, .. } = s.req {
-            let v = env.user_v(vs)?;
-            buffer_flags(&v, typed, dwords)?;
+    for (index, s) in shaped.iter().enumerate() {
+        let index = index as u64;
+        if let Req::Buf { vs, dwords, typed, inner, idx, .. } = s.req {
+            let descriptor = env.user_v::<WHAT_IF>(vs);
+            if WHAT_IF && matches!(descriptor, Err(why::USER_ABSENT)) {
+                env.observe_missing_store_extent(vs, s.base, typed, dwords, index, trace);
+            }
+            let v = copy_decision(trace, Check::CopyStoreDesc, index, 0, "store_descriptor_read", descriptor)?;
+            let flags = buffer_flags_with(&v, typed, dwords, Check::CopyStoreDescFlags, index, trace);
+            trace.copy_capture(Check::CopyStoreDescFlags, index, 0, flags)?;
             // The store of rank `r` writes in range when its last byte is inside the descriptor's extent, and (a record-strided access)
             // its offset in the record fits the stride.
             let (_, konst) = (0, s.base);
             let reach = konst.saturating_sub(v.base);
-            if konst < v.base {
-                return Err(why::STORE_RANGE);
-            }
+            let base = if konst >= v.base { Ok(()) } else { Err(why::STORE_RANGE) };
+            copy_decision(trace, Check::CopyStoreBase, index, 0, "store_at_or_above_base", base)?;
             let ext_bytes = v.extent();
             let last_dw = 4 * u64::from(dwords);
-            if reach + last_dw > ext_bytes {
+            let starts_in_extent = first_store_in_extent(reach, last_dw, ext_bytes);
+            if WHAT_IF {
+                trace.copy_predicate(Check::CopyStoreExtent, index, 0,
+                    Outcome::Selector { taken: starts_in_extent, route: "first_store_in_descriptor" }, None);
+            }
+            if !starts_in_extent {
                 elements = 0;
             } else {
                 elements = elements.min((ext_bytes - reach - last_dw) / elem + 1);
             }
-            if v.stride != 0 && (matches!(s.req, Req::Buf { idx: true, .. }) || v.oob_select == 0) {
-                let Req::Buf { inner, .. } = s.req else { return Err(why::STORE_RANGE) };
-                let inner = env.lower(inner)?;
+            let checks_stride = v.stride != 0 && (idx || v.oob_select == 0);
+            if WHAT_IF {
+                trace.copy_predicate(Check::CopyStoreStride, index, 3,
+                    Outcome::Selector { taken: checks_stride, route: "store_checks_record_stride" }, None);
+            }
+            if checks_stride {
+                let inner = env.lower(inner, trace);
+                let inner = copy_decision(trace, Check::CopyStoreStride, index, 0, "store_record_offset_lowered", inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-                if sp.iv(inner)?.1 + u128::from(last_dw) > u128::from(v.stride) {
-                    return Err(why::STORE_RANGE);
-                }
+                let span = sp.iv(inner, trace);
+                let (_, hi) = copy_decision(trace, Check::CopyStoreStride, index, 1, "store_record_offset_span", span)?;
+                let inside = if hi + u128::from(last_dw) <= u128::from(v.stride) { Ok(()) } else { Err(why::STORE_RANGE) };
+                copy_decision(trace, Check::CopyStoreStride, index, 2, "store_fits_record_stride", inside)?;
+            } else if WHAT_IF {
+                trace.copy_predicate(Check::CopyStoreStride, index, 0,
+                    super::issue::allwhy::what_if::Outcome::NotApplicable("descriptor_does_not_check_record_stride"), None);
             }
         }
     }
-    if elements == 0 {
-        return Err(why::EMPTY);
+    let populated = if elements == 0 { Err(why::EMPTY) } else { Ok(()) };
+    copy_partition(trace, Check::CopyElements, 0, 0, CopyPartition::Elements, populated)?;
+    let len = if WHAT_IF {
+        elements.checked_mul(elem).ok_or("copy_observation_budget")?
+    } else {
+        elements * elem
+    };
+    if WHAT_IF && dmin.checked_add(len).is_none() {
+        return Err("copy_observation_budget");
     }
-    let dst = GuestRange { base: dmin, len: elements * elem };
-    if dst.len > FORWARD_BYTES_MAX {
-        return Err(why::TOO_LARGE);
-    }
+    let dst = GuestRange { base: dmin, len };
+    let within_budget = if dst.len > FORWARD_BYTES_MAX { Err(why::TOO_LARGE) } else { Ok(()) };
+    copy_partition(trace, Check::CopyLimit, 0, 0, CopyPartition::Limit, within_budget)?;
     // The lanes that run, as clips on every expression equal to the rank.
     let mut clips: Vec<(u32, u128)> = Vec::new();
     // The sources: for each dword of the element, the address of the dword it holds, and the range every lane reads it in.
     let mut words: Vec<u32> = Vec::new();
     let (mut lo, mut hi) = (u64::MAX, 0u64);
-    for slot in &owner {
-        let (si, k) = slot.ok_or(why::STORES_GAP)?;
+    for (index, slot) in owner.iter().enumerate() {
+        let index = index as u64;
+        let (si, k) = source_slot(*slot, index, trace)?;
         let ld = shaped[si].data[k];
-        let Nd::Ld(addr, r) = shape.nodes[ld as usize] else { return Err(why::EXPANSION) };
-        let a = env.lower(addr)?;
+        let load = match shape.nodes[ld as usize] {
+            Nd::Ld(addr, req) => Ok((addr, req)),
+            _ => Err(why::EXPANSION),
+        };
+        let (addr, r) = trace.copy_capture(Check::CopySourceLoad, index, 0, load)?;
+        let a = env.lower(addr, trace);
+        let a = trace.copy_capture(Check::CopySourceAddress, index, 0, a)?;
         // Every expression the dispatch lowered that is the lane's rank is cut to the lanes that run.
         clips.clear();
         for id in 0..env.low.len() as u32 {
             if matches!(env.low[id as usize], Fnd::Const(_)) {
                 continue;
             }
-            if is_rank(&env.low, id) {
+            if is_rank(&env.low, id, trace) {
                 clips.push((id, u128::from(elements) - 1));
             }
         }
         let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-        let (alo, ahi) = sp.iv(a)?;
+        let range = sp.iv(a, trace);
+        let (alo, ahi) = trace.copy_capture(Check::CopySourceSpan, index, 0, range)?;
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
-                let v = env.user_v(vs)?;
-                if v.add_tid || v.raw[1] >> 30 != 0 {
-                    return Err(why::ADDRESSING);
-                }
-                let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
-                if u64::from(off) + 4 * u64::from(dwords) > bytes {
-                    return Err(why::CONSTANT_BUFFER);
-                }
+                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
+                let addressing = if !v.add_tid && v.raw[1] >> 30 == 0 { Ok(()) } else { Err(why::ADDRESSING) };
+                trace.copy_capture(Check::CopySourceDescFlags, index, 0, addressing)?;
+                let bytes = trace.copy_capture(Check::CopySourceBufferSize, index, 0, v.isa_bytes().ok_or(why::CONSTANT_BUFFER))?;
+                let inside = if u64::from(off) + 4 * u64::from(dwords) <= bytes { Ok(()) } else { Err(why::CONSTANT_BUFFER) };
+                trace.copy_capture(Check::CopySourceExtent, index, 0, inside)?;
             }
             Req::Buf { vs, off, inner, dwords, idx, typed } => {
-                let v = env.user_v(vs)?;
-                buffer_flags(&v, typed, dwords)?;
-                let (off, inner) = (env.lower(off)?, env.lower(inner)?);
+                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
+                trace.copy_capture(Check::CopySourceDescFlags, index, 0, buffer_flags(&v, typed, dwords))?;
+                let off = env.lower(off, trace);
+                let off = trace.copy_capture(Check::CopySourceBufferOffset, index, 0, off)?;
+                let inner = env.lower(inner, trace);
+                let inner = trace.copy_capture(Check::CopySourceBufferOffset, index, 1, inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-                let (_, off_hi) = sp.iv(off)?;
-                let (_, inner_hi) = sp.iv(inner)?;
+                let span = sp.iv(off, trace);
+                let (_, off_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 2, span)?;
+                let span = sp.iv(inner, trace);
+                let (_, inner_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 3, span)?;
                 // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
                 // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
-                if off_hi + 4 * u128::from(dwords) > u128::from(v.extent()) {
-                    return Err(why::SOURCE_RANGE);
-                }
-                if v.stride != 0 && (idx || v.oob_select == 0) && inner_hi + 4 * u128::from(dwords) > u128::from(v.stride) {
-                    return Err(why::SOURCE_RANGE);
+                let inside = if off_hi + 4 * u128::from(dwords) <= u128::from(v.extent()) { Ok(()) } else { Err(why::SOURCE_RANGE) };
+                trace.copy_capture(Check::CopySourceExtent, index, 1, inside)?;
+                if v.stride != 0 && (idx || v.oob_select == 0) {
+                    let inside = if inner_hi + 4 * u128::from(dwords) <= u128::from(v.stride) { Ok(()) } else { Err(why::SOURCE_RANGE) };
+                    trace.copy_capture(Check::CopySourceStride, index, 0, inside)?;
+                } else if WHAT_IF {
+                    trace.copy_predicate(Check::CopySourceStride, index, 0,
+                        super::issue::allwhy::what_if::Outcome::NotApplicable("descriptor_does_not_check_record_stride"), None);
                 }
             }
         }
-        lo = lo.min(u64::try_from(alo).map_err(|_| why::WRAP)?);
-        hi = hi.max(u64::try_from(ahi).map_err(|_| why::WRAP)? + 4);
+        let alo = source_endpoint(alo, index, 0, trace)?;
+        let ahi = source_endpoint(ahi, index, 1, trace)?;
+        lo = lo.min(alo);
+        if WHAT_IF && ahi.checked_add(4).is_none() {
+            return Err("copy_observation_budget");
+        }
+        hi = hi.max(ahi + 4);
         words.push(a);
     }
-    if lo >= hi {
-        return Err(why::EMPTY);
-    }
+    source_nonempty(lo, hi, trace)?;
     let src = GuestRange { base: lo, len: hi - lo };
-    if dst.base < src.base + src.len && src.base < dst.base + dst.len {
-        return Err(why::OVERLAP);
-    }
+    let disjoint = dst.base >= src.base + src.len || src.base >= dst.base + dst.len;
+    let overlap = if disjoint { Ok(()) } else { Err(why::OVERLAP) };
+    copy_partition(trace, Check::CopyOverlap, 0, 0, CopyPartition::Overlap, overlap)?;
     let _ = shaped.iter().map(|s| s.addr).count();
     Ok(Copied { dst, src, elem, digits, words, nodes: env.low })
 }
 
+// The shadow records an exact specimen and the covering partition of this
+// predicate's input. The partition is conditioned on reaching the predicate;
+// it does not claim any otherwise unproved launch or address is legal.
+#[inline(always)]
+fn copy_partition<const WHAT_IF: bool, T>(
+    trace: &mut Trace<'_, WHAT_IF>, rule: Check, index: u64, part: u8, partition: CopyPartition,
+    result: Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    if WHAT_IF {
+        trace.copy_predicate(rule, index, part, Outcome::WifComp(Domain::CopyProof(partition)),
+            result.as_ref().err().copied());
+    }
+    if WHAT_IF && let Some(route) = partition.decision_route() {
+        return copy_decision(trace, rule, index, part, route, result);
+    }
+    trace.copy_capture(rule, index, part, result)
+}
+
+/// Rule and part identify the predicate even when replay qualifies its
+/// verdict as assumed or tainted. The selector names the actual decision.
+#[inline(always)]
+fn copy_decision<const WHAT_IF: bool, T>(
+    trace: &mut Trace<'_, WHAT_IF>, rule: Check, index: u64, part: u8, route: &'static str,
+    result: Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    if WHAT_IF {
+        let reason = result.as_ref().err().copied();
+        if matches!(reason, Some(why::USER_ABSENT | why::CONSTANT_UNREAD | "copy_observation_budget")) {
+            return trace.copy_capture(rule, index, part, result);
+        }
+        trace.copy_predicate(rule, index, part, Outcome::Selector { taken: result.is_ok(), route }, reason);
+    }
+    result
+}
+
+#[inline(always)]
+fn store_coefficient(coefficient: i128) -> bool {
+    coefficient > 0 && coefficient % 4 == 0
+}
+
+#[inline(always)]
+fn first_store_in_extent(offset: u64, bytes: u64, extent: u64) -> bool {
+    offset + bytes <= extent
+}
+
+#[inline(always)]
+fn store_tiles_complete<const WHAT_IF: bool>(
+    owner: &[Option<(usize, usize)>], trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<(), &'static str> {
+    store_tile_completion(owner.iter().all(Option::is_some), trace)
+}
+
+#[inline(always)]
+fn store_tile_completion<const WHAT_IF: bool>(complete: bool, trace: &mut Trace<'_, WHAT_IF>) -> Result<(), &'static str> {
+    let result = complete.then_some(()).ok_or(why::STORES_GAP);
+    copy_decision(trace, Check::CopyStoreHoles, 0, 0, "store_tile_complete", result)
+}
+
+#[inline(always)]
+fn source_slot<const WHAT_IF: bool>(
+    slot: Option<(usize, usize)>, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<(usize, usize), &'static str> {
+    trace.copy_capture(Check::CopySourceSlot, index, 0, slot.ok_or(why::STORES_GAP))
+}
+
+#[inline(always)]
+fn source_endpoint<const WHAT_IF: bool>(
+    endpoint: u128, index: u64, part: u8, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<u64, &'static str> {
+    trace.copy_capture(Check::CopySourceEnd, index, part, u64::try_from(endpoint).map_err(|_| why::WRAP))
+}
+
+#[inline(always)]
+fn source_nonempty<const WHAT_IF: bool>(
+    lo: u64, hi: u64, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<(), &'static str> {
+    let nonempty = if lo < hi { Ok(()) } else { Err(why::EMPTY) };
+    trace.copy_capture(Check::CopySourceNonempty, 0, 0, nonempty)
+}
+
 /// What a typed or raw buffer access needs of its descriptor to be the plain linear access the proof models.
 fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str> {
-    if v.add_tid || v.raw[1] >> 30 != 0 {
-        return Err(why::ADDRESSING);
-    }
+    buffer_flags_with(v, typed, dwords, Check::CopyStoreDescFlags, 0,
+        &mut Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 }))
+}
+
+#[inline(always)]
+fn buffer_flags_with<const WHAT_IF: bool>(
+    v: &Vsharp, typed: bool, dwords: u8, check: Check, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<(), &'static str> {
+    // RDNA2 ISA Tables 33 and 37: ADD_TID and the two swizzle bits
+    // are distinct from the 14-bit linear byte stride.
+    let linear = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
+    copy_decision(trace, check, index, 1, "plain_buffer_addressing", linear)?;
     if typed {
         let n = u32::from(dwords);
         // 32-bit integer components convert to themselves (RDNA2 ISA, typed buffer loads and stores); a float is not proven to keep
@@ -1524,9 +1968,8 @@ fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str>
         if (0..n).any(|k| (v.dst_sel >> (3 * k)) & 7 != 4 + k as u16) {
             return Err(why::SWIZZLE);
         }
-        if v.stride != 4 * n {
-            return Err(why::STRIDE);
-        }
+        let stride = (v.stride == 4 * n).then_some(()).ok_or(why::STRIDE);
+        copy_decision(trace, check, index, 2, "typed_buffer_fills_stride", stride)?;
     }
     Ok(())
 }
@@ -1536,19 +1979,26 @@ fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str>
 pub const FORWARD_BYTES_MAX: u64 = 64 << 20;
 
 #[cfg(test)]
+pub(super) use tests::copy_operand_witnesses;
+
+#[cfg(test)]
+#[path = "issue/allwhy/what_if/wifcomp_copy_witnesses.rs"]
+pub(super) mod copy_witnesses;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rdna::tables as t;
 
     /// The game's descriptor copy program as its code holds it (38 dwords): `dst[i] = src[i mod d]` for `i < n`, `n` and `d` the
     /// first two dwords of the constant buffer in user SGPRs 8 to 11, the source V# in 0 to 3, the destination V# in 4 to 7.
-    const KERNEL: [u32; 38] = [
+    pub(super) const KERNEL: [u32; 38] = [
         0xbfa00002, 0xd7460000, 0x04010c0c, 0xf4201a84, 0xfa000000, 0xbf8cc07f, 0x7da8006a, 0xbf88001d, 0xf4200204, 0xfa000004, 0xbf8cc07f, 0x7e020c08, 0x81ea0880, 0x7e025701, 0x100202ff, 0x4f7ffffe,
         0x7e020f01, 0x7ed60501, 0x936a6b6a, 0x9aea6b6a, 0x4a02026a, 0xd56a0001, 0x00020101, 0xd5690001, 0x00020208, 0x4c020300, 0x7d860208, 0x4e040208, 0x02020501, 0x7d860208, 0x4e040208, 0x02020501,
         0xe0002000, 0x80000101, 0xbf8c3f70, 0xe0102000, 0x80010100, 0xbf810000,
     ];
 
-    fn insts(w: &[u32]) -> Vec<Inst> {
+    pub(super) fn insts(w: &[u32]) -> Vec<Inst> {
         rdna::decode_program(w).unwrap()
     }
 
@@ -1556,32 +2006,32 @@ mod tests {
     fn op(table: t::Table, name: &str) -> u32 {
         table.iter().find(|(_, n)| n.split('/').next() == Some(name)).map(|(o, _)| u32::from(*o)).unwrap_or_else(|| panic!("no op {name}"))
     }
-    fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
+    pub(super) fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
         0x8000_0000 | op(t::SOP2, name) << 23 | d << 16 | b << 8 | a
     }
-    fn sop1(name: &str, d: u32, a: u32) -> u32 {
+    pub(super) fn sop1(name: &str, d: u32, a: u32) -> u32 {
         0xBE80_0000 | d << 16 | op(t::SOP1, name) << 8 | a
     }
-    fn sopp(name: &str, simm: u32) -> u32 {
+    pub(super) fn sopp(name: &str, simm: u32) -> u32 {
         0xBF80_0000 | op(t::SOPP, name) << 16 | (simm & 0xFFFF)
     }
     fn vop2(name: &str, d: u32, s0: u32, v1: u32) -> u32 {
         op(t::VOP2, name) << 25 | d << 17 | v1 << 9 | s0
     }
-    fn vop1(name: &str, d: u32, s0: u32) -> u32 {
+    pub(super) fn vop1(name: &str, d: u32, s0: u32) -> u32 {
         0x7E00_0000 | d << 17 | op(t::VOP1, name) << 9 | s0
     }
-    fn vopc(name: &str, s0: u32, v1: u32) -> u32 {
+    pub(super) fn vopc(name: &str, s0: u32, v1: u32) -> u32 {
         0x7C00_0000 | op(t::VOPC, name) << 17 | v1 << 9 | s0
     }
-    fn vop3(name: &str, d: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
+    pub(super) fn vop3(name: &str, d: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
         let code = t::VOP3.iter().find(|(_, n)| n.split('/').next() == Some(name)).map(|(o, _)| u32::from(*o)).or_else(|| t::VOP2.iter().find(|(_, n)| *n == name).map(|(o, _)| 0x100 + u32::from(*o))).unwrap_or_else(|| panic!("no vop3 {name}"));
         [0xD400_0000 | code << 16 | d, s0 | s1 << 9 | s2 << 18]
     }
-    fn smem(name: &str, d: u32, base: u32, off: u32) -> [u32; 2] {
+    pub(super) fn smem(name: &str, d: u32, base: u32, off: u32) -> [u32; 2] {
         [0xF400_0000 | op(t::SMEM, name) << 18 | d << 6 | base / 2, off | 125 << 25]
     }
-    fn mubuf(name: &str, data: u32, vaddr: u32, rsrc: u32, idxen: bool, offen: bool, off: u32) -> [u32; 2] {
+    pub(super) fn mubuf(name: &str, data: u32, vaddr: u32, rsrc: u32, idxen: bool, offen: bool, off: u32) -> [u32; 2] {
         [0xE000_0000 | op(t::MUBUF, name) << 18 | u32::from(idxen) << 13 | u32::from(offen) << 12 | off, vaddr | data << 8 | (rsrc / 4) << 16 | 128 << 24]
     }
     fn global(name: &str, data_or_dst: u32, vaddr: u32, saddr: u32, off: u32) -> [u32; 2] {
@@ -1589,7 +2039,7 @@ mod tests {
         [0xDC00_0000 | op(t::GLOBAL, name) << 18 | 2 << 14 | off, vaddr | if store { data_or_dst << 8 } else { 0 } | saddr << 16 | if store { 0 } else { data_or_dst << 24 }]
     }
     const V: u32 = 256;
-    fn prog(parts: &[&[u32]]) -> Vec<u32> {
+    pub(super) fn prog(parts: &[&[u32]]) -> Vec<u32> {
         parts.iter().flat_map(|p| p.iter().copied()).collect()
     }
 
@@ -1674,8 +2124,163 @@ mod tests {
         assert!(dispatch_copy(&s, &u, (11 << 1) | (1 << 7), [3, 1, 1], [64, 1, 1], true, &mem).is_err());
     }
 
+    #[test]
+    fn observed_copy_preserves_ranges_and_exposes_the_real_overlap_refusal() {
+        use super::super::issue::allwhy::what_if::{Outcome, Scope};
+        let instructions = insts(&KERNEL);
+        let mut visits = Vec::new();
+        let shape = prove_with(&instructions, 12, &mut ProofTrace::<true>(Some(&mut visits))).unwrap();
+        assert!(visits.iter().any(|v| v.matches(Check::CopyProgStores, Outcome::Exact(true))));
+        let end_only = insts(&[sopp("s_endpgm", 0)]);
+        assert!(prove_with(&end_only, 12, &mut ProofTrace::<true>(Some(&mut visits))).is_err());
+        assert!(visits.iter().any(|v| v.matches(Check::CopyProgStores, Outcome::Exact(false))));
+
+        let cb = [0x1000, 16 << 16, 1, 0x4dfac];
+        let memory = |a| match a { 0x1000 => Ok(180), 0x1004 => Ok(72), _ => Err("unknown") };
+        let at = At { queue: 1, submit: 2, seq: 3, packet: 4 };
+        for (base, expected) in [(0x20_0000, true), (0x10_0100, false)] {
+            let u = user(&[&vs(base, 100), &vs(0x10_0000, 180), &cb]);
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            let observed = dispatch_copy_with(&shape, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &memory, &mut trace);
+            let real = dispatch_copy(&shape, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &memory);
+            assert_eq!(observed.as_ref().err(), real.as_ref().err());
+            assert_eq!(observed.is_ok(), expected);
+            if let (Ok(observed), Ok(real)) = (observed, real) {
+                assert_eq!((observed.src, observed.dst), (real.src, real.dst));
+                for offset in (0..real.dst.len).step_by(4) {
+                    assert_eq!(observed.source_of(real.dst.base + offset), real.source_of(real.dst.base + offset));
+                }
+            }
+            assert!(trace.has_outcome(Check::CopyOverlap, Outcome::Selector {
+                taken: expected, route: "store_source_disjoint",
+            }));
+            assert!(trace.has_outcome(Check::CopyGuardRank, Outcome::Selector {
+                taken: true, route: "guard_uses_store_lane_rank",
+            }));
+        }
+    }
+
+    /// Give the catalogue audit both outcomes from the same expression
+    /// evaluator the production proof uses.
+    pub(in crate::gpu::native_frame) fn copy_operand_witnesses(mut record: impl FnMut(crate::gpu::native_frame::issue::allwhy::what_if::Scope)) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope};
+
+        let at = At { queue: 1, submit: 2, seq: 3, packet: 4 };
+        fn span(nodes: &[Fnd], id: u32, extent: u64, trace: &mut Trace<'_, true>) -> Result<(u128, u128), &'static str> {
+            Spans { nodes, ext: [extent, 1, 1, 1, 1, 1], clip: Vec::new(), memo: HashMap::new() }.iv(id, trace)
+        }
+        for (extent, valid) in [(1, true), (2, false)] {
+            let nodes = [Fnd::Leaf(0), Fnd::Const(u64::from(u32::MAX)), Fnd::Bin(Op::Add, 0, 1),
+                Fnd::Bin(Op::Shl, 1, 0), Fnd::Add64(2, 3)];
+            let mut scope = Scope::default();
+            let mut trace = Trace::new(Some(&mut scope), at);
+            assert_eq!(span(&nodes, 4, extent, &mut trace).is_ok(), valid);
+            assert!(trace.has_outcome(Check::CopyIntervalWrap, Outcome::Exact(valid)));
+            assert!(trace.has_outcome(Check::CopyIntervalShift, Outcome::Exact(valid)));
+            if !valid {
+                // Both independent failures are observable. The strict
+                // first failure remains the left child's wrapping sum.
+                assert_eq!(span(&nodes, 4, extent, &mut trace), Err(why::WRAP));
+            }
+            record(scope);
+        }
+
+        let shape = CopyShape {
+            nodes: vec![Nd::User(0), Nd::Const(1), Nd::Const(u64::MAX), Nd::Div(1, 0),
+                Nd::Add64(0, 2), Nd::Tid(1), Nd::Add64(3, 4)].into(),
+            dep: vec![false, false, false, false, false, true, false].into(),
+            reqs: Vec::new().into(),
+            guards: Vec::new(),
+            stores: Vec::new(),
+        };
+        for (user, comps, fail) in [(vec![0], 2, why::MODULUS_ZERO), (vec![1], 1, why::WRAP), (vec![], 1, why::USER_SHORT)] {
+            let mut env = Env {
+                shape: &shape, user: &user, known_user: None, word: &|_| panic!("no loads in this expression"),
+                sys: [None; 3], tid_comps: comps, vals: Default::default(), low: Vec::new(), lowered: Default::default(),
+            };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            assert_eq!(env.uni(6, &mut trace), Err(fail));
+            assert_eq!(env.lower(5, &mut trace).is_ok(), comps == 2);
+            if user == [0] {
+                assert!(trace.has_outcome(Check::CopyAddressDivisor, Outcome::Exact(false)));
+                assert!(trace.has_outcome(Check::CopyAddressArithmetic, Outcome::Exact(true)));
+            }
+            record(scope);
+        }
+
+        let mut scope = Scope::default();
+        let mut trace = Trace::<true>::new(Some(&mut scope), at);
+        trace.program_shapes(1, 0x1000, 12, || Ok(insts(&KERNEL)));
+        trace.program_shapes(2, 0x2000, 12, || Ok(insts(&[sopp("s_endpgm", 0)])));
+        assert!(trace.has_outcome(Check::CopyShape, Outcome::Exact(true)));
+        assert!(trace.has_outcome(Check::CopyShape, Outcome::Exact(false)));
+        record(scope);
+
+        let shape = CopyShape {
+            nodes: vec![Nd::Const(4), Nd::Const(13)].into(),
+            dep: vec![false, false].into(),
+            reqs: Vec::new().into(),
+            guards: Vec::new(),
+            stores: Vec::new(),
+        };
+        let req = Req::Buf { vs: 0, off: 0, inner: 1, dwords: 1, idx: true, typed: false };
+        for (stride, len, flags, expected) in [(32, 16, 0, Ok(())), (16, 16, 0, Err(why::SOURCE_RANGE)),
+            (32, 7, 0, Err(why::SOURCE_RANGE)), (16, 7, 1 << 31, Err(why::ADDRESSING))] {
+            let mut user = raw_vs(0x1000, stride, len);
+            user[1] |= flags;
+            let mut env = Env {
+                shape: &shape, user: &user, known_user: None, word: &|_| panic!("bounds check must not load"),
+                sys: [None; 3], tid_comps: 1, vals: Default::default(), low: Vec::new(), lowered: Default::default(),
+            };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            let mut native = Trace::<false>::new(None, at);
+            assert_eq!(env.uniform_read_bounds(0, req, &mut native), expected);
+            assert_eq!(env.uniform_read_bounds(0, req, &mut trace), expected);
+            assert!(trace.has_outcome(Check::CopyAddressFlags, Outcome::Exact(flags == 0)));
+            if flags == 0 {
+                assert!(trace.has_outcome(Check::CopyAddressExtent, Outcome::Exact(len >= 8)));
+                assert!(trace.has_outcome(Check::CopyAddressStride, Outcome::Exact(stride >= 17)));
+            }
+            record(scope);
+        }
+
+        let shape = prove(&insts(&KERNEL), 12).unwrap();
+        for (records, control, bound, divisor, dst, expected) in [
+            (1, 16 << 16, 180, 72, 0x20_0000, true),
+            (1, 16 << 16, 180, 72, 0x10_0100, false),
+            (1, 16 << 16, 180, 0, 0x20_0000, false),
+            (1, 16 << 16, 0, 72, 0x20_0000, false),
+            (0, 16 << 16, 180, 72, 0x20_0000, false),
+            (1, (16 << 16) | (1 << 30), 180, 72, 0x20_0000, false),
+        ] {
+            let cb = [0x1000, control, records, 0x4dfac];
+            let user = user(&[&vs(dst, 100), &vs(0x10_0000, 180), &cb]);
+            let word = |address| match address { 0x1000 => Ok(bound), 0x1004 => Ok(divisor), _ => Err("missing") };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            for (groups, whole) in [([3, 1, 1], true), ([0, 1, 1], true), ([3, 1, 1], false)] {
+                let direct = dispatch_copy(&shape, &user, RSRC2, groups, [64, 1, 1], whole, &word).map(|_| ());
+                if whole && groups[0] != 0 {
+                    assert_eq!(direct.is_ok(), expected);
+                }
+                let observed = dispatch_copy_with(&shape, &user, RSRC2, groups, [64, 1, 1], whole, &word, &mut trace).map(|_| ());
+                assert_eq!(observed, direct);
+                trace.result(Check::CopyLaunch, &direct);
+                let known: Vec<_> = user.iter().copied().map(Some).collect();
+                trace.copy_proof(&shape, &known, RSRC2, groups, [64, 1, 1], whole, &word);
+                assert!(trace.has_outcome(Check::CopyLaunch, Outcome::Assumed {
+                    pass: direct.is_ok(), proof: "recorded_launch_with_command_entry_words",
+                }));
+            }
+            record(scope);
+        }
+    }
+
     /// `s12 = gid x`, `v1 = (s12 << 6) + v0`, the lane index with 64 lanes a group.
-    fn lane_index() -> Vec<u32> {
+    pub(super) fn lane_index() -> Vec<u32> {
         let a = vop3("v_lshl_add_u32", 1, 12, 134, V);
         vec![a[0], a[1]]
     }

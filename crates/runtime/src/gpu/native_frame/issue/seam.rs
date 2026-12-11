@@ -2404,6 +2404,9 @@ pub trait DispatchConsumer {
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)
     }
+    fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence, _shadow: &mut super::allwhy::what_if::Scope) -> Verdict {
+        self.dispatch_observed(at, d, program, regs, cx, evidence)
+    }
     /// A dispatch the reader's book skipped before this consumer (its program is not identified, or its packet is
     /// short): `addr` is the program's address, `why` the book's name. The consumer notes what it may have written;
     /// by default that is unknown.
@@ -2418,6 +2421,11 @@ pub trait DispatchConsumer {
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
+    /// Replay WhatIf can receive the watchdog's existing readback result.
+    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+        self.frame_end(cx);
+        None
+    }
     /// The next frame of a session starts: per-frame state (ranges written, watchdog slots, the data ring) starts over.
     fn begin_frame(&mut self) {}
 }

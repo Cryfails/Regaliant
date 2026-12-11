@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod wifcomp;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -90,6 +91,7 @@ pub(crate) enum Rule {
     FillZero,
     FillAlignment,
     CpRecord,
+    WifComp(wifcomp::Check),
 }
 
 impl Rule {
@@ -126,6 +128,7 @@ impl Rule {
             Self::FillTarget => ("cp.fill.destination", "-", "issue.FrameSpace::place_write"),
             Self::FillZero => ("cp.fill.zero", "-", "VUID-vkCmdFillBuffer-size-00026; issue.VkRecorder::cp_fill"),
             Self::FillAlignment => ("cp.fill.alignment", CP_UNALIGNED, "VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028"),
+            Self::WifComp(check) => check.metadata(),
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
         }
     }
@@ -136,7 +139,7 @@ pub(crate) enum Outcome {
     Exact(bool),
     Selector { taken: bool, route: &'static str },
     Assumed { pass: bool, proof: &'static str },
-    Tainted { pass: bool },
+    Tainted { pass: bool, source: &'static str },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -146,6 +149,7 @@ pub(crate) enum Outcome {
     MaskEqual { mask: u32, expected: u32 },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
+    WifComp(wifcomp::Domain),
     NotApplicable(&'static str),
     Unresolved(&'static str),
 }
@@ -164,9 +168,10 @@ struct Check {
     rule: Rule,
     part: u8,
     outcome: Outcome,
+    native_copy_predicate: bool,
     value: Option<u64>,
     reason: Option<&'static str>,
-    guard: Option<&'static str>,
+    guard: Vec<&'static str>,
     blockers: Vec<Blocker>,
 }
 
@@ -203,6 +208,9 @@ pub(crate) struct Scope {
     transfer_unavailable: Option<&'static str>,
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
+    cp_completion: Vec<(At, usize)>,
+    pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
+    proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
 }
 
@@ -233,6 +241,32 @@ impl Scope {
         self.tails.insert((at, cause));
     }
 
+    /// Defer completion to the same native fence the recorded operation uses.
+    pub(crate) fn cp_completion(&mut self, at: At, outcome: Outcome) {
+        let visits = self.checks.entry(at).or_default();
+        if outcome == Outcome::Unresolved("cp_completion_pending") {
+            self.cp_completion.push((at, visits.len()));
+        }
+        visits.push(Check {
+            rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
+            reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
+        });
+    }
+
+    pub(crate) fn cp_fence(&mut self, result: Result<(), &'static str>) {
+        for (at, index) in self.cp_completion.drain(..) {
+            let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
+            visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
+        }
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn cp_readback_fence(
+        &mut self, at: At, route: wifcomp::Check, result: Result<(), &'static str>,
+    ) {
+        self.cp_fence(result);
+        self.check(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)), None);
+    }
+
     pub(crate) fn fence(&mut self) {
         self.fenced = true;
         for snap in std::mem::take(&mut self.snapshots) {
@@ -248,9 +282,9 @@ impl Scope {
             for (axis, word) in words.into_iter().enumerate() {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
-                        rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass },
-                        value: Some(u64::from(word)), reason: None, guard: None,
-                        blockers: vec![Blocker {
+                        rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass, source: "versioned_indirect_argument" },
+                        value: Some(u64::from(word)), reason: None, guard: Vec::new(),
+                        native_copy_predicate: false, blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
                         }],
@@ -299,7 +333,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: None, blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new() });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -307,7 +341,7 @@ impl Scope {
         visit(self);
         if let Some(checks) = self.checks.get_mut(&at) {
             for check in &mut checks[start..] {
-                check.guard = Some(guard);
+                check.guard.push(guard);
             }
         }
     }
@@ -352,12 +386,12 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: None, blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: None, blockers: Vec::new(),
+                value: start.map(u64::from), reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -369,7 +403,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: None, blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -396,7 +430,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: None, blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: sources });
         }
     }
 
@@ -457,7 +491,7 @@ impl Scope {
                 let occurrence = occurrences.entry((check.rule, check.part)).or_insert(0usize);
                 let (id, default_reason, _) = check.rule.metadata();
                 let reason = check.reason.unwrap_or(default_reason);
-                if reason != "-" && let Some(category) = category(check.outcome, check.guard.is_some()) {
+                if reason != "-" && let Some(category) = category(check.outcome, !check.guard.is_empty()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
@@ -467,8 +501,8 @@ impl Scope {
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
                 }
-                if let Some(guard) = check.guard {
-                    let _ = write!(text, " applicability={guard}");
+                if !check.guard.is_empty() {
+                    let _ = write!(text, " applicability={}", check.guard.join("&"));
                 }
                 if !check.blockers.is_empty() {
                     text.push_str(" blockers=[");
@@ -495,6 +529,7 @@ impl Scope {
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
         }
+        wifcomp::catalogue_coverage(&self, text);
         for rule in used {
             let (id, _, source) = rule.metadata();
             let _ = writeln!(text, "rule={id} source={source:?}");
@@ -578,10 +613,11 @@ impl std::fmt::Display for DescribeBlocker {
 fn template_for(result: Outcome, reason: &str) -> String {
     let label = |pass| if pass { "PASS" } else { "FAIL" };
     match result {
+        Outcome::WifComp(domain) => domain.template(reason),
         Outcome::Exact(pass) => format!("mode=EXACT outcome={} reason={reason}", label(pass)),
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
-        Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::Tainted { pass, source } => format!("mode=TAINTED source={source} outcome={} sample_only=true coverage=observed_sample reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -611,6 +647,7 @@ fn bit_set(encodings: u8) -> u64 {
 
 fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
     match outcome {
+        Outcome::WifComp(domain) => domain.category(conditional),
         Outcome::Exact(false) if conditional => Some(2),
         Outcome::Exact(false) => Some(1),
         Outcome::Assumed { pass: false, .. } => Some(2),
@@ -620,7 +657,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
-        Outcome::Tainted { pass: false } => Some(8),
+        Outcome::Tainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

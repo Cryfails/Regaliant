@@ -275,6 +275,7 @@ impl FramePictures {
         facts: Facts,
         timing: ReferenceTiming,
         rec: &mut VkRecorder<P>,
+        observe_fence: impl FnMut(Result<(), &'static str>),
     ) {
         let picture = self.pictures.get_mut(&key).expect("noted PRT read");
         let folder = self.out.join(&picture.name);
@@ -292,6 +293,7 @@ impl FramePictures {
                     timing,
                     &mut self.decoder,
                     rec,
+                    observe_fence,
                 )
             });
         let info = outcome
@@ -708,6 +710,7 @@ fn render<P: policy::Policy>(
     timing: ReferenceTiming,
     decoder: &mut gpu::Decoder,
     rec: &mut VkRecorder<P>,
+    mut observe_fence: impl FnMut(Result<(), &'static str>),
 ) -> Result<String, String> {
     let aspect = vk::ImageAspectFlags::from_raw(key.aspect);
     let format = Format::of(facts.format, aspect)?;
@@ -790,7 +793,7 @@ fn render<P: policy::Policy>(
             };
             let raw = reference.bytes().filter(|_| reference_issue.is_none());
             let mut read = |raw| {
-                decoder.read(
+                decoder.read_with_fence(
                     rec,
                     source,
                     format,
@@ -799,6 +802,7 @@ fn render<P: policy::Policy>(
                     first_plane % facts.samples,
                     raw,
                     max_allocation,
+                    &mut observe_fence,
                 )
             };
             let decoded = match read(raw) {

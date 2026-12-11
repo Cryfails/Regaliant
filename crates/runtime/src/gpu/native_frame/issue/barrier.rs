@@ -1075,6 +1075,11 @@ pub(super) fn cp_dword_aligned(byte_offset_or_len: u64) -> bool {
 }
 
 #[inline(always)]
+pub(super) fn cp_write_fits(offset: u64, len: u64, words: usize) -> bool {
+    cp_dword_aligned(offset) && len == 4 * words as u64
+}
+
+#[inline(always)]
 pub(super) fn cp_copy_length(src: u64, dst: u64) -> bool {
     src == dst && src != 0
 }
@@ -1323,7 +1328,7 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
         if words.is_empty() {
             return Ok(());
         }
-        if dst.offset % 4 != 0 || dst.len != 4 * words.len() as u64 {
+        if !cp_write_fits(dst.offset, dst.len, words.len()) {
             return Err(CP_UNALIGNED);
         }
         self.buffer_use(dst, Use::TransferDst);

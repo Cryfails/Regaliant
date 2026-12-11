@@ -73,11 +73,24 @@ fn write_only_image(res: &Resource) -> bool {
     res.kind == ResKind::Image && res.written && !res.read && !res.atomic
 }
 
-fn rects_at(
+fn rects_at<const WHAT_IF: bool>(
     shapes: &[StoreShape], l: &Launch<'_>, layers: (u32, u32), rel: u32,
+    mut decide: impl FnMut(&'static str, bool),
 ) -> Vec<(u32, CoverRect)> {
-    storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers)
-        .into_iter().filter(|r| r.1 == rel).map(|(y, _, r)| (y, r)).collect()
+    let rectangles = if WHAT_IF {
+        storeproof::dispatch_rects_with::<true, _>(shapes, l.user, l.groups, l.local, l.whole_groups, layers, &mut decide)
+    } else {
+        storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers)
+    };
+    rectangles.into_iter().filter_map(|(layer, mip, rect)| {
+        if mip == rel {
+            if WHAT_IF { decide("rect_mip_requested_level", true); }
+            Some((layer, rect))
+        } else {
+            if WHAT_IF { decide("rect_mip_other_level", false); }
+            None
+        }
+    }).collect()
 }
 
 #[inline]
@@ -102,12 +115,28 @@ fn apply<const WHAT_IF: bool>(
     branch(&mut trace, stage, instance, 0, true, "overwrite_notify", "overwrite_skip_notify");
     let layers = crate::gpu::native_frame::images::texture_layers(words);
     let count = std::cell::Cell::new(None);
+    // Store at most one visit per branch for this arm/done call, even
+    // when many layers or stores reach the same decision.
+    let decisions = std::cell::RefCell::new(Vec::new());
+    let observing = WHAT_IF && trace.as_deref_mut().is_some_and(|trace| trace.scope().is_some());
     notify(&|| {
-        let rectangles = rects_at(shapes, launch, layers, rel);
+        let rectangles = if observing {
+            rects_at::<true>(shapes, launch, layers, rel, |route, taken| {
+                let mut decisions = decisions.borrow_mut();
+                if !decisions.contains(&(route, taken)) {
+                    decisions.push((route, taken));
+                }
+            })
+        } else {
+            rects_at::<false>(shapes, launch, layers, rel, |_, _| {})
+        };
         if WHAT_IF { count.set(Some(rectangles.len())); }
         rectangles
     });
     if WHAT_IF {
+        for (route, taken) in decisions.into_inner() {
+            branch(&mut trace, ShadowCheck::OverwriteRects, instance, 2 + part, taken, route, route);
+        }
         let requested = count.get();
         branch(&mut trace, ShadowCheck::OverwriteRequest, instance, part, requested.is_some(),
             "overwrite_rectangles_requested", "overwrite_rectangles_not_requested");
@@ -295,6 +324,7 @@ pub(in crate::gpu::native_frame) mod tests {
             }
         }
         launch_shape_witnesses(at, &mut witness);
+        deciding_rectangle_witnesses(at, &mut witness);
     }
 
     fn launch_shape_witnesses(at: At, witness: &mut impl FnMut(&ShadowScope)) {
@@ -362,6 +392,90 @@ pub(in crate::gpu::native_frame) mod tests {
             let shape = StoreShape { x: Grid { axis: 0, shift: 1, bound }, y: None, slice: Slice::Plane, level: Level::Base };
             let launch = Launch { user: &user, groups: [groups, 1, 1], local: [local, 1, 1], whole_groups: true };
             audit_rectangles(at, &image, &W, shape, &launch, 0, expected, witness);
+        }
+    }
+
+    fn deciding_rectangle_witnesses(at: At, witness: &mut impl FnMut(&ShadowScope)) {
+        let image = res(ResKind::Image, true, false, false);
+        let array = [1, 0, 0, 13 << 28, 2, 0, 0, 0];
+        let grid = |axis| Grid { axis, shift: 1, bound: None };
+        let shape = StoreShape { x: grid(0), y: Some(grid(1)), slice: Slice::Plane, level: Level::Base };
+        let launch = Launch { user: &[0, 2, 3, u32::MAX], groups: [2; 3], local: [2; 3], whole_groups: true };
+        let mut check = |words, shape, launch: &Launch<'_>, mip, route, taken, has_rects| {
+            audit_rectangles(at, &image, words, shape, launch, mip, has_rects, &mut |scope| {
+                for part in 2..4 {
+                    assert!(scope.native_outcomes(ShadowCheck::OverwriteRects.rule(), part)
+                        .any(|outcome| outcome == (ShadowOutcome::Selector { taken, route })), "{route}, arm/done part {part}");
+                }
+                witness(scope);
+            })
+        };
+        // For each slice form: plane vs array, the endpoints of 0..layer
+        // count, a missing user word, and groups below/at/above that count.
+        assert_eq!(crate::gpu::native_frame::images::texture_layers(&array), (0, 3));
+        check(&W, shape, &launch, 0, "rect_slice_plane", true, true);
+        check(&array, shape, &launch, 0, "rect_slice_plane_on_array", false, false);
+        for (slice, route, taken) in [
+            (Slice::Const(0), "rect_slice_constant_in_range", true),
+            (Slice::Const(2), "rect_slice_constant_in_range", true),
+            (Slice::Const(3), "rect_slice_constant_outside_view", false),
+            (Slice::Const(u32::MAX), "rect_slice_constant_outside_view", false),
+            (Slice::User(0), "rect_slice_user_in_range", true),
+            (Slice::User(1), "rect_slice_user_in_range", true),
+            (Slice::User(2), "rect_slice_user_outside_view", false),
+            (Slice::User(3), "rect_slice_user_outside_view", false),
+            (Slice::User(4), "rect_slice_word_missing", false),
+        ] {
+            check(&array, StoreShape { slice, ..shape }, &launch, 0, route, taken, taken);
+        }
+        for (z, route, taken) in [
+            (0, "rect_slice_group_empty", false),
+            (2, "rect_slice_group_in_range", true),
+            (3, "rect_slice_group_in_range", true),
+            (4, "rect_slice_group_clamped", true),
+        ] {
+            let launch = Launch { groups: [2, 2, z], ..launch };
+            check(&array, StoreShape { slice: Slice::Group(2), ..shape }, &launch, 0, route, taken, taken);
+        }
+        // Both grid axes run this same predicate. Values on each side of
+        // the exact coordinate endpoint and each earlier rejection reach it.
+        for axis in 0..2 {
+            for (groups, local, bound, route, taken) in [
+                (0, 2, None, "rect_grid_no_groups", false),
+                (1, 3, None, "rect_grid_local_not_power_of_two", false),
+                (1, 1, None, "rect_grid_shift_mismatch", false),
+                (1, 2, Some(Bound::User(4)), "rect_grid_bound_word_missing", false),
+                (1, 2, Some(Bound::User(0)), "rect_grid_zero_extent", false),
+                (1, 2, Some(Bound::Const(0)), "rect_grid_zero_extent", false),
+                (1 << 23, 2, None, "rect_grid_unclamped", true),
+                ((1 << 23) + 1, 2, None, "rect_grid_outside_exact_extent", false),
+                ((1 << 23) + 1, 2, Some(Bound::Const(4)), "rect_grid_clamped", true),
+                (2, 2, Some(Bound::User(1)), "rect_grid_clamped", true),
+                (2, 2, Some(Bound::User(3)), "rect_grid_unclamped", true),
+            ] {
+                let mut launch = Launch { ..launch };
+                launch.groups[axis] = groups;
+                launch.local[axis] = local;
+                let grid = Grid { bound, ..grid(axis as u8) };
+                let shape = if axis == 0 { StoreShape { x: grid, ..shape } } else { StoreShape { y: Some(grid), ..shape } };
+                check(&W, shape, &launch, 0, route, taken, taken);
+            }
+        }
+        for slice in [Slice::Plane, Slice::Group(2)] {
+            let words = if slice == Slice::Plane { &W } else { &array };
+            for (level, mip, route, taken) in [
+                (Level::Base, 0, "rect_mip_base", true),
+                (Level::Const(15), 15, "rect_mip_constant", true),
+                (Level::User(2), 3, "rect_mip_user_in_register", true),
+                (Level::User(4), 0, "rect_mip_word_missing", false),
+                (Level::Const(16), 0, "rect_mip_other_level", false),
+                (Level::User(3), 0, "rect_mip_other_level", false),
+            ] {
+                check(words, StoreShape { slice, level, ..shape }, &launch, mip, route, taken, taken);
+            }
+            let shape = StoreShape { slice, level: Level::Const(1), ..shape };
+            check(words, shape, &launch, 1, "rect_mip_requested_level", true, true);
+            check(words, shape, &launch, 0, "rect_mip_other_level", false, false);
         }
     }
 

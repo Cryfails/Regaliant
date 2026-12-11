@@ -725,7 +725,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         Ok(v)
     }
 
-    fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
+    pub(super) fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
         let at = range.base + u64::from(off);
         let aligned = off & 3 == 0;
         let fits = u64::from(off) + 8 <= range.len;

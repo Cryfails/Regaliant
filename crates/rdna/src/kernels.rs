@@ -4055,19 +4055,31 @@ fn draw_argument_ordinal_selected<T, F, E>(ordinal: T, count: T, unsigned_less: 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectedDrawArguments {
     count: u32,
-    entered: bool,
+    branch: DrawArgumentOrdinalBranch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrawArgumentOrdinalBranch {
+    Enter,
+    Exit,
 }
 
 impl SelectedDrawArguments {
     pub fn count(self) -> u32 { self.count }
-    pub fn entered(self) -> bool { self.entered }
+    pub fn branch(self) -> DrawArgumentOrdinalBranch { self.branch }
 }
 
 pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArguments {
     use std::convert::Infallible;
     let count = word.map_or(count, |word| select_draw_argument_count(word, count, |a, b| Ok::<_, Infallible>(a.min(b))).unwrap());
-    let entered = draw_argument_ordinal_selected(0, count, |a, b| Ok::<_, Infallible>(a < b)).unwrap();
-    SelectedDrawArguments { count, entered }
+    let branch = draw_argument_ordinal_selected(0, count, |ordinal, count| {
+        Ok::<_, Infallible>(if ordinal < count {
+            DrawArgumentOrdinalBranch::Enter
+        } else {
+            DrawArgumentOrdinalBranch::Exit
+        })
+    }).unwrap();
+    SelectedDrawArguments { count, branch }
 }
 
 #[test]
@@ -4077,7 +4089,8 @@ fn draw_argument_selection_retains_each_count_boundary() {
             let selected = selected_draw_arguments(count, runtime);
             let want = runtime.map_or(count, |word| word.min(count));
             assert_eq!(selected.count(), want);
-            assert_eq!(selected.entered(), want != 0);
+            let branch = if want == 0 { DrawArgumentOrdinalBranch::Exit } else { DrawArgumentOrdinalBranch::Enter };
+            assert_eq!(selected.branch(), branch);
         }
     }
 }

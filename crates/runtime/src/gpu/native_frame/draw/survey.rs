@@ -33,6 +33,7 @@ mod native {
                 DrawGate::BufferDescriptor => super::STAGE_BUFFER,
                 DrawGate::EmptyBuffer => super::STAGE_EMPTY_BUFFER,
                 DrawGate::ImageTableIndex => super::STAGE_TABLE_SELECTION,
+                DrawGate::IndirectRecordSelection => super::INDIRECT_RECORDS,
                 DrawGate::Production(_) => unreachable!("production check requires a catalogue rule"),
             };
             Self { rule, branch }
@@ -80,8 +81,7 @@ fn production_selector(
     route: &'static str, check: ProductionCheck<bool>,
 ) {
     let branch = check.branch.expect("production selector was observed");
-    visit.survey(SurveyPredicate::production(rule, branch), part, operand, None,
-        Some(Outcome::Selector { taken: check.value, route }));
+    visit.survey(SurveyPredicate::production(rule, branch), part, operand, None, Some(route));
 }
 
 fn capture_mask(
@@ -853,15 +853,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         visit.guarded("argument_resolver_reached", |visit| {
             if let Some(selection) = selected {
-                let check = selected_arguments_check(selection);
-                production_selector(visit, INDIRECT_RECORDS, 0, Some(u64::from(selection.count())), "selected_indirect_records", check);
+                visit.survey(SurveyPredicate::from_branch(DrawBranch::indirect_record_selection(selection)),
+                    0, Some(u64::from(selection.count())), None, Some("selected_indirect_records"));
             } else {
                 // min(count_word, max) enters the resolver loop iff both unsigned
                 // inputs are nonzero. For an unproved input, zero and nonzero
                 // exhaust its domain and are independent of the other operand.
                 let selections = [0, 1].into_iter().flat_map(|word| {
                     [count.unwrap_or(0), count.unwrap_or(1)].into_iter().map(move |max| {
-                        selected_arguments_check(rdna::kernels::selected_draw_arguments(max, Some(word))).branch.unwrap()
+                        DrawBranch::indirect_record_selection(rdna::kernels::selected_draw_arguments(max, Some(word)))
                     })
                 });
                 visit.production_partition(INDIRECT_RECORDS, 0, Outcome::DrawDomain(Domain::IndirectSelection { max: count }), None, selections);
@@ -1737,22 +1737,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 }
 
 const RESOLVE_RECORDING_EXTENT: DrawRule = DrawRule::new(
-    "draw.resolve.recording_extent", "resolve_render_area_over_device",
+    "draw.resolve.recording_extent", refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT,
     "VUID-VkRenderingInfo-pNext-07815 and VUID-VkRenderingInfo-pNext-07816",
 );
 
-pub(super) fn what_if_resolve_render_area(pair: &super::super::msaa::ResolvePair, proof: Option<&'static str>, visit: &mut DrawVisit<'_>) {
-    let extent = (u64::from(pair.source.width) << 32) | u64::from(pair.source.height);
-    // The resolve recorder has no device-limit decision for this area.
-    // The attachless draw predicate cannot certify a different path.
-    let record = |visit: &mut DrawVisit<'_>| {
-        visit.check(RESOLVE_RECORDING_EXTENT, 0, Outcome::Unresolved("resolve_framebuffer_extent_production_check_absent"), Some(extent));
-    };
-    if let Some(proof) = proof {
-        visit.guarded(proof, record);
-    } else {
-        record(visit);
-    }
+pub(super) fn record_resolve_extent((width, height): (u32, u32), check: ProductionCheck<Result<(), &'static str>>, visit: &mut DrawVisit<'_>) {
+    let extent = (u64::from(width) << 32) | u64::from(height);
+    let _ = production(Some(visit), RESOLVE_RECORDING_EXTENT, 0, Some(extent), check);
 }
 
 const RESOLVE_UNREACHED: DrawRule = DrawRule::new(
@@ -1837,12 +1828,6 @@ pub(super) fn what_if_table_selection(
     let below = (boundary != 0).then(|| evaluate(boundary - 1));
     let at_or_above = evaluate(boundary);
     visit.table_index_partition(STAGE_TABLE_SELECTION, part, res as u64, entries, refusal, below, at_or_above);
-}
-
-fn selected_arguments_check(selection: rdna::kernels::SelectedDrawArguments) -> ProductionCheck<bool> {
-    ProductionCheck::new::<true>("rdna/kernels.rs::draw_argument_ordinal_selected", selection.entered(), |entered| {
-        if *entered { Ok(()) } else { Err("indirect_no_selected_record") }
-    })
 }
 
 fn what_if_zero(visit: &mut DrawVisit<'_>, count: Option<u32>) {

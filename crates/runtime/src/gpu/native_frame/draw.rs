@@ -127,6 +127,7 @@ pub mod refusal {
     /// mapping): the sampler object the view needs cannot be chosen on the CPU.
     /// A CB RESOLVE whose two slots are one image: Vulkan resolves into another image (VUID-VkRenderingAttachmentInfo-imageView-06861).
     pub const COLOR_SLOTS_ALIAS_RESOLVE: &str = "msaa_resolve_same_image";
+    pub const RESOLVE_EXTENT_OVER_DEVICE_LIMIT: &str = "resolve_extent_over_device_limit";
     pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
     /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
     pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
@@ -3344,6 +3345,7 @@ pub(super) enum DrawGate {
     BufferDescriptor,
     EmptyBuffer,
     ImageTableIndex,
+    IndirectRecordSelection,
     Production(&'static str),
 }
 
@@ -3353,8 +3355,21 @@ pub(super) enum DrawBranch {
     Refused(DrawGate, &'static str),
 }
 
+impl DrawBranch {
+    pub(super) fn indirect_record_selection(selection: rdna::kernels::SelectedDrawArguments) -> Self {
+        use rdna::kernels::DrawArgumentOrdinalBranch::{Enter, Exit};
+        let gate = DrawGate::IndirectRecordSelection;
+        match selection.branch() {
+            Enter => Self::Accepted(gate),
+            Exit => Self::Refused(gate, "indirect_no_selected_record"),
+        }
+    }
+}
+
 #[cfg(test)]
 impl DrawBranch {
+    const INDIRECT_RECORD_PREDICATE: &str = "rdna/kernels.rs::draw_argument_ordinal_selected";
+
     pub(super) fn predicate(self) -> &'static str {
         let gate = match self {
             Self::Accepted(gate) | Self::Refused(gate, _) => gate,
@@ -3367,8 +3382,16 @@ impl DrawBranch {
             DrawGate::BufferDescriptor => "draw.rs::StageIo::buffer_decision",
             DrawGate::EmptyBuffer => "draw.rs::DrawLane::empty_buffer",
             DrawGate::ImageTableIndex => "rdna/translate/mod.rs::ImageTableIndex::below",
+            DrawGate::IndirectRecordSelection => Self::INDIRECT_RECORD_PREDICATE,
             DrawGate::Production(function) => function,
         }
+    }
+
+    pub(super) fn identifies(self, predicate: &str) -> bool {
+        if predicate == Self::INDIRECT_RECORD_PREDICATE {
+            return matches!(self, Self::Accepted(DrawGate::IndirectRecordSelection) | Self::Refused(DrawGate::IndirectRecordSelection, _));
+        }
+        self.predicate() == predicate
     }
 }
 
@@ -3649,6 +3672,18 @@ fn framebuffer_fits_check<const OBSERVE: bool>((w, h): (u32, u32), (max_w, max_h
     ProductionCheck::new::<OBSERVE>("draw.rs::framebuffer_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE) }
     })
+}
+
+#[inline]
+fn resolve_framebuffer_extent<const OBSERVE: bool>(extent: (u32, u32), limits: (u32, u32)) -> ProductionCheck<Result<(), &'static str>> {
+    // VkRenderingInfo VUIDs 07815 and 07816 bound "the sum of renderArea.extent.width
+    // and renderArea.offset.x" and the corresponding sum for height. Both resolve offsets are zero.
+    let result = if framebuffer_fits(extent, limits) {
+        Ok(())
+    } else {
+        Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)
+    };
+    ProductionCheck::new::<OBSERVE>("draw.rs::resolve_framebuffer_extent", result, |result| *result)
 }
 
 #[inline]
@@ -5035,9 +5070,19 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     /// ends first (the uses are declared outside one). The resolve consumes the entire source extent, with no raster scissor.
     fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, at: At, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
+        let extent = (pair.source.width, pair.source.height);
+        let allowed = resolve_framebuffer_extent::<OBSERVE>(extent, self.dev.max_framebuffer());
+        let admission = allowed.value;
+        if OBSERVE && let Some(visit) = &mut shadow {
+            survey::record_resolve_extent(extent, allowed, visit);
+            if admission.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 0, refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT);
+            }
+        }
+        admission?;
         self.end_group();
         cx.images.refill_watch_begin();
-        let area = (0, 0, pair.source.width, pair.source.height);
+        let area = (0, 0, extent.0, extent.1);
         let src = if OBSERVE && let Some(visit) = &mut shadow {
             cx.images.color_pass_target_what_if(&mut cx.io, regs, 0, Some((area, 1)), visit)
         } else {
@@ -5066,7 +5111,6 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             survey::what_if_resolve_views(&src, &dst, visit);
         }
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
-            survey::what_if_resolve_render_area(&pair, Some("resolve_views_bound"), visit);
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = (src?, dst?);
@@ -5086,7 +5130,6 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 visit.result(survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
             }
             if plan.is_err() {
-                survey::what_if_resolve_render_area(&pair, Some("resolve_source_load_plan_legal"), visit);
                 survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
             }
         }
@@ -5097,7 +5140,6 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         ]);
         let used = cx.io.rec.failed().map_or(Ok(()), Err);
         if OBSERVE && let Some(visit) = &mut shadow {
-            survey::what_if_resolve_render_area(&pair, None, visit);
             visit.result(survey::RESOLVE_RECORDING, 0, &used, None);
             if used.is_err() {
                 survey::what_if_unreached_resolve_operations(visit, 1, "resolve_image_use_succeeds");

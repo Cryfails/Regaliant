@@ -412,7 +412,7 @@ fn query_inputs(images: &mut NativeImages<Diagnostics>) {
         varied(diag, CREATE_EXTENT_ROW, class, "the selected Vulkan image type and cube flag determine the applicable limits");
         let req = Request { width, height, depth, layers, volume: depth > 1,
             ..request(width, height, layers, 1, cube, format) };
-        assert_eq!(create_extent(diag, &req, &device, cube), fits);
+        assert_eq!(create_extent::<false>(diag, &req, &device, cube, None), fits);
     }
 }
 
@@ -1403,4 +1403,45 @@ pub(crate) fn fiximga_domains() -> [DomainProof<'static>; 9] {
             stop_inputs: &[],
         },
     ]
+}
+
+pub(crate) fn cube_extent_domains() -> WitnessBatch {
+    use createinfo::CubeLimits;
+    let features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let ask = Request { format, volume: false, cube: true, width: 64, height: 64, depth: 1, levels: 2, layers: 6 };
+    let fits = CubeLimits { extent: 64, layers: 6, mips: 2 };
+    let mut images = fixture();
+    // A cube candidate is a square 2D image. The smaller reported side bounds
+    // both dimensions, so side, array layers and mip count are the independent
+    // comparisons. A report may limit any combination, or offer no such image.
+    for (class, offer) in [
+        ("limit_fit", Some(fits)),
+        ("side_excess", Some(CubeLimits { extent: 63, ..fits })),
+        ("layer_excess", Some(CubeLimits { layers: 5, ..fits })),
+        ("mip_excess", Some(CubeLimits { mips: 1, ..fits })),
+        ("side_excess", Some(CubeLimits { extent: 63, layers: 5, mips: 1 })),
+        ("format_usage_unoffered", None),
+    ] {
+        images.active.cube_limits.clear();
+        varied(&images.contents.ledger.diagnostics, CUBE_EXTENT_ROW, class,
+            "legal square cube candidates versus the format and usage report's side, layer and mip limits");
+        for required in [true, false] {
+            let req = Request { cube: required, ..ask };
+            let result = images.create_spec_with_offer(&req, features, |_| offer);
+            let expected = createinfo::decide(&req, features, |_| offer);
+            assert_eq!(result, expected);
+            match (required, class, result) {
+                (_, "limit_fit", Ok(spec)) => assert!(spec.cube_ok),
+                (true, _, Err(name::IMAGE_CUBE_UNSUPPORTED)) => {}
+                (false, _, Ok(spec)) => assert!(!spec.cube_ok),
+                (_, _, other) => panic!("unexpected cube extent result: {other:?}"),
+            }
+        }
+    }
+    // A rectangular optional array never asks for the cube report.
+    let req = Request { width: 32, cube: false, ..ask };
+    let plain = images.create_spec_with_offer(&req, features, |_| panic!("rectangular images are not cube candidates")).unwrap();
+    assert!(!plain.cube_ok);
+    images.contents.ledger.diagnostics.what_if_visits().unwrap().take_sealed()
 }

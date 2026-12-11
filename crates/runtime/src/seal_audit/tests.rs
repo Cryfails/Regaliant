@@ -401,6 +401,7 @@ fn all_five_catalogues_use_one_audit() {
     let fiximga = crate::gpu::native_frame::images::fiximga_witnesses();
     let mut batches = fiximgb::fiximgb_native_decisions();
     batches.push(fiximga);
+    batches.push(crate::gpu::native_frame::images::cube_extent_domains());
     let mut domains = Vec::from(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);
     let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
@@ -416,7 +417,9 @@ fn all_five_catalogues_use_one_audit() {
     draw_batches.push(fixdrawsb::depth_import_preflight());
     draw_batches.push(fixdrawsb::depth_target_layouts());
     draw_batches.push(fixdrawsb::target_refill_plans());
-    draw_batches.push(fixdrawsb::target_materialization_routes());
+    draw_batches.push(fixdrawsb::target_alias_routes());
+    draw_batches.push(fixdrawsb::target_resize_routes());
+    draw_batches.extend(fixdrawsb::target_materialization_routes());
     batches.extend(draw_batches);
     domains.push(fixdrawsb::ATTACHMENT_EXTENT_PROOF);
     let proofs = Proofs { domains: &domains, ..Proofs::default() };

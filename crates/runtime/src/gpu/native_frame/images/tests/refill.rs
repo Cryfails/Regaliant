@@ -98,14 +98,17 @@ impl HoleSink for Sink {
 }
 
 /// An arena of one run of guest memory whose buffer writes carry stamps (as the real arena's).
-struct Arn {
+pub(super) struct Arn {
     w: Arc<Written>,
     run: OneRun,
 }
 
 impl Arn {
-    fn new(base: u64, len: usize) -> Arn {
+    pub(super) fn new(base: u64, len: usize) -> Arn {
         Arn { w: Arc::new(Written::default()), run: OneRun { base, bytes: vec![0; len], save_holes: Vec::new() } }
+    }
+    pub(super) fn record_device_write(&self, range: GuestRange) {
+        self.w.add(range.base, range.base + range.len);
     }
 }
 

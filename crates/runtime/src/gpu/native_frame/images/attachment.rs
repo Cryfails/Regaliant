@@ -306,31 +306,44 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
 /// A cover belongs to the retained image. The next capture can invalidate it through a changed
 /// backing block or a previous-frame writer the image ledger could not account for.
 pub(in crate::gpu::native_frame::images) fn keeps_cover(e: &Entry, (base, level, layer): (u64, u32, u32), f: &FrameStart) -> bool {
-    cover_carry(e, (base, level, layer), f).is_ok()
+    admit_carried_cover(&mut Evaluation::off(), e, (base, level, layer), f).is_ok()
 }
 
-pub(super) fn cover_carry(e: &Entry, (base, level, layer): (u64, u32, u32), f: &FrameStart) -> Result<(), &'static str> {
+#[inline(always)]
+pub(super) fn admit_carried_cover<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, cell: (u64, u32, u32), f: &FrameStart,
+) -> Result<(), &'static str> {
+    let cover = carried_cover_predicate(evaluation, e, cell, f);
+    rdna::consume_decision!(P, evaluation, "draw.attachment.carried_cover.consume", cover)
+}
+
+#[inline(always)]
+fn carried_cover_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, (base, level, layer): (u64, u32, u32), f: &FrameStart,
+) -> Result<(), &'static str> {
     if e.aspect != vk::ImageAspectFlags::COLOR || e.volume || level >= e.levels || layer >= e.layers {
-        return Err("carried_cover_cell_outside_color_image");
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.invalid_cell", Err("carried_cover_cell_outside_color_image"));
     }
     if f.prev.unknown_writer {
-        return Err("carried_cover_previous_writer_extent_unknown");
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.unknown_writer", Err("carried_cover_previous_writer_extent_unknown"));
     }
     if f.prev.surfaces.contains(&base) {
-        return Err("carried_cover_previous_surface_writer");
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.surface_writer", Err("carried_cover_previous_surface_writer"));
     }
     if f.prev.ranges.len() == 0 && f.changed.is_empty() {
-        return Ok(());
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.no_changes", Ok(()));
     }
     let bytes = e.cell_span(level, layer).map(|(start, end)| (start, end - start)).or(e.range);
-    let (base, len) = bytes.ok_or("carried_cover_cell_backing_span_missing")?;
+    let Some((base, len)) = bytes else {
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.missing_span", Err("carried_cover_cell_backing_span_missing"));
+    };
     if f.prev.ranges.overlaps(base, base.saturating_add(len)) {
-        return Err("carried_cover_previous_range_writer");
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.range_writer", Err("carried_cover_previous_range_writer"));
     }
     if crate::gpu::native_frame::images::ledger::meets_block(&f.changed, base, len) {
-        return Err("carried_cover_backing_block_changed");
+        return rdna::decide!(P, evaluation, "draw.attachment.carried_cover.changed_block", Err("carried_cover_backing_block_changed"));
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "draw.attachment.carried_cover.disjoint", Ok(()))
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {

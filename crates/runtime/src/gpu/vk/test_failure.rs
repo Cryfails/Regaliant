@@ -10,10 +10,12 @@ pub(crate) enum Call {
     ImageMemory { bytes: u64, dedicated: bool },
     HostBuffer(vk::BufferUsageFlags),
     AddressedBuffer(vk::BufferUsageFlags),
+    DeviceBuffer(vk::BufferUsageFlags),
     DetilePipeline,
     BufferView(vk::Format),
     DepthScratchView,
     DepthAttachmentView,
+    ColorAttachmentView,
 }
 
 thread_local! {

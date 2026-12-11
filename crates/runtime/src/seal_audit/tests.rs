@@ -508,6 +508,8 @@ fn all_five_catalogues_use_one_audit() {
     let image_batches = [&image_maps, &image_remap_layout, &image_pending_maps, &image_dense, &image_map_queues, &image_feed, &image_ring, &image_ring_forwarded, &image_ring_parsed, &image_attempt, &image_replay_map_order, &image_sparse_device, &image_alias, &image_alias_pending, &image_picture_drain];
 
     expected.extend(image_expected);
+    let (stage_writers, stage_writer_inputs) = stagedecode::stage_writer_attribution_fixtures();
+    expected.extend(stage_writer_inputs);
     let translation_runtime = [
         reader::wiftrans4b1::sealed_packet_extent_fixtures(),
         reader::fixtrreada::fixture_batch(),
@@ -516,7 +518,7 @@ fn all_five_catalogues_use_one_audit() {
         stagedecode::device_offer_seal_fixtures(),
         stagedecode::stage_register_seal_fixtures(),
         stagedecode::stage_close_fixtures(),
-        stagedecode::stage_writer_attribution_fixtures(),
+        stage_writers,
         draw::fixtrreadc::stage_route_fixtures(),
         stagedecode::fixtrreadc::stage_field_fixtures(),
         stagedecode::fixtrreadc::stage_plan_fixtures(),

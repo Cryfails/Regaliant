@@ -3939,8 +3939,14 @@ pub fn desc_resolve_table_probe<const PICTURES: bool>() -> (Vec<u32>, crate::sea
         accepted_texture_marker(&mut evaluation),
         mismatched_texture_marker(&mut evaluation),
         wrong_layout_texture_marker(&mut evaluation),
+        table_address_resolved_marker(&mut evaluation),
+        table_address_refused_marker(&mut evaluation),
+        table_words_read_marker(&mut evaluation),
+        table_words_refused_marker(&mut evaluation),
+        dispatch_group_accepted_marker(&mut evaluation),
+        dispatch_group_refused_marker(&mut evaluation),
     ];
-    assert_eq!(bits, [1, 2, 4]);
+    assert_eq!(bits, [1, 2, 4, 8, 16, 32, 64, 128, 256]);
     let code = build_desc_resolve::<PICTURES, true, false>(Some(bits)).expect("descriptor resolver table probe kernel");
     (code, schema)
 }
@@ -3959,6 +3965,39 @@ fn mismatched_texture_marker(evaluation: &mut crate::seal::Evaluation<'_, crate:
 
 fn wrong_layout_texture_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
     crate::decide!(crate::seal::TableProbeEmission, evaluation, "range.texture_spec.wrong_layout", TEXTURE_PROBE_WRONG_LAYOUT)
+}
+
+
+pub const TABLE_ADDRESS_RESOLVED: u32 = 8;
+pub const TABLE_ADDRESS_REFUSED: u32 = 16;
+pub const TABLE_WORDS_READ: u32 = 32;
+pub const TABLE_WORDS_REFUSED: u32 = 64;
+pub const TABLE_RESOLVER_MARK_OFFSET: u64 = 84;
+pub const DISPATCH_GROUP_ACCEPTED: u32 = 128;
+pub const DISPATCH_GROUP_REFUSED: u32 = 256;
+
+fn dispatch_group_accepted_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.indirect.groups.accepted", DISPATCH_GROUP_ACCEPTED)
+}
+
+fn dispatch_group_refused_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.indirect.groups.refused", DISPATCH_GROUP_REFUSED)
+}
+
+fn table_address_resolved_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.table.address.resolved", TABLE_ADDRESS_RESOLVED)
+}
+
+fn table_address_refused_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.table.address.refused", TABLE_ADDRESS_REFUSED)
+}
+
+fn table_words_read_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.table.words.read", TABLE_WORDS_READ)
+}
+
+fn table_words_refused_marker(evaluation: &mut crate::seal::Evaluation<'_, crate::seal::TableProbeEmission>) -> u32 {
+    crate::decide!(crate::seal::TableProbeEmission, evaluation, "wifcomp.table.words.refused", TABLE_WORDS_REFUSED)
 }
 
 
@@ -4188,7 +4227,9 @@ pub fn desc_resolve_probe() -> Vec<u32> {
 ///   vkCmdDispatchIndirect); with thread dimensions the counts are the threads divided by the local size, rounded up.
 /// The first failing record's code is the invocation's failure (the caller appends one HOLE entry); every failing record is zeroed.
 /// With a count word the records copied are the first `min(count word, count)` and that number is written to the ring.
-fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word) -> Rr<()> {
+fn args_body(
+    k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word, probe: Option<(Word, Word, [u32; 2])>,
+) -> Rr<()> {
     let zero = k.c(0);
     let one = k.c(1);
     let form = k.ld_at(job, 4 * u64::from(ARGS_FORM))?;
@@ -4262,7 +4303,23 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
                         let q = k.b.u_div(k.u64t, None, num, l64)?;
                         let q = k.lo(q)?;
                         let g = k.b.select(k.u32t, None, thread_dims, q, w)?;
+                        // VkDispatchIndirectCommand: "x must be less than or equal to"
+                        // maxComputeWorkGroupCount[0], and likewise for y and z
+                        // (VUIDs x-00417, y-00418, z-00419).
                         let o = k.b.u_greater_than(k.bool_, None, g, limit)?;
+                        if let Some((record, enabled, bits)) = probe {
+                            k.if_(enabled, |k| {
+                                let raw_at = k.at(record, 32 + 4 * j)?;
+                                let groups_at = k.at(record, 44 + 4 * j)?;
+                                let arm_at = k.at(record, 72 + 4 * j)?;
+                                let pass = k.c(bits[0]);
+                                let fail = k.c(bits[1]);
+                                let arm = k.b.select(k.u32t, None, o, fail, pass)?;
+                                k.st(raw_at, w)?;
+                                k.st(groups_at, g)?;
+                                k.st(arm_at, arm)
+                            })?;
+                        }
                         over = k.or(over, o)?;
                         outs.push(g);
                     }
@@ -4372,7 +4429,7 @@ fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
 }
 
 fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE: bool>(
-    texture_bits: Option<[u32; 3]>,
+    texture_bits: Option<[u32; 9]>,
 ) -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
@@ -4942,10 +4999,32 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 )
             },
         )?;
+        if let (Some(bits), Some((record, enabled))) = (texture_bits, probe) {
+            let observed = k.and(is_img, enabled)?;
+            k.if_(observed, |k| {
+                // The successful native f_eval branches above advance the captured count.
+                // A first word proves the dereference. A complete T# needs all eight words
+                // (AMD RDNA2 ISA Table 45), even if the binding lookup later refuses it.
+                let count = k.ld_at(record, 12)?;
+                let reached = k.ne(count, zero)?;
+                let eight = k.c(8);
+                let complete = k.eq(count, eight)?;
+                let address_ok = k.c(bits[3]);
+                let address_fail = k.c(bits[4]);
+                let words_ok = k.c(bits[5]);
+                let words_fail = k.c(bits[6]);
+                let address = k.b.select(k.u32t, None, reached, address_ok, address_fail)?;
+                let words = k.b.select(k.u32t, None, complete, words_ok, words_fail)?;
+                let mask = k.b.bitwise_or(k.u32t, None, address, words)?;
+                let target = k.at(record, TABLE_RESOLVER_MARK_OFFSET)?;
+                k.st(target, mask)
+            })?;
+        }
         // ---- the arguments of an indirect draw or dispatch: copied to the engine's ring, checked on the device
         let args_kind = k.c(JOB_ARGS);
         let is_args = k.eq(kind, args_kind)?;
-        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v))?;
+        let args_probe = probe.zip(texture_bits).map(|((record, enabled), bits)| (record, enabled, [bits[7], bits[8]]));
+        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v, args_probe))?;
         // ---- a buffer
         let ok = k.clean()?;
         let do_buf = k.and(is_buf, ok)?;
@@ -5395,6 +5474,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             },
         )?;
         if let Some((record, enabled)) = probe {
+            let enabled = k.and(is_img, enabled)?;
             k.if_(enabled, |k| {
                 let slot_at = k.dw(blk, out)?;
                 let slot = k.ld(slot_at)?;

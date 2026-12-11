@@ -35,6 +35,13 @@ pub struct WriterInput {
     pub run: Run,
 }
 
+/// The writer log's frame-local clock, held at the consumer's read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterRead {
+    pub frame: u64,
+    pub position: u64,
+}
+
 /// Supplied by the evaluator's operand provider before entering the predicate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Provenance {
@@ -56,6 +63,20 @@ pub enum Provenance {
         entries: u32,
         slot: Option<u32>,
         partition: Option<TablePartition>,
+    },
+    DeviceTableLookup {
+        resource: usize,
+        index: u32,
+        entries: u32,
+        slot: Option<u32>,
+    },
+    DispatchIndirect {
+        axis: u8,
+        raw: u32,
+        groups: u32,
+        limit: u32,
+        local_threads: Option<u32>,
+        writer: Option<(WriterInput, WriterRead)>,
     },
     TextureDescriptor {
         resource: usize,
@@ -84,6 +105,7 @@ pub enum Provenance {
         preserved: &'static str,
     },
     Tainted(WriterInput),
+    OrderedWriter { writer: WriterInput, read: WriterRead },
     Varied {
         domain: &'static str,
         representative: &'static str,
@@ -107,10 +129,12 @@ impl Provenance {
             Self::Exact { .. } | Self::CommandOperand { .. } | Self::TextureDescriptor { .. }
             | Self::TableLookup { partition: None, .. } => InputKind::Exact,
             Self::Premise { .. } => InputKind::Premise,
-            Self::Tainted(_) | Self::TextureBinding { writer: Some(_), .. } => InputKind::Tainted,
+            Self::Tainted(_) | Self::OrderedWriter { .. } | Self::TextureBinding { writer: Some(_), .. }
+            | Self::DispatchIndirect { writer: Some(_), .. } => InputKind::Tainted,
             Self::TextureBinding { writer: None, .. } => InputKind::Exact,
-            Self::Varied { .. } | Self::TableLookup { partition: Some(_), .. } => InputKind::Varied,
-            Self::Device { .. } => InputKind::Device,
+            Self::Varied { .. } | Self::TableLookup { partition: Some(_), .. }
+            | Self::DispatchIndirect { writer: None, .. } => InputKind::Varied,
+            Self::Device { .. } | Self::DeviceTableLookup { .. } => InputKind::Device,
         }
     }
 }
@@ -725,7 +749,7 @@ impl private::Sealed for On {
 /// translating the shader produces no decisive witness.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TableProbeSeal {
-    markers: [Option<&'static Branch>; 4],
+    markers: [Option<&'static Branch>; 9],
 }
 
 pub(crate) struct TableProbeEmission;
@@ -743,7 +767,7 @@ impl EvaluationPolicy for TableProbeEmission {
 impl private::Sealed for TableProbeEmission {
     fn stage(markers: &mut &mut TableProbeSeal, branch: &'static Branch) {
         let slot = markers.markers.iter_mut().find(|slot| slot.is_none())
-            .expect("four registered table probe outcomes");
+            .expect("registered table probe outcomes");
         *slot = Some(branch);
     }
 
@@ -763,7 +787,7 @@ pub unsafe fn stage_table_probe_readback(
     mask: u32,
     predicate: &str,
 ) {
-    if mask & !0xf != 0 {
+    if mask >> schema.markers.len() != 0 {
         return;
     }
     for (bit, branch) in schema.markers.iter().enumerate() {

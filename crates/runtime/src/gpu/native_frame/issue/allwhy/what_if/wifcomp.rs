@@ -1367,6 +1367,10 @@ fn wifcomp_seal_audit() {
     let covered = covered.len();
     rows.extend(draw.catalogue_rows().unwrap());
     entries.extend(draw.entries().unwrap());
+    // The shared table capture also visits the range family's table rows.
+    let range = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifrange").unwrap();
+    rows.extend(range.catalogue_rows().unwrap());
+    entries.extend(range.entries().unwrap());
     use crate::gpu::native_frame::issue::sched::fixcompc_fixtures;
     let mut domains = Vec::from(seal_domain_proofs());
     domains.extend(fixcompa_domain_proofs());
@@ -1380,7 +1384,10 @@ fn wifcomp_seal_audit() {
     let (lane_batches, lane_inputs) = fixcompa_seal_fixtures();
     batches.extend(lane_batches);
     expected.extend(lane_inputs);
-    let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures());
+    // The fenced table and indirect-argument readbacks of the one GPU-branch capture.
+    let (table, table_inputs) = crate::gpu::native_frame::issue::allwhy::what_if::table_readback::tests::sealed_table_decisions();
+    expected.extend(table_inputs.iter().filter(|input| input.row.family == "wifcomp").cloned());
+    let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures()).chain(std::iter::once(table));
     let audit = verify(rows.iter().copied(), &entries, batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
     assert_eq!(audit.family_gap_rows("wifcomp"), compute_rows - covered, "{}", audit.report());

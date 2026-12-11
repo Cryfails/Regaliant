@@ -1,9 +1,9 @@
-//! Exact replay log attribution for stage input ranges. The log can contain skipped writes.
+//! Publish stage read attribution after the recorder's existing fence.
 
 use super::super::compute::{At, GuestRange};
+use super::super::issue::allwhy::{WriterView, writer_log::ReadWriters};
 use super::super::issue::allwhy::what_if::{On, Policy, Scope, wiftrans::Check};
-use super::super::issue::allwhy::{AttributedBytes, ByteWriter, StageWriterView};
-use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Provenance, RowKey, Run};
 
 const PROGRAM: RowKey<'static> = RowKey {
     family: "wiftrans",
@@ -25,150 +25,170 @@ const PAYLOAD: RowKey<'static> = RowKey {
     ..PROGRAM
 };
 
-const WRITER_UNRECORDED: &str = "writer_unrecorded";
+pub(crate) struct Pending {
+    at: At,
+    stage: u8,
+    check: Check,
+    row: RowKey<'static>,
+    view: WriterView,
+    ranges: Vec<GuestRange>,
+}
 
 fn check_coverage<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    view: &StageWriterView,
-    ranges: &[GuestRange],
-) -> Result<Vec<AttributedBytes>, &'static str> {
-    let mut attributed = Vec::new();
-    for range in ranges {
-        let Some(end) = range.base.checked_add(range.len) else {
-            return rdna::decide!(
-                P,
-                evaluation,
-                "translation.stage.writer.range_overflow",
-                Err(WRITER_UNRECORDED)
-            );
-        };
-        attributed.extend(view.attribution(range.base..end));
+    evidence: ReadWriters,
+) -> Result<Vec<rdna::seal::WriterInput>, &'static str> {
+    match evidence.refusal {
+        Some("writer_ambiguous") => rdna::decide!(
+            P, evaluation, "translation.stage.writer.ambiguous", Err("writer_ambiguous")
+        ),
+        Some(_) => rdna::decide!(
+            P, evaluation, "translation.stage.writer.unrecorded", Err("writer_unrecorded")
+        ),
+        None => rdna::decide!(
+            P, evaluation, "translation.stage.writer.recorded", Ok(evidence.known)
+        ),
     }
-    if attributed
-        .iter()
-        .any(|span| span.writer == ByteWriter::Unrecorded)
-    {
-        return rdna::decide!(
-            P,
-            evaluation,
-            "translation.stage.writer.unrecorded",
-            Err(WRITER_UNRECORDED)
-        );
-    }
-    rdna::decide!(
-        P,
-        evaluation,
-        "translation.stage.writer.recorded",
-        Ok(attributed)
-    )
 }
 
 fn stage_report<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    view: &StageWriterView,
-    ranges: &[GuestRange],
+    evidence: ReadWriters,
+    frame: usize,
 ) -> String {
-    let result = check_coverage(evaluation, view, ranges);
-    let detail = match &result {
-        Ok(spans) => format!(
-            "stage_input_writer_output_unproved frame={} attribution={spans:?}",
-            view.frame()
-        ),
-        Err(reason) => format!("{reason} frame={}", view.frame()),
+    let report = match check_coverage(evaluation, evidence) {
+        Ok(writers) => format!("stage_input_writer_known frame={frame} attribution={writers:?}"),
+        Err(reason) => format!("{reason} frame={frame}"),
     };
-    // The branch chose the report's attribution or refusal. No stage data came from this log.
-    rdna::consume_decision!(P, evaluation, "translation.stage.writer.consume", detail)
+    rdna::consume_decision!(P, evaluation, "translation.stage.writer.consume", report)
 }
 
-pub(super) fn report(
-    scope: &mut Scope,
-    at: At,
-    check: Check,
-    ranges: &[GuestRange],
-) -> Option<String> {
-    let view = scope.stage_writers.clone()?;
+pub(super) fn capture(scope: &mut Scope, at: At, stage: u8, check: Check, ranges: &[GuestRange]) {
+    if ranges.is_empty() { return; }
+    let Some(view) = scope.stage_writers.clone() else { return };
     let row = match check {
         Check::ProgramBytes => PROGRAM,
         Check::Resources => RESOURCES,
         Check::StagePayload => PAYLOAD,
-        _ => return Some(stage_report(&mut Evaluation::off(), &view, ranges)),
+        _ => return,
     };
-    let Some(run) = scope.shader_checks.seal_run() else {
-        return Some(stage_report(&mut Evaluation::off(), &view, ranges));
-    };
-    Some(observe(On::seal_batch(scope), run, at, row, &view, ranges))
+    scope.pending_stage_writers.push(Pending { at, stage, check, row, view, ranges: ranges.to_vec() });
 }
 
-fn observe(
-    batch: &mut rdna::seal::WitnessBatch,
-    run: rdna::seal::Run,
-    at: At,
-    row: RowKey<'static>,
-    view: &StageWriterView,
-    ranges: &[GuestRange],
-) -> String {
-    use rdna::seal::{Input, Occurrence, Provenance};
-    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
-        row,
-        run,
-        scenario: "stage_writer_attribution",
-        class: "command_log_prefix",
-        occurrence: Occurrence {
-            command: at.cmd(),
-            version: at.submit,
-            generation: at.packet,
-        },
-        provenance: Provenance::Exact {
-            facts: "requested stage input bytes and replay writer log prefix",
-        },
-        device_offer: 0,
-        specialization: "stage_input_range",
-    });
-    stage_report(&mut evaluation, view, ranges)
+pub(crate) fn finish(scope: &mut Scope, run: Option<Run>) {
+    for pending in std::mem::take(&mut scope.pending_stage_writers) {
+        let frame = pending.view.frame();
+        let query_run = run.unwrap_or(Run::Fixture);
+        let evidence = ReadWriters::query(&pending.view, &pending.ranges, query_run);
+        let detail = if let Some(run) = run {
+            let class = evidence.refusal.unwrap_or("known");
+            let at_read = |writer| pending.view.prefix().map(|read| Provenance::OrderedWriter { writer, read: read.into() });
+            let provenance = match (&evidence.tainted, evidence.refusal) {
+                (Some(_), None) => evidence.known.first().cloned().and_then(at_read),
+                (Some(writer), Some(_)) => at_read(writer.clone()),
+                (None, None) => Some(Provenance::Exact { facts: "exact read and completed writer span" }),
+                (None, Some(_)) => None,
+            };
+            if let Some(provenance) = provenance {
+                let mut evaluation = Evaluation::<On>::begin(On::seal_batch(scope), || Input {
+                    row: pending.row, run, scenario: "stage_writer_attribution", class,
+                    occurrence: Occurrence {
+                        command: pending.at.cmd(), version: pending.at.submit, generation: pending.at.packet,
+                    },
+                    provenance, device_offer: 0, specialization: "stage_input_range",
+                });
+                stage_report(&mut evaluation, evidence, frame)
+            } else {
+                stage_report(&mut Evaluation::off(), evidence, frame)
+            }
+        } else {
+            stage_report(&mut Evaluation::off(), evidence, frame)
+        };
+        scope.shader_checks.detail(pending.at, pending.stage, &[format!(
+            "{} {detail} requested={:?}", pending.check.metadata().0, pending.ranges,
+        ).into()]);
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn stage_writer_attribution_fixtures() -> rdna::seal::WitnessBatch {
-    use super::super::issue::allwhy::Frame;
-    use rdna::seal::{Outcome, Run, WitnessBatch};
-    let frame = Frame::new(3);
-    let mut log = vec![(8, 16, 90, false), (12, 16, 7, true)];
-    frame.update_writes(&log);
-    let held = frame.stage_writer_view();
-    log.push((16, 20, 3, true));
-    frame.update_writes(&log);
-    let at = At {
-        queue: 0,
-        submit: 2,
-        seq: 100,
-        packet: 0,
+pub(crate) fn stage_writer_attribution_fixtures() -> (rdna::seal::WitnessBatch, Vec<Input>) {
+    use super::super::issue::allwhy::{CollectWithWhatIf as D, ReplayDiagnostics};
+    use super::super::issue::allwhy::writer_log::{
+        ExecutedWrite, Extent, Predication, Resource, Strength, WriterFence, WriterFences, WriterOwner,
     };
-    let mut batch = WitnessBatch::default();
-    for row in [PROGRAM, RESOURCES, PAYLOAD] {
-        for (range, outcome, reason) in [
-            (
-                GuestRange { base: 8, len: 8 },
-                Outcome::Pass,
-                "stage_input_writer_output_unproved",
-            ),
-            (
-                GuestRange { base: 8, len: 12 },
-                Outcome::Fail,
-                WRITER_UNRECORDED,
-            ),
-            (
-                GuestRange {
-                    base: u64::MAX - 1,
-                    len: 4,
-                },
-                Outcome::Fail,
-                WRITER_UNRECORDED,
-            ),
-        ] {
-            let report = observe(&mut batch, Run::Fixture, at, row, &held, &[range]);
-            assert!(report.starts_with(reason), "{report}");
-            assert_eq!(batch.events().last().unwrap().0.outcome(), outcome);
+    use super::super::issue::seam::Unrun;
+    let at = |seq| At { queue: 0, submit: 2, seq, packet: 0x1000 + seq * 4 };
+    let mut collected = D::start(&Default::default(), 3);
+    let frame = D::collecting(&mut collected);
+    let mut recorder = WriterFences::default();
+    recorder.attach(frame);
+
+    let mut unrun = Unrun { cmd: at(1).cmd(), ..Unrun::default() };
+    let tainted = GuestRange { base: 0x2000, len: 16 };
+    let exact = GuestRange { base: 0x3000, len: 16 };
+    unrun.note(tainted);
+    frame.import_writer_notes(&unrun, Some(WriterOwner { at: at(1), opcode: 0 }));
+    let publish = |seq, range, strength| {
+        let write = frame.reserve_writer(&unrun, Extent::exact(range).unwrap(), ExecutedWrite {
+            owner: Some(WriterOwner { at: at(seq), opcode: 0 }), strength,
+            resource: Resource::Buffer, predication: Predication::Unconditional, origin: None,
+        }, false);
+        frame.finish_writer(write, true);
+    };
+    let missing = frame.writer_read_view(&unrun, None);
+    publish(2, tainted, Strength::Definite);
+    let known = frame.writer_read_view(&unrun, None);
+    publish(3, tainted, Strength::May);
+    let ambiguous = frame.writer_read_view(&unrun, None);
+    publish(4, exact, Strength::Definite);
+    let clean = frame.writer_read_view(&unrun, None);
+
+    let reader = at(10);
+    let scenarios = [
+        (&missing, tainted, "writer_unrecorded", Some(1)),
+        (&known, tainted, "known", Some(2)),
+        (&ambiguous, tainted, "writer_ambiguous", Some(1)),
+        (&clean, exact, "known", None),
+    ];
+    let mut scope = Scope::default();
+    for check in [Check::ProgramBytes, Check::Resources, Check::StagePayload] {
+        for (view, range, _, _) in scenarios {
+            scope.stage_writers = Some(view.clone());
+            capture(&mut scope, reader, 0, check, &[range]);
         }
     }
-    batch
+    assert!(On::seal_batch(&mut scope).events().next().is_none());
+    recorder.finish(true);
+    let mut expected = Vec::new();
+    for row in [PROGRAM, RESOURCES, PAYLOAD] {
+        for (view, range, class, owner) in scenarios {
+            let result = ReadWriters::query(view, &[range], Run::Fixture);
+            let provenance = if let Some(owner) = owner {
+                let writer = if class == "known" { result.known.into_iter().next() } else { result.tainted };
+                let writer = writer.expect("fixture has a source for the T input");
+                assert_eq!(writer.writer.command, at(owner).cmd());
+                Provenance::OrderedWriter { writer, read: view.prefix().unwrap().into() }
+            } else {
+                Provenance::Exact { facts: "exact read and completed writer span" }
+            };
+            expected.push(Input {
+                row, run: Run::Fixture, scenario: "stage_writer_attribution", class,
+                occurrence: Occurrence { command: reader.cmd(), version: reader.submit, generation: reader.packet },
+                provenance, device_offer: 0, specialization: "stage_input_range",
+            });
+        }
+    }
+    finish(&mut scope, Some(Run::Fixture));
+    let batch = std::mem::take(On::seal_batch(&mut scope));
+    assert_eq!(batch.events().count(), expected.len());
+    for input in &expected {
+        assert!(batch.events().any(|(_, _, seen)| seen == input), "{input:?}");
+    }
+    (batch, expected)
+}
+
+#[cfg(test)]
+#[test]
+fn stage_writer_attribution_uses_completed_read_prefix() {
+    let _ = stage_writer_attribution_fixtures();
 }

@@ -71,7 +71,7 @@ pub(crate) use wiftrans::mrt_seal_fixtures;
 mod field_seal;
 mod outcome_seal;
 mod close_seal;
-mod writer_seal;
+pub(super) mod writer_seal;
 #[cfg(test)]
 pub(crate) use writer_seal::stage_writer_attribution_fixtures;
 #[cfg(test)]

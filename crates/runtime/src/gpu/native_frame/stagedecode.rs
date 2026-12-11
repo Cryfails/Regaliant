@@ -61,6 +61,9 @@ pub(crate) mod translation_checks;
 mod wiftrans;
 mod predicate;
 mod offer_seal;
+mod register_seal;
+#[cfg(test)]
+pub(crate) use register_seal::stage_register_seal_fixtures;
 #[cfg(test)]
 pub(crate) use offer_seal::device_offer_seal_fixtures;
 #[cfg(test)]
@@ -2534,14 +2537,30 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn vertex_spec_impl(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.adopt_vertex_registers(regs, base_instance, &mut evaluation)
+    }
+
+    #[inline]
+    fn adopt_vertex_registers<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Spec, Refuse> {
+        let result = self.check_vertex_registers(regs, base_instance, evaluation);
+        rdna::consume_decision!(P, evaluation, "translation.stage.registers.vertex.consume", result)
+    }
+
+    fn check_vertex_registers<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Spec, Refuse> {
         let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
         // The NGG stage only: no LS, HS, ES, GS or legacy VS stage on and NGG primitive generation on (`FIELDS`, `Gated`).
         if vertex_legacy_stages(stages) {
-            return Err(failed(LEGACY_STAGE_ENABLED));
+            return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.legacy", Err(failed(LEGACY_STAGE_ENABLED)));
         }
         let f = folded();
         if let (Some(d), _) = predicate::interface(regs, &f.vertex, &f.vertex_choices, &[], true) {
-            return Err(failed(d));
+            return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.interface", Err(failed(d)));
         }
         let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
@@ -2552,7 +2571,7 @@ impl<C: Census> NativeStages<C> {
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
-        Ok(spec)
+        rdna::decide!(P, evaluation, "translation.stage.registers.vertex.accept", Ok(spec))
     }
 
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
@@ -2583,6 +2602,26 @@ impl<C: Census> NativeStages<C> {
     fn pixel_spec_with_exports<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
         evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+    ) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut registers = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.adopt_pixel_registers::<COUNT, OBSERVE, P, _>(regs, modes, evaluation, &mut registers, visit)
+    }
+
+    #[inline]
+    fn adopt_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+    ) -> Result<Spec, Refuse> {
+        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, visit);
+        rdna::consume_decision!(Q, registers, "translation.stage.registers.pixel.consume", result)
+    }
+
+    fn check_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
         mut visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
     ) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
@@ -2597,29 +2636,29 @@ impl<C: Census> NativeStages<C> {
         let per_sample = sampled.passes();
         let free = pixel_free_fields(per_sample);
         if let (Some(d), _) = predicate::interface(regs, &f.pixel, &f.pixel_choices, free, false) {
-            return Err(failed(d));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
         }
         if per_sample {
             // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
             // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
             // to the sample), so the value a program would read is not the one Vulkan offers.
             if sample_position_bad(ctx(SPI_BARYC_CNTL)) {
-                return Err(failed("ps_per_sample_pos_float_location"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.sample_position", Err(failed("ps_per_sample_pos_float_location")));
             }
             if sample_coverage_bad(ctx(SPI_PS_INPUT_ADDR)) {
-                return Err(failed("ps_per_sample_coverage"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.sample_coverage", Err(failed("ps_per_sample_coverage")));
             }
         }
         // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
         if !pixel_input_layout_matches(ctx(SPI_PS_INPUT_ENA), ctx(SPI_PS_INPUT_ADDR)) {
-            return Err(failed("ps_input_ena"));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_layout", Err(failed("ps_input_ena")));
         }
         let Some(input_count) = pixel_input_count(in_control) else {
-            return Err(failed("ps_in_control_count"));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed("ps_in_control_count")));
         };
         let col = ctx(SPI_SHADER_COL_FORMAT);
-        if predicate::adopt_export_formats::<OBSERVE, P>(evaluation, col, &mut visit).is_some() {
-            return Err(failed("spi_col_format"));
+        if predicate::adopt_export_formats::<OBSERVE, P>(exports, col, &mut visit).is_some() {
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.mrt", Err(failed("spi_col_format")));
         }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
@@ -2641,21 +2680,21 @@ impl<C: Census> NativeStages<C> {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
             if !pixel_control_valid(c, f.cntl_mask) {
-                return Err(failed("ps_input_control_bits"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_bits", Err(failed("ps_input_control_bits")));
             }
             controls.push(c);
             // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
             // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
             // FLAT_SHADE): the translator has no passthrough form.
             if pixel_input_offset_bad(c) {
-                return Err(failed("ps_input_offset"));
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_offset", Err(failed("ps_input_offset")));
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
         }
         spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
         // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
         if !pixel_wrap_supported(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
-            return Err(failed(translate::CYL_WRAP_UNOFFERED));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_wrap", Err(failed(translate::CYL_WRAP_UNOFFERED)));
         }
         let count_words = translation_decision!(PixelCensus, COUNT && C::ENABLED, |value: &bool| *value);
         if OBSERVE {
@@ -2679,9 +2718,11 @@ impl<C: Census> NativeStages<C> {
         // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
         // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
         spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
-        spec.pops_interlock = pixel_pops(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock)
-            .map_err(|name| Refuse { name, detail: name, addr: None })? == targets::PopsForm::Interlock;
-        Ok(spec)
+        spec.pops_interlock = match pixel_pops(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock) {
+            Ok(form) => form == targets::PopsForm::Interlock,
+            Err(name) => return rdna::decide!(Q, registers, "translation.stage.registers.pixel.pops", Err(Refuse { name, detail: name, addr: None })),
+        };
+        rdna::decide!(Q, registers, "translation.stage.registers.pixel.accept", Ok(spec))
     }
 
     /// The fields every graphics stage's spec has from the engine's options and the device alone.

@@ -328,7 +328,7 @@ pub(crate) fn record_stage(
             reason,
         );
         use super::wiftrans_stage::{PIXEL_EXPORT, PS_EXPORT_EXIT};
-        if !matches!(check, Check::Offer | Check::ExportFormat | Check::Site(PIXEL_EXPORT | PS_EXPORT_EXIT)) {
+        if !matches!(check, Check::Offer | Check::StageSpec | Check::ExportFormat | Check::Site(PIXEL_EXPORT | PS_EXPORT_EXIT)) {
             scope.checks.get_mut(&at).unwrap().last_mut().unwrap().translation_native =
                 Some(super::TranslationPredicate::Stage(visit));
         }

@@ -644,6 +644,13 @@ pub(super) fn domain<C: Census>(
     vertex: bool,
     instance: Option<u16>,
 ) -> (Outcome, Option<Regs>) {
+    domain_with_trials(stages, regs, vertex, instance, None)
+}
+
+pub(super) fn domain_with_trials<C: Census>(
+    stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
+    mut trials: Option<register_seal::RegisterTrials<'_>>,
+) -> (Outcome, Option<Regs>) {
     let mut pass = None;
     let mut fail = false;
     // This projection fixes all accepted-mask clauses in each reachable
@@ -662,14 +669,22 @@ pub(super) fn domain<C: Census>(
             &[],
             &clauses,
             false,
-            &mut |r| translation_input!(VertexSpec, stages.vertex_spec(r, instance), |_| {
-                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
-            }).is_ok(),
+            &mut |r| {
+                if let Some(trials) = trials.as_mut() {
+                    return trials.trial(stages, r, true, instance).is_ok();
+                }
+                translation_input!(VertexSpec, stages.vertex_spec(r, instance), |_| {
+                    Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
+                }).is_ok()
+            },
             &mut pass,
             &mut fail,
         );
     } else {
         let mut native = |r: &Regs| {
+            if let Some(trials) = trials.as_mut() {
+                return trials.trial(stages, r, false, instance).is_ok();
+            }
             translation_input!(PixelSpec, stages.pixel_spec_impl::<false>(r, crate::gpu::offer_modes::current()), |_| {
                 Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
             }).is_ok()

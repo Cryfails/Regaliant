@@ -373,6 +373,7 @@ fn all_five_catalogues_use_one_audit() {
         reader::wiftrans4b1::sealed_packet_extent_fixtures(),
         stagedecode::mrt_seal_fixtures(),
         stagedecode::device_offer_seal_fixtures(),
+        stagedecode::stage_register_seal_fixtures(),
     ];
     let live_only = reader::wiftrans4b1::live_only_reader_proofs();
     let audit = verify(rows, &entries, &translation_runtime, AuditMode::UNIT, &Proofs {

@@ -104,7 +104,6 @@ const ROWS: &[(&str, Decision, Input)] = &[
     ),
     ("stage.program.bytes", Program, Tainted(PROGRAM_WORDS)),
     ("stage.plan.format", FormatPlan, Values(FORMAT_FIELDS)),
-    ("stage.spec", VertexSpec, Values(STAGE_FIELDS)),
     ("stage.resources", Resources, Tainted(DESCRIPTOR_WORDS)),
     (
         "shader.translation.output",
@@ -924,9 +923,6 @@ pub(crate) fn translation_refusal_audit_visits_deciding_branches() -> Vec<String
             fields[1] == row && fields[3] == input.mode() && fields[5] == check
         }) {
             missing.push(format!("{row}: expected catalogue mode {} and {check}", input.mode()));
-        }
-        if row == "stage.spec" && !witness_pair(&seen, PixelSpec, input) {
-            missing.push(format!("{row}: missing pixel field-domain pair"));
         }
         if !witness_pair(&seen, predicate, input) {
             let observed = seen.iter().filter(|w| w.hit.predicate == predicate).collect::<Vec<_>>();

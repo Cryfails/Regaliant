@@ -2789,7 +2789,12 @@ impl Visit<'_, '_> {
         let stand_in = if exact {
             None
         } else {
-            let (domain, candidate) = spec_domain::domain(stages, regs, vertex, slot);
+            use crate::gpu::native_frame::issue::allwhy::what_if::Policy;
+            let run = self.scope.shader_checks.seal_run();
+            let trials = run.map(|run| register_seal::RegisterTrials {
+                batch: <rdna::seal::On as Policy>::seal_batch(self.scope), run, at: self.at,
+            });
+            let (domain, candidate) = spec_domain::domain_with_trials(stages, regs, vertex, slot, trials);
             self.source(stage, site, domain, None, "stage_register_predicates");
             self.check(stage, Check::StageSpec, domain, None, "stage_register_predicates");
             Some(candidate?)

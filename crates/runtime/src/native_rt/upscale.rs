@@ -1005,6 +1005,22 @@ fn covers(i: &Img, size: (u32, u32)) -> bool {
     i.width >= size.0 && i.height >= size.1
 }
 
+/// The jitter of view `j` in pixels of a colour of `render` (x right, y down): the title's
+/// offset in clip units, its scale half a pixel's width or less, made pixels of the render
+/// size.
+fn jitter_px(j: Option<crate::jitter::Jitter>, render: (u32, u32)) -> (f32, f32) {
+    j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32))
+}
+
+/// The jitter of flip `flip`'s view where it is beyond half a pixel at its colour's size
+/// `render`: the view was made for another render size (the frame a change of size reaches
+/// first). The upscalers take offsets within half a pixel: XeSS refused such a frame and was not
+/// used again (run 20261211-075205).
+fn jitter_beyond(flip: u64, render: (u32, u32)) -> Option<(f32, f32)> {
+    let j = jitter_px(crate::jitter::for_flip(flip), render);
+    (j.0.abs() > 0.5 || j.1.abs() > 0.5).then_some(j)
+}
+
 fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let say = |e: String| {
@@ -1024,7 +1040,7 @@ fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
         return;
     }
     let j = crate::jitter::for_flip(flip);
-    let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
+    let jitter = jitter_px(j, render);
     let cam = j.and_then(|j| j.cam).or(up.last_cam);
     let reset = match (cam, up.last_cam) {
         (Some(c), Some(l)) => cut_of(&c, &l).is_some(),
@@ -1426,7 +1442,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         Ok(true) if (c.width, c.height) != (o.width, o.height) => Some(format!("its colour at {}x{} and its output at {}x{}", c.width, c.height, o.width, o.height)),
         Ok(true) if !up.scene_view(o.width, o.height, flip) => Some(format!("at {}x{} not the scene's view ({:?}; the render size {:?})", o.width, o.height, up.view, crate::dispmode::render_size())),
         Ok(true) if !covers(&t.depth.1, (c.width, c.height)) || !covers(&t.motion.1, (c.width, c.height)) => Some(format!("its depth at {}x{} and its vectors at {}x{} under its colour at {}x{}", t.depth.1.width, t.depth.1.height, t.motion.1.width, t.motion.1.height, c.width, c.height)),
-        Ok(true) => Some(String::new()),
+        Ok(true) => Some(jitter_beyond(flip, (c.width, c.height)).map_or(String::new(), |j| format!("its jitter {:+.3}, {:+.3} px at {}x{}: beyond half a pixel (its view made for another render size)", j.0, j.1, c.width, c.height))),
     };
     if why.as_ref().is_none_or(|w| !w.is_empty()) {
         // (Passed over: said the first time and then at powers of two.)
@@ -1487,7 +1503,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     // (The jitter of the frame whose TAA this is: the title's offset in clip units, its scale
     // half a pixel's width or less, made pixels of the render size; y down.)
     let j = crate::jitter::for_flip(flip);
-    let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
+    let jitter = jitter_px(j, render);
     let now = Instant::now();
     let images = [t.color.1.image, t.depth.1.image, t.motion.1.image];
     // (The view's camera, read once its constants were written whole: the frame before's while

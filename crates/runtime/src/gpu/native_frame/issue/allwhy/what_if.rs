@@ -68,7 +68,13 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     fn attach_device_seal(state: &mut Scope, batch: Self::Batch);
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
-    fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
+    fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String) {
+        Self::finish_spilled(state, frame, totals, text, None)
+    }
+    /// `finish`, moving the report text to `spill` as it grows. With a spool every byte of the report, the last chunk
+    /// included, is in the file when this returns and `text` is empty.
+    fn finish_spilled(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String,
+        spill: Option<&mut crate::seal_audit::spill::Spill>);
     fn text(totals: &Self::Totals, text: &mut String);
 }
 
@@ -104,7 +110,7 @@ impl Policy for Off {
     fn attach_device_seal(_: &mut Scope, _: ()) {}
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
     #[inline(always)]
-    fn finish(_: (), _: &Frame, _: &mut (), _: &mut String) {}
+    fn finish_spilled(_: (), _: &Frame, _: &mut (), _: &mut String, _: Option<&mut crate::seal_audit::spill::Spill>) {}
     #[inline(always)]
     fn text(_: &(), _: &mut String) {}
 }
@@ -146,12 +152,13 @@ impl Policy for On {
     fn set_device_seal(batch: WitnessBatch) -> Self::Batch { batch }
     fn attach_device_seal(state: &mut Scope, batch: Self::Batch) { state.device_seal = batch; }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
-    fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
+    fn finish_spilled(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String,
+        spill: Option<&mut crate::seal_audit::spill::Spill>) {
         let probes = std::mem::take(&mut state.table_probes);
         probes.finish(state.fenced, &mut state);
         state.canonical(frame);
         state.finish_shader_probes();
-        state.report(frame.frame, text, totals);
+        state.report_spilled(frame.frame, text, totals, spill);
     }
     fn text(totals: &Summary, text: &mut String) {
         totals.text(text);
@@ -1331,7 +1338,7 @@ impl Scope {
         }
     }
 
-    fn report_replay_seals(&self, frame: usize, text: &mut String) {
+    fn report_replay_seals(&self, frame: usize, text: &mut String, spill: Option<&mut crate::seal_audit::spill::Spill>) {
         if self.sealed_capture.is_none() {
             return;
         }
@@ -1344,6 +1351,7 @@ impl Scope {
             }
         };
         let mut audit = replay::Frame::new(registry, &self.range_expected);
+        audit.set_spill(spill);
         audit.batch("native_command", &self.sealed, |input| self.translation_seal.specialization(input), text);
         for batch in self.translation_seal.adopted_batches() {
             audit.batch("native_shader_translation", batch, |input| self.translation_seal.specialization(input), text);
@@ -1380,9 +1388,14 @@ impl Scope {
         audit.finish(&proofs, text);
     }
 
-    fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
+    #[cfg(test)]
+    fn report(self, frame: usize, text: &mut String, totals: &mut Summary) {
+        self.report_spilled(frame, text, totals, None)
+    }
+
+    fn report_spilled(mut self, frame: usize, text: &mut String, totals: &mut Summary, mut spill: Option<&mut crate::seal_audit::spill::Spill>) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
-        self.report_replay_seals(frame, text);
+        self.report_replay_seals(frame, text, spill.as_deref_mut());
         translation_seal::report(&self.sealed, text);
         for adopted in &self.sealed_translations {
             translation_seal::report_adopted(adopted, text);
@@ -1626,6 +1639,9 @@ impl Scope {
         totals.snapshot_bytes += transfer_bytes;
         totals.snapshot_recordings += transfer_batches;
         totals.scratch_dispatches += cost.jobs;
+        if let Some(spill) = spill {
+            spill.drain(text);
+        }
     }
 }
 

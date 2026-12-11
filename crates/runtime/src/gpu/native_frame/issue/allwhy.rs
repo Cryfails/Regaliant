@@ -30,7 +30,12 @@ pub(crate) trait ReplayDiagnostics: 'static {
     // Called only in a compile-time enabled arm.
     fn collecting(frame: &mut Self::Frame) -> &mut Frame;
     fn what_if(frame: &mut Self::Frame) -> &mut what_if::Scope;
-    fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String>;
+    fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String> {
+        Self::finish_spilled(frame, totals, None)
+    }
+    /// `finish`, with the what-if part of the report written to `spill` as it grows (the returned text is then the canonical
+    /// part only; the what-if part follows it in the file).
+    fn finish_spilled(frame: Self::Frame, totals: &mut Self::Totals, spill: Option<&mut crate::seal_audit::spill::Spill>) -> Option<String>;
     fn text(totals: &Self::Totals) -> Option<String>;
     // Only used in the enabled reader, including when returning from a nested buffer.
     fn packet(slot: &mut Self::ReaderPacket) -> &mut Option<(At, u32, bool)>;
@@ -65,7 +70,7 @@ impl ReplayDiagnostics for NoDiag {
     fn what_if(_: &mut ()) -> &mut what_if::Scope { unreachable!("WhatIf disabled") }
 
     #[inline(always)]
-    fn finish(_: (), _: &mut ()) -> Option<String> { None }
+    fn finish_spilled(_: (), _: &mut (), _: Option<&mut crate::seal_audit::spill::Spill>) -> Option<String> { None }
 
     #[inline(always)]
     fn text(_: &()) -> Option<String> { None }
@@ -136,10 +141,10 @@ impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for C
     fn collecting(frame: &mut Self::Frame) -> &mut Frame { &mut frame.canonical }
     fn what_if(frame: &mut Self::Frame) -> &mut what_if::Scope { W::collecting(&mut frame.what_if) }
 
-    fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String> {
+    fn finish_spilled(frame: Self::Frame, totals: &mut Self::Totals, spill: Option<&mut crate::seal_audit::spill::Spill>) -> Option<String> {
         if W::ENABLED {
             let mut what_if = String::new();
-            W::finish(frame.what_if, &frame.canonical, &mut totals.what_if, &mut what_if);
+            W::finish_spilled(frame.what_if, &frame.canonical, &mut totals.what_if, &mut what_if, spill);
             let mut text = frame.canonical.report(&mut totals.canonical);
             text.push_str(&what_if);
             Some(text)
@@ -179,7 +184,7 @@ impl ReplayDiagnostics for StrictCensus {
     fn start(_: &(), _: usize) {}
     fn collecting(_: &mut ()) -> &mut Frame { unreachable!("AllWhy disabled") }
     fn what_if(_: &mut ()) -> &mut what_if::Scope { unreachable!("WhatIf disabled") }
-    fn finish(_: (), _: &mut ()) -> Option<String> { None }
+    fn finish_spilled(_: (), _: &mut (), _: Option<&mut crate::seal_audit::spill::Spill>) -> Option<String> { None }
     fn text(_: &()) -> Option<String> { None }
     fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("AllWhy disabled") }
     fn cp_packet(_: &()) -> &parking_lot::Mutex<Option<(At, u32, bool)>> { unreachable!("AllWhy disabled") }

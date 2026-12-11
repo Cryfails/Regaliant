@@ -114,7 +114,8 @@ pub enum Provenance {
     OrderedWriters {
         frame: u64,
         read_position: u64,
-        operands: Vec<WriterInput>,
+        /// Shared: the decisions of one read (a table's slots) carry the same operands without copying them.
+        operands: std::sync::Arc<[WriterInput]>,
     },
     /// The image consumer read a range held in the executed-write index.
     /// Positions are ordered on the frame clock, including across queues.

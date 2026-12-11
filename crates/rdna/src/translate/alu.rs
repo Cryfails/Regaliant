@@ -1092,6 +1092,35 @@ fn prep(tr: &mut T, ins: &Inst) -> R<V> {
     Ok(v)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DppControl {
+    Quad,
+    ShiftLeft,
+    ShiftRight,
+    RotateRight,
+    Mirror,
+    HalfMirror,
+    Share,
+    Xor,
+    Unsupported,
+}
+
+// AMD RDNA2 ISA §13.3.9 DPP16, DPP_CTRL[16:8]. The admitted set is
+// the existing lowering's subset, including its explicit reserved gaps.
+pub(super) fn dpp_control(ctrl: u32) -> DppControl {
+    match ctrl {
+        0x000..=0x0ff => DppControl::Quad,
+        0x101..=0x10f => DppControl::ShiftLeft,
+        0x111..=0x11f => DppControl::ShiftRight,
+        0x121..=0x12f => DppControl::RotateRight,
+        0x140 => DppControl::Mirror,
+        0x141 => DppControl::HalfMirror,
+        0x150..=0x15f => DppControl::Share,
+        0x160..=0x16f => DppControl::Xor,
+        _ => DppControl::Unsupported,
+    }
+}
+
 /// Lane of the source for DPP16 controls within rows of 16 lanes, and
 /// whether the row offset stays in range.
 fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
@@ -1109,8 +1138,8 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
     let nk15 = tr.u(!15);
     let rowbase = e(tr.b.bitwise_and(u, None, lane, nk15))?;
     let t = tr.bool_c(true);
-    let (src_l, in_range) = match ctrl {
-        0x000..=0x0FF => {
+    let (src_l, in_range) = match dpp_control(ctrl) {
+        DppControl::Quad => {
             // quad_perm
             let k3 = tr.u(3);
             let q = e(tr.b.bitwise_and(u, None, l, k3))?;
@@ -1122,25 +1151,25 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
             let sel = e(tr.b.bitwise_and(u, None, sel, k3))?;
             (e(tr.b.bitwise_or(u, None, qbase, sel))?, t)
         }
-        0x101..=0x10F => {
+        DppControl::ShiftLeft => {
             let n = tr.u(ctrl & 15);
             let s = e(tr.b.i_add(u, None, l, n))?;
             let ok_ = e(tr.b.u_less_than_equal(bt, None, s, k15))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, ok_)
         }
-        0x111..=0x11F => {
+        DppControl::ShiftRight => {
             let n = tr.u(ctrl & 15);
             let ok_ = e(tr.b.u_greater_than_equal(bt, None, l, n))?;
             let s = e(tr.b.i_sub(u, None, l, n))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, ok_)
         }
-        0x121..=0x12F => {
+        DppControl::RotateRight => {
             let n = tr.u(ctrl & 15);
             let s = e(tr.b.i_sub(u, None, l, n))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, t)
         }
-        0x140 => (e(tr.b.i_sub(u, None, k15, l))?, t),
-        0x141 => {
+        DppControl::Mirror => (e(tr.b.i_sub(u, None, k15, l))?, t),
+        DppControl::HalfMirror => {
             let k8 = tr.u(8);
             let k7 = tr.u(7);
             let hi = e(tr.b.bitwise_and(u, None, l, k8))?;
@@ -1148,12 +1177,12 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
             let m = e(tr.b.i_sub(u, None, k7, lo))?;
             (e(tr.b.bitwise_or(u, None, hi, m))?, t)
         }
-        0x150..=0x15F => (tr.u(ctrl & 15), t),
-        0x160..=0x16F => {
+        DppControl::Share => (tr.u(ctrl & 15), t),
+        DppControl::Xor => {
             let x = tr.u(ctrl & 15);
             (e(tr.b.bitwise_xor(u, None, l, x))?, t)
         }
-        _ => {
+        DppControl::Unsupported => {
             tr.warn(format!("{:#x}: unsupported DPP control {ctrl:#x}", ins.pc));
             (l, t)
         }

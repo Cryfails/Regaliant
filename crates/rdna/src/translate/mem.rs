@@ -24,6 +24,14 @@ pub const LDS_UNIT_DWORDS: u32 = 128;
 /// `lds_size_over_limit` (the translation keeps the old clamp so the old path is unchanged; the warning refuses the program).
 pub const LDS_MAX_DWORDS: u32 = 12_288;
 
+pub(super) fn lds_dwords(rsrc2: u32) -> u32 {
+    bits(rsrc2, 15, 9) * LDS_UNIT_DWORDS
+}
+
+pub(super) fn lds_over_limit(dwords: u32) -> bool {
+    dwords > LDS_MAX_DWORDS
+}
+
 /// COMPUTE_PGM_RSRC2.TG_SIZE_EN (Mesa `gfx103.json`: bit 10).
 const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
 
@@ -325,10 +333,10 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
-            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * LDS_UNIT_DWORDS;
+            let lds_dwords = lds_dwords(tr.spec.cs_rsrc2);
             if lds_dwords > 0 {
                 let n = lds_dwords.min(LDS_MAX_DWORDS);
-                if n < lds_dwords {
+                if lds_over_limit(lds_dwords) {
                     tr.warn(format!("lds_size_over_limit: LDS of {lds_dwords} dwords clamped to {n}"));
                 }
                 let len = tr.u(n);
@@ -1480,9 +1488,17 @@ fn srgb_to_linear(tr: &mut T, c: Word) -> R<Word> {
 }
 
 /// Loads and converts a formatted element: returns 4 register values.
+pub(super) fn storage_buffer_format(fmt: u16) -> Option<format::Format> {
+    format::gfx10(fmt).filter(|f| !f.block && f.components() > 0)
+}
+
+pub(super) fn warn_invalid_load_format(fmt: u16) -> bool {
+    fmt != 0
+}
+
 fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
-    let Some(fm) = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0) else {
-        if fmt != 0 {
+    let Some(fm) = storage_buffer_format(fmt) else {
+        if warn_invalid_load_format(fmt) {
             tr.warn(format!("buffer format {fmt} unsupported"));
         }
         // FORMAT_INVALID reads return zero.
@@ -1583,7 +1599,7 @@ fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
 
 /// Packs `n` register values per format and stores the element.
 fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16) -> R<()> {
-    let Some(fm) = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0) else {
+    let Some(fm) = storage_buffer_format(fmt) else {
         tr.warn(format!("formatted store of format {fmt} unsupported"));
         return Ok(());
     };
@@ -4400,7 +4416,7 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
         if fmt == super::FORMAT_RT as u16 {
             return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals, r));
         }
-        let size = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0).map(|f| f.bytes());
+        let size = storage_buffer_format(fmt).map(|f| f.bytes());
         return tr.guarded(act, &mut |tr| {
             store_formatted(tr, var, addr, &vals, fmt)?;
             match size {
@@ -4550,7 +4566,7 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
 // Images
 
 /// Coordinate count of an instruction DIM (MIMG dim field).
-fn inst_dim(d: u32) -> ImageDim {
+pub(super) fn inst_dim(d: u32) -> ImageDim {
     match d {
         0 => ImageDim::D1,
         1 => ImageDim::D2,
@@ -5929,25 +5945,77 @@ pub(super) fn lod_count_slot(tr: &mut T) -> R<Word> {
 }
 
 #[allow(clippy::too_many_arguments)]
+// AMD RDNA2 ISA §12.16: the MIMG opcode selects compare, derivatives,
+// offsets and LOD operands. Lowering and replay use the same projection.
+pub(super) struct SampleOperands {
+    pub gather: bool,
+    pub get_lod: bool,
+    pub offset: bool,
+    pub compare: bool,
+    pub derivative: bool,
+    pub lod: bool,
+    pub bias: bool,
+    pub clamp: bool,
+    pub lod_zero: bool,
+}
+
+pub(super) fn sample_operands(name: &str) -> SampleOperands {
+    let mods: Vec<&str> = name.trim_start_matches("image_sample").trim_start_matches("image_gather4")
+        .split('_').filter(|s| !s.is_empty()).collect();
+    let has = |modifier| mods.contains(&modifier);
+    SampleOperands {
+        gather: name.starts_with("image_gather4"),
+        get_lod: name == "image_get_lod",
+        offset: has("o"),
+        compare: has("c"),
+        derivative: has("d") || has("cd"),
+        lod: has("l"),
+        bias: has("b"),
+        clamp: has("cl"),
+        lod_zero: has("lz"),
+    }
+}
+
+pub(super) fn is_cube(dim: ImageDim) -> bool {
+    matches!(dim, ImageDim::Cube | ImageDim::CubeArray)
+}
+
+pub(super) fn sample_offset_allowed(dim: ImageDim) -> bool {
+    matches!(dim, ImageDim::D2 | ImageDim::D2Array)
+}
+
+pub(super) fn sample_lod_stage(stage: Stage) -> bool {
+    stage == Stage::Fragment
+}
+
+pub(super) fn sample_ignores_clamp(clamp: bool, lod: bool) -> bool {
+    clamp && !lod
+}
+
+pub(super) fn sample_ignores_color_compare(compare: bool, depth: bool, manual: bool, query: bool) -> bool {
+    compare && !depth && !manual && !query
+}
+
+pub(super) fn sample_color_compare(compare: bool, depth: bool, query: bool, dim: ImageDim) -> bool {
+    compare && !depth && !query && matches!(dim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array)
+}
+
+pub(super) fn sample_cube_dimension_mismatch(idim: ImageDim) -> bool {
+    idim != ImageDim::Cube
+}
+
 fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T, Word) -> R<()>) -> R<()> {
     let f = tr.t.f32;
-    let gather = name.starts_with("image_gather4");
-    let get_lod = name == "image_get_lod";
-    let mods: Vec<&str> = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').filter(|s| !s.is_empty()).collect();
-    let has = |m: &str| mods.contains(&m);
-    let has_o = has("o");
-    let has_c = has("c");
-    let has_d = has("d") || has("cd");
-    let has_l = has("l");
-    let has_b = has("b");
-    let has_cl = has("cl");
-    let has_lz = has("lz");
+    let SampleOperands {
+        gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
+        lod: has_l, bias: has_b, clamp: has_cl, lod_zero: has_lz,
+    } = sample_operands(name);
     let Some(sidx) = si else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
-    let manual_cmp = has_c && !depth && !get_lod && matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array);
-    if has_c && !depth && !manual_cmp && !get_lod {
+    let manual_cmp = sample_color_compare(has_c, depth, get_lod, rdim);
+    if sample_ignores_color_compare(has_c, depth, manual_cmp, get_lod) {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
     let compare = has_c && !manual_cmp && !get_lod;
@@ -5990,9 +6058,9 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         cs.push(tr.to_f(v)?);
     }
     let lod_or_clamp = if has_l || has_cl { Some(ad.take(tr)?) } else { None };
-    let cube = matches!(rdim, ImageDim::Cube | ImageDim::CubeArray);
+    let cube = is_cube(rdim);
     let coord = if cube {
-        if idim != ImageDim::Cube {
+        if sample_cube_dimension_mismatch(idim) {
             tr.warn(format!("{:#x}: cube image sampled with dim {:?}", ins.pc, idim));
         }
         let face = cs.get(2).copied().unwrap_or_else(|| tr.f(0.0));
@@ -6053,7 +6121,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         }
     };
     if get_lod {
-        if tr.spec.stage != Stage::Fragment {
+        if !sample_lod_stage(tr.spec.stage) {
             tr.warn(format!("{:#x}: image_get_lod outside fragment shaders returns 0", ins.pc));
             let z = tr.f(0.0);
             let r = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
@@ -6107,7 +6175,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     }
     let mut coord = coord;
     if let (Some(ov), false) = (offset, gather) {
-        if matches!(rdim, ImageDim::D2 | ImageDim::D2Array) {
+        if sample_offset_allowed(rdim) {
             // Vulkan permits the Offset operand only on gathers: shift the
             // coordinates by offset / level size instead.
             let u = tr.t.u32;
@@ -6152,7 +6220,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         }
     }
     if let (Some(ov), true) = (offset, gather) {
-        if matches!(rdim, ImageDim::D2 | ImageDim::D2Array) {
+        if sample_offset_allowed(rdim) {
             let u = tr.t.u32;
             let z = tr.u(0);
             let six = tr.u(6);
@@ -6168,7 +6236,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
             tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
         }
     }
-    if has_cl && !has_l {
+    if sample_ignores_clamp(has_cl, has_l) {
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
@@ -6403,6 +6471,37 @@ fn point_size(tr: &mut T) -> R<()> {
     ok(tr.b.store(var, v, None, []))
 }
 
+pub(super) fn packed_export_enable_supported(en: u32) -> bool {
+    matches!(en, 0 | 3 | 12 | 15)
+}
+
+pub(super) fn mrt_format_supported(format: u8) -> bool {
+    format <= 9
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExportTarget {
+    Color,
+    Depth,
+    NoData,
+    Position,
+    AdditionalPosition,
+    Parameter,
+    Undefined,
+}
+
+pub(super) fn export_target(target: u32) -> ExportTarget {
+    match target {
+        0..=7 => ExportTarget::Color,
+        8 => ExportTarget::Depth,
+        9 | 20 => ExportTarget::NoData,
+        12 => ExportTarget::Position,
+        13..=16 => ExportTarget::AdditionalPosition,
+        32..=63 => ExportTarget::Parameter,
+        _ => ExportTarget::Undefined,
+    }
+}
+
 /// An export to the Z target (MRTZ, target 8): the pixel's depth, stencil reference and coverage mask.
 ///
 /// The ISA guide defines the target ("8: Z") and the EN bits, and says nothing of what each channel carries. The channels are
@@ -6434,7 +6533,7 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
     if ins.exp_compr() {
         // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
-        if en & !0xF != 0 || (en & 3 != 0 && en & 3 != 3) || (en & 0xC != 0 && en & 0xC != 0xC) {
+        if !packed_export_enable_supported(en) {
             tr.warn(format!("{:#x}: mrtz compressed export with EN {en:#x}", ins.pc));
             return Ok(());
         }
@@ -6551,12 +6650,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
     }
-    match tgt {
-        0..=7 => {
+    match export_target(tgt) {
+        ExportTarget::Color => {
             let mrt = tr.spec.mrt[tgt as usize];
             // SPI_SHADER_COL_FORMAT is a 4-bit field whose enum (Mesa `gfx103.json`, SPI_SHADER_EX_FORMAT) names 0 to 9; 10 to 15 name
             // nothing, so an export to a slot with one is the named refusal `export_format_undefined` (it used to be taken as FP16).
-            if mrt.export_format > 9 {
+            if !mrt_format_supported(mrt.export_format) {
                 tr.warn(format!("{:#x}: export to mrt{tgt} with SPI_SHADER_COL_FORMAT {} ignored: export_format_undefined (the enum names 0 to 9)", ins.pc, mrt.export_format));
                 return Ok(());
             }
@@ -6658,9 +6757,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
             }
         }
-        8 => mrtz(tr, ins, &vals, act)?,
-        9 | 20 => {} // null; NGG primitive export
-        12 => {
+        ExportTarget::Depth => mrtz(tr, ins, &vals, act)?,
+        ExportTarget::NoData => {} // null; NGG primitive export
+        ExportTarget::Position => {
             let var = match tr.out_pos {
                 Some(v) => v,
                 None => {
@@ -6767,12 +6866,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
         // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
         // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
-        13..=15 if tr.spec.vs_out.is_some() => {
+        ExportTarget::AdditionalPosition if tgt < 16 && tr.spec.vs_out.is_some() => {
             let w = tr.spec.vs_out.unwrap_or_default();
             super::posexport::export(tr, ins, w, &vals)?;
         }
-        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
-        32..=63 => {
+        ExportTarget::AdditionalPosition => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
+        ExportTarget::Parameter => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
             let location = if tr.spec.out_semantics.is_empty() { Some(p) } else { super::semantic::out_location(&tr.spec.out_semantics, p) };
@@ -6798,7 +6897,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             ok(tr.b.store(var, pv, None, []))?;
         }
         // Targets the guide's list (Table 56: 0..7, 8, 9, 12..16, 20, 32..63) does not name: 10, 11, 17..19, 21..31.
-        _ => tr.warn(format!("export target {tgt} ignored: export_target_undefined (not in the guide's target list)")),
+        ExportTarget::Undefined => tr.warn(format!("export target {tgt} ignored: export_target_undefined (not in the guide's target list)")),
     }
     Ok(())
 }

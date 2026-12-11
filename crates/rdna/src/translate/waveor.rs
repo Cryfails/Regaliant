@@ -553,87 +553,180 @@ fn chain(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Option
 }
 
 fn chain_why(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Result<OrRead, &'static str> {
+    chain_checked::<false>(code, facts, lo, site, v, |_, _, _| {})
+}
+
+use super::what_if::{Site, Verdict, Visit};
+
+const DATA: &str = "AMD RDNA2 ISA §§6.2, 12.10, 12.12: VALU operands, EXEC and the V_OR/V_CNDMASK/V_PERMLANE operations";
+const DPP: &str = "AMD RDNA2 ISA §13.3.9 DPP16: SRC0, DPP_CTRL, ROW_MASK and BANK_MASK";
+const PROOF: &str = "AMD RDNA2 ISA Table 4 and §6.2: EXEC mask; waveor tracks definitions within basic blocks";
+const fn check(id: &'static str, refusal: &'static str, source: &'static str, stand_in: &'static str) -> Site {
+    Site { id, refusal, source, stand_in }
+}
+
+const CHAIN: &Site = &check("site.39c132a1ef5b.1", "wave_or_chain_unproved", PROOF, "P");
+const JOIN_WRITER: &Site = &check("site.18003d14704d.1", "no join writer", PROOF, "P");
+const JOIN_OP: &Site = &check("site.8d67294ac534.1", "join is not v_or", DATA, "V");
+const JOIN_SOURCES: &Site = &check("site.582865410e59.1", "join source is not a VGPR", DATA, "V");
+const JOIN_IN_PLACE: &Site = &check("site.ceaea7210aeb.1", "join operands", DATA, "V");
+const PERM_WRITER: &Site = &check("site.c9759c66094b.1", "no permlane writer", PROOF, "P");
+const PERM_SHAPE: &Site = &check("site.b16c3c29a0bc.1", "not permlanex16 -1,-1", DATA, "V");
+const PERM_VALUE_LIVE: &Site = &check("site.6fde1446353b.1", "v rewritten after permlane", PROOF, "P");
+const DPP_WRITER: &Site = &check("site.36999bdcd440.1", "no dpp writer", PROOF, "P");
+const DPP_EXTENSION: &Site = &check("site.80c9e8a6ff04.1", "not dpp", DPP, "V");
+const DPP_SHAPE: &Site = &check("site.2224e2a8ee0d.1", "dpp shape", DPP, "V");
+const DPP_CONTROL: &Site = &check("site.c50b1996ef97.1", "dpp ctrl", DPP, "V");
+const DPP_MASKS: &Site = &check("site.ec565257540f.1", "dpp masks", DPP, "V");
+const CND_WRITER: &Site = &check("site.be05482ad7e0.1", "no cndmask writer", PROOF, "P");
+const CND_BASE: &Site = &check("site.79366f660142.1", "base is not cndmask 0,x", DATA, "V");
+const CND_MODIFIERS: &Site = &check("site.00c0a5e9387e.1", "cndmask modifiers", DATA, "V");
+const CND_EXTENSION: &Site = &check("site.ff6cdaea5061.1", "cndmask ext", DPP, "V");
+const CND_MASK_OPERAND: &Site = &check("site.c7818934a5fb.1", "cndmask mask operand", DATA, "V");
+const CND_EXEC: &Site = &check("site.94c254342e61.1", "exec not all lanes", PROOF, "P");
+const CND_FACT: &Site = &check("site.74b991acfeb4.1", "no fact", PROOF, "P");
+const CND_SAVED: &Site = &check("site.0d47f9a6739e.1", "no saved exec", PROOF, "P");
+const CND_CONTAINED: &Site = &check("site.5fd18ca8ab23.1", "wave_or_exec_containment_unproved", PROOF, "P");
+
+fn chain_checked<const REPLAY: bool>(
+    code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16,
+    mut visit: impl FnMut(&'static Site, u32, bool),
+) -> Result<OrRead, &'static str> {
+    macro_rules! observed {
+        ($check:expr, $pc:expr, $passed:expr) => {
+            if REPLAY { visit($check, $pc, $passed); }
+        };
+    }
+    macro_rules! proof {
+        ($check:ident, $pc:expr, $pass:expr) => {{
+            let pass = $pass;
+            observed!($check, $pc, pass);
+            if !pass { return Err($check.refusal); }
+        }};
+    }
+    macro_rules! present {
+        ($check:ident, $pc:expr, $operand:expr) => {{
+            let operand = $operand;
+            observed!($check, $pc, operand.is_some());
+            operand.ok_or($check.refusal)?
+        }};
+    }
+
     let mut used: Vec<usize> = Vec::new();
     // The join: v_or_b32 v, v, w.
-    let ja = last_write(code, lo, site, v).ok_or("no join writer")?;
+    let ja = present!(JOIN_WRITER, code[site].pc, last_write(code, lo, site, v));
     let a = &code[ja];
-    if a.base_name() != Some("v_or_b32") || a.enc != Enc::Vop2 || a.ext != Ext::None || a.vdst() != v {
-        return Err("join is not v_or");
-    }
-    let (s0, s1) = (is_vgpr(a.src(0)).ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
+    proof!(JOIN_OP, a.pc, a.base_name() == Some("v_or_b32") && a.enc == Enc::Vop2 && a.ext == Ext::None && a.vdst() == v);
+    let s0 = is_vgpr(a.src(0));
+    observed!(JOIN_SOURCES, a.pc, s0.is_some() && is_vgpr(a.src(1)).is_some());
+    let (s0, s1) = (s0.ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
     let w = if s0 == v && s1 != v {
         s1
     } else if s1 == v && s0 != v {
         s0
     } else {
-        return Err("join operands");
+        observed!(JOIN_IN_PLACE, a.pc, false);
+        return Err(JOIN_IN_PLACE.refusal);
     };
+    observed!(JOIN_IN_PLACE, a.pc, true);
     used.push(ja);
     // The other row: v_permlanex16_b32 w, v, -1, -1 (every lane reads lane 15 of the other row of its half).
-    let jb = last_write(code, lo, ja, w).ok_or("no permlane writer")?;
+    let jb = present!(PERM_WRITER, a.pc, last_write(code, lo, ja, w));
     let b = &code[jb];
-    if b.base_name() != Some("v_permlanex16_b32") || b.enc != Enc::Vop3 || b.vdst() != w || is_vgpr(b.src(0)) != Some(v) || b.src(1) != 193 || b.src(2) != 193 {
-        return Err("not permlanex16 -1,-1");
-    }
+    proof!(PERM_SHAPE, b.pc, b.base_name() == Some("v_permlanex16_b32") && b.enc == Enc::Vop3
+        && b.vdst() == w && is_vgpr(b.src(0)) == Some(v) && b.src(1) == 193 && b.src(2) == 193);
     used.push(jb);
     if let Some(jv) = last_write(code, lo, ja, v) {
-        if jv >= jb {
-            return Err("v rewritten after permlane");
-        }
+        proof!(PERM_VALUE_LIVE, code[jv].pc, jv < jb);
     }
     // The four row_shr steps.
     let mut cursor = jb;
     let mut shifts = [false; 4];
     for _ in 0..4 {
-        let j = last_write(code, lo, cursor, v).ok_or("no dpp writer")?;
+        let j = present!(DPP_WRITER, code[cursor].pc, last_write(code, lo, cursor, v));
         let d = &code[j];
-        let Ext::Dpp16(dw) = d.ext else { return Err("not dpp") };
-        if d.base_name() != Some("v_or_b32") || d.enc != Enc::Vop2 || d.vdst() != v || crate::bits(dw, 0, 8) as u16 != v || is_vgpr(d.src(1)) != Some(v) {
-            return Err("dpp shape");
-        }
+        observed!(DPP_EXTENSION, d.pc, matches!(d.ext, Ext::Dpp16(_)));
+        let Ext::Dpp16(dw) = d.ext else { return Err(DPP_EXTENSION.refusal) };
+        proof!(DPP_SHAPE, d.pc, d.base_name() == Some("v_or_b32") && d.enc == Enc::Vop2
+            && d.vdst() == v && crate::bits(dw, 0, 8) as u16 == v && is_vgpr(d.src(1)) == Some(v));
         // DPP16 control: row_shr 1, 2, 4, 8 are 0x111, 0x112, 0x114, 0x118; every row and bank enabled.
         let k = match crate::bits(dw, 8, 9) {
             0x111 => 0,
             0x112 => 1,
             0x114 => 2,
             0x118 => 3,
-            _ => return Err("dpp ctrl"),
+            _ => {
+                observed!(DPP_CONTROL, d.pc, false);
+                return Err(DPP_CONTROL.refusal);
+            }
         };
-        if shifts[k] || crate::bits(dw, 28, 4) != 0xF || crate::bits(dw, 24, 4) != 0xF || crate::bits(dw, 20, 4) != 0 {
-            return Err("dpp masks");
-        }
+        observed!(DPP_CONTROL, d.pc, true);
+        proof!(DPP_MASKS, d.pc, !shifts[k] && crate::bits(dw, 28, 4) == 0xF
+            && crate::bits(dw, 24, 4) == 0xF && crate::bits(dw, 20, 4) == 0);
         shifts[k] = true;
         used.push(j);
         cursor = j;
     }
     // The lane's value: v_cndmask_b32 v, 0, x, mask.
-    let jd = last_write(code, lo, cursor, v).ok_or("no cndmask writer")?;
+    let jd = present!(CND_WRITER, code[cursor].pc, last_write(code, lo, cursor, v));
     let c = &code[jd];
-    if c.base_name() != Some("v_cndmask_b32") || c.vdst() != v || c.src(0) != 128 || is_vgpr(c.src(1)).is_none() {
-        return Err("base is not cndmask 0,x");
+    proof!(CND_BASE, c.pc, c.base_name() == Some("v_cndmask_b32") && c.vdst() == v
+        && c.src(0) == 128 && is_vgpr(c.src(1)).is_some());
+    if c.enc == Enc::Vop3 {
+        proof!(CND_MODIFIERS, c.pc, c.vop3_abs() == 0 && c.vop3_neg() == 0 && c.vop3_omod() == 0 && !c.vop3_clamp());
     }
-    if c.enc == Enc::Vop3 && (c.vop3_abs() != 0 || c.vop3_neg() != 0 || c.vop3_omod() != 0 || c.vop3_clamp()) {
-        return Err("cndmask modifiers");
+    if c.enc == Enc::Vop2 {
+        proof!(CND_EXTENSION, c.pc, c.ext == Ext::None);
     }
-    if c.enc == Enc::Vop2 && c.ext != Ext::None {
-        return Err("cndmask ext");
-    }
-    let m = mask_operand(c).ok_or("cndmask mask operand")?;
+    let m = present!(CND_MASK_OPERAND, c.pc, mask_operand(c));
     used.push(jd);
     // Every lane enabled at each step, the mask inside the EXEC saved, which lies inside the launched lanes.
-    if !used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)) {
-        return Err("exec not all lanes");
-    }
-    let (mv, prev) = facts.cnd.get(&c.pc).ok_or("no fact")?;
-    let _ = m;
-    let (lab, prev_le) = prev.as_ref().ok_or("no saved exec")?;
-    if !(mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH))) {
-        if std::env::var("DS_WAVEOR_WHY").is_ok() {
+    proof!(CND_EXEC, c.pc, used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)));
+    let (mv, prev) = present!(CND_FACT, c.pc, facts.cnd.get(&c.pc));
+    let (lab, prev_le) = present!(CND_SAVED, c.pc, prev.as_ref());
+    let contained = mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH));
+    observed!(CND_CONTAINED, c.pc, contained);
+    if !contained {
+        if !REPLAY && std::env::var("DS_WAVEOR_WHY").is_ok() {
             eprintln!("waveor:   cndmask {:#x} mask {m} {mv:?} saved {lab} {prev_le:?}", c.pc);
         }
         return Err(if mv.inside(*lab) { "saved exec not in launch" } else { "mask not inside saved exec" });
     }
     Ok(OrRead::Low)
+}
+
+/// Proof-only look at the existing wave-OR recognized pattern. A refusal
+/// means the specialization cannot prove its required chain. It is distinct
+/// from a shader rejection, and no unknown writer is introduced.
+pub(super) fn observe_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
+    let sites = |i: &Inst| matches!(i.const_lane_op(), Some((false, _, 31 | 63)));
+    if !code.iter().any(sites) {
+        return;
+    }
+    let Some(facts) = analyze(code) else {
+        visit(Visit { site: CHAIN, operand: None, verdict: Verdict::Residual("wave_or_mask_analysis_unavailable") });
+        return;
+    };
+    let starts = block_starts(code);
+    for (k, ins) in code.iter().enumerate() {
+        let Some((false, v, 31 | 63)) = ins.const_lane_op() else { continue };
+        let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
+        let result = chain_checked::<true>(code, &facts, lo, k, v, |site, pc, pass| {
+            let operand = u64::from(ins.pc) << 32 | u64::from(pc);
+            visit(Visit { site, operand: Some(operand), verdict: Verdict::Exact(pass) });
+        });
+        visit(Visit::exact(CHAIN, ins.pc, Some(result.is_ok()), "-"));
+    }
+}
+
+pub(super) fn unprepared_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
+    for ins in code.iter().filter(|i| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))) {
+        visit(Visit {
+            site: CHAIN,
+            operand: Some(u64::from(ins.pc)),
+            verdict: Verdict::Residual("wave_or_lowering_region_unproved"),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -730,6 +823,51 @@ mod tests {
         let mut cut = insts.clone();
         cut.retain(|i| i.base_name() != Some("s_orn2_saveexec_b64"));
         assert!(or_reads(&cut).is_empty());
+    }
+
+    #[test]
+    fn wave_or_replay_distinguishes_interior_dpp_ctrls_and_mask_mutations() {
+        let insts = crate::decode_program(PS).unwrap();
+        let decoded_words = |insts: &[Inst]| {
+            let mut rows = Vec::new();
+            observe_or_reads(insts, |row| rows.push(row));
+            rows
+        };
+        let baseline = decoded_words(&insts);
+        let accepted = |rows: &[Visit]| rows.iter().filter(|row| row.site == CHAIN && row.verdict == Verdict::Exact(true)).count();
+        assert_eq!(accepted(&baseline), or_reads(&insts).len());
+        assert!(accepted(&baseline) > 0);
+        let pc = insts.iter().find(|i| matches!(i.ext, Ext::Dpp16(w) if w == 0xff01_1111)).unwrap().pc;
+        let inst = insts.iter().position(|i| i.pc == pc).unwrap();
+        let Ext::Dpp16(word) = insts[inst].ext else { unreachable!() };
+        let mut fixture = insts.clone();
+        let failed_here = |rows: &[Visit], site| rows.iter().any(|row| {
+            row.site == site && row.operand.is_some_and(|operand| operand as u32 == pc) && row.verdict == Verdict::Exact(false)
+        });
+        // 0x113 is between the admitted row_shr 2 and 4 forms and rejects the proof.
+        for ctrl in 0..512 {
+            fixture[inst].ext = Ext::Dpp16((word & !(511 << 8)) | (ctrl << 8));
+            let rows = decoded_words(&fixture);
+            assert_eq!(accepted(&rows), or_reads(&fixture).len(), "{ctrl:#x}");
+            if ctrl == 0x111 {
+                assert_eq!(baseline, rows);
+            } else {
+                assert!(accepted(&rows) < accepted(&baseline), "{ctrl:#x}");
+                if matches!(ctrl, 0x112 | 0x114 | 0x118) {
+                    assert!(rows.iter().any(|row| row.site == DPP_MASKS && row.verdict == Verdict::Exact(false)));
+                } else {
+                    assert!(failed_here(&rows, DPP_CONTROL), "{ctrl:#x}");
+                }
+            }
+        }
+        for row_mask in 0..16 {
+            for bank_mask in 0..16 {
+                fixture[inst].ext = Ext::Dpp16((word & 0x00ff_ffff) | (row_mask << 28) | (bank_mask << 24));
+                let rows = decoded_words(&fixture);
+                assert_eq!(failed_here(&rows, DPP_MASKS), row_mask != 15 || bank_mask != 15);
+                assert_eq!(accepted(&rows), or_reads(&fixture).len());
+            }
+        }
     }
 
     #[test]

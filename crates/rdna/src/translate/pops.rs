@@ -266,20 +266,115 @@ pub fn delivery_mask(code: &[Inst], spec: &Spec) -> Result<u32, String> {
     })
 }
 
+use super::what_if::{Site, Verdict, Visit};
+
+const BOOL: &str = "AMD RDNA2 ISA §5.8, ORDERED_PS_DONE and POPS receive state";
+const MASK: &str = "AMD RDNA2 ISA §§3.5 and 5.8, POPS exiting-wave operand and collision data";
+const WAIT: &str = "AMD RDNA2 ISA §5.8 ordered pixel shading; Vulkan VK_EXT_fragment_shader_interlock";
+const CONTROL: &str = "AMD RDNA2 ISA SOPP relative branch encoding and POPS protocol; Vulkan invocation interlock";
+
+const fn site(id: &'static str, refusal: &'static str, source: &'static str, stand_in: &'static str) -> Site {
+    Site { id, refusal, source, stand_in }
+}
+
+const BAD_MESSAGE: &Site = &site("site.46a0c18a00c5.1", "message_ordered_ps_done", BOOL, "V");
+const OUTSIDE_PIXEL: &Site = &site("site.ebc27aae534d.1", EXITING_OUTSIDE_PIXEL, MASK, "V");
+const INPUT_RANGE: &Site = &site("site.c46f020341c4.1", INPUT_UNAVAILABLE, MASK, "V");
+const NON_FRAGMENT: &Site = &site("site.f8a4d4d749ce.1", COLLISION_STATE, MASK, "V");
+const NO_PROTOCOL: &Site = &site("site.f8a4d4d749ce.2", COLLISION_STATE, WAIT, "P");
+const NO_START: &Site = &site("site.2e72e34d19f5.1", WAIT_SEQUENCE, WAIT, "P");
+const WAIT_SHAPE: &Site = &site("site.64734d1ddd40.1", WAIT_SEQUENCE, WAIT, "P");
+const NO_WAVE_SLOT: &Site = &site("site.c46f020341c4.2", INPUT_UNAVAILABLE, MASK, "P");
+const NO_INTERLOCK: &Site = &site("site.2e72e34d19f5.2", WAIT_SEQUENCE, WAIT, "P");
+const NO_RELEASE: &Site = &site("site.dff5c70049dc.1", WAIT_SEQUENCE, BOOL, "P");
+const RELEASE_SHAPE: &Site = &site("site.2e72e34d19f5.3", WAIT_SEQUENCE, BOOL, "P");
+const RELEASE_IMMEDIATE: &Site = &site("site.2e72e34d19f5.4", WAIT_SEQUENCE, BOOL, "V");
+const STRAY_POP: &Site = &site("site.f8a4d4d749ce.3", COLLISION_STATE, MASK, "P");
+
+const INITIALIZED_WAVE: &Site = &site("site.73e7642ff5c5.1", WAIT_SEQUENCE, MASK, "P");
+const VALID_USE: &Site = &site("site.6be303bbd1c4.1", COLLISION_STATE, MASK, "P");
+const LIVE_READ: &Site = &site("site.52485a408e39.1", "pops_collision_or_wait_register_read", MASK, "P");
+const READ_SUCCESSOR: &Site = &site("site.e1196cd6ae2c.1", "pops_unknown_control_flow", CONTROL, "P");
+
+const DIRECT_FLOW: &Site = &site("site.785eb2f9315a.1", WAIT_SEQUENCE, CONTROL, "P");
+const SUCCESSORS: &Site = &site("site.45d5046d41f6.1", WAIT_SEQUENCE, CONTROL, "P");
+const FORWARD_FLOW: &Site = &site("site.785eb2f9315a.2", WAIT_SEQUENCE, CONTROL, "P");
+const START_PHASE: &Site = &site("site.785eb2f9315a.3", WAIT_SEQUENCE, CONTROL, "P");
+const VM_OR_TRAP: &Site = &site("site.785eb2f9315a.4", WAIT_SEQUENCE, CONTROL, "V");
+const RELEASE_PHASE: &Site = &site("site.785eb2f9315a.5", WAIT_SEQUENCE, WAIT, "P");
+const NO_CROSS_LANE: &Site = &site("site.785eb2f9315a.6", WAIT_SEQUENCE, WAIT, "P");
+const END_PHASE: &Site = &site("site.785eb2f9315a.7", WAIT_SEQUENCE, CONTROL, "P");
+const NEXT_EDGE: &Site = &site("site.785eb2f9315a.8", WAIT_SEQUENCE, CONTROL, "P");
+const JOIN_PHASE: &Site = &site("site.785eb2f9315a.9", WAIT_SEQUENCE, CONTROL, "P");
+const COMPLETED: &Site = &site("site.785eb2f9315a.10", WAIT_SEQUENCE, CONTROL, "P");
+
+struct Proofs<const REPLAY: bool, F>(F);
+
+impl<const REPLAY: bool, F: FnMut(Visit)> Proofs<REPLAY, F> {
+    #[inline]
+    fn observe(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
+        if REPLAY {
+            (self.0)(Visit { site, operand: pc.map(u64::from), verdict: Verdict::Exact(pass) });
+        }
+    }
+
+    #[inline]
+    fn require(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) -> R<()> {
+        self.observe(site, pc, pass);
+        if pass { Ok(()) } else { Err(site.refusal.into()) }
+    }
+
+    #[inline]
+    fn present<T>(&mut self, site: &'static Site, pc: Option<u32>, value: Option<T>) -> R<T> {
+        self.observe(site, pc, value.is_some());
+        value.ok_or_else(|| site.refusal.into())
+    }
+}
+
+// S_SENDMSG with exact immediate 7 is the admitted legacy alias. Other
+// encodings with the same message low nibble remain the native refusal.
+fn bad_message(i: &Inst) -> bool {
+    i.enc == Enc::Sopp && i.simm16() & 15 == 7 && (i.op == 17 || i.op == 16 && i.simm16() != 7)
+}
+
 pub(super) fn prepare(code: &[Inst], spec: &Spec) -> R<Option<Region>> {
+    prepare_with(code, spec, &mut Proofs::<false, _>(|_| {}))
+}
+
+/// Visit message and operand checks for each decoded instruction. These can
+/// report siblings even if an earlier instruction prevents a POPS region.
+pub(super) fn instruction_checks(code: &[Inst], fragment: bool, mut visit: impl FnMut(Visit)) {
+    for i in code {
+        if i.enc == Enc::Sopp && matches!(i.op, 16 | 17) {
+            visit(Visit::exact(BAD_MESSAGE, i.pc, Some(!bad_message(i)), "-"));
+        }
+        if reads_exit(i) {
+            visit(Visit::exact(OUTSIDE_PIXEL, i.pc, Some(fragment), "-"));
+        }
+    }
+}
+
+pub(super) fn observe_prepare(code: &[Inst], spec: &Spec, mut visit: impl FnMut(Visit)) {
+    let mut proofs = Proofs::<true, _>(|row: Visit| {
+        // The command observer already records these independent predicates.
+        if row.site != BAD_MESSAGE && row.site != OUTSIDE_PIXEL {
+            visit(row);
+        }
+    });
+    let _ = prepare_with(code, spec, &mut proofs);
+}
+
+fn prepare_with<const REPLAY: bool>(
+    code: &[Inst], spec: &Spec, proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+) -> R<Option<Region>> {
     let (wave, quad) = ps_collision_sgprs(spec);
     let mut uses_special = false;
     let mut has_packer_write = false;
     let mut has_poll = false;
     for i in code {
-        if i.enc == Enc::Sopp && i.simm16() & 15 == 7 && (i.op == 17 || i.op == 16 && i.simm16() != 7) {
-            // Preserve the existing message name, including the SENDMSGHALT form.
-            return Err("message_ordered_ps_done".into());
-        }
+        proofs.require(BAD_MESSAGE, Some(i.pc), !bad_message(i))?;
         let poll = reads_exit(i);
-        if poll && spec.stage != Stage::Fragment {
-            return Err(EXITING_OUTSIDE_PIXEL.into());
-        }
+        proofs.require(OUTSIDE_PIXEL, Some(i.pc), !poll || spec.stage == Stage::Fragment)?;
         has_poll |= poll;
         has_packer_write |= is_packer(i) && i.name() == Some("s_setreg_b32");
         uses_special |= poll || is_packer(i) || is_done(i);
@@ -289,52 +384,36 @@ pub(super) fn prepare(code: &[Inst], spec: &Spec) -> R<Option<Region>> {
     }
     let input = |r: Option<u32>| r.filter(|&r| r < u32::from(OP_VCC_LO)).map_or(0, |r| 1u128 << r);
     let raw = input(wave) | input(quad);
-    if wave.is_some() && input(wave) == 0 || quad.is_some() && input(quad) == 0 {
-        return Err(INPUT_UNAVAILABLE.into());
-    }
+    proofs.require(INPUT_RANGE, None, (wave.is_none() || input(wave) != 0) && (quad.is_none() || input(quad) != 0))?;
     if !uses_special {
-        check_reads(code, raw, None)?;
+        check_reads(code, raw, None, proofs)?;
         return Ok(None);
     }
     // A standalone read/register/message is not an attempt at the guarded inter-wave protocol.
-    if spec.stage != Stage::Fragment {
-        return Err(COLLISION_STATE.into());
-    }
+    proofs.require(NON_FRAGMENT, None, spec.stage == Stage::Fragment)?;
     let wave_slot = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
     let is_guard = |i: &Inst| overlap_guard(i, wave_slot).is_some();
-    if !(has_packer_write && has_poll) && !code.iter().any(is_guard) {
-        return Err(COLLISION_STATE.into());
-    }
-    let Some(start) = code.iter().position(is_guard) else {
-        return Err(WAIT_SEQUENCE.into());
-    };
+    proofs.require(NO_PROTOCOL, None, (has_packer_write && has_poll) || code.iter().any(is_guard))?;
+    let start = proofs.present(NO_START, None, code.iter().position(is_guard))?;
     let mut bad_state = false;
-    let (body, scratch) = match_wait(code, start, wave_slot as u16, &mut bad_state).ok_or(if bad_state {
+    let matched = match_wait(code, start, wave_slot as u16, &mut bad_state);
+    proofs.observe(WAIT_SHAPE, Some(code[start].pc), matched.is_some());
+    let (body, scratch) = matched.ok_or(if bad_state {
         COLLISION_STATE
     } else {
         WAIT_SEQUENCE
     })?;
-    if wave.is_none() {
-        return Err(INPUT_UNAVAILABLE.into());
-    }
-    if !spec.pops_interlock {
-        return Err(WAIT_SEQUENCE.into());
-    }
+    proofs.require(NO_WAVE_SLOT, None, wave.is_some())?;
+    proofs.require(NO_INTERLOCK, None, spec.pops_interlock)?;
     let mut releases = code.iter().enumerate().filter(|(_, i)| is_done(i));
-    let release = releases.next().map(|(at, _)| at).ok_or(WAIT_SEQUENCE)?;
-    if release < body || releases.next().is_some() || code[release].enc != Enc::Sopp {
-        return Err(WAIT_SEQUENCE.into());
-    }
-    if code[release].op == 30 && code[release].simm16() != 0 {
-        return Err(WAIT_SEQUENCE.into());
-    }
+    let release = proofs.present(NO_RELEASE, None, releases.next().map(|(at, _)| at))?;
+    proofs.require(RELEASE_SHAPE, Some(code[release].pc), release >= body && releases.next().is_none() && code[release].enc == Enc::Sopp)?;
+    proofs.require(RELEASE_IMMEDIATE, Some(code[release].pc), code[release].op != 30 || code[release].simm16() == 0)?;
     for (at, i) in code.iter().enumerate() {
         if (start..body).contains(&at) || at == release {
             continue;
         }
-        if reads_exit(i) || is_packer(i) {
-            return Err(COLLISION_STATE.into());
-        }
+        proofs.require(STRAY_POP, Some(i.pc), !reads_exit(i) && !is_packer(i))?;
     }
     let mut region = Region {
         start,
@@ -344,8 +423,8 @@ pub(super) fn prepare(code: &[Inst], spec: &Spec) -> R<Option<Region>> {
         end_pc: code[release].pc,
         memory: spirv::MemorySemantics::empty(),
     };
-    region.memory = prove_boundaries(code, region, spec)?;
-    check_reads(code, raw, Some((region, scratch)))?;
+    region.memory = prove_boundaries(code, region, spec, proofs)?;
+    check_reads(code, raw, Some((region, scratch)), proofs)?;
     Ok(Some(region))
 }
 
@@ -585,7 +664,9 @@ fn may_write_wave(i: &Inst, wave: u128) -> bool {
     super::writes_sgpr(i, wave.trailing_zeros() as u16)
 }
 
-fn check_reads(code: &[Inst], raw: u128, matched: Option<(Region, u128)>) -> R<()> {
+fn check_reads<const REPLAY: bool>(
+    code: &[Inst], raw: u128, matched: Option<(Region, u128)>, proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
     if code.is_empty() {
         return Ok(());
     }
@@ -597,17 +678,16 @@ fn check_reads(code: &[Inst], raw: u128, matched: Option<(Region, u128)>) -> R<(
         let (mut live, mut clobbered) = incoming[at].unwrap();
         let i = &code[at];
         let edges = if let Some((r, scratch)) = matched.filter(|(r, _)| at == r.start) {
-            if live & wave == 0 || clobbered {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            proofs.require(INITIALIZED_WAVE, Some(i.pc), live & wave != 0 && !clobbered)?;
             live |= scratch;
             [Some(r.body), None]
         } else {
             let a = access(i);
-            if (is_packer(i) || reads_exit(i) || is_done(i)) && matched.is_none_or(|(r, _)| at != r.release) {
-                return Err(COLLISION_STATE.into());
-            }
-            if live & a.reads != 0 {
+            let valid_use = !(is_packer(i) || reads_exit(i) || is_done(i)) || matched.is_some_and(|(r, _)| at == r.release);
+            proofs.require(VALID_USE, Some(i.pc), valid_use)?;
+            let read_safe = live & a.reads == 0;
+            proofs.observe(LIVE_READ, Some(i.pc), read_safe);
+            if !read_safe {
                 return Err(if live & raw & a.reads != 0 {
                     COLLISION_STATE
                 } else {
@@ -620,9 +700,16 @@ fn check_reads(code: &[Inst], raw: u128, matched: Option<(Region, u128)>) -> R<(
                 clobbered |= a.kills & wave != 0 || may_write_wave(i, wave);
             }
             match successors(code, at) {
-                Some(edges) => edges,
-                None if live == 0 && matched.is_none() => [None; 2],
+                Some(edges) => {
+                    proofs.observe(READ_SUCCESSOR, Some(i.pc), true);
+                    edges
+                }
+                None if live == 0 && matched.is_none() => {
+                    proofs.observe(READ_SUCCESSOR, Some(i.pc), true);
+                    [None; 2]
+                }
                 None => {
+                    proofs.observe(READ_SUCCESSOR, Some(i.pc), false);
                     return Err(if matched.is_some() {
                         WAIT_SEQUENCE
                     } else {
@@ -964,10 +1051,10 @@ fn memory(i: &Inst) -> (u8, spirv::MemorySemantics) {
 /// Walk the remaining forward CFG. Propagate outstanding hardware counters and the
 /// phase of the single interlock. A join with conflicting phases permits a bypass and
 /// fails. Reject back edges here, so the boundary actions can only execute once.
-fn prove_boundaries(code: &[Inst], region: Region, spec: &Spec) -> R<spirv::MemorySemantics> {
-    if spec.force_dispatcher || spec.probe.is_some() || spec.dump.is_some() {
-        return Err(WAIT_SEQUENCE.into());
-    }
+fn prove_boundaries<const REPLAY: bool>(
+    code: &[Inst], region: Region, spec: &Spec, proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+) -> R<spirv::MemorySemantics> {
+    proofs.require(DIRECT_FLOW, None, !spec.force_dispatcher && spec.probe.is_none() && spec.dump.is_none())?;
     let mut states = vec![None; code.len()];
     states[0] = Some((0u8, 0u8));
     let mut completed = false;
@@ -981,68 +1068,51 @@ fn prove_boundaries(code: &[Inst], region: Region, spec: &Spec) -> R<spirv::Memo
         let edges = if at == region.start {
             [Some(region.body), None]
         } else {
-            successors(code, at).ok_or(WAIT_SEQUENCE)?
+            proofs.present(SUCCESSORS, Some(i.pc), successors(code, at))?
         };
         for next in edges.into_iter().flatten() {
-            if next <= at
-                || next == region.body && at != region.start
-                || (region.start..region.body).contains(&next) && code[at].branch_target().is_some()
-            {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            let forward = next > at && (next != region.body || at == region.start)
+                && (!(region.start..region.body).contains(&next) || code[at].branch_target().is_none());
+            proofs.require(FORWARD_FLOW, Some(i.pc), forward)?;
         }
         let Some((mut phase, mut outstanding)) = states[at] else {
             continue;
         };
         if at == region.body {
-            if phase != 0 {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            proofs.require(START_PHASE, Some(i.pc), phase == 0)?;
             phase = 1;
         }
         // The translator's valid-mask export can terminate an invocation. Do not
         // permit one to bypass either boundary.
-        if phase < 2
-            && (i.enc == Enc::Exp && i.exp_vm()
-                || i.name() == Some("s_trap") && spec.cs_rsrc2 & super::RSRC2_TRAP_PRESENT != 0)
-        {
-            return Err(WAIT_SEQUENCE.into());
-        }
+        proofs.require(VM_OR_TRAP, Some(i.pc), phase >= 2
+            || (!(i.enc == Enc::Exp && i.exp_vm())
+                && !(i.name() == Some("s_trap") && spec.cs_rsrc2 & super::RSRC2_TRAP_PRESENT != 0)))?;
         if at == region.release {
-            if phase != 1 || (i.op != 30 && outstanding != 0) {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            proofs.require(RELEASE_PHASE, Some(i.pc), phase == 1 && (i.op == 30 || outstanding == 0))?;
             phase = 2;
         }
         if phase == 1 {
-            if crate::cross_lane(i) {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            proofs.require(NO_CROSS_LANE, Some(i.pc), !crate::cross_lane(i))?;
             let (issued, kind) = memory(i);
             outstanding = (outstanding & !waits(i)) | issued;
             storage |= kind;
         }
         if i.is_endpgm() {
-            if phase != 2 {
-                return Err(WAIT_SEQUENCE.into());
-            }
+            proofs.require(END_PHASE, Some(i.pc), phase == 2)?;
             completed = true;
-        } else if edges[0].is_none() || i.branch_target().is_some() && i.op != 2 && edges[1].is_none() {
-            return Err(WAIT_SEQUENCE.into());
+        } else {
+            proofs.require(NEXT_EDGE, Some(i.pc), edges[0].is_some()
+                && (i.branch_target().is_none() || i.op == 2 || edges[1].is_some()))?;
         }
         for next in edges.into_iter().flatten() {
             if let Some((other, pending)) = states[next] {
-                if other != phase {
-                    return Err(WAIT_SEQUENCE.into());
-                }
+                proofs.require(JOIN_PHASE, Some(i.pc), other == phase)?;
                 outstanding |= pending;
             }
             states[next] = Some((phase, outstanding));
         }
     }
-    if !completed {
-        return Err(WAIT_SEQUENCE.into());
-    }
+    proofs.require(COMPLETED, None, completed)?;
     Ok(storage)
 }
 

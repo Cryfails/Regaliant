@@ -10,6 +10,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 mod tests;
 mod transfer;
 pub(crate) mod wiftrans;
+pub(crate) mod wiftrans_rdna;
 pub(crate) mod shader_probe;
 
 pub(crate) struct Off;
@@ -147,6 +148,9 @@ pub(crate) enum Outcome {
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
     /// All encoded values in a small field, with one pass bit per value.
     Finite { encodings: u8, pass_bits: u64 },
+    RdnaProjection(rdna::translate::what_if::Projection),
+    RdnaMasked(rdna::translate::what_if::Masked),
+    RdnaBounded(rdna::translate::what_if::Bounded),
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
@@ -213,6 +217,7 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
+    rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,
     private_shader_cost: shader_probe::Cost,
 }
@@ -524,7 +529,11 @@ impl Scope {
         }
         for rule in used {
             let (id, _, source) = rule.metadata();
-            let _ = writeln!(text, "rule={id} source={source:?}");
+            if let Rule::WifTrans(wiftrans::Check::Rdna(site)) = rule {
+                let _ = writeln!(text, "rule={id} stand_in={} source={source:?}", site.stand_in);
+            } else {
+                let _ = writeln!(text, "rule={id} source={source:?}");
+            }
         }
         let mut choices = templates.into_iter().collect::<Vec<_>>();
         choices.sort_unstable_by_key(|(_, id)| *id);
@@ -635,6 +644,9 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == all { "PASSES-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={result} domain=0..{} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", encodings - 1, all & !pass_bits)
         }
+        Outcome::RdnaProjection(domain) => wiftrans_rdna::describe_projection(domain, reason),
+        Outcome::RdnaMasked(domain) => wiftrans_rdna::describe_masked(domain, reason),
+        Outcome::RdnaBounded(domain) => wiftrans_rdna::describe_bounded(domain, reason),
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
@@ -662,6 +674,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
+        Outcome::RdnaProjection(domain) => wiftrans_rdna::category(domain, conditional),
+        Outcome::RdnaMasked(domain) => wiftrans_rdna::masked_category(domain, conditional),
+        Outcome::RdnaBounded(domain) if domain.pass_through < domain.max => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
         Outcome::ProbeObserved => Some(8),

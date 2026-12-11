@@ -76,14 +76,91 @@ pub fn gap_access(code: &[Inst], allocation: Allocation) -> bool {
 /// Whether the program has an M0-relative VGPR access (`v_movrel*`, `v_swaprel_b32`): the only instructions whose VGPR index is not in
 /// the instruction. The same names `vgpr_extent_bounded` walks (`Extent::relative`).
 pub fn has_relative(code: &[Inst]) -> bool {
-    code.iter().any(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel") || n == "v_swaprel_b32"))
+    code.iter().any(|i| i.base_name().is_some_and(relative_name))
 }
 
 /// M0-relative VGPR indexing (v_movrels, v_movreld, v_movrelsd, v_movrelsd_2, v_swaprel): RDNA2 ISA, 12.8 VOP1, "VGPR Indexing"
 /// table: the register is `VGPR[S0 + M0]` or `VGPR[D + M0]`, so the instruction names no static bound.
 pub const DYNAMIC: &str = "vgpr_index_dynamic";
 
-struct Acc {
+fn relative_name(name: &str) -> bool {
+    name.starts_with("v_movrel") || name == "v_swaprel_b32"
+}
+
+// The native callers specialize this pass with a zero-sized visitor. The
+// replay collector also walks later instructions after a refused extent.
+trait Observe {
+    const CONTINUE_SPANS: bool = false;
+    fn check(&mut self, _site: &'static Site, _pass: bool) {}
+}
+
+struct Silent;
+impl Observe for Silent {}
+
+struct Replay<V>(V);
+
+impl<V: FnMut(&'static Site, bool)> Observe for Replay<V> {
+    const CONTINUE_SPANS: bool = true;
+
+    fn check(&mut self, site: &'static Site, pass: bool) {
+        (self.0)(site, pass);
+    }
+}
+
+use crate::translate::what_if::{Site, Verdict, Visit};
+
+const fn check(id: &'static str, refusal: &'static str, source: &'static str) -> Site {
+    Site { id, refusal, source, stand_in: "V" }
+}
+
+const VGPR_SPAN: &Site = &check("site.2dd2021d1ad2.1", "vgpr_operand_past_v255", "AMD RDNA2 ISA §3.6.1 Out of Range Behavior and §§13.5–13.8 VGPR operands");
+const UNKNOWN_OPCODE: &Site = &check("site.0f7ce1a1b1b7.1", "vgpr_unknown_opcode", "AMD RDNA2 ISA §§13.3–13.9, per-format OPCODE fields");
+const RELATIVE_SIG: &Site = &check("site.3d99c27cb0e9.1", DYNAMIC, "AMD RDNA2 ISA §12.8 VGPR Indexing");
+const INTERP_SIG: &Site = &check("site.d380fe77ee5b.1", "vgpr_vop3_interp_unsized", "AMD RDNA2 ISA §12.11.1, parameter interpolation on 16-bit data");
+const CMP_SIG: &Site = &check("site.ab02181e8cd7.1", "vgpr_width_unlisted", "AMD RDNA2 ISA §12.9, VOPC operand widths");
+const WIDE_SIG: &Site = &check("site.ab02181e8cd7.2", "vgpr_width_unlisted", "AMD RDNA2 ISA §§12.8, 12.12, wide VALU operand widths");
+const EXT_WIDE: &Site = &check("site.a4430e65efc1.1", "vgpr_ext_on_wide_operand", "AMD RDNA2 ISA §§13.3.7–13.3.10 SDWA and DPP; §§12.8–12.10 operand widths");
+const SCALAR_SLOT: &Site = &check("site.b1b7a7cb47fb.1", "vgpr_scalar_slot_names_vgpr", "AMD RDNA2 ISA Table 20 operand codes, §§12.8 and 12.12 scalar lane/mask operands");
+const INTERP_OPCODE: &Site = &check("site.79b8bda6975c.1", "vgpr_unknown_opcode", "AMD RDNA2 ISA §12.11, VINTRP OPCODE");
+const EXPORT_EN: &Site = &check("site.74701f8b45c7.1", "vgpr_export_en_invalid", "AMD RDNA2 ISA Table 106, EXP EN and COMPR");
+const DS_GDS: &Site = &check("site.69e1d9f82e55.1", "vgpr_ds_gds_op_unsized", "AMD RDNA2 ISA §12.13, DS GWS and ordered-count opcodes");
+const DS_SRC2: &Site = &check("site.096eac01cd38.1", "vgpr_ds_src2_unsized", "AMD RDNA2 ISA §12.13.1, DS SRC2 opcodes");
+const DS_CMPXCHG: &Site = &check("site.f822bd4e367f.1", "vgpr_ds_condxchg32_unsized", "AMD RDNA2 ISA §12.13, DS_CONDXCHG32_RTN_B64");
+const DS_WIDTH: &Site = &check("site.0ac46615da12.1", "vgpr_ds_op_unlisted", "AMD RDNA2 ISA §12.13, DS operand shapes");
+const DS_FORM: &Site = &check("site.81385fb5b887.1", "vgpr_ds_op_unlisted", "AMD RDNA2 ISA §12.13, DS operand shapes");
+const BUFFER_LDS_TFE: &Site = &check("site.016a649f2dcf.1", "vgpr_buffer_lds_tfe", "AMD RDNA2 ISA §8.1.9 Buffer Load to LDS and §8.2.1 TFE");
+const BUFFER_STORE_TFE: &Site = &check("site.0fd8298355ca.1", "vgpr_tfe_on_store_unsized", "AMD RDNA2 ISA §8.2.1 TFE and §§13.6.1–13.6.2 buffer encodings");
+const SCRATCH_SADDR: &Site = &check("site.8b43c4ef213f.1", "vgpr_scratch_address_unsized", "AMD RDNA2 ISA Table 102, SCRATCH SADDR");
+const IMAGE_MSAA: &Site = &check("site.381769417d0b.1", "vgpr_mimg_msaa_sampler_unsized", "AMD RDNA2 ISA Tables 42–43, MIMG DIM by sampler use");
+const IMAGE_BVH: &Site = &check("site.123b35a142c1.1", "vgpr_mimg_bvh_unsized", "AMD RDNA2 ISA §§12.16, 13.7.1, MIMG BVH opcodes");
+const IMAGE_LWE: &Site = &check("site.b3403763f4d0.1", "vgpr_mimg_lwe_unsized", "AMD RDNA2 ISA §13.7.1, MIMG LWE");
+const IMAGE_A16: &Site = &check("site.11a7a82b1ebb.1", "vgpr_mimg_a16_unsized", "AMD RDNA2 ISA §13.7.1, MIMG A16");
+const IMAGE_CD: &Site = &check("site.a422903c4ac6.1", "vgpr_mimg_cd_unsized", "AMD RDNA2 ISA §§8.2.5, 12.16, MIMG coarse derivatives");
+const IMAGE_G16: &Site = &check("site.ef8fc371eaa4.1", "vgpr_mimg_g16_unsized", "AMD RDNA2 ISA §§8.2.5, 12.16, MIMG 16-bit derivatives");
+const IMAGE_MODIFIER: &Site = &check("site.c897b02be7d6.1", "vgpr_mimg_op_unlisted", "AMD RDNA2 ISA §12.16, MIMG instruction modifiers");
+const IMAGE_DERIVATIVE: &Site = &check("site.ed5ef1620d6d.1", "vgpr_mimg_cube_derivative_unsized", "AMD RDNA2 ISA §8.2.5, MIMG derivative coordinates");
+const SAMPLE_DMASK: &Site = &check("site.09d8aca50e68.1", "vgpr_mimg_dmask_zero", "AMD RDNA2 ISA §13.7.1, MIMG DMASK");
+const LOAD_STORE_DMASK: &Site = &check("site.09d8aca50e68.2", "vgpr_mimg_dmask_zero", "AMD RDNA2 ISA §13.7.1, MIMG DMASK");
+const ATOMIC_DMASK: &Site = &check("site.09d8aca50e68.3", "vgpr_mimg_dmask_zero", "AMD RDNA2 ISA §13.7.1, MIMG DMASK");
+const RESINFO_DMASK: &Site = &check("site.09d8aca50e68.4", "vgpr_mimg_dmask_zero", "AMD RDNA2 ISA §13.7.1, MIMG DMASK");
+const IMAGE_D16: &Site = &check("site.982b18a41b0a.1", "vgpr_mimg_d16_op_not_allowed", "AMD RDNA2 ISA §13.7.1, MIMG D16 opcode list");
+const IMAGE_STORE_TFE: &Site = &check("site.0d0c269c28ee.1", "vgpr_tfe_on_store_unsized", "AMD RDNA2 ISA §8.2.1 TFE and §13.7.1 MIMG encoding");
+const IMAGE_NSA: &Site = &check("site.e31674f7bc95.1", "vgpr_mimg_nsa_short", "AMD RDNA2 ISA §8.2.2 Non-Sequential Addresses, §13.7.1 MIMG NSA");
+
+const MEMORY_KIND: &Site = &check("site.90abde098a42.1", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §§12.14–12.15 and 13.8, VMEM load/store/atomic opcodes");
+const MEMORY_FORMAT: &Site = &check("site.5e0dc25434ee.1", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §12.14, formatted buffer data components");
+const MEMORY_DWORDS: &Site = &check("site.5e0dc25434ee.2", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §§12.14–12.15, dword vector VMEM opcodes");
+const MEMORY_WIDTH: &Site = &check("site.90abde098a42.2", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §§12.14–12.15 and 13.8, VMEM data widths");
+const IMAGE_OPCODE: &Site = &check("site.a9abe47d929b.1", "vgpr_mimg_op_unlisted", "AMD RDNA2 ISA §§12.16, 13.7.1, MIMG opcodes");
+
+#[inline]
+fn require(visit: &mut impl Observe, site: &'static Site, pass: bool) -> Result<(), &'static str> {
+    visit.check(site, pass);
+    pass.then_some(()).ok_or(site.refusal)
+}
+
+struct Acc<V> {
+    visit: V,
     extent: u32,
     /// `vgpr_extent_bounded`: an M0-relative instruction is walked (its explicit D and S0 registers named) instead of refused.
     allow_relative: bool,
@@ -93,15 +170,17 @@ struct Acc {
     named: [u64; 4],
 }
 
-impl Acc {
+impl<V: Observe> Acc<V> {
     /// VGPRs `first .. first + width` are named. The register fields are 8 bits (RDNA2 ISA, 13: VADDR, VDATA, VSRC `[7:0]`), so
     /// a run past v255 cannot be encoded: it is refused.
     fn name(&mut self, first: u32, width: u32) -> Result<(), &'static str> {
         if width == 0 {
             return Ok(());
         }
-        if first + width > 256 {
-            return Err("vgpr_operand_past_v255");
+        let pass = first + width <= 256;
+        self.visit.check(VGPR_SPAN, pass);
+        if !pass {
+            return if V::CONTINUE_SPANS { Ok(()) } else { Err(VGPR_SPAN.refusal) };
         }
         self.extent = self.extent.max(first + width);
         for r in first..first + width {
@@ -113,7 +192,7 @@ impl Acc {
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    let mut acc = Acc { extent: 0, allow_relative: false, relative: false, named: [0; 4] };
+    let mut acc = Acc { visit: Silent, extent: 0, allow_relative: false, relative: false, named: [0; 4] };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
@@ -135,7 +214,7 @@ pub struct Extent {
 /// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
 /// relative reach by the allocation (it cannot be bounded by the instructions).
 pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
-    let mut acc = Acc { extent: 0, allow_relative: true, relative: false, named: [0; 4] };
+    let mut acc = Acc { visit: Silent, extent: 0, allow_relative: true, relative: false, named: [0; 4] };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
@@ -148,7 +227,7 @@ pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
 /// every register. An operand the pass cannot size gives its named refusal (`VgprRefusal`). Cost: the one pass `vgpr_extent` makes, once
 /// per program by the caller; none per frame.
 pub fn names_vgpr(code: &[Inst], reg: u32) -> Result<bool, VgprRefusal> {
-    let mut acc = Acc { extent: 0, allow_relative: true, relative: false, named: [0; 4] };
+    let mut acc = Acc { visit: Silent, extent: 0, allow_relative: true, relative: false, named: [0; 4] };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
@@ -167,12 +246,14 @@ pub fn vgpr_extent_words(words: &[u32]) -> Result<u32, VgprRefusal> {
     vgpr_extent(&code)
 }
 
-fn inst_extent(i: &Inst, acc: &mut Acc) -> Result<(), &'static str> {
+fn inst_extent(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     match i.enc {
         // Scalar and program-flow encodings name no VGPR (RDNA2 ISA, SOP1/SOP2/SOPK/SOPC/SOPP/SMEM fields are SGPR or constants).
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => Ok(()),
         _ => {
-            let Some(name) = i.base_name() else { return Err("vgpr_unknown_opcode") };
+            let name = i.base_name();
+            require(&mut acc.visit, UNKNOWN_OPCODE, name.is_some())?;
+            let name = name.unwrap();
             match i.enc {
                 Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => valu(i, name, acc),
                 Enc::Vintrp => vintrp(i, acc),
@@ -301,40 +382,30 @@ fn vop3p_three_src(name: &str) -> bool {
     matches!(name, "v_pk_mad_i16" | "v_pk_mad_u16" | "v_pk_fma_f16" | "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") || name.starts_with("v_dot")
 }
 
-fn valu_sig(i: &Inst, name: &str) -> Result<Sig, &'static str> {
+fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'static str> {
     // M0-relative indexing: RDNA2 ISA 12.8, VGPR Indexing table.
-    if name.starts_with("v_movrel") || name == "v_swaprel_b32" {
-        return Err(DYNAMIC);
-    }
+    require(visit, RELATIVE_SIG, !relative_name(name))?;
     // No operands (RDNA2 ISA 12.8: V_NOP "do nothing", V_PIPEFLUSH, V_CLREXCP).
     if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(sig(Dst::None, Un, Un, Un));
     }
     // 16-bit interpolation in VOP3 overloads SRC0 (attr bit-fields) and SRC1 (the I/J VGPR): the ISA does not give the 9-bit
     // form of SRC1's VGPR number (10.4 "Parameter Interpolation on 16-bit data"), so it is not sized.
-    if matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16") {
-        return Err("vgpr_vop3_interp_unsized");
-    }
+    require(visit, INTERP_SIG, !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"))?;
     let kind = (i.enc == Enc::Vop3).then(|| crate::vop3_kind(i.op));
     let is_cmp = i.enc == Enc::Vopc || kind == Some(Vop3Kind::FromVopc);
     if is_cmp {
         // Compares write a mask (VCC, an SGPR pair or EXEC), never a VGPR. The operand type is the name's last token (12.9).
-        let w = if name.ends_with("_f64") || name.ends_with("_i64") || name.ends_with("_u64") {
-            2
-        } else if name.contains("64") {
-            return Err("vgpr_width_unlisted");
-        } else {
-            1
-        };
+        let wide = name.ends_with("_f64") || name.ends_with("_i64") || name.ends_with("_u64");
+        require(visit, CMP_SIG, wide || !name.contains("64"))?;
+        let w = if wide { 2 } else { 1 };
         // V_CMP_CLASS_F64: S0 is the double, S1 is the 32-bit class mask.
         return Ok(if name.contains("_class_") { sig(Dst::None, Vc(w), Vc(1), Un) } else { sig(Dst::None, Vc(w), Vc(w), Un) });
     }
     if let Some(s) = wide_sig(name) {
         return Ok(s);
     }
-    if name.contains("64") || name.contains("qsad") {
-        return Err("vgpr_width_unlisted");
-    }
+    require(visit, WIDE_SIG, !name.contains("64") && !name.contains("qsad"))?;
     let one = Vc(1);
     // Scalar-slot forms. V_READLANE_B32 (D is an SGPR, S1 the lane select), V_READFIRSTLANE_B32, V_WRITELANE_B32 (S0 the scalar
     // value, S1 the lane select), V_PERMLANE16/X16 (S1, S2 the lane selects): RDNA2 ISA 12.12 and 12.8.
@@ -365,15 +436,15 @@ fn valu_sig(i: &Inst, name: &str) -> Result<Sig, &'static str> {
 
 /// Scalar source consumers share VALU instruction signatures with VGPR extent analysis.
 pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
-    Some(valu_sig(i, i.base_name()?).ok()?.src.map(|src| match src {
+    Some(valu_sig(i, i.base_name()?, &mut Silent).ok()?.src.map(|src| match src {
         Src::Unused => 0,
         Src::Scalar => 1,
         Src::Vec(width) => u16::from(width),
     }))
 }
 
-fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
-    let s = if name.starts_with("v_movrel") || name == "v_swaprel_b32" {
+fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
+    let s = if relative_name(name) {
         // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.
         if !acc.allow_relative {
             return Err(DYNAMIC);
@@ -381,7 +452,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
         acc.relative = true;
         sig(Dv(1), Vc(1), Un, Un)
     } else {
-        valu_sig(i, name)?
+        valu_sig(i, name, &mut acc.visit)?
     };
     let wide = matches!(s.dst, Dst::Vgpr(w) if w > 1) || s.src.iter().any(|x| matches!(x, Src::Vec(w) if *w > 1));
     // Destination VGPR (VOP1/VOP2/VOP3/VOP3P/VOP3-derived: `Inst::vdst`).
@@ -390,11 +461,8 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
     }
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc => {
-            if wide && i.ext != Ext::None {
-                // DPP and SDWA are defined for 32-bit and 16-bit operands only (RDNA2 ISA 6.x: SDWA "supports 16 and 32-bit"):
-                // a 64-bit operand with an extension dword is not sized.
-                return Err("vgpr_ext_on_wide_operand");
-            }
+            // SDWA and DPP operand sizing is known for 16 and 32 bits.
+            require(&mut acc.visit, EXT_WIDE, !wide || i.ext == Ext::None)?;
             // SRC0: a VGPR when the field is 256 or more; a DPP source is the VGPR in the extension dword [7:0]; an SDWA source is
             // the register in [7:0] unless S0 [23] says SGPR or constant.
             let src0 = match i.ext {
@@ -426,9 +494,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
                         }
                     }
                     Src::Scalar => {
-                        if f >= OP_VGPR0 {
-                            return Err("vgpr_scalar_slot_names_vgpr");
-                        }
+                        require(&mut acc.visit, SCALAR_SLOT, f < OP_VGPR0)?;
                     }
                 }
             }
@@ -439,25 +505,24 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
 
 /// VINTRP (RDNA2 ISA 10.4, Table 53): VDST (also a source of v_interp_p2_f32); VSRC is the I or J VGPR, except for
 /// v_interp_mov_f32 where it selects P0/P10/P20.
-fn vintrp(i: &Inst, acc: &mut Acc) -> Result<(), &'static str> {
+fn vintrp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
+    require(&mut acc.visit, INTERP_OPCODE, i.op <= 2)?;
     match i.op {
         0 | 1 => {
             acc.name(u32::from(i.vdst()), 1)?;
             acc.name(u32::from(i.intrp_vsrc()), 1)
         }
         2 => acc.name(u32::from(i.vdst()), 1),
-        _ => Err("vgpr_unknown_opcode"),
+        _ => unreachable!("checked VINTRP opcode"),
     }
 }
 
 /// EXP (RDNA2 ISA 11.1, Table 106): COMPR=0: EN[k] enables VSRCk; COMPR=1: EN[0] enables VSRC0 (R,G in one VGPR) and EN[2]
 /// enables VSRC1 (B,A in one VGPR), valid values 0, 3, C, F.
-fn exp(i: &Inst, acc: &mut Acc) -> Result<(), &'static str> {
+fn exp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     let en = i.exp_en();
     if i.exp_compr() {
-        if !matches!(en, 0 | 3 | 0xC | 0xF) {
-            return Err("vgpr_export_en_invalid");
-        }
+        require(&mut acc.visit, EXPORT_EN, matches!(en, 0 | 3 | 0xC | 0xF))?;
         for k in 0..2usize {
             if en >> (2 * k) & 3 != 0 {
                 acc.name(u32::from(i.exp_src(k)), 1)?;
@@ -487,16 +552,12 @@ fn ds_width(tok: &str) -> Option<u32> {
     })
 }
 
-fn ds(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
+fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     let n = name.strip_prefix("ds_").unwrap_or(name);
     let toks: Vec<&str> = n.split('_').collect();
     // GDS-only operations (12.13.2) and the forms whose operand rules the ISA does not spell out are refused.
-    if toks[0] == "gws" || toks[0] == "ordered" {
-        return Err("vgpr_ds_gds_op_unsized");
-    }
-    if n.contains("src2") {
-        return Err("vgpr_ds_src2_unsized");
-    }
+    require(&mut acc.visit, DS_GDS, !matches!(toks[0], "gws" | "ordered"))?;
+    require(&mut acc.visit, DS_SRC2, !n.contains("src2"))?;
     // DS_{READ,WRITE}_ADDTID_B32: "no part of the address comes from a VGPR" (RDNA2 ISA 10.4.3, DS_{READ,WRITE}_ADD_TID
     // Addressing): the write names DATA0, the read VDST, one dword each.
     if n == "write_addtid_b32" {
@@ -505,9 +566,7 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
     if n == "read_addtid_b32" {
         return acc.name(u32::from(i.vdst()), 1);
     }
-    if toks[0] == "condxchg32" {
-        return Err("vgpr_ds_condxchg32_unsized");
-    }
+    require(&mut acc.visit, DS_CMPXCHG, toks[0] != "condxchg32")?;
     let (vdst, addr, d0, d1) = (u32::from(i.vdst()), u32::from(i.ds_addr()), u32::from(i.ds_data0()), u32::from(i.ds_data1()));
     match toks[0] {
         "nop" => return Ok(()),
@@ -525,10 +584,12 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
         }
         _ => {}
     }
-    let Some(w) = toks.iter().find_map(|t| ds_width(t)) else { return Err("vgpr_ds_op_unlisted") };
+    let width = toks.iter().find_map(|t| ds_width(t));
+    require(&mut acc.visit, DS_WIDTH, width.is_some())?;
+    let w = width.unwrap();
     let rtn = toks.contains(&"rtn");
     acc.name(addr, 1)?;
-    match toks[0] {
+    let admitted = match toks[0] {
         // DS_READ_*: RETURN_DATA is W dwords; DS_READ2_*: two values (RETURN_DATA[0], [1]).
         "read" => acc.name(vdst, w),
         "read2" | "read2st64" => acc.name(vdst, 2 * w),
@@ -562,8 +623,10 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
             }
             Ok(())
         }
-        _ => Err("vgpr_ds_op_unlisted"),
-    }
+        _ => return require(&mut acc.visit, DS_FORM, false),
+    };
+    acc.visit.check(DS_FORM, true);
+    admitted
 }
 
 // ---- memory data widths (MUBUF, MTBUF, FLAT, GLOBAL, SCRATCH) ----
@@ -579,7 +642,7 @@ enum Kind {
 /// `dword` 1, `dwordx2..x4` 2..4, the byte and short forms one VGPR, `format_x..xyzw` 1..4 components (D16: two per VGPR),
 /// atomics one dword (`_x2`: two), a compare-swap two data dwords (`DATA[0]` is the source, `DATA[1]` the compare). Unlisted
 /// names are refused.
-fn mem_width(name: &str) -> Result<(Kind, u32), &'static str> {
+fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'static str> {
     let toks: Vec<&str> = name.split('_').collect();
     let kind = if toks.contains(&"atomic") {
         Kind::Atomic
@@ -588,8 +651,10 @@ fn mem_width(name: &str) -> Result<(Kind, u32), &'static str> {
     } else if toks.contains(&"store") {
         Kind::Store
     } else {
-        return Err("vgpr_mem_op_unlisted");
+        visit.check(MEMORY_KIND, false);
+        return Err(MEMORY_KIND.refusal);
     };
+    visit.check(MEMORY_KIND, true);
     let d16 = toks.contains(&"d16");
     let w = if kind == Kind::Atomic {
         let cmp = toks.contains(&"cmpswap") || toks.contains(&"fcmpswap");
@@ -601,8 +666,12 @@ fn mem_width(name: &str) -> Result<(Kind, u32), &'static str> {
             Some(&"xy") => 2,
             Some(&"xyz") => 3,
             Some(&"xyzw") => 4,
-            _ => return Err("vgpr_mem_op_unlisted"),
+            _ => {
+                visit.check(MEMORY_FORMAT, false);
+                return Err(MEMORY_FORMAT.refusal);
+            }
         };
+        visit.check(MEMORY_FORMAT, true);
         if d16 {
             comps.div_ceil(2)
         } else {
@@ -611,38 +680,43 @@ fn mem_width(name: &str) -> Result<(Kind, u32), &'static str> {
     } else if toks.iter().any(|t| matches!(*t, "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short")) {
         1
     } else if let Some(t) = toks.iter().find(|t| t.starts_with("dword")) {
-        match *t {
+        let width = match *t {
             "dword" => 1,
             "dwordx2" => 2,
             "dwordx3" => 3,
             "dwordx4" => 4,
-            _ => return Err("vgpr_mem_op_unlisted"),
-        }
+            _ => {
+                visit.check(MEMORY_DWORDS, false);
+                return Err(MEMORY_DWORDS.refusal);
+            }
+        };
+        visit.check(MEMORY_DWORDS, true);
+        width
     } else {
-        return Err("vgpr_mem_op_unlisted");
+        visit.check(MEMORY_WIDTH, false);
+        return Err(MEMORY_WIDTH.refusal);
     };
+    visit.check(MEMORY_WIDTH, true);
     Ok((kind, w))
 }
 
 /// MUBUF / MTBUF (RDNA2 ISA 8.1, 13.6): VADDR holds the index (IDXEN) and the offset (OFFEN), in that order, one VGPR each;
 /// VDATA is the first data VGPR; TFE [55] adds the status dword after the last data VGPR (8.2.1 TFE, "DST+1"); with LDS=1
 /// (MUBUF [16]) the data goes to LDS and VDATA names M0, not a VGPR (8.1.9).
-fn buffer(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
+fn buffer(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
         return Ok(());
     }
-    let (kind, w) = mem_width(name)?;
+    let (kind, w) = mem_width(name, &mut acc.visit)?;
     let addr_n = u32::from(i.buf_offen()) + u32::from(i.buf_idxen());
     acc.name(u32::from(i.buf_vaddr()), addr_n)?;
     let tfe = bits(i.w1, 23, 1);
     let lds = i.enc == Enc::Mubuf && bits(i.w0, 16, 1) != 0;
     if lds {
-        return if tfe != 0 { Err("vgpr_buffer_lds_tfe") } else { Ok(()) };
+        return require(&mut acc.visit, BUFFER_LDS_TFE, tfe == 0);
     }
-    // TFE is defined for fetches only ("a fetch returning a NACK"): a store or atomic with it is not sized.
-    if tfe != 0 && kind != Kind::Load {
-        return Err("vgpr_tfe_on_store_unsized");
-    }
+    // TFE is defined for fetches only ("a fetch returning a NACK").
+    require(&mut acc.visit, BUFFER_STORE_TFE, tfe == 0 || kind == Kind::Load)?;
     acc.name(u32::from(i.vdst()), w + tfe)
 }
 
@@ -650,8 +724,8 @@ fn buffer(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
 /// 0x7F; with SADDR set GLOBAL and SCRATCH take one 32-bit offset VGPR; SCRATCH with SADDR off is not sized. DATA is the store
 /// or atomic data, VDST the load result or the atomic's return (only with GLC); LDS [13]=1 moves the data to LDS instead of
 /// VGPRs.
-fn flat(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
-    let (kind, w) = mem_width(name)?;
+fn flat(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
+    let (kind, w) = mem_width(name, &mut acc.visit)?;
     let saddr_off = matches!(i.flat_saddr(), 125 | 127);
     let addr = u32::from(i.flat_addr());
     // GLOBAL_{LOAD,STORE}_DWORD_ADDTID: "No VGPR address is supplied in this instruction" (13.8.2): the address is the SGPR pair
@@ -662,9 +736,7 @@ fn flat(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
         Enc::Flat => acc.name(addr, 2)?,
         Enc::Global => acc.name(addr, if saddr_off { 2 } else { 1 })?,
         _ => {
-            if saddr_off {
-                return Err("vgpr_scratch_address_unsized");
-            }
+            require(&mut acc.visit, SCRATCH_SADDR, !saddr_off)?;
             acc.name(addr, 1)?
         }
     }
@@ -691,14 +763,15 @@ fn flat(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
 /// The coordinate dwords of a dimension (RDNA2 ISA 8.2.3 Table 42, 8.2.4 Table 43): 1D 1, 2D 2, 3D 3, cube 3 (x, y, face),
 /// 1D array 2, 2D array 3; with no sampler 2D MSAA 3 (x, y, fragid) and 2D MSAA array 4. A sampler op on an MSAA dimension is
 /// not sized.
-fn mimg_coords(dim: u32, sampler: bool) -> Result<u32, &'static str> {
+fn mimg_coords(dim: u32, sampler: bool, visit: &mut impl Observe) -> Result<u32, &'static str> {
+    require(visit, IMAGE_MSAA, dim < 6 || (!sampler && dim < 8))?;
     Ok(match dim {
         0 => 1,
         1 | 4 => 2,
         2 | 3 | 5 => 3,
         6 if !sampler => 3,
         7 if !sampler => 4,
-        _ => return Err("vgpr_mimg_msaa_sampler_unsized"),
+        _ => unreachable!("checked MIMG dimension"),
     })
 }
 
@@ -707,101 +780,110 @@ fn mimg_coords(dim: u32, sampler: bool) -> Result<u32, &'static str> {
 /// address: `{offset}{bias}{z-compare}{derivatives}{body}` one dword each (8.2.5), with 2, 4 or 6 derivative dwords for 1D, 2D
 /// and 3D; contiguous from VADDR, or named one by one in the NSA form (8.2.2). A16, G16, LWE (no status location in the
 /// ISA), the BVH ops, and the forms the ISA gives no table for are refused.
-fn mimg(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
-    if name.starts_with("image_bvh") {
-        return Err("vgpr_mimg_bvh_unsized");
-    }
-    if bits(i.w0, 17, 1) != 0 {
-        return Err("vgpr_mimg_lwe_unsized");
-    }
-    if i.mimg_a16() {
-        return Err("vgpr_mimg_a16_unsized");
-    }
+fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
+    require(&mut acc.visit, IMAGE_BVH, !name.starts_with("image_bvh"))?;
+    require(&mut acc.visit, IMAGE_LWE, bits(i.w0, 17, 1) == 0)?;
+    require(&mut acc.visit, IMAGE_A16, !i.mimg_a16())?;
     let dmask = i.mimg_dmask();
     let n_dmask = dmask.count_ones();
     let d16 = i.mimg_d16();
     let tfe = bits(i.w0, 16, 1);
     let dim = i.mimg_dim();
     let sampler_op = name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod";
+    let load = name.starts_with("image_load");
+    let store = name.starts_with("image_store");
+    let atomic = name.starts_with("image_atomic_");
+    let resinfo = name == "image_get_resinfo";
+    require(&mut acc.visit, IMAGE_OPCODE, sampler_op || load || store || atomic || resinfo)?;
     // (data components returned or sent, whether the data is read (store/atomic) or written, whether the op may carry D16)
     let (comps, d16_ok, addr_n): (u32, bool, u32) = if sampler_op {
         let mods = name.strip_prefix("image_sample").or_else(|| name.strip_prefix("image_gather4")).unwrap_or("");
         let mut extra = 0;
         let mut deriv = false;
         for m in mods.split('_').filter(|m| !m.is_empty()) {
+            require(&mut acc.visit, IMAGE_CD, m != "cd")?;
+            require(&mut acc.visit, IMAGE_G16, m != "g16")?;
             match m {
                 "o" | "b" | "c" | "l" | "cl" => extra += 1,
                 "lz" => {}
                 "d" => deriv = true,
-                "cd" => return Err("vgpr_mimg_cd_unsized"),
-                "g16" => return Err("vgpr_mimg_g16_unsized"),
-                _ => return Err("vgpr_mimg_op_unlisted"),
+                _ => return require(&mut acc.visit, IMAGE_MODIFIER, false),
             }
+            acc.visit.check(IMAGE_MODIFIER, true);
         }
-        let coords = mimg_coords(dim, true)?;
+        let coords = mimg_coords(dim, true, &mut acc.visit)?;
         if deriv {
             // 8.2.5 Derivatives: 1D 2 dwords (DX/DH, DX/DV), 2D 4, 3D 6; an array adds only its slice to the body. Cube
             // derivatives are not in the table.
-            extra += match dim {
-                0 | 4 => 2,
-                1 | 5 => 4,
-                2 => 6,
-                _ => return Err("vgpr_mimg_cube_derivative_unsized"),
+            let extra_dwords = match dim {
+                0 | 4 => Some(2),
+                1 | 5 => Some(4),
+                2 => Some(6),
+                _ => None,
             };
+            require(&mut acc.visit, IMAGE_DERIVATIVE, extra_dwords.is_some())?;
+            extra += extra_dwords.unwrap();
         }
         let comps = if name == "image_get_lod" {
             2
         } else if name.starts_with("image_gather4") {
             4
         } else {
-            if n_dmask == 0 {
-                return Err("vgpr_mimg_dmask_zero");
-            }
+            require(&mut acc.visit, SAMPLE_DMASK, n_dmask != 0)?;
             n_dmask
         };
         (comps, name != "image_get_lod", coords + extra)
-    } else if name.starts_with("image_load") || name.starts_with("image_store") {
-        if n_dmask == 0 {
-            return Err("vgpr_mimg_dmask_zero");
-        }
+    } else if load || store {
+        require(&mut acc.visit, LOAD_STORE_DMASK, n_dmask != 0)?;
         // 8.2.3 Table 42: load_mip and store_mip add the mip level; the pck forms are not D16 ops (13.7 D16 list).
         let mip = name.contains("_mip");
         let d16_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
-        (n_dmask, d16_ok, mimg_coords(dim, false)? + u32::from(mip))
-    } else if name.starts_with("image_atomic_") {
-        if n_dmask == 0 {
-            return Err("vgpr_mimg_dmask_zero");
-        }
-        (n_dmask, false, mimg_coords(dim, false)?)
-    } else if name == "image_get_resinfo" {
-        if n_dmask == 0 {
-            return Err("vgpr_mimg_dmask_zero");
-        }
-        (n_dmask, false, 1)
+        (n_dmask, d16_ok, mimg_coords(dim, false, &mut acc.visit)? + u32::from(mip))
+    } else if atomic {
+        require(&mut acc.visit, ATOMIC_DMASK, n_dmask != 0)?;
+        (n_dmask, false, mimg_coords(dim, false, &mut acc.visit)?)
     } else {
-        return Err("vgpr_mimg_op_unlisted");
+        debug_assert!(resinfo);
+        require(&mut acc.visit, RESINFO_DMASK, n_dmask != 0)?;
+        (n_dmask, false, 1)
     };
-    if d16 && !d16_ok {
-        return Err("vgpr_mimg_d16_op_not_allowed");
-    }
-    let is_load = name.starts_with("image_load") || sampler_op || name == "image_get_resinfo";
-    if tfe != 0 && !is_load {
-        return Err("vgpr_tfe_on_store_unsized");
-    }
+    require(&mut acc.visit, IMAGE_D16, !d16 || d16_ok)?;
+    let is_load = load || sampler_op || resinfo;
+    require(&mut acc.visit, IMAGE_STORE_TFE, tfe == 0 || is_load)?;
     // Address VGPRs.
     let nsa = bits(i.w0, 1, 2);
     if nsa == 0 {
         acc.name(bits(i.w1, 0, 8), addr_n)?;
     } else {
-        if addr_n > 1 + 4 * nsa {
-            return Err("vgpr_mimg_nsa_short");
-        }
+        require(&mut acc.visit, IMAGE_NSA, addr_n <= 1 + 4 * nsa)?;
         for k in 0..addr_n {
             acc.name(i.mimg_addr_vgpr(k), 1)?;
         }
     }
     let vgprs = if d16 { comps.div_ceil(2) } else { comps };
     acc.name(u32::from(i.vdst()), vgprs + tfe)
+}
+
+/// Run the exact bounded VGPR checks at each decoded instruction. A failed
+/// span does not stop its siblings: extent and name bits are irrelevant to
+/// the replay report, so the failing span is never written into the scratch
+/// accumulator. A refused shape still prevents dependent widths from being
+/// inferred. Later instructions have their own independent operand fields.
+pub fn what_if_bounded(code: &[Inst], mut visit: impl FnMut(Visit)) {
+    for i in code {
+        let mut acc = Acc {
+            visit: Replay(|site, pass| visit(Visit {
+                site,
+                operand: Some(u64::from(i.pc)),
+                verdict: Verdict::Exact(pass),
+            })),
+            extent: 0,
+            allow_relative: true,
+            relative: false,
+            named: [0; 4],
+        };
+        let _ = inst_extent(i, &mut acc);
+    }
 }
 
 #[cfg(test)]

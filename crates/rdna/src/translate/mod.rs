@@ -86,6 +86,7 @@ pub mod posexport;
 pub mod semantic;
 mod waveor;
 mod wlane;
+pub mod what_if;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -4880,7 +4881,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     };
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
-        match (r.kind, spec.resources.get(i)) {
+        match (r.kind, preflight::image_spec(spec, i)) {
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
@@ -4899,11 +4900,14 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             }
             (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
+                if preflight::runtime_image_without_class(class) {
+                    return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension"));
+                }
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
-                    NumClass::Any => return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension")),
+                    NumClass::Any => unreachable!("checked runtime image class"),
                 };
                 for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -4931,7 +4935,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 let any = class == NumClass::Any;
-                if any && (dim == ImageDim::D3OrD2 || !agnostic.contains(&i)) {
+                if preflight::image_class_unusable(class, dim, || agnostic.contains(&i)) {
                     return Err(format!("image resource {i}: a class-agnostic spec on an image the code samples, or a run-time dimension"));
                 }
                 // 1D images are 2D images of height 1 on the host (so they can
@@ -5023,17 +5027,19 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if r.written {
+                if preflight::table_written(r) {
                     return Err(format!("image table {i} is written (storage tables unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);
+                if preflight::table_class_unusable(class, tr.spec.bindless) {
+                    return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)"));
+                }
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
                     // The bindless form's one table: the entry names its class (below).
-                    NumClass::Any if tr.spec.bindless => tr.t.f32,
-                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)")),
+                    NumClass::Any => tr.t.f32,
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -5048,7 +5054,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
                 if tr.spec.bindless {
                     // The entries are indices into the bindless table's array of this view kind (the table block holds
                     // one per entry); the array is the same one a plain image of the kind is an element of.
-                    if dim == ImageDim::D3OrD2 {
+                    if preflight::table_dimension_unusable(dim, tr.spec.bindless) {
                         return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
                     }
                     let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
@@ -5072,7 +5078,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
                     if made.len() == 3 {
                         tr.image_class_alts.insert(i, [made[1], made[2]]);
                     }
-                    tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                    tr.image_tables.insert(i, preflight::table_load(r)?);
                     continue;
                 }
                 let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -5083,7 +5089,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
                 let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
                 tr.decorate_binding(v, bnd);
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
-                tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                tr.image_tables.insert(i, preflight::table_load(r)?);
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         }

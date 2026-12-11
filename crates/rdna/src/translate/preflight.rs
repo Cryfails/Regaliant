@@ -1,7 +1,7 @@
 //! CPU-only checks which can be visited without creating a SPIR-V builder.
 //! Visitors use decoded instructions at known byte offsets.
 
-use super::{Spec, Stage, fmtplan, pops};
+use super::{ImageDim, NumClass, Spec, Stage, fmtplan, pops};
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst, bits};
 
@@ -94,6 +94,34 @@ pub(super) fn requires_buffer_descriptor(spec: &Spec, plan: &Plan) -> bool {
 
 pub(super) fn dynamic_texel_unaddressable(form: &fmtplan::FormatPlan, spec: &Spec) -> bool {
     form.texels.iter().any(|texel| texel.dynamic) && !(spec.bindless && spec.addresses)
+}
+
+pub(super) fn runtime_image_without_class(class: NumClass) -> bool {
+    class == NumClass::Any
+}
+
+pub(super) fn image_class_unusable(class: NumClass, dim: ImageDim, agnostic: impl FnOnce() -> bool) -> bool {
+    class == NumClass::Any && (dim == ImageDim::D3OrD2 || !agnostic())
+}
+
+pub(super) fn table_written(resource: &crate::analysis::Resource) -> bool {
+    resource.written
+}
+
+pub(super) fn table_class_unusable(class: NumClass, bindless: bool) -> bool {
+    class == NumClass::Any && !bindless
+}
+
+pub(super) fn table_dimension_unusable(dim: ImageDim, bindless: bool) -> bool {
+    dim == ImageDim::D3OrD2 && bindless
+}
+
+pub(super) fn table_load(resource: &crate::analysis::Resource) -> Result<u32, &'static str> {
+    resource.table.ok_or("image table without its load")
+}
+
+pub(super) fn image_spec(spec: &Spec, index: usize) -> Option<&super::ResSpec> {
+    spec.resources.get(index).filter(|resource| matches!(resource, super::ResSpec::Image { .. }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

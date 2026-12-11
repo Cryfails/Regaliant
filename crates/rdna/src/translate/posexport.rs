@@ -201,51 +201,85 @@ impl Layout {
 
     /// The layout's own consistency: an enabled distance sits in an enabled vector.
     pub fn check(self) -> Result<(), &'static str> {
-        let live = self.slots();
-        let missing = (0..8).any(|n| live >> n & 1 != 0 && !self.has(Layout::distance_vector(n)));
-        if missing { Err(refusal::DISTANCE_VECTOR_OFF) } else { Ok(()) }
+        self.distance_vectors_present().then_some(()).ok_or(refusal::DISTANCE_VECTOR_OFF)
     }
 
-    /// What the device must offer for this layout, as a named refusal of the first thing it lacks. `planes`: the clip distances
-    /// the stage already writes (`Spec::clip_planes`: 2). A stage with no user distance, layer or viewport index asks for nothing.
+    pub(super) fn distance_vectors_present(self) -> bool {
+        let live = self.slots();
+        (0..8).all(|n| live >> n & 1 == 0 || self.has(Layout::distance_vector(n)))
+    }
+
+    /// What the device must offer for this layout, as a named refusal of the first thing it lacks.
+    /// The two Z planes count toward the device limits when the stage writes them.
     pub fn check_offer(self, offer: &Offer, planes: u32) -> Result<(), &'static str> {
+        self.check_offer_with(offer, planes, |check, verdict| {
+            if verdict == Some(false) { Err(check.refusal()) } else { Ok(()) }
+        })
+    }
+
+    fn check_offer_with(
+        self,
+        offer: &Offer,
+        planes: u32,
+        mut check: impl FnMut(OfferCheck, Option<bool>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        use OfferCheck::*;
         let (clips, culls) = self.counts();
-        if clips > 0 {
-            if !offer.clip_distance {
-                return Err(refusal::DEVICE_CLIP);
-            }
-            if planes + clips > offer.max_clip {
-                return Err(refusal::DEVICE_MAX_CLIP);
-            }
-        }
-        if culls > 0 {
-            if !offer.cull_distance {
-                return Err(refusal::DEVICE_CULL);
-            }
-            if culls > offer.max_cull {
-                return Err(refusal::DEVICE_MAX_CULL);
-            }
-        }
-        if (clips > 0 || culls > 0) && offer.max_combined != 0 && planes + clips + culls > offer.max_combined {
-            return Err(refusal::DEVICE_MAX_COMBINED);
-        }
-        if self.layer() && !offer.output_layer {
-            return Err(refusal::DEVICE_LAYER);
-        }
-        if self.viewport() && !offer.output_viewport_index {
-            return Err(refusal::DEVICE_VIEWPORT);
-        }
-        if (self.layer() || self.viewport()) && !offer.viewport_index_layer_ext {
-            return Err(refusal::DEVICE_VIEWPORT_LAYER_EXT);
-        }
-        // The module's capability (`viewport_layer_capability`) declares MultiViewport for either output.
-        if (self.layer() || self.viewport()) && !offer.multi_viewport {
-            return Err(refusal::DEVICE_MULTI_VIEWPORT);
-        }
-        if self.viewport() && offer.max_viewports < VIEWPORTS {
-            return Err(refusal::DEVICE_MAX_VIEWPORTS);
-        }
+        check(Clip, (clips > 0).then_some(offer.clip_distance))?;
+        check(MaxClip, (clips > 0).then(|| planes + clips <= offer.max_clip))?;
+        check(Cull, (culls > 0).then_some(offer.cull_distance))?;
+        check(MaxCull, (culls > 0).then(|| culls <= offer.max_cull))?;
+        check(Combined, ((clips > 0 || culls > 0) && offer.max_combined != 0)
+            .then(|| planes + clips + culls <= offer.max_combined))?;
+        check(Layer, self.layer().then_some(offer.output_layer))?;
+        check(Viewport, self.viewport().then_some(offer.output_viewport_index))?;
+        // The module's capability declares MultiViewport for either output.
+        let layer_or_viewport = self.layer() || self.viewport();
+        check(ViewportLayerExt, layer_or_viewport.then_some(offer.viewport_index_layer_ext))?;
+        check(MultiViewport, layer_or_viewport.then_some(offer.multi_viewport))?;
+        check(MaxViewports, self.viewport().then_some(offer.max_viewports >= VIEWPORTS))?;
         Ok(())
+    }
+
+    /// Observe every offer term under the same layout. No failed sibling
+    /// suppresses another check. None means the layout does not use it.
+    pub(super) fn visit_offer(self, offer: &Offer, planes: u32, mut visit: impl FnMut(OfferCheck, Option<bool>)) {
+        let _ = self.check_offer_with(offer, planes, |check, verdict| {
+            visit(check, verdict);
+            Ok(())
+        });
+    }
+
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OfferCheck {
+    Clip,
+    MaxClip,
+    Cull,
+    MaxCull,
+    Combined,
+    Layer,
+    Viewport,
+    ViewportLayerExt,
+    MultiViewport,
+    MaxViewports,
+}
+
+impl OfferCheck {
+    fn refusal(self) -> &'static str {
+        match self {
+            Self::Clip => refusal::DEVICE_CLIP,
+            Self::MaxClip => refusal::DEVICE_MAX_CLIP,
+            Self::Cull => refusal::DEVICE_CULL,
+            Self::MaxCull => refusal::DEVICE_MAX_CULL,
+            Self::Combined => refusal::DEVICE_MAX_COMBINED,
+            Self::Layer => refusal::DEVICE_LAYER,
+            Self::Viewport => refusal::DEVICE_VIEWPORT,
+            Self::ViewportLayerExt => refusal::DEVICE_VIEWPORT_LAYER_EXT,
+            Self::MultiViewport => refusal::DEVICE_MULTI_VIEWPORT,
+            Self::MaxViewports => refusal::DEVICE_MAX_VIEWPORTS,
+        }
     }
 }
 
@@ -292,6 +326,14 @@ pub(super) fn clip_var(tr: &mut T) -> (Word, u32) {
     (v, len)
 }
 
+pub(super) fn uncompressed_position(ins: &Inst) -> bool {
+    !ins.exp_compr()
+}
+
+pub(super) fn position_channel_enabled(en: u32, channel: u32) -> bool {
+    en >> channel & 1 != 0
+}
+
 /// An export to POS1 to POS3 of a stage with a layout (`Spec::vs_out`): the vector the layout puts at that target, into the built-ins
 /// it carries (the module's doc). Cost: no work beyond the stores of the outputs the layout names (one scalar store per enabled
 /// distance, point size, layer and viewport index; a bit-field extract for the layer and the viewport index); a stage with no such
@@ -300,7 +342,7 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
     let tgt = ins.exp_target();
     let l = Layout::of(w);
     let pos = tgt - POS1 + 1;
-    if ins.exp_compr() {
+    if !uncompressed_position(ins) {
         tr.warn(format!("{:#x}: export to pos{pos} is compressed: export_pos_compressed (the position exports are 32-bit)", ins.pc));
         return Ok(());
     }
@@ -313,7 +355,7 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
     };
     let en = ins.exp_en();
     let channel = |tr: &mut T, c: u32, what: &str| {
-        let on = en >> c & 1 != 0;
+        let on = position_channel_enabled(en, c);
         if !on {
             tr.warn(format!("{:#x}: export to pos{pos} does not enable the channel of {what}: export_pos_channel_disabled", ins.pc));
         }

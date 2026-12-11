@@ -49,12 +49,14 @@ pub(crate) enum Check {
     ReaderLoadIndex,
     ReaderLoadCount,
     ReaderControl,
+    Rdna(&'static rdna::translate::what_if::Site),
 }
 
 impl Check {
     pub(super) fn metadata(self) -> (&'static str, &'static str, &'static str) {
         use Check::*;
         let (id, source) = match self {
+            Rdna(site) => return (site.id, site.refusal, site.source),
             Route => (
                 "stage.route",
                 "Mesa gfx103 CB_COLOR_CONTROL.MODE; targets::cb_mode",
@@ -234,13 +236,13 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
 
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {
     let mut registered = BTreeSet::new();
-    let mut source_only = 0;
+    let mut source_only = BTreeSet::new();
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
         if fields[5] == "visitor" {
             registered.insert(fields[1]);
         } else {
-            source_only += 1;
+            source_only.insert(fields[1]);
         }
     }
     let mut matched = BTreeSet::new();
@@ -250,18 +252,19 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
             matched.insert(id);
         } else if let Some(&key) = registered.get(format!("{id}:{reason}").as_str()) {
             matched.insert(key);
-        } else {
+        } else if !source_only.contains(id) {
             unregistered += 1;
             let _ = writeln!(text, "shader_coverage_unknown_rule={id} reason={reason}");
         }
     }
     let _ = writeln!(
         text,
-        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={source_only}",
+        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={}",
         registered.len(),
         matched.len(),
         registered.len() - matched.len(),
-        unregistered
+        unregistered,
+        source_only.len(),
     );
 }
 

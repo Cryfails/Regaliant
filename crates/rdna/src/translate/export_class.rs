@@ -896,6 +896,43 @@ fn typed_sources(ins: &Inst) -> Vec<(u16, u8)> {
     srcs.into_iter().take(n).filter(|op| (256..512).contains(op)).map(|op| (op, class)).collect()
 }
 
+// AMD RDNA2 ISA §§12.14, 13.6: formatted buffer opcodes encode their
+// component count and D16 result layout. The LDS and TFE flags are separate.
+pub(super) fn encoded_fetch(ins: &Inst) -> Option<Access> {
+    if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) {
+        return None;
+    }
+    let name = ins.name()?;
+    let n = name.strip_prefix('t').unwrap_or(name);
+    if !n.starts_with("buffer_load_format_") && !n.starts_with("buffer_store_format_") {
+        return None;
+    }
+    let store = name.contains("store");
+    let comps = match n.rsplit('_').next() {
+        Some("x") => 1,
+        Some("xy") => 2,
+        Some("xyz") => 3,
+        _ => 4,
+    };
+    Some(Access {
+        pc: ins.pc,
+        store,
+        own_format: (ins.enc == Enc::Mtbuf).then(|| ins.mtbuf_format() as u16),
+        d16: name.contains("d16"),
+        comps,
+        idxen: ins.buf_idxen(),
+        offen: ins.buf_offen(),
+        offset: ins.buf_offset(),
+        soffset: ins.buf_soffset(),
+        lds: ins.enc == Enc::Mubuf && bits(ins.w0, 16, 1) != 0,
+        tfe: bits(ins.w1, 23, 1) != 0,
+        srsrc: ins.buf_srsrc(),
+        index: IX_OTHER,
+        base: None,
+        class: ALL,
+    })
+}
+
 /// The program's formatted buffer accesses in program order, with the class the data is used as and the kind of hardware id the
 /// index is. `vertex`: the program is the vertex stage (VGPR 5 starts as the vertex id and VGPR 8 as the instance id).
 ///
@@ -904,45 +941,14 @@ fn typed_sources(ins: &Inst) -> Vec<(u16, u8)> {
 /// made as (the forward typing the exports use). An instruction that only moves the bits on (an export, a store, a raw bit
 /// operation) says nothing. Cost: compile time only, linear in the program size times the block-entry changes.
 pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
-    let mut accesses: Vec<Access> = Vec::new();
-    let is_fmt = |n: &str| {
-        let n = n.strip_prefix('t').unwrap_or(n);
-        n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_")
-    };
-    let mut ids: Vec<u32> = Vec::new();
+    let mut accesses = Vec::new();
+    let mut ids = Vec::new();
     for ins in code {
-        if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) {
-            continue;
+        let Some(access) = encoded_fetch(ins) else { continue };
+        if !access.store {
+            ids.push(access.pc);
         }
-        let Some(name) = ins.name().filter(|n| is_fmt(n)) else { continue };
-        let store = name.contains("store");
-        let n = name.trim_start_matches('t');
-        let comps = match n.rsplit('_').next() {
-            Some("x") => 1,
-            Some("xy") => 2,
-            Some("xyz") => 3,
-            _ => 4,
-        };
-        if !store {
-            ids.push(ins.pc);
-        }
-        accesses.push(Access {
-            pc: ins.pc,
-            store,
-            own_format: (ins.enc == Enc::Mtbuf).then(|| ins.mtbuf_format() as u16),
-            d16: name.contains("d16"),
-            comps,
-            idxen: ins.buf_idxen(),
-            offen: ins.buf_offen(),
-            offset: ins.buf_offset(),
-            soffset: ins.buf_soffset(),
-            lds: ins.enc == Enc::Mubuf && bits(ins.w0, 16, 1) != 0,
-            tfe: bits(ins.w1, 23, 1) != 0,
-            srsrc: ins.buf_srsrc(),
-            index: IX_OTHER,
-            base: None,
-            class: ALL,
-        });
+        accesses.push(access);
     }
     if accesses.is_empty() {
         return accesses;

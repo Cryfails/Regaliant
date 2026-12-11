@@ -136,10 +136,13 @@ pub(in crate::gpu::native_frame) fn dispatch(
         );
         return;
     }
+    let rsrc2 = regs.proven(Space::Sh, compute::REG_RSRC2).then(|| regs.get(Space::Sh, compute::REG_RSRC2));
+    super::wiftrans_rdna::lds_size(scope, at, COMPUTE, rsrc2);
     let raw = current_words(program, regs, cx, registry);
     let code = raw.and_then(|mut words| {
         let extent = compute::program_extent(&words);
         if let Err(reason) = extent {
+            super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
             let _ = rdna::visit_native_program(&words, |inst| visit_inst(scope, at, &inst, None));
             return Err(reason);
         }
@@ -147,6 +150,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
         if compute::content_hash(&words) != program {
             return Err("probe_program_hash_differs");
         }
+        super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
         let code = rdna::decode_native_program(&words).map_err(|_| "probe_program_undecodable")?;
         Ok((words, code))
     });
@@ -188,7 +192,12 @@ pub(in crate::gpu::native_frame) fn dispatch(
             return;
         }
     };
+    super::wiftrans_rdna::vgprs(scope, at, COMPUTE, &words, &code);
+    super::wiftrans_rdna::dpp(scope, at, COMPUTE, &code);
+    super::wiftrans_rdna::pops_instructions(scope, at, COMPUTE, &words, &code, translate::Stage::Compute);
     let sh = |reg| regs.get(Space::Sh, reg);
+    let rsrc1 = regs.proven(Space::Sh, compute::REG_RSRC1).then(|| sh(compute::REG_RSRC1));
+    super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, translate::Stage::Compute, rsrc1);
     let counts = [
         compute::REG_RSRC2,
         compute::REG_NUM_THREAD_X,
@@ -219,6 +228,11 @@ pub(in crate::gpu::native_frame) fn dispatch(
         "plan_errors",
     );
     let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
+    super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
+    super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
+    if let Some(plan) = usable {
+        super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);
+    }
     for inst in &code {
         visit_inst(scope, at, inst, usable);
     }
@@ -254,6 +268,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
     translate::preflight::instruction(inst, plan, |guard| {
+        super::wiftrans_rdna::preflight(scope, at, COMPUTE, guard, false);
         let outcome = guard.pass.map_or(
             Outcome::Unresolved("instruction_resource_plan_unproved"),
             Outcome::Exact,

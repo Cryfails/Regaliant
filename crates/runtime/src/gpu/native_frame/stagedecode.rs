@@ -3058,8 +3058,8 @@ impl<C: Census> Stages for NativeStages<C> {
         observe_stage_registers(regs, self.device.barycentric, evidence);
     }
 
-    fn what_if_stages(&self, at: compute::At, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, scope: &mut super::issue::allwhy::what_if::Scope) {
-        wiftrans::stages(self, at, regs, mem, unrun, scope);
+    fn what_if_stages(&self, at: compute::At, regs: &Regs, mem: &StageMem<'_>, instance_table: bool, unrun: Option<super::issue::seam::BookRef<'_>>, scope: &mut super::issue::allwhy::what_if::Scope) {
+        wiftrans::stages(self, at, regs, mem, instance_table, unrun, scope);
     }
 
     fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {

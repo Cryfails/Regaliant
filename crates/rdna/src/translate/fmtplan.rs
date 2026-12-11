@@ -421,14 +421,22 @@ pub fn format_plan(code: &[Inst], plan: &Plan, vertex: bool) -> Result<FormatPla
     decide(&accesses, &formatted, &|pc| plan.inst_res.get(&pc).map(|&(r, _)| r), vertex)
 }
 
+pub(super) fn formatted_flags_bad(access: &Access) -> bool {
+    access.lds || access.tfe
+}
+
+pub(super) fn formatted_d16_bad(access: &Access) -> bool {
+    access.d16
+}
+
 /// The form of each formatted resource from its accesses (`res_of`: the resource an instruction at a pc reads).
 fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Option<usize>, vertex: bool) -> Result<FormatPlan, &'static str> {
     let mut out = FormatPlan::default();
     for a in accesses {
-        if a.lds || a.tfe {
+        if formatted_flags_bad(a) {
             return Err(refusal::LDS_TFE);
         }
-        if a.d16 {
+        if formatted_d16_bad(a) {
             return Err(refusal::D16);
         }
     }

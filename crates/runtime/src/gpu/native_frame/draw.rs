@@ -932,7 +932,7 @@ pub trait Stages {
 
     fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
     fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
-    fn what_if_stages(&self, _at: At, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _scope: &mut allwhy::what_if::Scope) {}
+    fn what_if_stages(&self, _at: At, _regs: &Regs, _mem: &StageMem<'_>, _instance_table: bool, _unrun: Option<super::issue::seam::BookRef<'_>>, _scope: &mut allwhy::what_if::Scope) {}
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
@@ -6541,7 +6541,8 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
             |_| Outcome::Selector { taken: true, route: "geometry" });
         record(scope, at, Check::Route, 0, route, mode.map(u64::from), "-");
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let visit = |scope: &mut allwhy::what_if::Scope| self.stages.what_if_stages(at, c.regs, &mem, cx.unrun.book(), scope);
+        let instance_table = c.instance_ids.is_some_and(|table| table != 0);
+        let visit = |scope: &mut allwhy::what_if::Scope| self.stages.what_if_stages(at, c.regs, &mem, instance_table, cx.unrun.book(), scope);
         let visit_route = |scope: &mut allwhy::what_if::Scope| {
             if mode.is_none() {
                 scope.guarded(at, "CB_COLOR_CONTROL.MODE!=RESOLVE", visit);

@@ -109,12 +109,12 @@ images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.volume_mode	Three dimens
 images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.volume_format	Volume binding format is not block compressed	V	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
 images/tsharp.rs::texture_spec_mapped	descriptor.tsharp.spec	Exact layout and view incarnation still required for device outcome	T	AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.pair	Image use proves texture pairing and shared perf_mod	T	AMD RDNA2 ISA §8.2 Table 46
-../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.clamp	Address mode by axis under actual mirror clamp offer	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.clamp	Address mode by axis under actual mirror clamp offer	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.border	Border color mode including table form	V	AMD RDNA2 ISA §8.2 Table 46
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.mip	Two-bit mode, including reserved form	V	AMD RDNA2 ISA §8.2 Table 46
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.anisotropy	All encoded anisotropy ratios	V	AMD RDNA2 ISA §8.2 Table 46
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.unmapped_bits	Unread flags with actual offered equivalents	V	AMD RDNA2 ISA §8.2 Table 46
-../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.lod_bias	Signed format and bias scaled by paired image under device limit	V	AMD RDNA2 ISA §8.2 Table 46
+../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.lod_bias	Signed format and bias scaled by paired image under device limit	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
 ../native_pass/rres_sampler.rs::decode_for	descriptor.ssharp.lod_range	Mip selector and inclusive LOD endpoints	V	AMD RDNA2 ISA §8.2 Table 46
 images/tsharp.rs::swizzle_of	texture.component_select	Each three-bit selector supplies a legal component	V	AMD RDNA2 ISA §8.2.6 Table 45; native component mapping
 guest.rs::GuestReader::ptr_addr	guest.pointer.high_word	Pointer pair keeps independent reads for each original word	T	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
@@ -125,3 +125,27 @@ compute/survey.rs::observe_table_rows	table.source.proof	A missing source ends r
 stagedecode.rs::NativeStages::resolve	binding.resource.word	Resource dword provenance can be CPU exact, missing, or deferred	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
 stagedecode.rs::NativeStages::resolve	binding.resource.spec	Native image type has to satisfy the program uses	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
 stagedecode.rs::NativeStages::observe_unprepared_with	binding.plan	Program registry and user SGPR-count proof create an applicable stage plan	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+bindless.rs::observe_texel_registration	binding.register.allocation	Nonempty view requires attempt or exact existing view and allocator state	G	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::observe_texel_registration	binding.register.kind	Store binding must identify the selected texel array and descriptor kind	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.address	Proven load base, byte offset and dword count	V	AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode
+compute/survey.rs::observe_dispatch_sgpr	binding.sgpr.device	Known scalar load span or device pointer chain	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.device_contents	Known device copy span outside the save hole	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+stagedecode.rs::NativeStages::sgpr_block	binding.sgpr.device_placement	Known device copy span locates in the arena	P	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
+fmtbuf.rs::texel_view_with_watch	binding.texel.element_limit	Aligned prefix and range fit maxTexelBufferElements	V	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+fmtbuf.rs::texel_view_with_watch	binding.texel.format_offer	Mapped Vulkan texel format supports its effective buffer usage	E	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+fmtbuf.rs::texel_view_with_watch	binding.texel.offset_alignment	Alignment is satisfied by a whole number of preceding elements	V	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+compute/survey.rs::observe_texel_binding	binding.texel.route	View, raw device-address fallback, or the existing refusal	E	Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37
+../native_pass/rres_sampler.rs::observe_native_fields_with_caps	descriptor.ssharp.anisotropy_offer	Encoded ratio and min/mag selectors under the Vulkan offer	V	AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits
+ranges.rs::TableBackings::bytes	range.backing.extent_route	Each distinct finite, empty, declared or unproved extent route	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::TableSource::include_backing	table.backing.declared_view	A table extent can exist without a separate backing declaration	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::TableSource::include_backing	table.backing.residue_bias	Sibling bias plus the analyzed table residue fits u32	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+bindless.rs::record_table_gate	table.offer.sampled_limit	Image count may reach but not exceed the reported limit	V	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampled_nonuniform	The Vulkan feature is enabled	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampled_update_after_bind	The Vulkan feature is enabled	E	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+bindless.rs::record_table_gate	table.offer.sampler_limit	Sampler count may reach but not exceed the reported limit	V	Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing
+compute.rs::read_table	table.read.row_format	Format is mapped under the engine device report	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.row_spec	Complete row agrees with the store binding when known	V	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
+compute.rs::read_table	table.read.row_usable	Current row inputs permit a candidate view in table order	T	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.select.index_domain	Translated unsigned selector shifted right by five and table extent	V	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+issue/allwhy/what_if.rs::Scope::fence	table.select.index_rejected	Queue and command matched to a fenced table bounds refusal	E	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
+issue/allwhy/what_if.rs::Scope::fence	table.select.null_selected	Queue and command matched to a fenced null row refusal	E	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor

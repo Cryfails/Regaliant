@@ -560,6 +560,11 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 Val::Gpu(chain) => Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
             });
             self.word_result(R::VsharpWord, i as u8, &result);
+            if W::ENABLED && i == 3 {
+                // TYPE and reserved bits are siblings of the missing words.
+                // They do not require an address, stride or record count.
+                super::fmtbuf::observe_vsharp_fields(result.as_ref().ok().copied(), self.watch);
+            }
             match result {
                 Ok(value) => *word = value,
                 Err(why) if !W::ENABLED => return Err(why),

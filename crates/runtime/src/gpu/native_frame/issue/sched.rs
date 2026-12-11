@@ -472,7 +472,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             self.images.finish_image_findings(D::collecting(&mut self.allwhy));
         }
         let (found, uses) = if D::ENABLED {
-            let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics();
+            let (found, uses, exact) = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let scope = D::what_if(&mut self.allwhy);
+                self.rec.ring().after_fence_with_table_refusals(|queue, seq, refusal| scope.table_refusal(queue, seq, refusal))
+            } else {
+                self.rec.ring().after_fence_with_diagnostics()
+            };
             let observed = D::collecting(&mut self.allwhy);
             observed.include_actual_holes(&self.holes.0);
             for hole in &exact {

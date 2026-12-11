@@ -237,6 +237,50 @@ pub(in crate::gpu::native_frame) fn observe_resolve(id: u16) -> Result<Option<Na
     }
 }
 
+/// WhatIf may need an offer the canonical walk never asked for. Use the same
+/// immutable Vulkan properties but keep the cache private. The legacy census
+/// treats a miss in its own cache as an unobserved result.
+pub(in crate::gpu::native_frame) fn what_if_resolve(id: u16) -> Result<Option<NativeFormat>, &'static str> {
+    #[cfg(test)]
+    return resolve(id).map(Some);
+
+    #[cfg(not(test))]
+    {
+        if let Some(format) = base_format(id) {
+            return Ok(Some(NativeFormat { format, chan: IDENTITY_CHAN }));
+        }
+        let (index, candidates) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
+        let Some(c) = crate::gpu::vk::try_ctx() else { return Ok(None) };
+        // A process has one logical device. As with the canonical cache,
+        // each extra format is resolved at most once for that device.
+        static CACHE: SampledFormatCache = SampledFormatCache::new();
+        let offer = DeviceOffer {
+            maintenance5: c.maintenance5,
+            core_4444: c.core_4444,
+            features: &|format| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features,
+        };
+        CACHE.resolve(index, candidates, &offer).map(Some)
+    }
+}
+
+pub(super) fn what_if_format_blocks() -> Option<[u64; 8]> {
+    fn evaluate() -> [u64; 8] {
+        std::array::from_fn(|block| {
+            (0..64u16).filter(|&i| matches!(what_if_resolve(64 * block as u16 + i), Ok(Some(_))))
+                .fold(0, |mask, i| mask | (1 << i))
+        })
+    }
+    #[cfg(test)]
+    return Some(evaluate());
+
+    #[cfg(not(test))]
+    {
+        crate::gpu::vk::try_ctx()?;
+        static ENCODINGS: std::sync::OnceLock<[u64; 8]> = std::sync::OnceLock::new();
+        Some(*ENCODINGS.get_or_init(evaluate))
+    }
+}
+
 /// The Vulkan format a T# format is made as when only its kind matters (an integer or sRGB view, a byte size): the old table's, else the
 /// best candidate. Every candidate of a format has the same number kind.
 pub fn kind_format(id: u16) -> Option<vk::Format> {

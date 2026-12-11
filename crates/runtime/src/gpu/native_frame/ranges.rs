@@ -328,6 +328,15 @@ impl TableBackings {
         let view = self.views.get(resource).copied().flatten();
         watch.route(R::BackingPresent, view.is_some(), "table_sibling_backing");
         let Some(view) = view else { return Ok(None) };
+        if watch.enabled() {
+            let route = match (view.reach, view.declared) {
+                (BackingReach::Empty, _) => "empty_sibling_reach",
+                (BackingReach::End(_), _) => "finite_sibling_reach",
+                (BackingReach::Unknown, Some(_)) => "independent_declaration_extent",
+                (BackingReach::Unknown, None) => "no_proved_backing_extent",
+            };
+            watch.route(R::BackingExtent, !matches!((view.reach, view.declared), (BackingReach::Unknown, None)), route);
+        }
         let table_fits = || view.declared.is_none_or(|(_, len)| view.table_end <= len);
         let reach_fits = |bytes| view.declared.is_none_or(|(_, len)| bytes <= len);
         if watch.enabled() {

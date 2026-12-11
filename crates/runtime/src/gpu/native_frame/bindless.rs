@@ -893,12 +893,31 @@ fn table_facts() -> TableFacts {
     })
 }
 
-pub(super) fn observe_table_gate(entries: u64) -> Option<Result<(), &'static str>> {
-    #[cfg(test)]
-    if crate::gpu::vk::try_ctx().is_none() {
-        return Some(table_gate_of(&table_facts(), entries, 0));
-    }
-    TABLE_FACTS.get().map(|offer| table_gate_of(offer, entries, 0))
+pub(super) fn observe_table_gate(entries: u64, watch: impl super::issue::allwhy::what_if::wifrange::Watch) -> Option<Result<(), &'static str>> {
+    let offer = crate::gpu::vk::try_ctx().map(|_| table_facts());
+    record_table_gate(entries, 0, offer, watch)
+}
+
+pub(super) fn record_table_gate(
+    images: u64, samplers: u64, offer: Option<TableFacts>,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Option<Result<(), &'static str>> {
+    use super::issue::allwhy::what_if::wifrange::RangeRule as R;
+    let Some(offer) = offer else {
+        for rule in [R::TableNonuniform, R::TableUpdate, R::TableImageLimit, R::TableSamplerLimit, R::TableGate] {
+            watch.unknown(rule, "table_device_offer_unobserved");
+        }
+        return None;
+    };
+    // Vulkan Descriptor Indexing: sampled-image and sampler descriptors have
+    // separate update-after-bind limits. One failing gate can hide the others.
+    watch.exact(R::TableNonuniform, offer.nonuniform_sampled, None);
+    watch.exact(R::TableUpdate, offer.update_after_bind_sampled, None);
+    watch.exact(R::TableImageLimit, images <= u64::from(offer.max_sampled), Some(images));
+    watch.exact(R::TableSamplerLimit, samplers <= u64::from(offer.max_samplers), Some(samplers));
+    let result = table_gate_of(&offer, images, samplers);
+    watch.result(R::TableGate, &result);
+    Some(result)
 }
 
 /// The gate of a command that has an image table of `entries` sampled images, by the device's own facts. Once per command; it reads
@@ -909,6 +928,45 @@ pub fn table_gate(entries: u64) -> Result<(), &'static str> {
 
 /// An entry's index is past the table block.
 pub const TABLE_INDEX_OVER: &str = "bindless_table_index_over";
+
+/// VkBufferViewCreateInfo-format-08779: the format must support the
+/// texel usage the view inherits, or the usage maintenance5 names for it.
+pub(super) fn texel_features_for(maintenance5: bool, feature: vk::FormatFeatureFlags) -> vk::FormatFeatureFlags {
+    let both = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
+    if !maintenance5 && feature.intersects(both) { feature | both } else { feature }
+}
+
+pub(super) fn what_if_texel_support(
+    format: vk::Format, feature: vk::FormatFeatureFlags,
+) -> Option<bool> {
+    let c = crate::gpu::vk::try_ctx()?;
+    static OFFERS: OnceLock<Mutex<HashMap<vk::Format, vk::FormatFeatureFlags>>> = OnceLock::new();
+    let mut offers = OFFERS.get_or_init(Default::default).lock();
+    let features = *offers.entry(format).or_insert_with(|| {
+        unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.buffer_features
+    });
+    Some(features.contains(texel_features_for(c.maintenance5, feature)))
+}
+
+pub(super) fn observe_texel_registration(
+    binding: Option<u32>, storage: bool, range: u64,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
+    let kind = if storage { ArrayKind::Storage } else { ArrayKind::Sampled };
+    if let Some(binding) = binding {
+        watch.exact(R::RegisterKind, is_texel_array(binding) && array_kind(binding) == Some(kind), Some(u64::from(binding)));
+    } else {
+        watch.unknown(R::RegisterKind, "texel_store_binding_unproved");
+    }
+    if range == 0 {
+        watch.record(R::RegisterAllocation, 0, Outcome::NotApplicable("empty_texel_range_uses_slot_zero"), None, None);
+    } else {
+        // The canonical registration can reuse a view or exhaust the slot
+        // allocator. Neither follows from the descriptor's encoded values.
+        watch.unknown(R::RegisterAllocation, "texel_view_and_slot_at_registration_unobserved");
+    }
+}
 
 /// The process's table, made at the first call (Vulkan is up). Err: why it cannot be (`bindless_unavailable`).
 pub fn table() -> Result<MutexGuard<'static, Table>, String> {
@@ -1409,7 +1467,7 @@ impl Table {
             return Err(TEXEL_FORMAT_UNSUPPORTED);
         }
         // Without maintenance5 the view has the buffer's usage (both): refused unless the format serves both.
-        if !c.maintenance5 && !features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER) {
+        if !features.contains(texel_features_for(c.maintenance5, feature)) {
             crate::info!("bindless texel view refused: {format:?} binding {binding}: no maintenance5 and the card's buffer features {features:?} lack one of the two texel usages");
             return Err(TEXEL_FORMAT_UNSUPPORTED);
         }

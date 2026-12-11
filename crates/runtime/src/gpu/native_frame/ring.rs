@@ -191,6 +191,18 @@ impl TableKey for DiagnosticTableKey {
 }
 
 fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
+    read_holes_with_table::<K>(b, notes, |_, _, _| {})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableRefusal {
+    Index(u64),
+    Null(u32),
+}
+
+fn read_holes_with_table<K: TableKey>(
+    b: &[u8], notes: &[TableNote], mut table_refusal: impl FnMut(u32, u32, TableRefusal),
+) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     // The refusals a shader's gate may name more than once (a second value in a word of one, a command without a block): one hole for each
@@ -224,6 +236,7 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_USE, _) => {}
             (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
                 if seen.insert(K::of(detail, seq, code, addr)) {
+                    table_refusal(detail, seq, TableRefusal::Index(addr));
                     let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
                     h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
                     out.push(h);
@@ -232,6 +245,7 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
                 let entry = u64_at(b, o + 24) as u32;
                 if seen.insert(K::of(detail, seq, code, u64::from(entry))) {
+                    table_refusal(detail, seq, TableRefusal::Null(entry));
                     out.push(table_entry(seq, detail, entry, note));
                 }
             }
@@ -240,6 +254,7 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
                 let mask = u64_at(b, o + 24);
                 for entry in (0..64u32).filter(|e| mask >> e & 1 != 0) {
                     if seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry))) {
+                        table_refusal(detail, seq, TableRefusal::Null(entry));
                         out.push(table_entry(seq, detail, entry, note));
                     }
                 }
@@ -530,9 +545,15 @@ impl Ring {
 
     /// The diagnostic replay uses the same mapped ring bytes and drained notes as the legacy report.
     pub(super) fn after_fence_with_diagnostics(&self) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
+        self.after_fence_with_table_refusals(|_, _, _| {})
+    }
+
+    pub(super) fn after_fence_with_table_refusals(
+        &self, table_refusal: impl FnMut(u32, u32, TableRefusal),
+    ) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
         let b = self.bytes();
         let notes = self.notes.take();
-        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), read_holes::<DiagnosticTableKey>(&b, &notes))
+        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), read_holes_with_table::<DiagnosticTableKey>(&b, &notes, table_refusal))
     }
 
     /// Test seed: bytes written into the mapped ring as a shader would have left them.

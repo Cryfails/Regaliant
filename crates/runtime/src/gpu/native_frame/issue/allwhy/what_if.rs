@@ -213,6 +213,7 @@ pub(crate) struct Scope {
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
+    table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
 }
 
 struct Snapshot {
@@ -242,8 +243,36 @@ impl Scope {
         self.tails.insert((at, cause));
     }
 
+    pub(in crate::gpu::native_frame) fn table_refusal(&mut self, queue: u32, seq: u32, refusal: crate::gpu::native_frame::ring::TableRefusal) {
+        self.table_refusals.entry((queue, u64::from(seq))).or_default().push(refusal);
+    }
+
     pub(crate) fn fence(&mut self) {
+        use crate::gpu::native_frame::ring::TableRefusal;
         self.fenced = true;
+        if !self.table_refusals.is_empty() {
+            // The shader ring carries the queue and sequence but no producer
+            // PC or table binding. Record a command-level fact only.
+            let mut refusals = std::mem::take(&mut self.table_refusals);
+            for (&at, _) in &self.packets {
+                if let Some(entries) = refusals.remove(&(at.queue, at.seq)) {
+                    let checks = self.checks.entry(at).or_default();
+                    for entry in entries {
+                        let (rule, value) = match entry {
+                            TableRefusal::Index(index) => (wifrange::RangeRule::TableIndexRejected, index),
+                            TableRefusal::Null(index) => (wifrange::RangeRule::TableNullSelected, u64::from(index)),
+                        };
+                        checks.push(Check {
+                            rule: Rule::Range(rule), part: 0, outcome: Outcome::Exact(false),
+                            value: Some(value), reason: None, guard: None, site: None, blockers: Vec::new(),
+                        });
+                    }
+                }
+            }
+            for ((queue, seq), _) in refusals {
+                self.events.insert(format!("table_selection_packet_unattributed q{queue} #{seq}"));
+            }
+        }
         for snap in std::mem::take(&mut self.snapshots) {
             let Some(words) = self.transfer.as_ref().and_then(|b| b.words_after_fence(snap.slot)) else {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
@@ -423,6 +452,19 @@ impl Scope {
                 let selectors = std::array::from_fn(|channel| Some(((words[3] >> (3 * channel)) & 7) as u16));
                 crate::gpu::native_frame::images::what_if_components(self, row.at, selectors);
             }
+            use crate::gpu::native_frame::bindless;
+            let registration = [
+                (bindless::KIND_UNSUPPORTED, wifrange::RangeRule::RegisterKind),
+                (bindless::BINDING_DIFFERS, wifrange::RangeRule::RegisterKind),
+                (bindless::ARRAY_FULL, wifrange::RangeRule::RegisterAllocation),
+                (bindless::KEY_TABLE_FULL, wifrange::RangeRule::RegisterAllocation),
+                (bindless::WRITE_FAILED, wifrange::RangeRule::RegisterAllocation),
+                (bindless::UNAVAILABLE, wifrange::RangeRule::RegisterAllocation),
+            ];
+            if let Some((reason, rule)) = registration.into_iter().find(|(name, _)| Some(*name) == row.first.as_deref()) {
+                // The canonical outcome gives the refusal, without a binding ID.
+                self.named(row.at, Rule::Range(rule), 0, Outcome::Exact(false), None, Some(reason));
+            }
             self.canonical.insert(row.at, (row.verdict, row.first.clone()));
             let blocked = self.residual.entry(row.at).or_default();
             for name in &row.evidence.unknown {
@@ -508,6 +550,13 @@ impl Scope {
             };
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
+        }
+        let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
+        let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
+        let count = wifrange::RangeRule::ALL.len() + 1;
+        let _ = writeln!(text, "range_coverage rules={count} visited={} unvisited={}", count - unvisited.len(), unvisited.len());
+        for rule in unvisited {
+            let _ = writeln!(text, "range_unvisited={rule}");
         }
         for rule in used {
             let (id, _, source) = rule.metadata();

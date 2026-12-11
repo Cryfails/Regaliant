@@ -83,18 +83,22 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
     if t.sw_mode != 0 || t.ty != 9 {
         return Ok(None);
     }
-    let Ok((elem_log2, block)) = detile::format_elem(t.format) else {
+    linear_pitch_fields(t.format, t.width, t.raw[4])
+}
+
+pub(super) fn linear_pitch_fields(format: u16, width: u32, word4: u32) -> Result<Option<u32>, &'static str> {
+    let Ok((elem_log2, block)) = detile::format_elem(format) else {
         return Ok(None);
     };
-    let code = t.raw[4] & (DEPTH_MASK | PITCH_MSB);
+    let code = word4 & (DEPTH_MASK | PITCH_MSB);
     if block {
-        let blocks_wide = t.width.div_ceil(BLOCK_TEXELS);
+        let blocks_wide = width.div_ceil(BLOCK_TEXELS);
         if code == 0 {
             return Ok(Some(blocks_wide.next_multiple_of(ALIGN_BYTES >> elem_log2)));
         }
         let texels = code + 1;
         // Below the width: the layout names it (`detile_linear_pitch_short`; texels / 4 is then below the width in blocks).
-        if texels < t.width {
+        if texels < width {
             return Ok(Some(texels / BLOCK_TEXELS));
         }
         let blocks = texels / BLOCK_TEXELS;
@@ -104,11 +108,11 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
         return Ok(Some(blocks));
     }
     if code == 0 {
-        return Ok(Some(t.width.next_multiple_of(ALIGN_BYTES >> elem_log2)));
+        return Ok(Some(width.next_multiple_of(ALIGN_BYTES >> elem_log2)));
     }
     let pitch = code + 1;
     // Below the width: the layout names it (`detile_linear_pitch_short`).
-    if pitch >= t.width && (u64::from(pitch) << elem_log2) % u64::from(ALIGN_BYTES) != 0 {
+    if pitch >= width && (u64::from(pitch) << elem_log2) % u64::from(ALIGN_BYTES) != 0 {
         return Err(name::UNALIGNED);
     }
     Ok(Some(pitch))

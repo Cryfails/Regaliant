@@ -58,8 +58,54 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let id = NonZeroU64::new(program).map(|cs| ComputeId { cs, spec: ComputeSpec { wave64 } });
         let stored = id.as_ref().and_then(|id| lookup::<true>(cx, id, ComputeLookup::Id).ok());
         let slots = id.as_ref().and_then(|id| self.slots.slots(id).ok());
-        self.survey_resources::<true>(at, regs, cx, &plan.plan, &plan.image_uses, &plan.fetches, slots.as_ref(), user_sgprs, code_base,
+        self.survey_resources::<true>(at, regs, cx, &plan.plan, &plan.image_uses, &plan.fetches, slots.as_ref(), &plan.fmt, user_sgprs, code_base,
             stored.as_ref().map(|p| p.object.addresses), wave64, &mut Vec::new(), Some(&mut allwhy::Evidence::default()), capture);
+    }
+
+    fn observe_texel_binding(
+        &self, index: usize, v: &Vsharp, placed: Placed,
+        fmt: &Result<rdna::translate::fmtplan::FormatPlan, &'static str>, slots: Option<&ComputeSlots>,
+        addressed: Option<bool>, watch: impl Watch,
+    ) {
+        use rdna::translate::fmtplan::Form;
+        use super::super::{bindless, fmtbuf};
+        let fmt = match fmt {
+            Ok(fmt) => fmt,
+            Err(reason) => {
+                watch.unknown(R::TexelRoute, reason);
+                return;
+            }
+        };
+        if !fmt.has_form(index, Form::Texel) {
+            watch.record(R::TexelRoute, 0, RangeOutcome::NotApplicable("formatted_buffer_has_no_texel_form"), None, None);
+            return;
+        }
+        let Some((class, storage)) = fmt.texel_of(index) else {
+            watch.unknown(R::TexelRoute, "formatted_buffer_texel_spec_unproved");
+            return;
+        };
+        if crate::gpu::vk::try_ctx().is_none() {
+            watch.unknown(R::TexelOffer, "texel_buffer_device_offer_unobserved");
+            return;
+        }
+        let mine = fmt.texels.iter().filter(|t| t.res == index).collect::<Vec<_>>();
+        let limit = self.gpu.fmt_limits();
+        let offset = placed.buf.map_or(0, |buf| buf.offset);
+        let result = fmtbuf::texel_view_with_watch(&limit, &|format, feature| {
+            bindless::what_if_texel_support(format, feature).expect("device offer loaded")
+        }, v, &mine, class, storage, v.stride, placed.range.len, offset, watch);
+        match result {
+            Ok((fmtbuf::TexelBind::View { range, .. }, class, _)) => {
+                let binding = slots.and_then(|slots| slots.res.iter().filter(|slot| slot.res as usize == index)
+                    .map(|slot| slot.binding).find(|&binding| bindless::array_dim_class(binding).is_some_and(|(_, k)| k == class.code())));
+                bindless::observe_texel_registration(binding, storage, range, watch);
+            }
+            Ok((fmtbuf::TexelBind::Raw { view_refusal, .. }, _, _)) => match addressed {
+                Some(addressed) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(addressed), None, Some(view_refusal)),
+                None => watch.unknown(R::TexelRoute, "texel_store_addressing_unproved"),
+            },
+            Err(reason) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(false), None, Some(reason)),
+        }
     }
 
     /// Every reason the dispatch fails for on its own; `why`: the refusal the walk named.
@@ -259,7 +305,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));
-            self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, Some(false), d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), ());
+            self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, &analysed.fmt, user_sgprs, code_base, Some(false), d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), ());
             return;
         };
         let same = plan.resources.len() == prog.bindings.len()
@@ -315,7 +361,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, Some(prog.object.addresses), d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), ());
+        self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), &analysed.fmt, user_sgprs, code_base, Some(prog.object.addresses), d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), ());
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped
@@ -324,7 +370,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     #[allow(clippy::too_many_arguments)]
     fn survey_resources<const OBSERVE: bool>(
         &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], fetches: &[Vec<crate::gpu::native_frame::images::Fetch>], slots: Option<&ComputeSlots>,
-        user_sgprs: u32, code_base: u64, addressed: Option<bool>, wave64: bool, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>, watch: impl Watch,
+        fmt: &Result<rdna::translate::fmtplan::FormatPlan, &'static str>, user_sgprs: u32, code_base: u64, addressed: Option<bool>, wave64: bool,
+        out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>, watch: impl Watch,
     ) {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
@@ -333,6 +380,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // Scalar loads: the words the SGPR block holds.
         for (load, (l, _)) in plan.loads.iter().zip(tr::load_offsets(plan)).enumerate() {
             watch.resource(load);
+            if watch.enabled() {
+                observe_dispatch_sgpr(&guest, l, &user, code_base);
+                continue;
+            }
             match guest.ptr_addr(&l.ptr, &user, code_base) {
                 Ok(base) => {
                     watch.exact(R::SgprSource, true, Some(base));
@@ -381,8 +432,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 Ok(bytes) => bytes,
                 Err(name) => {
                     out.push(Reason::own(name));
-                    if watch.enabled() {
-                        watch.unknown(R::GlobalExtent, name);
+                    if watch.enabled() && res.kind == ResKind::ImageTable {
+                        let source = tables.next().expect("one result per table resource");
+                        observe_table_rows(&guest, cx, source, i, slot.map(|s| s.spec), out, evidence.as_deref_mut().expect("run-all evidence"));
                     }
                     continue;
                 }
@@ -473,7 +525,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     match self.place_with(cx.io.arena, range, !addressed.unwrap_or(false), watch) {
                         Err(e) => out.push(hole_name(&e)),
                         Ok(placed) => {
-                            if watch.enabled() { continue; }
+                            if watch.enabled() {
+                                if res.kind == ResKind::Buffer && res.formatted {
+                                    self.observe_texel_binding(i, &Vsharp::decode(&w), placed, fmt, slots, addressed, watch);
+                                }
+                                continue;
+                            }
                             if replay && res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                                 out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(placed.range, true) } else { cx.unrun.roots_or_unknown(placed.range) }));
                             }
@@ -538,7 +595,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 ResKind::ImageTable => {
                     let source = tables.next().expect("one result per table resource");
                     if OBSERVE {
-                        observe_table_rows(&guest, cx, source, i, out, evidence.as_deref_mut().expect("run-all evidence"));
+                        observe_table_rows(&guest, cx, source, i, slot.map(|s| s.spec), out, evidence.as_deref_mut().expect("run-all evidence"));
                         continue;
                     }
                     // The entries as the dispatch reads them: T#s from the proved table base and extent.
@@ -590,9 +647,45 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
+fn observe_dispatch_sgpr<const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE, impl Watch>, load: &rdna::analysis::ScalarLoad,
+    user: &[u32], code_base: u64,
+) {
+    let watch = guest.watch;
+    let base = match guest.chain_ptr(&load.ptr, user, code_base) {
+        Ok(Addr::Known(base)) => {
+            watch.exact(R::SgprSource, true, Some(base));
+            Some(base + u64::from(load.offset))
+        }
+        Ok(Addr::Gpu(chain)) => {
+            watch.exact(R::SgprSource, true, Some(chain.base));
+            None
+        }
+        Err(why) => {
+            watch.unknown(R::SgprSource, why.verdict);
+            None
+        }
+    };
+    let len = 4 * u64::from(load.dwords);
+    let device = base.map(|base| guest.gpu_written(base, len));
+    if let Some(base) = base {
+        super::super::ranges::observe_guest_range(Some(base), Some(len), watch);
+    }
+    match device {
+        Some(on_device) => watch.route(R::SgprDevice, on_device, "sgpr_known_device_copy_span"),
+        None => watch.unknown(R::SgprDevice, "sgpr_load_address_unproved"),
+    }
+    for word in 0..load.dwords {
+        match (base, device) {
+            (Some(base), Some(false)) => guest.word_result(R::SgprWord, word as u8, &guest.word(base + 4 * u64::from(word))),
+            (_, _) => watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_ordered_source"), None, None),
+        }
+    }
+}
+
 fn observe_table_rows<const OBSERVE: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE, impl Watch>, cx: &Ctx<'_>,
-    source: Result<super::TableSource, Why>, index: usize,
+    source: Result<super::TableSource, Why>, index: usize, spec: Option<ResSpec>,
     out: &mut Vec<Reason>, evidence: &mut allwhy::Evidence,
 ) {
     let watch = guest.watch;
@@ -606,7 +699,7 @@ fn observe_table_rows<const OBSERVE: bool>(
         }
     };
     if watch.enabled() {
-        let _ = super::read_table(guest, source, true);
+        let _ = super::read_table_with_spec(guest, source, true, spec);
         return;
     }
     let (base, n) = (source.base, source.entries);

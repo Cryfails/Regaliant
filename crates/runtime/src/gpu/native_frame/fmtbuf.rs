@@ -662,6 +662,16 @@ pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    texel_view_with_watch(l, supports, v, mine, class, storage, stride, len, offset, ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn texel_view_with_watch(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
+    mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
+    watch: impl super::issue::allwhy::what_if::wifrange::Watch,
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
     // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
     v_sharp_fields(v)?;
@@ -710,6 +720,15 @@ pub fn texel_view(
         view_len_elements.checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements))
     });
     let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
+    if watch.enabled() {
+        watch.record(R::TexelOffer, 0, Outcome::Selector { taken: !unsupported, route: "device_offers_texel_view_format" }, Some(u64::from(unified)), None);
+        watch.record(R::TexelAlign, 0, Outcome::Selector { taken: !unaligned, route: "offset_has_aligned_texel_view" }, Some(offset), None);
+        if unaligned {
+            watch.record(R::TexelLimit, 0, Outcome::NotApplicable("no_aligned_texel_view_offset"), None, None);
+        } else {
+            watch.record(R::TexelLimit, 0, Outcome::Selector { taken: !over_limit, route: "device_accepts_texel_view_length" }, Some(view_len_elements), None);
+        }
+    }
     // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
     // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
     // layout "else linear (stride * index + offset)") between two of the view's.
@@ -754,6 +773,10 @@ pub fn texel_view(
             None => None,
         },
     };
+    if watch.enabled() {
+        let route = if raw.is_some() { "raw_texel_buffer" } else { "texel_buffer_view" };
+        watch.route(R::TexelRoute, true, route);
+    }
     // (A byte offset with a register part has no view to be shown in: a format with no raw layout keeps the name.)
     if raw.is_none() && dynamic {
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);

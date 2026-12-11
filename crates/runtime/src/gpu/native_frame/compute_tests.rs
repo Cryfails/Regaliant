@@ -3360,6 +3360,26 @@ mod seam_consumer {
         }
         let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
         assert!(report.lines().any(|line| line.starts_with("check=table.read.word part=7 ") && line.ends_with("stage=compute row=1")), "{report}");
+
+        // Make only the last table word device-owned. The table takes the
+        // mixed source route, but keeps the same first refusal from the CPU.
+        let mut stale = super::super::issue::arena::RangeSet::default();
+        stale.add(TABLE + 60, TABLE + 64);
+        let mixed = Guest { stale: &stale, ..plain };
+        let Err(real) = read_table(&mixed, table(), true) else { panic!("mixed table should keep its refused dword") };
+        let mut frame = CollectWithWhatIf::start(&totals, 1);
+        {
+            let capture = Capture::new(at(), CollectWithWhatIf::what_if(&mut frame), 1);
+            (&capture).stage("compute");
+            let shadow = super::super::guest::GuestReader::<true, _> {
+                arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: &capture,
+            };
+            let Err(observed) = read_table(&shadow, table(), true) else { panic!("mixed shadow should keep the real refusal") };
+            assert_eq!((observed.verdict, observed.addr), (real.verdict, real.addr));
+        }
+        let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+        assert!(report.lines().any(|line| line.starts_with("check=table.read.word part=7 ") && line.ends_with("stage=compute row=1")), "{report}");
+        assert!(report.contains("coverage=table_word_needs_ordered_device_resolver"), "{report}");
     }
 
     #[test]

@@ -2871,7 +2871,12 @@ impl<C: Census> NativeStages<C> {
         for (index, (load, out)) in plan.loads.iter().zip(translate::load_offsets(plan)).enumerate() {
             watch.resource(index);
             let result = (|| -> Result<(), Refuse> {
-                let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                let source = guest.chain_ptr(&load.ptr, user, addr);
+                if watch.enabled() && let Err(why) = &source {
+                    watch.unknown(R::SgprSource, why.verdict);
+                    watch.unknown(R::SgprAddress, "sgpr_load_pointer_unproved");
+                }
+                let base = match source.map_err(refused)? {
                     Addr::Known(base) => {
                         watch.exact(R::SgprSource, true, Some(base));
                         base
@@ -2880,13 +2885,25 @@ impl<C: Census> NativeStages<C> {
                     // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
                     // data words zero.
                     Addr::Gpu(chain) => {
-                        watch.unknown(R::SgprWord, "sgpr_load_needs_device_resolver");
+                        watch.route(R::SgprDevice, true, "sgpr_load_pointer_chain");
+                        watch.unknown(R::SgprAddress, "sgpr_load_pointer_is_device_owned");
+                        if watch.enabled() {
+                            for word in 0..load.dwords {
+                                watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_device_resolver"), None, None);
+                            }
+                        }
                         loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
                         return Ok(());
                     }
                 };
-                let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
-                let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let start = base.checked_add(u64::from(load.offset));
+                let limit = start.and_then(|start| start.checked_add(4 * u64::from(load.dwords)));
+                if watch.enabled() {
+                    watch.record(R::SgprAddress, 0, RangeOutcome::Exact(start.is_some()), start, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+                    watch.record(R::SgprAddress, 1, RangeOutcome::Exact(limit.is_some()), limit, Some(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN));
+                }
+                let base = start.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let limit = limit.ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
                 let mut at = base;
                 while at < limit {
                     let start = at;
@@ -2906,8 +2923,16 @@ impl<C: Census> NativeStages<C> {
                             let range = GuestRange { base: start, len: at - start };
                             // The draw checks this range's device address and skipped writers before issuing the copy.
                             let placement = guest.arena.locate(range);
-                            watch.result(R::ResourcePlace, &placement);
-                            if watch.enabled() && placement.is_err() { continue; }
+                            watch.result(R::SgprPlacement, &placement);
+                            if watch.enabled() {
+                                watch.route(R::SgprDevice, true, "sgpr_known_device_copy_span");
+                                for word in ((start - base) / 4 + 1)..((at - base) / 4) {
+                                    watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_device_resolver"), None, None);
+                                }
+                                let hole = guest.arena.save_hole(range);
+                                watch.record(R::SgprContents, 0, RangeOutcome::Exact(hole.is_none()), Some(range.base), hole.map(not_proven_detail));
+                                if placement.is_err() || hole.is_some() { continue; }
+                            }
                             placement.map_err(failed)?;
                             if let Some(kind) = guest.arena.save_hole(range) {
                                 if watch.enabled() { continue; }

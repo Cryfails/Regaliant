@@ -628,54 +628,109 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
             watch.record(R::ImageFormatEncoding, block as u8, O::Finite { encodings: 64, pass_bits }, Some((64 * block) as u64), None);
         }
     }
-    match format.map(vkformat::observe_resolve) {
+    match format.map(vkformat::what_if_resolve) {
         Some(Ok(Some(_))) => watch.exact(R::ImageFormat, true, format.map(u64::from)),
         Some(Err(name)) => watch.record(R::ImageFormat, 0, O::Exact(false), format.map(u64::from), Some(name)),
         Some(Ok(None)) => watch.unknown(R::ImageFormat, "image_format_offer_unobserved"),
-        None => watch.unknown(R::ImageFormat, "image_format_and_device_offer_unproved"),
+        None => match vkformat::what_if_format_blocks() {
+            Some(blocks) => {
+                for (block, pass_bits) in blocks.into_iter().enumerate() {
+                    watch.record(R::ImageFormat, block as u8, O::Finite { encodings: 64, pass_bits }, Some((64 * block) as u64), None);
+                }
+            }
+            None => watch.unknown(R::ImageFormat, "image_format_device_offer_unobserved"),
+        },
     }
 
     observe_unread_fields(words, watch);
-    let [Some(w0), Some(w1), Some(w2), Some(w3), Some(w4), Some(w5), Some(w6), Some(w7)] = words else {
-        for rule in [R::ImagePitch, R::ImageMips, R::ImageSamples, R::ImageSpec] {
-            watch.unknown(rule, "texture_words_unproved");
+    let width = words[1].zip(words[2]).map(|(lo, hi)| ((lo >> 30) | ((hi & 0xfff) << 2)) + 1);
+    match (words[3].map(linearpitch::reads_pitch_msb_word), format, width, words[4]) {
+        (Some(false), ..) => watch.record(R::ImagePitch, 0, O::NotApplicable("texture_has_no_linear_2d_pitch"), None, None),
+        (Some(true), Some(format), Some(width), Some(word4)) =>
+            watch.result(R::ImagePitch, &linearpitch::linear_pitch_fields(format, width, word4)),
+        _ => watch.unknown(R::ImagePitch, "texture_linear_pitch_operands_unproved"),
+    }
+
+    let Some(word3) = words[3] else {
+        for rule in [R::ImageSamples, R::ImageMsaaStorage, R::ImageMips, R::ImageForms, R::ImageVolumeMode, R::ImageVolumeFormat, R::ImageSpec] {
+            watch.unknown(rule, "texture_type_word_unproved");
         }
         return;
     };
-    let raw = [w0, w1, w2, w3, w4, w5, w6, w7];
-    let t = Tsharp::decode(&raw);
-    watch.result(R::ImagePitch, &linearpitch::linear_pitch(&t));
-    let Ok(dim) = texture_dim(&t) else {
-        for rule in [R::ImageMips, R::ImageSamples, R::ImageForms, R::ImageVolumeMode, R::ImageVolumeFormat, R::ImageSpec] {
-            watch.record(rule, 0, O::NotApplicable("texture_type_refused"), None, None);
+    let ty = word3 >> 28;
+    let base_level = (word3 >> 12) & 15;
+    let last_level = (word3 >> 16) & 15;
+    let max_mip = words[5].map(|word| (word >> 4) & 15);
+    let samples = |max_mip| super::msaaimg::samples_of_tsharp(base_level, last_level, max_mip);
+    match dim(ty) {
+        None => {
+            watch.unknown(R::ImageMips, "texture_cube_shape_unproved");
+            watch.unknown(R::ImageSpec, "texture_cube_shape_unproved");
         }
-        return;
-    };
-    if matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray) {
-        watch.exact(R::ImageMsaaStorage, !storage, None);
-        watch.result(R::ImageSamples, &super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip));
-    } else {
-        let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
-        let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
-        watch.exact(R::ImageMips, !mip_range_invalid(&t, levels, longest, storage), Some(u64::from(levels)));
+        Some(Err(_)) => {
+            for rule in [R::ImageMips, R::ImageSamples, R::ImageForms, R::ImageVolumeMode, R::ImageVolumeFormat, R::ImageSpec] {
+                watch.record(rule, 0, O::NotApplicable("texture_type_refused"), None, None);
+            }
+        }
+        Some(Ok(Dim::D2Msaa | Dim::D2MsaaArray)) => {
+            watch.exact(R::ImageMsaaStorage, !storage, None);
+            if let Some(max_mip) = max_mip {
+                watch.result(R::ImageSamples, &samples(max_mip));
+            } else {
+                let pass_bits = (0..16).filter(|&mip| samples(mip).is_ok()).fold(0, |bits, mip| bits | (1 << mip));
+                watch.record(R::ImageSamples, 2, O::Finite { encodings: 16, pass_bits }, None, Some(name::TEXTURE_MSAA_RANGE));
+            }
+            watch.unknown(R::ImageSpec, "native_msaa_format_usage_and_sample_offer_unproved");
+        }
+        Some(Ok(dim)) => {
+            let height = words[2].map(|word| ((word >> 14) & 0x3fff) + 1);
+            let longest = width.zip(height).map(|(w, h)| w.max(h)).and_then(|longest| {
+                if dim == Dim::D3 { layers.map(|(depth, _)| longest.max(depth)) } else { Some(longest) }
+            });
+            if let Some(max_mip) = max_mip {
+                let levels = if max_mip > 0 { max_mip + 1 } else { last_level + 1 };
+                let last = if storage { base_level } else { last_level };
+                if last < base_level || last >= levels {
+                    watch.exact(R::ImageMips, false, Some(u64::from(levels)));
+                } else if let Some(longest) = longest {
+                    watch.exact(R::ImageMips, !mip_geometry_invalid(levels, longest), Some(u64::from(levels)));
+                } else if levels == 1 {
+                    watch.exact(R::ImageMips, true, Some(1));
+                } else {
+                    watch.unknown(R::ImageMips, "texture_mip_geometry_unproved");
+                }
+            } else {
+                watch.unknown(R::ImageMips, "texture_mip_count_unproved");
+            }
+            if dim == Dim::D2 {
+                if let Some(uses) = uses {
+                    watch.exact(R::ImageForms, !(uses.array_form && uses.plain_form), None);
+                } else {
+                    watch.unknown(R::ImageForms, "texture_use_pair_unproved");
+                }
+            }
+            if dim == Dim::D3 {
+                let sw_mode = (word3 >> 20) & 31;
+                watch.exact(R::ImageVolumeMode, super::detile::volume_mode(sw_mode), Some(u64::from(sw_mode)));
+                if let Some(format) = format {
+                    let blocks = super::detile::format_elem(format).is_ok_and(|(_, block)| block);
+                    watch.exact(R::ImageVolumeFormat, !blocks, Some(u64::from(format)));
+                } else {
+                    watch.unknown(R::ImageVolumeFormat, "texture_volume_format_unproved");
+                }
+            }
+            watch.unknown(R::ImageSpec, "native_image_layout_and_view_outside_descriptor_fields");
+        }
     }
-    if let Some(uses) = uses {
-        watch.exact(R::ImageForms, !(dim == Dim::D2 && uses.array_form && uses.plain_form), None);
-    } else if dim == Dim::D2 {
-        watch.unknown(R::ImageForms, "texture_use_pair_unproved");
-    }
-    if dim == Dim::D3 {
-        watch.exact(R::ImageVolumeMode, super::detile::volume_mode(t.sw_mode), Some(u64::from(t.sw_mode)));
-        let blocks = super::detile::format_elem(t.format).is_ok_and(|(_, block)| block);
-        watch.exact(R::ImageVolumeFormat, !blocks, Some(u64::from(t.format)));
-    }
-    // Device layout and view creation depend on the exact image incarnation.
-    watch.unknown(R::ImageSpec, "native_image_layout_and_view_outside_descriptor_fields");
 }
 
 fn mip_range_invalid(t: &Tsharp, levels: u32, longest: u32, storage: bool) -> bool {
     let last = if storage { t.base_level } else { t.last_level };
-    last < t.base_level || last >= levels || levels > 32 - longest.leading_zeros()
+    last < t.base_level || last >= levels || mip_geometry_invalid(levels, longest)
+}
+
+fn mip_geometry_invalid(levels: u32, longest: u32) -> bool {
+    levels > 32 - longest.leading_zeros()
 }
 
 pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<TextureSpec> {
@@ -1043,7 +1098,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(v);
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
+        let caps = rres_sampler::native_caps(c);
         let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)

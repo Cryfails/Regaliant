@@ -674,6 +674,23 @@ pub(in crate::gpu) fn observe_native_fields(
     words: [Option<u32>; 4], uses: Option<SampleUses>,
     watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
 ) {
+    observe_native_fields_with_caps(words, uses, crate::gpu::vk::try_ctx().map(native_caps), watch);
+}
+
+pub(in crate::gpu) fn native_caps(c: &crate::gpu::vk::Ctx) -> SamplerCaps {
+    SamplerCaps {
+        mirror_once: crate::gpu::vk::mirror_clamp(),
+        max_lod_bias: c.limits.max_sampler_lod_bias,
+        max_anisotropy: c.limits.max_sampler_anisotropy,
+        anisotropy: crate::gpu::vk::sampler_anisotropy(),
+        non_seamless: crate::gpu::vk::non_seamless_cube(),
+    }
+}
+
+pub(in crate::gpu) fn observe_native_fields_with_caps(
+    words: [Option<u32>; 4], uses: Option<SampleUses>, caps: Option<SamplerCaps>,
+    watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
+) {
     use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
     // RDNA2 ISA Table 46: CLAMP_X/Y/Z are 3 bits, MAX_ANISO_RATIO is 3,
     // MIP_FILTER and BORDER_COLOR_TYPE are 2. Vary only the read field.
@@ -681,11 +698,10 @@ pub(in crate::gpu) fn observe_native_fields(
         value.map_or_else(|| O::Finite { encodings: n, pass_bits: (0..u32::from(n)).filter(|&v| accepts(v)).fold(0, |bits, v| bits | (1 << v)) },
             |v| O::Exact(accepts(v)))
     }
-    let device = crate::gpu::vk::try_ctx();
     for axis in 0..3 {
         let clamp = words[0].map(|w| field(w, 3 * axis, 3));
-        let outcome = match device {
-            Some(_) => encodings(clamp, 8, |v| address_mode(v, crate::gpu::vk::mirror_clamp()).is_some()),
+        let outcome = match caps {
+            Some(caps) => encodings(clamp, 8, |v| address_mode(v, caps.mirror_once).is_some()),
             None => match clamp {
                 Some(v) if v != 3 => O::Exact(address_mode(v, false).is_some()),
                 _ => O::Unresolved("sampler_mirror_clamp_offer_unobserved"),
@@ -701,7 +717,7 @@ pub(in crate::gpu) fn observe_native_fields(
     watch.record(R::SamplerBorder, 0, encodings(border, 4, |v| border_mode(v).is_some()), border.map(u64::from), Some(BORDER_TABLE));
     for (word, entries) in words.into_iter().zip(UNMAPPED) {
         for &(mask, name) in entries {
-            let non_seamless = device.map(|_| crate::gpu::vk::non_seamless_cube());
+            let non_seamless = caps.map(|caps| caps.non_seamless);
             let degamma = uses.map(|u| u.degamma_view);
             let outcome = if word.is_some_and(|word| word & mask == 0) {
                 O::Exact(true)
@@ -715,13 +731,15 @@ pub(in crate::gpu) fn observe_native_fields(
             watch.record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
         }
     }
-    match (words[2], device) {
-        (Some(word), Some(device)) => {
+    // Vulkan VUID-VkSamplerCreateInfo-mipLodBias-01069 holds LOD bias to
+    // maxSamplerLodBias. The offer is fixed while the descriptor field varies.
+    match (words[2], caps) {
+        (Some(word), Some(caps)) => {
             let sec = ((field(word, 14, 6) << 26) as i32) >> 26;
             let perf_mod = uses.and_then(|u| u.perf_mod);
             let extra = if sec == 0 { Some(0) } else { perf_mod.map(|m| lod_bias_sec_scaled(sec, m)) };
             if let Some(extra) = extra {
-                watch.exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, device.limits.max_sampler_lod_bias), Some(u64::from(word & 0xfffff)));
+                watch.exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, caps.max_lod_bias), Some(u64::from(word & 0xfffff)));
             } else {
                 watch.unknown(R::SamplerBias, "sampler_secondary_bias_requires_texture_perf_mod");
             }
@@ -734,7 +752,24 @@ pub(in crate::gpu) fn observe_native_fields(
         _ => O::Unresolved("joint_sampler_mip_and_lod_fields_unproved"),
     };
     watch.record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
-    watch.unknown(R::SamplerPair, "sampler_pair_needs_actual_texture_uses");
+    match (ratio, words[0], words[2], caps) {
+        (Some(0), _, _, _) => watch.record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_anisotropy_disabled"), None, None),
+        (Some(ratio), _, _, _) if !ratio_valid(ratio) =>
+            watch.record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_ratio_reserved"), None, None),
+        (Some(_), Some(w0), Some(w2), Some(caps)) => {
+            // VkSamplerCreateInfo-anisotropyEnable-01070 and
+            // VkSamplerCreateInfo-anisotropyEnable-01071.
+            let (effective, notes) = aniso_rule([w0, 0, w2, 0], caps);
+            let route = notes[1].or(notes[0]).unwrap_or("sampler_anisotropy_offered");
+            watch.record(R::SamplerAnisoOffer, 0, O::Selector { taken: effective != 0, route }, Some(u64::from(effective)), None);
+        }
+        _ => watch.unknown(R::SamplerAnisoOffer, "sampler_anisotropy_fields_or_offer_unproved"),
+    }
+    match (words[2].map(|word| field(word, 14, 6)), uses.and_then(|u| u.perf_mod)) {
+        (Some(0), _) => watch.record(R::SamplerPair, 0, O::NotApplicable("sampler_secondary_bias_disabled"), None, None),
+        (Some(_), Some(perf_mod)) => watch.exact(R::SamplerPair, true, Some(u64::from(perf_mod))),
+        _ => watch.unknown(R::SamplerPair, "sampler_pair_needs_actual_texture_uses"),
+    }
 }
 
 /// The LOD interval (1/256) the Vulkan sampler of `spec` clamps level selection to (`create_info`'s `minLod` and `maxLod`): the S#

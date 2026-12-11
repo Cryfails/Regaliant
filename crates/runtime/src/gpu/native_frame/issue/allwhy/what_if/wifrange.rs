@@ -7,19 +7,22 @@ use std::cell::{Cell, RefCell};
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
 const SSHARP: &str = "AMD RDNA2 ISA §8.2 Table 46";
+const SAMPLER_OFFER: &str = "AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits";
 const PLAN: &str = "Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure";
 const MEMORY: &str = "Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V";
 const POINTER: &str = "AMD RDNA2 ISA §7.2.1 and Table 37; amdgpu 48-bit VA; rdna::kernels::pointer_decode";
 const STORAGE: &str = "VUID-VkDescriptorBufferInfo-offset-00340/range-00341/00342; VUID-VkWriteDescriptorSet-descriptorType-00333";
 const TABLE: &str = "AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer";
+const INDEXING: &str = "Vulkan PhysicalDeviceVulkan12Features and PhysicalDeviceVulkan12Properties; Descriptor Indexing";
+const TABLE_SELECT: &str = "rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor";
+const TEXEL: &str = "Vulkan Buffer Views; VUID-VkBufferViewCreateInfo-format-08779, range-00928, range-00930; AMD RDNA2 ISA Table 37";
 
 macro_rules! rules {
     ($($name:ident => ($id:literal, $why:literal, $source:ident)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
         pub(crate) enum RangeRule { $($name),+ }
         impl RangeRule {
-            #[cfg(test)]
-            const ALL: &'static [Self] = &[$(Self::$name),+];
+            pub(super) const ALL: &'static [Self] = &[$(Self::$name),+];
             pub(super) fn metadata(self) -> (&'static str, &'static str, &'static str) {
                 match self { $(Self::$name => ($id, $why, $source)),+ }
             }
@@ -148,6 +151,147 @@ mod tests {
     }
 
     #[test]
+    fn wifrange_table_offer_matches_the_real_gate_on_either_side_of_each_offer() {
+        use crate::gpu::native_frame::bindless::{TableFacts, record_table_gate, table_gate_of};
+        for nonuniform_sampled in [false, true] {
+            for update_after_bind_sampled in [false, true] {
+                let offer = TableFacts { nonuniform_sampled, update_after_bind_sampled, max_sampled: 33, max_samplers: 61 };
+                for images in [32, 33, 34] {
+                    for samplers in [60, 61, 62] {
+                        let mut scope = Scope::default();
+                        let result = record_table_gate(images, samplers, Some(offer), &Capture::new(at(), &mut scope, 0));
+                        assert_eq!(result, Some(table_gate_of(&offer, images, samplers)));
+                        for (rule, pass) in [(RangeRule::TableNonuniform, nonuniform_sampled), (RangeRule::TableUpdate, update_after_bind_sampled),
+                            (RangeRule::TableImageLimit, images <= 33), (RangeRule::TableSamplerLimit, samplers <= 61)] {
+                            assert_eq!(observed(&scope, rule), Outcome::Exact(pass));
+                        }
+                    }
+                }
+            }
+        }
+        let mut scope = Scope::default();
+        assert_eq!(record_table_gate(0, 0, None, &Capture::new(at(), &mut scope, 0)), None);
+        assert_eq!(observed(&scope, RangeRule::TableImageLimit), Outcome::Unresolved("table_device_offer_unobserved"));
+    }
+
+    #[test]
+    fn wifrange_sampler_offer_matches_native_mirror_bias_anisotropy_and_cube_flags() {
+        use crate::gpu::native_pass::rres_sampler::{SamplerCaps, SampleUses, decode_for, observe_native_fields_with_caps};
+        for offer in [false, true] {
+            let caps = SamplerCaps { mirror_once: offer, non_seamless: offer,
+                max_lod_bias: if offer { 17.0 / 256.0 } else { 16.0 / 256.0 },
+                anisotropy: offer, max_anisotropy: 3.0 };
+            for raw in [[3, 0, 0, 0], [1 << 28, 0, 0, 0], [0, 0, 17, 0], [0, 0, (1 << 14) - 17, 0]] {
+                let mut scope = Scope::default();
+                observe_native_fields_with_caps(raw.map(Some), Some(SampleUses::default()), Some(caps), &Capture::new(at(), &mut scope, 0));
+                assert_eq!(decode_for(raw, false, caps, SampleUses::default()).is_ok(), offer);
+                let test = if raw[0] == 3 { RangeRule::SamplerAddress } else if raw[0] != 0 { RangeRule::SamplerBits } else { RangeRule::SamplerBias };
+                if matches!(test, RangeRule::SamplerBits) {
+                    let found = scope.checks[&at()].iter().find(|c| c.rule == Rule::Range(test) && c.value == Some(1 << 28)).unwrap();
+                    assert_eq!(found.outcome, if offer { Outcome::NotApplicable("sampler_flag_has_native_equivalent") } else { Outcome::Exact(false) });
+                } else {
+                    assert_eq!(observed(&scope, test), Outcome::Exact(offer));
+                }
+            }
+            for limit in [1.0, 2.0, 3.0, 4.0, 5.0] {
+                let caps = SamplerCaps { max_anisotropy: limit, ..caps };
+                let raw = [2 << 9, 0, 2 << 22, 0];
+                let actual = decode_for(raw, false, caps, SampleUses::default()).unwrap();
+                let mut scope = Scope::default();
+                observe_native_fields_with_caps(raw.map(Some), Some(SampleUses::default()), Some(caps), &Capture::new(at(), &mut scope, 0));
+                let check = scope.checks[&at()].iter().find(|c| c.rule == Rule::Range(RangeRule::SamplerAnisoOffer)).unwrap();
+                assert_eq!(check.value, Some(u64::from(actual.aniso)));
+            }
+        }
+    }
+
+    #[test]
+    fn wifrange_table_selections_are_scoped_to_queue_and_never_invent_a_table_resource() {
+        use crate::gpu::native_frame::ring::TableRefusal;
+        let mut scope = Scope::default();
+        let a = at();
+        let b = At { queue: a.queue + 1, ..a };
+        for at in [a, b] {
+            scope.packet(at, crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT, 0, 4, false);
+        }
+        scope.table_refusal(a.queue, a.seq as u32, TableRefusal::Index(17));
+        scope.table_refusal(b.queue, b.seq as u32, TableRefusal::Null(5));
+        scope.table_refusal(b.queue + 1, 99, TableRefusal::Null(7));
+        scope.fence();
+        for (a, expected, index) in [(a, RangeRule::TableIndexRejected, 17), (b, RangeRule::TableNullSelected, 5)] {
+            let check = scope.checks[&a].iter().find(|c| c.rule == Rule::Range(expected)).unwrap();
+            assert_eq!((check.outcome, check.value), (Outcome::Exact(false), Some(index)));
+            assert!(check.site.is_none());
+        }
+        assert!(scope.events.iter().any(|e| e.starts_with("table_selection_packet_unattributed")));
+        assert_eq!(scope.checks.len(), 2);
+    }
+
+    #[test]
+    fn wifrange_texture_format_offer_and_partial_msaa_are_independent() {
+        use crate::gpu::native_frame::images::{observe_texture_fields, vkformat};
+        use ash::vk::{Format, FormatFeatureFlags as F};
+        let format = Format::A1B5G5R5_UNORM_PACK16_KHR;
+        let full = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::TRANSFER_SRC | F::TRANSFER_DST;
+        for (extension, flags, pass) in [(false, full, false), (true, full & !F::TRANSFER_DST, false), (true, full, true)] {
+            vkformat::made_up_device(Some((extension, std::collections::HashMap::from([(format, flags)]))));
+            let mut scope = Scope::default();
+            let words = [None, Some(134 << 20), None, Some((14 << 28) | (2 << 16)), None, None, None, None];
+            observe_texture_fields(words, None, true, &Capture::new(at(), &mut scope, 0));
+            assert_eq!(vkformat::resolve(134).is_ok(), pass);
+            assert_eq!(observed(&scope, RangeRule::ImageFormat), Outcome::Exact(pass));
+            assert_eq!(observed(&scope, RangeRule::ImageSamples), Outcome::Finite { encodings: 16, pass_bits: 4 });
+            assert_eq!(observed(&scope, RangeRule::ImageMsaaStorage), Outcome::Exact(false));
+        }
+        vkformat::made_up_device(None);
+    }
+
+    #[test]
+    fn wifrange_linear_pitch_finds_a_rare_interior_refusal_without_unrelated_words() {
+        use crate::gpu::native_frame::images::observe_texture_fields;
+        let width = 16_375u32;
+        for pitch in [1, 256, width - 1, width, width + 1, 16_383, 16_384] {
+            let w1 = (22 << 20) | (((width - 1) & 3) << 30);
+            let w2 = (width - 1) >> 2;
+            let words = [None, Some(w1), Some(w2), Some(9 << 28), Some(pitch - 1), None, None, None];
+            let mut scope = Scope::default();
+            observe_texture_fields(words, None, false, &Capture::new(at(), &mut scope, 0));
+            // AMD addrlib ApplyCustomizedPitchHeight aligns byte rows to
+            // 256. The short-pitch refusal is a distinct, later layout gate.
+            let pass = pitch < width || (pitch * 4) % 256 == 0;
+            assert_eq!(observed(&scope, RangeRule::ImagePitch), Outcome::Exact(pass), "pitch={pitch}");
+        }
+    }
+
+    #[test]
+    fn wifrange_texel_limits_and_features_match_the_native_fallback() {
+        use ash::vk::FormatFeatureFlags as F;
+        use crate::gpu::{desc::Vsharp, native_frame::{bindless, fmtbuf}};
+        use rdna::translate::{NumClass, fmtplan::TexelAccess};
+        let v = Vsharp::decode(&[0, 4 << 16, 32, (60 << 12) | 0xfac]);
+        let access = TexelAccess {
+            pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None,
+        };
+        for maintenance5 in [false, true] {
+            for offered in [F::UNIFORM_TEXEL_BUFFER, F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER] {
+                let supports = |_, feature| offered.contains(bindless::texel_features_for(maintenance5, feature));
+                for n in [31, 32, 33] {
+                    let limits = fmtbuf::Limits { max_texel_elements: n, ..fmtbuf::Limits::GUARANTEED };
+                    let mut scope = Scope::default();
+                    let result = fmtbuf::texel_view_with_watch(&limits, &supports, &v, &[&access], NumClass::Any, false, 4, 128, 0,
+                        &Capture::new(at(), &mut scope, 0));
+                    let real = fmtbuf::texel_view(&limits, &supports, &v, &[&access], NumClass::Any, false, 4, 128, 0);
+                    assert_eq!(format!("{result:?}"), format!("{real:?}"));
+                    let can_view = (maintenance5 || offered.contains(F::STORAGE_TEXEL_BUFFER)) && n >= 32;
+                    assert_eq!(matches!(result, Ok((fmtbuf::TexelBind::View { .. }, _, _))), can_view);
+                    assert_eq!(observed(&scope, RangeRule::TexelLimit),
+                        Outcome::Selector { taken: n >= 32, route: "device_accepts_texel_view_length" });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wifrange_descriptor_domains_keep_missing_fields_and_known_siblings_separate() {
         use crate::gpu::{desc::{Vsharp, V_UNMAPPED_WORD3}, native_frame::{fmtbuf, images}, native_pass::rres_sampler};
         let mut scope = Scope::default();
@@ -213,6 +357,7 @@ rules! {
     BackingEmpty => ("range.backing.empty", "-", TABLE),
     BackingByteWidth => ("range.backing.byte_width", "-", PLAN),
     BackingReach => ("range.backing.reach", "-", PLAN),
+    BackingExtent => ("range.backing.extent_route", "-", PLAN),
     BackingOrigin => ("range.backing.origin", "-", TABLE),
     BackingMembership => ("range.backing.membership", "-", PLAN),
     BackingDeclare => ("range.backing.declarations_agree", "buffer_binding_ambiguous", PLAN),
@@ -264,6 +409,10 @@ rules! {
     TableCapacity => ("table.source.capacity", "image_table_entries_out_of_range:over_limit", TABLE),
     TableProof => ("table.source.proof", "image_table_extent_unknown", PLAN),
     TableGate => ("table.read.offer", "-", TABLE),
+    TableNonuniform => ("table.offer.sampled_nonuniform", "nonuniform_indexing_missing", INDEXING),
+    TableUpdate => ("table.offer.sampled_update_after_bind", "nonuniform_indexing_missing", INDEXING),
+    TableImageLimit => ("table.offer.sampled_limit", "table_over_update_after_bind_limit", INDEXING),
+    TableSamplerLimit => ("table.offer.sampler_limit", "table_over_update_after_bind_limit", INDEXING),
     TableDevice => ("table.read.device", "-", MEMORY),
     TableChain => ("table.read.chain_depth", "desc_gpu_refused", MEMORY),
     TableOffset => ("table.read.chain_offset", "desc_gpu_refused", POINTER),
@@ -271,6 +420,14 @@ rules! {
     TableRow => ("table.read.row", "-", TABLE),
     TableRowDim => ("table.read.row_dimension", "-", TABLE),
     TableSelection => ("table.read.selected_slot", "-", TABLE),
+    TableRowFormat => ("table.read.row_format", "-", TABLE),
+    TableRowUsable => ("table.read.row_usable", "-", TABLE),
+    TableRowSpec => ("table.read.row_spec", "resource_spec_differs", PLAN),
+    TableRowIndex => ("table.select.index_domain", "image_table_index_out_of_range", TABLE_SELECT),
+    TableIndexRejected => ("table.select.index_rejected", "image_table_index_out_of_range", TABLE_SELECT),
+    TableNullSelected => ("table.select.null_selected", "image_table_entry", TABLE_SELECT),
+    TableBackingBias => ("table.backing.residue_bias", "-", PLAN),
+    TableBackingView => ("table.backing.declared_view", "-", PLAN),
     ResourcePlan => ("binding.plan", "-", PLAN),
     ResourceSlot => ("binding.resource.slot", "-", PLAN),
     ResourceWord => ("binding.resource.word", "-", PLAN),
@@ -279,8 +436,18 @@ rules! {
     ResourceShaderLength => ("binding.resource.shader_length", "buffer_over_shader_range", PLAN),
     ResourceNull => ("binding.resource.null", "buffer_null_descriptor_unavailable", STORAGE),
     ResourceSpec => ("binding.resource.spec", "-", PLAN),
+    TexelOffer => ("binding.texel.format_offer", "bindless_texel_format_unsupported", TEXEL),
+    TexelLimit => ("binding.texel.element_limit", "texel_range_over_limit", TEXEL),
+    TexelAlign => ("binding.texel.offset_alignment", "texel_offset_alignment", TEXEL),
+    TexelRoute => ("binding.texel.route", "-", TEXEL),
+    RegisterKind => ("binding.register.kind", "bindless_kind_unsupported", INDEXING),
+    RegisterAllocation => ("binding.register.allocation", "-", INDEXING),
     SgprSource => ("binding.sgpr.source", "-", PLAN),
     SgprWord => ("binding.sgpr.word", "-", MEMORY),
+    SgprAddress => ("binding.sgpr.address", "desc_gpu_load_address_unproven", POINTER),
+    SgprDevice => ("binding.sgpr.device", "-", MEMORY),
+    SgprPlacement => ("binding.sgpr.device_placement", "-", MEMORY),
+    SgprContents => ("binding.sgpr.device_contents", "desc_not_proven", MEMORY),
     ImageBits => ("descriptor.tsharp.unmapped_bits", "texture_words_unmapped", TSHARP),
     ImageBase => ("descriptor.tsharp.base", "texture_base_null", TSHARP),
     ImageType => ("descriptor.tsharp.type", "texture_type_unmapped", TSHARP),
@@ -295,12 +462,13 @@ rules! {
     ImageVolumeFormat => ("descriptor.tsharp.volume_format", "texture_3d_mips_unmodeled", TSHARP),
     ImageSpec => ("descriptor.tsharp.spec", "-", TSHARP),
     SamplerPair => ("descriptor.ssharp.pair", "-", SSHARP),
-    SamplerAddress => ("descriptor.ssharp.clamp", "rres_sampler_addr_mode", SSHARP),
+    SamplerAddress => ("descriptor.ssharp.clamp", "rres_sampler_addr_mode", SAMPLER_OFFER),
     SamplerBorder => ("descriptor.ssharp.border", "rres_sampler_border_table", SSHARP),
     SamplerMip => ("descriptor.ssharp.mip", "rres_sampler_bits_unmapped", SSHARP),
     SamplerRatio => ("descriptor.ssharp.anisotropy", "rres_sampler_bits_unmapped", SSHARP),
+    SamplerAnisoOffer => ("descriptor.ssharp.anisotropy_offer", "-", SAMPLER_OFFER),
     SamplerBits => ("descriptor.ssharp.unmapped_bits", "rres_sampler_bits_unmapped", SSHARP),
-    SamplerBias => ("descriptor.ssharp.lod_bias", "rres_sampler_bits_unmapped", SSHARP),
+    SamplerBias => ("descriptor.ssharp.lod_bias", "rres_sampler_bits_unmapped", SAMPLER_OFFER),
     SamplerLod => ("descriptor.ssharp.lod_range", "rres_sampler_bits_unmapped", SSHARP),
 }
 

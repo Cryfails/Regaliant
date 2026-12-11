@@ -297,8 +297,9 @@ fn stage_checks(watch: &Capture<'_>) {
     }
 }
 
-fn srgb_checks(watch: impl Watch) {
-    use images::HeldSrgbImage;
+fn srgb_checks(watch: impl Watch) -> Vec<(srgbpair::PairBranch, Outcome)> {
+    use images::{HeldSrgbImage, name};
+    use srgbpair::{HeldView as View, PairBranch as B};
     use vk::Format as F;
     let pairs = [
         (F::R8_UNORM, F::R8_SRGB),
@@ -312,50 +313,78 @@ fn srgb_checks(watch: impl Watch) {
         (F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK),
         (F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK),
     ];
-    // Table 46 force_degamma depends on the format. Vulkan's own-format and
-    // compatible declared-view classes are the only routes that bypass the
-    // remake. Every engine sRGB pair is represented in both directions.
+    let mut expected = Vec::new();
+    let (mut check, stop) = (|branch, result: Result<View, &'static str>, actual| {
+        assert_eq!(actual, result, "{branch:?}");
+        expected.push((branch, match (branch, result) {
+            (B::NoHeldImage | B::NoDeviceOffer, Err(reason)) => Outcome::Unresolved(reason),
+            (B::QueryFailed, Err(_)) => Outcome::Unresolved("srgb_pair_format_properties_query_failed"),
+            _ => Outcome::Exact(result.is_ok()),
+        }));
+    }, |_| panic!("this view needs no remake"));
+
+    let no_view = Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
     for (linear, srgb) in pairs {
+        // A declared or own-format view is adequate irrespective of the
+        // constraints that only apply to a remake.
+        for own in [linear, srgb] {
+            let branch = if own == srgb { B::OwnFormat } else { B::DeclaredView };
+            let pair = (own == linear).then_some(srgb);
+            for requested in [linear, srgb] {
+                check(branch, Ok(View::Existing(srgb)), srgbpair::held_view_format(requested, Some((own, pair)), stop, watch));
+            }
+        }
+
         let plain = HeldSrgbImage {
             format: linear, pair: None, color: true, sparse: false, volume: false,
-            samples: 1, cube_ok: false, bound_writer: false, shape: (16, 8, 6, 3),
+            samples: 1, cube_ok: false, bound_writer: false, shape: (16, 16, 6, 3),
         };
-        for sparse in [false, true] {
-            let twin = HeldSrgbImage { format: srgb, sparse, ..plain };
-            let declared = HeldSrgbImage { pair: Some(srgb), sparse, ..plain };
-            let cannot_query = |_, _, _| panic!("a declared or own-format view needs no new image");
-            for (requested, held) in [(linear, twin), (srgb, twin), (linear, declared), (srgb, declared)] {
-                assert_eq!(srgbpair::witness_held_pair(requested, held, None, cannot_query, watch), Ok(srgb));
-            }
-        }
-        for (held, lists, report, accepted) in [
-            (plain, true, Some((16, 6, 3)), true),
-            (plain, true, None, false),
-            (plain, true, Some((15, 6, 3)), false),
-            (plain, true, Some((16, 5, 3)), false),
-            (plain, true, Some((16, 6, 2)), false),
-            (plain, false, Some((16, 6, 3)), false),
-            (HeldSrgbImage { samples: 2, ..plain }, true, Some((16, 6, 3)), false),
-            (HeldSrgbImage { volume: true, ..plain }, true, Some((16, 6, 3)), false),
-            (HeldSrgbImage { color: false, ..plain }, true, Some((16, 6, 3)), false),
-            (HeldSrgbImage { sparse: true, ..plain }, true, Some((16, 6, 3)), false),
-            (HeldSrgbImage { bound_writer: true, ..plain }, true, Some((16, 6, 3)), false),
-            (HeldSrgbImage { cube_ok: true, ..plain }, true, Some((16, 6, 3)), true),
+        let held_formats = Some((linear, None));
+        let fitting = Ok(Some((16, 6, 3)));
+        let missing_offer = Err("physical_device_image_format_list_offer_unavailable");
+        let usage = vk::ImageUsageFlags::SAMPLED;
+        for (held, lists, report, branch, verdict, queries) in [
+            (plain, Some(true), fitting, B::Remake, Ok(View::Remake { format: srgb, usage }), true),
+            (HeldSrgbImage { cube_ok: true, ..plain }, Some(true), fitting, B::Remake, Ok(View::Remake { format: srgb, usage }), true),
+            (plain, Some(true), Ok(None), B::UnsupportedFormat, no_view, true),
+            (plain, Some(true), Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY), B::QueryFailed, no_view, true),
+            (plain, Some(true), Ok(Some((15, 6, 3))), B::ShapeOverLimit, no_view, true),
+            (HeldSrgbImage { shape: (15, 16, 6, 3), ..plain }, Some(true), Ok(Some((15, 6, 3))), B::ShapeOverLimit, no_view, true),
+            (plain, Some(true), Ok(Some((16, 5, 3))), B::ShapeOverLimit, no_view, true),
+            (plain, Some(true), Ok(Some((16, 6, 2))), B::ShapeOverLimit, no_view, true),
+            (plain, Some(false), fitting, B::NoFormatList, no_view, false),
+            (plain, None, fitting, B::NoDeviceOffer, missing_offer, false),
+            (HeldSrgbImage { samples: 2, ..plain }, Some(true), fitting, B::ImageShape, no_view, false),
+            (HeldSrgbImage { volume: true, ..plain }, Some(true), fitting, B::ImageShape, no_view, false),
+            (HeldSrgbImage { color: false, ..plain }, Some(true), fitting, B::ImageShape, no_view, false),
+            (HeldSrgbImage { sparse: true, ..plain }, Some(true), fitting, B::Sparse, no_view, false),
+            (HeldSrgbImage { bound_writer: true, ..plain }, Some(true), fitting, B::BoundWriter, Err(name::SURFACE_ALIAS), true),
+            (HeldSrgbImage { bound_writer: true, ..plain }, Some(false), fitting, B::NoFormatList, no_view, false),
         ] {
-            let result = srgbpair::witness_held_pair(linear, held, Some(lists), |base, twin, cube| {
-                assert_eq!((base, twin, cube), (linear, srgb, held.cube_ok));
-                Ok(report)
+            let mut queried = false;
+            let actual = srgbpair::held_view_format(linear, held_formats, |twin| {
+                assert_eq!(twin, srgb);
+                srgbpair::plan_held_remake(held, || lists, |format, cube| {
+                    assert_eq!((format, cube), (linear, held.cube_ok));
+                    queried = true;
+                    (report, usage)
+                })
             }, watch);
-            assert_eq!(result == Ok(srgb), accepted);
-            if held.sparse {
-                assert_eq!(result, Err("srgb_pair_sparse_remake_unavailable"));
-            }
+            assert_eq!(queried, queries, "{branch:?}");
+            check(branch, verdict, actual);
         }
-        let incompatible = HeldSrgbImage { format: F::D32_SFLOAT, pair: Some(srgb), ..plain };
-        assert_eq!(srgbpair::witness_held_pair(linear, incompatible, None, |_, _, _| unreachable!(), watch),
-            Err("srgb_pair_held_format_incompatible"));
-        assert!(srgbpair::witness_held_pair(F::R32_UINT, plain, None, |_, _, _| unreachable!(), watch).is_err());
+
+        for (request, held, branch, verdict) in [
+            (linear, None, B::NoHeldImage, Err("srgb_pair_image_incarnation_unavailable")),
+            (linear, Some((F::D32_SFLOAT, Some(srgb))), B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE)),
+            (linear, Some((F::D32_SFLOAT, None)), B::MismatchedView, no_view),
+            (srgb, held_formats, B::MismatchedView, Err(name::IMAGE_FORMAT_USAGE)),
+            (F::R32_UINT, held_formats, B::NoSrgbFormat, Err(name::TEXTURE_DEGAMMA_NO_PAIR)),
+        ] {
+            check(branch, verdict, srgbpair::held_view_format(request, held, stop, watch));
+        }
     }
+    expected
 }
 
 fn pairs(decisions: &[Decision]) -> BTreeMap<&'static str, usize> {
@@ -405,7 +434,6 @@ pub(super) fn coverage() -> BTreeMap<&'static str, Witness> {
         sampler_checks(&capture);
         table_checks(&capture);
         stage_checks(&capture);
-        srgb_checks(&capture);
         bindless::witness_texel_registration(&capture);
     });
     let (bounds, null) = super::super::table_probe::witness_table_entry(&capture);
@@ -418,7 +446,21 @@ pub(super) fn coverage() -> BTreeMap<&'static str, Witness> {
         assert_eq!(outcome, Outcome::Finite { encodings, pass_bits: expected });
         capture.record(R::TableNullSelected, 2, outcome, None, Some("table_slot_domain"));
     }
+    let expected_srgb = srgb_checks(&capture);
     let mut registered = report_modes(&scope);
+    let id = R::ImageSrgbPair.metadata().0;
+    let held_witness = registered.get_mut(id).expect("held-image decision witnesses");
+    let checks = scope.checks[&AT].iter().filter(|check| check.rule == Rule::Range(R::ImageSrgbPair))
+        .filter(|check| check.native_predicate.is_some_and(|p| p.name == "images::srgbpair::held_view_format"))
+        .collect::<Vec<_>>();
+    assert_eq!(checks.len(), expected_srgb.len());
+    let source = checks[0].native_predicate.unwrap().source;
+    for (check, (branch, outcome)) in checks.into_iter().zip(expected_srgb) {
+        assert_eq!(check.native_predicate.unwrap().source, source);
+        assert_eq!((check.part, check.outcome), (branch as u8, outcome));
+        held_witness.pass |= check.outcome == Outcome::Exact(true);
+        held_witness.fail |= check.outcome == Outcome::Exact(false);
+    }
     let paired = pairs(&decisions);
     for (id, count) in paired {
         // A complete allocation witness covers the Vulkan call and the

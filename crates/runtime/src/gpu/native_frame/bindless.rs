@@ -1066,24 +1066,96 @@ fn texel_kind_matches(binding: u32, storage: Option<bool>) -> bool {
 
 fn record_slot_domain(limit: u32, remaining: Option<u32>, watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
-    // Slots::alloc can use any free or virgin index, excluding slot 0.
-    // For the current/potential table only zero differs from every positive
-    // remaining count. Pending releases are absent until completion.
-    let max = remaining.unwrap_or(limit).into();
-    watch.record(R::RegisterAllocation, 1, Outcome::UnsignedWindow { lo: 1, hi: max, max },
-        remaining.map(u64::from), Some(ARRAY_FULL));
-    if let Some(remaining) = remaining {
-        watch.record(R::RegisterAllocation, 0, Outcome::Exact(remaining != 0),
-            Some(remaining.into()), (remaining == 0).then_some(ARRAY_FULL));
+    // vkCreateBufferView lists VK_ERROR_OUT_OF_DEVICE_MEMORY and
+    // VK_ERROR_OUT_OF_HOST_MEMORY as failures, independent of the host array.
+    // In Table::texel a failed call ends registration before Slots::alloc.
+    watch.record(R::RegisterAllocation, 2, Outcome::RuntimeCall("vkCreateBufferView"), None, Some(WRITE_FAILED));
+
+    // Only the success arm of that call tries a slot. Slots::alloc takes a
+    // released or virgin index above zero, so remaining = 0 and remaining > 0
+    // exhaust its domain. Fenced releases are already included by remaining().
+    let passes = |count| {
+        let decide = || finish_texel_registration(Ok(()), || (count > 0).then_some(()), |()| {}).is_ok();
+        #[cfg(test)]
+        let decide = || super::issue::allwhy::what_if::wifrange::descriptor_decisions::outside(decide);
+        decide()
+    };
+    let max = remaining.unwrap_or(limit);
+    let lo = u64::from(!passes(0));
+    let hi = if max > 0 && passes(max) { u64::from(max) } else { 0 };
+    watch.under_proof("vkCreateBufferView_succeeded", || {
+        watch.record(R::RegisterAllocation, 1, Outcome::UnsignedWindow { lo, hi, max: max.into() },
+            remaining.map(u64::from), Some(ARRAY_FULL));
+        if let Some(remaining) = remaining {
+            let pass = passes(remaining);
+            watch.record(R::RegisterAllocation, 0, Outcome::Exact(pass),
+                Some(remaining.into()), (!pass).then_some(ARRAY_FULL));
+        }
+    });
+}
+
+#[inline(always)]
+fn finish_texel_registration<V, S>(
+    view: Result<V, vk::Result>,
+    allocate: impl FnOnce() -> Option<S>,
+    discard: impl FnOnce(V),
+) -> Result<(V, S), &'static str> {
+    if !descriptor_branch!(RegisterAllocation, view.is_ok()) {
+        return Err(WRITE_FAILED);
     }
-    if max != 0 {
-        watch.record(R::RegisterAllocation, 2, Outcome::RuntimeCall("vkCreateBufferView"), None, Some(WRITE_FAILED));
+    let view = view.expect("successful buffer view");
+    let slot = allocate();
+    if descriptor_branch!(RegisterAllocation, slot.is_some()) {
+        Ok((view, slot.expect("allocated slot")))
+    } else {
+        discard(view);
+        Err(ARRAY_FULL)
     }
 }
 
 #[inline]
 fn texel_registration_range_fits(offset: u64, range: u64) -> bool {
     range != 0 && range != vk::WHOLE_SIZE && offset.checked_add(range).is_some()
+}
+
+#[test]
+fn texel_replay_reports_view_before_conditional_slot_verdict() {
+    use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
+    use std::cell::RefCell;
+
+    type Row = (u8, Outcome, Option<u64>, Option<&'static str>);
+    struct Report {
+        rows: RefCell<Vec<Row>>,
+        assumption: std::cell::Cell<Option<&'static str>>,
+    }
+    impl Watch for &Report {
+        const ENABLED: bool = true;
+        fn record(self, rule: R, part: u8, outcome: Outcome, value: Option<u64>, _: Option<&'static str>) {
+            assert!(matches!(rule, R::RegisterAllocation));
+            self.rows.borrow_mut().push((part, outcome, value, self.assumption.get()));
+        }
+        fn under_proof<T>(self, proof: &'static str, evaluate: impl FnOnce() -> T) -> T {
+            let old = self.assumption.replace(Some(proof));
+            let result = evaluate();
+            self.assumption.set(old);
+            result
+        }
+    }
+
+    for (limit, remaining) in [(0, Some(0)), (4, Some(0)), (4, Some(1)), (4, Some(4)), (0, None), (4, None)] {
+        let report = Report { rows: RefCell::new(Vec::new()), assumption: Default::default() };
+        record_slot_domain(limit, remaining, &report);
+        let rows = report.rows.into_inner();
+        let passed = Some("vkCreateBufferView_succeeded");
+        let max = u64::from(remaining.unwrap_or(limit));
+        assert_eq!(rows[0], (2, Outcome::RuntimeCall("vkCreateBufferView"), None, None));
+        assert_eq!(rows[1], (1, Outcome::UnsignedWindow { lo: 1, hi: max, max }, remaining.map(u64::from), passed));
+        if let Some(remaining) = remaining {
+            assert_eq!(rows[2..], [(0, Outcome::Exact(remaining != 0), Some(remaining.into()), passed)]);
+        } else {
+            assert_eq!(rows.len(), 2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1151,6 +1223,12 @@ pub(super) fn witness_texel_registration(watch: impl super::issue::allwhy::what_
         assert_eq!(table.slots[binding as usize].alloc(1), Some(expected));
     }
     observe(table, alignment);
+    // At zero slots the Vulkan refusal wins and the allocator is never run.
+    with_failures(&[Call::BufferView(format)], || {
+        assert_eq!(table.texel(backing.0, alignment, 16, format, binding), Err(WRITE_FAILED));
+    });
+    assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 0));
+    // Once Vulkan succeeds, the same empty array is the deciding refusal.
     assert_eq!(table.texel(backing.0, alignment, 16, format, binding), Err(ARRAY_FULL));
     assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 1));
     assert_eq!(table.texels.len(), 1);
@@ -1670,20 +1748,10 @@ impl Table {
         let create = || unsafe { c.device.create_buffer_view(&info, None).map_err(vk_lost("vkCreateBufferView")) };
         #[cfg(test)]
         let create = || crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::BufferView(format)).map_or_else(create, Err);
-        let view = create();
-        #[cfg(test)]
-        descriptor_branch!(RegisterAllocation, view.is_ok());
-        let view = view.map_err(|_| WRITE_FAILED)?;
-        let slot = self.slots[binding as usize].alloc(frame);
-        #[cfg(test)]
-        descriptor_branch!(RegisterAllocation, slot.is_some());
-        let index = match slot {
-            Some(i) => i,
-            None => {
-                unsafe { c.device.destroy_buffer_view(view, None) };
-                return Err(ARRAY_FULL);
-            }
-        };
+        let (view, index) = finish_texel_registration(
+            create(), || self.slots[binding as usize].alloc(frame),
+            |view| unsafe { c.device.destroy_buffer_view(view, None) },
+        )?;
         let s = Slot { binding, index };
         let ty = if array_kind(binding) == Some(ArrayKind::Sampled) { vk::DescriptorType::UNIFORM_TEXEL_BUFFER } else { vk::DescriptorType::STORAGE_TEXEL_BUFFER };
         let views = [view];

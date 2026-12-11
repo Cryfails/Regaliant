@@ -1106,27 +1106,6 @@ pub(super) fn is_srgb_format(format: vk::Format) -> bool {
     format_table::color(format).is_some_and(|c| c.kind == rdna::format::Num::Srgb)
 }
 
-/// The format of the view a force-degamma sampler (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows")
-/// reads an image of T# format `format` through, when the image was made viewable as `pair` (`Entry::srgb_pair`): an sRGB format is its
-/// own view (forcing sRGB on what is sRGB is no change); a UNORM format with an sRGB twin reads through the twin, which the image must have
-/// been made with (`image_format_list` and a format list of exactly the two); every other format has no twin: refused by name. Pure.
-pub(super) fn degamma_view_format(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> Result<vk::Format, &'static str> {
-    if is_srgb_format(format) {
-        return Ok(format);
-    }
-    let twin = srgb_twin(format).ok_or(name::TEXTURE_DEGAMMA_NO_PAIR)?;
-    // The view format must be one the image was declared with: its own format or the twin of it.
-    if twin == image_format || pair == Some(twin) { Ok(twin) } else { Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT) }
-}
-
-/// Whether an image of Vulkan format `image_format` (declared viewable as `pair`) must be made again, viewable as the twin, before a
-/// force-degamma sampler reads a T# of `format` through the sRGB view (`degamma_view_format` would refuse it): the T# format has a twin
-/// that is neither the image's own format nor what it was declared with. An sRGB T# format, a format without a twin and an image already
-/// declared with its twin need nothing. Pure.
-pub(super) fn needs_srgb_pair(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> bool {
-    !is_srgb_format(format) && srgb_twin(format).is_some_and(|twin| twin != image_format && pair != Some(twin))
-}
-
 /// The sRGB twin an image of `format` is declared viewable as when it is made (`MUTABLE_FORMAT` and a format list of exactly the format and
 /// its twin): the twin of `format` when the device offers image format lists (`vk::image_format_list`, Vulkan 1.2 core) and an image of the
 /// shape can be made so (`supported`); None otherwise (a device without lists keeps every image as it was: a force-degamma use of it is
@@ -1412,7 +1391,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(why);
         }
         let t = &s.t;
-        // A force-degamma S# reads the image through the sRGB twin of its format (`degamma_view_format`): one view for every use of the image
+        // A force-degamma S# reads the image through the sRGB twin of its format (`srgbpair::held_view_format`): one view for every use of the image
         // (a use that is not such a sample, or a store, is `texture_force_degamma_mixed_uses`), a format with a twin, and never a depth plane.
         if uses.degamma {
             if !degamma_uses_allowed(uses, write) {
@@ -1476,7 +1455,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         });
         self.touch(io, t.base, same, s.dcc);
         let depth_read = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
-        // (A depth plane, a compare twin or a depth image has no sRGB twin: `degamma_view_format`.)
+        // (A depth plane, a compare twin or a depth image has no sRGB twin: `srgbpair::held_view_format`.)
         if uses.degamma && (depth_read || twin.is_some()) {
             return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
         }
@@ -1612,12 +1591,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let aspect = self.active.surfaces[&t.base].aspect;
         // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
         let view_format = if uses.degamma {
-            // An image made plain is made again viewable as the twin, once, the first time a force-degamma sampler reads it (`srgb_remake`).
-            if self.active.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
-                self.srgb_remake(io, t.base)?;
-            }
-            let e = &self.active.surfaces[&t.base];
-            degamma_view_format(s.format, e.format, e.srgb_pair)?
+            self.degamma_held_view(io, t.base, s.format)?
         } else {
             s.format
         };

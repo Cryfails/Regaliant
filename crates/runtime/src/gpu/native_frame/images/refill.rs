@@ -763,6 +763,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refill_run(io, base, plan)
     }
 
+    #[inline(always)]
+    fn refill_view_for_draw<const MARK: bool>(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32),
+        shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>, part: u8,
+    ) -> Result<(), &'static str> {
+        if !MARK {
+            return self.refill_view_for_use(io, base, levels, layers, false);
+        }
+        if self.refills.refill.is_idle() || !self.refill_current(base) {
+            return Ok(());
+        }
+        let caps = self.transfer_caps();
+        let Some(plan) = self.refill_plan_gate::<MARK>(io.arena, base, levels, layers, caps, &super::gpudetile::available, shadow, part)? else {
+            return Ok(());
+        };
+        self.refill_run(io, base, plan)
+    }
+
     /// What the use of the view owes (pure: nothing is recorded, nothing is changed). None: no cell of the view is marked. `detile_ok`:
     /// whether the device kernel can run (asked only when a cell needs it).
     pub(super) fn refill_plan(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool) -> Result<Option<Plan>, &'static str> {
@@ -774,7 +791,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
         detile_ok: &dyn Fn() -> bool, write: bool,
     ) -> Result<Option<Plan>, &'static str> {
-        let plan = self.refill_plan_with::<false, true>(arena, base, levels, layers, caps, detile_ok, None, write);
+        let plan = self.refill_plan_with::<false, true, SealOff>(&mut Evaluation::off(), arena, base, levels, layers, caps, detile_ok, None, write);
         if !D::WHAT_IF {
             return plan;
         }
@@ -792,8 +809,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn refill_plan_gate<const MARK: bool>(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
         detile_ok: &dyn Fn() -> bool, shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>, part: u8)
         -> Result<Option<Plan>, &'static str> {
-        let result = self.refill_plan_with::<false, false>(arena, base, levels, layers, caps, detile_ok, None, false);
-        super::target_spec::target_gate::<MARK, _>(shadow, REFILL_PREFLIGHT, part, result, Some(base))
+        use rdna::seal::{Evaluation, Provenance, RowKey};
+        if MARK && let Some(visit) = shadow {
+            let row = RowKey { family: "wifdraw", owner: "images/refill.rs::observe_refill_view_with",
+                check: "draw.target.refill_plan", part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
+            let generation = self.active.surfaces.get(&base).map_or(0, |entry| entry.image.as_raw());
+            let result = if let Some(mut evaluation) = visit.resource_evaluation(row, "assume_target_refill",
+                super::target_spec::target_slot(part), Provenance::Premise {
+                    missing: "the requested target reaches refill",
+                    preserved: "held image incarnation, requested subresources, refill ledger and arena versions",
+                }, generation, u64::from(caps.depth_range_unrestricted), "draw_target_refill") {
+                self.admit_refill_plan(&mut evaluation, arena, base, levels, layers, caps, detile_ok)
+            } else {
+                self.admit_refill_plan(&mut Evaluation::off(), arena, base, levels, layers, caps, detile_ok)
+            };
+            visit.named(REFILL_PREFLIGHT, part, super::super::issue::allwhy::what_if::Outcome::Exact(result.is_ok()),
+                Some(base), result.as_ref().err().copied().unwrap_or("-"));
+            return result;
+        }
+        self.admit_refill_plan(&mut Evaluation::off(), arena, base, levels, layers, caps, detile_ok)
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn admit_refill_plan<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool,
+    ) -> Result<Option<Plan>, &'static str> {
+        let plan = self.refill_plan_with::<false, true, P>(evaluation, arena, base, levels, layers, caps, detile_ok, None, false);
+        rdna::consume_decision!(P, evaluation, "draw.target.refill_plan.admission", plan)
     }
 
     pub(super) fn observe_refill_view(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence) {
@@ -818,7 +860,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return;
         }
-        let result = self.refill_plan_with::<true, false>(arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence), write);
+        let result = self.refill_plan_with::<true, false, SealOff>(&mut Evaluation::off(), arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence), write);
         if let Some((visit, part)) = shadow {
             let _ = self.refill_plan_gate::<true>(arena, base, levels, layers, self.transfer_caps(), &super::gpudetile::available, Some(visit), part);
         }
@@ -852,26 +894,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    fn refill_plan_with<const OBSERVE: bool, const SEAL: bool>(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
+    fn refill_plan_with<const OBSERVE: bool, const SEAL: bool, P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
         detile_ok: &dyn Fn() -> bool, mut evidence: Option<&mut Evidence>, write: bool) -> Result<Option<Plan>, &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let record = |part, outcome, value, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(w::REFILL_CELL, part, outcome, Some(value), reason));
         let Some((rec, e)) = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_LEDGER_ROW, CELL_LEDGER_ROW.prerequisite,
             |evaluation| take_ledger(evaluation, self.refills.refill.stale.get(&base), self.active.surfaces.get(&base)),
             || take_ledger(&mut Evaluation::<SealOff>::off(), self.refills.refill.stale.get(&base), self.active.surfaces.get(&base))) else {
-            return Ok(None);
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.no_record", Ok(None));
         };
         let Some(mut want) = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_INTERSECT_ROW, CELL_INTERSECT_ROW.prerequisite,
             |evaluation| take_intersect(evaluation, rec, e, levels, layers),
             || take_intersect(&mut Evaluation::<SealOff>::off(), rec, e, levels, layers)) else {
-            return Ok(None);
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.no_requested_cell", Ok(None));
         };
         // Vulkan vkCmdCopyBufferToImage requires a one-sample image.
         let sample_row = if SEAL && D::WHAT_IF && write { REFILL_SAMPLE_ROW } else { CELL_SAMPLE_ROW };
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, sample_row, sample_row.prerequisite,
             |evaluation| take_copy_samples(evaluation, e.samples),
             || take_copy_samples(&mut Evaluation::<SealOff>::off(), e.samples)) {
-            return Err(name::IMAGE_MSAA_COPY);
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.multisample", Err(name::IMAGE_MSAA_COPY));
         }
         // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
         if !self.refills.refill.skip.is_empty() {
@@ -882,7 +924,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_OWED_ROW, CELL_OWED_ROW.prerequisite,
             |evaluation| take_after_overwrite(evaluation, &want),
             || take_after_overwrite(&mut Evaluation::<SealOff>::off(), &want)) {
-                return Ok(None);
+                return rdna::decide!(P, evaluation, "draw.target.refill_plan.overwritten", Ok(None));
             }
         }
         if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
@@ -890,7 +932,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             |evaluation| take_depth_plane(evaluation, e, levels, layers),
             || take_depth_plane(&mut Evaluation::<SealOff>::off(), e, levels, layers));
             if let Err(name) = proof {
-                if !OBSERVE { return Err(name); }
+                if !OBSERVE { return rdna::decide!(P, evaluation, "draw.target.refill_plan.depth_layout", Err(name)); }
                 evidence.as_deref_mut().expect("run-all evidence").failure(name);
             }
         }
@@ -902,30 +944,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, CELL_COMPRESSION_ROW.prerequisite,
             |evaluation| take_guest_compression(evaluation, e),
             || take_guest_compression(&mut Evaluation::<SealOff>::off(), e)) {
-            if !OBSERVE { return Err(name::IMAGE_GUEST_BYTES_COMPRESSED); }
+            if !OBSERVE { return rdna::decide!(P, evaluation, "draw.target.refill_plan.compressed", Err(name::IMAGE_GUEST_BYTES_COMPRESSED)); }
             evidence.as_deref_mut().expect("run-all evidence").failure(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let Some((layout, lo, slice)) = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_LAYOUT_ROW, CELL_LAYOUT_ROW.prerequisite,
             |evaluation| take_layout(evaluation, e),
             || take_layout(&mut Evaluation::<SealOff>::off(), e)) else {
-            return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.layout_missing", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         };
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_STRIDE_ROW, CELL_STRIDE_ROW.prerequisite,
             |evaluation| take_stride(evaluation, slice, layout, e.volume, &want),
             || take_stride(&mut Evaluation::<SealOff>::off(), slice, layout, e.volume, &want)) {
-            return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.slice_invalid", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         }
         let depth_check = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_DEPTH_FORMAT_ROW, CELL_DEPTH_FORMAT_ROW.prerequisite,
             |evaluation| take_depth_format(evaluation, e.format, layout.elem_log2, caps),
             || take_depth_format(&mut Evaluation::<SealOff>::off(), e.format, layout.elem_log2, caps));
         if let Some(n) = depth_check {
-            if !OBSERVE { return Err(n); }
+            if !OBSERVE { return rdna::decide!(P, evaluation, "draw.target.refill_plan.depth_range", Err(n)); }
             evidence.as_deref_mut().expect("run-all evidence").failure(n);
         }
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_COLOR_FORMAT_ROW, CELL_COLOR_FORMAT_ROW.prerequisite,
             |evaluation| take_color_format(evaluation, e.format, layout.elem_log2),
             || take_color_format(&mut Evaluation::<SealOff>::off(), e.format, layout.elem_log2)) {
-            if !OBSERVE { return Err(name::IMAGE_GUEST_FORMAT); }
+            if !OBSERVE { return rdna::decide!(P, evaluation, "draw.target.refill_plan.format", Err(name::IMAGE_GUEST_FORMAT)); }
             evidence.as_deref_mut().expect("run-all evidence").failure(name::IMAGE_GUEST_FORMAT);
         }
         let mut plan = Plan::default();
@@ -938,7 +980,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             |evaluation| take_reach(evaluation, e, level, layer, layer_base, slice),
             || take_reach(&mut Evaluation::<SealOff>::off(), e, level, layer, layer_base, slice)) else {
                 if !OBSERVE {
-                    return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+                    return rdna::decide!(P, evaluation, "draw.target.refill_plan.cell_span", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
                 }
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
                 evidence.failure(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
@@ -974,7 +1016,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_DETILE_ROW, CELL_DETILE_ROW.prerequisite,
             |evaluation| take_detile_offer(evaluation, detile_ok),
             || take_detile_offer(&mut Evaluation::<SealOff>::off(), detile_ok)) {
-                    return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+                    return rdna::decide!(P, evaluation, "draw.target.refill_plan.detile_unoffered", Err(name::IMAGE_GPU_DETILE_UNAVAILABLE));
                 }
             }
             plan.cells.push(Cell { level, layer, window, route });
@@ -990,7 +1032,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 v.native_check(wf::REFILL_SYNC, 0, Predicate::SyncRefusal { refusal, proof: "held_image_and_arena_writer_versions" }, Some(r.base), refusal);
             });
             if let Some(n) = refusal {
-                return Err(n);
+                return rdna::decide!(P, evaluation, "draw.target.refill_plan.sync_refused", Err(n));
             }
             let owed = self.guest_sync_owed_of(arena, r);
             self.contents.ledger.diagnostics.what_if(|v| {
@@ -1000,7 +1042,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 plan.sync.push(r);
             }
         }
-        Ok(Some(plan))
+        rdna::decide!(P, evaluation, "draw.target.refill_plan.planned", Ok(Some(plan)))
     }
 
     /// Records a plan: the owed syncs, the detile dispatches of the cells the device holds (one list, one barrier pair), the CPU detile
@@ -1217,10 +1259,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
     /// cells served first (`refill_view`).
     pub(super) fn refill_for_target(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
+        self.refill_for_draw_target::<false>(io, base, layers, None, 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn refill_for_draw_target<const MARK: bool>(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32),
+        shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>, part: u8,
+    ) -> Result<(), &'static str> {
         if let Some(w) = self.refills.refill.watch.as_mut() {
             w.push(RefillUse::Target { base, layers });
         }
-        self.refill_view(io, base, (0, 0), layers)
+        self.refill_view_for_draw::<MARK>(io, base, (0, 0), layers, shadow, part)
     }
 
     /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would

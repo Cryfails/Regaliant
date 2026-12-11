@@ -1,13 +1,14 @@
 use super::*;
+use ash::vk::Handle as _;
 use super::predicate::ImagePredicate;
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage};
 use super::super::issue::allwhy::what_if::{Outcome, Scope, wifdraw::{self, Domain, DrawRule, REGISTERS, Visit}};
+use rdna::seal::{Evaluation, EvaluationPolicy, Provenance, RowKey};
 
 const ADDRLIB: &str = "AMD AddrLib Gfx10Lib::HwlComputeSurfaceInfo and AddrSwizzleMode; Metaclear plane extents";
 const DB_FORMAT: DrawRule = DrawRule::new("draw.depth.bind_format", name::TARGET_FORMAT, REGISTERS);
 const CB_FORMAT: DrawRule = DrawRule::new("draw.color.bind_format", name::TARGET_FORMAT, REGISTERS);
 const CLEAR_SOURCE: &str = "AMD AddrLib DCC/HTILE and ordered pending clear claims";
-const CROSS_OVERLAP: DrawRule = DrawRule::new("draw.clear.color_depth_claims_disjoint", COLOR_CLEAR_CHANGED, CLEAR_SOURCE);
 const DEPTH_CLAIM: DrawRule = DrawRule::new("draw.clear.depth_claim", "msaa_depth_clear_changed_before_recording", CLEAR_SOURCE);
 const BOUND: DrawRule = DrawRule::new("draw.target.bound", name::TARGET_UNBOUND, REGISTERS);
 const TARGET_VK: &str = "Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger";
@@ -19,6 +20,11 @@ const REFILL: DrawRule = DrawRule::new("draw.target.refill_result", "-", TARGET_
 const CREATE: DrawRule = DrawRule::new("draw.target.create_attempt", "-", "VkImageCreateInfo, device offer and native target creation");
 pub(super) const IMPORT: DrawRule = DrawRule::new("draw.target.import_planes", "-", TARGET_VK);
 const VIEW: DrawRule = DrawRule::new("draw.target.view_creation", "-", TARGET_VK);
+const FILL_PLACEMENT: DrawRule = DrawRule::new("draw.target.color_clear_fill_placement", "-", TARGET_VK);
+
+pub(super) fn target_slot(part: u8) -> &'static str {
+    colorproof::PAIR_SLOTS.get(part as usize).copied().unwrap_or("depth")
+}
 
 // Used at a shared target gate that consumes the result. Keeping the caller
 // location distinguishes different decisions with identical Result types.
@@ -37,7 +43,7 @@ pub(super) fn target_gate<const MARK: bool, T>(shadow: Option<&mut Visit<'_>>, r
 pub(in crate::gpu::native_frame::images) mod depthproof;
 pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
 #[path = "colorproof.rs"]
-mod colorproof;
+pub(in crate::gpu::native_frame::images) mod colorproof;
 
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
@@ -116,10 +122,10 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib2: u32, attri
     let (first, last) = color_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: CB_COLORn_VIEW.MIP_LEVEL (29:26), CB_COLORn_ATTRIB2.MAX_MIP (31:28)
     // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24).
-    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
-    let max_mip = checks.require(attrib2 >> 28 == 0, name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
-    let resource = checks.require(color_resource_supported((attrib3 >> 24) & 3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
-    let slices = checks.require(last >= first, name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
+    let mip = checks.require_field(TargetField::ColorMip(view), name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
+    let max_mip = checks.require_field(TargetField::ColorMaxMip(attrib2), name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
+    let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
     Ok((mip && max_mip && resource && slices).then_some((first, last)))
 }
 
@@ -140,10 +146,55 @@ pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> 
 fn depth_target_view_checked<const OBSERVE: bool>(view: u32, zinfo: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
     let (first, last) = depth_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16).
-    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
-    let max_mip = checks.require(zinfo & 0xF_0000 == 0, name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
-    let slices = checks.require(last >= first, name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
+    let mip = checks.require_field(TargetField::DepthMip(view), name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
+    let max_mip = checks.require_field(TargetField::DepthMaxMip(zinfo), name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
+    let slices = checks.require_field(TargetField::DepthOrder(first, last), name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
     Ok((mip && max_mip && slices).then_some((first, last)))
+}
+
+#[derive(Clone, Copy)]
+enum TargetField {
+    ColorEndian(u32),
+    ColorMip(u32),
+    ColorMaxMip(u32),
+    ColorResource(u32),
+    ColorOrder(u32, u32),
+    DepthMip(u32),
+    DepthMaxMip(u32),
+    DepthOrder(u32, u32),
+    SampleMatch(u32, u32),
+    SampleMetadata(u32, u32),
+}
+
+#[inline(always)]
+fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
+) -> bool {
+    let supported = match field {
+        TargetField::ColorEndian(value) => value & 3 == 0,
+        TargetField::ColorMip(value) => value & 0x3c00_0000 == 0,
+        TargetField::ColorMaxMip(value) => value >> 28 == 0,
+        TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
+        TargetField::ColorOrder(first, last) => last >= first,
+        TargetField::DepthMip(value) => value & 0x3c00_0000 == 0,
+        TargetField::DepthMaxMip(value) => value & 0xf_0000 == 0,
+        TargetField::DepthOrder(first, last) => last >= first,
+        TargetField::SampleMatch(samples, fragments) => samples == fragments,
+        TargetField::SampleMetadata(fragments, flags) => color_sample_metadata_supported(fragments, flags),
+    };
+    if supported {
+        rdna::decide!(P, evaluation, "draw.target.field.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.field.refuse", false)
+    }
+}
+
+#[inline(always)]
+fn admit_target_field<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
+) -> bool {
+    let supported = target_field_predicate(evaluation, field);
+    rdna::consume_decision!(P, evaluation, "draw.target.field.admission", supported)
 }
 
 #[derive(Default)]
@@ -161,6 +212,12 @@ impl<'a> TargetChecks<'a, true> {
 }
 
 impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
+    #[inline(always)]
+    fn require_field(&mut self, operand: TargetField, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
+        let passed = admit_target_field(&mut rdna::seal::Evaluation::off(), operand);
+        self.require(passed, name, field)
+    }
+
     #[track_caller]
     #[inline(always)]
     fn require(&mut self, passed: bool, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
@@ -194,15 +251,10 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
             let mut visit = Visit { at: *at, scope };
             let rule = DrawRule::new(id, name, REGISTERS);
             let part = self.slot.unwrap_or(8) as u8;
-            let known_operands = field != "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments"
-                || (target_word(regs, 0x28c74 + 0x3c * u32::from(part)).is_some() && target_word(regs, color_info_addr(u32::from(part))).is_some());
-            if concrete && known_operands && outcome == Outcome::Exact(passed) {
-                ImagePredicate::legacy_branch::<OBSERVE>(id, passed, "requirement_met", "requirement_refused", |marker| {
-                    visit.image_predicate(rule, part, operand, name, marker);
-                });
-            } else {
-                visit.check(rule, part, outcome, operand);
+            if concrete {
+                target_field_partition(regs, self.slot, rule, field, &mut visit);
             }
+            visit.check(rule, part, outcome, operand);
         }
     }
 
@@ -223,6 +275,87 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
             evidence.unevaluated(format!("{target}:{check}:{prerequisite}"));
         }
     }
+}
+
+fn target_field_partition(
+    regs: &Regs, slot: Option<u32>, rule: DrawRule, field: &'static str, visit: &mut Visit<'_>,
+) {
+    let n = slot.unwrap_or(0);
+    let view = 0x28c6c + 0x3c * n;
+    let a2 = 0x28ec0 + 4 * n;
+    let a3 = 0x28ee0 + 4 * n;
+    let attr = 0x28c74 + 0x3c * n;
+    let info = color_info_addr(n);
+    let mut check = |value, class, pass| {
+        if let Some(mut evaluation) = visit.target_field_evaluation(rule, slot, field, class) {
+            if admit_target_field(&mut evaluation, value) != pass {
+                return false;
+            }
+        }
+        true
+    };
+    // The masks, ordered endpoints and joint sample fields are documented in
+    // target_requirement. These representatives change only the absent input.
+    let agrees = match field {
+        "CB_COLOR_INFO.ENDIAN" if !regs.proven_addr(info) => [(0x0, "accepted", true), (0x1, "refused", false), (0x2, "refused", false), (0x3, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorEndian(word), class, pass)),
+        "CB_COLOR_VIEW.MIP_LEVEL" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMip(word), class, pass)),
+        "CB_COLOR_ATTRIB2.MAX_MIP" if !regs.proven_addr(a2) => [(0x0, "accepted", true), (0x10000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMaxMip(word), class, pass)),
+        "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "refused", false), (0x3000000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
+        "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMip(word), class, pass)),
+        "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => [(0x0, "accepted", true), (0x10000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMaxMip(word), class, pass)),
+        "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthOrder(word, 0), class, pass)),
+        "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" if !regs.proven_addr(attr) => [(0x0, "accepted", true), (0x1f000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::SampleMatch((word >> 12) & 7, (word >> 15) & 3), class, pass)),
+        "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments" => {
+            let fragments = target_word(regs, attr).map(|word| (word >> 15) & 3);
+            let flags = target_word(regs, info).map(|word| (word >> 13) & 3);
+            if fragments.is_some() && flags.is_some() {
+                true
+            } else {
+                (0..4).filter(|value| fragments.is_none_or(|known| *value == known)).all(|fragments| {
+                    (0..4).filter(|value| flags.is_none_or(|known| *value == known)).all(|flags| {
+                        let pass = fragments == 0 || flags == 0;
+                        let class = if pass { "accepted" } else { "refused" };
+                        check(TargetField::SampleMetadata(fragments, flags), class, pass)
+                    })
+                })
+            }
+        }
+        _ => true,
+    };
+    if !agrees {
+        visit.check(rule, slot.unwrap_or(8) as u8, Outcome::Unresolved("target_field_partition_disagrees_with_native_predicate"), None);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::WitnessBatch {
+    let mut scope = Scope::seal_fixture();
+    let at = super::compute::At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    let mut visit = Visit { at, scope: &mut scope };
+    let regs = Regs::unwritten();
+    for (rule, field, depth) in [
+        ("draw.color.endian", "CB_COLOR_INFO.ENDIAN", false),
+        ("draw.color.view_mip", "CB_COLOR_VIEW.MIP_LEVEL", false),
+        ("draw.color.max_mip", "CB_COLOR_ATTRIB2.MAX_MIP", false),
+        ("draw.color.resource_type", "CB_COLOR_ATTRIB3.RESOURCE_TYPE", false),
+        ("draw.color.slice_order", "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START", false),
+        ("draw.depth.view_mip", "DB_DEPTH_VIEW.MIPID", true),
+        ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
+        ("draw.depth.slice_order", "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START", true),
+        ("draw.color.sample_fragment_match", "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS", false),
+        ("draw.color.multisample_metadata", "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments", false),
+    ] {
+        let rule = DrawRule::new(rule, "-", REGISTERS);
+        if depth {
+            target_field_partition(&regs, None, rule, field, &mut visit);
+        } else {
+            for slot in 0..8 {
+                target_field_partition(&regs, Some(slot), rule, field, &mut visit);
+            }
+        }
+    }
+    scope.take_sealed()
 }
 
 fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
@@ -386,12 +519,7 @@ fn mapped_color_format(format: u32, number: u32, swap: u32) -> Result<vk::Format
 #[inline]
 fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32,
     visit: Option<&mut Visit<'_>>, part: u8, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    // CB_COLORn_INFO.FORMAT, NUMBER_TYPE and COMP_SWAP in AMD's gfx103 register database.
-    let result = if number == 6 && matches!(format, 1 | 3) {
-        Err(name::TARGET_FORMAT)
-    } else {
-        format_table::color_target(format, number, swap).map_err(|_| name::TARGET_FORMAT)
-    };
+    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap);
     target_gate::<MARK, _>(visit, CB_FORMAT, part, result, raw)
 }
 
@@ -402,11 +530,71 @@ fn mapped_depth_format(format: u32, stencil: bool) -> Result<vk::Format, &'stati
 #[inline]
 fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
     visit: Option<&mut Visit<'_>>, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    let result = match format_table::depth_target(format, stencil) {
-        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => Ok(f),
-        _ => Err(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT }),
-    };
+    let result = admit_depth_target_format(&mut rdna::seal::Evaluation::off(), format, stencil);
     target_gate::<MARK, _>(visit, DB_FORMAT, 8, result, raw)
+}
+
+// CB_COLORn_INFO.FORMAT, NUMBER_TYPE and COMP_SWAP are the joint
+// operands in gfx103.json. The platform table is the sole Vulkan map.
+#[inline]
+fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+) -> Result<vk::Format, &'static str> {
+    if number == 6 && matches!(format, 1 | 3) {
+        return rdna::decide!(P, evaluation, "draw.color.bind_format.unsupported_number", Err(name::TARGET_FORMAT));
+    }
+    match format_table::color_target(format, number, swap) {
+        Ok(mapped) => rdna::decide!(P, evaluation, "draw.color.bind_format.mapped", Ok(mapped)),
+        Err(_) => rdna::decide!(P, evaluation, "draw.color.bind_format.unmapped", Err(name::TARGET_FORMAT)),
+    }
+}
+
+#[inline]
+fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+) -> Result<vk::Format, &'static str> {
+    let result = color_target_format_predicate(evaluation, format, number, swap);
+    rdna::consume_decision!(P, evaluation, "draw.color.bind_format.consume", result)
+}
+
+#[inline]
+fn depth_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> Result<vk::Format, &'static str> {
+    match format_table::depth_target(format, stencil) {
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
+            rdna::decide!(P, evaluation, "draw.depth.bind_format.mapped", Ok(f))
+        }
+        _ if stencil => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_combined", Err(name::TARGET_ZS_FORMAT)),
+        _ => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_depth", Err(name::TARGET_FORMAT)),
+    }
+}
+
+#[inline]
+fn admit_depth_target_format<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> Result<vk::Format, &'static str> {
+    let result = depth_target_format_predicate(evaluation, format, stencil);
+    rdna::consume_decision!(P, evaluation, "draw.depth.bind_format.consume", result)
+}
+
+#[inline]
+fn target_bound_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> bool {
+    if format != 0 || stencil {
+        rdna::decide!(P, evaluation, "draw.target.bound.present", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.bound.absent", false)
+    }
+}
+
+#[inline]
+fn admit_target_bound<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> bool {
+    let bound = target_bound_predicate(evaluation, format, stencil);
+    rdna::consume_decision!(P, evaluation, "draw.target.bound.consume", bound)
 }
 
 fn color_sample_fields(attrib: u32) -> (u32, u32) {
@@ -419,7 +607,8 @@ fn color_bound(info: u32) -> bool {
 
 #[inline(always)]
 fn color_bound_with<const MARK: bool>(info: u32, part: u8, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), (info >> 2) & 31 != 0, "bound", "unbound", |marker| {
+    let bound = admit_target_bound(&mut rdna::seal::Evaluation::off(), (info >> 2) & 31, false);
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), bound, "bound", "unbound", |marker| {
         if let Some(visit) = visit { visit.image_predicate(BOUND, part, Some(u64::from(info)), BOUND.reason(), marker); }
     })
 }
@@ -430,7 +619,8 @@ fn depth_bound(format: u32, stencil: bool) -> bool {
 
 #[inline(always)]
 fn depth_bound_with<const MARK: bool>(format: u32, stencil: bool, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), format != 0 || stencil, "bound", "unbound", |marker| {
+    let bound = admit_target_bound(&mut rdna::seal::Evaluation::off(), format, stencil);
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), bound, "bound", "unbound", |marker| {
         let raw = format | (u32::from(stencil) << 2);
         if let Some(visit) = visit { visit.image_predicate(BOUND, 8, Some(u64::from(raw)), BOUND.reason(), marker); }
     })
@@ -452,7 +642,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
     // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
-    checks.require(info & 3 == 0, name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
+    checks.require_field(TargetField::ColorEndian(info), name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
     let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3))?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
@@ -464,9 +654,8 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
     // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
     let (log_samples, log_frags) = color_sample_fields(r(0x14));
-    let plain_msaa = checks.require(log_samples == log_frags, name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
-    checks.require(color_sample_metadata_supported(log_frags, (info >> 13) & 3),
-        name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
+    let plain_msaa = checks.require_field(TargetField::SampleMatch(log_samples, log_frags), name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
+    checks.require_field(TargetField::SampleMetadata(log_frags, (info >> 13) & 3), name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
     let sw_mode = (a3 >> 14) & 0x1F;
     let compressed = info & (1 << 28) != 0;
     if OBSERVE {
@@ -686,7 +875,16 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
         let info = word(color_info_addr(slot));
         let bound = info.map(|info| color_bound_with::<true>(info, slot as u8, Some(visit)));
         if info.is_none() {
-            visit.check(BOUND, slot as u8, wifdraw::field(None, 32, |format| color_bound(format << 2)), None);
+            let mut outcomes = 0;
+            for (format, class) in [(0, "unbound"), (1, "bound")] {
+                let taken = if let Some(mut evaluation) = visit.target_format_evaluation(BOUND, slot as u8, class) {
+                    admit_target_bound(&mut evaluation, format, false)
+                } else {
+                    color_bound(format << 2)
+                };
+                if taken { outcomes = 0xffff_fffe; }
+            }
+            visit.check(BOUND, slot as u8, Outcome::Finite { encodings: 32, pass_bits: outcomes }, None);
         }
         let inspect = |visit: &mut Visit<'_>| {
             if let Some(info) = info {
@@ -701,9 +899,27 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             } else {
                 // One row per FORMAT encoding under FORMAT!=0. The 32 bits in each row classify
                 // NUMBER_TYPE | COMP_SWAP << 3, including every unmapped combination.
+                // Every operand is unknown together because all three fields
+                // belong to CB_COLORn_INFO. Walk the complete domain for the
+                // report. Seal just one representative at each available arm.
+                let mut representatives = [None; 3];
                 for format in 1..32 {
-                    let outcome = wifdraw::field(None, 32, |number_and_swap| mapped_color_format(format, number_and_swap & 7, number_and_swap >> 3).is_ok());
-                    visit.check(CB_FORMAT, (slot * 32 + format) as u8, outcome, None);
+                    let mut pass_bits = 0;
+                    for word in 0..32 {
+                        let (number, swap) = (word & 7, word >> 3);
+                        let mapped = mapped_color_format(format, number, swap).is_ok();
+                        let class = if mapped { 0 } else if number == 6 && matches!(format, 1 | 3) { 1 } else { 2 };
+                        representatives[class].get_or_insert((format, number, swap));
+                        pass_bits |= u64::from(mapped) << word;
+                    }
+                    visit.check(CB_FORMAT, (slot * 32 + format) as u8, Outcome::Finite {
+                        encodings: 32, pass_bits,
+                    }, None);
+                }
+                for (format, number, swap) in representatives.into_iter().flatten() {
+                    if let Some(mut evaluation) = visit.target_format_evaluation(CB_FORMAT, slot as u8, "active_format") {
+                        let _ = admit_color_target_format(&mut evaluation, format, number, swap);
+                    }
                 }
                 let mut checks = TargetChecks::what_if(regs, Some(slot), visit);
                 let r = |addr| ctx_reg(regs, addr);
@@ -738,6 +954,15 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
         if let (Some(zfmt), Some(stencil)) = (zfmt, stencil) {
             depth_bound_with::<true>(zfmt, stencil, Some(visit));
         } else {
+            for bits in 0..8 {
+                let (format, has_stencil) = (bits & 3, bits & 4 != 0);
+                if zfmt.is_some_and(|known| known != format) || stencil.is_some_and(|known| known != has_stencil) {
+                    continue;
+                }
+                if let Some(mut evaluation) = visit.target_format_evaluation(BOUND, 8, "depth_selector") {
+                    admit_target_bound(&mut evaluation, format, has_stencil);
+                }
+            }
             visit.check(BOUND, 8, bound_outcome, raw.map(u64::from));
         }
         let inspect = |visit: &mut Visit<'_>| {
@@ -753,6 +978,13 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                         let evaluate = |visit: &mut Visit<'_>| {
                             let source = if s { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT };
                             if !s && zfmt == Some(0) { return; }
+                            for z in u32::from(!s)..4 {
+                                if zfmt.is_some_and(|known| known != z) { continue; }
+                                let class = if s { "depth_stencil" } else { "depth_only" };
+                                if let Some(mut evaluation) = visit.target_format_evaluation(DB_FORMAT, 8, class) {
+                                    let _ = admit_depth_target_format(&mut evaluation, z, s);
+                                }
+                            }
                             let value = zfmt.map_or_else(|| wifdraw::field_subset(if s { 0xf } else { 0xe }, |z| mapped_depth_format(z, s).is_ok()),
                                 |z| Outcome::Exact(mapped_depth_format(z, s).is_ok()));
                             visit.named(DB_FORMAT, u8::from(s), value, zfmt.map(u64::from), source);
@@ -779,15 +1011,20 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
 #[inline]
 fn target_description<const MARK: bool>(regs: &Regs, slot: Option<u32>, rules: &[DrawRule], shadow: Option<&mut Visit<'_>>)
     -> Result<TargetSpec, &'static str> {
-    let description = match slot {
-        Some(slot) => color_target_spec(regs, slot),
-        None => depth_target_spec(regs),
-    };
     if MARK && let Some(visit) = shadow {
         let part = slot.unwrap_or(8) as u8;
         if target_description_proved(regs, slot) {
-            for &rule in rules {
-                let _ = target_gate::<true, _>(Some(visit), rule, part, description, None);
+            if let [rule] = rules {
+                let row = target_description_row(*rule);
+                let description = if let Some(mut evaluation) = visit.evaluation(row, target_slot(part), "target_description",
+                    Provenance::Exact { facts: "proved AMD target registers and the engine's plane layout rules" },
+                    0, "draw_target") {
+                    admit_target_description(&mut evaluation, regs, slot)
+                } else {
+                    admit_target_description(&mut Evaluation::off(), regs, slot)
+                };
+                visit.named(*rule, part, Outcome::Exact(description.is_ok()), None, description.as_ref().err().copied().unwrap_or("-"));
+                return description;
             }
         } else {
             for &rule in rules {
@@ -795,7 +1032,35 @@ fn target_description<const MARK: bool>(regs: &Regs, slot: Option<u32>, rules: &
             }
         }
     }
-    description
+    admit_target_description(&mut Evaluation::off(), regs, slot)
+}
+
+fn target_description_row(rule: DrawRule) -> RowKey<'static> {
+    if rule.id() == "draw.target.bind_description" {
+        RowKey { family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind", check: rule.id(),
+            part: "slot or 8", prerequisite: "target requested at preflight" }
+    } else {
+        RowKey { family: "wifdraw", owner: "images/target_spec.rs::what_if_target_spec", check: rule.id(),
+            part: "predicate part", prerequisite: "inactive target" }
+    }
+}
+
+#[inline(always)]
+fn target_description_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs, slot: Option<u32>) -> Result<TargetSpec, &'static str> {
+    let decoded = match slot {
+        Some(slot) => color_target_spec(regs, slot),
+        None => depth_target_spec(regs),
+    };
+    match decoded {
+        Ok(target) => rdna::decide!(P, evaluation, "draw.target.description.accepted", Ok(target)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.description.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn admit_target_description<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs, slot: Option<u32>) -> Result<TargetSpec, &'static str> {
+    let target = target_description_predicate(evaluation, regs, slot);
+    rdna::consume_decision!(P, evaluation, "draw.target.description.admission", target)
 }
 
 fn target_description_proved(regs: &Regs, slot: Option<u32>) -> bool {
@@ -822,16 +1087,17 @@ fn what_if_target_extent(req: &Request, offer: Option<&crate::gpu::offer::Offer>
         return;
     };
     // VkPhysicalDeviceLimits: maxImageDimension2D is the maximum 2D image width or height.
-    let evaluate = |visit: &mut Visit<'_>, cube| {
-        create::target_extent_fits::<true>(req, offer, cube, Some((part, base, visit)));
-    };
     let can_request_cube = samples == 1 && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height);
     if can_request_cube {
         // CreateInfo selects the cube-compatible form using the format/usage report.
+        let evaluate = |visit: &mut Visit<'_>, cube| {
+            let fits = create::target_extent_fits::<false>(req, offer, cube, None);
+            visit.check(create::TARGET_EXTENT, part, Outcome::Exact(fits), Some(base));
+        };
         visit.guarded("create_info_is_cube_compatible", |visit| evaluate(visit, true));
         visit.guarded("create_info_is_plain_2d", |visit| evaluate(visit, false));
     } else {
-        evaluate(visit, false);
+        create::target_extent_fits::<true>(req, offer, false, Some((part, base, visit)));
     }
 }
 
@@ -855,40 +1121,205 @@ pub(in crate::gpu::native_frame) fn what_if_target_extent_witnesses(record: &mut
 }
 
 const HELD: DrawRule = DrawRule::new("draw.target.held_incarnation", "-", "command-time bound surface ledger");
+const HELD_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind",
+    check: "draw.target.held_incarnation", part: "slot or 8", prerequisite: "command-time attachment identity" };
+const SAVED_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_with_clear",
+    check: "draw.target.saved_compressed_color", part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
 const LAYOUT: DrawRule = DrawRule::new("draw.depth.bind_layout", "-", ADDRLIB);
 const REBIND: DrawRule = DrawRule::new("draw.depth.rebind_preflight", "-", ADDRLIB);
 const PLANES: DrawRule = DrawRule::new("draw.depth.bound_plane", "-", ADDRLIB);
 const GROW: DrawRule = DrawRule::new("draw.depth.resize_preflight", "-", ADDRLIB);
 const IMPORT_LAYOUT: DrawRule = DrawRule::new("draw.depth.import_layout_resize", "-", ADDRLIB);
 
+const STENCIL_BACKING: DrawRule = DrawRule::new("draw.target.stencil_backing", "-", ADDRLIB);
+const TARGET_BIND_OWNER: &str = "images/target_spec.rs::observe_target_bind";
+
+fn depth_target_candidate<'a>(visit: &'a mut Visit<'_>, rule: DrawRule, part: &'static str,
+    prerequisite: &'static str, scenario: &'static str, class: &'static str,
+) -> Option<Evaluation<'a, rdna::seal::On>> {
+    visit.evaluation(RowKey { family: "wifdraw", owner: TARGET_BIND_OWNER, check: rule.id(), part, prerequisite },
+        scenario, class, Provenance::Premise { missing: "the proposed depth bind reaches this validation",
+            preserved: "the decoded DB target and the current image-store layout, if held" }, 0, "depth_target_bind")
+}
+
 #[inline(always)]
-fn target_stencil_backing<const MARK: bool>(regs: &Regs, t: &TargetSpec, shadow: Option<&mut Visit<'_>>) -> Result<Option<GuestRange>, &'static str> {
-    let result = t.stencil.then(|| stencil_bytes(t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
-    target_gate::<MARK, _>(shadow, DrawRule::new("draw.target.stencil_backing", "-", ADDRLIB), 8, result, Some(t.stencil_base))
+fn target_stencil_backing<const MARK: bool>(regs: &Regs, t: &TargetSpec, shadow: Option<&mut Visit<'_>>, conditional: bool) -> Result<Option<GuestRange>, &'static str> {
+    if MARK && t.stencil && let Some(visit) = shadow {
+        let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::bind_depth_with",
+            check: "draw.target.stencil_backing", part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
+        let (scenario, provenance) = if conditional { ("assume_stencil_backing", Provenance::Premise {
+            missing: "the draw reaches binding of the active stencil plane",
+            preserved: "active stencil format, swizzle, layers and byte base from the command registers",
+        }) } else { ("stencil_backing", Provenance::Exact {
+            facts: "active stencil format, swizzle, layers and byte base from the command registers",
+        }) };
+        let result = if let Some(mut evaluation) = visit.evaluation(row, scenario, "stencil", provenance, 0, "depth_target_bind") {
+            admit_stencil_backing(&mut evaluation, regs, t)
+        } else {
+            admit_stencil_backing(&mut Evaluation::off(), regs, t)
+        };
+        visit.named(STENCIL_BACKING, 8, Outcome::Exact(result.is_ok()), Some(t.stencil_base), result.err().unwrap_or("-"));
+        return result;
+    }
+    admit_stencil_backing(&mut Evaluation::off(), regs, t)
+}
+
+#[inline(always)]
+fn stencil_backing_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs, t: &TargetSpec) -> Result<Option<GuestRange>, &'static str> {
+    if !t.stencil { return Ok(None); }
+    match stencil_bytes(t, ctx_reg(regs, 0x28044), t.stencil_base) {
+        Ok(range) => rdna::decide!(P, evaluation, "draw.target.stencil_backing.proved", Ok(Some(range))),
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.stencil_backing.unproved", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_stencil_backing<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs, t: &TargetSpec,
+) -> Result<Option<GuestRange>, &'static str> {
+    let stencil = stencil_backing_predicate(evaluation, regs, t);
+    rdna::consume_decision!(P, evaluation, "draw.target.stencil_backing.admission", stencil)
 }
 
 #[inline(always)]
 fn target_depth_layout<const MARK: bool>(t: &TargetSpec, meta: Option<&MetaBind>, stencil: Result<Option<GuestRange>, &'static str>,
     shadow: Option<&mut Visit<'_>>) -> Result<DepthLayout, &'static str> {
-    let result = stencil.and_then(|plane| DepthLayout::for_target(t, meta, plane));
-    target_gate::<MARK, _>(shadow, LAYOUT, 8, result, Some(t.base))
+    if MARK && let Some(visit) = shadow {
+        let result = if let Some(mut evaluation) = depth_target_candidate(visit, LAYOUT, "8", "DB target layout and active stencil plane",
+            "assume_depth_layout", "db_layout") {
+            admit_target_layout(&mut evaluation, t, meta, stencil)
+        } else {
+            admit_target_layout(&mut Evaluation::off(), t, meta, stencil)
+        };
+        visit.named(LAYOUT, 8, Outcome::Exact(result.is_ok()), Some(t.base), result.err().unwrap_or("-"));
+        return result;
+    }
+    admit_target_layout(&mut Evaluation::off(), t, meta, stencil)
+}
+
+#[inline(always)]
+fn target_layout_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, t: &TargetSpec,
+    meta: Option<&MetaBind>, stencil: Result<Option<GuestRange>, &'static str>,
+) -> Result<DepthLayout, &'static str> {
+    let plane = stencil?;
+    match DepthLayout::for_target(t, meta, plane) {
+        Ok(layout) => rdna::decide!(P, evaluation, "draw.depth.bind_layout.proved", Ok(layout)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.depth.bind_layout.unproved", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_target_layout<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, t: &TargetSpec,
+    meta: Option<&MetaBind>, stencil: Result<Option<GuestRange>, &'static str>,
+) -> Result<DepthLayout, &'static str> {
+    let layout = target_layout_predicate(evaluation, t, meta, stencil);
+    rdna::consume_decision!(P, evaluation, "draw.depth.bind_layout.admission", layout)
 }
 
 #[inline(always)]
 fn target_rebind_layout<const MARK: bool>(e: &Entry, layout: DepthLayout, base: u64, shadow: Option<&mut Visit<'_>>, diag: &impl ImageDiagnostics) -> Result<(), &'static str> {
-    let result = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED).and_then(|held| held.check_rebind_with(layout, diag));
-    target_gate::<MARK, _>(shadow, REBIND, 8, result, Some(base))
+    if MARK && let Some(visit) = shadow {
+        let result = if let Some(mut evaluation) = depth_target_candidate(visit, REBIND, "color slot or depth plane",
+            "applicable target bind descendant", "assume_depth_rebind", "held_depth") {
+            take_target_rebind(&mut evaluation, e, layout, diag)
+        } else {
+            take_target_rebind(&mut Evaluation::off(), e, layout, diag)
+        };
+        visit.named(REBIND, 8, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
+        return result;
+    }
+    take_target_rebind(&mut Evaluation::off(), e, layout, diag)
+}
+
+#[inline(always)]
+fn target_rebind_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry, next: DepthLayout, diag: &impl ImageDiagnostics) -> Result<(), &'static str> {
+    let Some(held) = e.depth_layout else {
+        return rdna::decide!(P, evaluation, "draw.depth.rebind.layout_missing", Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    };
+    if let Err(why) = held.check_rebind_with(next, diag) {
+        return rdna::decide!(P, evaluation, "draw.depth.rebind.layout_changed", Err(why));
+    }
+    rdna::decide!(P, evaluation, "draw.depth.rebind.layout_compatible", Ok(()))
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_target_rebind<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, next: DepthLayout,
+) -> Result<(), &'static str> {
+    take_target_rebind(evaluation, e, next, &NoDiag::default())
+}
+
+#[inline(always)]
+fn take_target_rebind<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, next: DepthLayout, diag: &impl ImageDiagnostics,
+) -> Result<(), &'static str> {
+    let result = target_rebind_predicate(evaluation, e, next, diag);
+    rdna::consume_decision!(P, evaluation, "draw.depth.rebind.admission", result)
 }
 
 #[inline(always)]
 fn target_bound_plane<const MARK: bool>(e: &Entry, plane: DsPlane, base: u64, shadow: Option<&mut Visit<'_>>) -> Result<(), &'static str> {
-    let result = e.checked_plane(plane, e.image, (0, 1), (0, e.layers)).map(|_| ());
-    target_gate::<MARK, _>(shadow, PLANES, u8::from(plane == DsPlane::Stencil), result, Some(base))
+    if MARK && let Some(visit) = shadow {
+        let stencil = plane == DsPlane::Stencil;
+        let result = if let Some(mut evaluation) = depth_target_candidate(visit, PLANES, "0 or 1",
+            "held DB image and matched active plane", "assume_bound_plane", if stencil { "stencil" } else { "depth" }) {
+            admit_target_bound_plane(&mut evaluation, e, plane)
+        } else {
+            admit_target_bound_plane(&mut Evaluation::off(), e, plane)
+        };
+        visit.named(PLANES, u8::from(stencil), Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
+        return result;
+    }
+    admit_target_bound_plane(&mut Evaluation::off(), e, plane)
+}
+
+#[inline(always)]
+fn target_plane_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry, plane: DsPlane) -> Result<(), &'static str> {
+    if let Err(why) = e.checked_plane(plane, e.image, (0, 1), (0, e.layers)) {
+        return rdna::decide!(P, evaluation, "draw.depth.bound_plane.unproved", Err(why));
+    }
+    rdna::decide!(P, evaluation, "draw.depth.bound_plane.proved", Ok(()))
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_target_bound_plane<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    e: &Entry, plane: DsPlane,
+) -> Result<(), &'static str> {
+    let result = target_plane_predicate(evaluation, e, plane);
+    rdna::consume_decision!(P, evaluation, "draw.depth.bound_plane.admission", result)
 }
 
 #[inline(always)]
 fn target_import_layout<const MARK: bool>(layout: DepthLayout, layers: u32, shadow: Option<&mut Visit<'_>>) -> Result<DepthLayout, &'static str> {
-    target_gate::<MARK, _>(shadow, IMPORT_LAYOUT, 8, layout.resized(layers), Some(u64::from(layers)))
+    if MARK && let Some(visit) = shadow {
+        let result = if let Some(mut evaluation) = depth_target_candidate(visit, IMPORT_LAYOUT, "8",
+            "depth target and known layers", "assume_import_resize", "depth_import_layers") {
+            admit_target_import_layout(&mut evaluation, layout, layers)
+        } else {
+            admit_target_import_layout(&mut Evaluation::off(), layout, layers)
+        };
+        visit.named(IMPORT_LAYOUT, 8, Outcome::Exact(result.is_ok()), Some(u64::from(layers)), result.err().unwrap_or("-"));
+        return result;
+    }
+    admit_target_import_layout(&mut Evaluation::off(), layout, layers)
+}
+
+#[inline(always)]
+fn target_import_layout_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: DepthLayout,
+    layers: u32,
+) -> Result<DepthLayout, &'static str> {
+    match layout.resized(layers) {
+        Ok(resized) => rdna::decide!(P, evaluation, "draw.depth.import_layout.proved", Ok(resized)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.depth.import_layout.unproved", Err(why)),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_target_import_layout<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    layout: DepthLayout, layers: u32,
+) -> Result<DepthLayout, &'static str> {
+    let result = target_import_layout_predicate(evaluation, layout, layers);
+    rdna::consume_decision!(P, evaluation, "draw.depth.import_layout.admission", result)
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -901,16 +1332,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline(always)]
     fn held_target<const MARK: bool>(&self, base: u64, part: u8, shadow: Option<&mut Visit<'_>>) -> Option<&Entry> {
-        let entry = self.active.surfaces.get(&base);
-        if ImagePredicate::legacy_branch::<MARK>(HELD.id(), entry.is_some(), "reuse_held_image", "no_held_image", |marker| {
-            if let Some(visit) = shadow {
-                visit.image_selector(HELD, part, Some(base), "existing_target_incarnation", marker);
-            }
-        }) {
-            entry
-        } else {
-            None
+        if MARK && let Some(visit) = shadow {
+            // This preflight assumes the decoded attachment reaches binding.
+            // The lookup still uses the command-local store without a substitute.
+            let entry = if let Some(mut evaluation) = visit.evaluation(HELD_ROW, target_slot(part), "target_base",
+                Provenance::Premise { missing: "the draw reaches attachment binding",
+                    preserved: "decoded target base and command-local image store" },
+                0, "draw_target") {
+                self.admit_held_target(&mut evaluation, base)
+            } else {
+                self.admit_held_target(&mut Evaluation::off(), base)
+            };
+            visit.check(HELD, part, Outcome::Selector { taken: entry.is_some(), route: "existing_target_incarnation" }, Some(base));
+            return entry;
         }
+        self.admit_held_target(&mut Evaluation::off(), base)
+    }
+
+    #[inline(always)]
+    fn held_target_predicate<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Option<&Entry> {
+        match self.active.surfaces.get(&base) {
+            Some(entry) => rdna::decide!(P, evaluation, "draw.target.held.present", Some(entry)),
+            None => rdna::decide!(P, evaluation, "draw.target.held.absent", None),
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn admit_held_target<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, base: u64) -> Option<&Entry> {
+        let held = self.held_target_predicate(evaluation, base);
+        rdna::consume_decision!(P, evaluation, "draw.target.held.admission", held)
     }
 
     #[inline(always)]
@@ -918,11 +1368,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         -> Result<(), &'static str> {
         const MAKE: DrawRule = DrawRule::new("draw.target.create_or_restore", "-", TARGET_VK);
         let base = plan.base;
-        let result = self.create_reshaped(io, plan, unproven);
-        if MARK {
-            let _ = target_gate::<true, _>(shadow.as_deref_mut(), CREATE, part, result, Some(base));
+        if MARK && let Some(visit) = shadow.as_deref_mut() {
+            let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_with_clear",
+                check: MAKE.id(), part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
+            let result = if let Some(mut evaluation) = visit.evaluation(row, target_slot(part), "create_target", Provenance::Exact {
+                facts: "actual target allocation plan and any parked predecessor",
+            }, 0, "draw_target") {
+                self.admit_create_reshaped(&mut evaluation, io, plan, unproven)
+            } else {
+                self.create_reshaped(io, plan, unproven)
+            };
+            let reason = result.err().unwrap_or("-");
+            visit.named(MAKE, part, Outcome::Exact(result.is_ok()), Some(base), reason);
+            visit.named(CREATE, part, Outcome::Exact(result.is_ok()), Some(base), reason);
+            return result;
         }
-        target_gate::<MARK, _>(shadow, MAKE, part, result, Some(base))
+        self.create_reshaped(io, plan, unproven)
     }
 }
 
@@ -931,21 +1392,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         const SPEC: DrawRule = DrawRule::new("draw.target.bind_description", "-", ADDRLIB);
         const BIND: DrawRule = DrawRule::new("draw.target.bind_descendants", "-", TARGET_VK);
         let part = slot.unwrap_or(8) as u8;
-        let description = observe_target_spec(regs, slot, evidence);
-        if let Some(visit) = &mut shadow {
-            let _ = target_description::<true>(regs, slot, &[SPEC, BIND], Some(visit));
+        let observed = observe_target_spec(regs, slot, evidence);
+        let description = if let Some(visit) = &mut shadow {
+            visit.check(BIND, part, Outcome::Unresolved("target_bind_descendants_need_their_own_results"), None);
             if !target_description_proved(regs, slot) {
                 // The decoded description can use unwritten replay defaults. Those values
                 // may help census, but they cannot prove any bind descendant.
+                visit.check(SPEC, part, Outcome::Unresolved("target_description_registers_unproved"), None);
                 shadow = None;
+                observed
+            } else {
+                target_description::<true>(regs, slot, &[SPEC], Some(visit))
             }
-        }
+        } else {
+            observed
+        };
         let Ok(t) = description else { return; };
         let layers = (t.slice, t.slice_count.max(1));
         let held = self.held_target::<true>(t.base, part, shadow.as_deref_mut());
         self.observe_refill_view_with(arena, t.base, (0, 0), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part)));
         if slot.is_none() {
-            let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
+            let stencil = target_stencil_backing::<true>(regs, &t, shadow.as_deref_mut(), true);
             let meta = t.compressed.then(|| htile_bind(regs, &t));
             let layout = target_depth_layout::<true>(&t, meta.as_ref(), stencil, shadow.as_deref_mut());
             match layout {
@@ -1053,17 +1520,7 @@ pub struct ColorClearJob {
 
 impl ColorClearJob {
     pub(super) fn overlaps(&self, lo: u64, hi: u64) -> bool {
-        self.overlaps_depth_claim::<false>(lo, hi, 0, None)
-    }
-
-    #[inline(always)]
-    fn overlaps_depth_claim<const MARK: bool>(&self, lo: u64, hi: u64, part: u8, shadow: Option<&mut Visit<'_>>) -> bool {
-        !ImagePredicate::legacy_branch::<MARK>(CROSS_OVERLAP.id(), !(self.range.0 < hi && lo < self.range.1),
-            "disjoint", "overlap", |marker| {
-                if let Some(visit) = shadow {
-                    visit.image_predicate(CROSS_OVERLAP, part, Some(self.target.base), COLOR_CLEAR_CHANGED, marker);
-                }
-            })
+        self.range.0 < hi && lo < self.range.1
     }
 
     pub(in crate::gpu::native_frame) fn bits(&self) -> [u32; 4] {
@@ -1074,6 +1531,49 @@ impl ColorClearJob {
         ImageRegion { base: self.target.base, image: self.image, aspect: vk::ImageAspectFlags::COLOR.as_raw(),
             levels: (0, 1), layers: self.layers, rect: None, samples: None }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) enum ColorClearCheck {
+    Incarnation,
+    Fill,
+    Refill,
+    ColorOverlap((u64, u64)),
+    DepthOverlap((u64, u64)),
+}
+
+impl ColorClearCheck {
+    pub(in crate::gpu::native_frame::images) fn row(self) -> RowKey<'static> {
+        let check = match self {
+            Self::Incarnation => "draw.clear.color_incarnation",
+            Self::Fill => "draw.clear.color_fill",
+            Self::Refill => "draw.clear.color_refill",
+            Self::ColorOverlap(_) => "draw.clear.color_claims_disjoint",
+            Self::DepthOverlap(_) => return RowKey { family: "wifdraw", owner: "images/target_spec.rs::observe_clear_claims",
+                check: "draw.clear.color_depth_claims_disjoint", part: "predicate part", prerequisite: "DCC and HTILE claims in same pass" },
+        };
+        RowKey { family: "wifdraw", owner: "images/target_spec.rs::check_color_clears", check,
+            part: "claim occurrence", prerequisite: "candidate DCC claim" }
+    }
+}
+
+#[inline(always)]
+fn saved_target_color_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena,
+    t: &TargetSpec, made: Made, no_fill: bool,
+) -> bool {
+    if made != Made::Depth && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some() {
+        rdna::decide!(P, evaluation, "draw.target.saved_color.available", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.saved_color.unavailable", false)
+    }
+}
+
+#[inline(always)]
+fn admit_saved_target_color<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena,
+    t: &TargetSpec, made: Made, no_fill: bool,
+) -> bool {
+    let saved = saved_target_color_predicate(evaluation, arena, t, made, no_fill);
+    rdna::consume_decision!(P, evaluation, "draw.target.saved_color.admission", saved)
 }
 
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
@@ -1112,22 +1612,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     // The fill is a recorded guest buffer producer. On live queues the
                     // recorder attaches its submission dependency before the native clear.
                     let bytes = GuestRange { base: clear.range.0, len: clear.range.1 - clear.range.0 };
-                    let source = target_gate::<WHAT_IF, _>(shadow.as_deref_mut(),
-                        DrawRule::new("draw.target.color_clear_fill_placement", "-", TARGET_VK), slot as u8,
-                        io.arena.locate(bytes), Some(bytes.base))?;
+                    let source = target_fill_placement::<WHAT_IF>(io.arena, bytes, slot as u8, shadow.as_deref_mut())?;
                     io.rec.buffer_use(source, Use::Read);
                     if let Some(why) = io.rec.failed() {
                         return Err(why);
                     }
                     let full = (0, 0, target.width, target.height);
-                    let defer = begin.is_some_and(|(area, count)| area == full && clear.layers == (target.slice, count))
-                        && !self.refill_view_owed(target.base, (0, 0), clear.layers);
+                    let refill_owed = || self.refill_view_owed(target.base, (0, 0), clear.layers);
                     const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
-                    if ImagePredicate::legacy_branch::<WHAT_IF>(DEFER.id(), defer, "defer_into_rendering", "record_transfer_clear", |marker| {
-                        if let Some(visit) = &mut shadow {
-                            visit.image_selector(DEFER, slot as u8, Some(target.base), "full_area_clear_without_refill", marker);
-                        }
+                    let defer = if WHAT_IF && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation(DEFER.id(), 0, COLOR_CLEAR_SLOTS.get(slot as usize).copied())
                     }) {
+                        admit_color_clear_deferral(&mut evaluation, begin, full, target.slice, clear.layers, refill_owed)
+                    } else {
+                        admit_color_clear_deferral(&mut rdna::seal::Evaluation::off(), begin, full, target.slice, clear.layers, refill_owed)
+                    };
+                    if WHAT_IF && let Some(visit) = &mut shadow {
+                        visit.check(DEFER, slot as u8, Outcome::Selector {
+                            taken: defer, route: "full_area_clear_without_refill",
+                        }, Some(target.base));
+                    }
+                    if defer {
                         deferred = Some(clear);
                     } else {
                         let e = &self.active.surfaces[&target.base];
@@ -1243,32 +1748,74 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn check_color_clears<const MARK: bool>(&self, clears: &[ColorClearJob], mut shadow: Option<&mut Visit<'_>>,
         mut check: impl FnMut(usize, ImageStage, &ColorClearJob, Option<bool>) -> Result<(), &'static str>) -> Result<(), &'static str> {
         macro_rules! claim {
-            ($id:literal, $truth:expr, $stage:ident, $i:expr, $clear:expr) => {{
-                let pass = ImagePredicate::legacy_branch::<MARK>($id, $truth, "claim_valid", "claim_changed", |marker| {
-                    if let Some(visit) = &mut shadow {
-                        let rule = DrawRule::new($id, COLOR_CLEAR_CHANGED, CLEAR_SOURCE);
-                        visit.image_predicate(rule, $i as u8, Some($clear.target.base), COLOR_CLEAR_CHANGED, marker);
-                    }
-                });
+            ($kind:expr, $stage:ident, $i:expr, $clear:expr) => {{
+                let pass = self.color_clear_guard::<MARK>($clear, $kind, $i as u8, shadow.as_deref_mut());
                 check($i, ImageStage::$stage, $clear, Some(pass))?;
                 pass
             }};
         }
         for (i, clear) in clears.iter().enumerate() {
-            let same_image = claim!("draw.clear.color_incarnation",
-                self.active.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image), ColorClearImage, i, clear);
-            claim!("draw.clear.color_fill",
-                self.refills.meta.find(clear.range.0, clear.range.1) == metaclear::Found::Whole(clear.fill), ColorClearFill, i, clear);
+            let same_image = claim!(ColorClearCheck::Incarnation, ColorClearImage, i, clear);
+            claim!(ColorClearCheck::Fill, ColorClearFill, i, clear);
             if same_image {
-                claim!("draw.clear.color_refill", !self.refill_view_owed(clear.target.base, (0, 0), clear.layers), ColorClearRefill, i, clear);
+                claim!(ColorClearCheck::Refill, ColorClearRefill, i, clear);
             } else {
                 check(i, ImageStage::ColorClearRefill, clear, None)?;
             }
             for other in &clears[..i] {
-                claim!("draw.clear.color_claims_disjoint", !clear.overlaps(other.range.0, other.range.1), ColorClearOverlap, i, clear);
+                claim!(ColorClearCheck::ColorOverlap(other.range), ColorClearOverlap, i, clear);
             }
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    fn color_clear_guard<const MARK: bool>(&self, clear: &ColorClearJob, kind: ColorClearCheck, part: u8,
+        shadow: Option<&mut Visit<'_>>,
+    ) -> bool {
+        if MARK && let Some(visit) = shadow {
+            let row = kind.row();
+            let cross = matches!(kind, ColorClearCheck::DepthOverlap(_));
+            let scenario = if cross { "selected_metadata_claims" } else { "assume_clear_claim" };
+            let provenance = if cross {
+                Provenance::Exact { facts: "the selected DCC and HTILE claim intervals" }
+            } else {
+                Provenance::Premise { missing: "the DCC job reaches clear-claim validation",
+                    preserved: "the selected job, held surface and command-local refill and metadata ledgers" }
+            };
+            let pass = if let Some(mut evaluation) = visit.resource_evaluation(row, scenario, "metadata_claim", provenance,
+                clear.image.as_raw(), 0, "draw_clear_claim") {
+                self.admit_color_clear_claim(&mut evaluation, clear, kind)
+            } else {
+                self.admit_color_clear_claim(&mut Evaluation::off(), clear, kind)
+            };
+            visit.check(DrawRule::new(row.check, COLOR_CLEAR_CHANGED, CLEAR_SOURCE), part, Outcome::Exact(pass), Some(clear.target.base));
+            return pass;
+        }
+        self.admit_color_clear_claim(&mut Evaluation::off(), clear, kind)
+    }
+
+    #[inline(always)]
+    fn color_clear_claim_predicate<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, clear: &ColorClearJob, kind: ColorClearCheck) -> bool {
+        let valid = match kind {
+            ColorClearCheck::Incarnation => self.active.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image),
+            ColorClearCheck::Fill => self.refills.meta.find(clear.range.0, clear.range.1) == metaclear::Found::Whole(clear.fill),
+            ColorClearCheck::Refill => !self.refill_view_owed(clear.target.base, (0, 0), clear.layers),
+            ColorClearCheck::ColorOverlap((lo, hi)) | ColorClearCheck::DepthOverlap((lo, hi)) => !clear.overlaps(lo, hi),
+        };
+        if valid {
+            rdna::decide!(P, evaluation, "draw.clear.color_claim.valid", true)
+        } else {
+            rdna::decide!(P, evaluation, "draw.clear.color_claim.changed", false)
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn admit_color_clear_claim<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        clear: &ColorClearJob, kind: ColorClearCheck,
+    ) -> bool {
+        let valid = self.color_clear_claim_predicate(evaluation, clear, kind);
+        rdna::consume_decision!(P, evaluation, "draw.clear.color_claim.admission", valid)
     }
 
     pub(super) fn observe_clear_claims(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) {
@@ -1306,7 +1853,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(clear) = depth {
             let (lo, hi) = clear.meta.void_range();
             for (part, color) in colors.iter().enumerate() {
-                if color.overlaps_depth_claim::<true>(lo, hi, part as u8, Some(visit)) {
+                if !self.color_clear_guard::<true>(color, ColorClearCheck::DepthOverlap((lo, hi)), part as u8, Some(visit)) {
                     return;
                 }
             }
@@ -1322,17 +1869,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     fn validate_depth_clear_claim_with<const MARK: bool>(&self, clear: &DepthClearJob, shadow: Option<&mut Visit<'_>>) -> Result<(), &'static str> {
-        let result = self.check_depth_clear_claim(clear);
-        target_gate::<MARK, _>(shadow, DEPTH_CLAIM, 8, result, Some(clear.target.base))
+        if MARK && let Some(visit) = shadow {
+            let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::validate_depth_clear_claim",
+                check: "draw.clear.depth_claim", part: "predicate part", prerequisite: "bound depth clear and pending claim" };
+            let result = if let Some(mut evaluation) = visit.resource_evaluation(row, "assume_depth_clear", "htile_claim",
+                Provenance::Premise { missing: "the selected depth clear reaches claim validation",
+                    preserved: "bound depth surface, pending HTILE record, value and subresource range" },
+                clear.image.as_raw(), 0, "draw_clear_claim") {
+                self.admit_depth_clear_claim(&mut evaluation, clear)
+            } else {
+                self.admit_depth_clear_claim(&mut Evaluation::off(), clear)
+            };
+            visit.named(DEPTH_CLAIM, 8, Outcome::Exact(result.is_ok()), Some(clear.target.base), result.err().unwrap_or("-"));
+            return result;
+        }
+        self.admit_depth_clear_claim(&mut Evaluation::off(), clear)
     }
 
-    fn check_depth_clear_claim(&self, clear: &DepthClearJob) -> Result<(), &'static str> {
-        let e = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
-            .ok_or("msaa_depth_clear_changed_before_recording")?;
+    #[inline(always)]
+    fn admit_depth_clear_claim<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, clear: &DepthClearJob) -> Result<(), &'static str> {
+        let result = self.check_depth_clear_claim(evaluation, clear);
+        rdna::consume_decision!(P, evaluation, "draw.clear.depth_claim.admission", result)
+    }
+
+    fn check_depth_clear_claim<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, clear: &DepthClearJob) -> Result<(), &'static str> {
+        let Some(e) = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else {
+            return rdna::decide!(P, evaluation, "draw.clear.depth_claim.incarnation_changed", Err("msaa_depth_clear_changed_before_recording"));
+        };
         if clear.meta.depth_clear(&self.refills.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
-            return Err("msaa_depth_clear_changed_before_recording");
+            return rdna::decide!(P, evaluation, "draw.clear.depth_claim.fill_changed", Err("msaa_depth_clear_changed_before_recording"));
         }
-        e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)
+        if let Err(why) = e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value) {
+            return rdna::decide!(P, evaluation, "draw.clear.depth_claim.layout_unproved", Err(why));
+        }
+        rdna::decide!(P, evaluation, "draw.clear.depth_claim.accepted", Ok(()))
     }
 
     pub(super) fn take_color_clear(&mut self, clear: &ColorClearJob) {
@@ -1353,16 +1923,48 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+#[inline(always)]
+fn color_fill_placement_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, bytes: GuestRange) -> Result<BufRef, &'static str> {
+    match arena.locate(bytes) {
+        Ok(source) => rdna::decide!(P, evaluation, "draw.target.clear_fill.placed", Ok(source)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.clear_fill.unplaced", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn admit_color_fill_placement<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, bytes: GuestRange) -> Result<BufRef, &'static str> {
+    let source = color_fill_placement_predicate(evaluation, arena, bytes);
+    rdna::consume_decision!(P, evaluation, "draw.target.clear_fill.admission", source)
+}
+
+#[inline(always)]
+fn target_fill_placement<const MARK: bool>(arena: &dyn Arena, bytes: GuestRange, slot: u8, shadow: Option<&mut Visit<'_>>) -> Result<BufRef, &'static str> {
+    if MARK && let Some(visit) = shadow {
+        let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::bind_color_with", check: FILL_PLACEMENT.id(),
+            part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
+        let source = if let Some(mut evaluation) = visit.evaluation(row, target_slot(slot), "dcc_fill_range", Provenance::Exact {
+            facts: "selected DCC fill interval and the command's native arena",
+        }, 0, "draw_target") {
+            admit_color_fill_placement(&mut evaluation, arena, bytes)
+        } else {
+            admit_color_fill_placement(&mut Evaluation::off(), arena, bytes)
+        };
+        visit.named(FILL_PLACEMENT, slot, Outcome::Exact(source.is_ok()), Some(bytes.base), source.as_ref().err().copied().unwrap_or("-"));
+        return source;
+    }
+    admit_color_fill_placement(&mut Evaluation::off(), arena, bytes)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        self.bind_depth_with::<false>(io, regs, defer, None)
+        self.bind_depth_with::<false, false>(io, regs, defer, None)
     }
 
     pub(super) fn bind_depth_draw_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(super::super::issue::barrier::Held, bool)>, defer: bool,
         shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         self.depth_bindings.depth_pattern = pattern;
-        let surface = self.bind_depth_with::<WHAT_IF>(io, regs, defer, shadow);
+        let surface = self.bind_depth_with::<WHAT_IF, false>(io, regs, defer, shadow);
         self.depth_bindings.depth_pattern = None;
         if D::ENABLED {
             self.note_bind(stand_before, || surface.is_ok(), || super::super::issue::allwhy::ImageWork::Target(None));
@@ -1370,14 +1972,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         surface
     }
 
-    pub(super) fn bind_depth_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        let result = self.finish_depth_bind::<WHAT_IF>(io, regs, defer, shadow.as_deref_mut());
+    pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        let result = self.finish_depth_bind::<WHAT_IF, INERT>(io, regs, defer, shadow.as_deref_mut());
+        if WHAT_IF && INERT && let Some(visit) = &mut shadow {
+            visit.result(wifdraw::INERT_DEPTH_SETUP, 1, &result, result.as_ref().ok().map(|(surface, _)| surface.base));
+        }
         target_gate::<WHAT_IF, _>(shadow, DEPTH_BIND, 8, result, None)
     }
 
-    fn finish_depth_bind<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    fn finish_depth_bind<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = target_description::<false>(regs, None, &[], None)?;
-        let stencil = target_stencil_backing::<WHAT_IF>(regs, &t, shadow.as_deref_mut())?;
+        let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
+        let stencil = target_stencil_backing::<WHAT_IF>(regs, &t, bind_visit, false)?;
         let fills_pending = !self.refills.meta.is_empty();
         let meta = (t.compressed || fills_pending).then(|| htile_bind(regs, &t));
         if let Some(m) = meta.as_ref().filter(|_| fills_pending) {
@@ -1387,11 +1993,64 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let meta = meta.filter(|_| t.compressed);
-        let (surface, clear) = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, shadow.as_deref_mut(), 8)?;
+        // Inert setup has its own admission at the completed bind below. It
+        // supplies no target selected for rendering and no draw-bind credit.
+        let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
+        let (surface, clear) = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8)?;
         self.note_compression(surface.base, t.compressed);
-        self.target_refill::<WHAT_IF>(io, surface.base, (t.slice, t.slice_count.max(1)), 8, shadow)?;
-        Ok((surface, clear))
+        let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
+        let refill = self.target_refill::<WHAT_IF>(io, surface.base, (t.slice, t.slice_count.max(1)), 8, bind_visit);
+        if WHAT_IF && INERT && let Some(mut evaluation) = shadow.as_deref_mut().and_then(Visit::completed_depth_evaluation) {
+            return admit_completed_depth(&mut evaluation, (surface, clear), refill);
+        }
+        admit_completed_depth(&mut rdna::seal::Evaluation::off(), (surface, clear), refill)
     }
+}
+
+type CompletedDepthBind = (Surface, Option<DepthClearJob>);
+
+const COLOR_CLEAR_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+
+#[inline]
+fn color_clear_deferral_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, begin: Option<(CoverRect, u32)>,
+    full: CoverRect, slice: u32, layers: (u32, u32), refill_owed: impl FnOnce() -> bool,
+) -> bool {
+    if !begin.is_some_and(|(area, count)| area == full && layers == (slice, count)) {
+        return rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.transfer_area", false);
+    }
+    if refill_owed() {
+        rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.transfer_refill", false)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.color_clear_deferred.deferred", true)
+    }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame::images) fn admit_color_clear_deferral<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, begin: Option<(CoverRect, u32)>,
+    full: CoverRect, slice: u32, layers: (u32, u32), refill_owed: impl FnOnce() -> bool,
+) -> bool {
+    let deferred = color_clear_deferral_predicate(evaluation, begin, full, slice, layers, refill_owed);
+    rdna::consume_decision!(P, evaluation, "draw.target.color_clear_deferred.consume", deferred)
+}
+
+#[inline]
+fn depth_refill_admission<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, binding: CompletedDepthBind, refill: Result<(), &'static str>,
+) -> Result<CompletedDepthBind, &'static str> {
+    match refill {
+        Ok(()) => rdna::decide!(P, evaluation, "draw.inert_depth.bind.completed", Ok(binding)),
+        Err(why) => rdna::decide!(P, evaluation, "draw.inert_depth.bind.refill_refused", Err(why)),
+    }
+}
+
+#[inline]
+fn admit_completed_depth<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, binding: CompletedDepthBind, refill: Result<(), &'static str>,
+) -> Result<CompletedDepthBind, &'static str> {
+    let result = depth_refill_admission(evaluation, binding, refill);
+    rdna::consume_decision!(P, evaluation, "draw.inert_depth.bind.admission", result)
 }
 
 /// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
@@ -1578,24 +2237,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         shadow: Option<&mut Visit<'_>>, part: u8) -> (bool, bool) {
         let depth = made == Made::Depth;
         let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * u64::from(t.layers)).is_none());
-        let saved = !depth && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some();
         const SAVED: DrawRule = DrawRule::new("draw.target.saved_compressed_color", "-", "AMD AddrLib DCC layout and exact saved image format/extent");
-        if WHAT_IF && (depth || !t.compressed) {
-            if let Some(visit) = shadow {
+        if WHAT_IF && let Some(visit) = shadow {
+            if depth || !t.compressed {
+                let saved = admit_saved_target_color(&mut Evaluation::off(), arena, &t, made, no_fill);
                 visit.check(SAVED, part, Outcome::NotApplicable("no_dcc_contents_required"), Some(t.base));
+                return (saved, no_fill);
             }
+            let saved = if let Some(mut evaluation) = visit.evaluation(SAVED_ROW, target_slot(part), "dcc_color",
+                Provenance::Exact { facts: "target format and extent, overlapping fills, and available saved texels" },
+                0, "draw_target") {
+                admit_saved_target_color(&mut evaluation, arena, &t, made, no_fill)
+            } else {
+                admit_saved_target_color(&mut Evaluation::off(), arena, &t, made, no_fill)
+            };
+            visit.check(SAVED, part, Outcome::Exact(saved), Some(t.base));
             return (saved, no_fill);
         }
-        let accepted = ImagePredicate::legacy_branch::<WHAT_IF>(SAVED.id(), saved, "take_saved_texels", "retain_contents_hole", |marker| {
-            if let Some(visit) = shadow { visit.image_predicate(SAVED, part, Some(t.base), SAVED.reason(), marker); }
-        });
-        (accepted, no_fill)
+        (admit_saved_target_color(&mut Evaluation::off(), arena, &t, made, no_fill), no_fill)
     }
 
     #[inline(always)]
     fn target_refill<const MARK: bool>(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32), part: u8, shadow: Option<&mut Visit<'_>>)
         -> Result<(), &'static str> {
-        target_gate::<MARK, _>(shadow, REFILL, part, self.refill_for_target(io, base, layers), Some(base))
+        let mut shadow = shadow;
+        let result = self.refill_for_draw_target::<MARK>(io, base, layers, shadow.as_deref_mut(), part);
+        target_gate::<MARK, _>(shadow, REFILL, part, result, Some(base))
     }
 
     #[inline(always)]
@@ -1630,7 +2297,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
             depth_layout = Some(target_import_layout::<false>(asked, layers, None)?);
-            self.preflight_imports(&t, depth_layout.expect("target proof"))?;
+            self.preflight_imports_for_target::<WHAT_IF>(&t, depth_layout.expect("target proof"), shadow.as_deref_mut())?;
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 let remake = self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
                 if e.layers < t.layers || remake {

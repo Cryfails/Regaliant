@@ -33,6 +33,7 @@ mod native {
                 DrawGate::BufferDescriptor => super::STAGE_BUFFER,
                 DrawGate::EmptyBuffer => super::STAGE_EMPTY_BUFFER,
                 DrawGate::ImageTableIndex => super::STAGE_TABLE_SELECTION,
+                DrawGate::IndirectRecordSelection => super::INDIRECT_RECORDS,
                 DrawGate::Production(_) => unreachable!("production check requires a catalogue rule"),
             };
             Self { rule, branch }
@@ -80,8 +81,7 @@ fn production_selector(
     route: &'static str, check: ProductionCheck<bool>,
 ) {
     let branch = check.branch.expect("production selector was observed");
-    visit.survey(SurveyPredicate::production(rule, branch), part, operand, None,
-        Some(Outcome::Selector { taken: check.value, route }));
+    visit.survey(SurveyPredicate::production(rule, branch), part, operand, None, Some(route));
 }
 
 fn capture_mask(
@@ -89,15 +89,22 @@ fn capture_mask(
     reason: Option<&'static str>,
 ) {
     if let Some(word) = word {
-        let check = clear_packet_bits_check::<true>(word, mask);
-        let branch = check.branch.expect("packet bit predicate was observed");
-        visit.survey(SurveyPredicate::production(rule, branch), part, Some(u64::from(word)), reason, None);
+        let pass = clear_packet_bits(word, mask);
+        visit.named(rule, part, Outcome::Exact(pass), Some(u64::from(word)), reason.unwrap_or(rule.reason()));
     } else {
         // A masked equality can distinguish only zero from a nonzero
         // masked result. Test zero and one of the bits the check reads.
         let set = 1 << mask.trailing_zeros();
-        let cases = [0, set].map(|word| clear_packet_bits_check::<true>(word, mask).branch.unwrap());
-        visit.production_partition(rule, part, Outcome::MaskEqual { mask, expected: 0 }, None, cases);
+        let mut probe = |class, word| {
+            if let Some(mut evaluation) = visit.packet_field_evaluation(rule, part, "masked_word", class) {
+                admit_packet_mask_clear(&mut evaluation, word, mask)
+            } else {
+                clear_packet_bits(word, mask)
+            }
+        };
+        let clear = probe("bits_clear", 0);
+        let set = probe("bits_set", set);
+        visit.check(rule, part, if clear && !set { Outcome::MaskEqual { mask, expected: 0 } } else { Outcome::Unresolved("packet_mask_partition_changed") }, None);
     }
 }
 
@@ -155,7 +162,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Some(&count) if zero_draw_count(count) => return,
                 Some(&v) => issue = Some(Issue::Auto(v)),
             },
-            op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2(c, cx) } else { self.plan_offset(c, cx) } {
+            op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2::<false>(c, cx, None) } else { self.plan_offset::<false>(c, cx, None) } {
                 Ok(Some(i)) => issue = Some(i),
                 Ok(None) => return,
                 Err(s) => {
@@ -163,7 +170,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     ranges_unknown = true;
                 }
             },
-            _ => match self.plan_indirect(c, cx) {
+            _ => match self.plan_indirect::<false>(c, cx, None) {
                 Ok(Some(i)) => issue = Some(i),
                 Ok(None) => return,
                 Err(s) => {
@@ -489,7 +496,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             match (&v_items, &p_items) {
                 (Ok(v), Ok(p)) => {
                     let dummy = Issue::Auto(0);
-                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true);
+                    let (findings, _) = unrun_findings::<false>(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true, None);
                     for f in findings {
                         out.push(Reason::with(f.kind, f.cascade, f.roots));
                     }
@@ -584,7 +591,7 @@ pub(super) const DEPTH_OVERWRITE: DrawRule = DrawRule::new("draw.depth.overwrite
 pub(super) const TARGET_NATIVE_BIND: DrawRule = DrawRule::new("draw.target.native_binding", "-", "actual native image-store attachment result");
 pub(super) const INERT_REGISTERS: DrawRule = DrawRule::new("draw.inert_registers", "-", REGISTERS);
 pub(super) const INERT_STAGE_CODE: DrawRule = DrawRule::new("draw.inert_stage_code", "-", STAGE_SOURCE);
-pub(super) const INERT_DEPTH_SETUP: DrawRule = DrawRule::new("draw.inert_depth_setup", "-", "Vulkan VkAttachmentLoadOp; depth target ledger and actual bind result");
+pub(super) use wifdraw::INERT_DEPTH_SETUP;
 pub(super) const RESOLVE_SOURCE_LOAD: DrawRule = DrawRule::new("draw.resolve.source_load_plan", "-", "Vulkan VkAttachmentLoadOp and native color load plan");
 pub(super) const RESOLVE_RECORDING: DrawRule = DrawRule::new("draw.resolve.recording", "-", "Vulkan VkRenderingInfo; actual image-use, command buffer and begin-rendering results");
 pub(super) const REFUSED_WRITERS: DrawRule = DrawRule::new("draw.refused_writer_set", "-", "command-ordered native Unrun range and image ledger");
@@ -625,12 +632,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     pub(super) fn what_if_prefix(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, visit: &mut DrawVisit<'_>) {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         let words = draw_packet_words(c.opcode);
-        production(Some(visit), OPCODE, 0, Some(u64::from(c.opcode)), draw_opcode_supported_check::<true>(c.opcode));
-        let instances = instance_count_proof::<true>(c);
-        let value = instances.result.is_ok().then_some(u64::from(c.num_instances));
-        let _ = capture_decision(Some(visit), 0, value, instances);
+        visit.check(OPCODE, 0, Outcome::Exact(draw_opcode_supported(c.opcode)), Some(u64::from(c.opcode)));
+        let instances = instance_count_proof::<false>(c).result;
+        visit.result(COUNT_PROOF, 0, &instances, instances.as_ref().ok().map(|_| u64::from(c.num_instances)));
         if words == 0 {
             return;
+        }
+        if instances.is_err() {
+            missing_count_delivery(visit);
         }
         let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
         targets::what_if_pops(c.regs, mode, || self.dev.pixel_interlock(), visit);
@@ -641,11 +650,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 // MODE is three bits; mode 3 dispatches the separate resolve route.
                 let feasible = 0xff & !(1 << targets::CB_MODE_RESOLVE);
-                let checks = std::array::from_fn::<_, 8, _>(|mode| targets::geometry_mode_check::<true>(mode as u32));
-                let outcome = wifdraw::field_subset(feasible, |mode| checks[mode as usize].value);
-                let branches = checks.into_iter().enumerate()
-                    .filter(|(mode, _)| feasible & (1 << mode) != 0).filter_map(|(_, check)| check.branch);
-                visit.production_partition(CB_GEOMETRY_MODE, 0, outcome, None, branches);
+                let passes = geometry_mode_partition(visit);
+                let outcome = wifdraw::field_subset(feasible, |mode| passes & (1 << mode) != 0);
+                visit.check(CB_GEOMETRY_MODE, 0, outcome, None);
             }
             production(Some(visit), PAYLOAD, 0, Some(c.payload.len() as u64), draw_packet_body::<true>(c));
             let packet = |i| c.payload.get(i).copied();
@@ -659,16 +666,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     let max = packet(0);
                     match (max, offset, count) {
                         (Some(max), Some(offset), Some(count)) => {
-                            production(Some(visit), INDEX_MAX, 0, Some(u64::from(max)), index_end_fits_check::<true>(max, offset, count));
+                            visit.check(INDEX_MAX, 0, Outcome::Exact(index_end_fits(max, offset, count)), Some(u64::from(max)));
                         }
                         _ => {
                             // The widened sum is monotone in each summand and the
                             // allowed limit. These are the two extrema over all
                             // completions of the operands that are missing.
-                            let low = index_end_fits_check::<true>(max.unwrap_or(u32::MAX), offset.unwrap_or(0), count.unwrap_or(0));
-                            let high = index_end_fits_check::<true>(max.unwrap_or(0), offset.unwrap_or(u32::MAX), count.unwrap_or(u32::MAX));
-                            visit.production_partition(INDEX_MAX, 0, Outcome::DrawDomain(Domain::IndexEnd { max, offset, count }),
-                                max.map(u64::from), [low.branch.unwrap(), high.branch.unwrap()]);
+                            let mut probe = |limit, start, len| {
+                                let class = if u64::from(start) + u64::from(len) <= u64::from(limit) { "within" } else { "past" };
+                                if let Some(mut evaluation) = visit.packet_field_evaluation(INDEX_MAX, 0, "indexed_span", class) {
+                                    admit_packet_index_extent(&mut evaluation, limit, start, len)
+                                } else {
+                                    index_end_fits(limit, start, len)
+                                }
+                            };
+                            let low = probe(max.unwrap_or(u32::MAX), offset.unwrap_or(0), count.unwrap_or(0));
+                            let high = probe(max.unwrap_or(0), offset.unwrap_or(u32::MAX), count.unwrap_or(u32::MAX));
+                            let outcome = if low || !high { Outcome::DrawDomain(Domain::IndexEnd { max, offset, count }) }
+                                else { Outcome::Unresolved("index_extent_order_disagrees_with_native_predicate") };
+                            visit.check(INDEX_MAX, 0, outcome, max.map(u64::from));
                         }
                     }
                     what_if_zero(visit, count);
@@ -697,6 +713,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 return;
             }
             let Some((base, offset)) = base.zip(offset) else {
+                if let Some(base) = base.filter(|base| range_offset_aligned(*base, width)) {
+                    index_offset_partition(base, width, visit);
+                } else if base.is_none() && let Some(offset) = offset {
+                    index_base_partition(offset, width, visit);
+                }
                 visit.check(INDEX_BASE_ADD, 0, Outcome::Unresolved("joint_index_address_or_offset_absent"), base);
                 return;
             };
@@ -729,37 +750,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     fn what_if_indirect(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, indexed: bool, multi: bool, visit: &mut DrawVisit<'_>) {
         let word = |i| c.payload.get(i).copied();
-        if let Some(loc) = word(1) {
-            production(Some(visit), INDIRECT_SGPR, 0, Some(u64::from(loc)), indirect_sgpr_check::<true>(loc, false));
-        } else {
-            let cases = [0, 1].map(|loc| indirect_sgpr_check::<true>(loc, false).branch.unwrap());
-            visit.production_partition(INDIRECT_SGPR, 0, Outcome::MaskEqual { mask: u32::MAX, expected: 0 }, None, cases);
-        }
-        if let Some(loc) = word(2) {
-            production(Some(visit), INDIRECT_SGPR, 1, Some(u64::from(loc)), indirect_sgpr_check::<true>(loc, true));
-        } else {
-            // The only admitted classes are zero and the SGPR interval;
-            // the low and high tails complete the unsigned word domain.
-            let cases = [0, 1, GS_USER_DATA, GS_USER_DATA + 31, GS_USER_DATA + 32]
-                .map(|word| indirect_sgpr_check::<true>(word, true).branch.unwrap());
-            visit.production_partition(INDIRECT_SGPR, 1, Outcome::DrawDomain(Domain::ZeroOrRange { first: GS_USER_DATA, last: GS_USER_DATA + 31 }),
-                None, cases);
-        }
-        let base_proof = indirect_base_proof::<true>(c);
-        let operand = base_proof.result.as_ref().ok().copied();
-        let base = if let Ok(base) = capture_decision(Some(visit), 0, operand, base_proof) {
+        what_if_sgpr(visit, word(1), false);
+        what_if_sgpr(visit, word(2), true);
+        let base_proof = indirect_base_proof::<false>(c).result;
+        let operand = base_proof.as_ref().ok().copied();
+        visit.result(INDIRECT_BASE, 0, &base_proof, operand);
+        let base = if let Ok(base) = base_proof {
             if let Some(offset) = word(0) {
                 production(Some(visit), INDIRECT_ADD, 0, Some(u64::from(offset)), indirect_start_check::<true>(base, offset))
             } else {
                 // A wider unsigned sum succeeds exactly up to its
                 // overflow boundary. Its upper class may be empty.
                 let max = (u64::MAX - base).min(u64::from(u32::MAX)) as u32;
-                let cases = [Some(max), max.checked_add(1)].into_iter().flatten()
-                    .map(|offset| indirect_start_check::<true>(base, offset).branch.unwrap());
-                visit.production_partition(INDIRECT_ADD, 0, Outcome::Interval { pass_through: max }, None, cases);
+                indirect_address_partition(base, visit);
+                visit.check(INDIRECT_ADD, 0, Outcome::Interval { pass_through: max }, None);
                 None
             }
         } else {
+            missing_set_base_delivery(visit);
             visit.check(INDIRECT_ADD, 0, Outcome::Unresolved("set_base_value_absent"), None);
             None
         };
@@ -791,25 +799,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 None => visit.guarded("COUNT_INDIRECT_ENABLE=1", count_use),
             }
             what_if_zero(visit, count);
-            let limit = caps.max_indirect_count.max(1);
             if let Some(count) = count {
-                production(Some(visit), INDIRECT_COUNT, 0, Some(u64::from(count)), indirect_count_fits_check::<true>(count, caps.max_indirect_count));
+                visit.check(INDIRECT_COUNT, 0, Outcome::Exact(indirect_count_fits(count, caps.max_indirect_count)), Some(u64::from(count)));
             } else {
-                // The device limit is the sole boundary of this u32 check.
-                let cases = [Some(limit), limit.checked_add(1)].into_iter().flatten()
-                    .map(|count| indirect_count_fits_check::<true>(count, caps.max_indirect_count).branch.unwrap());
-                visit.production_partition(INDIRECT_COUNT, 0, Outcome::Interval { pass_through: limit }, None, cases);
+                let outcome = what_if_indirect_capacity(visit, caps.max_indirect_count);
+                visit.check(INDIRECT_COUNT, 0, outcome, None);
             }
             let stride = word(7);
             let stride_rule = |visit: &mut DrawVisit<'_>| {
                 if let Some(stride) = stride {
-                    production(Some(visit), INDIRECT_STRIDE, 0, Some(u64::from(stride)), indirect_stride_ok_check::<true>(stride, record));
+                    visit.check(INDIRECT_STRIDE, 0, Outcome::Exact(indirect_stride_ok(stride, record)), Some(u64::from(stride)));
                 } else {
                     // Each stride is below the minimum, aligned and at
                     // least the minimum, or at least the minimum but unaligned.
-                    let min = record as u32;
-                    let cases = [min - 4, min, min + 1].map(|stride| indirect_stride_ok_check::<true>(stride, record).branch.unwrap());
-                    visit.production_partition(INDIRECT_STRIDE, 0, Outcome::DrawDomain(Domain::Stride { min }), None, cases);
+                    what_if_stride(visit, record);
                 }
             };
             match count {
@@ -856,15 +859,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         visit.guarded("argument_resolver_reached", |visit| {
             use wifdraw::RecordExecution;
             if let Some(selection) = selected {
-                let check = selected_arguments_check(selection);
-                production_selector(visit, INDIRECT_RECORDS, 0, Some(u64::from(selection.count())), "selected_indirect_records", check);
+                visit.survey(SurveyPredicate::from_branch(DrawBranch::indirect_record_selection(selection)),
+                    0, Some(u64::from(selection.count())), None, Some("selected_indirect_records"));
             } else {
                 // min(count_word, max) enters the resolver loop iff both unsigned
                 // inputs are nonzero. For an unproved input, zero and nonzero
                 // exhaust its domain and are independent of the other operand.
                 let selections = [0, 1].into_iter().flat_map(|word| {
                     [count.unwrap_or(0), count.unwrap_or(1)].into_iter().map(move |max| {
-                        selected_arguments_check(rdna::kernels::selected_draw_arguments(max, Some(word))).branch.unwrap()
+                        DrawBranch::indirect_record_selection(rdna::kernels::selected_draw_arguments(max, Some(word)))
                     })
                 });
                 visit.production_partition(INDIRECT_RECORDS, 0, Outcome::DrawDomain(Domain::IndirectSelection { max: count }), None, selections);
@@ -1474,8 +1477,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 let which = ((res as u64) << 32) | i as u64;
                                 visit.guarded("table_slot_selected", |visit| {
                                     let uses = io.image_uses_of(res);
-                                    let _ = production(Some(visit), STAGE_DYNAMIC, part, Some(which),
-                                        table_entry_admission::<true>(&cx.unrun, &*cx.images, entry.as_ref(), uses.reach));
+                                    let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, entry.as_ref(), uses.reach, None);
+                                    visit.result(STAGE_DYNAMIC, part, &admission.value, Some(which));
                                     if let Some(entry) = entry {
                                         observe_image(cx, &entry.raw, false, true, uses, &mut private, Some(visit));
                                     }
@@ -1579,6 +1582,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             let decision = pixel_storage_admission::<true>(c.regs, tgt, program.ps_early_tests, ps);
                             if decision.value.is_err() || ps.is_some() {
                                 let _ = production(shadow.as_deref_mut(), PIXEL_STORAGE, part, None, decision);
+                            } else if io.writes_memory.is_none() && c.regs.proven_addr(targets::DB_SHADER_CONTROL) && c.regs.proven_addr(0x28800)
+                                && let Some(visit) = &mut shadow
+                            {
+                                let pass_bits = pixel_storage_partition(visit, c.regs, tgt, program.ps_early_tests, crate::gpu::offer_modes::current().early_and_late);
+                                visit.check(PIXEL_STORAGE, part, Outcome::Finite { encodings: 2, pass_bits }, None);
                             }
                             let _ = pixel_storage_checks(c.regs, tgt, program.ps_early_tests, ps, |name| {
                                 evidence.failure(name);
@@ -1604,7 +1612,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
             } else {
-                if let Some(visit) = &mut shadow { visit.check(PIXEL_TESTS, 1, Outcome::Unresolved("pixel_memory_writes_unavailable"), None); }
+                if let Some(visit) = &mut shadow {
+                    // Missing stage analysis leaves only the memory-write bit
+                    // unknown. The program, SGPR state and offered mode stay fixed.
+                    let outcome = if c.regs.proven_addr(targets::DB_SHADER_CONTROL) {
+                        let passes = pixel_test_partition(visit, program, shader, modes.early_and_late);
+                        Outcome::Finite { encodings: 2, pass_bits: passes }
+                    } else {
+                        Outcome::Unresolved("pixel_memory_writes_and_shader_control_unavailable")
+                    };
+                    visit.check(PIXEL_TESTS, 1, outcome, None);
+                }
                 evidence.unevaluated("pixel_test_order:shader_memory_writes");
             }
             let same_pops = production(shadow.as_deref_mut(), PIXEL_POPS, 1, None,
@@ -1612,8 +1630,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if !same_pops {
                 evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
             }
-            let delivery = production(shadow.as_deref_mut(), PIXEL_POPS_PROOF, 1, None,
-                targets::pops_delivery_check::<true>(c.regs, program.pops_delivery_mask));
+            let delivery = targets::pops_delivery_check::<false>(c.regs, program.pops_delivery_mask).value;
+            if let Some(visit) = &mut shadow {
+                visit.result(PIXEL_POPS_PROOF, 1, &delivery, None);
+                if program.pops_delivery_mask != 0 && !c.regs.proven_addr(targets::PA_SC_SHADER_CONTROL) {
+                    missing_pops_delivery(visit, program.pops_delivery_mask);
+                }
+            }
             observe_result(delivery, evidence);
         }
         if pair.pixel_off.is_none() {
@@ -1727,42 +1750,31 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let names = reads::plane_names(cx.images.depth_start_holes(surface.base, layers, stencil).into_iter().map(|h| h.name), stencil);
             let cover = rect.map(|rect| self.wrote.covers(surface.base, plane, reads::view_word(regs, plane, 0), rect));
             if names.is_empty() || cover.is_some() {
-                production(Some(visit), DEPTH_LOAD, part, Some(surface.base),
-                    depth_plane_load_proved_check::<true>(names.is_empty(), || cover == Some(true)));
+                let readable = depth_plane_load_proved(names.is_empty(), || cover == Some(true));
+                visit.check(DEPTH_LOAD, part, Outcome::Exact(readable), Some(surface.base));
             } else {
-                let branches = [false, true].map(|cover| depth_plane_load_proved_check::<true>(false, || cover).branch.unwrap());
-                visit.production_partition(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover),
-                    Some(surface.base), branches);
+                visit.check(DEPTH_LOAD, part, Outcome::Unresolved("depth_load_rectangle_absent"), Some(surface.base));
             }
-            if cover == Some(false) && !names.is_empty() && names.iter().all(|n| n == "read_before_write") {
-                // The writer either covers the requested rectangle in this
-                // plane/layer book or it does not. Both edges of that
-                // consumed boolean reach the same depth load predicate.
-                let branches = [false, true].map(|cover| depth_plane_load_proved_check::<true>(false, || cover).branch.unwrap());
-                visit.production_partition(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover),
-                    Some(surface.base), branches);
+            if cover == Some(false) && names.iter().all(|n| n == "read_before_write")
+                && !names.is_empty() && let Some(rect) = rect
+            {
+                depth_writer_partition(
+                    visit, surface.base, plane, reads::view_word(regs, plane, 0), rect,
+                );
+                visit.check(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover), Some(surface.base));
             }
         }
     }
 }
 
 const RESOLVE_RECORDING_EXTENT: DrawRule = DrawRule::new(
-    "draw.resolve.recording_extent", "resolve_render_area_over_device",
+    "draw.resolve.recording_extent", refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT,
     "VUID-VkRenderingInfo-pNext-07815 and VUID-VkRenderingInfo-pNext-07816",
 );
 
-pub(super) fn what_if_resolve_render_area(pair: &super::super::msaa::ResolvePair, proof: Option<&'static str>, visit: &mut DrawVisit<'_>) {
-    let extent = (u64::from(pair.source.width) << 32) | u64::from(pair.source.height);
-    // The resolve recorder has no device-limit decision for this area.
-    // The attachless draw predicate cannot certify a different path.
-    let record = |visit: &mut DrawVisit<'_>| {
-        visit.check(RESOLVE_RECORDING_EXTENT, 0, Outcome::Unresolved("resolve_framebuffer_extent_production_check_absent"), Some(extent));
-    };
-    if let Some(proof) = proof {
-        visit.guarded(proof, record);
-    } else {
-        record(visit);
-    }
+pub(super) fn record_resolve_extent((width, height): (u32, u32), result: &Result<(), &'static str>, visit: &mut DrawVisit<'_>) {
+    let extent = (u64::from(width) << 32) | u64::from(height);
+    visit.result(RESOLVE_RECORDING_EXTENT, 0, result, Some(extent));
 }
 
 const RESOLVE_UNREACHED: DrawRule = DrawRule::new(
@@ -1821,19 +1833,128 @@ pub(super) fn what_if_table_selection(
     visit.table_index_partition(STAGE_TABLE_SELECTION, part, res as u64, entries, refusal, below, at_or_above);
 }
 
-fn selected_arguments_check(selection: rdna::kernels::SelectedDrawArguments) -> ProductionCheck<bool> {
-    ProductionCheck::new::<true>("rdna/kernels.rs::draw_argument_ordinal_selected", selection.entered(), |entered| {
-        if *entered { Ok(()) } else { Err("indirect_no_selected_record") }
-    })
-}
-
 fn what_if_zero(visit: &mut DrawVisit<'_>, count: Option<u32>) {
     if let Some(count) = count {
-        production_selector(visit, ZERO_WORK, 0, Some(u64::from(count)), "zero_work", zero_draw_count_check::<true>(count));
+        visit.check(ZERO_WORK, 0, Outcome::Selector { taken: zero_draw_count(count), route: "zero_work" }, Some(u64::from(count)));
     } else {
-        let cases = [0, 1].map(|count| zero_draw_count_check::<true>(count).branch.unwrap());
-        visit.production_partition(ZERO_WORK, 0, Outcome::ZeroDepends, None, cases);
+        let mut probe = |count, class| {
+            if let Some(mut evaluation) = visit.packet_field_evaluation(ZERO_WORK, 0, "packet_count", class) {
+                admit_packet_zero_work(&mut evaluation, count)
+            } else {
+                zero_draw_count(count)
+            }
+        };
+        let zero = probe(0, "zero");
+        let nonzero = probe(1, "nonzero");
+        visit.check(ZERO_WORK, 0, if zero && !nonzero { Outcome::ZeroDepends } else { Outcome::Unresolved("packet_count_partition_changed") }, None);
     }
+}
+
+fn what_if_sgpr(visit: &mut DrawVisit<'_>, loc: Option<u32>, instance: bool) {
+    let part = u8::from(instance);
+    if let Some(loc) = loc {
+        let pass = admit_packet_sgpr_location(&mut rdna::seal::Evaluation::off(), loc, instance);
+        visit.check(INDIRECT_SGPR, part, Outcome::Exact(pass), Some(u64::from(loc)));
+        return;
+    }
+    let cases = [(0, "zero", true), (1, "invalid_low", false), (GS_USER_DATA, "first_sgpr", true),
+        (GS_USER_DATA + 31, "last_sgpr", true), (GS_USER_DATA + 32, "invalid_high", false)];
+    let mut agrees = true;
+    for (word, class, expected) in cases.into_iter().take(if instance { 5 } else { 2 }) {
+        let pass = if let Some(mut evaluation) = visit.packet_field_evaluation(INDIRECT_SGPR, part, "sgpr_word", class) {
+            admit_packet_sgpr_location(&mut evaluation, word, instance)
+        } else {
+            admit_packet_sgpr_location(&mut rdna::seal::Evaluation::off(), word, instance)
+        };
+        agrees &= pass == expected;
+    }
+    let outcome = if !agrees { Outcome::Unresolved("sgpr_location_partition_changed") }
+        else if instance { Outcome::DrawDomain(Domain::ZeroOrRange { first: GS_USER_DATA, last: GS_USER_DATA + 31 }) }
+        else { Outcome::MaskEqual { mask: u32::MAX, expected: 0 } };
+    visit.check(INDIRECT_SGPR, part, outcome, None);
+}
+
+fn what_if_indirect_capacity(visit: &mut DrawVisit<'_>, max: u32) -> Outcome {
+    let limit = max.max(1);
+    let mut agrees = true;
+    // The reported device limit is the sole cutoff for a u32 packet count.
+    // A u32::MAX limit has no feasible above-limit class for that report.
+    for (count, class, fits) in [(Some(limit), "limit_or_less", true), (limit.checked_add(1), "above_limit", false)] {
+        let Some(count) = count else { continue };
+        let passed = if let Some(mut evaluation) = visit.packet_field_evaluation(INDIRECT_COUNT, 0, "offered_capacity", class) {
+            admit_indirect_capacity(&mut evaluation, count, max)
+        } else {
+            indirect_count_fits(count, max)
+        };
+        agrees &= passed == fits;
+    }
+    if agrees { Outcome::Interval { pass_through: limit } }
+    else { Outcome::Unresolved("indirect_device_capacity_partition_changed") }
+}
+
+fn what_if_stride(visit: &mut DrawVisit<'_>, record: u64) {
+    let min = record as u32;
+    let scenario = if record == 20 { "indexed_record" } else { "nonindexed_record" };
+    let mut agrees = true;
+    for (stride, class, expected) in [(min - 4, "short", false), (min, "aligned", true), (min + 1, "unaligned", false)] {
+        let pass = if let Some(mut evaluation) = visit.packet_field_evaluation(INDIRECT_STRIDE, 0, scenario, class) {
+            admit_packet_stride(&mut evaluation, stride, record)
+        } else {
+            indirect_stride_ok(stride, record)
+        };
+        agrees &= pass == expected;
+    }
+    let outcome = if agrees { Outcome::DrawDomain(Domain::Stride { min }) } else { Outcome::Unresolved("indirect_stride_partition_changed") };
+    visit.check(INDIRECT_STRIDE, 0, outcome, None);
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::seal::WitnessBatch {
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for (opcode, supported) in [(op::DRAW_INDEX_AUTO, true), (op::DRAW_INDEX_2, true), (0, false)] {
+        let mut evaluation = visit.draw_opcode_evaluation().unwrap();
+        assert_eq!(admit_opcode(&mut evaluation, opcode), supported);
+    }
+    assert_eq!(what_if_indirect_capacity(&mut visit, 1), Outcome::Interval { pass_through: 1 });
+    assert_eq!(what_if_indirect_capacity(&mut visit, u32::MAX), Outcome::Interval { pass_through: u32::MAX });
+    for width in [2, 4] {
+        assert_eq!(missing_restart_word(&mut visit, width), Outcome::MaskEqual { mask: u32::MAX, expected: restart_value(width) });
+    }
+    what_if_zero(&mut visit, None);
+    what_if_sgpr(&mut visit, None, false);
+    what_if_sgpr(&mut visit, None, true);
+    for (part, mask) in [INDIRECT_DRAW_INDEX_LOC, INDIRECT_START_INDEX_ENABLE, INDIRECT_DRAW_INDEX_ENABLE, INDIRECT_USE_VGPRS].into_iter().enumerate() {
+        capture_mask(&mut visit, INDIRECT_FLAGS, part as u8, None, mask, None);
+    }
+    assert_eq!(geometry_mode_partition(&mut visit), 3);
+    assert_eq!(index_type_partition(&mut visit), 3);
+    missing_count_delivery(&mut visit);
+    missing_set_base_delivery(&mut visit);
+    missing_pops_delivery(&mut visit, rdna::translate::pops::WAVE_DELIVERY);
+    for width in [2, 4] {
+        alignment_partition(&mut visit, INDEX_BASE_ALIGN, 0, width);
+        alignment_partition(&mut visit, RANGE_ALIGN, 0, width);
+        index_offset_partition(u64::MAX & !(width - 1), width, &mut visit);
+        index_base_partition(1, width, &mut visit);
+    }
+    for part in [1, 2, 5] {
+        alignment_partition(&mut visit, RANGE_ALIGN, part, 4);
+    }
+    indirect_address_partition(u64::MAX - 7, &mut visit);
+    // The route's two branches are selected separately by the register proof.
+    for mode in 0..8 {
+        let mut evaluation = visit.packet_range_evaluation("draw.color_route", "cb_route").unwrap();
+        assert_eq!(admit_cb_resolve_mode(&mut evaluation, mode), mode == targets::CB_MODE_RESOLVE);
+    }
+    capture_mask(&mut visit, INDIRECT_COUNT_ALIGN, 0, None, INDIRECT_COUNT_ALIGNMENT, None);
+    for indexed in [false, true] { what_if_stride(&mut visit, record_bytes(indexed)); }
+    for (max, offset, count, class, ok) in [(3, 2, 1, "within", true), (u32::MAX, u32::MAX, 1, "past", false)] {
+        let mut evaluation = visit.packet_field_evaluation(INDEX_MAX, 0, "indexed_span", class).unwrap();
+        assert_eq!(admit_packet_index_extent(&mut evaluation, max, offset, count), ok);
+    }
+    scope.take_sealed()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1901,13 +2022,13 @@ pub(super) fn walk_argument_array(
 }
 
 fn visit_indirect_record(visit: &mut DrawVisit<'_>, indexed: bool, slot: Option<u32>, limit: u32, raw: [ArgumentWord; 5]) {
-    use rdna::kernels::{draw_arg_index_end, draw_arg_instance, draw_arg_vertex};
+    use rdna::kernels::{DrawArgField, draw_arg_index_end, evaluate_draw_arg_index};
     let first = raw[2];
     let vertex = if indexed { raw[3] } else { first };
     let instance = if indexed { raw[4] } else { raw[3] };
-    visit_argument_zero(visit, INDIRECT_RECORD_VERTEX, vertex, draw_arg_vertex);
+    visit_argument_zero(visit, INDIRECT_RECORD_VERTEX, vertex, DrawArgField::Vertex);
     let instance_zero = |visit: &mut DrawVisit<'_>| {
-        visit_argument_zero(visit, INDIRECT_RECORD_INSTANCE, instance, |word| draw_arg_instance(true, word));
+        visit_argument_zero(visit, INDIRECT_RECORD_INSTANCE, instance, DrawArgField::Instance);
     };
     match slot {
         Some(0) => instance_zero(visit),
@@ -1929,9 +2050,24 @@ fn visit_indirect_record(visit: &mut DrawVisit<'_>, indexed: bool, slot: Option<
                 Some((first.exact.unwrap_or(0), count.exact.unwrap_or(1))),
                 Some((first.exact.unwrap_or(u32::MAX), count.exact.unwrap_or(u32::MAX))),
             ];
-            visit.argument_partition(INDIRECT_RECORD_INDEX,
-                Outcome::DrawDomain(Domain::IndirectIndexEnd { limit, first: first.exact, count: count.exact }),
-                candidates.into_iter().flatten().map(|(first, count)| draw_arg_index_end(first, count, limit)));
+            let mut agrees = true;
+            for (start, length) in candidates.into_iter().flatten() {
+                let within = u64::from(start) + u64::from(length) <= u64::from(limit);
+                let class = if length == 0 { "zero_index_count" }
+                    else if within { "within_index_limit" } else { "past_index_limit" };
+                let checked = if let Some(mut evaluation) = visit.argument_evaluation(DrawArgField::IndexEnd, class) {
+                    evaluate_draw_arg_index(&mut evaluation, start, length, limit)
+                } else {
+                    draw_arg_index_end(start, length, limit)
+                };
+                agrees &= checked.passed() == (length == 0 || within);
+            }
+            let outcome = if agrees {
+                Outcome::DrawDomain(Domain::IndirectIndexEnd { limit, first: first.exact, count: count.exact })
+            } else {
+                Outcome::Unresolved("indirect_index_partition_disagrees_with_native_predicate")
+            };
+            visit.check(INDIRECT_RECORD_INDEX, 0, outcome, None);
             if let Some((first, count)) = first.exact.or(first.tainted).zip(count.exact.or(count.tainted)) {
                 visit.argument_check(INDIRECT_RECORD_INDEX, pack(first, count), draw_arg_index_end(first, count, limit), true);
             }
@@ -1941,21 +2077,169 @@ fn visit_indirect_record(visit: &mut DrawVisit<'_>, indexed: bool, slot: Option<
     }
 }
 
-fn visit_argument_zero(visit: &mut DrawVisit<'_>, rule: DrawRule, word: ArgumentWord, predicate: impl Fn(u32) -> rdna::kernels::DrawArgWitness) {
+fn visit_argument_zero(visit: &mut DrawVisit<'_>, rule: DrawRule, word: ArgumentWord, field: rdna::kernels::DrawArgField) {
+    use rdna::kernels::evaluate_draw_arg_word;
+    let predicate = |word| evaluate_draw_arg_word(&mut rdna::seal::Evaluation::off(), field, true, word);
     if let Some(word) = word.exact {
         visit.argument_check(rule, u64::from(word), predicate(word), false);
     } else {
-        // The resolver tests only word != 0 with require_zero fixed here.
-        // Zero and all nonzero u32s are the two exhaustive equivalence classes.
-        // Evaluate both through the resolver predicate; these carry no witness.
-        let checks = [predicate(0), predicate(1)];
-        let outcome = match checks.map(|check| check.passed()) {
-            [true, false] => wifdraw::mask(None, u32::MAX, 0),
-            _ => Outcome::Unresolved("indirect_zero_word_partition_changed"),
+        // Zero and nonzero are exhaustive when the packet requires a zero word.
+        let mut probe = |word, class| {
+            if let Some(mut evaluation) = visit.argument_evaluation(field, class) {
+                evaluate_draw_arg_word(&mut evaluation, field, true, word).passed()
+            } else {
+                predicate(word).passed()
+            }
         };
-        visit.argument_partition(rule, outcome, checks);
+        let accepts_zero = probe(0, "zero_word");
+        let refuses_nonzero = !probe(1, "nonzero_word");
+        let outcome = if accepts_zero && refuses_nonzero { wifdraw::mask(None, u32::MAX, 0) }
+            else { Outcome::Unresolved("indirect_word_partition_disagrees_with_native_predicate") };
+        visit.check(rule, 0, outcome, None);
         if let Some(word) = word.tainted {
             visit.argument_check(rule, u64::from(word), predicate(word), true);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn seal_argument_fixtures() -> rdna::seal::WitnessBatch {
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let at = At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    visit_indirect_record(&mut visit, true, Some(0), 1, [ArgumentWord::default(); 5]);
+    let batch = scope.take_sealed();
+    let mut outcomes = batch.events().map(|(event, _, input)| (input.class, event.outcome())).collect::<Vec<_>>();
+    outcomes.sort_unstable();
+    use rdna::seal::Outcome::{Fail, Pass};
+    assert_eq!(outcomes, [
+        ("nonzero_word", Fail), ("nonzero_word", Fail), ("past_index_limit", Fail),
+        ("within_index_limit", Pass), ("zero_index_count", Pass), ("zero_word", Pass), ("zero_word", Pass),
+    ]);
+    batch
+}
+
+pub(super) fn depth_writer_partition(visit: &mut DrawVisit<'_>, base: u64, plane: reads::Plane, view: u32, rect: reads::Rect) {
+    // Known earlier writes cannot cover this well-defined read. The absent
+    // writer can provide a covering write in this same plane and view, or
+    // leave at least one requested pixel unproved. The native book tests
+    // both hypotheses with all surface, plane, and view operands fixed.
+    let empty = reads::Wrote::default();
+    let mut full = reads::Wrote::default();
+    full.add(base, plane, view, rect);
+    for (book, class) in [(&empty, "uncovered"), (&full, "covered")] {
+        if let Some(mut evaluation) = visit.depth_writer_evaluation(plane == reads::Plane::Stencil, class) {
+            admit_depth_load(&mut evaluation, false, || book.covers(base, plane, view, rect));
+        }
+    }
+}
+
+pub(super) fn pixel_storage_partition(
+    visit: &mut DrawVisit<'_>, regs: &Regs, tgt: &Targets, early: bool, offered: bool,
+) -> u64 {
+    let shader = targets::ctx(regs, targets::DB_SHADER_CONTROL);
+    let mut pass = 0;
+    for (writes, class) in [(false, "no_memory_write"), (true, "memory_write")] {
+        let order = Some(targets::ps_order(shader, writes, offered));
+        let result = if let Some(mut evaluation) = visit.varied_draw_evaluation("draw.program.pixel_storage_order", class, u64::from(offered)) {
+            admit_pixel_storage(&mut evaluation, regs, tgt, early, order)
+        } else {
+            pixel_storage_admission::<false>(regs, tgt, early, order).value
+        };
+        pass |= u64::from(result.is_ok()) << u32::from(writes);
+    }
+    pass
+}
+
+pub(super) fn pixel_test_partition(visit: &mut DrawVisit<'_>, program: &GraphicsProgram, shader: u32, early_and_late: bool) -> u64 {
+    let mut bits = 0;
+    for (writes, class) in [(false, "no_memory_write"), (true, "memory_write")] {
+        let matches = if let Some(mut evaluation) = visit.varied_draw_evaluation("draw.program.pixel_tests_declaration", class, u64::from(early_and_late)) {
+            admit_tests_declaration(&mut evaluation, program, shader, writes, early_and_late)
+        } else {
+            stored_tests_match(program, shader, writes, early_and_late)
+        };
+        bits |= u64::from(matches) << u32::from(writes);
+    }
+    bits
+}
+
+fn missing_pops_delivery(visit: &mut DrawVisit<'_>, required: u32) {
+    // PA_SC_SHADER_CONTROL was not delivered in this snapshot. All required
+    // bits set are one class, and any required bit missing is the other.
+    // Known other operands of the draw and the required mask stay fixed.
+    let one_bit = required & required.wrapping_neg();
+    for control in [required, required & !one_bit] {
+        if let Some(mut evaluation) = visit.pops_delivery_evaluation() {
+            let _ = rdna::translate::pops::admit_pops_delivery(&mut evaluation, required, control);
+        }
+    }
+}
+
+fn missing_count_delivery(visit: &mut DrawVisit<'_>) {
+    // NUM_INSTANCES delivery, by the packet or seed, is the only condition
+    // this predicate asks for. Its result does not synthesize a draw count.
+    for delivered in [false, true] {
+        if let Some(mut evaluation) = visit.draw_delivery_evaluation("draw.instances.proof") {
+            let _ = admit_instance_count(&mut evaluation, delivered);
+        }
+    }
+}
+
+fn missing_set_base_delivery(visit: &mut DrawVisit<'_>) {
+    // SET_BASE accepts an aligned address. Its delivery decision is
+    // invariant over that value, so one aligned address witnesses presence.
+    // The premise never supplies this representative to the address consumer.
+    for base in [None, Some(crate::mem::GUEST_BASE)] {
+        if let Some(mut evaluation) = visit.draw_delivery_evaluation("draw.indirect.set_base") {
+            let _ = admit_indirect_base(&mut evaluation, base);
+        }
+    }
+}
+
+fn geometry_mode_partition(visit: &mut DrawVisit<'_>) -> u64 {
+    let mut passes = 0;
+    for mode in (0..8).filter(|&mode| !targets::is_cb_resolve_mode(mode)) {
+        let admitted = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.geometry.cb_mode", "geometry_cb_mode") {
+            targets::admit_geometry_color_mode(&mut evaluation, mode)
+        } else {
+            targets::geometry_mode_supported(mode)
+        };
+        passes |= u64::from(admitted) << mode;
+    }
+    passes
+}
+
+fn indirect_address_partition(base: u64, visit: &mut DrawVisit<'_>) {
+    let max = (u64::MAX - base).min(u64::from(u32::MAX)) as u32;
+    for offset in [Some(max), max.checked_add(1)].into_iter().flatten() {
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.indirect.byte_address", "set_base_offset") {
+            admit_indirect_address(&mut evaluation, base, offset);
+        }
+    }
+}
+
+fn index_offset_partition(base: u64, width: u64, visit: &mut DrawVisit<'_>) {
+    // At a fixed aligned base and width, every u32 offset through the
+    // quotient fits. The next offset represents all larger offsets.
+    let max = ((u64::MAX - base) / width).min(u64::from(u32::MAX)) as u32;
+    for offset in [Some(max), max.checked_add(1)].into_iter().flatten() {
+        let class = if width == 2 { "index_u16" } else { "index_u32" };
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.byte_address", class) {
+            admit_index_address(&mut evaluation, base, offset, width);
+        }
+    }
+}
+
+fn index_base_partition(offset: u32, width: u64, visit: &mut DrawVisit<'_>) {
+    // Preserve the captured element index. The greatest aligned base at or
+    // below MAX - bytes fits. Advancing by one element is the first overflow.
+    let bytes = u64::from(offset) * width;
+    let last = (u64::MAX - bytes) & !(width - 1);
+    for base in [Some(last), last.checked_add(width)].into_iter().flatten() {
+        let class = if width == 2 { "index_u16" } else { "index_u32" };
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.byte_address", class) {
+            admit_index_address(&mut evaluation, base, offset, width);
         }
     }
 }
@@ -1963,8 +2247,23 @@ fn visit_argument_zero(visit: &mut DrawVisit<'_>, rule: DrawRule, word: Argument
 fn alignment_partition(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, alignment: u64) {
     // The formats of these operands require 2- or 4-byte alignment.
     // Divisibility partitions all offsets into aligned and misaligned classes.
-    let cases = [0, 1].map(|offset| range_offset_aligned_check::<true>(offset, alignment).branch.unwrap());
-    visit.production_partition(rule, part, Outcome::MaskEqual { mask: alignment as u32 - 1, expected: 0 }, None, cases);
+    let class = match (rule.id(), part, alignment) {
+        ("draw.range.device_alignment", 1, 4) => "indirect_count",
+        ("draw.range.device_alignment", 2, 4) => "indirect_records",
+        ("draw.range.device_alignment", 5, 4) => "instance_ids",
+        (_, 0, 2) => "index_u16",
+        (_, 0, 4) => "index_u32",
+        _ => {
+            visit.check(rule, part, Outcome::Unresolved("alignment_partition_not_proved"), None);
+            return;
+        }
+    };
+    for offset in [0, 1] {
+        if let Some(mut evaluation) = visit.packet_range_evaluation(rule.id(), class) {
+            admit_range_alignment(&mut evaluation, offset, alignment);
+        }
+    }
+    visit.check(rule, part, Outcome::MaskEqual { mask: alignment as u32 - 1, expected: 0 }, None);
 }
 
 fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, align: u64, alignment: &'static str, writer: &'static str, visit: &mut DrawVisit<'_>) -> Option<super::super::issue::seam::BufRef> {
@@ -2038,18 +2337,22 @@ fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, 
     }
 }
 
-fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence, shadow: Option<&mut DrawVisit<'_>>) {
+fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) {
     cx.images.observe_texture(cx.io.arena, raw, write, uses, evidence);
     if !read { return; }
     let t = Tsharp::decode(raw);
     let (lo, hi) = if write { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
     let layers = super::super::images::texture_layers(raw);
-    if let Ok(r) = super::super::images::texture_bytes(raw) {
-        if cx.unrun.covers_memory(r) {
-            observe_writers(cx, r, hole::READ_BEFORE_WRITE, evidence);
-        }
+    let bytes = super::super::images::texture_bytes(raw);
+    // The storage read uses view contents and taint. Its legacy survey also
+    // reports possible byte writers, which do not decide the storage read.
+    let hit = bytes.is_ok_and(|range| cx.unrun.covers_memory(range));
+    if hit && let Ok(range) = bytes {
+        observe_writers(cx, range, hole::READ_BEFORE_WRITE, evidence);
     }
-    if let Some(visit) = shadow { cx.images.what_if_read_view(t.base, lo, hi, layers, visit); }
+    if let Some(visit) = shadow {
+        cx.images.what_if_read_view(t.base, lo, hi, layers, visit);
+    }
     cx.images.observe_image_reads(t.base, lo, hi, layers, evidence);
 }
 
@@ -2087,9 +2390,16 @@ pub(super) fn observe_draw_state(
     let primitive = production(visit, rule, 0, Some(u64::from(prim)), state_predicate::topology::<true>(prim));
     if !regs.proven_addr(0x30908) && let Some(visit) = &mut shadow {
         // PRIM_TYPE is six bits. The decoder decides each encoding.
-        let checks = std::array::from_fn::<_, 64, _>(|n| state_predicate::topology::<true>(n as u32));
-        let outcome = wifdraw::field(None, 64, |n| checks[n as usize].value.is_ok());
-        visit.production_partition(rule, 0, outcome, None, checks.into_iter().filter_map(|check| check.branch));
+        let mut bits = 0;
+        for encoding in 0..64 {
+            let result = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.state.topology", "primitive_encoding") {
+                admit_draw_topology(&mut evaluation, encoding)
+            } else {
+                state_predicate::topology::<false>(encoding).value
+            };
+            bits |= u64::from(result.is_ok()) << encoding;
+        }
+        visit.check(rule, 0, Outcome::Finite { encodings: 64, pass_bits: bits }, None);
     }
     let topology = match primitive {
         Ok(topology) => Some(topology),

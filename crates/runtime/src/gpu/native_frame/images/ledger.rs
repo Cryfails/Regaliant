@@ -839,14 +839,31 @@ impl<D: ImageDiagnostics> Ledger<D> {
     /// The attachment read is bounded by a pixel rectangle in the actual rendered cell.
     /// Refused and alias writes remove the old cover before later writes can add proof again.
     pub(super) fn unproven_attachment(&self, k: (u64, u32, u32), rect: CoverRect, extent: (u32, u32), created: bool, incomplete: bool) -> Option<&'static str> {
-        let refused = self.refused.contains(&k);
         if self.pending_color_store(k) {
             return Some("color_attachment_store_pending");
         }
+        self.settled_attachment_contents(&mut rdna::seal::Evaluation::off(), k, rect, extent, created, incomplete)
+    }
+
+    pub(super) fn settled_attachment_contents<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, k: (u64, u32, u32), rect: CoverRect,
+        extent: (u32, u32), created: bool, incomplete: bool,
+    ) -> Option<&'static str> {
+        let result = self.attachment_contents_predicate(evaluation, k, rect, extent, created, incomplete);
+        rdna::consume_decision!(P, evaluation, "draw.attachment.cell.contents", result)
+    }
+
+    fn attachment_contents_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, k: (u64, u32, u32), rect: CoverRect,
+        extent: (u32, u32), created: bool, incomplete: bool,
+    ) -> Option<&'static str> {
         if self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
-            return None;
+            rdna::decide!(P, evaluation, "draw.attachment.cell.covered", None)
+        } else {
+            let reason = unproven_name(false, self.refused.contains(&k), self.named.contains(&k.0), created, incomplete)
+                .unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN);
+            rdna::decide!(P, evaluation, "draw.attachment.cell.uncovered", Some(reason))
         }
-        Some(unproven_name(false, refused, self.named.contains(&k.0), created, incomplete).unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN))
     }
 
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
@@ -1302,6 +1319,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Create a new interpretation. If Vulkan creation fails, put back the image and write rows the reshape parked.
     pub(super) fn create_reshaped(&mut self, io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>) -> Result<(), &'static str> {
+        self.admit_create_reshaped(&mut rdna::seal::Evaluation::off(), io, plan, reshaped)
+    }
+
+    #[inline(always)]
+    pub(super) fn admit_create_reshaped<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+    ) -> Result<(), &'static str> {
+        let result = self.create_reshaped_predicate(evaluation, io, plan, reshaped);
+        rdna::consume_decision!(P, evaluation, "draw.target.create_reshape.admission", result)
+    }
+
+    fn create_reshaped_predicate<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+    ) -> Result<(), &'static str> {
         let base = plan.base;
         if let Err(why) = self.create(io, plan) {
             if reshaped.is_some() {
@@ -1310,7 +1341,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.surf_insert(base, p.e);
                 }
             }
-            return Err(why);
+            return rdna::decide!(P, evaluation, "draw.target.create_reshape.refused", Err(why));
         }
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
@@ -1325,7 +1356,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         self.early_readers_named(io, base);
-        Ok(())
+        rdna::decide!(P, evaluation, "draw.target.create_reshape.completed", Ok(()))
     }
 
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are

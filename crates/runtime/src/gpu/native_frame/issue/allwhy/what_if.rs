@@ -37,6 +37,7 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     type Totals: Default;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
 
+    fn frame(_index: usize) -> Self::Frame { Self::Frame::default() }
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
@@ -63,6 +64,10 @@ impl Policy for On {
     type Frame = Scope;
     type Totals = Summary;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
+
+    fn frame(index: usize) -> Scope {
+        Scope { sealed_run: Some(rdna::seal::Run::Replay { capture: index as u64 }), ..Scope::default() }
+    }
 
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
@@ -424,6 +429,8 @@ pub(crate) struct Scope {
     sealed: rdna::seal::WitnessBatch,
     image_sealed: Vec<rdna::seal::WitnessBatch>,
     image_shadows: Vec<rdna::seal::Shadows>,
+    sealed_run: Option<rdna::seal::Run>,
+    draw_shadows: rdna::seal::Shadows,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -459,6 +466,16 @@ struct Snapshot {
 }
 
 impl Scope {
+    #[cfg(test)]
+    pub(crate) fn seal_fixture() -> Self {
+        Self { sealed_run: Some(rdna::seal::Run::Fixture), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_sealed(&mut self) -> rdna::seal::WitnessBatch {
+        std::mem::take(&mut self.sealed)
+    }
+
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn native_outcomes(
         &self, rule: Rule, part: u8,
@@ -935,6 +952,7 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        wifdraw::report_sealed_draw(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
@@ -988,7 +1006,7 @@ impl Scope {
                     records.write_to(text);
                 }
                 if let Some(native) = check.native {
-                    text.push_str(" native_predicate=yes");
+                    text.push_str(" survey_predicate=yes");
                     native.write_branch(text);
                 }
                 if check.compute_native.is_some() {

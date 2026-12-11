@@ -29,10 +29,18 @@ struct Row {
 
 impl Row {
     #[inline]
-    fn permits<const REPORT: bool>(&self, word: u32, slot: u32, visit: Option<&mut Visit<'_>>) -> bool {
-        let rule = DrawRule::new(self.refusal, self.refusal, REGISTERS);
-        decide::<REPORT>(visit, rule, slot as u8, word & !self.listed == 0,
-            Some(u64::from(word)), None, DecisionForm::Exact)
+    fn permits<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32) -> bool {
+        if word & !self.listed == 0 {
+            rdna::decide!(P, evaluation, "draw.target.reserved_bits.clear", true)
+        } else {
+            rdna::decide!(P, evaluation, "draw.target.reserved_bits.set", false)
+        }
+    }
+
+    #[inline]
+    fn admit<P: rdna::seal::EvaluationPolicy>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32) -> bool {
+        let permitted = self.permits(evaluation, word);
+        rdna::consume_decision!(P, evaluation, "draw.target.reserved_bits.admission", permitted)
     }
 }
 
@@ -86,7 +94,7 @@ const HTILE: &[Row] = &[
 
 /// The first row of `rows` (slot `n`) whose register has a bit set outside its listed fields.
 fn first(regs: &Regs, rows: &[Row], n: u32) -> Option<&'static str> {
-    rows.iter().find(|r| !r.permits::<false>(ctx(regs, r.addr + r.stride * n), n, None)).map(|r| r.refusal)
+    rows.iter().find(|r| !r.admit(&mut rdna::seal::Evaluation::off(), ctx(regs, r.addr + r.stride * n))).map(|r| r.refusal)
 }
 
 /// Refuses the draw by the name of the first register of its targets that has a reserved bit set: `Ok` when every register the
@@ -117,14 +125,14 @@ fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evid
         let addr = row.addr + row.stride * slot;
         if !regs.proven_addr(addr) {
             evidence.unevaluated(row.refusal);
-        } else if !row.permits::<false>(ctx(regs, addr), slot, None) {
+        } else if !row.admit(&mut rdna::seal::Evaluation::off(), ctx(regs, addr)) {
             evidence.failure(row.refusal);
             evidence.detail(row.refusal, format!("{addr:#x}"));
         }
     }
 }
 
-use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DecisionForm, DrawRule, REGISTERS, Visit, decide}};
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS, Visit}};
 
 fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, guard: &'static str, visit: &mut Visit<'_>) {
     let evaluate = |visit: &mut Visit<'_>| {
@@ -135,14 +143,27 @@ fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, gu
             match (selected, word) {
                 (Some(false), _) => visit.check(id, slot as u8, Outcome::NotApplicable(guard), word.map(u64::from)),
                 (_, Some(word)) => {
-                    row.permits::<true>(word, slot, Some(visit));
+                    let permitted = row.admit(&mut rdna::seal::Evaluation::off(), word);
+                    visit.check(id, slot as u8, Outcome::Exact(permitted), Some(u64::from(word)));
                 }
                 (_, None) => {
                     // The listed bits never affect this decision. The unlisted
                     // projection is either zero or has at least one bit set.
                     debug_assert_ne!(!row.listed, 0);
-                    visit.check(id, slot as u8, super::wifdraw::partition_mask(!row.listed, 0,
-                        |word| row.permits::<false>(word, slot, None)), None);
+                    let reserved = !row.listed;
+                    let first_reserved = 1 << reserved.trailing_zeros();
+                    let probe = |visit: &mut Visit<'_>, class, word| {
+                        if let Some(mut evaluation) = visit.reserved_bits_evaluation(id, slot, guard, class) {
+                            row.admit(&mut evaluation, word)
+                        } else {
+                            row.admit(&mut rdna::seal::Evaluation::off(), word)
+                        }
+                    };
+                    let allowed = probe(visit, "no_reserved_bits", 0);
+                    let refused = !probe(visit, "reserved_bits_set", first_reserved);
+                    let outcome = if allowed && refused { Outcome::MaskEqual { mask: reserved, expected: 0 } }
+                        else { Outcome::Unresolved("reserved_bit_partition_disagrees_with_native_predicate") };
+                    visit.check(id, slot as u8, outcome, None);
                 }
             }
         }
@@ -187,6 +208,28 @@ pub(super) fn observe(regs: &Regs, _colors: &[Option<ColorTarget>; MAX_COLOR], d
         if d.has_stencil { observe_rows(regs, S_PLANE, 0, evidence); }
         if ctx(regs, 0x28040) & (1 << 29) != 0 { observe_rows(regs, HTILE, 0, evidence); }
     }
+}
+
+#[cfg(test)]
+pub(super) fn seal_fixtures() -> rdna::seal::WitnessBatch {
+    use crate::gpu::native_frame::issue::allwhy::what_if::Scope;
+    use crate::gpu::native_frame::compute::At;
+
+    let mut scope = Scope::seal_fixture();
+    let at = At { queue: 0, submit: 1, seq: 1, packet: 0x20 };
+    let mut visit = Visit { at, scope: &mut scope };
+    let regs = Regs::unwritten();
+    what_if_slot(&regs, 0, Some(false), &mut visit);
+    assert_eq!(scope.take_sealed().events().count(), 0);
+    let mut visit = Visit { at, scope: &mut scope };
+    for slot in 0..MAX_COLOR as u32 {
+        what_if_slot(&regs, slot, Some(true), &mut visit);
+    }
+    what_if_depth(&regs, &mut visit);
+    let batch = scope.take_sealed();
+    assert_eq!(batch.events().count(), 2 * ((SLOT.len() + SLOT_DCC.len()) * MAX_COLOR
+        + DEPTH.len() + Z_PLANE.len() + S_PLANE.len() + HTILE.len()));
+    batch
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, Recorder, RefillUse, Surface, Use, hole};
+use super::issue::seam::{Area, BookRef, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, LevelReach, Recorder, RefillUse, Surface, Unrun, UnrunBook, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -127,6 +127,7 @@ pub mod refusal {
     /// mapping): the sampler object the view needs cannot be chosen on the CPU.
     /// A CB RESOLVE whose two slots are one image: Vulkan resolves into another image (VUID-VkRenderingAttachmentInfo-imageView-06861).
     pub const COLOR_SLOTS_ALIAS_RESOLVE: &str = "msaa_resolve_same_image";
+    pub const RESOLVE_EXTENT_OVER_DEVICE_LIMIT: &str = "resolve_extent_over_device_limit";
     pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
     /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
     pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
@@ -1685,6 +1686,27 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     state_of_faces_with::<false>(regs, t, facts, sel, indexed, faces).value
 }
 
+#[inline]
+fn draw_topology_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, prim: u32,
+) -> Result<vk::PrimitiveTopology, &'static str> {
+    match super::drawstate::primitive(prim) {
+        Ok(super::drawstate::Prim::Topology(topology)) => {
+            rdna::decide!(P, evaluation, "draw.state.topology.native", Ok(topology))
+        }
+        Ok(super::drawstate::Prim::Rect) => rdna::decide!(P, evaluation, "draw.state.topology.rectangle", Err(refusal::RECT_LIST)),
+        Err(name) => rdna::decide!(P, evaluation, "draw.state.topology.unsupported", Err(name)),
+    }
+}
+
+#[inline]
+fn admit_draw_topology<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, prim: u32,
+) -> Result<vk::PrimitiveTopology, &'static str> {
+    let topology = draw_topology_predicate(evaluation, prim);
+    rdna::consume_decision!(P, evaluation, "draw.state.topology.consume", topology)
+}
+
 // State decisions used by the draw recorder. A replay asks for the same
 // decision without having to construct or submit a Vulkan command.
 mod state_predicate {
@@ -1706,11 +1728,7 @@ mod state_predicate {
 
     result_checks! {
         topology(prim: u32) -> vk::PrimitiveTopology => {
-            ds::primitive(prim).and_then(|primitive| match primitive {
-                ds::Prim::Topology(topology) => Ok(topology),
-                // The translator lane owns rectangle expansion.
-                ds::Prim::Rect => Err(refusal::RECT_LIST),
-            })
+            admit_draw_topology(&mut rdna::seal::Evaluation::off(), prim)
         }
         polygon_mode(mode: u32, rect: bool) -> vk::PolygonMode => { ds::polygon_mode(mode, rect) }
         points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> u16 => { ds::points(topology, polygon, vs_out, size, minmax) }
@@ -1767,24 +1785,56 @@ mod state_predicate {
 }
 
 fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> ProductionCheck<Result<EmitState, &'static str>> {
-    let result = state_of_faces_inner::<OBSERVE>(regs, t, facts, sel, indexed, faces);
+    let result = state_of_faces_inner::<OBSERVE, false>(regs, t, facts, sel, indexed, faces, None);
     ProductionCheck::new::<OBSERVE>("draw.rs::state_of_faces_with", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
-fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
+const LOGIC_BLEND_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+
+const VIEWPORT_CLASSES: [&str; 16] = [
+    "viewport0", "viewport1", "viewport2", "viewport3",
+    "viewport4", "viewport5", "viewport6", "viewport7",
+    "viewport8", "viewport9", "viewport10", "viewport11",
+    "viewport12", "viewport13", "viewport14", "viewport15",
+];
+
+#[inline]
+fn state_viewport<const SEAL: bool>(
+    vte: u32, words: [u32; 6], range_free: bool, negative_one: bool, viewport: usize, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<[u32; 6], &'static str> {
+    use super::drawstate as ds;
+    if SEAL && let Some(mut evaluation) = visit.and_then(|visit| {
+        visit.exact_guard_evaluation("draw.state.viewport", 0, Some(VIEWPORT_CLASSES[viewport]))
+    }) {
+        ds::admit_viewport(&mut evaluation, vte, words, range_free, negative_one)
+    } else {
+        ds::viewport(vte, words, range_free, negative_one)
+    }
+}
+
+fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
+    regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>,
+    mut shadow: Option<&mut DrawVisit<'_>>,
+) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
     // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
     let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    let topology = state_predicate::topology::<false>(prim).value?;
+    let topology = if SEAL && regs.proven_addr(0x30908) && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.topology", 0, None))
+    {
+        admit_draw_topology(&mut evaluation, prim)
+    } else {
+        state_predicate::topology::<false>(prim).value
+    }?;
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
-    let viewport = state_predicate::viewport::<false>(ctx(regs, 0x28818), console, range_free, negative_one).value?;
+    let viewport = state_viewport::<SEAL>(ctx(regs, 0x28818), console, range_free, negative_one, 0, shadow.as_deref_mut())?;
     let (rects, vport) = targets::scissor_words(regs);
     let s = scissor_of(rects, vport, area);
     let scissor = vk::Rect2D {
@@ -1795,24 +1845,72 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
         Some(only) => (ctx(regs, 0x28814) & !3) | only,
         None => ctx(regs, 0x28814),
     };
-    let polygon = state_predicate::polygon_mode::<false>(mode, false).value?;
+    let polygon = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.polygon", 0, None))
+    {
+        ds::admit_polygon_mode(&mut evaluation, mode, false)
+    } else {
+        ds::polygon_mode(mode, false)
+    }?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    let point_size = state_predicate::points::<false>(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04)).value?;
-    state_predicate::assembly::<false>(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines).value?;
+    let point_size = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.point_size", 0, None))
+    {
+        ds::admit_points(&mut evaluation, topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))
+    } else {
+        ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))
+    }?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
+    {
+        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+    } else {
+        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+    }?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
-    state_predicate::vertex_outputs::<false>(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL).value?;
-    state_predicate::shader_control::<false>(ctx(regs, 0x2880C)).value?;
-    state_predicate::raster_registers_ms::<false>(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1).value?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.vertex_outputs", 0, None))
+    {
+        ds::admit_vs_out_outputs(&mut evaluation, ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)
+    } else {
+        ds::vs_out_outputs(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)
+    }?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.shader_control", 0, None))
+    {
+        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C))
+    } else {
+        ds::shader_control(ctx(regs, 0x2880C))
+    }?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.raster_registers", 0, None))
+    {
+        ds::admit_raster_registers_ms(&mut evaluation, regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+    } else {
+        ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+    }?;
     let dctl = ctx(regs, 0x28800);
     let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
-    let stencil = state_predicate::stencil::<false>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test).value?;
-    let (bias_on, bias, _, bias_unit) = state_predicate::depth_bias::<false>(regs, mode, false, t.depth.map(|d| d.format)).value?;
+    let stencil = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.stencil", 0, None))
+    {
+        ds::admit_stencil(&mut evaluation, stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)
+    } else {
+        ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)
+    }?;
+    let (bias_on, bias, _, bias_unit) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bias", 0, None))
+    {
+        ds::admit_depth_bias(&mut evaluation, regs, mode, false, t.depth.map(|d| d.format))
+    } else {
+        ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))
+    }?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1828,11 +1926,24 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
         bias,
     };
     let (depth_clamp, depth_clip, discard) =
-        state_predicate::clip_volume::<false>(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]).value?;
+        if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
+        {
+            ds::admit_clip_volume(&mut evaluation, ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+        } else {
+            ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+        }?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
     let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
-    if !clamp_range_fits(range_free, clamp_range) {
+    let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.clamp_range", 0, None))
+    {
+        admit_clamp_range(&mut evaluation, range_free, clamp_range)
+    } else {
+        clamp_range_fits(range_free, clamp_range)
+    };
+    if !fits {
         return Err(ds::refusal::CLAMP_RANGE);
     }
     // The viewports 1 to 15 of a draw whose vertex stage writes the viewport index (`drawstate::vs_out_viewports`): each from its own transform
@@ -1849,8 +1960,18 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
                 extra.push((Viewport(viewport), vk::Rect2D::default()));
                 continue;
             }
-            let v = state_predicate::viewport::<false>(ctx(regs, 0x28818), words, range_free, negative_one).value?;
-            if !state_predicate::viewport_clamp::<false>(ctx(regs, 0x28810), ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), [v[4], v[5]], clamp_range).value {
+            let v = state_viewport::<SEAL>(ctx(regs, 0x28818), words, range_free, negative_one, n as usize, shadow.as_deref_mut())?;
+            let clip = ctx(regs, 0x28810);
+            let zmin = ctx(regs, 0x282D0 + 8 * n);
+            let zmax = ctx(regs, 0x282D4 + 8 * n);
+            let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(VIEWPORT_CLASSES[n as usize]))
+            }) {
+                ds::admit_viewport_clamp_matches(&mut evaluation, clip, zmin, zmax, [v[4], v[5]], clamp_range)
+            } else {
+                ds::viewport_clamp_matches(clip, zmin, zmax, [v[4], v[5]], clamp_range)
+            };
+            if !fits {
                 return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
             }
             let (rects, vport) = targets::scissor_words_at(regs, n);
@@ -1862,12 +1983,36 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
         }
     }
     // The seven fields: what the registers prove, or a refusal.
-    let (bounds_on, depth_bounds) = state_predicate::depth_bounds::<false>(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)).value?;
+    let (bounds_on, depth_bounds) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bounds", 0, None))
+    {
+        ds::admit_depth_bounds(&mut evaluation, dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))
+    } else {
+        ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))
+    }?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
-    let logic = state_predicate::logic_operation::<false>(rop3).value?;
+    let logic = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_operation", 0, None))
+    {
+        ds::admit_logic_op(&mut evaluation, rop3)
+    } else {
+        ds::logic_op(rop3)
+    }?;
     let seven = Seven {
-        sample_mask: state_predicate::sample_mask::<false>(ctx(regs, 0x28C38), ctx(regs, 0x28C3C)).value?,
-        alpha_to_coverage: state_predicate::alpha_to_coverage::<false>(ctx(regs, 0x28B70)).value?,
+        sample_mask: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.sample_mask", 0, None))
+        {
+            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+        } else {
+            ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+        }?,
+        alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
+        {
+            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70))
+        } else {
+            ds::alpha_to_coverage(ctx(regs, 0x28B70))
+        }?,
         alpha_to_one: false,
         logic_enable: logic.is_some(),
         logic_op: logic,
@@ -1881,7 +2026,13 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
     let emission = RasterEmission {
         discard,
         polygon,
-        line_width: state_predicate::line_width::<false>(ctx(regs, 0x28A08), lines).value?,
+        line_width: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_width", 0, Some(if lines { "lines" } else { "non_line" })))
+        {
+            ds::admit_line_width(&mut evaluation, ctx(regs, 0x28A08), lines)
+        } else {
+            ds::line_width(ctx(regs, 0x28A08), lines)
+        }?,
         // The rasterizer's samples (`msaa::decide`, in `Targets::raster`): the count of the bound attachments, one for every draw of the saved frames.
         samples: vk::SampleCountFlags::from_raw(t.raster.samples),
     };
@@ -1889,7 +2040,13 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
     state.extra = extra;
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
-    state.line_mode = state_predicate::line_mode::<false>(ctx(regs, 0x28BDC), lines).value?;
+    state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_mode", 0, Some(if lines { "lines" } else { "non_line" })))
+    {
+        ds::admit_line_mode(&mut evaluation, ctx(regs, 0x28BDC), lines)
+    } else {
+        ds::line_mode(ctx(regs, 0x28BDC), lines)
+    }?;
     state.clamp_range = clamp_range;
     state.sample_locations = t.raster.locations;
     state.depth_attached = t.depth.is_some();
@@ -1936,10 +2093,24 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
-                if enable {
+                let logic_blend_fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(LOGIC_BLEND_SLOTS[i])))
+                {
+                    admit_logic_blend(&mut evaluation, enable)
+                } else {
+                    !enable
+                };
+                if !logic_blend_fits {
                     return Err(ds::refusal::LOGIC_OP_BLEND);
                 }
-                if !state_predicate::logic_format::<false>(slot.format).value {
+                let logic_format_supported = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_format", 0, Some(LOGIC_BLEND_SLOTS[i])))
+                {
+                    ds::admit_logic_format(&mut evaluation, slot.format)
+                } else {
+                    ds::takes_logic_op(slot.format)
+                };
+                if !logic_format_supported {
                     return Err(ds::refusal::LOGIC_OP_FLOAT);
                 }
             } else {
@@ -1948,7 +2119,14 @@ fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &D
         }
         state.colors[i] = blend;
     }
-    if !logic_slots_compatible(rop_slots) {
+    let logic_slots_fit = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_mixed_slots", 0, None))
+    {
+        admit_logic_slots(&mut evaluation, rop_slots.0, rop_slots.1)
+    } else {
+        logic_slots_compatible(rop_slots)
+    };
+    if !logic_slots_fit {
         return Err(ds::refusal::LOGIC_OP_SLOTS);
     }
     if count > 0 {
@@ -2569,26 +2747,63 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
 #[inline]
 fn table_entry_admission<const OBSERVE: bool>(
     unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore,
-    entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach,
+    entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach, shadow: Option<&mut DrawVisit<'_>>,
 ) -> ProductionCheck<Result<(), &'static str>> {
     let result = match entry {
-        Some(entry) => table_entry_unproven(unrun, images, &entry.raw, reach).map_or(Ok(()), Err),
+        Some(entry) => table_entry_unproven_with::<OBSERVE>(unrun, images, &entry.raw, reach, shadow).map_or(Ok(()), Err),
         None => Err("unusable_in_prepare"),
     };
     ProductionCheck::new::<OBSERVE>("draw.rs::table_entry_admission", result, |result| *result)
 }
 
 pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
+    table_entry_unproven_with::<false>(unrun, images, t, reach, None)
+}
+
+#[inline]
+fn table_entry_unproven_with<const OBSERVE: bool>(
+    unrun: &UnrunBook<'_>, images: &dyn ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach,
+    mut shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<&'static str> {
     if !unrun.is_replay() {
         return None;
     }
-    if super::images::texture_bytes(t).is_ok_and(|r| unrun.covers_memory(r)) {
+    let bytes = super::images::texture_bytes(t);
+    let blocked = match bytes {
+        Ok(range) => writer_range_with::<OBSERVE, true>(unrun, WriterRead::TableEntryMemory, range, shadow.as_deref_mut(), |visit, class| {
+            let missing = table_entry_contents::<false>(images, t, reach, None);
+            visit.guarded(class, |visit| visit.report_table_view_after_missing_writer(missing));
+        }),
+        Err(why) => {
+            if OBSERVE && let Some(visit) = &mut shadow {
+                let (rule, part) = WriterRead::TableEntryMemory.rule();
+                visit.check(rule, part, allwhy::what_if::Outcome::Unresolved(why), None);
+            }
+            false
+        }
+    };
+    if blocked {
         return Some(hole::READ_BEFORE_WRITE);
     }
-    // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
+    table_entry_contents::<OBSERVE>(images, t, reach, shadow)
+}
+
+// The ordered image ledger supplies the view's contents independently of the buffer writer
+// book. The native lookup is shared by a real admission and a feasible shadow continuation.
+#[inline]
+fn table_entry_contents<const OBSERVE: bool>(
+    images: &dyn ImageStore, t: &[u32; 8], reach: LevelReach, shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<&'static str> {
     let d = Tsharp::decode(t);
     let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
-    images.unproven_contents(d.base, lo, hi, super::images::texture_layers(t)).map(|(name, _level)| name)
+    let layers = super::images::texture_layers(t);
+    if OBSERVE && let Some(visit) = shadow {
+        let status = images.unproven_draw_view(d.base, lo, hi, layers, 2, visit);
+        visit.check(TEXTURE_WRITER_VIEW, 2, allwhy::what_if::Outcome::Exact(status.is_none()), Some(d.base));
+        status.map(|(name, _, _)| name)
+    } else {
+        images.unproven_contents(d.base, lo, hi, layers).map(|(name, _)| name)
+    }
 }
 
 /// The layout a sampled view of a draw is bound in, and the key purpose of its slot: the layout the draw's declared use leaves
@@ -2905,16 +3120,60 @@ fn pixel_storage_admission<const OBSERVE: bool>(
     ProductionCheck::new::<OBSERVE>("draw.rs::pixel_storage_admission", result, |result| *result)
 }
 
+#[inline]
+fn instance_table_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, invalid_form: bool, table: u64,
+    caps: impl FnOnce() -> Capabilities, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if invalid_form && let Err(name) = refuse(refusal::MULTI_INSTANCED_IDS_BASE_FORM) {
+        return rdna::decide!(P, evaluation, "draw.stage.instance_table.base_form", Err(name));
+    }
+    if !range_offset_aligned(table, 4) && let Err(name) = refuse(refusal::MULTI_INSTANCED_IDS_MISALIGNED) {
+        return rdna::decide!(P, evaluation, "draw.stage.instance_table.alignment", Err(name));
+    }
+    if !indirect_first_instance_offered(caps()) && let Err(name) = refuse(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE) {
+        return rdna::decide!(P, evaluation, "draw.stage.instance_table.unoffered", Err(name));
+    }
+    rdna::decide!(P, evaluation, "draw.stage.instance_table.admitted", Ok(()))
+}
+
+#[inline]
+fn admit_instance_table<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, invalid_form: bool, table: u64, caps: impl FnOnce() -> Capabilities,
+) -> Result<(), &'static str> {
+    let result = instance_table_predicate(evaluation, invalid_form, table, caps, Err);
+    rdna::consume_decision!(P, evaluation, "draw.stage.instance_table.consume", result)
+}
+
 fn pixel_storage_checks(regs: &Regs, tgt: &Targets, early_tests: bool, order: Option<targets::PsOrder>,
-    mut refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    pixel_storage_predicate(&mut rdna::seal::Evaluation::off(), regs, tgt, early_tests, order, refusal)
+}
+
+#[inline]
+fn pixel_storage_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, tgt: &Targets, early_tests: bool,
+    order: Option<targets::PsOrder>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
-    if early != early_tests {
-        refusal(refusal::PS_EARLY_TESTS_DIFFER)?;
+    if early != early_tests && let Err(name) = refuse(refusal::PS_EARLY_TESTS_DIFFER) {
+        return rdna::decide!(P, evaluation, "draw.program.pixel_storage_order.shader_declaration", Err(name));
     }
-    if !early && order == Some(targets::PsOrder::Unseen) && targets::tests_can_reject(targets::ctx(regs, 0x28800), tgt).any() {
-        refusal(refusal::PS_STORE_TEST_ORDER)?;
+    if !early && order == Some(targets::PsOrder::Unseen) && targets::tests_can_reject(targets::ctx(regs, 0x28800), tgt).any()
+        && let Err(name) = refuse(refusal::PS_STORE_TEST_ORDER)
+    {
+        return rdna::decide!(P, evaluation, "draw.program.pixel_storage_order.unseen_order", Err(name));
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "draw.program.pixel_storage_order.admitted", Ok(()))
+}
+
+#[inline]
+fn admit_pixel_storage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, tgt: &Targets,
+    early_tests: bool, order: Option<targets::PsOrder>,
+) -> Result<(), &'static str> {
+    let result = pixel_storage_predicate(evaluation, regs, tgt, early_tests, order, Err);
+    rdna::consume_decision!(P, evaluation, "draw.program.pixel_storage_order.consume", result)
 }
 
 /// The texture the T# `t` names, fetched for the draw whose group is `g`: made once for every binding of the draw that
@@ -3368,6 +3627,7 @@ pub(super) enum DrawGate {
     BufferDescriptor,
     EmptyBuffer,
     ImageTableIndex,
+    IndirectRecordSelection,
     Production(&'static str),
 }
 
@@ -3377,8 +3637,21 @@ pub(super) enum DrawBranch {
     Refused(DrawGate, &'static str),
 }
 
+impl DrawBranch {
+    pub(super) fn indirect_record_selection(selection: rdna::kernels::SelectedDrawArguments) -> Self {
+        use rdna::kernels::DrawArgumentOrdinalBranch::{Enter, Exit};
+        let gate = DrawGate::IndirectRecordSelection;
+        match selection.branch() {
+            Enter => Self::Accepted(gate),
+            Exit => Self::Refused(gate, "indirect_no_selected_record"),
+        }
+    }
+}
+
 #[cfg(test)]
 impl DrawBranch {
+    const INDIRECT_RECORD_PREDICATE: &str = "rdna/kernels.rs::draw_argument_ordinal_selected";
+
     pub(super) fn predicate(self) -> &'static str {
         let gate = match self {
             Self::Accepted(gate) | Self::Refused(gate, _) => gate,
@@ -3391,8 +3664,16 @@ impl DrawBranch {
             DrawGate::BufferDescriptor => "draw.rs::StageIo::buffer_decision",
             DrawGate::EmptyBuffer => "draw.rs::DrawLane::empty_buffer",
             DrawGate::ImageTableIndex => "rdna/translate/mod.rs::ImageTableIndex::below",
+            DrawGate::IndirectRecordSelection => Self::INDIRECT_RECORD_PREDICATE,
             DrawGate::Production(function) => function,
         }
+    }
+
+    pub(super) fn identifies(self, predicate: &str) -> bool {
+        if predicate == Self::INDIRECT_RECORD_PREDICATE {
+            return matches!(self, Self::Accepted(DrawGate::IndirectRecordSelection) | Self::Refused(DrawGate::IndirectRecordSelection, _));
+        }
+        self.predicate() == predicate
     }
 }
 
@@ -3445,14 +3726,53 @@ impl<T> DrawDecision<T> {
 }
 
 #[inline]
+fn instance_count_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, delivered: bool,
+) -> Result<(), &'static str> {
+    if delivered {
+        rdna::decide!(P, evaluation, "draw.instances.proof.delivered", Ok(()))
+    } else {
+        rdna::decide!(P, evaluation, "draw.instances.proof.missing", Err(refusal::NUM_INSTANCES_UNSET))
+    }
+}
+
+#[inline]
+fn admit_instance_count<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, delivered: bool,
+) -> Result<(), &'static str> {
+    let result = instance_count_predicate(evaluation, delivered);
+    rdna::consume_decision!(P, evaluation, "draw.instances.proof.consume", result)
+}
+
+#[inline]
+fn indirect_base_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: Option<u64>,
+) -> Result<u64, &'static str> {
+    if let Some(base) = base {
+        rdna::decide!(P, evaluation, "draw.indirect.set_base.delivered", Ok(base))
+    } else {
+        rdna::decide!(P, evaluation, "draw.indirect.set_base.missing", Err(refusal::SET_BASE_UNKNOWN))
+    }
+}
+
+#[inline]
+fn admit_indirect_base<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: Option<u64>,
+) -> Result<u64, &'static str> {
+    let result = indirect_base_predicate(evaluation, base);
+    rdna::consume_decision!(P, evaluation, "draw.indirect.set_base.consume", result)
+}
+
+#[inline]
 fn instance_count_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<()> {
-    let result = if c.num_instances_set { Ok(()) } else { Err(refusal::NUM_INSTANCES_UNSET) };
+    let result = admit_instance_count(&mut rdna::seal::Evaluation::off(), c.num_instances_set);
     DrawDecision::new::<OBSERVE>(DrawGate::InstanceCount, result)
 }
 
 #[inline]
 fn indirect_base_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<u64> {
-    let result = if c.bases_unknown & 1 == 0 { Ok(c.draw_indirect_base) } else { Err(refusal::SET_BASE_UNKNOWN) };
+    let known_base = (c.bases_unknown & 1 == 0).then_some(c.draw_indirect_base);
+    let result = admit_indirect_base(&mut rdna::seal::Evaluation::off(), known_base);
     DrawDecision::new::<OBSERVE>(DrawGate::IndirectBase, result)
 }
 
@@ -3471,8 +3791,27 @@ fn range_offset_aligned(offset: u64, align: u64) -> bool {
 }
 
 #[inline]
+pub(super) fn admit_range_alignment<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offset: u64, align: u64,
+) -> bool {
+    let result = range_aligned_predicate(evaluation, offset, align);
+    rdna::consume_decision!(P, evaluation, "draw.range.alignment.consume", result)
+}
+
+#[inline]
+fn range_aligned_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offset: u64, align: u64,
+) -> bool {
+    if offset % align == 0 {
+        rdna::decide!(P, evaluation, "draw.range.alignment.aligned", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.range.alignment.misaligned", false)
+    }
+}
+
+#[inline]
 fn range_offset_aligned_check<const OBSERVE: bool>(offset: u64, align: u64) -> ProductionCheck<bool> {
-    let value = offset % align == 0;
+    let value = admit_range_alignment(&mut rdna::seal::Evaluation::off(), offset, align);
     ProductionCheck::new::<OBSERVE>("draw.rs::range_offset_aligned_check", value, |value| {
         if *value { Ok(()) } else { Err("draw_range_misaligned") }
     })
@@ -3526,17 +3865,46 @@ fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str>
 
 #[inline(always)]
 fn index_type_predicate<const REPORT: bool>(value: u32, visit: Option<&mut DrawVisit<'_>>) -> Result<(vk::IndexType, u64), &'static str> {
-    let decoded = match value {
-        0 => Ok((vk::IndexType::UINT16, 2)),
-        1 => Ok((vk::IndexType::UINT32, 4)),
-        _ => Err(refusal::INDEX_TYPE_UNSUPPORTED),
-    };
+    let decoded = admit_draw_index_type(&mut rdna::seal::Evaluation::off(), value);
     if REPORT && let Some(visit) = visit {
-        let edge = match decoded { Ok(_) => Edge::Pass, Err(_) => Edge::Fail };
-        visit.branch_for(allwhy::what_if::Rule::DrawIndexType, 0, edge,
-            Some(u64::from(value)), None, DecisionForm::Exact);
+        use allwhy::what_if::{Outcome, Rule};
+        visit.scope.check(visit.at, Rule::DrawIndexType, 0, Outcome::Exact(decoded.is_ok()), Some(u64::from(value)));
     }
     decoded
+}
+
+#[inline]
+fn draw_index_type_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, value: u32,
+) -> Result<(vk::IndexType, u64), &'static str> {
+    match value {
+        0 => rdna::decide!(P, evaluation, "draw.index.type.uint16", Ok((vk::IndexType::UINT16, 2))),
+        1 => rdna::decide!(P, evaluation, "draw.index.type.uint32", Ok((vk::IndexType::UINT32, 4))),
+        _ => rdna::decide!(P, evaluation, "draw.index.type.unsupported", Err(refusal::INDEX_TYPE_UNSUPPORTED)),
+    }
+}
+
+#[inline]
+fn admit_draw_index_type<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, value: u32,
+) -> Result<(vk::IndexType, u64), &'static str> {
+    let decoded = draw_index_type_predicate(evaluation, value);
+    rdna::consume_decision!(P, evaluation, "draw.index.type.consume", decoded)
+}
+
+fn index_type_partition(visit: &mut DrawVisit<'_>) -> u64 {
+    // Both bits of VGT_INDEX_TYPE.MODE are unknown. The four encodings are
+    // the complete domain. Other bits never change the selected element size.
+    let mut pass = 0;
+    for mode in 0..4 {
+        let result = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.type", "index_type_bits") {
+            admit_draw_index_type(&mut evaluation, mode)
+        } else {
+            index_type_encoding(mode)
+        };
+        pass |= u64::from(result.is_ok()) << mode;
+    }
+    pass
 }
 
 // Minimum payload words, excluding the PM4 header (AMD PAL PFP draw packet definitions).
@@ -3569,18 +3937,57 @@ fn draw_predication<const REPORT: bool>(predicated: bool, visit: Option<&mut Dra
     !predicated
 }
 
+#[inline]
+pub(super) fn admit_cb_resolve_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    let result = color_route_predicate(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "draw.color_route.consume", result)
+}
+
+#[inline]
+fn color_route_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    if mode == targets::CB_MODE_RESOLVE {
+        rdna::decide!(P, evaluation, "draw.color_route.resolve", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_route.geometry", false)
+    }
+}
+
+#[inline]
+pub(super) fn resolve_route<const REPORT: bool>(mode: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let resolve = admit_cb_resolve_mode(&mut rdna::seal::Evaluation::off(), mode);
+    if REPORT && let Some(visit) = visit {
+        use allwhy::what_if::{Outcome, Rule};
+        visit.scope.check(visit.at, Rule::DrawRoute, 0, Outcome::Selector { taken: resolve, route: "resolve" },
+            Some(u64::from(mode)));
+    }
+    resolve
+}
+
 fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule, wifdraw::Visit};
     use super::regs::regvalid;
     let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
     match mode {
         Some(mode) => {
-            targets::resolve_route::<true>(mode, Some(&mut Visit { at, scope: shadow }));
+            resolve_route::<true>(mode, Some(&mut Visit { at, scope: shadow }));
         }
         None => {
-            use allwhy::what_if::wifdraw;
-            // MODE is three bits. Enumerate each encoding through route admission.
-            shadow.check(at, Rule::DrawRoute, 0, wifdraw::field(None, 8, targets::is_cb_resolve_mode), None);
+            let mut visit = Visit { at, scope: shadow };
+            let mut resolve_bits = 0;
+            // MODE is three bits. A missing value permits all eight encodings.
+            for mode in 0..8 {
+                let resolve = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.color_route", "cb_route") {
+                    admit_cb_resolve_mode(&mut evaluation, mode)
+                } else {
+                    targets::is_cb_resolve_mode(mode)
+                };
+                resolve_bits |= u64::from(resolve) << mode;
+            }
+            shadow.check(at, Rule::DrawRoute, 0, Outcome::Finite { encodings: 8, pass_bits: resolve_bits }, None);
         }
     }
     if mode.is_some_and(targets::is_cb_resolve_mode) {
@@ -3619,7 +4026,8 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         index_type_predicate::<true>(encoding, Some(&mut Visit { at, scope: shadow }))
             .ok().map(|(_, width)| width)
     } else {
-        let pass_bits = (0..4).filter(|value| index_type_encoding(*value).is_ok()).fold(0, |bits, value| bits | (1 << value));
+        let mut visit = Visit { at, scope: shadow };
+        let pass_bits = index_type_partition(&mut visit);
         shadow.check(at, Rule::DrawIndexType, 0, Outcome::Finite { encodings: 4, pass_bits }, None);
         None
     };
@@ -3640,11 +4048,7 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         if let Some(word) = sentinel {
             restart_index_predicate::<true>(word, width, Some(&mut Visit { at, scope: shadow }));
         } else {
-            let expected = restart_value(width);
-            // The only passing word is the width's all-ones sentinel. Any
-            // other word differs in at least one bit of the complete u32.
-            let domain = allwhy::what_if::wifdraw::partition_mask(u32::MAX, expected,
-                |word| restart_index_predicate::<false>(word, width, None));
+            let domain = missing_restart_word(&mut Visit { at, scope: shadow }, width);
             shadow.check(at, Rule::DrawRestartIndex, width as u8, domain, None);
         }
     };
@@ -3679,12 +4083,46 @@ fn restart_value(width: u64) -> u32 {
 
 #[inline]
 fn restart_index_predicate<const REPORT: bool>(word: u32, width: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let pass = word == restart_value(width);
+    let pass = admit_restart_word(&mut rdna::seal::Evaluation::off(), word, width);
     if REPORT && let Some(visit) = visit {
-        visit.branch_for(allwhy::what_if::Rule::DrawRestartIndex, width as u8, if pass { Edge::Pass } else { Edge::Fail },
-            Some(u64::from(word)), None, DecisionForm::Exact);
+        visit.scope.check(visit.at, allwhy::what_if::Rule::DrawRestartIndex, width as u8, allwhy::what_if::Outcome::Exact(pass), Some(u64::from(word)));
     }
     pass
+}
+
+#[inline]
+fn restart_word_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
+    if word == restart_value(width) {
+        rdna::decide!(P, evaluation, "draw.index.restart.matches", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.restart.differs", false)
+    }
+}
+
+#[inline]
+fn admit_restart_word<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
+    let matches = restart_word_predicate(evaluation, word, width);
+    rdna::consume_decision!(P, evaluation, "draw.index.restart.admission", matches)
+}
+
+fn missing_restart_word(visit: &mut DrawVisit<'_>, width: u64) -> allwhy::what_if::Outcome {
+    use allwhy::what_if::Outcome;
+    let expected = restart_value(width);
+    // This compares the complete word, not just a width-sized truncation.
+    let mut probe = |word, class| {
+        if let Some(mut evaluation) = visit.restart_word_evaluation(width, class) {
+            admit_restart_word(&mut evaluation, word, width)
+        } else {
+            restart_index_predicate::<false>(word, width, None)
+        }
+    };
+    let matches = probe(expected, "sentinel");
+    let differs = probe(expected ^ 1, "different_word");
+    if matches && !differs {
+        Outcome::MaskEqual { mask: u32::MAX, expected }
+    } else {
+        Outcome::Unresolved("restart_word_partition_disagrees_with_native_predicate")
+    }
 }
 
 fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
@@ -3706,11 +4144,51 @@ fn framebuffer_fits((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> bool {
 }
 
 #[inline]
+fn attachless_extent<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, (w, h): (u32, u32), (max_w, max_h): (u32, u32),
+) -> bool {
+    if w <= max_w && h <= max_h {
+        rdna::decide!(P, evaluation, "draw.state.attachless_extent.fits", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.attachless_extent.over_limit", false)
+    }
+}
+
+#[inline]
+fn admit_attachless_extent<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, (w, h): (u32, u32), (max_w, max_h): (u32, u32),
+) -> bool {
+    let result = attachless_extent(evaluation, (w, h), (max_w, max_h));
+    rdna::consume_decision!(P, evaluation, "draw.state.attachless_extent.consume", result)
+}
+
+#[inline]
 fn framebuffer_fits_check<const OBSERVE: bool>((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> ProductionCheck<bool> {
-    let value = w <= max_w && h <= max_h;
+    let value = admit_attachless_extent(&mut rdna::seal::Evaluation::off(), (w, h), (max_w, max_h));
     ProductionCheck::new::<OBSERVE>("draw.rs::framebuffer_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE) }
     })
+}
+
+#[inline]
+fn resolve_framebuffer_extent<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: (u32, u32), limits: (u32, u32),
+) -> Result<(), &'static str> {
+    // VkRenderingInfo VUIDs 07815 and 07816 require each extent plus its offset
+    // to be "less than or equal to" its matching framebuffer limit. The offsets are zero.
+    if framebuffer_fits(extent, limits) {
+        rdna::decide!(P, evaluation, "draw.resolve.extent.fits", Ok(()))
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.extent.over_device_limit", Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT))
+    }
+}
+
+#[inline]
+pub(super) fn resolve_extent_admission<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: (u32, u32), limits: (u32, u32),
+) -> Result<(), &'static str> {
+    let result = resolve_framebuffer_extent(evaluation, extent, limits);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.extent.admission", result)
 }
 
 #[inline]
@@ -3729,8 +4207,27 @@ fn sample_shading_check<const OBSERVE: bool>(per_sample: bool, caps: Capabilitie
 }
 
 #[inline]
+fn scissor_route<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, state: &EmitState,
+) -> bool {
+    if state.scissors_empty() {
+        rdna::decide!(P, evaluation, "draw.state.scissors.empty", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.scissors.visible", false)
+    }
+}
+
+#[inline]
+fn admit_scissor_route<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, state: &EmitState,
+) -> bool {
+    let result = scissor_route(evaluation, state);
+    rdna::consume_decision!(P, evaluation, "draw.state.scissors.consume", result)
+}
+
+#[inline]
 fn scissors_empty_check<const OBSERVE: bool>(state: &EmitState) -> ProductionCheck<bool> {
-    let empty = state.scissors_empty();
+    let empty = admit_scissor_route(&mut rdna::seal::Evaluation::off(), state);
     ProductionCheck::new::<OBSERVE>("draw.rs::scissors_empty_check", empty, |empty| {
         if *empty { Ok(()) } else { Err("draw_scissors_nonempty") }
     })
@@ -3743,8 +4240,27 @@ fn program_mrt_classes<const OBSERVE: bool>(program: &GraphicsProgram, bound: &[
 }
 
 #[inline]
+fn indirect_count_feature<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool,
+) -> bool {
+    if offered {
+        rdna::decide!(P, evaluation, "draw.indirect.count_feature.offered", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.indirect.count_feature.unavailable", false)
+    }
+}
+
+#[inline]
+fn admit_indirect_count_feature<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool,
+) -> bool {
+    let result = indirect_count_feature(evaluation, offered);
+    rdna::consume_decision!(P, evaluation, "draw.indirect.count_feature.consume", result)
+}
+
+#[inline]
 fn indirect_count_offer<const OBSERVE: bool>(dev: &dyn DrawDevice) -> ProductionCheck<bool> {
-    let offered = dev.has_draw_indirect_count();
+    let offered = admit_indirect_count_feature(&mut rdna::seal::Evaluation::off(), dev.has_draw_indirect_count());
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_count_offer", offered, |offered| {
         if *offered { Ok(()) } else { Err(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE) }
     })
@@ -3778,8 +4294,27 @@ fn resolver_jobs_fit(jobs: usize) -> bool {
 }
 
 #[inline]
+fn resolver_jobs_admitted<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, jobs: usize,
+) -> bool {
+    if jobs <= resolve::MAX_JOBS {
+        rdna::decide!(P, evaluation, "draw.program.resolver_capacity.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.program.resolver_capacity.refused", false)
+    }
+}
+
+#[inline]
+fn admit_resolver_jobs<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, jobs: usize,
+) -> bool {
+    let admitted = resolver_jobs_admitted(evaluation, jobs);
+    rdna::consume_decision!(P, evaluation, "draw.program.resolver_capacity.consume", admitted)
+}
+
+#[inline]
 fn resolver_jobs_fit_check<const OBSERVE: bool>(jobs: usize) -> ProductionCheck<bool> {
-    let value = jobs <= resolve::MAX_JOBS;
+    let value = admit_resolver_jobs(&mut rdna::seal::Evaluation::off(), jobs);
     ProductionCheck::new::<OBSERVE>("draw.rs::resolver_jobs_fit_check", value, |value| {
         if *value { Ok(()) } else { Err(resolve::refusal::TOO_MANY) }
     })
@@ -3790,8 +4325,27 @@ fn resolver_ring_present(ring: u64) -> bool {
 }
 
 #[inline]
+fn resolver_ring_ready<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, ring: u64,
+) -> bool {
+    if ring != 0 {
+        rdna::decide!(P, evaluation, "draw.program.resolver_available.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.program.resolver_available.refused", false)
+    }
+}
+
+#[inline]
+fn admit_resolver_ring<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, ring: u64,
+) -> bool {
+    let admitted = resolver_ring_ready(evaluation, ring);
+    rdna::consume_decision!(P, evaluation, "draw.program.resolver_available.consume", admitted)
+}
+
+#[inline]
 fn resolver_ring_present_check<const OBSERVE: bool>(ring: u64) -> ProductionCheck<bool> {
-    let value = ring != 0;
+    let value = admit_resolver_ring(&mut rdna::seal::Evaluation::off(), ring);
     ProductionCheck::new::<OBSERVE>("draw.rs::resolver_ring_present_check", value, |value| {
         if *value { Ok(()) } else { Err(resolve::refusal::NO_RING) }
     })
@@ -3802,8 +4356,27 @@ fn stored_tests_match(program: &GraphicsProgram, shader: u32, writes: bool, earl
 }
 
 #[inline]
+fn tests_declaration_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool,
+) -> bool {
+    if program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late) {
+        rdna::decide!(P, evaluation, "draw.program.pixel_tests_declaration.matches", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.program.pixel_tests_declaration.differs", false)
+    }
+}
+
+#[inline]
+fn admit_tests_declaration<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool,
+) -> bool {
+    let matches = tests_declaration_predicate(evaluation, program, shader, writes, early_and_late);
+    rdna::consume_decision!(P, evaluation, "draw.program.pixel_tests_declaration.consume", matches)
+}
+
+#[inline]
 fn stored_tests_match_check<const OBSERVE: bool>(program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool) -> ProductionCheck<bool> {
-    let value = program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late);
+    let value = admit_tests_declaration(&mut rdna::seal::Evaluation::off(), program, shader, writes, early_and_late);
     ProductionCheck::new::<OBSERVE>("draw.rs::stored_tests_match_check", value, |value| {
         if *value { Ok(()) } else { Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS) }
     })
@@ -3814,8 +4387,27 @@ fn stored_pops_match(program: &GraphicsProgram, pops: targets::PopsForm) -> bool
 }
 
 #[inline]
+fn pops_agrees<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, pops: targets::PopsForm,
+) -> bool {
+    if program.ps_pops_interlock == (pops == targets::PopsForm::Interlock) {
+        rdna::decide!(P, evaluation, "draw.program.pixel_interlock_declaration.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.program.pixel_interlock_declaration.refused", false)
+    }
+}
+
+#[inline]
+fn admit_pops_declaration<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, pops: targets::PopsForm,
+) -> bool {
+    let admitted = pops_agrees(evaluation, program, pops);
+    rdna::consume_decision!(P, evaluation, "draw.program.pixel_interlock_declaration.consume", admitted)
+}
+
+#[inline]
 fn stored_pops_match_check<const OBSERVE: bool>(program: &GraphicsProgram, pops: targets::PopsForm) -> ProductionCheck<bool> {
-    let value = program.ps_pops_interlock == (pops == targets::PopsForm::Interlock);
+    let value = admit_pops_declaration(&mut rdna::seal::Evaluation::off(), program, pops);
     ProductionCheck::new::<OBSERVE>("draw.rs::stored_pops_match_check", value, |value| {
         if *value { Ok(()) } else { Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS) }
     })
@@ -3838,6 +4430,25 @@ fn blend_disabled(control: u32) -> bool {
 }
 
 #[inline]
+fn logic_blend_admitted<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, enabled: bool,
+) -> bool {
+    if !enabled {
+        rdna::decide!(P, evaluation, "draw.state.logic_blend.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.logic_blend.refused", false)
+    }
+}
+
+#[inline]
+fn admit_logic_blend<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, enabled: bool,
+) -> bool {
+    let admitted = logic_blend_admitted(evaluation, enabled);
+    rdna::consume_decision!(P, evaluation, "draw.state.logic_blend.consume", admitted)
+}
+
+#[inline]
 fn blend_disabled_check<const OBSERVE: bool>(control: u32) -> ProductionCheck<bool> {
     let value = control & (1 << 30) == 0;
     ProductionCheck::new::<OBSERVE>("draw.rs::blend_disabled_check", value, |value| {
@@ -3850,8 +4461,27 @@ fn logic_slots_compatible((enabled, disabled): (bool, bool)) -> bool {
 }
 
 #[inline]
+fn logic_slots_admitted<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, enabled: bool, disabled: bool,
+) -> bool {
+    if !(enabled && disabled) {
+        rdna::decide!(P, evaluation, "draw.state.logic_mixed_slots.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.logic_mixed_slots.refused", false)
+    }
+}
+
+#[inline]
+fn admit_logic_slots<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, enabled: bool, disabled: bool,
+) -> bool {
+    let admitted = logic_slots_admitted(evaluation, enabled, disabled);
+    rdna::consume_decision!(P, evaluation, "draw.state.logic_mixed_slots.consume", admitted)
+}
+
+#[inline]
 fn logic_slots_compatible_check<const OBSERVE: bool>((enabled, disabled): (bool, bool)) -> ProductionCheck<bool> {
-    let value = !(enabled && disabled);
+    let value = admit_logic_slots(&mut rdna::seal::Evaluation::off(), enabled, disabled);
     ProductionCheck::new::<OBSERVE>("draw.rs::logic_slots_compatible_check", value, |value| {
         if *value { Ok(()) } else { Err(super::drawstate::refusal::LOGIC_OP_SLOTS) }
     })
@@ -3862,8 +4492,31 @@ fn depth_plane_load_proved(no_holes: bool, covers: impl FnOnce() -> bool) -> boo
 }
 
 #[inline]
+fn depth_load_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, no_holes: bool, covers: impl FnOnce() -> bool,
+) -> bool {
+    // A proved initial image has no missing writer premise to evaluate.
+    if no_holes {
+        return true;
+    }
+    if covers() {
+        rdna::decide!(P, evaluation, "draw.depth.load_contents.overwritten", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.depth.load_contents.uncovered", false)
+    }
+}
+
+#[inline]
+fn admit_depth_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, no_holes: bool, covers: impl FnOnce() -> bool,
+) -> bool {
+    let loaded = depth_load_predicate(evaluation, no_holes, covers);
+    rdna::consume_decision!(P, evaluation, "draw.depth.load_contents.consume", loaded)
+}
+
+#[inline]
 fn depth_plane_load_proved_check<const OBSERVE: bool>(no_holes: bool, covers: impl FnOnce() -> bool) -> ProductionCheck<bool> {
-    let value = no_holes || covers();
+    let value = admit_depth_load(&mut rdna::seal::Evaluation::off(), no_holes, covers);
     ProductionCheck::new::<OBSERVE>("draw.rs::depth_plane_load_proved_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::TARGET_READ) }
     })
@@ -3880,8 +4533,27 @@ fn clamp_range_fits(range_free: bool, clamp: Option<[u32; 2]>) -> bool {
 }
 
 #[inline]
+fn clamp_admitted<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, range_free: bool, clamp: Option<[u32; 2]>,
+) -> bool {
+    if range_free || clamp.is_none_or(|range| range.into_iter().all(|word| (0.0..=1.0).contains(&f32::from_bits(word)))) {
+        rdna::decide!(P, evaluation, "draw.state.clamp_range.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.clamp_range.refused", false)
+    }
+}
+
+#[inline]
+fn admit_clamp_range<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, range_free: bool, clamp: Option<[u32; 2]>,
+) -> bool {
+    let admitted = clamp_admitted(evaluation, range_free, clamp);
+    rdna::consume_decision!(P, evaluation, "draw.state.clamp_range.consume", admitted)
+}
+
+#[inline]
 fn clamp_range_fits_check<const OBSERVE: bool>(range_free: bool, clamp: Option<[u32; 2]>) -> ProductionCheck<bool> {
-    let value = range_free || clamp.is_none_or(|range| range.into_iter().all(|word| (0.0..=1.0).contains(&f32::from_bits(word))));
+    let value = admit_clamp_range(&mut rdna::seal::Evaluation::off(), range_free, clamp);
     ProductionCheck::new::<OBSERVE>("draw.rs::clamp_range_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(super::drawstate::refusal::CLAMP_RANGE) }
     })
@@ -3894,10 +4566,25 @@ fn index_end_fits(max: u32, offset: u32, count: u32) -> bool {
 
 #[inline]
 fn index_end_fits_check<const OBSERVE: bool>(max: u32, offset: u32, count: u32) -> ProductionCheck<bool> {
-    let value = u64::from(offset) + u64::from(count) <= u64::from(max);
+    let value = admit_packet_index_extent(&mut rdna::seal::Evaluation::off(), max, offset, count);
     ProductionCheck::new::<OBSERVE>("draw.rs::index_end_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::INDEX_PAST_MAX_SIZE) }
     })
+}
+
+#[inline]
+fn packet_index_extent<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, max: u32, offset: u32, count: u32) -> bool {
+    if u64::from(offset) + u64::from(count) <= u64::from(max) {
+        rdna::decide!(P, evaluation, "draw.packet.index_extent.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.index_extent.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_packet_index_extent<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, max: u32, offset: u32, count: u32) -> bool {
+    let admitted = packet_index_extent(evaluation, max, offset, count);
+    rdna::consume_decision!(P, evaluation, "draw.packet.index_extent.admission", admitted)
 }
 
 fn draw_opcode_supported(opcode: u32) -> bool {
@@ -3906,19 +4593,78 @@ fn draw_opcode_supported(opcode: u32) -> bool {
 
 #[inline]
 fn draw_opcode_supported_check<const OBSERVE: bool>(opcode: u32) -> ProductionCheck<bool> {
-    let value = draw_packet_words(opcode) != 0;
+    let value = admit_opcode(&mut rdna::seal::Evaluation::off(), opcode);
     ProductionCheck::new::<OBSERVE>("draw.rs::draw_opcode_supported_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::DRAW_OPCODE_UNSUPPORTED) }
     })
 }
 
-fn draw_payload_complete(c: &CommandCtx<'_>) -> bool {
-    draw_packet_body::<false>(c).value.is_some()
+#[inline]
+fn opcode_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32) -> bool {
+    if draw_packet_words(opcode) != 0 {
+        rdna::decide!(P, evaluation, "draw.packet.opcode.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.opcode.refused", false)
+    }
+}
+
+#[inline]
+fn admit_opcode<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32) -> bool {
+    let admitted = opcode_predicate(evaluation, opcode);
+    rdna::consume_decision!(P, evaluation, "draw.packet.opcode.admission", admitted)
+}
+
+#[inline]
+fn draw_packet_payload<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32, payload: &'a [u32],
+) -> Option<&'a [u32]> {
+    if let Some(words) = payload.get(..draw_packet_words(opcode)) {
+        rdna::decide!(P, evaluation, "draw.packet.required_words.complete", Some(words))
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.required_words.truncated", None)
+    }
+}
+
+#[inline]
+fn admit_draw_packet_payload<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32, payload: &'a [u32],
+) -> Option<&'a [u32]> {
+    let result = draw_packet_payload(evaluation, opcode, payload);
+    rdna::consume_decision!(P, evaluation, "draw.packet.required_words.consume", result)
+}
+
+// The admitted opcodes have seven distinct packet forms. The required span
+// is fixed by the form. Its only two outcomes are a complete payload or a
+// payload shorter than the PFP packet definition.
+fn packet_form(opcode: u32) -> Option<&'static str> {
+    match opcode {
+        op::DRAW_INDEX_AUTO => Some("auto"),
+        op::DRAW_INDEX_OFFSET_2 => Some("indexed_offset"),
+        op::DRAW_INDEX_2 => Some("indexed_address"),
+        op::DRAW_INDEX_INDIRECT => Some("indexed_indirect"),
+        op::DRAW_INDIRECT => Some("indirect"),
+        op::DRAW_INDEX_INDIRECT_MULTI => Some("indexed_multi"),
+        op::DRAW_INDIRECT_MULTI => Some("multi"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn required_packet_words<'a, const OBSERVE: bool>(
+    c: &CommandCtx<'a>, visit: Option<&mut DrawVisit<'_>>,
+) -> Option<&'a [u32]> {
+    if OBSERVE && let Some(mut evaluation) = visit.and_then(|visit| visit.exact_guard_evaluation(
+        "draw.packet.required_words", 0, packet_form(c.opcode),
+    )) {
+        admit_draw_packet_payload(&mut evaluation, c.opcode, c.payload)
+    } else {
+        draw_packet_body::<false>(c).value
+    }
 }
 
 #[inline]
 fn draw_packet_body<'a, const OBSERVE: bool>(c: &CommandCtx<'a>) -> ProductionCheck<Option<&'a [u32]>> {
-    let words = c.payload.get(..draw_packet_words(c.opcode));
+    let words = admit_draw_packet_payload(&mut rdna::seal::Evaluation::off(), c.opcode, c.payload);
     ProductionCheck::new::<OBSERVE>("draw.rs::draw_packet_body", words,
         |words| words.map(|_| ()).ok_or(refusal::DRAW_OPCODE_UNSUPPORTED))
 }
@@ -3929,10 +4675,25 @@ fn zero_draw_count(count: u32) -> bool {
 
 #[inline]
 fn zero_draw_count_check<const OBSERVE: bool>(count: u32) -> ProductionCheck<bool> {
-    let value = count == 0;
+    let value = admit_packet_zero_work(&mut rdna::seal::Evaluation::off(), count);
     ProductionCheck::new::<OBSERVE>("draw.rs::zero_draw_count_check", value, |value| {
         if *value { Ok(()) } else { Err("draw_nonzero_work") }
     })
+}
+
+#[inline]
+fn packet_zero_work<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32) -> bool {
+    if count == 0 {
+        rdna::decide!(P, evaluation, "draw.packet.zero_work.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.zero_work.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_packet_zero_work<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32) -> bool {
+    let admitted = packet_zero_work(evaluation, count);
+    rdna::consume_decision!(P, evaluation, "draw.packet.zero_work.admission", admitted)
 }
 
 fn index_start(base: u64, offset: u32, width: u64) -> Option<u64> {
@@ -3940,8 +4701,27 @@ fn index_start(base: u64, offset: u32, width: u64) -> Option<u64> {
 }
 
 #[inline]
+pub(super) fn admit_index_address<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32, width: u64,
+) -> Option<u64> {
+    let result = index_address_predicate(evaluation, base, offset, width);
+    rdna::consume_decision!(P, evaluation, "draw.index.byte_address.consume", result)
+}
+
+#[inline]
+fn index_address_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32, width: u64,
+) -> Option<u64> {
+    if let Some(address) = base.checked_add(u64::from(offset) * width) {
+        rdna::decide!(P, evaluation, "draw.index.byte_address.address", Some(address))
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.byte_address.overflow", None)
+    }
+}
+
+#[inline]
 fn index_start_check<const OBSERVE: bool>(base: u64, offset: u32, width: u64) -> ProductionCheck<Option<u64>> {
-    let value = base.checked_add(u64::from(offset) * width);
+    let value = admit_index_address(&mut rdna::seal::Evaluation::off(), base, offset, width);
     ProductionCheck::new::<OBSERVE>("draw.rs::index_start_check", value, |value| {
         if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
     })
@@ -3952,8 +4732,27 @@ fn indirect_start(base: u64, offset: u32) -> Option<u64> {
 }
 
 #[inline]
+pub(super) fn admit_indirect_address<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32,
+) -> Option<u64> {
+    let result = indirect_address_predicate(evaluation, base, offset);
+    rdna::consume_decision!(P, evaluation, "draw.indirect.byte_address.consume", result)
+}
+
+#[inline]
+fn indirect_address_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32,
+) -> Option<u64> {
+    if let Some(address) = base.checked_add(u64::from(offset)) {
+        rdna::decide!(P, evaluation, "draw.indirect.byte_address.address", Some(address))
+    } else {
+        rdna::decide!(P, evaluation, "draw.indirect.byte_address.overflow", None)
+    }
+}
+
+#[inline]
 fn indirect_start_check<const OBSERVE: bool>(base: u64, offset: u32) -> ProductionCheck<Option<u64>> {
-    let value = base.checked_add(u64::from(offset));
+    let value = admit_indirect_address(&mut rdna::seal::Evaluation::off(), base, offset);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_start_check", value, |value| {
         if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
     })
@@ -3971,10 +4770,25 @@ fn clear_packet_bits(word: u32, mask: u32) -> bool {
 
 #[inline]
 fn clear_packet_bits_check<const OBSERVE: bool>(word: u32, mask: u32) -> ProductionCheck<bool> {
-    let value = word & mask == 0;
+    let value = admit_packet_mask_clear(&mut rdna::seal::Evaluation::off(), word, mask);
     ProductionCheck::new::<OBSERVE>("draw.rs::clear_packet_bits_check", value, |value| {
         if *value { Ok(()) } else { Err("draw_packet_bits_set") }
     })
+}
+
+#[inline]
+fn packet_mask_clear<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32) -> bool {
+    if word & mask == 0 {
+        rdna::decide!(P, evaluation, "draw.packet.mask_clear.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.mask_clear.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_packet_mask_clear<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32) -> bool {
+    let admitted = packet_mask_clear(evaluation, word, mask);
+    rdna::consume_decision!(P, evaluation, "draw.packet.mask_clear.admission", admitted)
 }
 
 fn indirect_count_fits(count: u32, device_limit: u32) -> bool {
@@ -3983,10 +4797,25 @@ fn indirect_count_fits(count: u32, device_limit: u32) -> bool {
 
 #[inline]
 fn indirect_count_fits_check<const OBSERVE: bool>(count: u32, device_limit: u32) -> ProductionCheck<bool> {
-    let value = count <= device_limit.max(1);
+    let value = admit_indirect_capacity(&mut rdna::seal::Evaluation::off(), count, device_limit);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_count_fits_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE) }
     })
+}
+
+#[inline]
+fn indirect_capacity_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32, device_limit: u32) -> bool {
+    if count <= device_limit.max(1) {
+        rdna::decide!(P, evaluation, "draw.packet.indirect_capacity.admitted", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.indirect_capacity.refused", false)
+    }
+}
+
+#[inline]
+fn admit_indirect_capacity<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32, device_limit: u32) -> bool {
+    let admitted = indirect_capacity_predicate(evaluation, count, device_limit);
+    rdna::consume_decision!(P, evaluation, "draw.packet.indirect_capacity.admission", admitted)
 }
 
 #[inline]
@@ -3995,8 +4824,27 @@ fn indirect_first_instance_offered(caps: Capabilities) -> bool {
 }
 
 #[inline]
+fn indirect_instance_feature<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool,
+) -> bool {
+    if offered {
+        rdna::decide!(P, evaluation, "draw.indirect.first_instance_offer.offered", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.indirect.first_instance_offer.unavailable", false)
+    }
+}
+
+#[inline]
+fn admit_indirect_instance_feature<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offered: bool,
+) -> bool {
+    let result = indirect_instance_feature(evaluation, offered);
+    rdna::consume_decision!(P, evaluation, "draw.indirect.first_instance_offer.consume", result)
+}
+
+#[inline]
 fn indirect_first_instance_offered_check<const OBSERVE: bool>(caps: Capabilities) -> ProductionCheck<bool> {
-    let value = caps.draw_indirect_first_instance;
+    let value = admit_indirect_instance_feature(&mut rdna::seal::Evaluation::off(), caps.draw_indirect_first_instance);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_first_instance_offered_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE) }
     })
@@ -4008,10 +4856,25 @@ fn indirect_start_loc(word: u32) -> bool {
 
 #[inline]
 fn indirect_sgpr_check<const OBSERVE: bool>(word: u32, instance: bool) -> ProductionCheck<bool> {
-    let legal = word == 0 || (instance && (GS_USER_DATA..GS_USER_DATA + 32).contains(&word));
+    let legal = admit_packet_sgpr_location(&mut rdna::seal::Evaluation::off(), word, instance);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_sgpr_check", legal, |legal| {
         if *legal { Ok(()) } else { Err(refusal::INDIRECT_SGPR_LOCS) }
     })
+}
+
+#[inline]
+fn packet_sgpr_location<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, instance: bool) -> bool {
+    if word == 0 || (instance && (GS_USER_DATA..GS_USER_DATA + 32).contains(&word)) {
+        rdna::decide!(P, evaluation, "draw.packet.sgpr_location.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.sgpr_location.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_packet_sgpr_location<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, instance: bool) -> bool {
+    let admitted = packet_sgpr_location(evaluation, word, instance);
+    rdna::consume_decision!(P, evaluation, "draw.packet.sgpr_location.admission", admitted)
 }
 
 pub(super) fn indirect_stride_ok(stride: u32, record: u64) -> bool {
@@ -4020,10 +4883,25 @@ pub(super) fn indirect_stride_ok(stride: u32, record: u64) -> bool {
 
 #[inline]
 fn indirect_stride_ok_check<const OBSERVE: bool>(stride: u32, record: u64) -> ProductionCheck<bool> {
-    let value = stride % 4 == 0 && u64::from(stride) >= record;
+    let value = admit_packet_stride(&mut rdna::seal::Evaluation::off(), stride, record);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_stride_ok_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::MULTI_STRIDE) }
     })
+}
+
+#[inline]
+fn packet_stride<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, stride: u32, record: u64) -> bool {
+    if stride % 4 == 0 && u64::from(stride) >= record {
+        rdna::decide!(P, evaluation, "draw.packet.stride.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.packet.stride.refuse", false)
+    }
+}
+
+#[inline]
+fn admit_packet_stride<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, stride: u32, record: u64) -> bool {
+    let admitted = packet_stride(evaluation, stride, record);
+    rdna::consume_decision!(P, evaluation, "draw.packet.stride.admission", admitted)
 }
 
 /// The hole area of a draw: the first target's base and the draw's scissor.
@@ -4062,6 +4940,181 @@ pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) ->
     v
 }
 
+pub(super) enum WriterRangeBook<'a> {
+    Ordered(BookRef<'a>),
+    Known(&'a Unrun),
+}
+
+/// Shared by the real reader and the shadow probes of a missing destination.
+#[inline(always)]
+pub(super) fn writer_range_decision<const OBSERVE: bool, const TEXTURE_MEMORY: bool>(
+    book: WriterRangeBook<'_>, reader: WriterRead, range: GuestRange,
+    witness: Option<(&mut DrawVisit<'_>, DecisionForm, Option<&'static str>)>,
+) -> bool {
+    if OBSERVE && let Some((visit, form, reason)) = witness {
+        let blocked = if let Some(mut evaluation) = visit.writer_range_evaluation(reader, form, reason) {
+            admit_writer_range::<_, TEXTURE_MEMORY>(&mut evaluation, book, range)
+        } else {
+            admit_writer_range::<_, TEXTURE_MEMORY>(&mut rdna::seal::Evaluation::off(), book, range)
+        };
+        let (rule, part) = reader.rule();
+        let outcome = match form {
+            DecisionForm::Tainted(evidence) => allwhy::what_if::Outcome::DrawTainted { pass: !blocked, evidence },
+            _ => allwhy::what_if::Outcome::Exact(!blocked),
+        };
+        visit.named(rule, part, outcome, Some(range.base), reason.unwrap_or(rule.reason()));
+        return blocked;
+    }
+    admit_writer_range::<_, TEXTURE_MEMORY>(&mut rdna::seal::Evaluation::off(), book, range)
+}
+
+#[inline(always)]
+fn writer_range_predicate<P: rdna::seal::EvaluationPolicy, const TEXTURE_MEMORY: bool>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, book: WriterRangeBook<'_>, range: GuestRange,
+) -> bool {
+    let blocked = match book {
+        WriterRangeBook::Ordered(book) => if TEXTURE_MEMORY { book.covers_memory(range) } else { book.covers(range) },
+        WriterRangeBook::Known(book) => if TEXTURE_MEMORY { book.covers_memory_known(range) } else { book.covers_known(range) },
+    };
+    if blocked {
+        rdna::decide!(P, evaluation, "draw.writer.range.blocked", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.writer.range.readable", false)
+    }
+}
+
+#[inline(always)]
+fn admit_writer_range<P: rdna::seal::EvaluationPolicy, const TEXTURE_MEMORY: bool>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, book: WriterRangeBook<'_>, range: GuestRange,
+) -> bool {
+    let blocked = writer_range_predicate::<P, TEXTURE_MEMORY>(evaluation, book, range);
+    rdna::consume_decision!(P, evaluation, "draw.writer.range.admission", blocked)
+}
+
+#[inline(always)]
+pub(super) fn writer_range<const OBSERVE: bool, const TEXTURE_MEMORY: bool>(
+    unrun: &UnrunBook<'_>, reader: WriterRead, range: GuestRange, shadow: Option<&mut DrawVisit<'_>>,
+) -> bool {
+    writer_range_with::<OBSERVE, TEXTURE_MEMORY>(unrun, reader, range, shadow, |_, _| {})
+}
+
+#[inline(always)]
+fn writer_range_with<const OBSERVE: bool, const TEXTURE_MEMORY: bool>(
+    unrun: &UnrunBook<'_>, reader: WriterRead, range: GuestRange, shadow: Option<&mut DrawVisit<'_>>,
+    mut on_readable: impl FnMut(&mut DrawVisit<'_>, &'static str),
+) -> bool {
+    let Some(book) = unrun.book() else { return false };
+    if OBSERVE && let Some(visit) = shadow && let BookRef::Plain(ordered) = book && ordered.run_all {
+        let blocked = writer_range_decision::<true, TEXTURE_MEMORY>(
+            WriterRangeBook::Ordered(book), reader, range, Some((visit, DecisionForm::Exact, None)),
+        );
+        if ordered.unknown != 0 {
+            let readable = visit.missing_writer::<TEXTURE_MEMORY>(reader, range, ordered);
+            for class in allwhy::what_if::wifdraw::readable_writer_classes(readable) {
+                on_readable(visit, class);
+            }
+        }
+        return blocked;
+    }
+    writer_range_decision::<false, TEXTURE_MEMORY>(WriterRangeBook::Ordered(book), reader, range, None)
+}
+
+#[inline(always)]
+fn texture_memory_writer<const OBSERVE: bool>(
+    unrun: &UnrunBook<'_>, reader: WriterRead, bytes: Result<GuestRange, &'static str>, shadow: Option<&mut DrawVisit<'_>>,
+) -> bool {
+    match bytes {
+        Ok(range) => writer_range::<OBSERVE, true>(unrun, reader, range, shadow),
+        Err(why) => {
+            if OBSERVE && let Some(visit) = shadow {
+                let (rule, part) = reader.rule();
+                visit.check(rule, part, allwhy::what_if::Outcome::Unresolved(why), None);
+            }
+            false
+        }
+    }
+}
+
+/// Sourced from the current run-all image store, including refused writes
+/// whose image identity is known but whose byte extent could not be bounded.
+#[inline(always)]
+fn texture_writer_contents<const OBSERVE: bool>(
+    images: &dyn ImageStore, base: u64, levels: (u32, u32), layers: (u32, u32), part: u8, shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<(&'static str, u32, bool)> {
+    if OBSERVE && let Some(visit) = shadow {
+        let status = images.unproven_draw_view(base, levels.0, levels.1, layers, part, visit);
+        visit.check(TEXTURE_WRITER_VIEW, part, allwhy::what_if::Outcome::Exact(status.is_none()), Some(base));
+        status
+    } else {
+        images.unproven_contents_why(base, levels.0, levels.1, layers)
+    }
+}
+
+/// The taint book is keyed by the actual guest image base. A byte overlap is
+/// not an image taint entry. Use the roots the replay already holds.
+#[inline(always)]
+fn texture_writer_taint<const OBSERVE: bool>(
+    book: &UnrunBook<'_>, base: u64, part: u8, shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<Vec<u64>> {
+    if OBSERVE && let Some(visit) = shadow {
+        let roots = if let Some(taint) = book.taint() {
+            if let Some(mut evaluation) = visit.ordered_writer_state_evaluation(TEXTURE_WRITER_TAINT, part) {
+                taint.admit_image_roots(&mut evaluation, base)
+            } else {
+                taint.image_roots(base)
+            }
+        } else { None };
+        visit.check(TEXTURE_WRITER_TAINT, part, allwhy::what_if::Outcome::Exact(roots.is_none()), Some(base));
+        return roots;
+    }
+    book.image_taint_roots(base)
+}
+
+#[inline]
+fn ordered_writer_state<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unrun: &UnrunBook<'_>,
+) -> bool {
+    if unrun.unknown() == 0 {
+        rdna::decide!(P, evaluation, "draw.writer.destinations.bounded", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.writer.destinations.unknown", false)
+    }
+}
+
+#[inline]
+fn admit_ordered_writers<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unrun: &UnrunBook<'_>,
+) -> bool {
+    let bounded = ordered_writer_state(evaluation, unrun);
+    rdna::consume_decision!(P, evaluation, "draw.writer.destinations.admission", bounded)
+}
+
+#[cfg(test)]
+pub(super) fn seal_ordered_writer_states_fixture() -> rdna::seal::WitnessBatch {
+    use allwhy::what_if::Scope;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    let mut ordered = Unrun::default();
+    let base = crate::mem::GUEST_BASE + 256;
+    for blocked in [false, true] {
+        if blocked {
+            ordered.raise("unknown_destination");
+            ordered.taint.image_note(base, taint::ALL, 8);
+            ordered.taint.image_note(base, taint::ALL, 7);
+        }
+        let book = UnrunBook::replay(&mut ordered);
+        for part in 0..2 {
+            let roots = texture_writer_taint::<true>(&book, base, part, Some(&mut visit));
+            assert_eq!(roots, blocked.then(|| vec![7, 8]));
+            assert!(texture_writer_taint::<true>(&book, base + 256, part, Some(&mut visit)).is_none());
+        }
+        let mut evaluation = visit.ordered_writer_state_evaluation(UNKNOWN_WRITER_READ, 0).unwrap();
+        assert_eq!(admit_ordered_writers(&mut evaluation, &book), !blocked);
+    }
+    scope.take_sealed()
+}
+
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
 /// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise the memory
 /// each stage's preparation read (its pointer chains, descriptors and scalar-loaded constants), each buffer
@@ -4073,7 +5126,9 @@ pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) ->
 /// Returns every finding up to the first error of resolving what is read (`all`), or only the first finding (not `all`:
 /// then the first finding is what the refusal is named by, as it always was), and the error that stopped the walk over
 /// the draw's items, if one did (it is the refusal when no finding came before it).
-fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool) -> (Vec<Finding>, Option<&'static str>) {
+fn unrun_findings<const OBSERVE: bool>(
+    cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool, mut shadow: Option<&mut DrawVisit<'_>>,
+) -> (Vec<Finding>, Option<&'static str>) {
     let mut out: Vec<Finding> = Vec::new();
     // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
     // keeps no unproven contents to name. Only a replay (the unrun book) checks.
@@ -4090,14 +5145,25 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
             }
         }};
     }
-    if unrun.unknown() > 0 {
+    let writers_bounded = if OBSERVE && let Some(visit) = &mut shadow {
+        let bounded = if let Some(mut evaluation) = visit.ordered_writer_state_evaluation(UNKNOWN_WRITER_READ, 0) {
+            admit_ordered_writers(&mut evaluation, unrun)
+        } else {
+            admit_ordered_writers(&mut rdna::seal::Evaluation::off(), unrun)
+        };
+        visit.check(UNKNOWN_WRITER_READ, 0, allwhy::what_if::Outcome::Exact(bounded), None);
+        bounded
+    } else {
+        admit_ordered_writers(&mut rdna::seal::Evaluation::off(), unrun)
+    };
+    if !writers_bounded {
         found!(refusal::UNRUN_WRITER_READ, 0, unrun.unknown_roots(), true);
     }
     if let Issue::Indexed { index, ids, .. } = issue {
-        if unrun.covers(index.range) {
+        if writer_range::<OBSERVE, false>(unrun, WriterRead::DirectIndex, index.range, shadow.as_deref_mut()) {
             found!(refusal::UNRUN_WRITER_READ, index.range.base, unrun.roots_or_unknown(index.range), true);
         }
-        if let Some(p) = ids.as_ref().filter(|p| unrun.covers(p.range)) {
+        if let Some(p) = ids.as_ref().filter(|p| writer_range::<OBSERVE, false>(unrun, WriterRead::InstanceIds, p.range, shadow.as_deref_mut())) {
             found!(refusal::UNRUN_WRITER_READ, p.range.base, unrun.roots_or_unknown(p.range), true);
         }
     }
@@ -4107,7 +5173,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         let mut hit: Option<(u64, Vec<u64>)> = None;
         for &(base, len) in &io.reads {
             let r = GuestRange { base, len };
-            if unrun.covers(r) {
+            if writer_range::<OBSERVE, false>(unrun, WriterRead::StageInput, r, shadow.as_deref_mut()) {
                 let roots = unrun.roots_or_unknown(r);
                 match &mut hit {
                     Some((_, v)) => v.extend(roots),
@@ -4138,7 +5204,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         Ok((r, ..)) => r,
                         Err(e) => return (out, Some(e)),
                     };
-                    if unrun.covers(r) {
+                    if writer_range::<OBSERVE, false>(unrun, WriterRead::ShaderBuffer, r, shadow.as_deref_mut()) {
                         found!(refusal::UNRUN_WRITER_READ, r.base, unrun.roots_or_unknown(r), true);
                     }
                 }
@@ -4155,8 +5221,9 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                     };
                     for t in textures {
                         let d = Tsharp::decode(&t);
-                        let bytes = super::images::texture_bytes(&t).ok();
-                        if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+                        let footprint = super::images::texture_bytes(&t);
+                        let bytes = footprint.ok();
+                        if texture_memory_writer::<OBSERVE>(unrun, WriterRead::TextureMemory, footprint, shadow.as_deref_mut()) {
                             found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
                         }
                         // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
@@ -4176,12 +5243,12 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                             }
                             super::images::describe_read(&d, io.image_uses_of(res), (lo, hi), &smps)
                         });
-                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, lo, hi, super::images::texture_layers(&t)) {
+                        if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (lo, hi), super::images::texture_layers(&t), 0, shadow.as_deref_mut()) {
                             found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
                         if run_all {
-                            if let Some(roots) = unrun.image_taint_roots(d.base) {
+                            if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 0, shadow.as_deref_mut()) {
                                 found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                             }
                         }
@@ -4194,11 +5261,11 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         Err(e) => return (out, Some(e)),
                     };
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
+                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (d.base_level, d.base_level), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
                         found!(name, d.base, if refused { image_roots(cx, d.base, None) } else { Vec::new() }, refused);
                     }
                     if run_all {
-                        if let Some(roots) = unrun.image_taint_roots(d.base) {
+                        if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 1, shadow.as_deref_mut()) {
                             found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                         }
                     }
@@ -4212,12 +5279,14 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
 
 /// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
 /// `--run-all` it is tainted by each of them instead.
-fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>) -> Result<(), &'static str> {
+fn check_unrun_reads<const OBSERVE: bool>(
+    cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, shadow: Option<&mut DrawVisit<'_>>,
+) -> Result<(), &'static str> {
     if !cx.unrun.is_replay() {
         return Ok(());
     }
     let run_all = cx.unrun.run_all();
-    let (found, err) = unrun_findings(cx, pair, items, issue, sub, run_all);
+    let (found, err) = unrun_findings::<OBSERVE>(cx, pair, items, issue, sub, run_all, shadow);
     if !run_all {
         return match (found.first(), err) {
             (Some(f), _) => Err(f.kind),
@@ -4443,7 +5512,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// have written goes on the book exactly as a skipped replay draw's does (its stages' stores, its targets), and the hole
     /// `name` is named at the draw. The verdict for the rows.
     pub fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
-        self.note_skipped_writes(at, c, cx, None, name, taint::ALL);
+        self.note_skipped_writes::<false>(at, c, cx, None, name, taint::ALL, None);
         let mut h = Hole::new(name, c.at);
         h.at = Some(*at);
         cx.io.holes.hole(h);
@@ -4548,7 +5617,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
     /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
     /// modelled) raises `unknown`, with its cause.
-    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect) {
+    fn note_skipped_writes<const REPORT: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect, visit: Option<&mut DrawVisit<'_>>) {
         let fresh;
         // A stage whose code stores nothing names nothing here, and the stages are not prepared for a draw that does not run when
         // neither stage of it stores (the code's own fact, kept by its hash): what a native engine would not decode for work it
@@ -4595,9 +5664,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             note_target_writes(c.regs, cx, &mut unknown, rect, None);
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
-        if let Some(why) = unknown {
-            cx.unrun.raise(why);
-        }
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
     }
 
     /// A skipped draw whose stages did not prepare: what its stages' code writes, from the code alone (a replay only;
@@ -4728,9 +5795,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
-    fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_offset<const OBSERVE: bool>(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, offset, count, initiator]) = draw_packet_body::<false>(c).value else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
+        let Some(&[max_size, offset, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         if !range_offset_aligned(c.index_base, width) {
@@ -4755,9 +5823,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// `radv_cs_emit_draw_indexed_packet` writes it as `max_index_count, index_va, index_va >> 32, index_count`, and the
     /// initiator `DI_SRC_SEL_DMA` | NOT_EOP): the same checks as `plan_offset` over an index base the packet carries itself. A
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
-    fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_index2<const OBSERVE: bool>(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, lo, hi, count, initiator]) = draw_packet_body::<false>(c).value else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
+        let Some(&[max_size, lo, hi, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
@@ -4785,14 +5854,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// initiator [flags, count, count address (31:2) low, high, stride, initiator], the flags word being draw_index_loc (15:0),
     /// use_vgprs (27), start_indx_enable (28, indexed only), thread_trace_marker_enable (29), count_indirect_enable (30) and
     /// draw_index_enable (31). The data offset is from the SET_BASE base. None: nothing to draw.
-    fn plan_indirect(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_indirect<const OBSERVE: bool>(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
-        if !draw_payload_complete(c) {
+        let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
+        let Some(payload) = payload else {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
-        }
-        let p = |i: usize| c.payload[i];
+        };
+        let p = |i: usize| payload[i];
         // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
         vgt::initiator(initiator, if indexed { 0 } else { 2 })?;
@@ -4824,7 +5894,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let (mut count, stride) = (p(4), p(7));
             if flags & (1 << 30) != 0 {
                 // The count is read from memory when the draw executes: min(the word, `count`) records.
-                if !indirect_count_offer::<false>(&*self.dev).value {
+                let offered = self.dev.has_draw_indirect_count();
+                let admits_count = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| visit.exact_guard_evaluation("draw.indirect.count_feature", u64::from(offered), None))
+                {
+                    admit_indirect_count_feature(&mut evaluation, offered)
+                } else {
+                    admit_indirect_count_feature(&mut rdna::seal::Evaluation::off(), offered)
+                };
+                if !admits_count {
                     return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
                 }
                 if !clear_packet_bits(p(5), INDIRECT_COUNT_ALIGNMENT) {
@@ -4851,7 +5929,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (1, record as u32)
         };
         // Records may carry a start instance (the GPU wrote them: unread): Vulkan allows that only with the feature.
-        if !indirect_first_instance_offered(caps) {
+        let admits_instance = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.indirect.first_instance_offer", u64::from(caps.draw_indirect_first_instance), None))
+        {
+            admit_indirect_instance_feature(&mut evaluation, caps.draw_indirect_first_instance)
+        } else {
+            indirect_first_instance_offered(caps)
+        };
+        if !admits_instance {
             return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
         }
         let mut width = 0;
@@ -4934,7 +6019,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
-    fn check_indirect(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+    fn check_indirect<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
         self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
@@ -4944,8 +6029,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
         // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
         // the device as the arena holds them, and the draw is tainted.
-        for (p, name) in [(Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER), (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER), (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER)] {
-            let Some(p) = p.filter(|p| cx.unrun.covers(p.range)) else { continue };
+        for (p, name, reader) in [
+            (Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectArgs),
+            (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectCount),
+            (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER, WriterRead::IndirectIndex),
+        ] {
+            let Some(p) = p.filter(|p| writer_range::<OBSERVE, false>(&cx.unrun, reader, p.range, shadow.as_deref_mut())) else { continue };
             if !run_all {
                 return Err(Skip { detail: Some(detail), ..Skip::of(name) });
             }
@@ -4958,15 +6047,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn start_draw<const OBSERVE: bool>(&mut self, mut visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
         let result = self.dev.draw_start();
         if OBSERVE && let Some(visit) = &mut visit {
-            let (edge, reason) = match result { Ok(()) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(name)) };
-            visit.branch(survey::DRAW_START, 0, edge, None, reason, DecisionForm::Exact);
+            visit.result(survey::DRAW_START, 0, &result, None);
         }
         result
     }
 
     fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Result<Drawn, Skip> {
         self.start_draw::<OBSERVE>(shadow.as_deref_mut())?;
-        if !draw_opcode_supported(c.opcode) {
+        let opcode_supported = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(DrawVisit::draw_opcode_evaluation) {
+            admit_opcode(&mut evaluation, c.opcode)
+        } else {
+            draw_opcode_supported(c.opcode)
+        };
+        if !opcode_supported {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if !draw_predication::<false>(c.predicated, None) {
@@ -4988,20 +6081,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs, proof.indexed())?;
         let pops = targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?
-            .resolve(|| self.dev.pixel_interlock())?;
+            .resolve_with::<OBSERVE>(|| self.dev.pixel_interlock(), shadow.as_deref_mut())?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
-                if !draw_payload_complete(c) {
+                let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
+                let Some(&[vertices, initiator]) = payload else {
                     return Err(refusal::DRAW_OPCODE_UNSUPPORTED.into());
-                }
-                let vertices = c.payload[0];
+                };
                 // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
-                vgt::initiator(c.payload[1], 2)?;
+                vgt::initiator(initiator, 2)?;
                 (!zero_draw_count(vertices)).then_some(Issue::Auto(vertices))
             }
-            op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
-            op::DRAW_INDEX_2 => self.plan_index2(c, cx)?,
-            _ => self.plan_indirect(c, cx)?,
+            op::DRAW_INDEX_OFFSET_2 => self.plan_offset::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
+            op::DRAW_INDEX_2 => self.plan_index2::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
+            _ => self.plan_indirect::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
         };
         if !decide::<OBSERVE>(shadow.as_deref_mut(), survey::ISSUE_PLANNED, 0, planned.is_some(),
             None, None, DecisionForm::Selector("issue_has_geometry"))
@@ -5100,7 +6193,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             *prepared = None;
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
-        self.bind_instance_ids(c, cx, pair, &mut issue)?;
+        self.bind_instance_ids::<OBSERVE>(c, cx, pair, &mut issue, shadow.as_deref_mut())?;
         self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence, shadow, watch)
     }
 
@@ -5109,11 +6202,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// ends first (the uses are declared outside one). The resolve consumes the entire source extent, with no raster scissor.
     fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, at: At, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
+        let extent = (pair.source.width, pair.source.height);
+        let limits = self.dev.max_framebuffer();
+        let admission = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.resolve_extent_evaluation(limits))
+        {
+            resolve_extent_admission(&mut evaluation, extent, limits)
+        } else {
+            resolve_extent_admission(&mut rdna::seal::Evaluation::off(), extent, limits)
+        };
+        if OBSERVE && let Some(visit) = &mut shadow {
+            survey::record_resolve_extent(extent, &admission, visit);
+            if admission.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 0, refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT);
+            }
+        }
+        admission?;
         self.end_group();
         cx.images.refill_watch_begin();
-        let area = (0, 0, pair.source.width, pair.source.height);
-        let src = bind_draw_color::<OBSERVE>(cx, regs, 0, Some((area, 1)), None,
-            survey::RESOLVE_VIEW, shadow.as_deref_mut());
+        let area = (0, 0, extent.0, extent.1);
+        let src = bind_draw_color::<OBSERVE>(cx, regs, 0, Some((area, 1)), shadow.as_deref_mut());
         let dst = bind_resolve_destination::<OBSERVE>(cx, regs, shadow.as_deref_mut());
         let _ = cx.images.refill_watch_end();
         if OBSERVE {
@@ -5137,10 +6245,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
-            survey::what_if_resolve_render_area(&pair, Some("resolve_views_bound"), visit);
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
-        let ((src, clear), dst) = (src?, dst?);
+        let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
         if !distinct_resolve_images::<OBSERVE>(src.image, dst.image, shadow.as_deref_mut()) {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::NotApplicable("resolve_images_alias"), None);
@@ -5153,7 +6260,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             area, evidence, shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
             if plan.is_err() {
-                survey::what_if_resolve_render_area(&pair, Some("resolve_source_load_plan_legal"), visit);
                 survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
             }
         }
@@ -5163,7 +6269,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
         ], shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
-            survey::what_if_resolve_render_area(&pair, None, visit);
             if used.is_err() {
                 survey::what_if_unreached_resolve_operations(visit, 1, "resolve_image_use_succeeds");
             }
@@ -5202,28 +6307,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.images.unrun_target_write(regs, Some(0));
             cx.images.refused_write_layers(src.base, source_layers);
             cx.unrun.taint_image(src.base, area);
-            Self::note_unproven_resolve(cx, regs);
+            Self::note_unproven_resolve::<false>(cx, regs, None);
         } else {
             cx.images.record_color_resolve(dst, pair.dest.slices.0, at);
         }
         Ok(Drawn::default())
     }
 
-    fn note_unproven_resolve(cx: &mut Ctx<'_>, regs: &Regs) {
+    fn note_unproven_resolve<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, visit: Option<&mut DrawVisit<'_>>) {
         cx.images.unrun_target_write(regs, Some(1));
         let dest = match super::images::color_target_spec(regs, 1) {
             Ok(dest) => dest,
             Err(why) => {
-                cx.unrun.raise(why);
+                note_writer_coverage::<REPORT>(&mut cx.unrun, Some(why), visit);
                 return;
             }
         };
         cx.images.refused_write_layers(dest.base, (dest.slice, dest.slice_count));
         cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
-        match super::images::target_bytes(&dest, false) {
-            Ok(range) => cx.unrun.note_image(range),
-            Err(why) => cx.unrun.raise(why),
-        }
+        let unknown = match super::images::target_bytes(&dest, false) {
+            Ok(range) => {
+                cx.unrun.note_image(range);
+                None
+            }
+            Err(why) => Some(why),
+        };
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
     }
 
     /// A private multi-instanced draw whose packet names an ids table (`CommandCtx::instance_ids`): a vertex program that names no
@@ -5236,13 +6345,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// (`indirect_first_instance_unavailable` without it). The table is read as one dword per instance (no source gives the entry's width:
     /// the instance id VGPR and `firstInstance` are both 32 bits, the best evidence, G391). Cost: nothing for any other draw; for this one
     /// a placed range and one args job (one invocation, `instances` records of 20 bytes).
-    fn bind_instance_ids(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: &mut Issue) -> Result<(), Skip> {
+    fn bind_instance_ids<const OBSERVE: bool>(
+        &mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: &mut Issue,
+        shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<(), Skip> {
         let Some(table) = c.instance_ids.filter(|&t| t != 0) else { return Ok(()) };
         let Issue::Indexed { ids, .. } = issue else { return Ok(()) };
         if pair.vertex.fetch.names_instance_id() == Ok(false) {
             return Ok(());
         }
-        self.instance_id_table_admission::<false>(pair, table).value?;
+        if OBSERVE && let Some(mut evaluation) = shadow.and_then(|visit| {
+            visit.exact_guard_evaluation("draw.stage.instance_table", 0, None)
+        }) {
+            let invalid_form = matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some();
+            admit_instance_table(&mut evaluation, invalid_form, table, || self.dev.caps())?;
+        } else {
+            self.instance_id_table_admission::<false>(pair, table).value?;
+        }
         let range = GuestRange { base: table, len: 4 * u64::from(c.num_instances) };
         self.serve_images(cx, range)?;
         *ids = Some(place(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?);
@@ -5256,16 +6375,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 
     fn instance_id_table_checks(&self, pair: &StagePair, table: u64, mut refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
-            refusal(refusal::MULTI_INSTANCED_IDS_BASE_FORM)?;
-        }
-        if !range_offset_aligned(table, 4) {
-            refusal(refusal::MULTI_INSTANCED_IDS_MISALIGNED)?;
-        }
-        if !indirect_first_instance_offered(self.dev.caps()) {
-            refusal(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE)?;
-        }
-        Ok(())
+        let invalid_form = matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some();
+        instance_table_predicate(&mut rdna::seal::Evaluation::off(), invalid_form, table, || self.dev.caps(), &mut refusal)
     }
 
     /// The depth surface an inert draw binds, planned (see the comment in `run`): made, or made again over an image only a
@@ -5278,14 +6389,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         {
             self.end_group();
             // A refusal here is the later draw's to name: nothing was asked of the surface yet.
-            let result = if OBSERVE && let Some(visit) = &mut shadow {
-                cx.images.depth_target_what_if(&mut cx.io, regs, visit)
-            } else {
-                cx.images.depth_target(&mut cx.io, regs)
-            };
             if OBSERVE && let Some(visit) = &mut shadow {
-                let (edge, reason) = match result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(name)) };
-                visit.branch(survey::INERT_DEPTH_SETUP, 1, edge, None, reason, DecisionForm::Exact);
+                let _ = cx.images.depth_target_what_if(&mut cx.io, regs, visit);
+            } else {
+                let _ = cx.images.depth_target(&mut cx.io, regs);
             }
         } else if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
@@ -5300,7 +6407,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let mut notes = match self.check_indirect(cx, pair, &issue) {
+        let mut notes = match self.check_indirect::<OBSERVE>(cx, pair, &issue, shadow.as_deref_mut()) {
             Ok(n) => n,
             Err(mut s) => {
                 // Best effort: where on screen the draw would have been.
@@ -5343,7 +6450,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             visit.branch(survey::TARGET_DECODE, 0, edge, None, reason, form);
         }
         if let Ok((t, _)) = &decoded {
-            sample_shading_check::<false>(t.raster.per_sample, self.dev.caps()).value?;
+            let caps = self.dev.caps();
+            if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.state.sample_shading_offer", u64::from(caps.sample_rate_shading), None)
+            }) {
+                super::msaa::admit_sample_shading(&mut evaluation, t.raster.per_sample, caps)?;
+            } else {
+                sample_shading_check::<false>(t.raster.per_sample, caps).value?;
+            }
         }
         let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut())?;
         let (tgt, facts) = decoded?;
@@ -5461,17 +6575,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
         let mode = targets::ctx(regs, 0x28814);
         let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-            let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
-            let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
+            let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY), shadow.as_deref_mut())?;
+            let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY), shadow.as_deref_mut())?;
             if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front) {
                 (front, Some(back))
             } else {
-                (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+                (state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), None, shadow.as_deref_mut())?, None)
             }
         } else {
-            (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
+            (state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, issue.indexed(), None, shadow.as_deref_mut())?, None)
         };
-        if scissors_empty_check::<false>(&state).value {
+        let scissors_empty = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.scissors", 0, None))
+        {
+            admit_scissor_route(&mut evaluation, &state)
+        } else {
+            scissors_empty_check::<false>(&state).value
+        };
+        if scissors_empty {
             // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
             if OBSERVE {
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
@@ -5496,8 +6617,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         };
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
         // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
-        if tgt.attachless.is_some_and(|(w, h)| !framebuffer_fits((w, h), self.dev.max_framebuffer())) {
-            return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
+        if let Some(extent) = tgt.attachless {
+            let limits = self.dev.max_framebuffer();
+            let fits = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                let report = (u64::from(limits.0) << 32) | u64::from(limits.1);
+                visit.exact_guard_evaluation("draw.state.attachless_extent", report, None)
+            }) {
+                admit_attachless_extent(&mut evaluation, extent, limits)
+            } else {
+                framebuffer_fits(extent, limits)
+            };
+            if !fits {
+                return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
+            }
         }
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
@@ -5552,11 +6684,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
         let job_count = resolver_jobs(pair, issue)?;
-        if !resolver_jobs_fit(job_count) {
+        let jobs_fit = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.program.resolver_capacity", 0, None))
+        {
+            admit_resolver_jobs(&mut evaluation, job_count)
+        } else {
+            resolver_jobs_fit(job_count)
+        };
+        if !jobs_fit {
             return Err(resolve::refusal::TOO_MANY);
         }
-        if job_count != 0 && !resolver_ring_present(cx.ring) {
-            return Err(resolve::refusal::NO_RING);
+        if job_count != 0 {
+            let ring_ready = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+                .and_then(|visit| visit.exact_guard_evaluation("draw.program.resolver_available", 0, None))
+            {
+                admit_resolver_ring(&mut evaluation, cx.ring)
+            } else {
+                resolver_ring_present(cx.ring)
+            };
+            if !ring_ready {
+                return Err(resolve::refusal::NO_RING);
+            }
         }
         // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
         // others (`StageIo::cpu_items`).
@@ -5580,11 +6728,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let early_and_late = crate::gpu::offer_modes::current().early_and_late;
                 let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
                 let shader = targets::ctx(regs, 0x2880C);
-                if !stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late) {
+                let tests_match = if OBSERVE && regs.proven_addr(targets::DB_SHADER_CONTROL) && let Some(writes) = p.writes_memory
+                    && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation("draw.program.pixel_tests_declaration", u64::from(early_and_late), None)
+                    })
+                {
+                    admit_tests_declaration(&mut evaluation, program, shader, writes, early_and_late)
+                } else {
+                    stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late)
+                };
+                if !tests_match {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 let interlock = pops == targets::PopsForm::Interlock;
-                if !stored_pops_match(program, pops) {
+                let pops_matches = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| visit.exact_guard_evaluation("draw.program.pixel_interlock_declaration", 0, None))
+                {
+                    admit_pops_declaration(&mut evaluation, program, pops)
+                } else {
+                    stored_pops_match(program, pops)
+                };
+                if !pops_matches {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
@@ -5622,7 +6786,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // memory writes the draw's own stage list contradicts does not).
         // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
-            pixel_storage_admission::<false>(regs, tgt, program.ps_early_tests, Some(order)).value?;
+            if OBSERVE && regs.proven_addr(targets::DB_SHADER_CONTROL) && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.program.pixel_storage_order", 0, None)
+            }) {
+                admit_pixel_storage(&mut evaluation, regs, tgt, program.ps_early_tests, Some(order))?;
+            } else {
+                pixel_storage_admission::<false>(regs, tgt, program.ps_early_tests, Some(order)).value?;
+            }
         }
         if !storage_stage_supported(GfxStage::Vertex)
             && (v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex))
@@ -5852,7 +7022,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             r.ok()
         });
-        let proved = if replay && !run_all { prove(cx, &self.census, shadow.as_deref_mut()) } else { None };
+        let proved = if replay && !run_all { prove(cx, &self.census, None) } else { None };
+        if OBSERVE && replay && run_all
+            && let Some(visit) = &mut shadow
+            && overwrites.as_ref().is_some_and(|over| over.depth || over.stencil)
+        {
+            let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+            // This read is consumed by the replay's hypothetical overwrite proof.
+            // Its result does not change run-all depth coverage or draw admission.
+            let visit = std::cell::RefCell::new(&mut **visit);
+            let unrun_has = |r| writer_range::<true, false>(unrun, WriterRead::DepthOverwriteFetch, r, Some(&mut **visit.borrow_mut()));
+            let image_newer = |r| images.guest_sync_owed(arena, r);
+            let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+            let result = prove_depth_overwrite::<false>(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), &save, None);
+            visit.borrow_mut().named(survey::DEPTH_OVERWRITE, 8, allwhy::what_if::Outcome::Assumed {
+                pass: result.is_ok(), proof: "depth_overwrite_proof_requested",
+            }, None, result.err().unwrap_or(coverproof::name::PROVED));
+        }
         if OBSERVE {
             self.observe_depth_load(cx, regs, &reads, rect, evidence.as_mut().expect("run-all evidence"));
         }
@@ -5867,7 +7053,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
-        check_unrun_reads(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit))?;
+        check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
@@ -6174,7 +7360,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let array = uses.array_form;
                         for (k, entry) in entries.iter().enumerate() {
                             let Some(t) = entry else {
-                                let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, None, uses.reach).value;
+                                let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, None, uses.reach, None).value;
                                 failed.push((k as u32, admission.expect_err("unusable row").to_string(), 0));
                                 continue;
                             };
@@ -6184,7 +7370,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             } else {
                                 lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
                             }
-                            if let Err(name) = table_entry_admission::<false>(&cx.unrun, &*cx.images, Some(t), uses.reach).value {
+                            if let Err(name) = table_entry_admission::<OBSERVE>(&cx.unrun, &*cx.images, Some(t), uses.reach, shadow.as_deref_mut()).value {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -6825,8 +8011,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let begin = defer_color.then_some((area, tgt.layered.unwrap_or(1)));
         for (slot, decoded) in tgt.colors[..tgt.color_count()].iter().enumerate() {
             if decoded.is_some() {
-                let bound = bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, decoded.map(|d| d.base),
-                    survey::TARGET_NATIVE_BIND, shadow.as_deref_mut());
+                let bound = bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, shadow.as_deref_mut());
                 if OBSERVE && let Some(visit) = &mut shadow {
                     use allwhy::what_if::Outcome;
                     if bound.is_err() {
@@ -6838,9 +8023,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         }
                     }
                 }
-                let (surface, clear) = bound?;
-                color_clears[slot] = clear;
-                colors.push(Some(surface));
+                admit_color_attachment::<OBSERVE>(bound, slot as u8, decoded.map(|d| d.base),
+                    &mut colors, &mut color_clears[slot], shadow.as_deref_mut())?;
             } else {
                 colors.push(None);
             }
@@ -6852,8 +8036,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && area == (0, 0, d.width, d.height)
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
             let pattern = depth_draw.map(|d| (d.pattern, d.custom));
-            let (surface, clear) = bind_draw_depth::<OBSERVE>(cx, regs, pattern, defer, d.base, shadow.as_deref_mut())?;
-            (Some(surface), clear)
+            let bound = bind_draw_depth::<OBSERVE>(cx, regs, pattern, defer, shadow.as_deref_mut());
+            admit_depth_attachment::<OBSERVE>(bound, d.base, shadow.as_deref_mut())?
         } else {
             (None, None)
         };
@@ -7360,7 +8544,23 @@ fn place_buffer(
 
 use super::issue::allwhy;
 use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
-use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, Visit as DrawVisit, decide};
+use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, TEXTURE_WRITER_TAINT, TEXTURE_WRITER_VIEW, UNKNOWN_WRITER_READ, WriterRead, Visit as DrawVisit, decide};
+
+#[inline]
+fn note_writer_coverage<const REPORT: bool>(
+    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, visit: Option<&mut DrawVisit<'_>>,
+) {
+    let record = |edge, cause| {
+        if REPORT && let Some(visit) = visit { visit.writer_coverage(survey::REFUSED_WRITERS, edge, cause); }
+    };
+    match unknown {
+        Some(why) => {
+            record(Edge::Fail, Some(why));
+            book.raise(why);
+        }
+        None => record(Edge::Pass, None),
+    }
+}
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
     decide::<REPORT>(visit, survey::RESOLVE_ALIAS, 0, source != dest, None, None, DecisionForm::Exact)
@@ -7383,39 +8583,74 @@ fn unresolved_resolve_identity() -> allwhy::what_if::Outcome {
     }
 }
 
+type ColorBinding = (Surface, Option<super::images::ColorClearJob>);
+type DepthBinding = (Surface, Option<super::images::DepthClearJob>);
+
 fn bind_draw_color<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, slot: u32,
-    begin: Option<(super::images::CoverRect, u32)>, base: Option<u64>, rule: DrawRule,
-    mut visit: Option<&mut DrawVisit<'_>>,
-) -> Result<(Surface, Option<super::images::ColorClearJob>), &'static str> {
-    if REPORT && let Some(visit) = &mut visit {
-        let result = cx.images.color_pass_target_what_if(&mut cx.io, regs, slot, begin, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(rule, slot as u8, edge, base, reason, DecisionForm::Exact);
-        return result;
+    begin: Option<(super::images::CoverRect, u32)>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<ColorBinding, &'static str> {
+    if REPORT && let Some(visit) = visit {
+        return cx.images.color_pass_target_what_if(&mut cx.io, regs, slot, begin, visit);
     }
     cx.images.color_pass_target(&mut cx.io, regs, slot, begin)
 }
 
 fn bind_resolve_destination<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, visit: Option<&mut DrawVisit<'_>>) -> Result<Surface, &'static str> {
     if REPORT && let Some(visit) = visit {
-        let result = cx.images.color_target_what_if(&mut cx.io, regs, 1, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(survey::RESOLVE_VIEW, 1, edge, None, reason, DecisionForm::Exact);
-        return result;
+        return cx.images.color_target_what_if(&mut cx.io, regs, 1, visit);
     }
     cx.images.color_target(&mut cx.io, regs, 1)
 }
 
 fn bind_draw_depth<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, pattern: Option<(super::issue::barrier::Held, bool)>,
-    defer: bool, base: u64, visit: Option<&mut DrawVisit<'_>>,
-) -> Result<(Surface, Option<super::images::DepthClearJob>), &'static str> {
+    defer: bool, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<DepthBinding, &'static str> {
     if REPORT && let Some(visit) = visit {
-        let result = cx.images.depth_target_draw_what_if(&mut cx.io, regs, pattern, defer, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(survey::TARGET_NATIVE_BIND, 8, edge, Some(base), reason, DecisionForm::Exact);
-        return result;
+        return cx.images.depth_target_draw_what_if(&mut cx.io, regs, pattern, defer, visit);
     }
     cx.images.depth_target_draw(&mut cx.io, regs, pattern, defer)
+}
+
+#[inline]
+fn admit_color_attachment<const REPORT: bool>(
+    bound: Result<ColorBinding, &'static str>, slot: u8, base: Option<u64>,
+    colors: &mut Vec<Option<Surface>>, clear: &mut Option<super::images::ColorClearJob>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(), &'static str> {
+    if REPORT && let Some(visit) = visit {
+        visit.result(survey::TARGET_NATIVE_BIND, slot, &bound, base);
+    }
+    match bound {
+        Ok((surface, job)) => {
+            *clear = job;
+            colors.push(Some(surface));
+            Ok(())
+        }
+        Err(why) => Err(why),
+    }
+}
+
+#[inline]
+fn admit_depth_attachment<const REPORT: bool>(
+    bound: Result<DepthBinding, &'static str>, base: u64, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(Option<Surface>, Option<super::images::DepthClearJob>), &'static str> {
+    if REPORT && let Some(visit) = visit {
+        visit.result(survey::TARGET_NATIVE_BIND, 8, &bound, Some(base));
+    }
+    bound.map(|(surface, clear)| (Some(surface), clear))
+}
+
+#[inline]
+fn admit_resolve_views<const REPORT: bool>(
+    source: Result<ColorBinding, &'static str>, destination: Result<Surface, &'static str>, mut visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(ColorBinding, Surface), &'static str> {
+    if REPORT && let Some(visit) = &mut visit {
+        visit.result(survey::RESOLVE_VIEW, 0, &source, None);
+    }
+    let source = source?;
+    if REPORT && let Some(visit) = visit {
+        visit.result(survey::RESOLVE_VIEW, 1, &destination, None);
+    }
+    Ok((source, destination?))
 }
 
 fn resolve_source_load<const REPORT: bool>(
@@ -7437,22 +8672,21 @@ fn resolve_source_load<const REPORT: bool>(
 
 fn resolve_image_uses<const REPORT: bool>(recorder: &mut dyn Recorder, uses: [ImageUse; 2], visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
     recorder.image_uses(&uses);
-    let refusal = recorder.failed();
+    let result = recorder.failed().map_or(Ok(()), Err);
     if REPORT && let Some(visit) = visit {
-        let edge = match refusal { None => Edge::Pass, Some(_) => Edge::Fail };
-        visit.branch(survey::RESOLVE_RECORDING, 0, edge, None, refusal, DecisionForm::Exact);
+        visit.result(survey::RESOLVE_RECORDING, 0, &result, None);
     }
-    refusal.map_or(Ok(()), Err)
+    result
 }
 
 fn resolve_recording_cmd<const REPORT: bool>(recorder: &mut dyn Recorder, visit: Option<&mut DrawVisit<'_>>) -> Result<vk::CommandBuffer, &'static str> {
     let cb = recorder.cmd();
     let refusal = recorder.failed().or_else(|| (cb == vk::CommandBuffer::null()).then_some(refusal::DRAW_NO_COMMAND_BUFFER));
+    let result = refusal.map_or(Ok(cb), Err);
     if REPORT && let Some(visit) = visit {
-        let edge = match refusal { None => Edge::Pass, Some(_) => Edge::Fail };
-        visit.branch(survey::RESOLVE_RECORDING, 1, edge, None, refusal, DecisionForm::Exact);
+        visit.result(survey::RESOLVE_RECORDING, 1, &result, None);
     }
-    refusal.map_or(Ok(cb), Err)
+    result
 }
 
 fn begin_resolve_pass<const REPORT: bool>(
@@ -7461,8 +8695,7 @@ fn begin_resolve_pass<const REPORT: bool>(
 ) -> Result<DepthLoad, &'static str> {
     let result = images.begin_color_pass(loads, area, clears, None, begin);
     if REPORT && let Some(visit) = visit {
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(survey::RESOLVE_RECORDING, 2, edge, None, reason, DecisionForm::Exact);
+        visit.result(survey::RESOLVE_RECORDING, 2, &result, None);
     }
     result
 }
@@ -7470,11 +8703,13 @@ fn begin_resolve_pass<const REPORT: bool>(
 fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, visit: Option<&mut DrawVisit<'_>>) -> Result<Arc<GraphicsProgram>, &'static str> {
     let program = cx.shaders.graphics(key);
     if REPORT && let Some(visit) = visit {
-        let (edge, reason) = match &program { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        let form = if cx.unrun.tainted_now() {
-            DecisionForm::Tainted("store_key_equals_actual_run_all_graphics_key")
-        } else { DecisionForm::Exact };
-        visit.branch(survey::PROGRAM_STORE, 0, edge, key.key, reason, form);
+        if cx.unrun.tainted_now() {
+            visit.named(survey::PROGRAM_STORE, 0, allwhy::what_if::Outcome::DrawTainted {
+                pass: program.is_ok(), evidence: "store_key_equals_actual_run_all_graphics_key",
+            }, key.key, program.as_ref().err().copied().unwrap_or(survey::PROGRAM_STORE.reason()));
+        } else {
+            visit.result(survey::PROGRAM_STORE, 0, &program, key.key);
+        }
     }
     program
 }
@@ -7493,11 +8728,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
             let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
             targets::what_if_targets(c.regs, c.opcode, select, &crate::gpu::offer_modes::current(), visit);
-            let (edge, detail, reason) = match &result {
-                Ok(_) => (Edge::Pass, None, "-"),
-                Err(skip) => (Edge::Fail, skip.detail.map(u64::from), skip.name),
+            let (detail, reason) = match &result {
+                Ok(_) => (None, "-"),
+                Err(skip) => (skip.detail.map(u64::from), skip.name),
             };
-            visit.branch(survey::NATIVE_DRAW, 0, edge, detail, Some(reason), DecisionForm::Exact);
+            visit.named(survey::NATIVE_DRAW, 0, allwhy::what_if::Outcome::Exact(result.is_ok()), detail, reason);
             let clean = if cx.unrun.tainted_now() { Edge::Fail } else { Edge::Pass };
             visit.branch(survey::NATIVE_TAINT, 0, clean, None, None, DecisionForm::Exact);
         }
@@ -7550,7 +8785,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.as_deref_mut().expect("run-all evidence").unevaluated("draw_recording:stage_and_packet_proof");
                 }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
-                    cx.unrun.raise(s.name);
+                    note_writer_coverage::<OBSERVE>(&mut cx.unrun, Some(s.name), shadow.as_deref_mut());
                     report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
@@ -7560,7 +8795,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // Fixed CB resolve does not prepare stages, including after an early failure.
                 if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
                     let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
-                    Self::note_unproven_resolve(cx, c.regs);
+                    Self::note_unproven_resolve::<OBSERVE>(cx, c.regs, shadow.as_deref_mut());
                     report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
@@ -7612,7 +8847,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
                 let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
-                self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
+                self.note_skipped_writes::<OBSERVE>(at, c, cx, pair,
+                    if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name },
+                    area_to_taint(s.area), shadow.as_deref_mut());
                 report_writers(cx, shadow);
                 for t in std::mem::take(&mut self.stored) {
                     let d = Tsharp::decode(&t);

@@ -364,7 +364,36 @@ fn all_five_catalogues_use_one_audit() {
     for (catalogue, (family, roster)) in catalogues.iter().zip(&inventory) {
         let family_rows = catalogue.catalogue_rows().unwrap();
         let guards = catalogues::parse(family, roster).unwrap();
-        catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        if *family == "wifdraw" {
+            // wifdraw7c split the old inert-setup row at the actual draw
+            // selection and native image-store admission.
+            let old = RowKey {
+                family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_depth_setup",
+                part: "route/occurrence", prerequisite: "inert draw: bound planes, held depth state, selected setup and actual bind attempt",
+            };
+            let selection = RowKey {
+                owner: "draw.rs::plan_inert_depth", part: "0",
+                prerequisite: "inert draw selects setup for bound depth with no held plan", ..old
+            };
+            let bind = RowKey {
+                owner: "images/target_spec.rs::bind_depth_with", part: "1",
+                prerequisite: "prepared depth view admitted to compression tracking and refill", ..old
+            };
+            assert!(family_rows.iter().any(|row| row.key == bind));
+            let predicted_extent = RowKey {
+                family: "wifdraw", owner: "draw/survey.rs::what_if_resolve_render_area => MISSING",
+                check: "draw.resolve.recording_extent", part: "0",
+                prerequisite: "decoded resolve under its real view and source load proof",
+            };
+            let guarded_extent = RowKey {
+                owner: "draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent",
+                prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
+                ..predicted_extent
+            };
+            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)]).unwrap();
+        } else {
+            catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        }
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
@@ -374,6 +403,22 @@ fn all_five_catalogues_use_one_audit() {
     batches.push(fiximga);
     let mut domains = Vec::from(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);
+    let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::plane_overlap_partitions());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_load_domains());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_view_cells());
+    use crate::gpu::native_frame::images::fixdrawsb;
+    draw_batches.extend(fixdrawsb::held_saved_target_states());
+    draw_batches.push(fixdrawsb::target_extent_offers());
+    draw_batches.push(fixdrawsb::target_description_routes());
+    draw_batches.push(fixdrawsb::depth_attachment_forms());
+    draw_batches.extend(fixdrawsb::metadata_clear_claims());
+    draw_batches.push(fixdrawsb::depth_import_preflight());
+    draw_batches.push(fixdrawsb::depth_target_layouts());
+    draw_batches.push(fixdrawsb::target_refill_plans());
+    draw_batches.push(fixdrawsb::target_materialization_routes());
+    batches.extend(draw_batches);
+    domains.push(fixdrawsb::ATTACHMENT_EXTENT_PROOF);
     let proofs = Proofs { domains: &domains, ..Proofs::default() };
     let audit = verify(rows, &entries, &batches, AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.

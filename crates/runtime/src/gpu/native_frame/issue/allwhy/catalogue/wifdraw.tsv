@@ -629,7 +629,6 @@ images/depthproof.rs::observe_overlaps	depth+stencil	both planes enabled and ext
 images/depthproof.rs::observe_overlaps	depth+HTILE	both planes enabled and extent and bases proved	V	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	8	visit
 images/depthproof.rs::observe_overlaps	stencil+HTILE	both planes enabled and extent and bases proved	V	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	8	visit
 draw.rs::run	draw.inert_stage_code	stage preparation refused; inert registers; actual code store scan	P	game's shader and AGC state	route/occurrence	visit
-draw.rs::run	draw.inert_depth_setup	inert draw: bound planes, held depth state, selected setup and actual bind attempt	E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
 draw.rs::resolve_cb	draw.resolve.recording	resolve source load and distinct bound images; image uses, command buffer, rendering begin	E	Vulkan dynamic rendering	route/occurrence	visit
 draw.rs::draw_with	draw.refused_writer_set	canonical refusal delta; buffer and image spans, writer occurrence and epoch	T	command-ordered writer ledger	route/occurrence	visit
 images/attachment.rs::unproven_view	draw.attachment.non_attachment_views	held read-view incarnation, color/depth/stencil aspect, each requested mip and layer	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
@@ -780,7 +779,6 @@ draw/survey.rs::observe_bound_program => targets.rs::pops_delivery_check	draw.pr
 draw/survey.rs::observe_bound_program => draw.rs::resolver_jobs_fit_check	draw.program.resolver_capacity	stage bindings and draw form	E	native resolver job limit	predicate part	visit
 draw/survey.rs::observe_bound_program => draw.rs::resolver_ring_present_check	draw.program.resolver_available	nonzero resolver jobs	E	actual native resolver ring	predicate part	visit
 draw/survey.rs::observe_bound_program => draw.rs::program_mrt_classes	draw.program.mrt_classes	pixel enabled, native export class and target formats	V	Vulkan fragment output and attachment format compatibility	predicate part	visit
-draw/survey.rs::what_if_resolve_render_area => MISSING	draw.resolve.recording_extent	decoded resolve under its real view and source load proof	P/E	VUID-VkRenderingInfo-pNext-07815 and 07816	0	visit
 draw/survey.rs::what_if_indirect => rdna/kernels.rs::draw_argument_ordinal_selected	draw.indirect.versioned_records	resolver loop entry under selected count; independent of byte capture availability	T/V	AMD PAL PFP draw packet definitions and AGC private decoder	u32 ordinal or half-open ordinal span	visit
 draw/survey.rs::what_if_indirect => draw.rs::place_save_hole_check	draw.indirect.record_saved_version	proved saved version for an addressable indirect record	P/V	AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; ordered native arena versions	u32 ordinal	visit
 draw/survey.rs::observe_stages => draw.rs::draw_target_state	draw.stage.draw_state_descendants	proven draw registers and decoded targets; draw.state.* descendants below	P/V	AMD Mesa gfx103.json and AGC register provenance	route/occurrence	visit
@@ -823,3 +821,11 @@ draw/survey.rs::observe_stage_items => draw.rs::storage_stage_supported_check	dr
 draw/survey.rs::observe_stage_items => draw.rs::StageIo::table_extent_admission	draw.stage.image_table_extent	applicable resource item	E/T	native shader image table binding count	vertex or pixel/resource occurrence	visit
 draw/survey.rs::observe_stage_items => rdna/translate/mod.rs::ImageTableIndex::below	draw.stage.image_table_selection	applicable texture-table resource; u32 byte offset >> 5 against the bound row length	V	rdna::translate::mem::table_entry and the bound row length	vertex or pixel/resource occurrence	visit
 draw/survey.rs::observe_stage_items => images/guestsync.rs::guest_sync_check	draw.stage.buffer_image_sync	applicable resource item	E/T	Vulkan copy and ordered native image ownership	vertex or pixel/resource occurrence	visit
+draw/survey.rs::record_resolve_extent => draw.rs::resolve_framebuffer_extent	draw.resolve.recording_extent	zero-origin decoded resolve against the reported width and height limits before recording	P/E	VUID-VkRenderingInfo-pNext-07815 and 07816	0	visit
+draw.rs::plan_inert_depth	draw.inert_depth_setup	inert draw selects setup for bound depth with no held plan	E	native image-store depth_planned	0	visit
+images/target_spec.rs::bind_depth_with	draw.inert_depth_setup	prepared depth view admitted to compression tracking and refill	E	native image-store binding admission	1	visit
+draw.rs::writer_range_decision	draw.writer.buffer_read	direct indices, instance IDs, stage input words, shader buffers, indirect arguments, count and indices	E/V	Unrun::covers and FileHost::valid	reader	visit
+draw.rs::writer_range_decision	draw.writer.texture_memory	sampled texture memory and image-table slot memory	E/V	Unrun::covers_memory and FileHost::valid	reader	visit
+draw.rs::texture_writer_contents	draw.writer.texture_view	sampled, storage and table-entry view contents	E	native image-store view ledger	reader	visit
+draw.rs::texture_writer_taint	draw.writer.texture_taint	sampled and storage image-base taint roots	E	native ordered image taint book	reader	visit
+draw.rs::unrun_findings	draw.writer.unknown_read	draw-wide taint from a writer with an unknown destination	E	Unrun::unknown	0	visit

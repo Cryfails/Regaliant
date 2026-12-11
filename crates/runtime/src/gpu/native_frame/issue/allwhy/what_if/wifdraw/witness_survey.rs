@@ -533,7 +533,7 @@ fn stages(record: Record<'_>) {
     };
     let ordinary = pair(vertex.clone(), pixel.clone(), Instance::NoSlot);
     for limit in [3839, 3840] {
-        r.max_fb.set(limit);
+        r.max_fb.set((limit, limit));
         observe(&mut r, &base, &ordinary, record);
     }
     let mut no_consumer = base.clone();
@@ -939,29 +939,80 @@ fn attachments(record: Record<'_>) {
         );
     }
 
-    // VUID-VkRenderingInfo-pNext-07815 and 07816: both dimensions are capped.
-    let ordinary = regs_with(COLOR);
-    let source = targets::decode(&ordinary, ColorSelect::of(&ordinary, 1))
-        .unwrap()
-        .0
-        .colors[0]
-        .unwrap();
-    let pair = super::super::super::msaa::ResolvePair {
-        source,
-        dest: targets::ColorTarget {
-            slot: 1,
-            base: COLOR + 0x1000000,
-            ..source
-        },
-        samples: 4,
-        mode: vk::ResolveModeFlags::AVERAGE,
-    };
-    visit_scope(record, |visit| {
-        survey::what_if_resolve_render_area(&pair, None, visit);
-        assert_eq!(test_checks(visit.scope, AT, "draw.resolve.recording_extent"),
-            [(0, Outcome::Unresolved("resolve_framebuffer_extent_production_check_absent"),
-              Some((u64::from(source.width) << 32) | u64::from(source.height)))]);
-    });
+    resolve_framebuffer_limits(|scope| record(&scope));
+}
+
+fn resolve_framebuffer_limits(mut record: impl FnMut(Scope)) {
+    // VkRenderingInfo VUIDs 07815 and 07816 bound width and height independently.
+    let regs = resolve_regs();
+    let source = targets::decode_resolve(&regs).unwrap().source;
+    let (width, height) = (source.width, source.height);
+    let extent = (u64::from(width) << 32) | u64::from(height);
+    let mut baseline = rig();
+    assert_eq!(baseline.auto(&regs), Verdict::Done);
+    let baseline = baseline.take();
+
+    for (limits, fits) in [
+        ((width + 1, height + 1), true),
+        ((width, height), true),
+        ((width - 1, height), false),
+        ((width, height - 1), false),
+    ] {
+        let want = if fits { Verdict::Done } else { Verdict::Skip(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT) };
+        let mut strict = rig();
+        strict.max_fb.set(limits);
+        assert_eq!(strict.auto(&regs), want, "offer {limits:?}");
+        let events = strict.take();
+        if fits {
+            assert_eq!(events, baseline);
+        } else {
+            assert_eq!(count(&events, "color_target"), 0);
+            assert_eq!(count(&events, "begin"), 0);
+        }
+
+        let mut replay = rig();
+        replay.max_fb.set(limits);
+        let (verdict, at, scope) = replay.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(verdict, want, "offer {limits:?}");
+        assert_eq!(replay.take(), events);
+        assert_eq!(test_checks(&scope, at, "draw.resolve.recording_extent"),
+            [(0, Outcome::Exact(fits), Some(extent))]);
+        record(scope);
+    }
+}
+
+pub(in crate::gpu::native_frame) fn resolve_seal_fixtures() -> Vec<rdna::seal::WitnessBatch> {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run};
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut batches = Vec::new();
+    resolve_framebuffer_limits(|mut scope| batches.push(scope.take_sealed()));
+
+    // Substitute only the missing device report. Retain the actual decoded
+    // source rectangle and send the report through native resolve admission.
+    let source = targets::decode_resolve(&resolve_regs()).unwrap().source;
+    let extent = (source.width, source.height);
+    let mut assumed = rdna::seal::WitnessBatch::default();
+    for (limits, expected) in [
+        (extent, Ok(())),
+        ((extent.0 - 1, extent.1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+        ((extent.0, extent.1 - 1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+        ((extent.0 - 1, extent.1 - 1), Err(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT)),
+    ] {
+        let mut evaluation = Evaluation::<On>::begin(&mut assumed, || Input {
+            row: allwhy::what_if::wifdraw::RESOLVE_EXTENT_ROW,
+            scenario: "assume_device_report",
+            class: "substituted_framebuffer_limits",
+            occurrence: Occurrence { command: 1, version: 1, generation: 0 },
+            run: Run::Fixture,
+            provenance: Provenance::Premise { missing: "device framebuffer limits", preserved: "zero origin and decoded CB resolve extent" },
+            device_offer: (u64::from(limits.0) << 32) | u64::from(limits.1),
+            specialization: "fixed_color_resolve",
+        });
+        assert_eq!(resolve_extent_admission(&mut evaluation, extent, limits), expected);
+    }
+    batches.push(assumed);
+    batches
 }
 
 pub(in crate::gpu::native_frame) fn collect(record: Record<'_>) {

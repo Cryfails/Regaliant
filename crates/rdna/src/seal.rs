@@ -83,15 +83,46 @@ pub struct Input {
 }
 
 fn file_matches(actual: &str, registered: &str) -> bool {
-    let Some(prefix_len) = actual.len().checked_sub(registered.len()) else {
+    if let Some(prefix_len) = actual.len().checked_sub(registered.len()) {
+        let (prefix, suffix) = actual.as_bytes().split_at(prefix_len);
+        if (prefix.is_empty() || matches!(prefix.last(), Some(b'/' | b'\\')))
+            && suffix.iter().zip(registered.bytes())
+                .all(|(&actual, expected)| actual == expected || (actual == b'\\' && expected == b'/'))
+        {
+            return true;
+        }
+    }
+    if !actual.split(['/', '\\']).any(|part| part == "..") {
         return false;
-    };
-    let (prefix, suffix) = actual.as_bytes().split_at(prefix_len);
-    (prefix.is_empty() || matches!(prefix.last(), Some(b'/' | b'\\')))
-        && suffix
-            .iter()
-            .zip(registered.bytes())
-            .all(|(&actual, expected)| actual == expected || (actual == b'\\' && expected == b'/'))
+    }
+
+    // Rust preserves lexical #[path] components in file!(). The host
+    // registry normalizes them. Compare whole components after resolving them.
+    let mut parts = Vec::new();
+    for part in actual.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut actual = parts.into_iter().rev();
+    registered.rsplit('/').all(|expected| actual.next() == Some(expected))
+}
+
+#[cfg(test)]
+#[test]
+fn seal_paths_normalize_the_native_store_module_alias() {
+    const DIRECT: &str = "crates/runtime/src/gpu/direct/store/compute.rs";
+    assert!(file_matches(r"crates\runtime\src\gpu\native_pass\..\direct\store\compute.rs", DIRECT));
+    assert!(file_matches("/remapped/crates/runtime/src/gpu/native_pass/../direct/store/compute.rs", DIRECT));
+    assert!(!file_matches("crates/runtime/src/gpu/native_pass/../other/store/compute.rs", DIRECT));
+    assert!(!file_matches("different/../direct/store/compute.rs", DIRECT));
+    assert!(!file_matches("altcrates/runtime/src/gpu/direct/store/compute.rs", DIRECT));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,8 +377,10 @@ impl Evaluation<'_, On> {
     /// Bind other catalogue obligations of this same native operation before it
     /// runs. Each describes the same operands at the same command occurrence.
     pub fn with_related_inputs(mut self, related: Vec<Input>) -> Self {
-        let (first, _, input) = self.pending.candidate.as_ref().expect("pending evaluation");
-        assert_eq!(*first, self.pending.batch.events.len());
+        let PendingInputs::Single { input, .. } = &self.pending.inputs else {
+            panic!("related inputs require a pending single evaluation");
+        };
+        assert_eq!(self.pending.first, self.pending.batch.events.len());
         for (index, other) in related.iter().enumerate() {
             assert!(
                 other.occurrence == input.occurrence
@@ -363,16 +396,33 @@ impl Evaluation<'_, On> {
         self
     }
 
+    /// Several native guards may feed one consumer. Bind their inputs
+    /// before evaluating any of them and publish only the selected guards
+    /// when that same consumer adopts the result.
+    pub fn begin_routed<'a>(
+        batch: &'a mut WitnessBatch, mut inputs: Vec<(&'static str, Input)>,
+    ) -> Evaluation<'a, On> {
+        inputs.sort_unstable_by_key(|(predicate, _)| *predicate);
+        assert!(inputs.windows(2).all(|pair| pair[0].0 != pair[1].0), "duplicate seal input predicate");
+        let first = batch.events.len();
+        let inputs = inputs.into_iter().map(|(predicate, input)| RoutedInput {
+            predicate, input, sequence: batch.next_sequence(),
+        }).collect();
+        Evaluation {
+            pending: Pending { batch, first, inputs: PendingInputs::Routed(inputs), related: Vec::new() },
+        }
+    }
+
     /// Stage a previously consumed decision of this submission. The current
     /// consumer must still adopt it at the original registered consumption
     /// point. Input equality includes capture, command and writer generations,
     /// the device offer, part, and specialization.
     pub fn reuse_cached(&mut self, origin: u64) -> bool {
         let pending = &mut self.pending;
-        let Some((first, _, input)) = &pending.candidate else {
+        let PendingInputs::Single { input, .. } = &pending.inputs else {
             return false;
         };
-        if *first != pending.batch.events.len() {
+        if pending.first != pending.batch.events.len() {
             return false;
         }
         let evaluations = &pending.batch.evaluations;
@@ -422,15 +472,37 @@ impl private::Sealed for Off {
 #[doc(hidden)]
 pub struct Pending<'a> {
     batch: &'a mut WitnessBatch,
-    candidate: Option<(usize, u64, Input)>,
+    first: usize,
+    inputs: PendingInputs,
     related: Vec<Input>,
 }
 
+enum PendingInputs {
+    Single { sequence: u64, input: Input },
+    Routed(Vec<RoutedInput>),
+    Consumed,
+}
+
+struct RoutedInput {
+    predicate: &'static str,
+    input: Input,
+    sequence: u64,
+}
+
+
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some((first, _, _)) = &self.candidate {
-            self.batch.events.truncate(*first);
+        if !matches!(self.inputs, PendingInputs::Consumed) {
+            self.batch.events.truncate(self.first);
         }
+    }
+}
+
+impl WitnessBatch {
+    fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next;
+        self.next = sequence.checked_add(1).expect("seal evaluation sequence exhausted");
+        sequence
     }
 }
 
@@ -441,48 +513,62 @@ impl EvaluationPolicy for On {
 
     fn begin(batch: &mut WitnessBatch, input: impl FnOnce() -> Input) -> Pending<'_> {
         let input = input();
-        let sequence = batch.next;
-        batch.next = sequence
-            .checked_add(1)
-            .expect("seal evaluation sequence exhausted");
-        let candidate = Some((batch.events.len(), sequence, input));
-        Pending { batch, candidate, related: Vec::new() }
+        let sequence = batch.next_sequence();
+        let first = batch.events.len();
+        Pending { batch, first, inputs: PendingInputs::Single { sequence, input }, related: Vec::new() }
     }
 }
 
 impl private::Sealed for On {
     fn stage(pending: &mut Pending<'_>, branch: &'static Branch) {
-        assert!(pending.candidate.is_some(), "seal event after consumption");
-        pending.batch.events.push(DecisiveWitness::new(
-            branch,
-            pending.batch.evaluations.len(),
-            None,
-        ));
+        let index = match &pending.inputs {
+            PendingInputs::Single { .. } => pending.batch.evaluations.len(),
+            PendingInputs::Routed(inputs) => {
+                let Ok(index) = inputs.binary_search_by_key(&branch.predicate, |input| input.predicate) else {
+                    return;
+                };
+                index
+            }
+            PendingInputs::Consumed => panic!("seal event after consumption"),
+        };
+        pending.batch.events.push(DecisiveWitness::new(branch, index, None));
     }
 
     fn commit(pending: &mut Pending<'_>, consumption: usize, _: private::Key) {
-        let (first, _, _) = pending
-            .candidate
-            .as_ref()
-            .expect("seal evaluation consumed twice");
-        let events = &pending.batch.events[*first..];
+        let batch = &mut *pending.batch;
         assert!(
-            events
-                .iter()
+            batch.events[pending.first..].iter()
                 .all(|event| event.branch.consumption == consumption),
             "seal decision reached a different consumer"
         );
-        let (first, sequence, input) = pending
-            .candidate
-            .take()
-            .expect("seal evaluation is pending");
-        if first < pending.batch.events.len() {
-            pending.batch.evaluations.push(CommittedEvaluation {
-                sequence,
-                input,
-                related: std::mem::take(&mut pending.related),
-                events: first..pending.batch.events.len(),
-            });
+        match std::mem::replace(&mut pending.inputs, PendingInputs::Consumed) {
+            PendingInputs::Single { sequence, input } => {
+                if pending.first < batch.events.len() {
+                    batch.evaluations.push(CommittedEvaluation {
+                        sequence, input, related: std::mem::take(&mut pending.related),
+                        events: pending.first..batch.events.len(),
+                    });
+                }
+            }
+            PendingInputs::Routed(inputs) => {
+                batch.events[pending.first..].sort_by_key(|event| event.evaluation);
+                let mut first = pending.first;
+                for (slot, RoutedInput { input, sequence, .. }) in inputs.into_iter().enumerate() {
+                    let tail = &mut batch.events[first..];
+                    let end = tail.partition_point(|event| event.evaluation == slot);
+                    if end != 0 {
+                        for event in &mut tail[..end] {
+                            event.evaluation = batch.evaluations.len();
+                        }
+                        batch.evaluations.push(CommittedEvaluation {
+                            sequence, input, related: Vec::new(), events: first..first + end,
+                        });
+                        first += end;
+                    }
+                }
+                assert_eq!(first, batch.events.len(), "unscoped seal input");
+            }
+            PendingInputs::Consumed => panic!("seal evaluation consumed twice"),
         }
     }
 }

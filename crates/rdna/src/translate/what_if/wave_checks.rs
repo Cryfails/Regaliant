@@ -73,10 +73,6 @@ impl NativePredicate {
         Self { branch_id: Some(branch), ..Self::evaluated(pass) }
     }
 
-    pub(in crate::translate) fn with_structure(mut self, structure: &'static str) -> Self {
-        self.structure = Some(structure);
-        self
-    }
 
     pub fn branch(self) -> Option<&'static str> {
         self.branch_id
@@ -127,23 +123,6 @@ pub(crate) const fn vgpr_site(
         source,
         stand_in: "V",
     }
-}
-
-pub(crate) fn wave_proof(site: &Site) -> Option<&'static str> {
-    Some(match site.id {
-        "site.18003d14704d.1" => "lane_read_value_has_a_known_writer_in_the_same_block",
-        "site.c9759c66094b.1" => "other_join_operand_has_a_known_writer_in_the_same_block",
-        "site.6fde1446353b.1" => "join_source_is_not_rewritten_after_the_permute",
-        "site.36999bdcd440.1" => {
-            "permuted_value_has_four_consecutive_shift_writers_in_the_same_block"
-        }
-        "site.be05482ad7e0.1" => "initial_shift_source_has_a_known_writer_in_the_same_block",
-        "site.94c254342e61.1" => "exec_contains_all_lanes_at_each_definition_in_the_reduction",
-        "site.74b991acfeb4.1" => "reachable_cndmask_has_a_mask_fact",
-        "site.0d47f9a6739e.1" => "all_lanes_exec_was_saved_by_the_cndmask",
-        "site.5fd18ca8ab23.1" => "cndmask_is_inside_saved_exec_and_saved_exec_is_inside_launch",
-        _ => return None,
-    })
 }
 
 pub(crate) fn passes_for_all(fields: &'static str) -> Verdict {
@@ -381,6 +360,89 @@ const FORMATS: &[OpcodeFormat] = &[
     },
 ];
 
+/// Enumerate the decodable opcode fields and the independent operand forms
+/// used to exercise the native VGPR sizing guards. The extra forms cover
+/// non-opcode fields read by these guards (ISA Tables 20 and 102, export
+/// Table 106, and MIMG Tables 42–43).
+pub fn vgpr_sizing_inputs(mut visit: impl FnMut(&[u32])) {
+    let mut decode = |prefix: [u32; 5]| {
+        if let Ok(inst) = crate::decode(&prefix, 0) {
+            let len = usize::from(inst.len);
+            let mut words = [0; 6];
+            words[..len].copy_from_slice(&prefix[..len]);
+            words[len] = 0xbf81_0000;
+            visit(&words[..=len]);
+        }
+    };
+    for &format in FORMATS {
+        for op in 0..format.encodings {
+            format.samples(op, &mut decode);
+            let [lo, hi] = (format.words)(u32::from(op));
+            match format.enc {
+                Enc::Vop3 => {
+                    // Width and span are independent: name the last VGPR.
+                    decode([lo | 255, hi | 256, 0, 0, 0]);
+                }
+                Enc::Mubuf => {
+                    for lds in [0, 1 << 16] {
+                        for tfe in [0, 1 << 23] {
+                            decode([lo | lds, hi | tfe, 0, 0, 0]);
+                        }
+                    }
+                }
+                Enc::Scratch => {
+                    for saddr in 0..128 {
+                        decode([lo, hi | saddr << 16, 0, 0, 0]);
+                    }
+                }
+                Enc::Mimg => {
+                    // DIM, DMASK, NSA and the four independent flags.
+                    // The opcode/flag suite hits only the prefixes whose
+                    // prerequisites are admitted at the selected predicate.
+                    for dim in 0..8 {
+                        for mask in 0..16 {
+                            decode([lo & !0xf38 | dim << 3 | mask << 8, hi | 4, 0, 0, 0]);
+                        }
+                        for nsa in 0..4 {
+                            for flags in 0..16 {
+                                let w0 = lo & !0x3e | dim << 3 | nsa << 1 | (flags & 3) << 16;
+                                let w1 = hi | (flags >> 2) << 30 | 4;
+                                decode([w0, w1, 0x0807_0605, 0x0c0b_0a09, 0x100f_0e0d]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for en in 0..16 {
+        for compr in [0, 1 << 10] {
+            decode([0xf800_0000 | en | compr, 0x0403_0201, 0, 0, 0]);
+        }
+    }
+}
+
+/// The ten sizing invariants depend on decoded opcode names, and for MIMG
+/// on tokens of the suffix after upstream guards. The independent complete
+/// opcode ranges in FORMATS include reserved encodings; the decoder and
+/// the preceding native guards keep those outside each applicable route.
+pub fn vgpr_uniform_opcode(check: &str) -> bool {
+    let mut found = false;
+    for (_, entries) in domains() {
+        for (site, domain) in entries {
+            if site.id != check {
+                continue;
+            }
+            if domain.fail.iter().any(|&mask| mask != 0) {
+                return false;
+            }
+            found |= domain.pass.iter().any(|&mask| mask != 0);
+        }
+    }
+    found
+}
+
 type Domains = Vec<(Enc, Vec<(&'static Site, OpcodeDomain)>)>;
 
 fn domains() -> &'static Domains {
@@ -592,35 +654,6 @@ fn alu_encoding(enc: Enc) -> bool {
             | Enc::Vop3
             | Enc::Vop3p
     )
-}
-
-/// Called on the deciding branch of native stage lowering, with an
-/// explicitly supplied replay sink. The compiler's output is not an input.
-pub(in crate::translate) fn lowering_branch(
-    mut visit: impl FnMut(Visit),
-    site: &'static Site,
-    pc: Option<u32>,
-    passed: bool,
-) {
-    let operand = pc.map(u64::from);
-    visit(Visit {
-        site,
-        operand,
-        verdict: Verdict::Native(NativePredicate::from_branch_id(site.id, passed)),
-    });
-    if site == UNSUPPORTED_ALU {
-        // Every decoded scalar or vector instruction that reaches this
-        // fallback warns. OP and operands can change which instructions
-        // arrive or what name is printed, but not this outcome.
-        visit(Visit {
-            site,
-            operand,
-            verdict: one_class(
-                "all callers of alu::unsupported: the fallback warns for every decoded scalar or vector ALU instruction",
-                false,
-            ),
-        });
-    }
 }
 
 pub fn lowering_unavailable(code: &[Inst], reason: &'static str, visit: impl FnMut(Visit)) {
@@ -948,30 +981,35 @@ pub(crate) mod witnesses {
         assert_eq!(vgprs::vgpr_extent_bounded(&[control]).unwrap(), before);
     }
 
-    fn observed(words: &[u32], spec: &Spec, frame: SgFrame, lanes: u32) -> (Output, Vec<Visit>) {
+    fn observed(words: &[u32], spec: &Spec, frame: SgFrame, lanes: u32) -> (Output, crate::seal::WitnessBatch) {
+        use crate::seal::{Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
         let code = crate::decode_native_program(words).unwrap();
         let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
-        let before = translate_for_stage(&code, &plan, spec, frame, lanes, false).unwrap();
-        let mut visits = Vec::new();
-        let out = crate::translate::what_if::translate_observed(
-            &code, &plan, spec, frame, lanes, false, &mut visits,
+        let before = crate::translate::what_if::translate_for_replay(&code, &plan, spec, frame, lanes, false).unwrap();
+        let mut batch = WitnessBatch::default();
+        let out = crate::translate::translate_lowering_sealed::<true>(
+            &code, &plan, spec, frame, lanes, false, &mut batch, |check, pc| {
+                Some(Input {
+                    row: RowKey { family: "wiftrans", owner: "native lane fixture", check, part: "0", prerequisite: "native lane form" },
+                    scenario: "native lane form", class: "case",
+                    occurrence: Occurrence { command: pc.map_or(u64::MAX, u64::from), version: 0, generation: 0 },
+                    run: Run::Fixture,
+                    provenance: Provenance::Exact { facts: "fixture lane inputs" },
+                    device_offer: u64::from(lanes), specialization: "fixture lane spec",
+                })
+            }, |_| Vec::new(), |_| {},
         ).unwrap();
         assert_eq!(out.spirv, before.spirv);
         assert_eq!(out.warnings, before.warnings);
-        (out, visits)
+        (out, batch)
     }
 
-    fn outcome(visits: &[Visit], site: &Site, pc: Option<u32>) -> Option<bool> {
-        let mut rows = visits.iter().filter_map(|row| match row.verdict {
-            Verdict::Native(result) if row.site == site && row.operand == pc.map(u64::from) => {
-                assert_eq!(result.branch(), Some(site.id));
-                Some(result.passed())
-            }
-            _ => None,
-        });
-        let decision = rows.next();
-        assert!(rows.next().is_none(), "multiple decisions for {} at {pc:?}", site.id);
-        decision
+    fn outcome(batch: &crate::seal::WitnessBatch, site: &Site, pc: Option<u32>) -> Option<bool> {
+        let mut matches = batch.events().filter(|(_, _, input)|
+            input.row.check == site.id && input.occurrence.command == pc.map_or(u64::MAX, u64::from));
+        let first = matches.next().map(|(witness, _, _)| witness.outcome() == crate::seal::Outcome::Pass);
+        assert!(matches.next().is_none(), "multiple decisions for {} at {pc:?}", site.id);
+        first
     }
 
     #[test]
@@ -983,7 +1021,6 @@ pub(crate) mod witnesses {
         // read no S1 bits. Test SGPR and both inline integer ranges.
         const END: u32 = 0xbf81_0000;
         const READ: u32 = 0xd760_0004;
-        let mut audit = BranchAudit::default();
         for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
             for wave64 in [false, true] {
                 let mut spec = if stage == Stage::Compute {
@@ -1028,14 +1065,10 @@ pub(crate) mod witnesses {
                         assert_eq!(outcome(&visits, OUTSIDE_EXCHANGE, Some(0)), outside.then_some(!frame_pass));
                         assert_eq!(warning(wlane::WITHIN_32_WARNING), within && frame_pass);
                         assert_eq!(warning(wlane::UNEXCHANGED_WARNING), outside && frame_pass);
-                        for row in visits {
-                            audit.visit(row);
-                        }
                     }
                 }
             }
         }
-        audit.require_both(&[FRAME_SITE, WITHIN_32, OUTSIDE_EXCHANGE]);
 
         // The spill path can lower the instruction without entering
         // the subgroup-frame predicate at the read's PC.
@@ -1064,10 +1097,7 @@ pub(crate) mod witnesses {
                 let expected = flags == 0 || frame == SgFrame::Exact32;
                 assert_eq!(outcome(&visits, LANE_MODE, None), Some(expected));
                 assert_eq!(out.warnings.iter().any(|w| w.starts_with(sgframe::refusal::LANE_MODE_NEEDS_32)), !expected);
-                assert!(visits.iter().all(|row| row.site != FRAME_SITE));
-                for row in visits {
-                    audit.visit(row);
-                }
+                assert!(visits.events().all(|(_, _, input)| input.row.check != FRAME_SITE.id));
             }
         }
         let mut spec = cs_spec([8, 8, 1]);
@@ -1080,14 +1110,12 @@ pub(crate) mod witnesses {
             assert!(out.sg_waves);
             assert_eq!(outcome(&visits, LANE_MODE, None), Some(frame == SgFrame::Exact32));
         }
-        audit.require_both(&[LANE_MODE]);
     }
 
     #[test]
     fn unsupported_alu_fails_for_all_instructions_reaching_the_fallback() {
         use crate::translate::tests::ps_spec;
 
-        let mut audit = BranchAudit::default();
         let spec = ps_spec(&[]);
         // SOPP S_SETHALT and scalar fallback with all SIMM16 encodings
         // grouped by the emitter's empty read set for the verdict.
@@ -1098,14 +1126,10 @@ pub(crate) mod witnesses {
         ] {
             let (out, visits) = observed(&[word, 0xbf81_0000], &spec, SgFrame::Exact32, 32);
             assert_eq!(outcome(&visits, UNSUPPORTED_ALU, Some(0)), Some(false), "{word:#x}: {:?}", out.warnings);
-            for row in visits {
-                audit.visit(row);
-            }
         }
-        audit.require_one_sided(&[UNSUPPORTED_ALU], false);
         let words = [0x7e02_0280, 0xbf81_0000];
         let (_, visits) = observed(&words, &spec, SgFrame::Exact32, 32);
-        assert!(visits.iter().all(|row| row.site != UNSUPPORTED_ALU));
+        assert!(visits.events().all(|(_, _, input)| input.row.check != UNSUPPORTED_ALU.id));
         let mut unavailable = Vec::new();
         lowering_unavailable(
             &crate::decode_native_program(&words).unwrap(),
@@ -1113,27 +1137,6 @@ pub(crate) mod witnesses {
             |r| unavailable.push(r),
         );
         assert!(unavailable.iter().all(|r| matches!(r.verdict, Verdict::Residual("test_unavailable"))));
-    }
-
-    #[test]
-    fn branch_audit_rejects_another_branch_and_after_the_fact_answers() {
-        let spec = crate::translate::tests::ps_spec(&[]);
-        let (_, visits) = observed(&[0xbf81_0000], &spec, SgFrame::Exact32, 32);
-        let proven_pass = visits.into_iter().find(|row| row.site == LANE_MODE).unwrap();
-        let (_, visits) = observed(&[0xbf8d_0001, 0xbf81_0000], &spec, SgFrame::Exact32, 32);
-        let other_fail = visits.into_iter().find(|row|
-            row.site == UNSUPPORTED_ALU && matches!(row.verdict, Verdict::Native(_))).unwrap();
-        for incorrect in [
-            other_fail.verdict, // A real failure of a different production predicate.
-            Verdict::Native(NativePredicate::evaluated(false)), // Inferred after translation.
-            Verdict::Exact(false),
-            one_class("a partition alone has no production visit", false),
-        ] {
-            let mut audit = BranchAudit::default();
-            audit.visit(proven_pass);
-            audit.visit(Visit { site: LANE_MODE, verdict: incorrect, ..other_fail });
-            assert!(std::panic::catch_unwind(|| audit.require_both(&[LANE_MODE])).is_err());
-        }
     }
 
     #[test]

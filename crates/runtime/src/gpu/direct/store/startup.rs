@@ -64,22 +64,31 @@ pub(in crate::gpu) fn enabled() -> bool {
 
 /// The saved-frame replay's compute programs (lane F2's store form): the records and driver binaries of the
 /// configured store, loaded with no compile.
-pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
+pub(in crate::gpu) fn load_saved_compute(
+    c: &runtime_vk::Ctx, loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let paths = PATHS.get().ok_or("native store not configured")?;
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let folder = Folder::new(&paths.store, &Identity::query(c)?)?;
-    super::computevk::load(c, d, &folder, &paths.store)
+    super::computevk::load_observing(c, d, &folder, &paths.store, loaded)
 }
 
 /// Load a shared store's compute records. Live startup can rebuild a driver-rejected binary in memory.
 pub(in crate::gpu) fn load_shared_compute(
     c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
+    load_shared_compute_observing(c, shared_root, keys, trusted, rebuild_rejected, |_, _, _| {})
+}
+
+pub(in crate::gpu) fn load_shared_compute_observing(
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
+    loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let opened = Instant::now();
     let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
     let root_us = opened.elapsed().as_micros();
-    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted, rebuild_rejected)?;
+    let (index, mut report) = super::computevk::load_shared_observing(c, d, &root, &keys.compute, trusted, rebuild_rejected, loaded)?;
     report.root_us = root_us;
     Ok((index, report))
 }

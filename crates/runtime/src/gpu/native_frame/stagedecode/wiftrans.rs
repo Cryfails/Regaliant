@@ -2065,7 +2065,6 @@ impl Visit<'_, '_> {
         let vertex = kind == StageKind::Vertex;
         let src = tainted.then_some("run_all_program_words");
         wiftrans_rdna::program_words(self.scope, self.at, stage.part, &code.words);
-        wiftrans_rdna::dpp(self.scope, self.at, stage.part, &code.insts);
         let (stage_kind, rsrc1) = if vertex { (StageKind::Vertex, GS_RSRC1) } else { (StageKind::Fragment, PS_RSRC1) };
         let rsrc1 = self.regs.proven(Space::Sh, rsrc1).then(|| sh(self.regs, rsrc1));
         wiftrans_rdna::float_mode(self.scope, self.at, stage.part, &code.insts, stage_kind, rsrc1);
@@ -2104,7 +2103,6 @@ impl Visit<'_, '_> {
                 );
             }
             if self.instance_table {
-                wiftrans_rdna::vgprs(self.scope, self.at, stage.part, &code.words, &code.insts);
             }
             wiftrans_rdna::position_layout(
                 self.scope, self.at, stage.part, &code.insts, out_control, &stages.device.vs_out,
@@ -2156,10 +2154,6 @@ impl Visit<'_, '_> {
             );
         }
         let planned = if let Some(count) = count {
-            let plan = wiftrans_rdna::analysis(
-                self.scope, self.at, stage.part, &code.words, &code.insts, count, stage.base,
-                Default::default(),
-            );
             let key = (code.hash, count, stage.base);
             // A hash match does not establish identity for shadow reuse.
             let cached = stages
@@ -2174,9 +2168,16 @@ impl Visit<'_, '_> {
                 }
                 // Re-evaluate a negative cached result to recover the predicate
                 // evidence under this exact code and count.
-                _ => NativeStages::<C>::finish_plan_with(&code, stage.base, plan, |field| {
-                    replay_field(self.scope, self.at, field, false)
-                }, native_format_plan),
+                _ => {
+                    let plan = wiftrans_rdna::analysis(
+                        self.scope, self.at, stage.part, &code.words, &code.insts, count, stage.base,
+                        Default::default(),
+                    );
+                    NativeStages::<C>::finish_plan_with(&code, stage.base, plan, |field| {
+                        replay_field(self.scope, self.at, field, false)
+                    }, native_format_plan)
+                }
+
             };
             let reason = result.as_ref().err().copied().unwrap_or("-");
             record_stage(
@@ -2370,10 +2371,6 @@ impl Visit<'_, '_> {
         if let (Some(spec), Some(plan)) = (plain, plan) {
             let control = context(self.regs, targets::PA_SC_SHADER_CONTROL);
             wiftrans_rdna::pops_protocol(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, control);
-            if !vertex {
-                let frame = crate::gpu::offer_modes::current().frame(ash::vk::ShaderStageFlags::FRAGMENT);
-                wiftrans_rdna::wave_or(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, frame);
-            }
             if self.translation(stage, &code, plan, spec, src, typed_assumption)
                 && let Some(payload) = post_payload
                 && let Some(run) = self.scope.shader_checks.seal_run()
@@ -3470,7 +3467,7 @@ impl Visit<'_, '_> {
                 {
                     let lod_spec = Spec { bindless: true, lod_lean: false, ..spec.clone() };
                     let mut stored_visits = Vec::new();
-                    let stored = lower(&lod_spec, &mut stored_visits);
+                    let stored = modes.translate_replay_observed(&code.insts, plan, &lod_spec, |row| stored_visits.push(row));
                     let offset = translate::what_if::pops_checks::LOD_OFFSET;
                     emission.extend(stored_visits.into_iter().filter(|row| row.site == offset));
                     if stored.is_err() && emission.iter().all(|row| row.site != offset) {

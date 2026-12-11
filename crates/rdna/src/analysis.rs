@@ -14,6 +14,7 @@ use crate::translate::what_if::{Visit, pops_checks::{
 use crate::lanes::{self, Lanes};
 pub use crate::lanes::Seeds;
 use crate::{Enc, Inst};
+use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
 use std::rc::Rc;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
@@ -597,8 +598,23 @@ pub(crate) fn observe_native<const REPLAY: bool>(
     code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> Plan {
+    native_plan(code, user_sgprs, user_base, seeds, observer, &mut SilentAnalysis)
+}
+
+pub fn analyze_native_sealed(
+    code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds,
+    batch: &mut WitnessBatch, provide: impl FnMut(u64, &'static str) -> Option<Input>,
+) -> Plan {
+    native_plan(code, user_sgprs, user_base, seeds, &mut Observer::<false, _>(|_| {}),
+        &mut SealedAnalysis { batch, provide })
+}
+
+fn native_plan<const REPLAY: bool>(
+    code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>, recorder: &mut impl RecordAnalysis,
+) -> Plan {
     let mut lane_reads = HashMap::default();
-    let (mut plan, _) = run_with(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads), observer);
+    let (mut plan, _) = run_with(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads), observer, recorder);
     plan.native_table_offsets = true;
     plan.load_data = data_only_loads(&plan);
     table_extents(&mut plan);
@@ -637,7 +653,7 @@ pub struct FetchedBits {
 /// load, an atomic) may let any bit of it reach any returned register. `image_get_resinfo` and `image_get_lod` return the shape,
 /// not the contents, and stores return nothing.
 ///
-/// Cost: one more analysis run of the program, made when a draw asks (never per frame).
+/// Test-side analysis retained for the ISA fixtures and coverage scan.
 pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize) -> Result<FetchedBits, &'static str> {
     fetched_flow(code, &mut Observer::<false, _>(|_| {}))?;
     let mut req = lanes::TaintReq::default();
@@ -683,6 +699,80 @@ pub(crate) fn fetched_flow<const REPLAY: bool>(
         }
     }
     Ok(())
+}
+
+trait RecordAnalysis {
+    const ACTIVE: bool = false;
+
+    fn evaluation(&mut self, _operand: u64, _site: &'static str) -> Option<Evaluation<'_, On>> {
+        None
+    }
+}
+
+struct SilentAnalysis;
+impl RecordAnalysis for SilentAnalysis {}
+
+struct SealedAnalysis<'a, F> {
+    batch: &'a mut WitnessBatch,
+    provide: F,
+}
+
+impl<F: FnMut(u64, &'static str) -> Option<Input>> RecordAnalysis for SealedAnalysis<'_, F> {
+    const ACTIVE: bool = true;
+
+    fn evaluation(&mut self, operand: u64, site: &'static str) -> Option<Evaluation<'_, On>> {
+        let input = (self.provide)(operand, site)?;
+        assert_eq!(input.row.check, site, "analysis input selected for a different check");
+        Some(Evaluation::begin(self.batch, || input))
+    }
+}
+
+#[inline(always)]
+fn adopt_analysis<P: EvaluationPolicy, R>(evaluation: &mut Evaluation<'_, P>, result: R) -> R {
+    crate::consume_decision!(P, evaluation, "analysis.consume", result)
+}
+
+type AnalysisCheck<P, A, R> = fn(&mut Evaluation<'_, P>, A) -> R;
+
+#[inline(always)]
+fn analysis_decision<H: RecordAnalysis, A, R>(
+    recorder: &mut H, position: u64, site: &'static str, operands: A,
+    off: AnalysisCheck<Off, A, R>, on: AnalysisCheck<On, A, R>,
+) -> R {
+    if H::ACTIVE && let Some(mut evaluation) = recorder.evaluation(position, site) {
+        let result = on(&mut evaluation, operands);
+        return adopt_analysis(&mut evaluation, result);
+    }
+    off(&mut Evaluation::off(), operands)
+}
+
+#[inline(always)]
+fn descriptor_known<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, dwords: &[Prov]) -> bool {
+    if dwords.iter().all(|p| !matches!(p, Prov::Unknown | Prov::Table(..))) {
+        crate::decide!(P, evaluation, "analysis.descriptor_known.pass", true)
+    } else {
+        crate::decide!(P, evaluation, "analysis.descriptor_known.fail", false)
+    }
+}
+
+#[inline(always)]
+fn scalar_base<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (state, base): (&State, u16),
+) -> Option<(Ptr, u32)> {
+    match state.ptr(base) {
+        Some(pointer) => crate::decide!(P, evaluation, "analysis.scalar_base.pass", Some(pointer)),
+        None => crate::decide!(P, evaluation, "analysis.scalar_base.fail", None),
+    }
+}
+
+#[inline(always)]
+fn image_origin<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (bias, imm): (u32, i32),
+) -> Option<u32> {
+    match bias.checked_add((imm & !3).max(0) as u32) {
+        Some(origin) => crate::decide!(P, evaluation, "analysis.image_origin.pass", Some(origin)),
+        None => crate::decide!(P, evaluation, "analysis.image_origin.fail", None),
+    }
 }
 
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
@@ -799,13 +889,13 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>, lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>) -> (Plan, lanes::TaintOut) {
-    run_with(code, user_sgprs, user_base, force, seeds, taint, lane_reads, &mut Observer::<false, _>(|_| {}))
+    run_with(code, user_sgprs, user_base, force, seeds, taint, lane_reads, &mut Observer::<false, _>(|_| {}), &mut SilentAnalysis)
 }
 
 fn run_with<const REPLAY: bool>(
     code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds,
     taint: Option<Rc<lanes::TaintReq>>, mut lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>,
-    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>, recorder: &mut impl RecordAnalysis,
 ) -> (Plan, lanes::TaintOut) {
     let native = lane_reads.is_some();
     let taint_run = taint.is_some();
@@ -913,7 +1003,7 @@ fn run_with<const REPLAY: bool>(
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force, false, native, None, &mut Observer::<false, _>(|_| {}));
+            step(&mut st, ins, &mut scratch, force, false, native, None, &mut Observer::<false, _>(|_| {}), &mut SilentAnalysis);
         }
         scratch = Plan::default();
         // s_cbranch_execz taken, s_cbranch_execnz not taken: EXEC is zero.
@@ -1029,7 +1119,7 @@ fn run_with<const REPLAY: bool>(
                     }
                 }
             }
-            step(&mut st, ins, &mut plan, force, true, native, native.then_some(&mut native_accesses), observer);
+            step(&mut st, ins, &mut plan, force, true, native, native.then_some(&mut native_accesses), observer, recorder);
         }
     }
     plan.blocks = plan
@@ -1041,7 +1131,8 @@ fn run_with<const REPLAY: bool>(
         })
         .collect();
     for (i, r) in plan.resources.iter().enumerate() {
-        let known = r.dwords.iter().all(|p| !matches!(p, Prov::Unknown | Prov::Table(..)));
+        let known = analysis_decision(recorder, i as u64, DESCRIPTOR_DWORDS.id, r.dwords.as_slice(),
+            descriptor_known::<Off>, descriptor_known::<On>);
         if REPLAY {
             observer.check(DESCRIPTOR_DWORDS, i as u64, known);
         }
@@ -1176,7 +1267,7 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 fn step<const REPLAY: bool>(
     st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool, native: bool,
     native_accesses: Option<&mut Vec<(u32, usize, Option<u32>)>>,
-    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>, recorder: &mut impl RecordAnalysis,
 ) {
     // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
     // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
@@ -1469,7 +1560,8 @@ fn step<const REPLAY: bool>(
                 }
             };
             if name.starts_with("s_load") {
-                let base = st.ptr(ins.smem_sbase());
+                let base = analysis_decision(recorder, u64::from(ins.pc), SCALAR_ADDRESS.id, (&*st, ins.smem_sbase()),
+                    scalar_base::<Off>, scalar_base::<On>);
                 if REPLAY {
                     observer.check(SCALAR_ADDRESS, u64::from(ins.pc), base.is_some());
                 }
@@ -1513,7 +1605,8 @@ fn step<const REPLAY: bool>(
                             // let the full offset select the entry. RDNA2 ISA §7.2.1 requires that sum
                             // to be nonnegative. Folding the negative immediate into a u32 bias loses it.
                             let at = if native {
-                                bias.checked_add((imm & !3).max(0) as u32)
+                                analysis_decision(recorder, u64::from(ins.pc), IMAGE_ORIGIN.id, (bias, imm),
+                                    image_origin::<Off>, image_origin::<On>)
                             } else {
                                 Some(bias.wrapping_add(imm as u32))
                             };

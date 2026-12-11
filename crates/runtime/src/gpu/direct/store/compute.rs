@@ -753,7 +753,7 @@ pub(crate) fn translate_specialization_observed(
     })
 }
 
-fn specialize(
+pub(in crate::gpu) fn specialize(
     mut spec: Spec,
     mut translate: impl FnMut(Spec) -> Result<shaders::Translated, String>,
 ) -> Result<(Spec, shaders::Translated), Refusal> {
@@ -1152,6 +1152,18 @@ pub(crate) struct ComputeIndex {
 
 /// The SGPR block's descriptor slot, and (slot, resource index, why a dispatch cannot fill it) of each binding.
 type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool, bool)>);
+
+/// The real dispatch VGPRS guard has reached the selected store record.
+/// Its bounded result (or the original sizing refusal) controls admission.
+pub(crate) fn admit_vgpr_sizing(
+    words: &[u32], field: u32, program_rsrc1: u32, wave64: bool,
+    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+) -> Option<(&'static str, u32)> {
+    type P = rdna::seal::On;
+    let extent = rdna::vgprs::vgpr_extent_bounded_sealed_words(words, evaluation).map_err(|r| r.name);
+    let result = crate::gpu::native_frame::compute::vgpr_allocation_refusal(field, program_rsrc1, extent, wave64);
+    rdna::consume_decision!(P, evaluation, "vgpr.sizing.consume", result)
+}
 
 impl ComputeIndex {
     pub(crate) fn new() -> Self {

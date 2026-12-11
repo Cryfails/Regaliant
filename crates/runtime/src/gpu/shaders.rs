@@ -4291,7 +4291,7 @@ pub(crate) fn observe_native_code_unkept(
     })
 }
 
-fn translate_code_unkept_with_plan(
+pub(in crate::gpu) fn translate_code_unkept_with_plan(
     code: &[u32],
     code_hash: u64,
     key_spec: Spec,

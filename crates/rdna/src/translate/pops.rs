@@ -8,6 +8,7 @@
 //! https://docs.mesa3d.org/drivers/amd/hw/pops.html
 
 use super::EmissionHook;
+#[cfg(test)]
 use super::what_if::wave_checks;
 use super::{ok, ps_collision_sgprs, Spec, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_NULL, OP_POPS_EXITING_WAVE_ID, OP_SCC, OP_VCC_LO};
@@ -302,6 +303,10 @@ pub(super) fn scalar_slots(i: &Inst) -> [u16; 3] {
 /// Cheap operand-239 prefilter. Consult instruction signatures only when the encoding can
 /// contain it. This never treats a literal word, a VGPR number, or an unused slot as a read.
 fn reads_exit(i: &Inst) -> bool {
+    reads_exit_with(i, &mut crate::vgprs::valu_source_widths)
+}
+
+fn reads_exit_with(i: &Inst, source_widths: &mut impl FnMut(&Inst) -> Option<[u16; 3]>) -> bool {
     use Enc::*;
     let exit = OP_POPS_EXITING_WAVE_ID;
     match i.enc {
@@ -311,7 +316,7 @@ fn reads_exit(i: &Inst) -> bool {
         Vop1 | Vop2 | Vopc | Vop3 | Vop3p => {
             let slots = scalar_slots(i);
             slots.contains(&exit)
-                && crate::vgprs::valu_source_widths(i).map_or(true, |widths| {
+                && source_widths(i).map_or(true, |widths| {
                     slots
                         .into_iter()
                         .zip(widths)
@@ -453,7 +458,13 @@ fn bad_message(i: &Inst) -> bool {
 }
 
 pub(super) fn prepare(code: &[Inst], spec: &Spec) -> R<Option<Region>> {
-    prepare_with(code, spec, &mut Proofs::<false, _>(|_| {}))
+    prepare_with_widths(code, spec, crate::vgprs::valu_source_widths)
+}
+
+pub(super) fn prepare_with_widths(
+    code: &[Inst], spec: &Spec, mut source_widths: impl FnMut(&Inst) -> Option<[u16; 3]>,
+) -> R<Option<Region>> {
+    prepare_with(code, spec, &mut Proofs::<false, _>(|_| {}), &mut source_widths)
 }
 
 /// Visit message and operand checks for each decoded instruction. These can
@@ -476,13 +487,15 @@ pub(super) fn observe_prepare(code: &[Inst], spec: &Spec, mut visit: impl FnMut(
             visit(row);
         }
     });
-    let prepared = prepare_with(code, spec, &mut proofs);
+    let prepared = prepare_with(code, spec, &mut proofs, &mut crate::vgprs::valu_source_widths);
+    #[cfg(test)]
     wave_checks::pops_alu(code, spec.stage, prepared.as_ref().ok().copied(), &mut visit);
     prepared.ok().map(|region| if region.is_some() { WAVE_DELIVERY } else { 0 })
 }
 
 fn prepare_with<const REPLAY: bool>(
     code: &[Inst], spec: &Spec, proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+    source_widths: &mut impl FnMut(&Inst) -> Option<[u16; 3]>,
 ) -> R<Option<Region>> {
     let (wave, quad) = ps_collision_sgprs(spec);
     let mut uses_special = false;
@@ -490,7 +503,7 @@ fn prepare_with<const REPLAY: bool>(
     let mut has_poll = false;
     for i in code {
         proofs.require(BAD_MESSAGE, Some(i.pc), !bad_message(i))?;
-        let poll = reads_exit(i);
+        let poll = reads_exit_with(i, source_widths);
         proofs.require(OUTSIDE_PIXEL, Some(i.pc), !poll || spec.stage == Stage::Fragment)?;
         has_poll |= poll;
         has_packer_write |= is_packer(i) && i.name() == Some("s_setreg_b32");
@@ -516,7 +529,7 @@ fn prepare_with<const REPLAY: bool>(
     require_collision_inputs(wave, quad, native_range, proofs)?;
     let raw = collision_input(wave) | collision_input(quad);
     if !uses_special {
-        check_reads(code, raw, None, proofs)?;
+        check_reads(code, raw, None, proofs, source_widths)?;
         return Ok(None);
     }
     // A standalone read/register/message is not an attempt at the guarded inter-wave protocol.
@@ -552,7 +565,7 @@ fn prepare_with<const REPLAY: bool>(
         if (start..body).contains(&at) || at == release {
             continue;
         }
-        proofs.require(STRAY_POP, Some(i.pc), !reads_exit(i) && !is_packer(i))?;
+        proofs.require(STRAY_POP, Some(i.pc), !reads_exit_with(i, source_widths) && !is_packer(i))?;
     }
     let mut region = Region {
         start,
@@ -563,7 +576,7 @@ fn prepare_with<const REPLAY: bool>(
         memory: spirv::MemorySemantics::empty(),
     };
     region.memory = prove_boundaries(code, region, spec, proofs)?;
-    check_reads(code, raw, Some((region, scratch)), proofs)?;
+    check_reads(code, raw, Some((region, scratch)), proofs, source_widths)?;
     Ok(Some(region))
 }
 
@@ -637,6 +650,10 @@ impl Access {
 /// SGPR reads and *definite* complete definitions. A compare/readlane carried out under
 /// EXEC is not a definite overwrite. Unknown source shapes keep the incoming value live.
 fn access(i: &Inst) -> Access {
+    access_with(i, &mut crate::vgprs::valu_source_widths)
+}
+
+fn access_with(i: &Inst, source_widths: &mut impl FnMut(&Inst) -> Option<[u16; 3]>) -> Access {
     use Enc::*;
     let mut a = Access::default();
     let name = i.base_name().unwrap_or("");
@@ -753,7 +770,7 @@ fn access(i: &Inst) -> Access {
             }
         }
         Vop1 | Vop2 | Vopc | Vop3 | Vop3p => {
-            if let Some(widths) = crate::vgprs::valu_source_widths(i) {
+            if let Some(widths) = source_widths(i) {
                 for (reg, width) in scalar_slots(i).into_iter().zip(widths) {
                     if width != 0 {
                         a.read(reg, width);
@@ -836,6 +853,7 @@ fn may_write_wave(i: &Inst, wave: u128) -> bool {
 
 fn check_reads<const REPLAY: bool>(
     code: &[Inst], raw: u128, matched: Option<(Region, u128)>, proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+    source_widths: &mut impl FnMut(&Inst) -> Option<[u16; 3]>,
 ) -> R<()> {
     if code.is_empty() {
         return Ok(());
@@ -852,8 +870,8 @@ fn check_reads<const REPLAY: bool>(
             live |= scratch;
             [Some(r.body), None]
         } else {
-            let a = access(i);
-            let valid_use = !(is_packer(i) || reads_exit(i) || is_done(i)) || matched.is_some_and(|(r, _)| at == r.release);
+            let a = access_with(i, source_widths);
+            let valid_use = !(is_packer(i) || reads_exit_with(i, source_widths) || is_done(i)) || matched.is_some_and(|(r, _)| at == r.release);
             proofs.require(VALID_USE, Some(i.pc), valid_use)?;
             let read_safe = live & a.reads == 0;
             proofs.observe(LIVE_READ, Some(i.pc), read_safe);

@@ -6,7 +6,9 @@ use crate::translate::{
     self, Binding, BindingKind, NumClass, Output, R, SgFrame, Spec, Stage, Types, fmtplan,
     preflight,
 };
-use crate::{Enc, Inst};
+use crate::{Enc, HashMap, Inst};
+use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
+use crate::translate::waveor::{self, OrRead};
 use std::sync::OnceLock;
 
 mod shadow;
@@ -104,9 +106,18 @@ fn shadow_visit(mut row: Visit) -> Visit {
 /// Statically select emission instrumentation at the translation entry point.
 pub(crate) trait EmissionHook {
     const ACTIVE: bool;
-    const LOWERING: bool = false;
+    const LOWERING: bool = <Off as EvaluationPolicy>::SEALED_EVALUATION;
     const SHADOW: bool = false;
     const MEMORY_DECISIONS: bool = false;
+    const SEALED_DECISIONS: bool = <Off as EvaluationPolicy>::SEALED_EVALUATION;
+
+    fn seal_input(&mut self, _: &'static str, _: Option<u32>) -> Option<Evaluation<'_, On>> {
+        None
+    }
+    fn source_widths(&mut self, inst: &Inst) -> Option<[u16; 3]> {
+        crate::vgprs::valu_source_widths(inst)
+    }
+
     fn visit(&mut self, row: Visit);
 
     fn memory_evaluation(
@@ -115,6 +126,16 @@ pub(crate) trait EmissionHook {
         _: super::MemoryPoint,
     ) -> Option<crate::seal::Evaluation<'_, crate::seal::On>> {
         None
+    }
+
+    #[inline(always)]
+    fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
+        waveor::or_reads(code)
+    }
+
+    #[inline(always)]
+    fn wave_or_route(&mut self, reads: &HashMap<u32, OrRead>, pc: u32) -> Option<OrRead> {
+        waveor::read_route::<Off>(reads.get(&pc).copied(), &mut Evaluation::off())
     }
 
     fn skip_instruction(&self, _: u32) -> bool {
@@ -143,6 +164,18 @@ impl EmissionHook for NoEmissionVisits {
     fn visit(&mut self, _: Visit) {}
 }
 
+#[cfg(test)]
+#[test]
+fn wave_recorder_off_has_no_state_or_input_lookup() {
+    const {
+        assert!(std::mem::size_of::<NoEmissionVisits>() == 0);
+        assert!(std::mem::size_of::<Evaluation<'static, Off>>() == 0);
+        assert!(!NoEmissionVisits::ACTIVE && !NoEmissionVisits::LOWERING);
+        assert!(!NoEmissionVisits::SEALED_DECISIONS);
+    }
+    let _ = Evaluation::<Off>::begin(&mut (), || panic!("Off consulted its diagnostic input"));
+}
+
 pub(in crate::translate) struct ReportEmission<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
@@ -156,10 +189,81 @@ pub(in crate::translate) struct ReportLowering<F>(pub F);
 
 impl<F: FnMut(Visit)> EmissionHook for ReportLowering<F> {
     const ACTIVE: bool = false;
-    const LOWERING: bool = true;
+    const LOWERING: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
 
     fn visit(&mut self, row: Visit) {
         (self.0)(row);
+    }
+}
+
+pub(in crate::translate) struct SealedLowering<'a, F, W, V> {
+    pub batch: &'a mut WitnessBatch,
+    pub provide: F,
+    pub wave_inputs: W,
+    pub prepared_reads: Option<waveor::PreparedReads>,
+    pub visit: V,
+}
+
+impl<F, W, V> EmissionHook for SealedLowering<'_, F, W, V>
+where
+    F: FnMut(&'static str, Option<u32>) -> Option<Input>,
+    W: FnMut(u32) -> Vec<(&'static str, Input)>,
+    V: FnMut(Visit),
+{
+    const ACTIVE: bool = false;
+    const LOWERING: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
+    const SEALED_DECISIONS: bool = <On as EvaluationPolicy>::SEALED_EVALUATION;
+
+    fn visit(&mut self, row: Visit) {
+        (self.visit)(row);
+    }
+
+    fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
+        self.prepared_reads = waveor::PreparedReads::new(code);
+        HashMap::default()
+    }
+
+    fn wave_or_route(&mut self, _: &HashMap<u32, OrRead>, pc: u32) -> Option<OrRead> {
+        let prepared = self.prepared_reads.as_ref().filter(|prepared| prepared.has(pc))?;
+        let inputs = (self.wave_inputs)(pc);
+        if inputs.is_empty() {
+            prepared.read(pc, &mut Evaluation::off())
+        } else {
+            let mut evaluation = Evaluation::begin_routed(self.batch, inputs);
+            prepared.read(pc, &mut evaluation)
+        }
+    }
+
+    fn seal_input(&mut self, check: &'static str, pc: Option<u32>) -> Option<Evaluation<'_, On>> {
+        let input = (self.provide)(check, pc)?;
+        assert_eq!(input.row.check, check, "lowering input selected for a different check");
+        Some(Evaluation::begin(self.batch, || input))
+    }
+}
+
+/// A replay operand provider opens one evaluation for one prepared lane read.
+pub(in crate::translate) struct WaveReduction<'eval, 'batch> {
+    pub(in crate::translate) pc: u32,
+    pub(in crate::translate) evaluation: Option<&'eval mut Evaluation<'batch, On>>,
+}
+
+impl EmissionHook for WaveReduction<'_, '_> {
+    const ACTIVE: bool = false;
+    fn visit(&mut self, _: Visit) {}
+
+    fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
+        match self.evaluation.as_deref_mut() {
+            Some(evaluation) => waveor::sealed_or_reads(code, self.pc, evaluation),
+            None => waveor::or_reads(code),
+        }
+    }
+
+    fn wave_or_route(&mut self, reads: &HashMap<u32, OrRead>, pc: u32) -> Option<OrRead> {
+        if pc == self.pc && let Some(evaluation) = self.evaluation.take() {
+            waveor::read_route::<On>(reads.get(&pc).copied(), evaluation)
+        } else {
+            waveor::read_route::<Off>(reads.get(&pc).copied(), &mut Evaluation::off())
+        }
     }
 }
 

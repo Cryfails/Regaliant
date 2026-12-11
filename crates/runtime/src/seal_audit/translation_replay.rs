@@ -1,0 +1,213 @@
+use super::*;
+use rdna::seal::registry::BranchBinding;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CROSSWALK: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.seal.tsv");
+const OBSERVED: &str = "captured-native-translation";
+
+struct Rows {
+    by_branch: BTreeMap<(RowKey<'static>, &'static str), BranchBinding<'static>>,
+    checks: BTreeMap<&'static str, RowKey<'static>>,
+    sizing: BTreeMap<&'static str, RowKey<'static>>,
+    wave: BTreeMap<&'static str, RowKey<'static>>,
+}
+
+fn rows() -> &'static Rows {
+    static ROWS: OnceLock<Rows> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        let entries: Vec<_> = rdna::seal::registry::parse("wiftrans", CROSSWALK).expect("checked seal registry")
+            .into_iter().filter(|entry| matches!(entry.proof,
+                "seal_audit::tests::wave_reduction_domains" | "seal_audit::tests::translation_seal_domains"))
+            .collect();
+        let checks = entries.iter().map(|entry| (entry.row.check, entry.row)).collect();
+        let wave = entries.iter().filter(|entry| entry.proof == "seal_audit::tests::wave_reduction_domains")
+            .map(|entry| (entry.binding.predicate, entry.row)).collect();
+        let by_branch = entries.iter().map(|entry| ((entry.row, entry.binding.branch), entry.binding)).collect();
+        let sizing = entries.iter().filter(|entry| entry.binding.consumption == "vgpr.sizing.consume")
+            .map(|entry| (entry.binding.predicate, entry.row)).collect();
+        Rows { by_branch, checks, sizing, wave }
+    })
+}
+
+/// Inputs from successfully indexed objects, retained only by WhatIf On.
+#[derive(Default)]
+pub(crate) struct StoreVgprInputs {
+    records: std::collections::HashMap<ash::vk::ShaderEXT, Option<StoreVgprRecord>>,
+}
+
+pub(crate) struct StoreVgprRecord {
+    pub(crate) id: u64,
+    pub(crate) words: Box<[u32]>,
+}
+
+impl StoreVgprInputs {
+    pub(crate) fn insert(&mut self, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]) {
+        use std::collections::hash_map::Entry;
+        match self.records.entry(shader) {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(StoreVgprRecord { id, words: words.into() }));
+            }
+            Entry::Occupied(mut slot) => {
+                // Ambiguous identities cannot supply an exact store origin.
+                if slot.get().as_ref().is_some_and(|prior| prior.id != id || *prior.words != *words) {
+                    slot.insert(None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, shader: ash::vk::ShaderEXT) -> Option<&StoreVgprRecord> {
+        self.records.get(&shader).and_then(Option::as_ref)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Capture {
+    id: Option<u64>,
+    scopes: Vec<Operands>,
+    adopted: Vec<WitnessBatch>,
+    sized_records: std::collections::HashSet<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Operands {
+    capture: u64,
+    command: u64,
+    sequence: u64,
+    offer: u64,
+    identity: OperandIdentity,
+    path: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum OperandIdentity {
+    Stage(u8),
+    StoreRecord(u64),
+}
+
+impl Capture {
+    pub(crate) fn operands(&mut self, command: u64, part: u8, offer: u64, path: &'static str) -> Operands {
+        self.allocate(command, offer, path, OperandIdentity::Stage(part))
+    }
+
+    pub(crate) fn store_vgpr_operands(
+        &mut self, command: u64, record: u64, offer: impl FnOnce() -> u64,
+    ) -> Option<Vec<(&'static str, Input)>> {
+        // Report the first adoption of each immutable record in this frame.
+        // Later dispatches use its stored sizing value without issuing receipts.
+        if !self.sized_records.insert(record) {
+            return None;
+        }
+        let operands = self.allocate(command, offer(), "selected compute store sizing record", OperandIdentity::StoreRecord(record));
+        Some(rows().sizing.iter().map(|(&predicate, &row)| (predicate, operands.input(row, 0))).collect())
+    }
+
+    fn allocate(&mut self, command: u64, offer: u64, path: &'static str, identity: OperandIdentity) -> Operands {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let capture = *self.id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed));
+        let sequence = self.scopes.len() as u64;
+        let operands = Operands { capture, command, sequence, offer, identity, path };
+        self.scopes.push(operands);
+        operands
+    }
+
+    pub(crate) fn adopt(&mut self, batch: WitnessBatch) {
+        if batch.events().next().is_some() {
+            self.adopted.push(batch);
+        }
+    }
+
+    pub(crate) fn report(&self, batch: &WitnessBatch, text: &mut String) {
+        let Some(capture) = self.id else {
+            return;
+        };
+        let batches = std::iter::once(batch).chain(&self.adopted);
+        let found = matches(capture, &self.scopes, batches);
+        let _ = writeln!(text, "seal_translation exact_rows={} accepted={} rejected={}",
+            found.rows.len(), found.accepted, found.rejected);
+        for ((row, branch, outcome), count) in found.branches {
+            let _ = writeln!(text, "seal_translation_check={} branch={branch} outcome={outcome:?} occurrences={count}", row.check);
+        }
+    }
+}
+
+impl Operands {
+    fn input(self, row: RowKey<'static>, operand: u64) -> Input {
+        assert!(operand < 1 << 56, "translation operand exceeds its occurrence field");
+        Input {
+            row,
+            scenario: OBSERVED,
+            class: self.path,
+            occurrence: Occurrence {
+                command: self.command,
+                version: self.sequence,
+                generation: match self.identity {
+                    OperandIdentity::Stage(part) => u64::from(part) << 56 | operand,
+                    OperandIdentity::StoreRecord(record) => record,
+                },
+            },
+            run: Run::Replay { capture: self.capture },
+            provenance: Provenance::Exact { facts: self.path },
+            device_offer: self.offer,
+            specialization: self.path,
+        }
+    }
+
+    pub(crate) fn check(self, check: &'static str, operand: u64) -> Option<Input> {
+        rows().checks.get(check).map(|&row| self.input(row, operand))
+    }
+
+    pub(crate) fn wave(self, pc: u32) -> Vec<(&'static str, Input)> {
+        rows().wave.iter().map(|(&predicate, &row)| (predicate, self.input(row, u64::from(pc)))).collect()
+    }
+}
+
+struct Matches {
+    accepted: usize,
+    rejected: usize,
+    rows: BTreeSet<RowKey<'static>>,
+    branches: BTreeMap<(RowKey<'static>, &'static str, Outcome), usize>,
+}
+
+/// Exact captured events retain their native binding and declared outcome.
+/// These observations do not discharge counterfactual P/V obligations.
+fn matches<'a>(capture: u64, scopes: &[Operands], batches: impl IntoIterator<Item = &'a WitnessBatch>) -> Matches {
+    let mut result = Matches { accepted: 0, rejected: 0, rows: BTreeSet::new(), branches: BTreeMap::new() };
+    let rows = rows();
+    for (witness, sequence, input) in batches.into_iter().flat_map(WitnessBatch::events) {
+        if input.scenario != OBSERVED {
+            continue;
+        }
+        let evidence = Evidence { witness, sequence, input };
+        let scope = scopes.get(input.occurrence.version as usize);
+        let binding = rows.by_branch.get(&(input.row, witness.branch()));
+        let matched = scope.zip(binding).is_some_and(|(scope, &binding)| {
+            if (binding.consumption == "vgpr.sizing.consume") != matches!(scope.identity, OperandIdentity::StoreRecord(_)) {
+                return false;
+            }
+            let exact = Entry {
+                row: input.row, scenario: OBSERVED, kind: InputKind::Exact, class: scope.path,
+                source: scope.path, proof: scope.path, binding,
+            };
+            let operand = match scope.identity {
+                OperandIdentity::Stage(_) => input.occurrence.generation & ((1 << 56) - 1),
+                OperandIdentity::StoreRecord(_) => 0,
+            };
+            let expected = scope.input(input.row, operand);
+            admit(&evidence, &exact, AuditMode::Replay { capture, expected: &[] }, Some(&expected)).is_ok()
+        });
+        if matched {
+            result.accepted += 1;
+            result.rows.insert(input.row);
+            *result.branches.entry((input.row, witness.branch(), witness.outcome())).or_default() += 1;
+        } else {
+            result.rejected += 1;
+        }
+    }
+    result
+}
+
+pub(crate) fn is_sealed_check(check: &str) -> bool {
+    rows().checks.contains_key(check)
+}

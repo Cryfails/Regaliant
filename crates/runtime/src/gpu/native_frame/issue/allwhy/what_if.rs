@@ -35,8 +35,12 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
+    type StoreVgprs: Default;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
     type WriterFence: super::writer_log::WriterFence;
+
+    fn store_vgpr_input(state: &mut Self::StoreVgprs, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]);
+    fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &crate::seal_audit::translation_replay::StoreVgprInputs;
 
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
@@ -48,8 +52,15 @@ impl Policy for Off {
     const ENABLED: bool = false;
     type Frame = ();
     type Totals = ();
+    type StoreVgprs = ();
     type Images<I: ImageDiagnostics> = I;
     type WriterFence = ();
+
+    #[inline(always)]
+    fn store_vgpr_input(_: &mut (), _: u64, _: ash::vk::ShaderEXT, _: &[u32]) {}
+    fn store_vgpr_inputs(_: &()) -> &crate::seal_audit::translation_replay::StoreVgprInputs {
+        unreachable!("WhatIf is disabled")
+    }
 
     #[inline(always)]
     fn seal_batch(state: &mut ()) -> &mut () { state }
@@ -64,8 +75,14 @@ impl Policy for On {
     const ENABLED: bool = true;
     type Frame = Scope;
     type Totals = Summary;
+    type StoreVgprs = crate::seal_audit::translation_replay::StoreVgprInputs;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
     type WriterFence = super::writer_log::WriterFences;
+
+    fn store_vgpr_input(state: &mut Self::StoreVgprs, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]) {
+        state.insert(id, shader, words);
+    }
+    fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &Self::StoreVgprs { state }
 
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
@@ -425,7 +442,8 @@ pub(crate) struct Scope {
     pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
-    sealed: rdna::seal::WitnessBatch,
+    pub(crate) sealed: rdna::seal::WitnessBatch,
+    pub(crate) translation_seal: crate::seal_audit::translation_replay::Capture,
     seal_memory_shadows: rdna::seal::Shadows,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
@@ -956,6 +974,7 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        self.translation_seal.report(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

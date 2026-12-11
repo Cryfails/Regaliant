@@ -288,10 +288,16 @@ impl SavedStore {
 
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
+        Self::open_observing_compute(store, input, |_, _, _| {})
+    }
+
+    pub(super) fn open_observing_compute(
+        store: &Path, input: &Path, loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+    ) -> Result<SavedStore, String> {
         startup::configure_saved(store, input)?;
         let c = crate::gpu::vk::ctx();
         let store = NativeStore::load(c).ok_or("the native store did not load (the shader-object device is not up)")?;
-        let (compute, report) = startup::load_saved_compute(c)?;
+        let (compute, report) = startup::load_saved_compute(c, loaded)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
         Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
@@ -300,6 +306,12 @@ impl SavedStore {
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
     /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
+        Self::open_shared_observing_compute(root, name, |_, _, _| {})
+    }
+
+    pub(super) fn open_shared_observing_compute(
+        root: &Path, name: &str, loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+    ) -> Result<SavedStore, String> {
         let whole = note_whole_set(name);
         let c = crate::gpu::vk::ctx();
         if whole {
@@ -309,7 +321,7 @@ impl SavedStore {
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, false)?;
+        let (compute, report) = startup::load_shared_compute_observing(c, root, &keys, whole, false, loaded)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load", keys.graphics.len(), report.loaded, report.trusted, report.failed.len());
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();

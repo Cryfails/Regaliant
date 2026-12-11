@@ -2,6 +2,7 @@
 
 use super::EmissionHook;
 use super::{e, ok, waveor, wlane, FirstLane, Stage, R, T};
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 
@@ -219,8 +220,47 @@ pub fn scalar<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
 }
 
 fn unsupported<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) {
-    tr.lowering_branch(super::what_if::wave_checks::UNSUPPORTED_ALU, Some(ins.pc), false);
-    tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
+    let warning = tr.sealed_lowering(super::what_if::wave_checks::UNSUPPORTED_ALU.id, Some(ins.pc), ins,
+        unsupported_warning::<Off>, unsupported_warning::<On>);
+    tr.warn(warning);
+}
+
+#[inline]
+fn unsupported_warning<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, ins: &Inst) -> String {
+    crate::decide!(P, evaluation, "alu.unsupported.fail",
+        format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")))
+}
+
+#[inline]
+fn ordered_release<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (strict, region, pc): (bool, Option<super::pops::Region>, u32),
+) -> bool {
+    if ordered_message_allowed(strict, || region.is_some_and(|r| r.is_release(pc))) {
+        crate::decide!(P, evaluation, "alu.ordered_release.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn retained_sopk<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (strict, ins): (bool, &Inst),
+) -> bool {
+    if hwreg_allowed(strict, ins) {
+        crate::decide!(P, evaluation, "alu.retained_sopk.pass", true)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn getreg_value<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, mode_field: Option<Result<u32, &'static str>>,
+) -> Option<u32> {
+    match mode_field {
+        Some(got) => crate::decide!(P, evaluation, "alu.getreg.pass", Some(got.unwrap_or(0))),
+        None => crate::decide!(P, evaluation, "alu.getreg.fail", None),
+    }
 }
 
 #[inline]
@@ -275,12 +315,19 @@ pub(super) enum MessageRoute {
 
 #[inline]
 pub(super) fn message_route(stage: Stage, halt: bool, simm16: u16) -> MessageRoute {
+    select_message::<Off>(&mut Evaluation::off(), (stage, halt, simm16))
+}
+
+#[inline]
+fn select_message<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, (stage, halt, simm16): (Stage, bool, u16),
+) -> MessageRoute {
     if !halt && sendmsg_gs_alloc_req(stage, simm16) {
-        MessageRoute::Allocate
+        crate::decide!(P, evaluation, "alu.sendmsg.allocate", MessageRoute::Allocate)
     } else if !halt && stage == Stage::Fragment && simm16 == 7 {
-        MessageRoute::Ordered
+        crate::decide!(P, evaluation, "alu.sendmsg.ordered", MessageRoute::Ordered)
     } else {
-        MessageRoute::Unsupported
+        crate::decide!(P, evaluation, "alu.sendmsg.fail", MessageRoute::Unsupported)
     }
 }
 
@@ -298,11 +345,16 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
         // program without a float mode keeps them no-ops.)
         "s_round_mode" | "s_denorm_mode" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
         "s_sendmsg" | "s_sendmsghalt" => {
-            match message_route(tr.spec.stage, name == "s_sendmsghalt", ins.simm16()) {
+            let operands = (tr.spec.stage, name == "s_sendmsghalt", ins.simm16());
+            let route = tr.sealed_lowering("site.8d4738075c6a.1", Some(ins.pc), operands,
+                select_message::<Off>, select_message::<On>);
+            match route {
                 MessageRoute::Allocate => {}
                 // The native emitter has already emitted End at this PC. Keep the reference route.
                 MessageRoute::Ordered => {
-                    if !ordered_message_allowed(tr.strict_pops, || super::pops::is_release(tr, ins.pc)) {
+                    if !tr.sealed_lowering(super::what_if::wave_checks::ORDERED_MESSAGE.id, Some(ins.pc),
+                        (tr.strict_pops, tr.pops_region, ins.pc), ordered_release::<Off>, ordered_release::<On>)
+                    {
                         return Err(super::pops::COLLISION_STATE.into());
                     }
                 }
@@ -329,7 +381,9 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
 }
 
 fn sopk<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
-    if !hwreg_allowed(tr.strict_pops, ins) {
+    if !tr.sealed_lowering(super::what_if::wave_checks::PACKER_MODE.id, Some(ins.pc),
+        (tr.strict_pops, ins), retained_sopk::<Off>, retained_sopk::<On>)
+    {
         return Err(super::pops::COLLISION_STATE.into());
     }
     let u = tr.t.u32;
@@ -375,8 +429,11 @@ fn sopk<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
         "s_getreg_b32" => {
             // RDNA2 ISA 5.8: MODE (id 1) of a program with a float mode is the program's static MODE word, whose field the SIMM16 names
             // (size field = size - 1, `floatmode::HwReg`): a constant, no run-time cost. Any other register is not modeled.
-            let v = match super::floatmode::mode_getreg(tr, ins.pc, ins.simm16()) {
-                Some(got) => got.unwrap_or(0),
+            let mode_field = super::floatmode::mode_getreg(tr, ins.pc, ins.simm16());
+            let value = tr.sealed_lowering("site.8b6b9642277d.1", Some(ins.pc), mode_field,
+                getreg_value::<Off>, getreg_value::<On>);
+            let v = match value {
+                Some(got) => got,
                 None => {
                     tr.warn(format!("{:#x}: s_getreg_b32 {:#x} returns 0", ins.pc, ins.simm16()));
                     0
@@ -1146,16 +1203,23 @@ pub(super) enum DppControl {
 // AMD RDNA2 ISA §13.3.9 DPP16, DPP_CTRL[16:8]. The admitted set is
 // the existing lowering's subset, including its explicit reserved gaps.
 pub(super) fn dpp_control(ctrl: u32) -> DppControl {
+    select_dpp_control::<Off>(&mut Evaluation::off(), ctrl)
+}
+
+#[inline]
+fn select_dpp_control<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, ctrl: u32,
+) -> DppControl {
     match ctrl {
-        0x000..=0x0ff => DppControl::Quad,
-        0x101..=0x10f => DppControl::ShiftLeft,
-        0x111..=0x11f => DppControl::ShiftRight,
-        0x121..=0x12f => DppControl::RotateRight,
-        0x140 => DppControl::Mirror,
-        0x141 => DppControl::HalfMirror,
-        0x150..=0x15f => DppControl::Share,
-        0x160..=0x16f => DppControl::Xor,
-        _ => DppControl::Unsupported,
+        0x000..=0x0ff => crate::decide!(P, evaluation, "alu.dpp.quad", DppControl::Quad),
+        0x101..=0x10f => crate::decide!(P, evaluation, "alu.dpp.shift_left", DppControl::ShiftLeft),
+        0x111..=0x11f => crate::decide!(P, evaluation, "alu.dpp.shift_right", DppControl::ShiftRight),
+        0x121..=0x12f => crate::decide!(P, evaluation, "alu.dpp.rotate_right", DppControl::RotateRight),
+        0x140 => crate::decide!(P, evaluation, "alu.dpp.mirror", DppControl::Mirror),
+        0x141 => crate::decide!(P, evaluation, "alu.dpp.half_mirror", DppControl::HalfMirror),
+        0x150..=0x15f => crate::decide!(P, evaluation, "alu.dpp.share", DppControl::Share),
+        0x160..=0x16f => crate::decide!(P, evaluation, "alu.dpp.xor", DppControl::Xor),
+        _ => crate::decide!(P, evaluation, "alu.dpp.fail", DppControl::Unsupported),
     }
 }
 
@@ -1176,7 +1240,9 @@ fn dpp16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32) -> R<(Word, Wor
     let nk15 = tr.u(!15);
     let rowbase = e(tr.b.bitwise_and(u, None, lane, nk15))?;
     let t = tr.bool_c(true);
-    let (src_l, in_range) = match dpp_control(ctrl) {
+    let route = tr.sealed_lowering("site.d00edc223d43.1", Some(ins.pc), ctrl,
+        select_dpp_control::<Off>, select_dpp_control::<On>);
+    let (src_l, in_range) = match route {
         DppControl::Quad => {
             // quad_perm
             let k3 = tr.u(3);
@@ -1903,22 +1969,22 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
                 // A half of a wave OR reduction of a wave64 pixel shader, whose subgroup is a wave of its own
                 // (`waveor`): the lower half's OR is the subgroup's, the upper half's is 0.
-                None if tr.or_reads.contains_key(&ins.pc) => match tr.or_reads[&ins.pc] {
-                    waveor::OrRead::Low => {
+                None => match tr.emission.wave_or_route(&tr.or_reads, ins.pc) {
+                    Some(waveor::OrRead::Low) => {
                         let x = tr.operand(ins, v.src[0])?;
                         tr.subgroup_or(x)?
                     }
-                    waveor::OrRead::High => tr.u(0),
+                    Some(waveor::OrRead::High) => tr.u(0),
+                    None => {
+                        let x = tr.operand(ins, v.src[0])?;
+                        // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
+                        let l = match ins.const_lane_op() {
+                            Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
+                            None => tr.operand(ins, v.src[1])?,
+                        };
+                        tr.wave_read(ins, x, l)?
+                    }
                 },
-                None => {
-                    let x = tr.operand(ins, v.src[0])?;
-                    // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
-                    let l = match ins.const_lane_op() {
-                        Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
-                        None => tr.operand(ins, v.src[1])?,
-                    };
-                    tr.wave_read(ins, x, l)?
-                }
             };
             tr.set_sreg(v.dst as u32, a)?;
         }

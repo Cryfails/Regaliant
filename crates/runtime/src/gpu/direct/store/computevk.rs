@@ -532,8 +532,15 @@ pub(crate) struct LoadReport {
 /// The store's compute programs with their device objects (no compile): the records lowered again, the
 /// binaries read and checked, the objects created and given to the index.
 pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Path) -> Result<(ComputeIndex, LoadReport), String> {
+    load_observing(c, d, folder, store, |_, _, _| {})
+}
+
+pub(super) fn load_observing(
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Path,
+    loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
+) -> Result<(ComputeIndex, LoadReport), String> {
     let (programs, census) = compute::load_programs(store)?;
-    load_with(c, d, programs, census, false, &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }))
+    load_with(c, d, programs, census, false, &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }), loaded)
 }
 
 /// The shared store's compute programs for the keys of a save: each entry's record and binary sit in a folder
@@ -547,6 +554,13 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
 pub(super) fn load_shared(
     c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(ComputeIndex, LoadReport), String> {
+    load_shared_observing(c, d, root, keys, trusted, rebuild_rejected, |_, _, _| {})
+}
+
+pub(super) fn load_shared_observing(
+    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool, rebuild_rejected: bool,
+    loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
+) -> Result<(ComputeIndex, LoadReport), String> {
     let start = Instant::now();
     let mut paths = Vec::new();
     for &k in keys {
@@ -556,10 +570,10 @@ pub(super) fn load_shared(
     }
     let paths_us = start.elapsed().as_micros();
     let (mut out, records) = if trusted {
-        (load_trusted(c, d, paths, rebuild_rejected, &|id| root.entry_folder(id))?, compute::RecordPhases::default())
+        (load_trusted(c, d, paths, rebuild_rejected, &|id| root.entry_folder(id), loaded)?, compute::RecordPhases::default())
     } else {
         let (programs, census, records) = compute::load_programs_timed(paths, super::startup::load_threads())?;
-        (load_with(c, d, programs, census, rebuild_rejected, &|id| root.entry_folder(id))?, records)
+        (load_with(c, d, programs, census, rebuild_rejected, &|id| root.entry_folder(id), loaded)?, records)
     };
     out.1.paths_us = paths_us;
     out.1.records = records;
@@ -583,7 +597,9 @@ fn progress_step(total: usize) -> usize {
     (total / 20).max(64)
 }
 
-fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>, rebuild_rejected: bool, folder_of: FolderOf<'_>) -> Result<(ComputeIndex, LoadReport), String> {
+fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>, rebuild_rejected: bool, folder_of: FolderOf<'_>,
+    mut loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
+) -> Result<(ComputeIndex, LoadReport), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut report = LoadReport::default();
     let total = paths.len();
@@ -624,7 +640,9 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>,
                 report.census.items += 1;
                 match index.insert(&program, &resources).and_then(|()| index.set_recipe(program.id(), &rows).map_err(String::from)) {
                     Ok(()) => {
-                        index.set_object(program.id(), object);
+                        let id = program.id();
+                        index.set_object(id, object);
+                        loaded(id, object.shader, &program.cs.code);
                         report.loaded += 1;
                         report.trusted += 1;
                     }
@@ -647,6 +665,7 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>,
 
 fn load_with(
     c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, rebuild_rejected: bool, folder_of: FolderOf<'_>,
+    mut loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
 ) -> Result<(ComputeIndex, LoadReport), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut report = LoadReport { census, ..Default::default() };
@@ -679,7 +698,9 @@ fn load_with(
                 report.create_us += us;
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
                     Ok(()) => {
-                        index.set_object(program.id(), object);
+                        let id = program.id();
+                        index.set_object(id, object);
+                        loaded(id, object.shader, &program.cs.code);
                         report.loaded += 1;
                     }
                     Err(e) => {

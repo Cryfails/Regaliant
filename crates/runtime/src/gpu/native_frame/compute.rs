@@ -376,6 +376,14 @@ fn checks() -> &'static Checks {
 /// one and, one shift and one subtract for the exception enables, plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
 /// that names the offender runs only for a refused dispatch.
 pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
+    registers_refusal_with(regs, prog, wave64, vgpr_refusal)
+}
+
+#[inline(always)]
+fn registers_refusal_with(
+    regs: &Regs, prog: &CsProgram, wave64: bool,
+    vgpr: impl FnOnce(u32, &CsProgram, bool) -> Option<(&'static str, u32)>,
+) -> Option<(&'static str, u32)> {
     let c = checks();
     let rsrc1 = regs.get(Space::Sh, REG_RSRC1);
     let mut bad = 0u32;
@@ -393,7 +401,7 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
     let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
     bad |= rsrc2 & c.trap_mask & 0u32.wrapping_sub(u32::from(rsrc2 & rdna::translate::RSRC2_TRAP_PRESENT != 0));
     if bad == 0 {
-        return vgpr_refusal(rsrc1 & c.vgpr_mask, prog, wave64);
+        return vgpr(rsrc1 & c.vgpr_mask, prog, wave64);
     }
     FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| field_refusal(regs, f, Some(prog)))
 }
@@ -437,19 +445,46 @@ pub fn wave_only_nonzero(regs: &Regs) -> Vec<&'static str> {
 /// the allocation and by nothing the instructions name (see `CsProgram::vgprs`).
 /// Cost per dispatch: one `of_field` (a shift, an add and a round-up) and one compare.
 fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
-    let need = match prog.vgprs {
-        Ok(e) => e.fixed,
+    vgpr_allocation_refusal(vgprs_field, prog.rsrc1, prog.vgprs, wave64)
+}
+
+#[inline(always)]
+pub(crate) fn vgpr_allocation_refusal(
+    vgprs_field: u32, program_rsrc1: u32, extent: Result<rdna::vgprs::Extent, &'static str>, wave64: bool,
+) -> Option<(&'static str, u32)> {
+    let extent = match extent {
+        Ok(extent) => extent,
         Err(name) => return Some((name, 0xB848)),
     };
-    if need > rdna::vgprs::Allocation::of_field(vgprs_field, wave64).allocated {
+    if extent.fixed > rdna::vgprs::Allocation::of_field(vgprs_field, wave64).allocated {
         return Some((refusal::VGPR_BEYOND_ALLOCATION, 0xB848));
     }
     // A program with an M0-relative access was translated for its own allocation (`Spec::vgprs`: an index at or past it reads VGPR0 or is
     // dropped, RDNA2 ISA 3.6.1), so the dispatch's must be the same one. Other programs do not read their allocation.
-    if prog.vgprs.is_ok_and(|e| e.relative) && vgprs_field != prog.rsrc1 & rdna::vgprs::FIELD_MASK {
+    if extent.relative && vgprs_field != program_rsrc1 & rdna::vgprs::FIELD_MASK {
         return Some((refusal::VGPR_ALLOCATION_DIFFERS, 0xB848));
     }
     None
+}
+
+use crate::seal_audit::translation_replay::{Capture as TranslationCapture, StoreVgprInputs};
+
+pub(crate) fn registers_refusal_what_if(
+    regs: &Regs, prog: &CsProgram, wave64: bool, at: At, offer: impl FnOnce() -> u64,
+    records: &StoreVgprInputs, capture: &mut TranslationCapture, batch: &mut rdna::seal::WitnessBatch,
+) -> Option<(&'static str, u32)> {
+    registers_refusal_with(regs, prog, wave64, |field, prog, wave64| {
+        let Some(record) = records.get(prog.object.shader) else {
+            return vgpr_refusal(field, prog, wave64);
+        };
+        let Some(inputs) = capture.store_vgpr_operands(at.cmd(), record.id, offer) else {
+            return vgpr_refusal(field, prog, wave64);
+        };
+        let mut evaluation = rdna::seal::Evaluation::begin_routed(batch, inputs);
+        crate::gpu::native_pass::direct::store::compute::admit_vgpr_sizing(
+            &record.words, field, prog.rsrc1, wave64, &mut evaluation,
+        )
+    })
 }
 
 use super::issue::allwhy;
@@ -3932,6 +3967,7 @@ const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff, W: allwhy::what_if::Policy = allwhy::what_if::Off> {
     picture_policy: std::marker::PhantomData<(P, W)>,
     table_census: C::Tables,
+    store_vgprs: W::StoreVgprs,
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
     facts: HashMap<(u64, u64, u32, rdna::analysis::Seeds), Facts>,
@@ -3987,12 +4023,12 @@ impl SeamCompute {
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), store_vgprs: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
     }
 
     /// On the process's Vulkan device.
-    pub(super) fn on_device(slots: Arc<dyn ComputeSlotSource>) -> Self {
-        Self::with_census(slots, Box::new(VkGpu::new()))
+    pub(super) fn on_device(slots: Arc<dyn ComputeSlotSource>, store_vgprs: W::StoreVgprs) -> Self {
+        Self { store_vgprs, ..Self::with_census(slots, Box::new(VkGpu::new())) }
     }
 
     /// A new frame: nothing was written yet; the SGPR ring starts over.
@@ -4396,7 +4432,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
         }
-        if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
+        let register_stop = if WHAT_IF && W::ENABLED && let Some(scope) = trace.scope() {
+            registers_refusal_what_if(
+                regs, &prog, wave64, *at, || crate::gpu::offer_modes::current().digest_bits(),
+                W::store_vgpr_inputs(&self.store_vgprs), &mut scope.translation_seal, &mut scope.sealed,
+            )
+        } else {
+            registers_refusal(regs, &prog, wave64)
+        };
+        if let Some((n, a)) = register_stop {
             return Err(Why { detail: Some(a), ..Why::new(n) });
         }
         let user_sgprs = user_sgpr_count(prog.rsrc2);

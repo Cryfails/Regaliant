@@ -89,6 +89,7 @@ mod wlane;
 pub mod what_if;
 use what_if::{Visit, pops_checks::Observer};
 
+use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
 use what_if::emit_checks::{self as emit, EmissionHook, NoEmissionVisits};
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -3080,12 +3081,18 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let z = self.u(0);
         e(self.b.select(self.t.u32, None, c, one, z))
     }
-    #[inline]
-    fn lowering_branch(&mut self, site: &'static what_if::Site, pc: Option<u32>, passed: bool) {
-        if H::LOWERING {
-            what_if::wave_checks::lowering_branch(|row| self.emission.visit(row), site, pc, passed);
+    #[inline(always)]
+    fn sealed_lowering<A, R>(
+        &mut self, check: &'static str, pc: Option<u32>, operands: A,
+        off: LoweringCheck<Off, A, R>, on: LoweringCheck<On, A, R>,
+    ) -> R {
+        if H::SEALED_DECISIONS && let Some(mut evaluation) = self.emission.seal_input(check, pc) {
+            let result = on(&mut evaluation, operands);
+            return adopt_lowering(&mut evaluation, result);
         }
+        off(&mut Evaluation::off(), operands)
     }
+
 
     pub fn warn(&mut self, s: String) {
         if emit::WARN_UNIQUE.accepts(0, !self.warnings.contains(&s), &mut self.emission) {
@@ -4769,6 +4776,39 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, &[], emission, &mut Observer(|_| {}))
 }
 
+/// Replay-only entry for a versioned, already identified wave reduction candidate.
+/// The result is the actual native builder output, including its first refusal.
+pub fn translate_with_wave_witness(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    pops_memory_model: bool, pc: u32, evaluation: &mut crate::seal::Evaluation<'_, crate::seal::On>,
+) -> R<Output> {
+    let emission = emit::WaveReduction { pc, evaluation: Some(evaluation) };
+    translate_emission(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, emission)
+}
+
+type LoweringCheck<P, A, R> = fn(&mut Evaluation<'_, P>, A) -> R;
+
+#[inline(always)]
+fn adopt_lowering<P: EvaluationPolicy, R>(evaluation: &mut Evaluation<'_, P>, result: R) -> R {
+    crate::consume_decision!(P, evaluation, "translation.lowering.consume", result)
+}
+
+/// Replay runs the normal builder with a scoped input for each selected guard.
+pub fn translate_lowering_sealed<const REPLAY: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    pops_memory_model: bool, batch: &mut WitnessBatch,
+    provide: impl FnMut(&'static str, Option<u32>) -> Option<Input>,
+    wave_inputs: impl FnMut(u32) -> Vec<(&'static str, Input)>,
+    visit: impl FnMut(what_if::Visit),
+) -> R<Output> {
+    let visit = std::cell::RefCell::new(visit);
+    translate_with_checks(
+        code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
+        emit::SealedLowering { batch, provide, wave_inputs, prepared_reads: None, visit: |row| visit.borrow_mut()(row) },
+        &mut Observer::<REPLAY, _>(|row| visit.borrow_mut()(row)),
+    )
+}
+
 pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
     strict_pops: bool, pops_memory_model: bool, emission: H,
@@ -4801,7 +4841,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let (pops_region, shadow_pops_missing) = if strict_pops {
-        match pops::prepare(code, spec) {
+        let prepared = if H::SEALED_DECISIONS {
+            pops::prepare_with_widths(code, spec, |inst| emission.source_widths(inst))
+        } else {
+            pops::prepare(code, spec)
+        };
+        match prepared {
             Ok(region) => (region, false),
             Err(_) if H::SHADOW => {
                 emission.missing_builder_input("pops_protocol_region_unproved");
@@ -4914,7 +4959,6 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let partial = group_threads % lanes != 0;
     let lane_identity = spec.lane_identity && spec.stage == Stage::Compute && !sg_waves;
     let mut tr = T {
-        emission,
         b,
         t,
         glsl,
@@ -5025,7 +5069,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         leader: None,
         known_active: crate::HashSet::default(),
         // (A wave64 pixel shader runs each subgroup as a wave of its own: [`waveor`].)
-        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks && frame == SgFrame::Exact32 { waveor::or_reads(code) } else { HashMap::default() },
+        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks && frame == SgFrame::Exact32 { emission.wave_or_reads(code) } else { HashMap::default() },
+        emission,
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,

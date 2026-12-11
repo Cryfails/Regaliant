@@ -53,6 +53,12 @@ pub struct Cam {
     pub pos: [f32; 3],
     /// The direction the camera looks.
     pub fwd: [f32; 3],
+    /// Its right and up vectors.
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    /// The unjittered projection (row major for row vectors, reversed depth: the view's z,
+    /// forward, in w).
+    pub proj: [[f32; 4]; 4],
 }
 
 /// The camera in the view constants at `vc`, if they look like one.
@@ -68,7 +74,8 @@ fn cam_of(vc: u64) -> Option<Cam> {
     let (near, far) = (f(0xf4), f(0xf8));
     let unit = |v: [f32; 3]| ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() - 1.0).abs() < 1e-2;
     let ok = p(2, 3) == 1.0 && p(3, 3) == 0.0 && p(0, 0) > 0.0 && p(1, 1) > 0.0 && unit(right) && unit(up) && unit(back) && near > 0.0 && far > near && pos.iter().all(|v| v.is_finite());
-    ok.then(|| Cam { near, far, fov_y: 2.0 * (1.0 / p(1, 1)).atan(), pos, fwd: [-back[0], -back[1], -back[2]] })
+    let proj = [[p(0, 0), p(0, 1), p(0, 2), p(0, 3)], [p(1, 0), p(1, 1), p(1, 2), p(1, 3)], [p(2, 0), p(2, 1), p(2, 2), p(2, 3)], [p(3, 0), p(3, 1), p(3, 2), p(3, 3)]];
+    ok.then(|| Cam { near, far, fov_y: 2.0 * (1.0 / p(1, 1)).atan(), pos, fwd: [-back[0], -back[1], -back[2]], right, up, proj })
 }
 
 static QUEUE: Mutex<VecDeque<Jitter>> = Mutex::new(VecDeque::new());

@@ -5281,15 +5281,13 @@ impl Drop for Exec {
         if let Some(mut s) = self.sub.take() {
             s.stop();
         }
-        unsafe {
-            let _ = self.gpu.device.device_wait_idle();
-        }
+        let _ = self.gpu.device_idle();
         if let Some(mut w) = self.rec.take() {
             w.stop();
         }
         unsafe {
+            let _ = self.gpu.device_idle();
             let d = &self.gpu.device;
-            let _ = d.device_wait_idle();
             d.destroy_semaphore(self.timeline, None);
             d.destroy_semaphore(self.bind_timeline, None);
             d.destroy_command_pool(self.pool, None);

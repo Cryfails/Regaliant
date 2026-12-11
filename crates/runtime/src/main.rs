@@ -2649,6 +2649,18 @@ fn main() {
             gpu::upscale::probe_streamline(std::path::Path::new(&args.next().unwrap_or_default()));
         }
     }
+    // `--probe-dlss <dir>`: native's own separate check that Streamline loads
+    // (`native_rt::dlss_check::probe`), the same way.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--probe-dlss") {
+            unsafe {
+                use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
+                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+            }
+            native_rt::dlss_check::probe(std::path::Path::new(&args.next().unwrap_or_default()));
+        }
+    }
     // Per-monitor DPI awareness for the whole process, before any window, monitor or surface is
     // asked about (a player's report, 2026-11-23: at 175% Windows scaling the picture covered the
     // top-left 2194x1234 of a 3840x2160 fullscreen. Only the window's thread was aware; the

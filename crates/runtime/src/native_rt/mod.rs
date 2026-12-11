@@ -26,6 +26,7 @@ pub mod ww;
 pub mod shadow;
 pub mod tex;
 pub mod upscale;
+pub mod dlss_check;
 pub mod prep;
 pub mod libprep;
 pub mod watch;

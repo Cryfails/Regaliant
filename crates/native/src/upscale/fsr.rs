@@ -395,7 +395,10 @@ impl Fsr {
                 Some(x) => res(x, false)?,
                 None => Res::default(),
             },
-            reactive: Res::default(),
+            reactive: match &e.reactive {
+                Some(x) => res(x, false)?,
+                None => Res::default(),
+            },
             tc: Res::default(),
             output: res(&e.output, true)?,
             jitter: [e.jitter.0, e.jitter.1],

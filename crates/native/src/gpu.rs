@@ -117,6 +117,12 @@ pub struct Gpu {
     pub surface_i: Option<ash::khr::surface::Instance>,
     pub win32_i: Option<ash::khr::win32_surface::Instance>,
     pub swapchain_d: Option<ash::khr::swapchain::Device>,
+    /// An upscaler SDK's additions to the instance and the device (`Extras`): whether they were
+    /// made (the present functions above then its proxies) and what happened to them.
+    pub extras_on: bool,
+    pub extras_said: String,
+    /// The SDK's vkDeviceWaitIdle where it has the device (`device_idle`).
+    pub wait_idle_proxy: Option<vk::PFN_vkDeviceWaitIdle>,
     /// A second queue of `family` for the presenter (None: the family has one queue, there is no
     /// swapchain, or `DS_NATIVE_PRESENT_SHARED=1`: the presenter then shares `queue`, its calls
     /// under `QUEUE_LOCK`).
@@ -1130,7 +1136,7 @@ impl Mirror {
     /// after it; for owners that drop it with themselves).
     pub fn release(&mut self, gpu: &Gpu) {
         unsafe {
-            let _ = gpu.device.device_wait_idle();
+            let _ = gpu.device_idle();
             if self.buffer != vk::Buffer::null() {
                 gpu.device.destroy_buffer(self.buffer, None);
             }
@@ -1370,6 +1376,16 @@ pub struct Buffer {
     pub address: u64,
     pub size: u64,
     pub ptr: *mut u8,
+}
+
+/// `Gpu::free_buffer` with the device alone (what frees a buffer once the GPU is past it, on
+/// the executor's retire list).
+pub fn free_buffer_on(device: &ash::Device, b: Buffer) {
+    buf_note(b.memory, false, 0, false, None);
+    unsafe {
+        device.destroy_buffer(b.buffer, None);
+        device.free_memory(b.memory, None);
+    }
 }
 
 /// What device `p` lacks of what `Gpu::new` needs (Vulkan 1.3, a graphics and compute queue, the
@@ -1633,9 +1649,81 @@ fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
     Decl { checked, max_reconv, nan_widths, said }
 }
 
+/// What an upscaler's SDK asks of the instance and the device beyond native's own (DLSS through
+/// Streamline, `upscale::dlss`, NATIVE-UPSCALERS.md), given to `Gpu::new_with`: made only on
+/// a device of `vendor` that offers all of it, else the device is made without them (said in
+/// `Gpu::extras_said`).
+pub struct Extras<'a> {
+    /// The vendor whose devices take them (its PCI id: NVIDIA's 0x10de).
+    pub vendor: u32,
+    pub instance_exts: Vec<std::ffi::CString>,
+    pub device_exts: Vec<std::ffi::CString>,
+    /// VkPhysicalDeviceVulkan12Features' and 13Features' members to turn on, by their names.
+    pub features12: Vec<String>,
+    pub features13: Vec<String>,
+    /// Queues for the SDK's own work after native's, of the graphics family and of a compute
+    /// family.
+    pub graphics_queues: u32,
+    pub compute_queues: u32,
+    /// vkCreateDevice is run inside it (the runtime's window for CUDA's address space).
+    pub around_device: &'a dyn Fn(&mut dyn FnMut()),
+    /// Told the device once it is made with them: the instance, the device, the physical device,
+    /// the SDK's first graphics and compute queues (family, index). Ok: the present functions
+    /// are taken from `proxies`.
+    pub made: &'a dyn Fn(vk::Instance, vk::Device, vk::PhysicalDevice, (u32, u32), (u32, u32)) -> Result<(), String>,
+    /// The vkGetInstanceProcAddr and vkGetDeviceProcAddr the surface's and the swapchain's
+    /// functions come from (the SDK's hooks of them).
+    pub proxies: (vk::PFN_vkGetInstanceProcAddr, vk::PFN_vkGetDeviceProcAddr),
+}
+
+/// VkPhysicalDeviceVulkan12Features' members in their order (`bools12`).
+const FEATURES12: [&str; 47] = [
+    "samplerMirrorClampToEdge", "drawIndirectCount", "storageBuffer8BitAccess", "uniformAndStorageBuffer8BitAccess", "storagePushConstant8", "shaderBufferInt64Atomics", "shaderSharedInt64Atomics", "shaderFloat16", "shaderInt8", "descriptorIndexing",
+    "shaderInputAttachmentArrayDynamicIndexing", "shaderUniformTexelBufferArrayDynamicIndexing", "shaderStorageTexelBufferArrayDynamicIndexing", "shaderUniformBufferArrayNonUniformIndexing", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageBufferArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "shaderInputAttachmentArrayNonUniformIndexing", "shaderUniformTexelBufferArrayNonUniformIndexing", "shaderStorageTexelBufferArrayNonUniformIndexing",
+    "descriptorBindingUniformBufferUpdateAfterBind", "descriptorBindingSampledImageUpdateAfterBind", "descriptorBindingStorageImageUpdateAfterBind", "descriptorBindingStorageBufferUpdateAfterBind", "descriptorBindingUniformTexelBufferUpdateAfterBind", "descriptorBindingStorageTexelBufferUpdateAfterBind", "descriptorBindingUpdateUnusedWhilePending", "descriptorBindingPartiallyBound", "descriptorBindingVariableDescriptorCount", "runtimeDescriptorArray",
+    "samplerFilterMinmax", "scalarBlockLayout", "imagelessFramebuffer", "uniformBufferStandardLayout", "shaderSubgroupExtendedTypes", "separateDepthStencilLayouts", "hostQueryReset", "timelineSemaphore", "bufferDeviceAddress", "bufferDeviceAddressCaptureReplay",
+    "bufferDeviceAddressMultiDevice", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope", "vulkanMemoryModelAvailabilityVisibilityChains", "shaderOutputViewportIndex", "shaderOutputLayer", "subgroupBroadcastDynamicId",
+];
+
+/// VkPhysicalDeviceVulkan13Features' members in their order (`bools13`).
+const FEATURES13: [&str; 15] = [
+    "robustImageAccess", "inlineUniformBlock", "descriptorBindingInlineUniformBlockUpdateAfterBind", "pipelineCreationCacheControl", "privateData", "shaderDemoteToHelperInvocation", "shaderTerminateInvocation", "subgroupSizeControl", "computeFullSubgroups", "synchronization2",
+    "textureCompressionASTC_HDR", "shaderZeroInitializeWorkgroupMemory", "dynamicRendering", "shaderIntegerDotProduct", "maintenance4",
+];
+
+/// The 1.2 features' members as a slice, in `FEATURES12`'s order.
+fn bools12<'a>(f: &'a mut vk::PhysicalDeviceVulkan12Features<'_>) -> &'a mut [vk::Bool32] {
+    // SAFETY: after sType and pNext the structure holds its 47 Bool32 members in the
+    // specification's order, contiguous (`the_feature_tables_match_ash`).
+    unsafe { std::slice::from_raw_parts_mut(std::ptr::from_mut(f).cast::<u8>().add(std::mem::offset_of!(vk::PhysicalDeviceVulkan12Features, sampler_mirror_clamp_to_edge)).cast::<vk::Bool32>(), FEATURES12.len()) }
+}
+
+/// The 1.3 features' members as a slice, in `FEATURES13`'s order.
+fn bools13<'a>(f: &'a mut vk::PhysicalDeviceVulkan13Features<'_>) -> &'a mut [vk::Bool32] {
+    // SAFETY: as `bools12`'s, 15 members.
+    unsafe { std::slice::from_raw_parts_mut(std::ptr::from_mut(f).cast::<u8>().add(std::mem::offset_of!(vk::PhysicalDeviceVulkan13Features, robust_image_access)).cast::<vk::Bool32>(), FEATURES13.len()) }
+}
+
+/// `names` turned on in `on` where `have` offers them: the names it does not offer or know.
+fn turn_on(names: &[String], table: &[&str], on: &mut [vk::Bool32], have: &[vk::Bool32]) -> Vec<String> {
+    let mut lacking = Vec::new();
+    for n in names {
+        match table.iter().position(|t| t == n) {
+            Some(i) if have[i] == vk::TRUE => on[i] = vk::TRUE,
+            _ => lacking.push(n.clone()),
+        }
+    }
+    lacking
+}
+
 impl Gpu {
     /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
+        Self::new_with(None)
+    }
+
+    /// `new`, with an upscaler SDK's additions where the device takes them (`Extras`).
+    pub fn new_with(extras: Option<&Extras>) -> Result<Gpu, String> {
         // (The validation layer's copy for the loader, `validation`.)
         if validation() > 0 && std::env::var_os("VK_ADD_LAYER_PATH").is_none() {
             if let Some(p) = sdk_layer_path() {
@@ -1682,6 +1770,22 @@ impl Gpu {
         }
         if want_settings {
             iexts.push(ash::ext::layer_settings::NAME.as_ptr());
+        }
+        // (An upscaler SDK's instance extensions, `Extras`: all of them where the loader offers
+        // them, else none of its additions.)
+        let mut extras_why: Option<String> = None;
+        if let Some(x) = extras {
+            let missing: Vec<String> = x.instance_exts.iter().filter(|n| !inst_has(n)).map(|n| n.to_string_lossy().into_owned()).collect();
+            if missing.is_empty() {
+                for n in &x.instance_exts {
+                    // SAFETY: the list's names are static or the extras' own strings.
+                    if !iexts.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n.as_c_str()) {
+                        iexts.push(n.as_ptr());
+                    }
+                }
+            } else {
+                extras_why = Some(format!("the Vulkan loader lacks {}", missing.join(", ")));
+            }
         }
         let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
         let v = validation();
@@ -1734,8 +1838,6 @@ impl Gpu {
         } else {
             None
         };
-        let surface_i = want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
-        let win32_i = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
         let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
         // (The device, from what main's player reports showed (ideas only, NATIVE-DESIGN.md 11):
         // one with Vulkan 1.3, a graphics and compute queue and the modules' needed features; of
@@ -2043,24 +2145,85 @@ impl Gpu {
             unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
             idp.device_uuid
         };
-        let prio = [1.0f32];
         let cfam = if std::env::var("DS_NATIVE_SHARE_COMPUTE").ok().as_deref() == Some("1") {
             families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32)
         } else {
             None
         };
         // (A second queue of that family where it has one: the lanes' join, `jqueue`.)
-        let prio2 = [1.0f32, 1.0f32];
         let cq2 = cfam.is_some_and(|c| families[c as usize].queue_count >= 2);
         // (A second queue of the graphics family for the native presenter, where it has two: its
         // presents and their copies submitted beside the executor's work, neither waiting on the
         // other's thread for the queue. Else, or with `DS_NATIVE_PRESENT_SHARED=1` (a test of
         // that path here), the presenter shares `queue` under `QUEUE_LOCK`.)
         let pq = want_swapchain && families[family as usize].queue_count >= 2 && std::env::var("DS_NATIVE_PRESENT_SHARED").ok().as_deref() != Some("1");
-        let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(if pq { &prio2 } else { &prio })];
+        // (The queues by family: native's, then an upscaler SDK's (`Extras`) after them.)
+        let mut counts: Vec<(u32, u32)> = vec![(family, if pq { 2 } else { 1 })];
         if let Some(c) = cfam {
-            qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(if cq2 { &prio2 } else { &prio }));
+            counts.push((c, if cq2 { 2 } else { 1 }));
         }
+        let mut sl_queues = ((family, 0u32), (family, 0u32));
+        let mut sl_f12: Option<Vec<vk::Bool32>> = None;
+        let mut sl_f13: Option<Vec<vk::Bool32>> = None;
+        let use_extras = match extras {
+            Some(x) if extras_why.is_none() => {
+                let lacks: Vec<String> = x.device_exts.iter().filter(|n| !has_ext(n)).map(|n| n.to_string_lossy().into_owned()).collect();
+                let have12_b = bools12(&mut have12).to_vec();
+                let have13_b = bools13(&mut have13).to_vec();
+                let mut on12 = bools12(&mut f12).to_vec();
+                let mut on13 = bools13(&mut f13).to_vec();
+                let mut lack_f = turn_on(&x.features12, &FEATURES12, &mut on12, &have12_b);
+                lack_f.extend(turn_on(&x.features13, &FEATURES13, &mut on13, &have13_b));
+                let mut c = counts.clone();
+                let mut add = |fam: u32, n: u32| -> u32 {
+                    match c.iter_mut().find(|q| q.0 == fam) {
+                        Some(q) => {
+                            q.1 += n;
+                            q.1 - n
+                        }
+                        None => {
+                            c.push((fam, n));
+                            0
+                        }
+                    }
+                };
+                let sl_cfam = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map_or(family, |i| i as u32);
+                let g0 = add(family, x.graphics_queues);
+                let c0 = add(sl_cfam, x.compute_queues);
+                let short = c.iter().any(|&(f, n)| n > families[f as usize].queue_count);
+                if props.vendor_id != x.vendor {
+                    extras_why = Some(format!("the device's vendor is {:#06x}", props.vendor_id));
+                } else if !lacks.is_empty() {
+                    extras_why = Some(format!("the device lacks {}", lacks.join(", ")));
+                } else if !lack_f.is_empty() {
+                    extras_why = Some(format!("the device lacks the features {}", lack_f.join(", ")));
+                } else if short {
+                    extras_why = Some(format!("too few queues for {} graphics and {} compute queues more", x.graphics_queues, x.compute_queues));
+                }
+                if extras_why.is_none() {
+                    counts = c;
+                    sl_queues = ((family, g0), (sl_cfam, c0));
+                    sl_f12 = Some(on12);
+                    sl_f13 = Some(on13);
+                    for n in &x.device_exts {
+                        // SAFETY: as the instance's names.
+                        if !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n.as_c_str()) {
+                            ext_names.push(n.as_ptr());
+                        }
+                    }
+                }
+                extras_why.is_none()
+            }
+            _ => false,
+        };
+        if let Some(on) = &sl_f12 {
+            bools12(&mut f12).copy_from_slice(on);
+        }
+        if let Some(on) = &sl_f13 {
+            bools13(&mut f13).copy_from_slice(on);
+        }
+        let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
+        let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         if want_bary {
             dinfo = dinfo.push_next(&mut bary);
@@ -2102,7 +2265,20 @@ impl Gpu {
                 dinfo.p_next = &pb_cache as *const crate::pbin::CacheControl as *const std::ffi::c_void;
             }
         }
-        let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        let mut made_dev = None;
+        match extras.filter(|_| use_extras) {
+            Some(x) => (x.around_device)(&mut || made_dev = Some(unsafe { instance.create_device(pick, &dinfo, None) })),
+            None => made_dev = Some(unsafe { instance.create_device(pick, &dinfo, None) }),
+        }
+        let device = vkr(made_dev.ok_or("the device was not made")?, "device")?;
+        let (extras_on, extras_said) = match (extras, use_extras) {
+            (None, _) => (false, String::new()),
+            (Some(x), true) => match (x.made)(instance.handle(), device.handle(), pick, sl_queues.0, sl_queues.1) {
+                Ok(()) => (true, format!("made: {} instance and {} device extensions, {} features, {} graphics and {} compute queues more", x.instance_exts.len(), x.device_exts.len(), x.features12.len() + x.features13.len(), x.graphics_queues, x.compute_queues)),
+                Err(e) => (false, format!("made, but {e}")),
+            },
+            (Some(_), false) => (false, format!("not made: {}", extras_why.unwrap_or_default())),
+        };
         if want_labels {
             let _ = LABEL_FNS.set(ash::ext::debug_utils::Device::new(&instance, &device));
         }
@@ -2121,7 +2297,22 @@ impl Gpu {
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let pqueue = pq.then(|| unsafe { device.get_device_queue(family, 1) });
-        let swapchain_d = want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device));
+        // (The window's surface and the swapchain's functions: an upscaler SDK's proxies of them
+        // where it took the device (its hooks of the presents), else the loader's.)
+        let (surface_i, win32_i, swapchain_d) = match extras.filter(|_| extras_on) {
+            Some(x) => {
+                let (gipa, gdpa) = x.proxies;
+                let ih = instance.handle();
+                // SAFETY: the SDK's loader functions, alive for the process; its own
+                // vkGetDeviceProcAddr for that name, its vkGetInstanceProcAddr for the rest.
+                let sl_entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
+                let sl_inst = unsafe { ash::Instance::load_with(|name| if name == c"vkGetDeviceProcAddr" { gdpa as *const std::ffi::c_void } else { std::mem::transmute::<vk::PFN_vkVoidFunction, *const std::ffi::c_void>(gipa(ih, name.as_ptr())) }, ih) };
+                (want_surface.then(|| ash::khr::surface::Instance::new(&sl_entry, &sl_inst)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&sl_entry, &sl_inst)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&sl_inst, &device)))
+            }
+            None => (want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device))),
+        };
+        // SAFETY: the SDK's vkGetDeviceProcAddr with this device; the name's function's type.
+        let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
@@ -2157,7 +2348,17 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, extras_on, extras_said, wait_idle_proxy, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+    }
+
+    /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
+    /// hooks list it).
+    pub fn device_idle(&self) -> Result<(), vk::Result> {
+        match self.wait_idle_proxy {
+            // SAFETY: the SDK's vkDeviceWaitIdle for this device.
+            Some(f) => unsafe { f(self.device.handle()) }.result(),
+            None => unsafe { self.device.device_wait_idle() },
+        }
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).
@@ -2331,11 +2532,7 @@ impl Gpu {
     }
 
     pub fn free_buffer(&self, b: Buffer) {
-        buf_note(b.memory, false, 0, false, None);
-        unsafe {
-            self.device.destroy_buffer(b.buffer, None);
-            self.device.free_memory(b.memory, None);
-        }
+        free_buffer_on(&self.device, b);
     }
 
     /// The pipeline layout of a native module: set 0 its own bindings
@@ -2910,8 +3107,8 @@ impl Drop for Gpu {
         if let Some(h) = self.pcache_saver.lock().unwrap().take() {
             let _ = h.join();
         }
+        let _ = self.device_idle();
         unsafe {
-            let _ = self.device.device_wait_idle();
             let _ = self.save_pipeline_cache();
             if self.pcache != vk::PipelineCache::null() {
                 self.device.destroy_pipeline_cache(self.pcache, None);
@@ -3170,6 +3367,35 @@ fn with_declarations(spirv: &[u32], cap: Option<u32>, ext: Option<&str>, modes: 
 
 #[cfg(test)]
 mod decl_tests {
+    use super::{FEATURES12, FEATURES13, bools12, bools13};
+    use ash::vk;
+
+    /// The feature tables' names at their members' places in ash's structures, the members one
+    /// Bool32 after another (`bools12`, `bools13`).
+    #[test]
+    fn the_feature_tables_match_ash() {
+        use std::mem::offset_of;
+        let at12 = |name: &str| offset_of!(vk::PhysicalDeviceVulkan12Features, sampler_mirror_clamp_to_edge) + 4 * FEATURES12.iter().position(|n| *n == name).unwrap();
+        assert_eq!(at12("descriptorIndexing"), offset_of!(vk::PhysicalDeviceVulkan12Features, descriptor_indexing));
+        assert_eq!(at12("descriptorBindingPartiallyBound"), offset_of!(vk::PhysicalDeviceVulkan12Features, descriptor_binding_partially_bound));
+        assert_eq!(at12("separateDepthStencilLayouts"), offset_of!(vk::PhysicalDeviceVulkan12Features, separate_depth_stencil_layouts));
+        assert_eq!(at12("timelineSemaphore"), offset_of!(vk::PhysicalDeviceVulkan12Features, timeline_semaphore));
+        assert_eq!(at12("bufferDeviceAddress"), offset_of!(vk::PhysicalDeviceVulkan12Features, buffer_device_address));
+        assert_eq!(at12("vulkanMemoryModel"), offset_of!(vk::PhysicalDeviceVulkan12Features, vulkan_memory_model));
+        assert_eq!(at12("subgroupBroadcastDynamicId"), offset_of!(vk::PhysicalDeviceVulkan12Features, subgroup_broadcast_dynamic_id));
+        let at13 = |name: &str| offset_of!(vk::PhysicalDeviceVulkan13Features, robust_image_access) + 4 * FEATURES13.iter().position(|n| *n == name).unwrap();
+        assert_eq!(at13("pipelineCreationCacheControl"), offset_of!(vk::PhysicalDeviceVulkan13Features, pipeline_creation_cache_control));
+        assert_eq!(at13("synchronization2"), offset_of!(vk::PhysicalDeviceVulkan13Features, synchronization2));
+        assert_eq!(at13("dynamicRendering"), offset_of!(vk::PhysicalDeviceVulkan13Features, dynamic_rendering));
+        assert_eq!(at13("maintenance4"), offset_of!(vk::PhysicalDeviceVulkan13Features, maintenance4));
+        let mut f = vk::PhysicalDeviceVulkan12Features::default();
+        bools12(&mut f)[37] = vk::TRUE;
+        assert_eq!(f.timeline_semaphore, vk::TRUE);
+        let mut f = vk::PhysicalDeviceVulkan13Features::default();
+        bools13(&mut f)[14] = vk::TRUE;
+        assert_eq!(f.maintenance4, vk::TRUE);
+    }
+
     /// A compute module with 32-bit floats: `v_add_f32 v0, v0, v0; s_endpgm`, translated.
     fn float_module() -> Vec<u32> {
         let insts = rdna::decode_program(&[0x0600_0100, 0xbf81_0000]).expect("decodes");

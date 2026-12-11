@@ -37,30 +37,56 @@ pub fn post_logging(i: usize) -> bool {
 }
 
 use ::native::exec::{Exec, ImageDesc, NImage};
+use ::native::upscale::dlss::{Dlss, Sl};
 use ::native::upscale::fsr::Fsr;
 use ::native::upscale::kernels::{MERGE_PC_DWORDS, Merge};
-use ::native::upscale::{Eval, Img};
+use ::native::upscale::{Eval, Img, Mode};
 use ash::vk;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-/// The upscaler native renders with: `native set fsr 0|1` while a test sets it, else the PC
+/// The upscaler native renders with: `native set fsr 0|1|3` while a test sets it, else the PC
 /// menu's Anti-Aliasing choice (or `DS_UPSCALER`: `gpu::upscale::choice`) where native has that
 /// upscaler (NATIVE-UPSCALERS.md "The build"); else none, the title's TAA.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
-    Off,
-    Fsr,
+    Off = 0,
+    Fsr = 1,
+    Dlss = 2,
+}
+
+impl Choice {
+    fn name(self) -> &'static str {
+        match self {
+            Choice::Off => "the title's TAA",
+            Choice::Fsr => "FSR",
+            Choice::Dlss => "DLSS",
+        }
+    }
 }
 
 pub fn choice() -> Choice {
     match AB_FSR.load(Relaxed) {
         0 => Choice::Off,
         1 => Choice::Fsr,
+        3 => Choice::Dlss,
         _ => match crate::gpu::upscale::choice() {
             crate::gpu::upscale::Kind::Fsr => Choice::Fsr,
+            crate::gpu::upscale::Kind::Dlss => Choice::Dlss,
             _ => Choice::Off,
         },
+    }
+}
+
+/// Whether native offers upscaler `k` on this PC (the PC menu's choices while native renders,
+/// `gpu::upscale::choices`): FSR unless it failed, DLSS where the device took its additions
+/// (`make_device`) and it has not failed; XeSS not yet.
+pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
+    use crate::gpu::upscale::Kind;
+    match k {
+        Kind::Fsr => !FAILED[Choice::Fsr as usize].load(Relaxed),
+        Kind::Dlss => SL_DEVICE.load(Relaxed) && !FAILED[Choice::Dlss as usize].load(Relaxed),
+        _ => false,
     }
 }
 
@@ -78,19 +104,35 @@ pub fn mip_bias16() -> i32 {
         return 0;
     }
     let less = match choice() {
-        Choice::Fsr => 1.0,
+        Choice::Fsr | Choice::Dlss => 1.0,
         Choice::Off => return 0,
     };
     (((r.1 as f32 / o.1 as f32).log2() - less) * 16.0).round() as i32
 }
 
-/// `native set fsr 0|1` (live, for A/Bs and the bursts): FSR off or on while the game runs (2,
-/// the boot's value: the settings').
+/// `native set fsr 0|1|3` (live, for A/Bs and the bursts): the title's TAA, FSR or DLSS while
+/// the game runs (2, the boot's value: the settings').
 pub static AB_FSR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
 
 /// The exposure FSR is given (`native set fsrexpo 0|1`): 1 the title's (its TAA's), 0 FSR's own
 /// estimate.
 pub static AB_FSR_EXPO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// The reactive mask the upscaler is given (`native set fsrmask 0|1`, NATIVE-UPSCALERS.md): 1
+/// native's kernel's from the title's mask (`MASK_WEIGHTS`), 0 none (a test).
+pub static AB_FSR_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// The mask kernel's weights of the title's mask's channels (red, green, blue, alpha) and its
+/// cap: the red channel is what the title's TAA reads (the embers, faint), its alpha the flame's
+/// body, its blue the flame's and the smoke's spread (the title's mask at a torch,
+/// NATIVE-FINDINGS.md 2026-12-11). The same image as FSR's composition mask too erased the
+/// embers (run -010504, docs/NATIVE-TRIED.md).
+const MASK_WEIGHTS: [f32; 5] = [4.0, 0.0, 1.0, 1.0, 0.9];
+
+/// `native set maskdump 1` (diagnosis): the title's mask as the next evaluation reads it written
+/// raw to the run's folder (`taamask-<flip>-<w>x<h>.rgba8`), once.
+pub static AB_MASK_DUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The camera's jitter while FSR runs (`native set fsrphase <n>`): 0 the title's own (eight
 /// phases, its scale `0.5 / render size`), 1 FSR's phase count (8 x the ratio squared) at twice
@@ -114,20 +156,203 @@ pub fn jitter_follow() {
     crate::jitter::set_upscaler_jitter(want);
 }
 
-/// Test (`native set fsrjit <n>`): the factor on the jitter handed to the upscaler, 0 as made
-/// (x1), 1 x2, 2 x0.5, 3 x-1 (the factor that holds FSR's picture still on a still camera tells
-/// the title's jitter's units).
+/// Test (`native set fsrjit 9`, at the render size only): the TAA's input colour itself copied
+/// in place of the upscaler's picture, to measure the render's shift from frame to frame against
+/// the jitter (NATIVE-FINDINGS.md 2026-12-11).
 pub static AB_FSR_JIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The chosen upscaler could not run (said once; the title's TAA then, and the display mode's
-/// sizes the title's again).
-static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Each upscaler that could not run (said once; the title's TAA then while it is chosen, and the
+/// display mode's sizes the title's again), by `Choice`.
+static FAILED: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
 
 /// Whether native runs an upscaler in the TAA's place (`gpu::upscale::active` while native
 /// renders: the display mode then renders below the screen by the Upscaling mode and the
 /// upscaler writes the screen's size, `dispmode::upscale_output`).
 pub fn active() -> bool {
-    choice() != Choice::Off && !FAILED.load(Relaxed)
+    let c = choice();
+    c != Choice::Off && !FAILED[c as usize].load(Relaxed) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed))
+}
+
+// ---- DLSS through Streamline (NATIVE-UPSCALERS.md "DLSS") ----
+
+/// Streamline, started before the executor's device where the upscalers' folder has DLSS's files
+/// (`make_device`), kept for the run.
+static SL: OnceLock<Sl> = OnceLock::new();
+/// The device took DLSS's additions and Streamline has it (`Gpu::extras_on`).
+static SL_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A frame went out through Streamline's vkQueuePresentKHR (`note_present`). DLSS evaluates only
+/// after that: its per-frame bookkeeping needs every frame's present, and main's runs that
+/// evaluated DLSS without a present through it ended in faults inside the driver (main's notes,
+/// 2026-11-25).
+static SL_PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// DLSS's viewports left behind at a change of size or mode (`Dlss::prepare` on the recording
+/// side): their resources freed once the GPU is past them (`after_taa`).
+static DLSS_STALE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Streamline's log lines logged: its information lines the first `SL_LINES`, its warnings and
+/// errors the first `SL_WARNINGS` (its whole log in its own file in the run's folder).
+static SL_LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const SL_LINES: u64 = 120;
+const SL_WARNINGS: u64 = 2000;
+
+/// The files DLSS needs in the upscalers' folder: Streamline's and NVIDIA's DLSS (the player's
+/// own copy, never shipped).
+const DLSS_FILES: [&str; 4] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
+
+/// Streamline's log lines into the run's log.
+fn sl_messages() {
+    for m in ::native::upscale::dlss::take_messages() {
+        let warn = m.starts_with("warning: ") || m.starts_with("error: ");
+        let (n, cap) = (SL_LOGGED[warn as usize].fetch_add(1, Relaxed), if warn { SL_WARNINGS } else { SL_LINES });
+        if n < cap {
+            crate::info!("native upscaler: Streamline says {m}");
+        } else if n == cap {
+            crate::info!("native upscaler: Streamline's further {} not logged here (its own log file has them)", if warn { "warnings and errors" } else { "lines" });
+        }
+    }
+}
+
+/// Other programs' implicit Vulkan layers (overlays) kept out of Streamline's own instances and
+/// devices while it starts: main's players met overlays whose vkCreateDevice used a device
+/// Streamline could not make (a fault in vulkan-1.dll, main's notes 2026-12-01). The loader's
+/// switch and the two overlays' own; the title's device keeps them.
+pub(crate) struct NoForeignLayers(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+pub(crate) fn no_foreign_layers() -> NoForeignLayers {
+    let mut old = Vec::new();
+    for (k, v) in [("VK_LOADER_LAYERS_DISABLE", "~implicit~"), ("DISABLE_RTSS_LAYER", "1"), ("DISABLE_VULKAN_OBS_CAPTURE", "1")] {
+        old.push((k, std::env::var_os(k)));
+        // SAFETY: set by the one thread making the device, before any other thread of the
+        // runtime makes Vulkan objects or reads these names.
+        unsafe { std::env::set_var(k, v) };
+    }
+    NoForeignLayers(old)
+}
+
+impl Drop for NoForeignLayers {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            // SAFETY: as in `no_foreign_layers`.
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+}
+
+/// The executor's device: with DLSS's additions where the upscalers' folder has its files and
+/// the card is NVIDIA's (Streamline started first, its manual hooking: native makes the instance
+/// and the device with what DLSS asks for, tells Streamline, and presents through its proxies),
+/// else as native makes it. `DS_NATIVE_DLSS=0`: never.
+pub fn make_device() -> Result<::native::gpu::Gpu, String> {
+    let dir = lib_dir();
+    let off = std::env::var("DS_NATIVE_DLSS").ok().as_deref() == Some("0");
+    if let Some(why) = if off { Some("DS_NATIVE_DLSS=0".to_string()) } else { DLSS_FILES.iter().find(|f| !dir.join(f).is_file()).map(|f| format!("{f} is not in {}", dir.display())) } {
+        crate::info!("native upscaler: DLSS not offered: {why}");
+        return ::native::gpu::Gpu::new();
+    }
+    // (Its crash safety: `dlss_check`.)
+    if let Err(why) = super::dlss_check::may_load(&dir) {
+        crate::warn!("native upscaler: DLSS not offered: {why}");
+        return ::native::gpu::Gpu::new();
+    }
+    let started = {
+        let _t = super::dlss_check::trial("Streamline's load");
+        super::dlss_check::crash_test(2);
+        let _g = no_foreign_layers();
+        Sl::load(&dir, crate::run_dir()).and_then(|sl| sl.requirements().map(|r| (sl, r)))
+    };
+    sl_messages();
+    let (sl, req) = match started {
+        Ok(x) => x,
+        Err(e) => {
+            crate::warn!("native upscaler: DLSS not offered: Streamline could not be started: {e}");
+            return ::native::gpu::Gpu::new();
+        }
+    };
+    let names = |v: &[std::ffi::CString]| v.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
+    crate::info!(
+        "native upscaler: Streamline started from {} (signed by {}); DLSS asks for the instance extensions [{}], the device extensions [{}], the features [{}] [{}], {} graphics and {} compute queues more; the driver {:?}, DLSS needs {:?}",
+        sl.path.display(),
+        sl.signer,
+        names(&req.instance_exts),
+        names(&req.device_exts),
+        req.features12.join(", "),
+        req.features13.join(", "),
+        req.graphics_queues,
+        req.compute_queues,
+        req.driver.0,
+        req.driver.1
+    );
+    let sl = SL.get_or_init(|| sl);
+    let around = |f: &mut dyn FnMut()| {
+        let _t = super::dlss_check::trial("the device's making with DLSS's additions");
+        super::dlss_check::crash_test(3);
+        crate::mem::with_cuda_window("native's Vulkan device with DLSS's extensions", || f())
+    };
+    let made = |i: vk::Instance, d: vk::Device, p: vk::PhysicalDevice, g: (u32, u32), c: (u32, u32)| -> Result<(), String> {
+        let _t = super::dlss_check::trial("Streamline's start of NGX and DLSS's support query");
+        let _g = no_foreign_layers();
+        crate::mem::with_cuda_window("Streamline's start of NGX", || sl.set_vulkan_info(i, d, p, g, c))?;
+        sl.supported(p)
+    };
+    let x = ::native::gpu::Extras {
+        vendor: 0x10de,
+        instance_exts: req.instance_exts.clone(),
+        device_exts: req.device_exts.clone(),
+        features12: req.features12.clone(),
+        features13: req.features13.clone(),
+        graphics_queues: req.graphics_queues,
+        compute_queues: req.compute_queues,
+        around_device: &around,
+        made: &made,
+        proxies: (sl.get_instance_proc_addr(), sl.get_device_proc_addr()),
+    };
+    let g = ::native::gpu::Gpu::new_with(Some(&x));
+    sl_messages();
+    let g = g?;
+    crate::info!("native upscaler: DLSS's additions to the device {}{}", g.extras_said, if g.extras_on { "; the window's surface and the swapchain through Streamline's proxies" } else { "" });
+    SL_DEVICE.store(g.extras_on, Relaxed);
+    Ok(g)
+}
+
+/// The presents through Streamline gone out (its first `TRIAL_PRESENTS` on a trial).
+static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
+const TRIAL_PRESENTS: u64 = 3;
+/// DLSS's evaluations recorded (its first `TRIAL_EVALS` on a trial until the GPU passed them).
+static DLSS_QUEUED: AtomicU64 = AtomicU64::new(0);
+const TRIAL_EVALS: u64 = 3;
+
+/// Before a frame goes out through the presenter's swapchain: the first presents through
+/// Streamline on a trial (`dlss_check`).
+pub fn before_present() {
+    if SL_DEVICE.load(Relaxed) && SL_PRESENTS.load(Relaxed) < TRIAL_PRESENTS {
+        let mut t = super::dlss_check::PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if t.is_none() {
+            *t = Some(super::dlss_check::trial("the first presents through Streamline"));
+        }
+    }
+}
+
+/// A frame went out through the presenter's swapchain (`present::queue_present`): through
+/// Streamline's proxy while it has the device.
+pub fn note_present() {
+    if !SL_DEVICE.load(Relaxed) {
+        return;
+    }
+    if !SL_PRESENTED.load(Relaxed) {
+        SL_PRESENTED.store(true, Relaxed);
+        crate::info!("native upscaler: the first frame presented through Streamline");
+    }
+    if SL_PRESENTS.fetch_add(1, Relaxed) + 1 == TRIAL_PRESENTS {
+        super::dlss_check::PRESENTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// DLSS's mode for an evaluation from `render` to `out`: the one whose per-side ratio is nearest.
+fn mode_for(render: (u32, u32), out: (u32, u32)) -> Mode {
+    let r = out.1 as f32 / render.1.max(1) as f32;
+    [Mode::NativeAa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance].into_iter().min_by(|a, b| (a.ratio() - r).abs().total_cmp(&(b.ratio() - r).abs())).unwrap_or(Mode::Quality)
 }
 
 /// What the TAA's upscaler left for this frame's composite (stage B, the output above the render
@@ -177,8 +402,15 @@ const VIEW_HOLD: u64 = 120;
 /// state needs no field for a choice most runs leave off).
 pub struct Up {
     fsr: Option<Arc<Mutex<Fsr>>>,
-    /// Why the chosen upscaler is not used (said once; then the title's TAA alone).
-    failed: Option<String>,
+    dlss: Option<Arc<Mutex<Dlss>>>,
+    /// Why each upscaler is not used (said once; then the title's TAA alone while it is chosen),
+    /// by `Choice`.
+    failed: [Option<String>; 3],
+    /// The upscaler of the last evaluation (a change: a new history).
+    last_choice: Choice,
+    /// DLSS's mode, render and output sizes last checked against its range (`render_sizes`) and
+    /// whether the render size was in it.
+    dlss_range: Option<(Mode, (u32, u32), (u32, u32), bool)>,
     merge: Option<Merge>,
     /// The upscaler's output and its storage view (own), at the output size.
     out: Option<(NImage, vk::ImageView)>,
@@ -196,8 +428,13 @@ pub struct Up {
     last_logged: ((u32, u32), (u32, u32)),
     /// The camera of the last evaluation (a cut against it: a new history).
     last_cam: Option<crate::jitter::Cam>,
-    /// Cuts seen (said at powers of two).
+    /// Cuts seen.
     cuts: u64,
+    /// New histories begun (each said with its reasons, the first 64, then at powers of two).
+    resets: u64,
+    /// The exposure each evaluation was given, copied for the CPU (a slot a flip, 64 of them:
+    /// read once the GPU is past it, its jumps said).
+    expo_watch: Option<SendBuf>,
     /// The scene's TAA: its size and the flip it last ran (`scene_view`).
     view: (u32, u32, u64),
     /// Stage B's composite at the output size: the image, its view, its sampled heap index.
@@ -208,6 +445,11 @@ pub struct Up {
     /// The exposure the upscaler is given: a 1x1 R32 image the title's exposure (its TAA's
     /// constants' first float) is copied into before each evaluation.
     expo: Option<(NImage, vk::ImageView)>,
+    /// The mask kernel (None: not made, the upscalers then go without a reactive mask) and the
+    /// reactive mask it writes at the render size (its storage view).
+    mask_k: Option<Merge>,
+    mask_failed: bool,
+    react: Option<(NImage, vk::ImageView)>,
 }
 
 pub static UP: Mutex<Option<Up>> = Mutex::new(None);
@@ -225,7 +467,18 @@ pub struct TaaInputs {
     pub output_view: vk::ImageView,
     /// The exposure's device address (0: none found).
     pub exposure: u64,
+    /// The title's mask of what its TAA takes mostly from the current frame (`TAA_MASK`).
+    pub mask: Option<(crate::gpu::images::ImageKey, Img)>,
+    /// A storage view of it made for this evaluation (retired after it).
+    pub mask_view: Option<vk::ImageView>,
 }
+
+/// The title's TAA's resource that is its mask (R8G8B8A8_UNORM at the render size, written by
+/// the transparent effects drawn after the opaque scene): its red channel narrows the TAA's
+/// clamp of its history toward the current frame (`1 - max(red, last frame's)` times the
+/// neighbourhood's spread), and the TAA keeps it for the next frame in its output's alpha
+/// (eboot's TAA program, 01.007.000; the run log's resource list of the TAA).
+pub const TAA_MASK: usize = 8;
 
 pub fn img_of(n: &NImage) -> Img {
     Img { image: n.image, view: vk::ImageView::null(), format: n.desc.format, width: n.desc.width, height: n.desc.height, levels: n.desc.levels }
@@ -240,14 +493,14 @@ fn lib_dir() -> std::path::PathBuf {
 
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, failed: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, expo: None }
+        Up { fsr: None, dlss: None, failed: [None, None, None], last_choice: Choice::Off, dlss_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None }
     }
 
-    /// The chosen upscaler cannot run: said once, the title's TAA from now on.
-    fn fail(&mut self, e: String) {
-        crate::warn!("native upscaler: {e}: the title's TAA alone");
-        FAILED.store(true, Relaxed);
-        self.failed = Some(e);
+    /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
+    fn fail(&mut self, c: Choice, e: String) {
+        crate::warn!("native upscaler: {e}: the title's TAA while {} is chosen", c.name());
+        FAILED[c as usize].store(true, Relaxed);
+        self.failed[c as usize] = Some(e);
     }
 
     /// Whether the title's TAA at `w`x`h` in flip `flip` is the scene's: the size the display mode
@@ -265,24 +518,54 @@ impl Up {
         scene
     }
 
-    /// FSR and the merge, made at their first use.
-    fn ready(&mut self, ex: &mut Exec) -> Result<(), String> {
-        if let Some(e) = &self.failed {
+    /// Upscaler `c` and the merge, made at their first use: Ok(false) while DLSS waits for its
+    /// first frame presented through Streamline.
+    fn ready(&mut self, ex: &mut Exec, c: Choice) -> Result<bool, String> {
+        if let Some(e) = &self.failed[c as usize] {
             return Err(e.clone());
         }
-        if self.fsr.is_none() {
-            let g = &ex.gpu;
-            match Fsr::load(&lib_dir(), &g.instance, g.device.handle(), g.pdev) {
-                Ok(f) => {
-                    crate::info!("native upscaler: FSR's loader from {} (signed by {})", lib_dir().display(), f.signer);
-                    self.fsr = Some(Arc::new(Mutex::new(f)));
-                }
-                Err(e) => {
-                    let e = format!("FSR could not be started: {e}");
-                    self.fail(e.clone());
-                    return Err(e);
+        match c {
+            Choice::Off => return Err("no upscaler chosen".into()),
+            Choice::Fsr if self.fsr.is_none() => {
+                let g = &ex.gpu;
+                match Fsr::load(&lib_dir(), &g.instance, g.device.handle(), g.pdev) {
+                    Ok(f) => {
+                        crate::info!("native upscaler: FSR's loader from {} (signed by {})", lib_dir().display(), f.signer);
+                        self.fsr = Some(Arc::new(Mutex::new(f)));
+                    }
+                    Err(e) => {
+                        let e = format!("FSR could not be started: {e}");
+                        self.fail(c, e.clone());
+                        return Err(e);
+                    }
                 }
             }
+            Choice::Dlss => {
+                let Some(sl) = SL.get().filter(|_| SL_DEVICE.load(Relaxed)) else {
+                    let e = "DLSS is not offered on this PC".to_string();
+                    self.fail(c, e.clone());
+                    return Err(e);
+                };
+                if !SL_PRESENTED.load(Relaxed) {
+                    return Ok(false);
+                }
+                if self.dlss.is_none() {
+                    let d = Dlss::new(sl);
+                    sl_messages();
+                    match d {
+                        Ok(d) => {
+                            crate::info!("native upscaler: DLSS's functions from Streamline");
+                            self.dlss = Some(Arc::new(Mutex::new(d)));
+                        }
+                        Err(e) => {
+                            let e = format!("DLSS could not be started: {e}");
+                            self.fail(c, e.clone());
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            Choice::Fsr => {}
         }
         if self.merge.is_none() {
             let device = ex.gpu.device.clone();
@@ -291,20 +574,20 @@ impl Up {
                 Ok(m) => self.merge = Some(m),
                 Err(e) => {
                     let e = format!("the upscalers' merge kernel could not be made: {e}");
-                    self.fail(e.clone());
+                    self.fail(c, e.clone());
                     return Err(e);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The output image at `size` (`format`), made again when the size changes (the old one
     /// retired with its views; its heap index is not given again).
     /// The exposure's image (made once).
     fn expo_img(&mut self, ex: &mut Exec) -> Result<Img, String> {
-        if let Some((n, _)) = &self.expo {
-            return Ok(img_of(n));
+        if let Some((n, v)) = &self.expo {
+            return Ok(Img { view: *v, ..img_of(n) });
         }
         let d = ImageDesc { format: vk::Format::R32_SFLOAT, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false };
         let n = ex.make_image(&d)?;
@@ -315,9 +598,66 @@ impl Up {
                 return Err(e);
             }
         };
-        let img = img_of(&n);
+        let img = Img { view: v, ..img_of(&n) };
         self.expo = Some((n, v));
         Ok(img)
+    }
+
+    /// The mask kernel and the reactive mask image at `size` (made at the first use and at a
+    /// change of size; R16_SFLOAT where the device takes it as a storage image, else R32_SFLOAT:
+    /// Streamline's Vulkan side does not know R8_UNORM, `dlss::sl_knows`).
+    fn react_for(&mut self, ex: &mut Exec, size: (u32, u32)) -> Result<(Img, vk::ImageView), String> {
+        if self.mask_failed {
+            return Err("the mask kernel could not be made".into());
+        }
+        if self.mask_k.is_none() {
+            let device = ex.gpu.device.clone();
+            let gpu = &ex.gpu;
+            match Merge::mask(&device, |spirv, layout| gpu.compute_pipeline(spirv, layout).map(|(p, _)| p)) {
+                Ok(m) => self.mask_k = Some(m),
+                Err(e) => {
+                    self.mask_failed = true;
+                    return Err(format!("the mask kernel could not be made: {e}"));
+                }
+            }
+        }
+        if let Some((n, v)) = &self.react
+            && (n.desc.width, n.desc.height) == size
+        {
+            return Ok((img_of(n), *v));
+        }
+        if let Some((n, v)) = self.react.take() {
+            if let Some(m) = self.mask_k.as_mut() {
+                let sets = m.forget(v);
+                if !sets.is_empty() {
+                    let (device, pool) = (ex.gpu.device.clone(), m.pool());
+                    ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &sets)));
+                }
+            }
+            ex.retire_image(n, vec![v]);
+        }
+        let mut made = None;
+        for format in [vk::Format::R16_SFLOAT, vk::Format::R32_SFLOAT] {
+            let d = ImageDesc { format, width: size.0, height: size.1, layers: 1, levels: 1, ty3d: false, cube: false };
+            let n = ex.make_image(&d)?;
+            if n.storage {
+                made = Some((n, d));
+                break;
+            }
+            ex.retire_image(n, Vec::new());
+        }
+        let Some((n, d)) = made else { return Err("no storage image for the reactive mask".into()) };
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, d.format, vk::ComponentMapping::default(), 0, 1, 0, 1, true) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(e);
+            }
+        };
+        crate::info!("native upscaler: the reactive mask's image made at {}x{} ({:?})", size.0, size.1, d.format);
+        let img = img_of(&n);
+        self.react = Some((n, v));
+        Ok((img, v))
     }
 
     fn out_for(&mut self, ex: &mut Exec, size: (u32, u32)) -> Result<(Img, vk::ImageView), String> {
@@ -388,17 +728,30 @@ impl Up {
 /// `Front::upscale_composite`).
 pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &TaaInputs) {
     let taa_view = t.output_view;
+    let ch = choice();
     let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
     let up = g.get_or_insert_with(Up::new);
+    // (DLSS's viewports left by a change of size, freed once the GPU is past this frame: their
+    // last evaluations were recorded before it.)
+    let stale = std::mem::take(&mut *DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !stale.is_empty() {
+        ex.retire_fn(Box::new(move || {
+            if let Some(sl) = SL.get() {
+                for v in stale {
+                    if let Err(e) = sl.free_viewport(v) {
+                        crate::warn!("native upscaler: DLSS's viewport {v}: {e}");
+                    }
+                }
+            }
+        }));
+    }
     let (c, o) = (&t.color.1, &t.output.1);
-    let why = if up.ready(ex).is_err() {
-        None
-    } else if (c.width, c.height) != (o.width, o.height) {
-        Some(format!("its colour at {}x{} and its output at {}x{}", c.width, c.height, o.width, o.height))
-    } else if !up.scene_view(o.width, o.height, flip) {
-        Some(format!("at {}x{} not the scene's view ({:?}; the render size {:?})", o.width, o.height, up.view, crate::dispmode::render_size()))
-    } else {
-        Some(String::new())
+    let why = match up.ready(ex, ch) {
+        Err(_) => None,
+        Ok(false) => Some("DLSS waits for a frame presented through Streamline".to_string()),
+        Ok(true) if (c.width, c.height) != (o.width, o.height) => Some(format!("its colour at {}x{} and its output at {}x{}", c.width, c.height, o.width, o.height)),
+        Ok(true) if !up.scene_view(o.width, o.height, flip) => Some(format!("at {}x{} not the scene's view ({:?}; the render size {:?})", o.width, o.height, up.view, crate::dispmode::render_size())),
+        Ok(true) => Some(String::new()),
     };
     if why.as_ref().is_none_or(|w| !w.is_empty()) {
         // (Passed over: said the first time and then at powers of two.)
@@ -418,7 +771,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let (out, out_view) = match up.out_for(ex, size) {
         Ok(x) => x,
         Err(e) => {
-            up.fail(e);
+            up.fail(ch, e);
             ex.retire_views(vec![taa_view]);
             return;
         }
@@ -429,7 +782,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         match up.out_sampled(ex, img) {
             Ok(i) => Some(i),
             Err(e) => {
-                up.fail(e);
+                up.fail(ch, e);
                 ex.retire_views(vec![taa_view]);
                 return;
             }
@@ -454,13 +807,6 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     // half a pixel's width or less, made pixels of the render size; y down.)
     let j = crate::jitter::for_flip(flip);
     let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
-    let k = match AB_FSR_JIT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => 2.0,
-        2 => 0.5,
-        3 => -1.0,
-        _ => 1.0,
-    };
-    let jitter = (jitter.0 * k, jitter.1 * k);
     let now = Instant::now();
     let images = [t.color.1.image, t.depth.1.image, t.motion.1.image];
     // (The view's camera, read once its constants were written whole: the frame before's while
@@ -480,18 +826,44 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             } else {
                 None
             };
-            if let Some(w) = &why {
+            if why.is_some() {
                 up.cuts += 1;
-                if up.cuts.is_power_of_two() {
-                    crate::info!("native upscaler: a cut at flip {flip} ({} so far): {w}: a new history", up.cuts);
-                }
             }
-            why.is_some()
+            why
         }
-        _ => false,
+        _ => None,
     };
     up.last_cam = cam;
-    let reset = up.evals == 0 || cut || up.seen != images || flip > up.last_flip + 2 || up.last_size != (render, size);
+    // (Each new history with its reasons: the first 64, then at powers of two.)
+    let mut why_new: Vec<String> = Vec::new();
+    if up.evals == 0 {
+        why_new.push("the first evaluation".into());
+    }
+    if let Some(w) = &cut {
+        why_new.push(format!("a cut ({w})"));
+    }
+    if up.evals > 0 && up.seen != images {
+        let names = ["colour", "depth", "motion vectors"];
+        let changed: Vec<&str> = (0..3).filter(|&i| up.seen[i] != images[i]).map(|i| names[i]).collect();
+        why_new.push(format!("other images ({})", changed.join(", ")));
+    }
+    if up.evals > 0 && flip > up.last_flip + 2 {
+        why_new.push(format!("no evaluation since flip {}", up.last_flip));
+    }
+    if up.evals > 0 && up.last_size != (render, size) {
+        why_new.push(format!("the sizes {:?} after {:?}", (render, size), up.last_size));
+    }
+    if up.evals > 0 && up.last_choice != ch {
+        why_new.push(format!("{} after {}", ch.name(), up.last_choice.name()));
+    }
+    let reset = !why_new.is_empty();
+    if reset {
+        up.resets += 1;
+        if up.resets <= 64 || up.resets.is_power_of_two() {
+            crate::info!("native upscaler: a new history at flip {flip} ({} so far, {} cuts): {}", up.resets, up.cuts, why_new.join(", "));
+        }
+    }
+    up.last_choice = ch;
     let dt_ms = up.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1000.0);
     up.last = Some(now);
     up.last_flip = flip;
@@ -513,7 +885,67 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     } else {
         None
     };
+    // (The exposure each evaluation is given, copied for the CPU as well: its slot read once the
+    // GPU is past this frame, a jump said.)
+    if expo.is_some() && up.expo_watch.is_none() {
+        match ex.gpu.buffer_cached(4 * EXPO_SLOTS) {
+            Ok((b, _)) => up.expo_watch = Some(SendBuf(b)),
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::warn!("native upscaler: no buffer for the exposure's watch: {e}");
+                }
+            }
+        }
+    }
+    let watch = expo.and(up.expo_watch.as_ref()).map(|b| (b.0.buffer, b.0.ptr as usize, 4 * (flip % EXPO_SLOTS)));
+    let mask = t.mask.map(|m| m.1);
+    let mask_on = AB_FSR_MASK.load(Relaxed) != 0;
+    if up.evals == 0 && (mask.is_none() || t.mask_view.is_none()) {
+        crate::warn!("native upscaler: the title's TAA mask (r{TAA_MASK}) not found or without a storage view: no reactive mask");
+    }
+    // (The reactive mask: the kernel's from the title's mask.)
+    let w = MASK_WEIGHTS;
+    let kernel = match (mask, t.mask_view) {
+        (Some(m), Some(mv)) if mask_on => match up.react_for(ex, (m.width, m.height)) {
+            Ok((ri, rv)) => {
+                let k = up.mask_k.as_mut().expect("made by react_for");
+                match k.set_once([mv, rv, rv]) {
+                    Ok(set) => Some((ri, set, k.pipeline, k.layout, k.pool(), [m.width, m.height, w[0].to_bits(), w[1].to_bits(), w[2].to_bits(), w[3].to_bits(), w[4].to_bits()])),
+                    Err(e) => {
+                        crate::warn!("native upscaler: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::warn!("native upscaler: no reactive mask: {e}");
+                }
+                None
+            }
+        },
+        _ => None,
+    };
+    let reactive = kernel.as_ref().map(|k| k.0);
+    let mask_rec = kernel.as_ref().map(|k| (k.1, k.2, k.3, k.5));
+    let mask_free = kernel.as_ref().map(|k| (k.4, k.1));
+    // (`native set maskdump 1`: the mask copied into a buffer the CPU reads once the GPU is past
+    // this frame.)
+    let dump = match (AB_MASK_DUMP.swap(0, Relaxed), mask) {
+        (0, _) | (_, None) => None,
+        (_, Some(m)) => match ex.gpu.buffer_cached(u64::from(m.width) * u64::from(m.height) * 4) {
+            Ok((b, _)) => Some((SendBuf(b), m)),
+            Err(e) => {
+                crate::warn!("native upscaler: no buffer for the mask's dump: {e}");
+                None
+            }
+        },
+    };
+    let dump_copy = dump.as_ref().map(|(b, m)| (b.0.buffer, m.image, m.width, m.height));
     let eval = Eval {
+        reactive,
         exposure: expo.map(|x| x.0),
         color: t.color.1,
         depth: t.depth.1,
@@ -533,37 +965,125 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     if up.evals == 0 || reset && up.last_logged != (render, size) {
         up.last_logged = (render, size);
         crate::info!(
-            "native upscaler: FSR {} at {}x{} from {}x{} after the title's TAA: colour {:?}, depth {:?}, motion {:?}, output {:?}; jitter {:?} (title {:?}, {} phases); exposure at {:#x}; camera {}",
+            "native upscaler: {} {} at {}x{} from {}x{} after the title's TAA: colour {:?}, depth {:?}, motion {:?}, output {:?}; jitter {:?} (title {:?}, {} phases); exposure at {:#x}; camera {}",
+            ch.name(),
             if staged { "upscaling" } else { "native anti-aliasing" },
             size.0, size.1, render.0, render.1, c.format, t.depth.1.format, t.motion.1.format, o.format, jitter, j.map(|j| (j.x, j.y, j.scale)), j.map_or(0, |j| j.phases), t.exposure,
             cam.map_or("not read (stand-ins: near 0.1, far 3000, 43 degrees)".to_string(), |c| format!("near {}, far {}, {:.1} degrees", c.near, c.far, c.fov_y.to_degrees()))
         );
     }
     up.evals += 1;
-    let fsr = up.fsr.clone().expect("FSR is made in ready");
-    // (The context for this size, made here; one of another size is destroyed once the GPU is
-    // past this frame, its evaluations all before it.)
-    let made = fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.ensure(size, expo.is_none()));
-    let ctx = match made {
-        Ok((c, stale)) => {
-            if let Some(old) = stale {
-                let f = fsr.clone();
-                ex.retire_fn(Box::new(move || {
-                    if let Ok(mut f) = f.lock() {
-                        f.destroy(old);
+    // (Frees this evaluation's sets and views where it ends before its hook.)
+    let give_up = |ex: &mut Exec, views: Vec<vk::ImageView>| {
+        ex.retire_views(views);
+        let device = ex.gpu.device.clone();
+        ex.retire_fn(Box::new(move || {
+            Merge::free_sets(&device, pool, &[set]);
+            if let Some((mpool, mset)) = mask_free {
+                Merge::free_sets(&device, mpool, &[mset]);
+            }
+        }));
+    };
+    // (FSR: the context for this size, made here; one of another size is destroyed once the GPU
+    // is past this frame, its evaluations all before it.)
+    let fsr_run = match (ch, up.fsr.clone()) {
+        (Choice::Fsr, Some(fsr)) => {
+            let made = fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.ensure(size, expo.is_none()));
+            match made {
+                Ok((c, stale)) => {
+                    if let Some(old) = stale {
+                        let f = fsr.clone();
+                        ex.retire_fn(Box::new(move || {
+                            if let Ok(mut f) = f.lock() {
+                                f.destroy(old);
+                            }
+                        }));
                     }
+                    Some((fsr, c))
+                }
+                Err(e) => {
+                    up.fail(ch, e);
+                    give_up(ex, vec![taa_view]);
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+    // (DLSS: its mode by the sizes, the render size checked against its range once per size;
+    // sampled views of its inputs, the output's storage view. Its options and viewports are set
+    // where it is recorded, in order with its evaluations: `Dlss::prepare`.)
+    let mut views: Vec<vk::ImageView> = vec![taa_view];
+    let mut deval = eval;
+    let dlss_run = match (ch, up.dlss.clone()) {
+        (Choice::Dlss, Some(d)) => {
+            let mode = mode_for(render, size);
+            if up.dlss_range.is_none_or(|r| (r.0, r.1, r.2) != (mode, render, size)) {
+                let sizes = d.lock().map_err(|_| "DLSS's lock was poisoned".to_string()).and_then(|d| d.render_sizes(mode, size));
+                sl_messages();
+                let ok = match sizes {
+                    Ok((best, lo, hi)) => {
+                        let ok = render.0 >= lo.0 && render.1 >= lo.1 && render.0 <= hi.0 && render.1 <= hi.1;
+                        crate::info!("native upscaler: DLSS {} at {}x{}: its render sizes {}x{} (from {}x{} to {}x{}); this one {}x{}{}", if mode == Mode::NativeAa { "DLAA".to_string() } else { format!("{mode:?}") }, size.0, size.1, best.0, best.1, lo.0, lo.1, hi.0, hi.1, render.0, render.1, if ok { "" } else { ", outside them: the title's TAA at this size" });
+                        ok
+                    }
+                    Err(e) => {
+                        crate::warn!("native upscaler: DLSS's render sizes for {mode:?} at {}x{}: {e}", size.0, size.1);
+                        true
+                    }
+                };
+                up.dlss_range = Some((mode, render, size, ok));
+            }
+            if up.dlss_range.is_some_and(|r| !r.3) {
+                give_up(ex, views);
+                return;
+            }
+            let dev = ex.gpu.device.clone();
+            let view = |i: &Img, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView, String> {
+                let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+                let ci = vk::ImageViewCreateInfo::default().image(i.image).view_type(vk::ImageViewType::TYPE_2D).format(i.format).subresource_range(range).push_next(&mut usage);
+                unsafe { dev.create_image_view(&ci, None) }.map_err(|e| format!("a view of an image DLSS reads ({:?}): {e}", i.format))
+            };
+            let mut made = || -> Result<(), String> {
+                deval.color.view = view(&deval.color, vk::ImageAspectFlags::COLOR)?;
+                views.push(deval.color.view);
+                deval.depth.view = view(&deval.depth, vk::ImageAspectFlags::DEPTH)?;
+                views.push(deval.depth.view);
+                deval.motion.view = view(&deval.motion, vk::ImageAspectFlags::COLOR)?;
+                views.push(deval.motion.view);
+                if let Some(r) = deval.reactive.as_mut() {
+                    r.view = view(r, vk::ImageAspectFlags::COLOR)?;
+                    views.push(r.view);
+                }
+                deval.output.view = out_view;
+                Ok(())
+            };
+            if let Err(e) = made() {
+                up.fail(ch, e);
+                give_up(ex, views);
+                return;
+            }
+            let camera = cam.map(|c| ::native::upscale::dlss::Camera { proj: c.proj, pos: c.pos, right: c.right, up: c.up, fwd: c.fwd });
+            // (DLSS's first evaluations on a trial until the GPU has passed them, `dlss_check`.)
+            let n = DLSS_QUEUED.fetch_add(1, Relaxed);
+            if n == 0 {
+                *super::dlss_check::EVALS.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::dlss_check::trial("DLSS's first evaluations"));
+                super::dlss_check::crash_test(4);
+            }
+            if n + 1 == TRIAL_EVALS {
+                ex.retire_fn(Box::new(|| {
+                    super::dlss_check::EVALS.lock().unwrap_or_else(|e| e.into_inner()).take();
                 }));
             }
-            c
+            Some((d, mode, expo.is_none(), camera))
         }
-        Err(e) => {
-            up.fail(e);
-            ex.retire_views(vec![taa_view]);
-            let device = ex.gpu.device.clone();
-            ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
-            return;
-        }
+        _ => None,
     };
+    if fsr_run.is_none() && dlss_run.is_none() {
+        give_up(ex, views);
+        return;
+    }
     let device = ex.gpu.device.clone();
     // (The alpha's coordinates per output pixel: the TAA output's nearest pixel.)
     let pc: [u32; MERGE_PC_DWORDS as usize] = [t.exposure as u32, (t.exposure >> 32) as u32, size.0, size.1, (render.0 as f32 / size.0 as f32).to_bits(), (render.1 as f32 / size.1 as f32).to_bits()];
@@ -574,6 +1094,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         crate::info!("native upscaler: bypass at flip {flip}: jitter {:?}", j.map(|j| (j.frame, j.index, j.phases, j.x, j.y)));
     }
     let r = ex.hook_tagged(TAG_EVAL, Box::new(move |cb| {
+        if let Some((buf, image, w, h)) = dump_copy {
+            let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let region = vk::BufferImageCopy::default().image_subresource(sub).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            let mb2 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+            unsafe {
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                device.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buf, &[region]);
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mb2, &[], &[]);
+            }
+        }
         let r = if bypass {
             let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
             let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: render.0, height: render.1, depth: 1 });
@@ -596,14 +1127,49 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 unsafe {
                     device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
                     device.cmd_copy_buffer_to_image(cb, buf, x.image, vk::ImageLayout::GENERAL, &[region]);
+                    if let Some((wb, _, slot)) = watch {
+                        let c = vk::BufferCopy { src_offset: off, dst_offset: slot, size: 4 };
+                        device.cmd_copy_buffer(cb, buf, wb, &[c]);
+                        let mb3 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                        device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mb3, &[], &[]);
+                    }
                     device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb2, &[], &[]);
                 }
             }
-            fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(ctx, cb, &eval))
+            if let Some((set, pipeline, layout, pc)) = mask_rec {
+                // (The reactive mask from the title's mask, written before FSR reads it.)
+                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                unsafe {
+                    Merge::record_mask(&device, cb, pipeline, layout, set, pc);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
+            }
+            match (&fsr_run, &dlss_run) {
+                (Some((fsr, ctx)), _) => fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(*ctx, cb, &eval)),
+                (None, Some((d, mode, auto, camera))) => match (SL.get(), d.lock()) {
+                    (Some(sl), Ok(mut d)) => {
+                        let r = match d.prepare(*mode, size, *auto) {
+                            Ok(Some(old)) => {
+                                DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+                                Ok(())
+                            }
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        let f = ::native::upscale::dlss::Frame { index: flip as u32, camera: *camera };
+                        // (Its first evaluation of a viewport makes DLSS's feature, where NGX may
+                        // start CUDA: inside CUDA's address window.)
+                        r.and_then(|()| if d.evals == 0 { crate::mem::with_cuda_window("DLSS's first evaluation", || d.record(sl, cb, &deval, &f)) } else { d.record(sl, cb, &deval, &f) })
+                    }
+                    _ => Err("DLSS's lock was poisoned".into()),
+                },
+                _ => Err("no upscaler".into()),
+            }
         };
         for m in ::native::upscale::fsr::take_messages() {
             crate::info!("native upscaler: FSR says {m}");
         }
+        sl_messages();
         match r {
             Ok(()) => {
                 // (FSR's writes of its output before the merge reads it.)
@@ -616,7 +1182,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             Err(e) => {
                 // (The frames after this take the title's TAA: a composite drawn from an image
                 // this frame did not write would show an older frame.)
-                FAILED.store(true, Relaxed);
+                FAILED[ch as usize].store(true, Relaxed);
                 if RECORD_FAILS.fetch_add(1, Relaxed) < 4 {
                     crate::warn!("native upscaler: {e}: the title's TAA from now on");
                 }
@@ -625,15 +1191,89 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     }));
     if let Err(e) = r {
         crate::warn!("native upscaler: the hook could not be recorded: {e}");
-        ex.retire_views(vec![taa_view]);
+        ex.retire_views(views);
+        let device = ex.gpu.device.clone();
+        ex.retire_fn(Box::new(move || {
+            Merge::free_sets(&device, pool, &[set]);
+            if let Some((mpool, mset)) = mask_free {
+                Merge::free_sets(&device, mpool, &[mset]);
+            }
+        }));
         return;
     }
-    // (The view and the set are this evaluation's: gone once the GPU has passed it.)
-    ex.retire_views(vec![taa_view]);
+    if let Some((b, m)) = dump {
+        let device = ex.gpu.device.clone();
+        let path = crate::run_dir().map(|d| d.join(format!("taamask-{flip}-{}x{}.rgba8", m.width, m.height)));
+        ex.retire_fn(Box::new(move || {
+            let b = b.into_inner();
+            if let Some(p) = path {
+                // SAFETY: the buffer is mapped, host-coherent and the GPU is past its copy.
+                let bytes = unsafe { std::slice::from_raw_parts(b.ptr, (m.width * m.height * 4) as usize) };
+                let nz = bytes.chunks_exact(4).filter(|p| p[0] != 0).count();
+                match std::fs::write(&p, bytes) {
+                    Ok(()) => crate::info!("native upscaler: the title's TAA mask at flip {flip} written to {} ({nz} pixels with red above 0)", p.display()),
+                    Err(e) => crate::warn!("native upscaler: the mask's dump {}: {e}", p.display()),
+                }
+            }
+            ::native::gpu::free_buffer_on(&device, b);
+        }));
+    }
+    if let Some((_, ptr, slot)) = watch {
+        ex.retire_fn(Box::new(move || {
+            // SAFETY: the watch's buffer is mapped and host-coherent, kept for the run, and the
+            // GPU is past this frame's copy into the slot (a later one 64 flips away).
+            let v = unsafe { std::ptr::read_volatile((ptr + slot as usize) as *const f32) };
+            watch_exposure(flip, v);
+        }));
+    }
+    // (The views and the sets are this evaluation's: gone once the GPU has passed it.)
+    ex.retire_views(views);
     let device = ex.gpu.device.clone();
     ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
+    if let Some((mpool, mset)) = mask_free {
+        let device = ex.gpu.device.clone();
+        ex.retire_fn(Box::new(move || Merge::free_sets(&device, mpool, &[mset])));
+    }
     if let Some(i) = up_index {
         *PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plan { flip, taa_base: t.output.0.base, r: render, o: size, up_index: i });
+    }
+}
+
+/// A buffer the CPU maps, handed to the retire list (its mapping is the one thread's that frees
+/// it).
+struct SendBuf(::native::gpu::Buffer);
+// SAFETY: the buffer is read and freed on one thread at a time (the retire list's), after the
+// GPU's copy into it.
+unsafe impl Send for SendBuf {}
+
+impl SendBuf {
+    /// The buffer (a closure that calls this takes the whole wrapper, not its field).
+    fn into_inner(self) -> ::native::gpu::Buffer {
+        self.0
+    }
+}
+
+/// The exposure watch's slots (one a flip, read once the GPU is past it).
+const EXPO_SLOTS: u64 = 64;
+
+/// The exposure an evaluation was given, read back (`Up::expo_watch`): said the first time,
+/// every 1,800th, and when it is not a positive finite number or differs from the one before by
+/// more than a quarter (the first 64 such, then at powers of two).
+fn watch_exposure(flip: u64, v: f32) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static N: AtomicU64 = AtomicU64::new(0);
+    static ODD: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    let last = LAST.swap(u64::from(v.to_bits()) | 1 << 32, Relaxed);
+    let prev = (last >> 32 == 1).then(|| f32::from_bits(last as u32));
+    let odd = !(v.is_finite() && v > 0.0) || prev.is_some_and(|p| p > 0.0 && (v / p > 1.25 || p / v > 1.25));
+    if odd {
+        let k = ODD.fetch_add(1, Relaxed) + 1;
+        if k <= 64 || k.is_power_of_two() {
+            crate::info!("native upscaler: the exposure at flip {flip}: {v} (the evaluation before: {prev:?}; {k} such so far)");
+        }
+    } else if n == 0 || n % 1800 == 0 {
+        crate::info!("native upscaler: the exposure at flip {flip}: {v} ({n} evaluations before)");
     }
 }
 
@@ -697,8 +1337,8 @@ pub fn stage_b_note(why: String) {
 pub fn stage_b_failed(why: String) {
     let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_mut() {
-        Some(up) => up.fail(format!("upscaling stopped: {why}")),
-        None => FAILED.store(true, Relaxed),
+        Some(up) => up.fail(choice(), format!("upscaling stopped: {why}")),
+        None => FAILED[choice() as usize].store(true, Relaxed),
     }
 }
 

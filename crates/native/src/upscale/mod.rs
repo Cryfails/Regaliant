@@ -1,9 +1,10 @@
 //! Native's upscalers (docs/NATIVE-UPSCALERS.md): each vendor's SDK through its C interface, its
 //! library loaded at run time from the upscalers folder once its signature names its vendor
-//! (`lib`). FSR (`fsr`) first; DLSS and XeSS follow. The executor's side (which images, when,
+//! (`lib`). FSR (`fsr`), DLSS through Streamline (`dlss`); XeSS follows. The executor's side (which images, when,
 //! the merge into the title's TAA output) is the runtime's (`native_rt::upscale`); the kernels
 //! of native's own are in `kernels`.
 
+pub mod dlss;
 pub mod fsr;
 pub mod kernels;
 pub mod lib;
@@ -44,6 +45,11 @@ pub struct Eval {
     /// A 1x1 R32 image holding the exposure the title's tone mapping applies to the colour
     /// (its TAA's), None: the upscaler's own estimate.
     pub exposure: Option<Img>,
+    /// The title's own mask of what its TAA takes mostly from the current frame (its red
+    /// channel: the transparent effects drawn after the opaque scene, fire, sparks, souls), given
+    /// as the upscaler's reactive mask (FSR's reactive mask, DLSS's bias to the current colour,
+    /// XeSS's responsive mask); None: none.
+    pub reactive: Option<Img>,
     /// The camera's planes and vertical field of view (radians).
     pub near: f32,
     pub far: f32,

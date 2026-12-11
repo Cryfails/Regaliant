@@ -1789,7 +1789,9 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fsrjit" => &super::upscale::AB_FSR_JIT,
         "fsrphase" => &super::upscale::AB_FSR_PHASE,
         "fsrexpo" => &super::upscale::AB_FSR_EXPO,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fsrmask" => &super::upscale::AB_FSR_MASK,
+        "maskdump" => &super::upscale::AB_MASK_DUMP,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -21589,8 +21591,18 @@ impl Lister {
         };
         let mirror = &self.ex.mirror;
         let exposure = constants.filter(|&b| mirror.contains(b, 4)).map_or(0, |b| mirror.address + (b - mirror.base));
-        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure };
+        // (The title's mask, and a storage view of it for the kernel that makes the upscalers'
+        // reactive mask from it: retired once this evaluation is recorded.)
+        let mask = find(super::upscale::TAA_MASK, false);
+        let mask_view = match at(super::upscale::TAA_MASK).and_then(|i| self.img.image_at(i, false)) {
+            Some((_, n)) if n.storage => self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok(),
+            _ => None,
+        };
+        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure, mask, mask_view };
         super::upscale::after_taa(&mut self.ex, &mut self.img, self.flips, &t);
+        if let Some(v) = mask_view {
+            self.ex.retire_views(vec![v]);
+        }
     }
 
     fn dispatch_one(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
@@ -22737,7 +22749,8 @@ fn run(rx: Receiver<Msg>) {
     if crate::paths().root.is_some() {
         ::native::store::set_device_for_store();
     }
-    let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
+    // (With DLSS's additions where the upscalers' folder has its files: `upscale::make_device`.)
+    let ex = match super::upscale::make_device().and_then(|mut g| {
         crate::info!("native exec: the Vulkan devices: {}; the executor's: {}; the wave as one subgroup (NATIVE-DESIGN.md 10): {}", g.devices, g.name, if ::native::gpu::WAVE_SG.load(Ordering::Relaxed) { "on" } else { "off" });
         // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
         // first checked frame made ~125 of them in 136 s after a driver update.)

@@ -1259,13 +1259,17 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let idxs = [idx];
         let ws = [done];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&ws).swapchains(&scs).image_indices(&idxs);
+        super::upscale::before_present();
         let r = {
             let _q = o.shared.then(::native::gpu::queue_lock);
             o.swapchain_d.queue_present(o.queue, &pi)
         };
         match r {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, SeqCst),
+            Ok(false) => super::upscale::note_present(),
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                super::upscale::note_present();
+                window::RESIZED.store(true, SeqCst);
+            }
             Err(e) => {
                 crate::error!("native present: present: {e}");
                 own_lost(e);

@@ -10,6 +10,13 @@
 //! destination's size, 4-5 the alpha's coordinates per destination pixel (floats: 1 at the same
 //! size; the TAA output's alpha taken at the nearest pixel when the destination is larger).
 
+//!
+//! The mask: the title's own mask of what its TAA takes mostly from the current frame (an RGBA8
+//! image at the render size, `native_rt::upscale::TAA_MASK`) made the upscalers' reactive mask:
+//! `min(cap, max(r kr, g kg, b kb, a ka))` into a one-channel image. Bindings (set 0): 0 the
+//! title's mask, 1 the reactive mask (2 unused, the merge's layout). Push constants (dwords): 0-1
+//! the size, 2-5 the channels' weights, 6 the cap (floats).
+
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Instruction, Operand};
@@ -19,6 +26,8 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, Dim, ExecutionMode, E
 pub const MERGE_LOCAL: u32 = 8;
 /// The merge's push-constant dwords.
 pub const MERGE_PC_DWORDS: u32 = 6;
+/// The mask kernel's push-constant dwords.
+pub const MASK_PC_DWORDS: u32 = 7;
 
 fn global(b: &mut Builder, ptr_ty: Word, sc: StorageClass) -> Word {
     let id = b.id();
@@ -152,6 +161,97 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// The mask kernel's SPIR-V.
+pub fn mask_spirv() -> Vec<u32> {
+    build_mask().expect("the upscalers' mask kernel")
+}
+
+fn build_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageReadWithoutFormat);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let members: Vec<Word> = (0..MASK_PC_DWORDS).map(|_| u32t).collect();
+    let pc = b.type_struct(members);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..MASK_PC_DWORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let mut imgs = Vec::new();
+    for binding in 0..2u32 {
+        let v = global(&mut b, p_img, StorageClass::UniformConstant);
+        b.decorate(v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(v, Decoration::Binding, [lit(binding)]);
+        imgs.push(v);
+    }
+    let c: Vec<Word> = (0..MASK_PC_DWORDS).map(|v| b.constant_bit32(u32t, v)).collect();
+    let zero = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::new();
+    for i in 0..MASK_PC_DWORDS as usize {
+        let p = b.access_chain(p_pcu, None, pcv, [c[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let g = b.load(v3u, None, gid, None, [])?;
+    let x = b.composite_extract(u32t, None, g, [0])?;
+    let y = b.composite_extract(u32t, None, g, [1])?;
+    let in_x = b.u_less_than(bool_, None, x, pcw[0])?;
+    let in_y = b.u_less_than(bool_, None, y, pcw[1])?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let xi = b.bitcast(i32t, None, x)?;
+    let yi = b.bitcast(i32t, None, y)?;
+    let at = b.composite_construct(v2i, None, [xi, yi])?;
+    let src = b.load(img, None, imgs[0], None, [])?;
+    let m = b.image_read(v4f, None, src, at, None, [])?;
+    // (The largest of the weighted channels, at most the cap: max and min by compare and select.)
+    let mut v = zero;
+    for k in 0..4u32 {
+        let ch = b.composite_extract(f32t, None, m, [k])?;
+        let w = b.bitcast(f32t, None, pcw[2 + k as usize])?;
+        let t = b.f_mul(f32t, None, ch, w)?;
+        let gt = b.f_ord_greater_than(bool_, None, t, v)?;
+        v = b.select(f32t, None, gt, t, v)?;
+    }
+    let cap = b.bitcast(f32t, None, pcw[6])?;
+    let over = b.f_ord_greater_than(bool_, None, v, cap)?;
+    let v = b.select(f32t, None, over, cap, v)?;
+    let out = b.composite_construct(v4f, None, [v, zero, zero, zero])?;
+    let dst = b.load(img, None, imgs[1], None, [])?;
+    b.image_write(dst, at, out, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL, MERGE_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
 /// The merge's pipeline, its layouts and its descriptor sets: one set per three views, written
 /// once and never changed (a set the GPU may still read is never written again); the sets of
 /// views that go are freed with them (`forget`).
@@ -170,9 +270,19 @@ const MERGE_SETS: u32 = 64;
 impl Merge {
     /// The pipeline made by `make` (the executor's `compute_pipeline`) for the merge's layout.
     pub fn new(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
+        Self::kernel(device, &merge_spirv(), MERGE_PC_DWORDS, make)
+    }
+
+    /// The mask kernel in the merge's kind of layout (three storage images, its own push
+    /// constants).
+    pub fn mask(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
+        Self::kernel(device, &mask_spirv(), MASK_PC_DWORDS, make)
+    }
+
+    fn kernel(device: &ash::Device, spirv: &[u32], pc_dwords: u32, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..3).map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
         let set_layout = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| format!("the merge's set layout: {e}"))?;
-        let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(4 * MERGE_PC_DWORDS)];
+        let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(4 * pc_dwords)];
         let sls = [set_layout];
         let layout = match unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&range), None) } {
             Ok(l) => l,
@@ -193,7 +303,7 @@ impl Merge {
                 return Err(format!("the merge's descriptor pool: {e}"));
             }
         };
-        let pipeline = match make(&merge_spirv(), layout) {
+        let pipeline = match make(spirv, layout) {
             Ok(p) => p,
             Err(e) => {
                 unsafe {
@@ -267,6 +377,22 @@ impl Merge {
     }
 }
 
+impl Merge {
+    /// Records the mask kernel into `cb` over `size` (between the hook's barriers).
+    ///
+    /// # Safety
+    /// As `record`'s.
+    pub unsafe fn record_mask(device: &ash::Device, cb: vk::CommandBuffer, pipeline: vk::Pipeline, layout: vk::PipelineLayout, set: vk::DescriptorSet, pc: [u32; MASK_PC_DWORDS as usize]) {
+        let bytes: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+        unsafe {
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            device.cmd_dispatch(cb, pc[0].div_ceil(MERGE_LOCAL), pc[1].div_ceil(MERGE_LOCAL), 1);
+        }
+    }
+}
+
 impl Drop for Merge {
     fn drop(&mut self) {
         // (Dropped at the executor's end, its device idle.)
@@ -285,6 +411,15 @@ mod tests {
     fn the_merge_kernel_assembles() {
         let w = super::merge_spirv();
         assert_eq!(w[0], 0x0723_0203);
+    }
+
+    #[test]
+    fn the_mask_kernel_validates() {
+        use spirv_tools::val::Validator;
+        let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+        if let Err(e) = val.validate(super::mask_spirv(), None) {
+            panic!("the mask kernel does not validate: {e}");
+        }
     }
 
     #[test]

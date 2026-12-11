@@ -413,11 +413,10 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
         if *mode == "G" && witness.residual {
             continue;
         }
-        let needs_partition = matches!(*id,
-            "range.address" | "range.length" | "range.scalar_span" | "range.linear_reach"
-            | "range.target.linear" | "range.target.nonempty" | "range.global.bias"
-            | "range.storage.prefix_sum" | "range.storage.prefix_width" | "range.storage.positive"
-            | "range.storage.limit" | "range.storage.end");
+        // The catalogue's stand-in kind identifies the input source. V
+        // varies missing operands and T reads ordered writer output, which
+        // can itself be absent. P assumes a proof with known operands.
+        let needs_partition = matches!(*mode, "T" | "V");
         let complete = witness.predicates.values().any(|edges| {
             edges.pass && edges.fail
                 && (*mode != "P" || edges.conditional)
@@ -437,6 +436,16 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
         }
     }
     missing
+}
+
+pub(in crate::gpu::native_frame) fn assert_no_stage_span_branches(scope: &Scope) {
+    let marked = scope.checks.values().flatten().filter_map(|check| match check.predicate {
+        Some(PredicateVisit::Branch { id, edge }) if matches!(check.rule,
+            Rule::Range(R::GuestAddress | R::GuestLength | R::ScalarSpan | R::VectorReach | R::LinearReach | R::RequiredBytes))
+        => Some((check.rule.metadata().0, id, edge)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert!(marked.is_empty(), "the stage did not consume these decisions: {marked:?}");
 }
 
 #[test]
@@ -505,4 +514,28 @@ fn wifrange_every_catalogue_row_has_registered_witnesses() {
         missing.len(),
         missing.join("\n")
     );
+}
+
+#[test]
+fn wifrange_every_value_or_writer_row_requires_its_own_partition() {
+    const OWNER: &str = "ranges.rs::";
+    let mut coverage = coverage();
+    let required = CATALOGUE.lines().filter(|row| row.starts_with(OWNER)).filter_map(|row| {
+        let mut columns = row.split('\t');
+        let id = columns.nth(1).unwrap();
+        matches!(columns.nth(1), Some("V" | "T")).then_some(id)
+    }).collect::<Vec<_>>();
+    for id in &required {
+        let witness = coverage.get_mut(id).unwrap();
+        assert!(witness.predicates.values().any(|edges| edges.partition), "{id}");
+        for edges in witness.predicates.values_mut() {
+            edges.partition = false;
+        }
+    }
+    let failures = missing(CATALOGUE, &coverage, Some(OWNER));
+    assert_eq!(failures.len(), required.len(), "{failures:?}");
+    for (id, failure) in required.iter().zip(failures) {
+        assert!(failure.contains(&format!(" {id} ")), "{failure}");
+        assert!(failure.ends_with("missing proved shadow partition from the deciding predicate"), "{failure}");
+    }
 }

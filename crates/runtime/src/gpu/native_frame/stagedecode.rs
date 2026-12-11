@@ -2658,10 +2658,9 @@ impl<C: Census> NativeStages<C> {
                 if res.kind == ResKind::Global {
                     let table_bytes = table_backings.bytes_with(i, watch).map_err(failed)?;
                     let (base, extent) = bindings.global_range(guest, res, user, addr, table_bytes).map_err(refused)?;
-                    if watch.enabled() {
-                        let _ = super::ranges::require_bytes_with(extent, res.kind, watch);
+                    if watch.enabled() && extent.is_none() {
+                        super::ranges::observe_guest_range(Some(base), None, watch);
                     }
-                    if watch.enabled() { super::ranges::observe_guest_range(Some(base), extent, watch); }
                     specs.push(ResSpec::Global);
                     resources.push(Resolved::Global(base, extent));
                     return Ok(());
@@ -2767,16 +2766,7 @@ impl<C: Census> NativeStages<C> {
                         // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
                         // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
                         super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
-                        if watch.enabled() {
-                            if res.scalar {
-                                let _ = super::guest::scalar_vsharp_range_with(&v, watch);
-                            } else if !super::fmtbuf::swizzled(&v) {
-                                let extent = super::ranges::vector_access_with(res, watch);
-                                let size = super::ranges::linear_bytes_with(&v, || extent, watch);
-                                let _ = super::ranges::require_bytes_with(size, res.kind, watch);
-                                super::ranges::observe_guest_range(Some(v.base), size, watch);
-                            }
-                        }
+                        // The consuming draw checks the span when it binds the buffer.
                         specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                         resources.push(Resolved::Buffer(v));
                     }
@@ -3342,6 +3332,60 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifrange_stage_decode_marks_only_decisions_it_uses() {
+        use super::super::{
+            compute::At,
+            guest::GuestReader,
+            issue::{allwhy::what_if::{Scope, wifrange::{Capture, witnesses}}, arena::RangeSet},
+        };
+        use rdna::analysis::{Prov, Resource};
+
+        let stages = lane(&Arc::new(registered()));
+        let memory = witnesses::Memory::new();
+        let stale = RangeSet::default();
+        let strict = GuestReader::<false, _> {
+            arena: &memory, stale: &stale, unrun: None, blanket: false,
+            log: None, sub: None, lax: None, watch: (),
+        };
+        let check = |kind, scalar, words: &[u32], proven_extent| {
+            let resource = Resource {
+                kind, scalar, read: true, written: false,
+                dwords: words.iter().copied().map(Prov::Const).collect(),
+                formatted: false, atomic: false, table: None, extent: None,
+                proven_extent, proven_index: 0, proven_voffset: 0, proven_soffset: 0,
+            };
+            let planned = Planned {
+                plan: Arc::new(Plan { resources: vec![resource], ..Default::default() }),
+                formats: 0, compared: 0, fmt: Err("unused_format_plan"),
+                images: Vec::new(), table_images: Vec::new(), table_layouts: Arc::from([]),
+            };
+            let mut scope = Scope::default();
+            let capture = Capture::new(At { queue: 0, submit: 0, packet: 0, seq: 0 }, &mut scope, 0);
+            let observed = GuestReader::<true, _> {
+                arena: &memory, stale: &stale, unrun: None, blanket: false,
+                log: None, sub: None, lax: None, watch: &capture,
+            };
+            let mut evidence = Evidence::default();
+            let (specs, resources, gpu) = stages.resolve(&observed, &planned, &[], 0, &mut (),
+                &mut Vec::new(), Some(("vertex", &mut evidence))).unwrap();
+            let (strict_specs, strict_resources, strict_gpu) =
+                stages.resolve(&strict, &planned, &[], 0, &mut (), &mut Vec::new(), None).unwrap();
+            assert_eq!(resources.len(), 1);
+            assert_eq!((specs, resources), (strict_specs, strict_resources));
+            assert!(gpu.is_empty() && strict_gpu.is_empty());
+            witnesses::assert_no_stage_span_branches(&scope);
+        };
+        for scalar in [false, true] {
+            check(ResKind::Buffer, scalar, &[0x8000, 0, 32, 3 << 28], None);
+            check(ResKind::Buffer, scalar, &[0xffff_fffc, 0xffff, 32, 3 << 28], None);
+            check(ResKind::Buffer, scalar, &[0x8000, 0, 32, 1 << 28], None);
+        }
+        for extent in [None, Some(32)] {
+            check(ResKind::Global, false, &[0x8000, 0], extent);
+        }
+    }
 
     /// The plain decode makes the stage without the LOD feedback, which is the stored fixed layout's: a spec with `lod_stats` set is translated
     /// by the decode without it, so the old core's `LodStats` binding (`draw.rs` names it unsupported) is never reached from the native path;

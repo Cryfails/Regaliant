@@ -406,7 +406,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let mut backings = super::super::ranges::TableBackings::new(plan);
         let tables = plan.resources.iter().enumerate().filter(|(_, res)| res.kind == ResKind::ImageTable).map(|(i, _)| {
             watch.resource(i);
-            let source = super::prove_table_source::<OBSERVE, ()>(&guest, plan, i, &recorded, &user, code_base);
+            let source = super::table_source(&guest, plan, i, &recorded, &user, code_base, &mut ());
             if let Ok(source) = &source {
                 source.include_backing_with(&mut backings, plan, i, watch);
             }

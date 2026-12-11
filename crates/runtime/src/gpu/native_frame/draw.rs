@@ -2074,7 +2074,12 @@ impl StageIo {
             Some(Resolved::Buffer(v)) => (
                 v.base,
                 swz_size.unwrap_or_else(|| {
-                    super::ranges::linear_bytes_with(v, || self.reach.get(res).copied().flatten(), watch)
+                    if watch.enabled() && self.null_reads.contains(&res) {
+                        // The replay substitute below supplies the length.
+                        None
+                    } else {
+                        super::ranges::linear_bytes_with(v, || self.reach.get(res).copied().flatten(), watch)
+                    }
                 }),
                 v.stride,
                 v.index_limit(),

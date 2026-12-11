@@ -234,6 +234,23 @@ fn storage_windows(watch: impl Watch) {
     }
 }
 
+fn missing_table_source(watch: impl Watch) {
+    let table = resource(ResKind::ImageTable,
+        (0..4).map(|i| Prov::Mem(Ptr::Pc(WORDS), i * 4)).collect(), true, None);
+    let plan = Plan {
+        resources: vec![table, buffer(TARGET, 256)],
+        table_backings: vec![(0, 1, 0)],
+        table_siblings: vec![(1, BackingReach::Empty)],
+        ..Default::default()
+    };
+    let memory = Memory::new();
+    let stale = RangeSet::default();
+    let guest = reader::<true, _>(&memory, &stale, watch);
+    let bindings = RecordedBindings::new(&plan);
+    let source = crate::gpu::native_frame::compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ());
+    assert_eq!(source.err().unwrap().verdict, crate::gpu::native_frame::issue::seam::hole::ARENA_GAP);
+}
+
 pub(super) fn run(watch: impl Watch) {
     guest_spans(watch);
     watch.under_proof("shader_plan_and_command_path_are_available", || {
@@ -241,6 +258,52 @@ pub(super) fn run(watch: impl Watch) {
         bindings_and_backings(watch);
     });
     storage_windows(watch);
+    missing_table_source(watch);
+}
+
+#[test]
+fn wifrange_storage_end_partitions_only_windows_passing_earlier_guards() {
+    let at = At { queue: 3, submit: 5, packet: 0x10c, seq: 10 };
+    for (len, align, cap, classes) in [
+        (Some(0), 1, 16, 0), (Some(17), 16, 16, 0), (None, 16, 0, 0),
+        (Some(0), 16, 16, 1), (Some(1), 16, 15, 1), (None, 16, 15, 1),
+        (Some(1), 16, 16, 2), (Some(16), 16, 16, 2), (None, 16, 16, 2),
+        (Some(u64::MAX), 16, u64::MAX, 2), (None, 1 << 33, u64::MAX, 2),
+    ] {
+        let mut scope = Scope::default();
+        let capture = Capture::new(at, &mut scope, 0);
+        ranges::observe_unplaced_storage(len, align, cap, &capture);
+        let end = scope.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StorageEnd));
+        match classes {
+            0 => assert!(end.is_none()),
+            1 => assert_eq!(end.unwrap().outcome, Outcome::Finite { encodings: 1, pass_bits: 1 }),
+            _ => assert!(matches!(end.unwrap().outcome, Outcome::Relation { .. })),
+        }
+        let mut seen_pass = false;
+        let mut seen_fail = false;
+        let offsets = (0..=32).chain((u64::MAX - 32)..=u64::MAX)
+            .chain([u64::MAX - u64::from(u32::MAX), u64::MAX - align + 1]);
+        let lengths = len.map_or_else(|| (0..=32).chain([cap, u64::MAX]).collect(), |n| vec![n]);
+        for offset in offsets {
+            let bias = offset % align;
+            for &len in &lengths {
+                let sum = u128::from(bias) + u128::from(len);
+                let admitted = bias <= u64::from(u32::MAX) && sum > 0 && sum <= u128::from(cap);
+                let mut actual = Scope::default();
+                let result = ranges::storage_window_with(offset, len, align, cap, &Capture::new(at, &mut actual, 0));
+                assert_eq!(result, ranges::storage_window(offset, len, align, cap));
+                let branch = actual.checks[&at].iter().find(|check| check.rule == Rule::Range(R::StorageEnd));
+                assert_eq!(branch.is_some(), admitted, "offset={offset}, len={len}, align={align}, cap={cap}");
+                if let Some(branch) = branch {
+                    let pass = sum <= u128::from(u64::MAX - (offset - bias));
+                    assert_eq!(branch.outcome, Outcome::Exact(pass));
+                    seen_pass |= pass;
+                    seen_fail |= !pass;
+                }
+            }
+        }
+        assert_eq!((seen_pass, seen_fail), (classes != 0, classes == 2));
+    }
 }
 
 #[test]
@@ -278,12 +341,16 @@ fn wifrange_global_pointer_branches_follow_ordered_guest_memory() {
         assert_eq!(actual, unchanged);
         assert_eq!(actual, if output { Ok((TARGET + 1, Some(1))) } else { Err(refusal::DESC_GPU_GLOBAL_POINTER) });
         let checks = &scope.checks[&at];
-        let pointer = checks.iter().filter(|check| check.rule == Rule::Range(R::GlobalPointer)).collect::<Vec<_>>();
+        let pointer = checks.iter().filter(|check| check.rule == Rule::Range(R::GlobalPointer)
+            && matches!(check.predicate, Some(PredicateVisit::Branch { .. }))).collect::<Vec<_>>();
         assert_eq!(pointer.len(), 1);
         assert_eq!(pointer[0].predicate, Some(PredicateVisit::Branch {
             id: "resolved_guest_pointer", edge: PredicateEdge::of(output),
         }));
         assert_eq!(pointer[0].outcome, Outcome::Exact(output));
+        let shadow = checks.iter().find(|check| check.rule == Rule::Range(R::GlobalPointer)
+            && matches!(check.predicate, Some(PredicateVisit::Partition { id: "resolved_guest_pointer", .. })));
+        assert_eq!(shadow.map(|check| check.outcome), (!output).then_some(Outcome::Finite { encodings: 3, pass_bits: 1 }));
         let bias = checks.iter().find(|check| check.rule == Rule::Range(R::GlobalBias)).unwrap();
         if !output {
             assert_eq!(bias.outcome, Outcome::UnsignedWindow { lo: 0, hi: GUEST_END - 2, max: GUEST_END - 1 });

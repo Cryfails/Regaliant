@@ -1960,13 +1960,9 @@ fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool
     }
     if linear {
         if res.scalar {
-            if watch.enabled() {
-                let _ = super::ranges::checked_scalar_span(v, watch);
-            }
             return Ok(Some(super::ranges::scalar_span(v).len));
         }
-        let extent = super::ranges::vector_access_with(res, watch);
-        return Ok(super::ranges::linear_bytes_with(v, || extent, watch));
+        return Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch));
     }
     if !addressed {
         return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
@@ -2375,6 +2371,13 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
     user: &[u32], code_base: u64, counts: &mut S,
 ) -> Result<TableSource<S::Proof>, Why> {
     let result = prove_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
+    if guest.watch.enabled() && result.as_ref().is_err_and(|why| matches!(why.verdict,
+        refusal::IMAGE_TABLE_EXTENT | refusal::IMAGE_TABLE_GRID | refusal::DESC_GPU_WRITTEN_TABLE_STORE
+        | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ | refusal::DESC_NOT_PROVEN | hole::ARENA_GAP))
+        && plan.table_backings.iter().any(|row| row.0 == index)
+    {
+        super::ranges::observe_missing_backing(guest.watch);
+    }
     if S::ENABLED {
         counts.note(result.as_ref().map(|source| &source.proof).map_err(|why| why.verdict));
     }

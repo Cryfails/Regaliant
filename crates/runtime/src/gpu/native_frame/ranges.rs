@@ -52,6 +52,25 @@ fn partition(watch: impl Watch, rule: R, id: &'static str, outcome: RangeOutcome
     });
 }
 
+fn finite_partition<const N: usize>(
+    watch: impl Watch, rule: R, id: &'static str, outcomes: [bool; N], proof: &'static str,
+) {
+    let pass_bits = outcomes.into_iter().enumerate().fold(0, |bits, (i, pass)| bits | (u64::from(pass) << i));
+    partition(watch, rule, id, RangeOutcome::Finite { encodings: N as u8, pass_bits }, proof);
+}
+
+fn relation_partition(
+    watch: impl Watch, rule: R, id: &'static str, edges_agree: bool,
+    domain: &'static str, passes_if: &'static str, proof: &'static str,
+) {
+    let outcome = if edges_agree {
+        RangeOutcome::Relation { domain, passes_if }
+    } else {
+        RangeOutcome::Unresolved("shadow_partition_disagrees_with_native_predicate")
+    };
+    partition(watch, rule, id, outcome, proof);
+}
+
 /// A covering partition of a monotone predicate over a closed unsigned
 /// domain. Evaluate the endpoints of every nonempty class in the predicate.
 fn prefix(max: u64, last: Option<u64>, passes: impl Fn(u64) -> bool) -> RangeOutcome {
@@ -98,12 +117,19 @@ fn guest_length(base: u64, len: u64, watch: impl Watch) -> bool {
 pub(super) fn observe_guest_range(base: Option<u64>, len: Option<u64>, watch: impl Watch) {
     if !watch.enabled() { return; }
     match (base, len) {
-        (Some(base), Some(len)) => { let _ = guest_range_with(base, len, watch); }
-        (Some(base), None) if guest_address(base, watch) => {
+        (Some(base), Some(len)) => {
+            // This survey observes the outcome without applying the range.
+            let fits = guest_base_fits(base);
+            watch.exact(R::GuestAddress, fits, Some(base));
+            if fits {
+                watch.exact(R::GuestLength, guest_length_fits(base, len), Some(len));
+            }
+        }
+        (Some(base), None) if guest_base_fits(base) => {
             let lengths = prefix(u64::MAX, Some(GUEST_END - base), |len| guest_length_fits(base, len));
             partition(watch, R::GuestLength, GUEST_LENGTH, lengths, "fixed_valid_base_reduces_length_to_a_single_unsigned_cut");
         }
-        (Some(_), None) => {}
+        (Some(base), None) => watch.exact(R::GuestAddress, false, Some(base)),
         (None, len) => {
             let bases = prefix(u64::MAX, Some(GUEST_END - 1), guest_base_fits);
             partition(watch, R::GuestAddress, GUEST_ADDRESS, bases, "all_u64_bases_below_2^48_or_at_or_above_it");
@@ -190,6 +216,47 @@ pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
 
 const TARGET_LINEAR: &str = "declared_linear_range";
 const TARGET_NONEMPTY: &str = "nonempty_declared_range";
+const TARGET_WORDS: &str = "vsharp_word_count";
+const TARGET_DECODED: &str = "current_descriptor_words_proved";
+const TARGET_PREFIX: &str = "remaining_span_can_intersect";
+const TARGET_MEMBERSHIP: &str = "span_contains_address";
+const TARGET_REMAINING: &str = "declared_bytes_remaining";
+
+fn vsharp_word_count(len: usize) -> bool { len == 4 }
+
+fn decoded_target<T, E>(binding: &Result<T, E>) -> bool { binding.is_ok() }
+
+fn before_end(base: u64, end: u64) -> bool { base < end }
+
+fn declared_remaining(range: GuestRange, base: u64) -> Option<u64> {
+    range.len.checked_sub(base.checked_sub(range.base)?)
+}
+
+fn observe_target_search(watch: impl Watch) {
+    // The sorted index visits only candidates starting at or below the
+    // query. Its prefix end includes the current candidate's own end.
+    watch.under_proof("nonempty_checked_candidate_starts_at_or_below_query", || {
+        relation_partition(watch, R::TargetPrefix, TARGET_PREFIX,
+            before_end(0, 1) && !before_end(1, 1),
+            "candidate.base <= query < 2^48; candidate.end <= prefix_end <= 2^48",
+            "query < prefix_end",
+            "no_remaining_candidate_can_intersect_at_or_above_the_maximum_end_of_the_search_prefix");
+    });
+    watch.under_proof("candidate_is_in_search_prefix_and_query_is_below_prefix_end", || {
+        relation_partition(watch, R::TargetMembership, TARGET_MEMBERSHIP,
+            before_end(0, 1) && !before_end(1, 1),
+            "candidate.base <= query < prefix_end; candidate.base < candidate.end <= prefix_end",
+            "query < candidate.end",
+            "the_index_proves_the_lower_bound_and_a_nonempty_span_excludes_its_end");
+    });
+    watch.under_proof("checked_candidate_contains_query_and_selection_succeeds", || {
+        // Once selection succeeds, the query is inside the chosen view.
+        let range = GuestRange { base: 0, len: 1 };
+        finite_partition(watch, R::TargetRemaining, TARGET_REMAINING,
+            [declared_remaining(range, 0).is_some()],
+            "selection_proves_base_le_query_lt_end_so_both_subtractions_are_defined");
+    });
+}
 
 fn linear_field_outcome(word1: Option<u32>, word3: Option<u32>) -> RangeOutcome {
     // Only SWIZZLE_ENABLE and ADD_TID_ENABLE reach the linear test.
@@ -321,12 +388,12 @@ pub(super) struct RecordedBuffer {
 
 impl RecordedBuffer {
     pub(super) fn remaining(self, base: u64) -> Option<u64> {
-        self.range.len.checked_sub(base.checked_sub(self.range.base)?)
+        declared_remaining(self.range, base)
     }
 
     fn remaining_with(self, base: u64, watch: impl Watch) -> Option<u64> {
         let remaining = self.remaining(base);
-        exact(watch, R::TargetRemaining, "declared_bytes_remaining", remaining.is_some(), Some(base));
+        exact(watch, R::TargetRemaining, TARGET_REMAINING, remaining.is_some(), Some(base));
         remaining
     }
 }
@@ -392,26 +459,42 @@ impl<'a> RecordedBindings<'a> {
             if !route(watch, R::TargetKind, "buffer_or_table_declaration", compatible) {
                 continue;
             }
-            let words = <&[Prov; 4]>::try_from(res.dwords.as_slice());
-            route(watch, R::TargetWords, "vsharp_word_count", words.is_ok());
-            let Ok(words) = words else { continue };
+            let count = res.dwords.len();
+            if !route(watch, R::TargetWords, TARGET_WORDS, vsharp_word_count(count)) {
+                continue;
+            }
+            let words = <&[Prov; 4]>::try_from(res.dwords.as_slice()).expect("four descriptor words");
             let scalar = res.scalar || res.kind == ResKind::ImageTable;
             let binding = guest.binding_vsharp_with(words, user, code_base, |known| {
                 if watch.enabled() {
+                    // The command plan fixes the form even when the writer
+                    // has not supplied its data. The decode consumes the
+                    // ordered read result: complete or still unavailable.
+                    finite_partition(watch, R::TargetWords, TARGET_WORDS, [vsharp_word_count(count)],
+                        "the_shader_plan_fixes_the_number_of_words_independently_of_their_contents");
+                    finite_partition(watch, R::TargetDecoded, TARGET_DECODED,
+                        [decoded_target(&Ok::<(), ()>(())), decoded_target(&Err::<(), ()>(()))],
+                        "each_completion_of_the_ordered_reads_either_resolves_all_four_words_or_leaves_at_least_one_unproved");
                     if scalar {
                         observe_scalar_span(known, watch);
                     }
                     observe_target_descriptor(known, scalar, watch);
+                    observe_target_search(watch);
                 }
             });
-            exact(watch, R::TargetDecoded, "current_descriptor_words_proved", binding.is_ok(), None);
+            exact(watch, R::TargetDecoded, TARGET_DECODED, decoded_target(&binding), None);
             let Ok(v) = binding else { continue };
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if scalar {
-                if watch.enabled() && super::fmtbuf::v_sharp_fields(&v).is_ok() {
-                    route(watch, R::TargetLinear, TARGET_LINEAR, !super::fmtbuf::swizzled(&v));
+                // The scalar range decoder owns this guard. Mark its
+                // branch here only if it decides whether to call it.
+                if watch.enabled() && super::fmtbuf::v_sharp_fields(&v).is_ok()
+                    && !route(watch, R::TargetLinear, TARGET_LINEAR, !super::fmtbuf::swizzled(&v))
+                {
+                    None
+                } else {
+                    super::guest::scalar_vsharp_range_with(&v, watch).ok()
                 }
-                super::guest::scalar_vsharp_range_with(&v, watch).ok()
             } else if {
                 route(watch, R::TargetLinear, TARGET_LINEAR, !super::fmtbuf::swizzled(&v))
                     && super::fmtbuf::v_sharp_fields(&v).is_ok()
@@ -443,16 +526,16 @@ impl<'a> RecordedBindings<'a> {
         let mut target: Option<RecordedBuffer> = None;
         let watch = guest.watch;
         for &(view, prefix_end) in targets[..through].iter().rev() {
-            if !route(watch, R::TargetPrefix, "remaining_span_can_intersect", base < prefix_end) {
+            if !route(watch, R::TargetPrefix, TARGET_PREFIX, before_end(base, prefix_end)) {
                 break;
             }
             let words = self.plan.resources[view.slot].dwords.as_slice();
-            let intersects = base < view.range.base + view.range.len;
+            let intersects = before_end(base, view.range.base + view.range.len);
             let independent = || !prov.iter().any(|half| match half {
                 Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
                 _ => false,
             });
-            if !route(watch, R::TargetMembership, "span_contains_address", intersects)
+            if !route(watch, R::TargetMembership, TARGET_MEMBERSHIP, intersects)
                 || !route(watch, R::TargetIndependent, "not_the_pointer_source", independent()) {
                 continue;
             }
@@ -481,45 +564,46 @@ impl<'a> RecordedBindings<'a> {
         }
         let before = guest.lax.map(|l| l.borrow().len());
         let pointer = self.pointer(guest, &res.dwords, user, code_base);
-        // The evaluator knows the resolution result even when the writer's
-        // payload is missing: a device chain is the native deferred branch.
-        // Only downstream value checks need the missing pointer's domain.
         let (addr, bias) = match pointer {
             Ok((Addr::Known(addr), bias)) => {
                 if watch.enabled() {
+                    let resolved = GlobalResolution::Known.passes();
                     let outcome = if before == guest.lax.map(|log| log.borrow().len()) {
-                        RangeOutcome::Exact(true)
+                        RangeOutcome::Exact(resolved)
                     } else {
-                        RangeOutcome::Tainted { pass: true }
+                        observe_missing_global(bias, res, table_bytes.is_some(), watch);
+                        RangeOutcome::Tainted { pass: resolved }
                     };
-                    branch(watch, R::GlobalPointer, GLOBAL_POINTER, true, outcome, Some(addr));
+                    branch(watch, R::GlobalPointer, GLOBAL_POINTER, resolved, outcome, Some(addr));
                 }
                 (addr, bias)
             }
             Ok((Addr::Gpu(chain), bias)) => {
-                exact(watch, R::GlobalPointer, GLOBAL_POINTER, false, Some(chain.base));
+                exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Device.passes(), Some(chain.base));
                 if watch.enabled() {
-                    // Only after a writer's unknown pointer resolves to a
-                    // guest address does bias apply. Partition the decoded
-                    // address domain, leaving actual resolution deferred.
-                    watch.under_proof("device_pointer_resolves_to_guest_address", || {
-                        let bases = prefix(GUEST_END - 1, Some(GUEST_END - 1 - u64::from(bias)),
-                            |addr| biased_address(addr, bias).is_some());
-                        partition(watch, R::GlobalBias, GLOBAL_BIAS, bases,
-                            "fixed_bias_moves_every_resolved_address_monotonically_toward_the_48_bit_limit");
-                    });
+                    observe_missing_global(bias, res, table_bytes.is_some(), watch);
                 }
                 return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base));
             }
             Err(why) => {
-                exact(watch, R::GlobalPointer, GLOBAL_POINTER, false, why.addr);
+                exact(watch, R::GlobalPointer, GLOBAL_POINTER, GlobalResolution::Unavailable.passes(), why.addr);
+                if watch.enabled() && matches!(why.verdict, super::compute::refusal::DESC_GPU_WRITTEN_LOAD
+                    | super::compute::refusal::UNRUN_WRITER_READ | super::compute::refusal::DESC_NOT_PROVEN
+                    | super::issue::seam::hole::ARENA_GAP)
+                {
+                    let bias = match res.dwords.as_slice() {
+                        [Prov::PtrLo(lo, bias), Prov::PtrHi(hi, other)] if lo == hi && bias == other => *bias,
+                        _ => 0, // GuestReader::pair_addr uses zero bias for its other forms.
+                    };
+                    observe_missing_global(bias, res, table_bytes.is_some(), watch);
+                }
                 return Err(why);
             }
         };
         let base = biased_address(addr, bias);
         exact(watch, R::GlobalBias, GLOBAL_BIAS, base.is_some(), Some(addr));
         let base = base.ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
-        let align = route(watch, R::GlobalAligned, "scalar_or_table", res.scalar || table_bytes.is_some());
+        let align = route(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, align_global(res.scalar, table_bytes.is_some()));
         let base = if align { base & !3 } else { base };
         route(watch, R::GlobalTable, "folded_table_span", table_bytes.is_some());
         if let Some(bytes) = table_bytes {
@@ -532,8 +616,7 @@ impl<'a> RecordedBindings<'a> {
         } else {
             None
         };
-        let fits = proof.zip(declared).is_none_or(|(reach, len)| reach <= len);
-        if !exact(watch, R::GlobalExtent, "proved_reach_fits_declaration", fits, proof) {
+        if !exact(watch, R::GlobalExtent, GLOBAL_EXTENT, global_extent_fits(proof, declared), proof) {
             return Err(Why::at("buffer_access_outside_binding", base));
         }
         Ok((base, proof.or(declared)))
@@ -542,9 +625,125 @@ impl<'a> RecordedBindings<'a> {
 
 pub(in crate::gpu::native_frame) const GLOBAL_POINTER: &str = "resolved_guest_pointer";
 const GLOBAL_BIAS: &str = "biased_guest_address_fits";
+const GLOBAL_ALIGNMENT: &str = "scalar_or_table";
+const GLOBAL_EXTENT: &str = "proved_reach_fits_declaration";
 
 fn biased_address(addr: u64, bias: u32) -> Option<u64> {
     addr.checked_add(u64::from(bias)).filter(|&base| guest_base_fits(base))
+}
+
+fn align_global(scalar: bool, table: bool) -> bool { scalar || table }
+
+fn global_extent_fits(reach: Option<u64>, declared: Option<u64>) -> bool {
+    reach.zip(declared).is_none_or(|(reach, len)| reach <= len)
+}
+
+#[derive(Clone, Copy)]
+enum GlobalResolution { Known, Device, Unavailable }
+
+impl GlobalResolution {
+    fn passes(self) -> bool { matches!(self, Self::Known) }
+}
+
+fn observe_missing_global(bias: u32, res: &Resource, table: bool, watch: impl Watch) {
+    // These are the result classes of the ordered reader, independent of
+    // the bit patterns in unresolved pointer words. The actual fail edge
+    // above still returns its original refusal.
+    finite_partition(watch, R::GlobalPointer, GLOBAL_POINTER,
+        [GlobalResolution::Known, GlobalResolution::Device, GlobalResolution::Unavailable].map(GlobalResolution::passes),
+        "ordered_guest_resolution_returns_a_known_address_or_it_returns_a_deferred_chain_or_a_refusal");
+    watch.under_proof("device_pointer_resolves_to_guest_address", || {
+        let bases = prefix(GUEST_END - 1, Some(GUEST_END - 1 - u64::from(bias)),
+            |addr| biased_address(addr, bias).is_some());
+        partition(watch, R::GlobalBias, GLOBAL_BIAS, bases,
+            "fixed_bias_moves_every_resolved_address_monotonically_toward_the_48_bit_limit");
+        finite_partition(watch, R::GlobalAligned, GLOBAL_ALIGNMENT, [align_global(res.scalar, table)],
+            "the_fixed_scalar_and_table_selectors_choose_alignment_independently_of_the_missing_address_after_bias_fits");
+        if !table {
+            observe_target_search(watch);
+            watch.under_proof("pointer_is_unsubstituted_and_target_lookup_has_completed", || {
+                let reach = super::compute::global_extent(res);
+                if let Some(at) = reach.filter(|&at| at > 1) {
+                    relation_partition(watch, R::GlobalExtent, GLOBAL_EXTENT,
+                        global_extent_fits(reach, None) && global_extent_fits(reach, Some(at))
+                            && !global_extent_fits(reach, Some(at - 1)),
+                        "no independent declaration or a positive remaining length in a checked guest declaration",
+                        "declaration absent or remaining length >= the fixed shader reach",
+                        "selection_proves_a_positive_remaining_length_and_fixed_finite_reach_cuts_that_domain_once");
+                } else {
+                    finite_partition(watch, R::GlobalExtent, GLOBAL_EXTENT, [global_extent_fits(reach, Some(1))],
+                        "no_finite_reach_or_reach_at_most_one_byte_fits_every_positive_remaining_length_or_absent_declaration");
+                }
+            });
+        }
+    });
+}
+
+const BACKING_EMPTY: &str = "empty_table";
+const BACKING_WIDTH: &str = "bounded_fold_width";
+const BACKING_ORIGIN: &str = "origin_does_not_underflow";
+const BACKING_MEMBERSHIP: &str = "origin_in_view";
+const BACKING_TABLE_FITS: &str = "table_end_fits";
+const BACKING_REACH_FITS: &str = "sibling_reach_fits";
+
+fn empty_backing(entries: u64) -> bool { entries == 0 }
+
+fn backing_end(entries: u64, bias: u32) -> u64 {
+    entries.saturating_mul(32).saturating_add(u64::from(bias))
+}
+
+fn bounded_backing(end: u64) -> Option<u32> { u32::try_from(end).ok() }
+
+fn backing_origin(base: u64, bias: u64) -> Option<u64> { base.checked_sub(bias) }
+
+fn reach_fits(bytes: u64, declared: Option<u64>) -> bool { declared.is_none_or(|len| bytes <= len) }
+
+/// The table source was missing. Evaluate the downstream range domains
+/// conditional on the real source and declaration guards succeeding.
+pub(super) fn observe_missing_backing(watch: impl Watch) {
+    if !watch.enabled() { return; }
+    finite_partition(watch, R::BackingEmpty, BACKING_EMPTY, [0, 1].map(empty_backing),
+        "the_fold_distinguishes_only_zero_entries_from_positive_entries");
+    watch.under_proof("nonempty_table_contributes_to_sibling_backing", || {
+        let max_entries = u64::from(u32::MAX) / 32;
+        relation_partition(watch, R::BackingByteWidth, BACKING_WIDTH,
+            bounded_backing(backing_end(max_entries, 31)).is_some()
+                && bounded_backing(backing_end(max_entries, 32)).is_none()
+                && bounded_backing(backing_end(u64::MAX, 0)).is_none(),
+            "positive entry count and u32 bias accepted by the source route, including the unbounded fold input",
+            "entries <= (u32::MAX - bias) / 32",
+            "scaled_entry_count_is_monotone_and_any_saturated_end_exceeds_u32_width");
+    });
+    watch.under_proof("table_source_supplies_an_independent_declaration", || {
+        relation_partition(watch, R::BackingOrigin, BACKING_ORIGIN,
+            backing_origin(32, 32).is_some() && backing_origin(31, 32).is_none(),
+            "table base and bias admitted by the source",
+            "base >= bias",
+            "checked_sub_is_defined_exactly_when_the_subtrahend_does_not_exceed_the_base");
+        watch.under_proof("table_origin_subtraction_succeeds_and_declaration_is_checked", || {
+            let first = GuestRange { base: 1, len: 1 };
+            let agrees = [0, 1, 2, 3].map(|origin| declared_remaining(first, origin).is_some())
+                == [false, true, true, false];
+            for (rule, id) in [(R::TargetRemaining, TARGET_REMAINING), (R::BackingMembership, BACKING_MEMBERSHIP)] {
+                relation_partition(watch, rule, id, agrees,
+                    "nonnegative origin with a checked declaration",
+                    "declaration.base <= origin <= declaration.end",
+                    "the_lower_subtraction_excludes_earlier_origins_and_the_upper_subtraction_excludes_only_origins_past_the_end");
+            }
+        });
+    });
+    for (rule, id, premise) in [
+        (R::BackingTableFits, BACKING_TABLE_FITS, "backing_exists_and_declarations_do_not_conflict"),
+        (R::BackingReachFits, BACKING_REACH_FITS, "backing_exists_declarations_do_not_conflict_table_fits_and_sibling_reach_is_finite"),
+    ] {
+        watch.under_proof(premise, || {
+            relation_partition(watch, rule, id,
+                reach_fits(u64::MAX, None) && reach_fits(1, Some(1)) && !reach_fits(2, Some(1)),
+                "folded extent and optional checked declaration length after preceding fold guards",
+                "no declaration or extent <= declaration length",
+                "without_a_declaration_the_check_is_uniform_and_with_one_the_unsigned_comparison_has_one_cut");
+        });
+    }
 }
 
 /// Fold table spans together with the independent reach of sibling instructions.
@@ -578,18 +777,23 @@ impl TableBackings {
     }
 
     pub(super) fn include_with(&mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch) {
-        if route(watch, R::BackingEmpty, "empty_table", entries == 0) {
+        if route(watch, R::BackingEmpty, BACKING_EMPTY, empty_backing(entries)) {
             return;
         }
         let view = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-        let end = entries.saturating_mul(32).saturating_add(u64::from(bias));
+        let end = backing_end(entries, bias);
         view.table_end = view.table_end.max(end);
-        let bytes = u32::try_from(end).ok();
-        route(watch, R::BackingByteWidth, "bounded_fold_width", bytes.is_some());
+        let bytes = bounded_backing(end);
         view.reach = match (view.reach, bytes) {
-            (BackingReach::Unknown, _) | (_, None) => BackingReach::Unknown,
-            (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
-            (_, Some(end)) => BackingReach::End(end),
+            (BackingReach::Unknown, _) => BackingReach::Unknown,
+            (reach, bytes) => {
+                route(watch, R::BackingByteWidth, BACKING_WIDTH, bytes.is_some());
+                match (reach, bytes) {
+                    (_, None) => BackingReach::Unknown,
+                    (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
+                    (_, Some(end)) => BackingReach::End(end),
+                }
+            }
         };
         route(watch, R::BackingReach, "bounded_siblings", !matches!(view.reach, BackingReach::Unknown));
     }
@@ -599,11 +803,11 @@ impl TableBackings {
     }
 
     pub(super) fn declare_with(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer, watch: impl Watch) {
-        let origin = base.checked_sub(table_bias);
-        route(watch, R::BackingOrigin, "origin_does_not_underflow", origin.is_some());
+        let origin = backing_origin(base, table_bias);
+        route(watch, R::BackingOrigin, BACKING_ORIGIN, origin.is_some());
         let Some(origin) = origin else { return };
         let remaining = view.remaining_with(origin, watch);
-        route(watch, R::BackingMembership, "origin_in_view", remaining.is_some());
+        route(watch, R::BackingMembership, BACKING_MEMBERSHIP, remaining.is_some());
         if let Some(remaining) = remaining {
             let backing = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
             let same = backing.declared.is_none_or(|prior| prior == (view, remaining));
@@ -626,15 +830,15 @@ impl TableBackings {
         if !exact(watch, R::BackingConflict, "no_conflicting_declaration", !view.conflicting, Some(resource as u64)) {
             return Err("buffer_binding_ambiguous");
         }
-        let fits = |bytes| view.declared.is_none_or(|(_, len)| bytes <= len);
-        if !exact(watch, R::BackingTableFits, "table_end_fits", fits(view.table_end), Some(view.table_end)) {
+        let fits = |bytes| reach_fits(bytes, view.declared.map(|(_, len)| len));
+        if !exact(watch, R::BackingTableFits, BACKING_TABLE_FITS, fits(view.table_end), Some(view.table_end)) {
             return Err("buffer_access_outside_binding");
         }
         let bytes = match view.reach {
             BackingReach::Empty => Some(0),
             BackingReach::End(bytes) => {
                 let bytes = u64::from(bytes);
-                if !exact(watch, R::BackingReachFits, "sibling_reach_fits", fits(bytes), Some(bytes)) {
+                if !exact(watch, R::BackingReachFits, BACKING_REACH_FITS, fits(bytes), Some(bytes)) {
                     return Err("buffer_access_outside_binding");
                 }
                 Some(bytes)
@@ -685,6 +889,45 @@ fn storage_positive(range: u64) -> bool { range != 0 }
 fn storage_limit(range: u64, max: u64) -> bool { range <= max }
 fn storage_end(offset: u64, len: u64) -> bool { offset.checked_add(len).is_some() }
 
+/// Rebase the end check by the aligned part of the offset. If q is the
+/// aligned offset, b the bias and s = b + len, offset + len is q + s.
+/// Every q (0, align, ..., last_aligned) admits the same interval of s:
+/// fixed len leaves b in 0..=min(align-1, u32::MAX, max-len), with s=0
+/// removed. With unknown len, b=0 realizes every s in 1..=max.
+fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOutcome> {
+    let (last_aligned, largest_bias) = storage_prefix(u64::MAX, align);
+    let smallest_sum = len.unwrap_or(0).max(1);
+    let largest_sum = match len {
+        Some(len) => len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?),
+        None => max,
+    };
+    if smallest_sum > largest_sum {
+        return None;
+    }
+    let passes = |aligned, sum| match len {
+        Some(len) => storage_end(aligned + (sum - len), len),
+        None => storage_end(aligned, sum),
+    };
+    // For each q, the surviving sums are contiguous. Intersect the sum
+    // threshold with that interval and test both endpoints of each class.
+    let cuts = [0, last_aligned].map(|aligned| {
+        prefix(largest_sum - smallest_sum, (u64::MAX - aligned).checked_sub(smallest_sum),
+            |delta| passes(aligned, smallest_sum + delta))
+    });
+    Some(if cuts.iter().any(|cut| matches!(cut, RangeOutcome::Unresolved(_))) {
+        RangeOutcome::Unresolved("storage_end_partition_disagrees_with_native_predicate")
+    } else if passes(last_aligned, largest_sum) {
+        RangeOutcome::Finite { encodings: 1, pass_bits: 1 }
+    } else {
+        // q=0 passes for every surviving sum. The final block contains a
+        // failing class if its largest sum exceeds MAX - last_aligned.
+        RangeOutcome::Relation {
+            domain: "q any aligned offset; s in max(1,len)..=len+min(align-1,u32::MAX,max-len) for fixed len<=max, or 1..=max for unknown len",
+            passes_if: "s <= u64::MAX - q, with q = offset - bias and s = bias + len",
+        }
+    })
+}
+
 /// No placed buffer was available. Work in the numeric predicate's input
 /// domain only, conditional on placement. The offered alignment is a power
 /// of two (VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment), so its
@@ -731,16 +974,12 @@ pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, w
             });
         }
     });
-    watch.under_proof("prefix_fits_shader_width_and_descriptor_range_is_positive_and_within_limit", || {
-        let ends = match len {
-            Some(len) => prefix(u64::MAX, Some(u64::MAX - len), |offset| storage_end(offset, len)),
-            None => sum_partition(u64::MAX, "offset and len in u64", storage_end),
-        };
-        // Intersect the full unsigned sum partition with the earlier
-        // storage guards. Offset and its bias stay coupled throughout.
-        partition(watch, R::StorageEnd, STORAGE_END, ends,
-            "for_each_offset_checked_add_is_defined_through_max_minus_offset_with_prior_storage_guards");
-    });
+    if let Some(ends) = guarded_storage_end(len, align, max) {
+        watch.under_proof("prefix_sum_exists_and_prefix_fits_shader_width_and_range_is_positive_and_within_limit", || {
+            partition(watch, R::StorageEnd, STORAGE_END, ends,
+                "each_aligned_block_admits_the_same_contiguous_guarded_sums_and_end_is_checked_add_of_aligned_offset_and_sum");
+        });
+    }
 }
 
 fn sum_partition(bound: u64, domain: &'static str, fits: impl Fn(u64, u64) -> bool) -> RangeOutcome {

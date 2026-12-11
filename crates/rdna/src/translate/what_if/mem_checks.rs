@@ -3,11 +3,12 @@
 //! producer of a module value; they never create a placeholder SPIR-V id.
 
 use super::{Projection, Site, Verdict, Visit};
+use crate::seal::{Evaluation, Off};
 use crate::{
     Enc, Inst,
     analysis::Plan,
     format,
-    translate::{self as tr, ImageDim, NumClass, ResSpec, Spec, Stage, mem, preflight},
+    translate::{self as tr, ImageDim, NumClass, ResSpec, Spec, Stage, mem, mem::decisions, preflight},
 };
 
 const PS: &str = "AMD RDNA2 ISA §3.12; gfx103 SPI_PS_INPUT_ADDR; AMD LLPC BuiltInSampleId; Vulkan Shader Interfaces, SampleId and SampleMask";
@@ -33,8 +34,6 @@ macro_rules! sites {
         $(pub(in crate::translate) const $key: &Site = &Site {
             id: $id, refusal: $reason, source: $source, stand_in: $mode,
         };)*
-        #[cfg(test)]
-        const SITES: &[&Site] = &[$($key,)*];
     };
 }
 
@@ -99,13 +98,10 @@ sites! {
     DS_FORM, "site.3e0aceb8e04a.1", "ds_lds_form_unsupported", "V", DS;
 }
 
-/// A decided visit comes from a native predicate's typed result. A residual
-/// records why the predicate could not run. Keep the proof opaque across the
-/// replay bridge.
+/// Operand survey and estimates for the replay report.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryVisit {
     visit: Visit,
-    mark: Option<Decision>,
     pub selector: bool,
 }
 
@@ -114,9 +110,6 @@ impl MemoryVisit {
         self.visit
     }
 
-    pub fn native_check_id(self) -> Option<&'static str> {
-        self.mark.map(|mark| mark.site.id)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,170 +125,360 @@ impl<T> Checked<T> {
     }
 }
 
-// Release lowering reads only value. Witness collection is compiled into
-// RDNA's unit tests only. Each rule defines the condition that mints its mark.
-macro_rules! predicate {
-    ($fn:ident, $site:ident, ($($arg:ident : $ty:ty),*) $pass:expr) => {
-        #[inline]
-        pub(in crate::translate) fn $fn($($arg: $ty),*) -> Checked<bool> {
-            let pass = $pass;
-            #[cfg(test)]
-            tests::witness($site, pass);
-            Checked { value: pass, site: $site, pass }
-        }
-    };
-}
-
-macro_rules! presence {
-    ($fn:ident, $site:ident) => {
-        #[inline]
-        pub(in crate::translate) fn $fn<T>(value: Option<T>) -> Checked<Option<T>> {
-            let pass = value.is_some();
-            #[cfg(test)]
-            tests::witness($site, pass);
-            Checked {
-                value,
-                site: $site,
-                pass,
-            }
-        }
-    };
-}
-
-macro_rules! selection {
-    ($fn:ident, $site:ident, $ty:ty, ($($arg:ident : $argty:ty),*) $select:expr; $fail:pat) => {
-        #[inline]
-        pub(in crate::translate) fn $fn($($arg: $argty),*) -> Checked<$ty> {
-            let value = $select;
-            let pass = !matches!(value, $fail);
-            #[cfg(test)]
-            tests::witness($site, pass);
-            Checked { value, site: $site, pass }
-        }
-    };
-}
-
-predicate!(coverage, COVERAGE, (per_sample: bool) !per_sample);
+// Reports describe operands and projected domains without issuing evidence.
 #[inline]
-pub(in crate::translate) fn workgroup<A, B>(
-    batch: Option<A>,
-    builtin: Option<B>,
-) -> Checked<Option<Result<A, B>>> {
-    let value = batch.map(Ok).or_else(|| builtin.map(Err));
-    let pass = value.is_some();
-    #[cfg(test)]
-    tests::witness(WORKGROUP, pass);
-    Checked {
-        value,
-        site: WORKGROUP,
-        pass,
-    }
-}
-predicate!(subgroup_waves, TG_SUBGROUP, (subgroup: bool) !subgroup);
-predicate!(wave_count, TG_WAVES, (waves: u64) waves <= 32);
-presence!(smem_address, SMEM_ADDRESS);
-presence!(smem_resource, SMEM_RESOURCE);
-#[inline]
-pub(in crate::translate) fn interp_layout<T>(geometry: Option<T>) -> Checked<Option<T>> {
-    let pass = geometry.is_none();
-    #[cfg(test)]
-    tests::witness(INTERP_LAYOUT, pass);
-    Checked {
-        value: geometry,
-        site: INTERP_LAYOUT,
-        pass,
-    }
+fn coverage(per_sample: bool) -> Checked<bool> {
+    let value = decisions::decide_coverage(&mut Evaluation::<Off>::off(), per_sample);
+    Checked { site: COVERAGE, pass: value, value }
 }
 
 #[inline]
-pub(in crate::translate) fn interp_load<T, G>(variable: Result<T, G>) -> Checked<Result<T, G>> {
-    let pass = variable.is_ok();
-    #[cfg(test)]
-    tests::witness(INTERP_LOAD, pass);
-    Checked {
-        value: variable,
-        site: INTERP_LOAD,
-        pass,
-    }
+fn subgroup_waves(subgroup: bool) -> Checked<bool> {
+    let value = decisions::decide_subgroup_waves(&mut Evaluation::<Off>::off(), subgroup);
+    Checked { site: TG_SUBGROUP, pass: value, value }
 }
-presence!(barycentric, BARYCENTRIC);
-selection!(float_load, FLOAT_LOAD, u32, (bits: u32) bits; 0..=9 | 12..=15 | 17..=31 | 33..=u32::MAX);
-selection!(float_store, FLOAT_STORE, u32, (bits: u32) bits; 0..=15 | 17..=31 | 33..=u32::MAX);
-presence!(rt_store, RT_STORE);
-presence!(rt_load, RT_LOAD);
-presence!(swz_kind, SWZ_KIND);
-presence!(swz_range, SWZ_RANGE);
-predicate!(buffer_flags, BUFFER_FLAGS, (ins: &Inst) !preflight::buffer_lds_tfe(ins));
-predicate!(attr_var, ATTR_VAR, (declared: bool, raw: bool) declared || raw);
-presence!(attr_plan, ATTR_PLAN);
-presence!(raw_plan, RAW_PLAN);
-presence!(raw_load_fn, RAW_LOAD_FN);
-presence!(texel_plan, TEXEL_PLAN);
-selection!(texel_class, TEXEL_CLASS, NumClass, (class: NumClass) class; NumClass::Any);
-predicate!(texel_write, TEXEL_WRITE, (storage: bool) storage);
-presence!(global_resource, GLOBAL_RESOURCE);
-predicate!(buffer_load_d16, BUFFER_LOAD_D16, (suffix: &str) !suffix.starts_with("d16"));
-predicate!(buffer_store_d16, BUFFER_STORE_D16, (suffix: &str) !suffix.starts_with("d16"));
-predicate!(buffer_atomic, BUFFER_ATOMIC, (op: &str)
-    !(op.ends_with("_x2") || op.starts_with('f') || matches!(op, "csub" | "inc" | "dec")));
-presence!(image_resource, IMAGE_RESOURCE);
-predicate!(image_packed, IMAGE_PACKED, (name: &str, a16: bool, d16: bool)
-    !preflight::image_packed_unsupported(name, a16, d16));
-predicate!(image_write, IMAGE_WRITE, (storage: bool) storage);
-predicate!(image_mip, IMAGE_MIP, (mips: bool) mips);
-presence!(table_index, TABLE_INDEX);
-presence!(table_entry, TABLE_ENTRY);
-presence!(table_pair, TABLE_PAIR);
-presence!(ring_values, RING_VALUES);
-presence!(ring_function, RING_FUNCTION);
-presence!(ring_push, RING_PUSH);
-presence!(sampler, SAMPLER);
-predicate!(query_stage, QUERY_STAGE, (stage: Stage) mem::sample_lod_stage(stage));
-predicate!(cube_grad, CUBE_GRAD, (derivatives: bool) !derivatives);
-predicate!(min_lod, MIN_LOD, (clamp: bool, lod: bool) !mem::sample_ignores_clamp(clamp, lod));
-predicate!(position, POSITION, (target: u32, layout: bool) target < 16 && layout);
-presence!(gds_binding, GDS_BINDING);
-predicate!(gds_barrier, GDS_BARRIER, (name: &str) !name.starts_with("ds_gws_"));
-predicate!(gds_ordered, GDS_ORDERED, (name: &str) name != "ds_ordered_count");
-predicate!(ds_offset, DS_OFFSET, (offset1: u32) offset1 == 0);
-predicate!(ds_forward, DS_FORWARD, (name: &str) name != "ds_permute_b32");
-presence!(ds_lds, DS_LDS);
 
 #[inline]
-pub(in crate::translate) fn image_atomic_view<T>(
-    element: Option<T>,
-    storage: bool,
-    mips: bool,
-    class: NumClass,
-) -> Checked<Option<T>> {
-    let value =
-        element.filter(|_| storage && !mips && matches!(class, NumClass::Uint | NumClass::Sint));
-    let pass = value.is_some();
-    #[cfg(test)]
-    tests::witness(IMAGE_ATOMIC_VIEW, pass);
-    Checked {
-        value,
-        site: IMAGE_ATOMIC_VIEW,
-        pass,
-    }
+fn wave_count(waves: u64) -> Checked<bool> {
+    let value = decisions::decide_wave_count(&mut Evaluation::<Off>::off(), waves);
+    Checked { site: TG_WAVES, pass: value, value }
 }
 
-predicate!(image_atomic_form, IMAGE_ATOMIC_FORM, (op: &str)
-    matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor"));
+#[inline]
+fn buffer_flags(ins: &Inst) -> Checked<bool> {
+    let value = decisions::decide_buffer_flags(&mut Evaluation::<Off>::off(), ins);
+    Checked { site: BUFFER_FLAGS, pass: value, value }
+}
 
+#[inline]
+fn attr_var(declared: bool, raw: bool) -> Checked<bool> {
+    let value = decisions::decide_attr_var(&mut Evaluation::<Off>::off(), declared, raw);
+    Checked { site: ATTR_VAR, pass: value, value }
+}
+
+#[inline]
+fn texel_write(storage: bool) -> Checked<bool> {
+    let value = decisions::decide_texel_write(&mut Evaluation::<Off>::off(), storage);
+    Checked { site: TEXEL_WRITE, pass: value, value }
+}
+
+#[inline]
+fn buffer_load_d16(suffix: &str) -> Checked<bool> {
+    let value = decisions::decide_buffer_load_d16(&mut Evaluation::<Off>::off(), suffix);
+    Checked { site: BUFFER_LOAD_D16, pass: value, value }
+}
+
+#[inline]
+fn buffer_store_d16(suffix: &str) -> Checked<bool> {
+    let value = decisions::decide_buffer_store_d16(&mut Evaluation::<Off>::off(), suffix);
+    Checked { site: BUFFER_STORE_D16, pass: value, value }
+}
+
+#[inline]
+fn buffer_atomic(op: &str) -> Checked<bool> {
+    let value = decisions::decide_buffer_atomic(&mut Evaluation::<Off>::off(), op);
+    Checked { site: BUFFER_ATOMIC, pass: value, value }
+}
+
+#[inline]
+fn image_packed(name: &str, a16: bool, d16: bool) -> Checked<bool> {
+    let value = decisions::decide_image_packed(&mut Evaluation::<Off>::off(), name, a16, d16);
+    Checked { site: IMAGE_PACKED, pass: value, value }
+}
+
+#[inline]
+fn image_write(storage: bool) -> Checked<bool> {
+    let value = decisions::decide_image_write(&mut Evaluation::<Off>::off(), storage);
+    Checked { site: IMAGE_WRITE, pass: value, value }
+}
+
+#[inline]
+fn image_mip(mips: bool) -> Checked<bool> {
+    let value = decisions::decide_image_mip(&mut Evaluation::<Off>::off(), mips);
+    Checked { site: IMAGE_MIP, pass: value, value }
+}
+
+#[inline]
+fn query_stage(stage: Stage) -> Checked<bool> {
+    let value = decisions::decide_query_stage(&mut Evaluation::<Off>::off(), stage);
+    Checked { site: QUERY_STAGE, pass: value, value }
+}
+
+#[inline]
+fn cube_grad(derivatives: bool) -> Checked<bool> {
+    let value = decisions::decide_cube_grad(&mut Evaluation::<Off>::off(), derivatives);
+    Checked { site: CUBE_GRAD, pass: value, value }
+}
+
+#[inline]
+fn min_lod(clamp: bool, lod: bool) -> Checked<bool> {
+    let value = decisions::decide_min_lod(&mut Evaluation::<Off>::off(), clamp, lod);
+    Checked { site: MIN_LOD, pass: value, value }
+}
+
+#[inline]
+fn position(target: u32, layout: bool) -> Checked<bool> {
+    let value = decisions::decide_position(&mut Evaluation::<Off>::off(), target, layout);
+    Checked { site: POSITION, pass: value, value }
+}
+
+#[inline]
+fn gds_barrier(name: &str) -> Checked<bool> {
+    let value = decisions::decide_gds_barrier(&mut Evaluation::<Off>::off(), name);
+    Checked { site: GDS_BARRIER, pass: value, value }
+}
+
+#[inline]
+fn gds_ordered(name: &str) -> Checked<bool> {
+    let value = decisions::decide_gds_ordered(&mut Evaluation::<Off>::off(), name);
+    Checked { site: GDS_ORDERED, pass: value, value }
+}
+
+#[inline]
+fn ds_offset(offset1: u32) -> Checked<bool> {
+    let value = decisions::decide_ds_offset(&mut Evaluation::<Off>::off(), offset1);
+    Checked { site: DS_OFFSET, pass: value, value }
+}
+
+#[inline]
+fn ds_forward(name: &str) -> Checked<bool> {
+    let value = decisions::decide_ds_forward(&mut Evaluation::<Off>::off(), name);
+    Checked { site: DS_FORWARD, pass: value, value }
+}
+
+#[inline]
+fn image_atomic_form(op: &str) -> Checked<bool> {
+    let value = decisions::decide_image_atomic_form(&mut Evaluation::<Off>::off(), op);
+    Checked { site: IMAGE_ATOMIC_FORM, pass: value, value }
+}
+
+#[inline]
+fn smem_address<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_smem_address(&mut Evaluation::<Off>::off(), value);
+    Checked { site: SMEM_ADDRESS, pass: value.is_some(), value }
+}
+
+#[inline]
+fn smem_resource<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = value;
+    Checked { site: SMEM_RESOURCE, pass: value.is_some(), value }
+}
+
+#[inline]
+fn barycentric<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_barycentric(&mut Evaluation::<Off>::off(), value);
+    Checked { site: BARYCENTRIC, pass: value.is_some(), value }
+}
+
+#[inline]
+fn rt_store<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_rt_store(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RT_STORE, pass: value.is_some(), value }
+}
+
+#[inline]
+fn rt_load<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_rt_load(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RT_LOAD, pass: value.is_some(), value }
+}
+
+#[inline]
+fn swz_kind<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_swz_kind(&mut Evaluation::<Off>::off(), value);
+    Checked { site: SWZ_KIND, pass: value.is_some(), value }
+}
+
+#[inline]
+fn swz_range<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_swz_range(&mut Evaluation::<Off>::off(), value);
+    Checked { site: SWZ_RANGE, pass: value.is_some(), value }
+}
+
+#[inline]
+fn attr_plan<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_attr_plan(&mut Evaluation::<Off>::off(), value);
+    Checked { site: ATTR_PLAN, pass: value.is_some(), value }
+}
+
+#[inline]
+fn raw_plan<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_raw_plan(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RAW_PLAN, pass: value.is_some(), value }
+}
+
+#[inline]
+fn raw_load_fn<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_raw_load_fn(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RAW_LOAD_FN, pass: value.is_some(), value }
+}
+
+#[inline]
+fn texel_plan<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_texel_plan(&mut Evaluation::<Off>::off(), value);
+    Checked { site: TEXEL_PLAN, pass: value.is_some(), value }
+}
+
+#[inline]
+fn global_resource<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = value;
+    Checked { site: GLOBAL_RESOURCE, pass: value.is_some(), value }
+}
+
+#[inline]
+fn image_resource<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = value;
+    Checked { site: IMAGE_RESOURCE, pass: value.is_some(), value }
+}
+
+#[inline]
+fn table_index<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_table_index(&mut Evaluation::<Off>::off(), value);
+    Checked { site: TABLE_INDEX, pass: value.is_some(), value }
+}
+
+#[inline]
+fn table_entry<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_table_entry(&mut Evaluation::<Off>::off(), value);
+    Checked { site: TABLE_ENTRY, pass: value.is_some(), value }
+}
+
+#[inline]
+fn table_pair<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_table_pair(&mut Evaluation::<Off>::off(), value);
+    Checked { site: TABLE_PAIR, pass: value.is_some(), value }
+}
+
+#[inline]
+fn ring_values<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_ring_values(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RING_VALUES, pass: value.is_some(), value }
+}
+
+#[inline]
+fn ring_function<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_ring_function(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RING_FUNCTION, pass: value.is_some(), value }
+}
+
+#[inline]
+fn ring_push<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_ring_push(&mut Evaluation::<Off>::off(), value);
+    Checked { site: RING_PUSH, pass: value.is_some(), value }
+}
+
+#[inline]
+fn sampler<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_sampler(&mut Evaluation::<Off>::off(), value);
+    Checked { site: SAMPLER, pass: value.is_some(), value }
+}
+
+#[inline]
+fn gds_binding<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_gds_binding(&mut Evaluation::<Off>::off(), value);
+    Checked { site: GDS_BINDING, pass: value.is_some(), value }
+}
+
+#[inline]
+fn ds_lds<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_ds_lds(&mut Evaluation::<Off>::off(), value);
+    Checked { site: DS_LDS, pass: value.is_some(), value }
+}
+
+#[inline]
+fn gds_atomic<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_gds_atomic(&mut Evaluation::<Off>::off(), value);
+    Checked { site: GDS_ATOMIC, pass: value.is_some(), value }
+}
+
+#[inline]
+fn ds_atomic<T>(value: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_ds_atomic(&mut Evaluation::<Off>::off(), value);
+    Checked { site: DS_ATOMIC, pass: value.is_some(), value }
+}
+
+#[inline]
+fn workgroup<A, B>(batch: Option<A>, builtin: Option<B>) -> Checked<Option<Result<A, B>>> {
+    let value = decisions::decide_workgroup(&mut Evaluation::<Off>::off(), batch, builtin);
+    Checked { site: WORKGROUP, pass: value.is_some(), value }
+}
+
+#[inline]
+fn interp_layout<T>(geometry: Option<T>) -> Checked<Option<T>> {
+    let value = decisions::decide_interp_layout(&mut Evaluation::<Off>::off(), geometry);
+    Checked { site: INTERP_LAYOUT, pass: value.is_none(), value }
+}
+
+#[inline]
+fn interp_load<T, G>(variable: Result<T, G>) -> Checked<Result<T, G>> {
+    let value = decisions::decide_interp_load(&mut Evaluation::<Off>::off(), variable);
+    Checked { site: INTERP_LOAD, pass: value.is_ok(), value }
+}
+
+#[inline]
+fn image_atomic_view<T>(element: Option<T>, storage: bool, mips: bool, class: NumClass) -> Checked<Option<T>> {
+    let value = decisions::decide_image_atomic_view(&mut Evaluation::<Off>::off(), element, storage, mips, class);
+    Checked { site: IMAGE_ATOMIC_VIEW, pass: value.is_some(), value }
+}
+
+#[inline]
+fn float_load(bits: u32) -> Checked<u32> {
+    let value = decisions::decide_float_load(&mut Evaluation::<Off>::off(), bits);
+    Checked { site: FLOAT_LOAD, pass: matches!(value, 10 | 11 | 16 | 32), value }
+}
+
+#[inline]
+fn float_store(bits: u32) -> Checked<u32> {
+    let value = decisions::decide_float_store(&mut Evaluation::<Off>::off(), bits);
+    Checked { site: FLOAT_STORE, pass: matches!(value, 16 | 32), value }
+}
+
+#[inline]
+fn texel_class(class: NumClass) -> Checked<NumClass> {
+    let value = decisions::decide_texel_class(&mut Evaluation::<Off>::off(), class);
+    Checked { site: TEXEL_CLASS, pass: !matches!(value, NumClass::Any), value }
+}
+
+#[inline]
+fn smem_form(name: &str) -> Checked<ScalarForm> {
+    let value = decisions::decide_smem_form(&mut Evaluation::<Off>::off(), name);
+    Checked { site: SMEM_FORM, pass: !matches!(value, ScalarForm::Unsupported), value }
+}
+
+#[inline]
+fn buffer_form(name: &str) -> Checked<MemForm<'_>> {
+    let value = decisions::decide_buffer_form(&mut Evaluation::<Off>::off(), name);
+    Checked { site: BUFFER_FORM, pass: !matches!(value, MemForm::Unsupported), value }
+}
+
+#[inline]
+fn buffer_load(kind: &str) -> Checked<LoadForm> {
+    let value = decisions::decide_buffer_load(&mut Evaluation::<Off>::off(), kind);
+    Checked { site: BUFFER_LOAD, pass: !matches!(value, LoadForm::Unsupported), value }
+}
+
+#[inline]
+fn buffer_store(kind: &str) -> Checked<StoreForm> {
+    let value = decisions::decide_buffer_store(&mut Evaluation::<Off>::off(), kind);
+    Checked { site: BUFFER_STORE, pass: !matches!(value, StoreForm::Unsupported), value }
+}
+
+#[inline]
+fn image_form(name: &str) -> Checked<ImageForm<'_>> {
+    let value = decisions::decide_image_form(&mut Evaluation::<Off>::off(), name);
+    Checked { site: IMAGE_FORM, pass: !matches!(value, ImageForm::Unsupported), value }
+}
+
+#[inline]
+fn ds_form(name: &str) -> Checked<DsForm> {
+    let value = decisions::decide_ds_form(&mut Evaluation::<Off>::off(), name);
+    Checked { site: DS_FORM, pass: !matches!(value, DsForm::Unsupported), value }
+}
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum ScalarForm {
     CacheOrProbe,
     TimerOrWave,
     Unsupported,
 }
-
-selection!(smem_form, SMEM_FORM, ScalarForm, (name: &str) match name {
-    "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard"
-    | "s_dcache_discard_x2" | "s_atc_probe" | "s_atc_probe_buffer" => ScalarForm::CacheOrProbe,
-    "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => ScalarForm::TimerOrWave,
-    _ => ScalarForm::Unsupported,
-}; ScalarForm::Unsupported);
 
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum MemForm<'a> {
@@ -307,22 +490,6 @@ pub(in crate::translate) enum MemForm<'a> {
     Unsupported,
 }
 
-selection!(buffer_form, BUFFER_FORM, MemForm<'_>, (name: &str) {
-    if let Some(suffix) = name.strip_prefix("buffer_load_format_") {
-        MemForm::FormatLoad(suffix)
-    } else if let Some(suffix) = name.strip_prefix("buffer_store_format_") {
-        MemForm::FormatStore(suffix)
-    } else if let Some(suffix) = name.strip_prefix("buffer_load_") {
-        MemForm::Load(suffix)
-    } else if let Some(suffix) = name.strip_prefix("buffer_store_") {
-        MemForm::Store(suffix)
-    } else if let Some(suffix) = name.strip_prefix("buffer_atomic_") {
-        MemForm::Atomic(suffix)
-    } else {
-        MemForm::Unsupported
-    }
-}; MemForm::Unsupported);
-
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum LoadForm {
     Narrow,
@@ -331,32 +498,12 @@ pub(in crate::translate) enum LoadForm {
     Unsupported,
 }
 
-selection!(buffer_load, BUFFER_LOAD, LoadForm, (kind: &str) match kind {
-    "ubyte" | "sbyte" | "ushort" | "sshort" => LoadForm::Narrow,
-    "dword" => LoadForm::Dwords(1),
-    "dwordx2" => LoadForm::Dwords(2),
-    "dwordx3" => LoadForm::Dwords(3),
-    "dwordx4" => LoadForm::Dwords(4),
-    "ubyte_d16" | "ubyte_d16_hi" | "sbyte_d16" | "sbyte_d16_hi"
-    | "short_d16" | "short_d16_hi" => LoadForm::Half,
-    _ => LoadForm::Unsupported,
-}; LoadForm::Unsupported);
-
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum StoreForm {
     Dwords(u32),
     Narrow,
     Unsupported,
 }
-
-selection!(buffer_store, BUFFER_STORE, StoreForm, (kind: &str) match kind {
-    "dword" => StoreForm::Dwords(1),
-    "dwordx2" => StoreForm::Dwords(2),
-    "dwordx3" => StoreForm::Dwords(3),
-    "dwordx4" => StoreForm::Dwords(4),
-    "byte" | "short" | "byte_d16_hi" | "short_d16_hi" => StoreForm::Narrow,
-    _ => StoreForm::Unsupported,
-}; StoreForm::Unsupported);
 
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum ImageForm<'a> {
@@ -367,15 +514,6 @@ pub(in crate::translate) enum ImageForm<'a> {
     Sample,
     Unsupported,
 }
-
-selection!(image_form, IMAGE_FORM, ImageForm<'_>, (name: &str) match name {
-    "image_load" | "image_load_mip" => ImageForm::Load,
-    "image_store" | "image_store_mip" => ImageForm::Store,
-    n if n.starts_with("image_atomic_") => ImageForm::Atomic(&n["image_atomic_".len()..]),
-    "image_get_resinfo" => ImageForm::Info,
-    n if n.starts_with("image_sample") || n.starts_with("image_gather4") || n == "image_get_lod" => ImageForm::Sample,
-    _ => ImageForm::Unsupported,
-}; ImageForm::Unsupported);
 
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum Atomic {
@@ -444,8 +582,6 @@ pub(in crate::translate) fn ds_opcode(name: &str) -> Option<Atomic> {
     })
 }
 
-presence!(gds_atomic, GDS_ATOMIC);
-presence!(ds_atomic, DS_ATOMIC);
 
 #[derive(Clone, Copy)]
 pub(in crate::translate) enum DsForm {
@@ -458,17 +594,6 @@ pub(in crate::translate) enum DsForm {
     Atomic,
     Unsupported,
 }
-
-selection!(ds_form, DS_FORM, DsForm, (name: &str) match name {
-    "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" | "ds_write_addtid_b32" => DsForm::Write,
-    "ds_write2_b32" | "ds_write2st64_b32" | "ds_write2_b64" | "ds_write2st64_b64" => DsForm::WritePair,
-    "ds_write_b8" | "ds_write_b16" | "ds_write_b8_d16_hi" | "ds_write_b16_d16_hi" => DsForm::WriteNarrow,
-    "ds_read_b32" | "ds_read_b64" | "ds_read_b96" | "ds_read_b128" | "ds_read_addtid_b32" => DsForm::Read,
-    "ds_read2_b32" | "ds_read2st64_b32" | "ds_read2_b64" | "ds_read2st64_b64" => DsForm::ReadPair,
-    "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => DsForm::ReadNarrow,
-    n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") => DsForm::Atomic,
-    _ => DsForm::Unsupported,
-}; DsForm::Unsupported);
 
 #[derive(Clone, Copy, Debug)]
 struct Decision {
@@ -495,7 +620,6 @@ impl Decision {
                 operand: pc.map(u64::from),
                 verdict,
             },
-            mark: Some(self),
             selector: self.site == INTERP_LAYOUT || self.site == INTERP_LOAD,
         }
     }
@@ -1070,7 +1194,6 @@ fn replay_wave_count(
         Err(reason) => {
             visit(MemoryVisit {
                 visit: Visit { site: TG_WAVES, operand: None, verdict: Verdict::Residual(reason) },
-                mark: None,
                 selector: false,
             });
             return;

@@ -2,6 +2,7 @@
 //! The strict and live entry points do not call these visitors.
 
 pub(super) mod mem_checks;
+pub use super::mem::diagnostics::{MemoryPoint, translate_memory_observed};
 pub use mem_checks::{
     ComputeMemoryInputs, LastGroupSubgroup, MemoryVisit, SubgroupBranch, compute_memory_lowering,
     memory_lowering, subgroup_wave_structure,

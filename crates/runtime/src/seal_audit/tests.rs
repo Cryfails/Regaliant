@@ -4,6 +4,8 @@ use rdna::seal::{Evaluation, Off, On};
 use rdna::seal_example::{TooLarge, candidate, checked_entry};
 use std::io::Write as _;
 
+mod memory;
+
 const EXAMPLE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/example.seal.tsv");
 const CHECKED: RowKey<'static> = RowKey {
     family: "example",
@@ -368,7 +370,14 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let memory = memory::collect();
+    let audit = verify(
+        rows,
+        &entries,
+        [&memory.batch],
+        AuditMode::Unit { expected: &memory.expected },
+        &Proofs { domains: &memory.domains, ..Proofs::default() },
+    ).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

@@ -1,5 +1,6 @@
 //! Guest allocation identity for Vulkan's depth and stencil aspects.
 use super::*;
+use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 
 #[path = "depth_restore.rs"]
 pub(in crate::gpu) mod depth_restore;
@@ -70,9 +71,15 @@ pub(super) fn raw_db_swizzle(mode: u32) -> Result<(), &'static str> {
 pub(super) fn raw_msaa_shape(samples: u32, levels: u32) -> Result<(), &'static str> {
     // AddrLib Gfx10Lib::ValidateNonSwModeParams rejects 2D msaa && mipmap.
     // Vulkan VkImageCreateInfo-samples-02257: "mipLevels must be equal to 1".
-    if levels != 1 { return Err("image_depth_restore_msaa_mip_count"); }
-    if !matches!(samples, 2 | 4 | 8) { return Err(name::IMAGE_MSAA_SAMPLES); }
-    Ok(())
+    raw_mips(levels).and_then(|()| raw_samples(samples))
+}
+
+fn raw_mips(levels: u32) -> Result<(), &'static str> {
+    if levels == 1 { Ok(()) } else { Err("image_depth_restore_msaa_mip_count") }
+}
+
+fn raw_samples(samples: u32) -> Result<(), &'static str> {
+    if matches!(samples, 2 | 4 | 8) { Ok(()) } else { Err(name::IMAGE_MSAA_SAMPLES) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +252,13 @@ impl PlaneLayout {
         self.raw_db_layout(which, true)
     }
 
+    pub(super) fn observe_raw_msaa(self, which: DsPlane, v: &mut w::Visits) {
+        let part = which as u8;
+        v.result(w::DEPTH_MIPS, part, &raw_mips(self.desc.levels), Some(u64::from(self.desc.levels)));
+        v.result(w::DEPTH_SAMPLES, part, &raw_samples(self.samples), Some(u64::from(self.samples)));
+        v.result(w::DEPTH_SWIZZLE, part, &raw_db_swizzle(self.desc.sw_mode), Some(u64::from(self.desc.sw_mode)));
+    }
+
     pub(super) fn raw_db_layout(self, which: DsPlane, msaa: bool) -> Result<NativeLayout, &'static str> {
         if msaa {
             raw_msaa_shape(self.samples, self.desc.levels)?;
@@ -414,8 +428,9 @@ impl DepthLayout {
         self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers))).map(|_| ())
     }
 
-    pub(super) fn observe_rebind(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence) {
-        for check in [self.check_stencil_rebind(next), self.check_depth_rebind(next)] {
+    pub(super) fn observe_rebind<D: ImageDiagnostics>(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence, diagnostics: &D) {
+        for (plane, check) in [(DsPlane::Stencil, self.check_stencil_rebind(next)), (DsPlane::Depth, self.check_depth_rebind(next))] {
+            diagnostics.what_if(|v| v.result(w::DEPTH_REBIND, plane as u8, &check, None));
             if let Err(name) = check {
                 evidence.failure(name);
             }
@@ -538,38 +553,54 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>, evidence: &mut super::super::issue::allwhy::Evidence) {
         let base = Tsharp::decode(words).base;
-        let Some((which, owner)) = self.texture_plane_owner(base) else { return; };
+        let visit = |part, outcome, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_PLANE, part, outcome, Some(base), reason));
+        let Some((which, owner)) = self.texture_plane_owner(base) else {
+            visit(0, Outcome::NotApplicable("texture_is_not_a_tracked_db_plane"), None);
+            return;
+        };
         let Some(e) = self.active.surfaces.get(&owner) else {
+            visit(1, Outcome::Exact(false), Some(which.layout_error()));
+            visit(5, Outcome::Unresolved("held_depth_image"), None);
             evidence.failure(which.layout_error());
             evidence.unevaluated("texture_plane_view:held_image");
             return;
         };
-        if plain_stencil_conflict(which, e, words) {
+        let conflict = plain_stencil_conflict(which, e, words);
+        visit(2, Outcome::Exact(!conflict), conflict.then_some(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
+        if conflict {
             evidence.failure(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
             evidence.detail(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE, format!("stencil={base:#x} owner={owner:#x}"));
         }
         let Some(s) = spec else {
+            visit(5, Outcome::Unresolved("valid_texture_descriptor"), None);
             evidence.unevaluated("texture_plane_view:valid_descriptor");
             return;
         };
         match which {
             DsPlane::Depth if self.facts(base).is_some_and(|f| reads_depth_plane(&f, s)) => {
-                if let Err(why) = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write)) {
+                let check = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write));
+                visit(3, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
+                if let Err(why) = check {
                     evidence.failure(why);
                 }
             }
             DsPlane::Stencil => match e.check_texture_plane(which, s, write) {
                 Err(why) => {
+                    visit(4, Outcome::Exact(false), Some(why));
+                    visit(5, Outcome::Unresolved("proved_stencil_plane_view"), None);
                     evidence.failure(why);
                     evidence.unevaluated("texture_stencil_read:proved_plane_view");
                 }
                 Ok(()) => {
-                    if let Err(why) = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers)) {
+                    visit(4, Outcome::Exact(true), None);
+                    let check = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers));
+                    visit(5, Outcome::Exact(check.is_ok()), check.as_ref().err().copied());
+                    if let Err(why) = check {
                         evidence.failure(why);
                     }
                 }
             },
-            _ => {}
+            _ => visit(3, Outcome::NotApplicable("texture_routes_as_colour_alias"), None),
         }
     }
 

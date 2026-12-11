@@ -69,12 +69,20 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
             let frame = D::collecting(&mut frame);
             let opcode = crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
             let evidence = frame.start(at, opcode);
+            let arena = OneRun { base: A, bytes: Vec::new(), save_holes: Vec::new() };
+            store.observe_refill_view(&arena, A, (0, 0), (0, 1), false, evidence);
             store.observe_image_writes(at.cmd(), false, evidence, None);
             assert!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED));
             assert!(evidence.contains(name::IMAGE_FORMAT_USAGE));
             frame.finish(at, opcode, Verdict::Skip(name::IMAGE_CUBE_UNSUPPORTED), Some(name::IMAGE_CUBE_UNSUPPORTED.into()), false, false);
         }
-        assert_eq!(D::finish(frame, &mut totals).is_some(), D::ENABLED);
+        let what_if = <D::WhatIf as crate::gpu::native_frame::issue::allwhy::what_if::Policy>::ENABLED;
+        if what_if {
+            store.finish_image_what_if(D::what_if(&mut frame));
+        }
+        let report = D::finish(frame, &mut totals);
+        assert_eq!(report.is_some(), D::ENABLED);
+        assert_eq!(report.as_deref().is_some_and(|r| r.contains("check=image.refill.route")), what_if);
         let views = store.active.surfaces[&A].views.len();
         store.active.surfaces.clear();
         (missed, hit, views)

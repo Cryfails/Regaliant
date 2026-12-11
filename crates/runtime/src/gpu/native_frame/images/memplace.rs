@@ -472,17 +472,20 @@ impl SharedPlacer {
 
     /// [`SharedPlacer::place_on`] and `vkBindImageMemory`. The memory handle is the block's or the dedicated allocation's.
     pub(crate) fn bind_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<vk::DeviceMemory, String> {
-        self.bind_on_with(c, image, |_| {})
+        self.bind_on_with(c, image, |_, _| {})
     }
 
-    pub(in crate::gpu::native_frame::images) fn bind_on_with(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, mut failure: impl FnMut(super::createinfo::CreateStage)) -> Result<vk::DeviceMemory, String> {
+    pub(in crate::gpu::native_frame::images) fn bind_on_with(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, mut observed: impl FnMut(super::createinfo::CreateStage, bool)) -> Result<vk::DeviceMemory, String> {
         use super::createinfo::CreateStage;
-        let placed = self.place_on(c, image).inspect_err(|_| failure(CreateStage::Memory))?;
+        let placed = self.place_on(c, image);
+        observed(CreateStage::Memory, placed.is_ok());
+        let placed = placed?;
         if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) } {
             self.release_on(c, image);
-            failure(CreateStage::Bind);
+            observed(CreateStage::Bind, false);
             return Err(format!("bind image memory: {e}"));
         }
+        observed(CreateStage::Bind, true);
         Ok(placed.memory)
     }
 

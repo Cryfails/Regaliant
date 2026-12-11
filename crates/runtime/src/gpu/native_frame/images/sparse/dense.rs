@@ -393,8 +393,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// (`changes`). Nothing is recorded for an image no event meets or whose layers did not change. A layer that cannot be read again is named
     /// as a hole of the image (the layer keeps what it held). Called by the feed with the events of one read of the change log.
     pub(in crate::gpu::native_frame::images) fn dense_apply(&mut self, io: &mut Io<'_>, events: &[MapEvent]) -> Result<Applied, &'static str> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let mut done = Applied::default();
         if events.is_empty() {
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 4, Outcome::NotApplicable("no_dense_map_events"), None, None));
             return Ok(done);
         }
         let generations = || (events[0].map_gen, events[events.len() - 1].map_gen);
@@ -415,6 +417,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let now = io.arena.non_resident_spans(d.range());
             let ch = changes(d, &now);
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 4,
+                Outcome::Selector { taken: !ch.is_empty(), route: "dense_layer_residency_changed" }, Some(*base), None));
             done.images += 1;
             let aspect = copy_aspect(e.format, e.aspect);
             let layout = match &e.layout {
@@ -437,6 +441,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                     Ok(())
                 });
+                self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 5, &check, Some(*base)));
                 if let Err(why) = check {
                     refused.push((*base, why));
                     continue;
@@ -458,7 +463,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
-            if let Err(why) = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps()) {
+            let range = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps());
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 6, &range, Some(*base)));
+            if let Err(why) = range {
                 refused.push((*base, why));
                 continue;
             }

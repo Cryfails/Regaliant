@@ -29,25 +29,47 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
     /// recorder of the fetch that follows the game's map change.
     pub(in crate::gpu::native_frame::images) fn apply_map_work(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
-        let Some(pending) = self.sparse.pending.clone() else { return Ok(()) };
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+        let Some(pending) = self.sparse.pending.clone() else {
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_WORK, 0, Outcome::NotApplicable("map_work_feed_unattached"), None, None));
+            return Ok(());
+        };
         if !pending.waiting() {
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_WORK, 0, Outcome::NotApplicable("no_pending_map_changes"), None, None));
             return Ok(());
         }
         let work = pending.take();
-        self.dense_apply(io, &work.events)?;
-        self.sparse_remap(io, &work.changes)
+        let dense = self.dense_apply(io, &work.events);
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.result(w::MAP_APPLY, 0, &dense, Some(work.events.len() as u64));
+            if dense.is_err() {
+                v.check(w::MAP_APPLY, 1, Outcome::Unresolved("dense_map_application"), Some(work.changes.len() as u64), None);
+            }
+        });
+        dense?;
+        let sparse = self.sparse_remap(io, &work.changes);
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 1, &sparse, Some(work.changes.len() as u64)));
+        sparse
     }
 
     /// The units of `changes` that became resident are read again from the arena and copied into their image; every change updates the image's record.
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         self.depth_bindings.depth_moves.finish(changes);
         for ch in changes {
             let generations = || (ch.generation, ch.generation);
-            let Some(base) = self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
-            let Some(rec) = self.sparse.records.get(&ch.id) else { continue };
+            let Some(base) = self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::NotApplicable("sparse_remap_image_retired"), Some(ch.generation), None));
+                continue;
+            };
+            let Some(rec) = self.sparse.records.get(&ch.id) else {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::Unresolved("sparse_residency_record"), Some(ch.generation), None));
+                continue;
+            };
             let e = &self.active.surfaces[&base];
             let color = e.aspect == vk::ImageAspectFlags::COLOR;
             if color && e.image != ch.image {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::NotApplicable("stale_colour_incarnation"), Some(ch.generation), None));
                 continue;
             }
             let mapped = mapped_layers(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
@@ -62,7 +84,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let aspect = copy_aspect(e.format, e.aspect);
             if DsPlane::of_aspect(aspect).is_some() && ch.depth_tracked {
-                if let Err(why) = self.remap_depth(io, base, ch) {
+                let restored = self.remap_depth(io, base, ch);
+                self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 3, &restored, Some(base)));
+                if let Err(why) = restored {
                     self.refuse_map_copy(io, base, why, generations);
                 }
                 continue;

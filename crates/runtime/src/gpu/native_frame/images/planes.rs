@@ -268,9 +268,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         for (base, which) in [(t.base, DsPlane::Depth), (t.stencil_base, DsPlane::Stencil)] {
-            if which == DsPlane::Stencil && !t.stencil { continue; }
-            if let Err(why) = self.preflight_import(t, proof, base, which) {
+            if which == DsPlane::Stencil && !t.stencil {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_IMPORT, which as u8, Outcome::NotApplicable("target_has_no_stencil"), Some(base), None));
+                continue;
+            }
+            let checked = self.preflight_import(t, proof, base, which);
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_IMPORT, which as u8, &checked, Some(base)));
+            if let Err(why) = checked {
                 evidence.failure(why);
                 evidence.detail(why, format!("{which:?} import base={base:#x}"));
                 evidence.unevaluated(format!("{which:?} import:source and transfer prerequisites"));

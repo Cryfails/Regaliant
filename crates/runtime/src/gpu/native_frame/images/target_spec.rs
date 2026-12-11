@@ -473,7 +473,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(layout) => {
                     if let Some(e) = held.filter(|e| e.made == Made::Depth) {
                         match e.depth_layout {
-                            Some(held) => held.observe_rebind(layout, evidence),
+                            Some(held) => held.observe_rebind(layout, evidence, &self.contents.ledger.diagnostics),
                             None => evidence.failure(name::TARGET_DEPTH_LAYOUT_CHANGED),
                         }
                         for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {

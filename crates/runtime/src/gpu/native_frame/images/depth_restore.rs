@@ -2,6 +2,7 @@
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::{device::set_sample_locations, work::{DeviceWork, Site}};
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Subresources};
@@ -268,12 +269,61 @@ fn validate_values(output: Output, offer: Offer, bytes: &[u8]) -> Result<(), &'s
     }
 }
 
+#[test]
+fn wifimg_missing_depth_values_match_native_sample_checks() {
+    let offer = Offer {
+        sample_rate: false, stencil_export: false, address: false,
+        signed_zero: false, denorm: false, depth_color_copy: false,
+    };
+    for word in 0..=u16::MAX {
+        assert_eq!(validate_values(Output::Depth16, offer, &word.to_le_bytes()).is_ok(), word == 0 || word == u16::MAX);
+    }
+    let mut d16 = [0u8; 32];
+    d16[28..30].copy_from_slice(&0x8e39u16.to_le_bytes());
+    assert_eq!(validate_values(Output::Depth16, offer, &d16), Err(PRECISION));
+    assert_eq!(validate_values(Output::Uint16, offer, &d16), Ok(()));
+    for signed_zero in [false, true] {
+        for denorm in [false, true] {
+            let offer = Offer { signed_zero, denorm, ..offer };
+            let words: [u32; 19] = [
+                0, 1, 0x0041_0b33, 0x007f_ffff, 0x0080_0000, 0x0080_0001, 0x3eff_ffff,
+                0x3f7f_ffff, 0x3f80_0000, 0x3f80_0001, 0x5555_5555, 0xaaaa_aaaa,
+                0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffff_ffff, 0x8000_0000, 0x8000_0001, 0xbf80_0000,
+            ];
+            for word in words {
+                let lo = if denorm { 1 } else { 0x0080_0000 };
+                let expected = word == 0 || (lo..=0x3f80_0000).contains(&word) || (signed_zero && word == 0x8000_0000);
+                assert_eq!(validate_values(Output::Depth32, offer, &word.to_le_bytes()).is_ok(), expected, "{word:#x}");
+            }
+            let mut d32 = [0u8; 32];
+            d32[28..32].copy_from_slice(&0x3f80_0001u32.to_le_bytes());
+            assert_eq!(validate_values(Output::Depth32, offer, &d32), Err(IMAGE_REFILL_DEPTH_RANGE));
+        }
+    }
+    for byte in 0..=u8::MAX {
+        for output in [Output::StencilBit, Output::StencilReference] {
+            assert!(validate_values(output, offer, &[byte]).is_ok());
+        }
+    }
+}
+
 pub(in crate::gpu::native_frame::images) fn check_sample_region(e: &Entry, plane: DsPlane, bytes: &[u8]) -> Result<(), &'static str> {
     let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
     cache.output(e, plane, Some(bytes)).map(|_| ())
 }
 
 impl Pipelines {
+    fn missing_values(&self, e: &Entry, plane: DsPlane) -> (Outcome, Option<&'static str>) {
+        let (domain, reason) = match self.offer.output(e.format, plane) {
+            Ok(Output::Depth16) if self.offer.exact_d16(self.uint_limits.sample_counts, e.samples).is_ok() => (w::Domain::Unorm16IntegerCopy, None),
+            Ok(Output::Depth16) => (w::Domain::Unorm16Endpoints, Some(PRECISION)),
+            Ok(Output::Depth32) => (w::Domain::FloatDepth { signed_zero: self.offer.signed_zero, denorm: self.offer.denorm }, Some(IMAGE_REFILL_DEPTH_RANGE)),
+            Ok(Output::StencilReference | Output::StencilBit) => (w::Domain::Stencil8, None),
+            _ => return (Outcome::Unresolved("depth_restore_format_or_plane"), Some(plane.layout_error())),
+        };
+        (Outcome::ImageDomain(domain), reason)
+    }
+
     fn output(&self, e: &Entry, plane: DsPlane, bytes: Option<&[u8]>) -> Result<Output, &'static str> {
         let output = self.offer.output(e.format, plane)?;
         let proof = bytes.map_or_else(|| match output {
@@ -346,7 +396,15 @@ fn rect(width: u32, height: u32) -> vk::Rect2D {
 }
 
 fn draws(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values: Option<&[u8]>) -> Result<Draws, &'static str> {
-    let output = cache.output(e, job.plane, values)?;
+    draws_with(e, base, job, cache, values, |_, _| {})
+}
+
+fn draws_with(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values: Option<&[u8]>,
+    visit: impl FnOnce(&Entry, &Result<Output, &'static str>),
+) -> Result<Draws, &'static str> {
+    let output = cache.output(e, job.plane, values);
+    visit(e, &output);
+    let output = output?;
     let all = (1 << e.samples) - 1;
     let mask = job.mask.unwrap_or(all);
     if mask == 0 || mask & !all != 0 { return Err(name::IMAGE_MSAA_SAMPLES) }
@@ -434,6 +492,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn finish_msaa_restore(&mut self, cpu: Result<(), &'static str>, clear: Result<(), &'static str>, region: impl FnOnce() -> ImageRegion) -> Result<(), &'static str> {
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.result(w::DEPTH_RESTORE_BATCH, 0, &cpu, None);
+            v.result(w::DEPTH_RESTORE_BATCH, 2, &clear, None);
+        });
         self.contents.ledger.diagnostics.record(|out| {
             if cpu.is_err() || clear.is_err() {
                 let region = region();
@@ -450,6 +512,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Make each aspect independently. Missing bytes in one aspect never
     /// overwrite the independently restored aspect or the grown image's prefix.
     pub(in crate::gpu::native_frame::images) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+        self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_ROUTE, 0,
+            Outcome::Selector { taken: e.samples == 1, route: "single_sample_htile" }, Some(u64::from(e.samples)), None));
         if e.samples == 1 {
             self.restore_single_sample_htile(io, p, e);
             return;
@@ -470,13 +534,45 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let pattern = selected_pattern(e, io.rec, self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern))?;
             Ok((cache, pattern))
         };
-        match guard() {
+        let setup = guard();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.result(w::DEPTH_RESTORE_SETUP, 0, &setup, Some(p.base));
+            // These field predicates don't consume a Vulkan pattern, a queue, or
+            // saved sample data. Still visit them if native stopped before layout.
+            for which in [DsPlane::Depth, DsPlane::Stencil] {
+                if e.aspect.contains(aspect(which)) {
+                    match p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which)) {
+                        Ok(plane) => plane.observe_raw_msaa(which, v),
+                        Err(why) => v.check(w::DEPTH_RESTORE_SOURCE, which as u8,
+                            Outcome::Unresolved("raw_depth_plane_layout"), Some(p.base), Some(why)),
+                    }
+                }
+            }
+            if setup.is_err() {
+                for part in 0..3 {
+                    v.check(w::DEPTH_RESTORE_BATCH, part, Outcome::Unresolved("depth_restore_setup"), Some(p.base), None);
+                }
+            }
+        });
+        match setup {
             Ok((cache, pattern)) => {
                 for which in [DsPlane::Depth, DsPlane::Stencil] {
-                    if !e.aspect.contains(aspect(which)) { continue }
+                    if !e.aspect.contains(aspect(which)) {
+                        self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_SOURCE, which as u8,
+                            Outcome::NotApplicable("depth_restore_aspect_absent"), None, None));
+                        continue
+                    }
                     let plane = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which));
                     let layout = plane.and_then(|plane| plane.raw_msaa_layout(which));
                     for layer in p.skip_layers..p.layers {
+                        let record_values = |diagnostics: &D, entry: &Entry, result: &Result<Output, &'static str>, known| diagnostics.what_if(|v| {
+                            if known {
+                                v.result(w::DEPTH_RESTORE_VALUE, which as u8, result, Some(u64::from(layer)));
+                            } else {
+                                let (outcome, reason) = cache.missing_values(entry, which);
+                                v.check(w::DEPTH_RESTORE_VALUE, which as u8, outcome, Some(u64::from(layer)), reason);
+                            }
+                        });
                         let result = (|| {
                             let plane = plane?;
                             let layout = layout.as_ref().map_err(|&why| why)?;
@@ -500,14 +596,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                                     let mut bytes = Vec::new();
                                                     bytes.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
                                                     bytes.resize(len, 0);
-                                                    io.arena.read(range, &mut bytes)?;
+                                                    let read = io.arena.read(range, &mut bytes);
+                                                    if let Err(why) = read {
+                                                        record_values(&self.contents.ledger.diagnostics, e, &Err(why), false);
+                                                    }
+                                                    read?;
                                                     Ok(bytes)
                                                 });
                                                 raw.as_ref().map_err(|&e| e).and_then(|data| {
                                                     let start = buffers.len();
                                                     let drawn = stage_rectangle(layout, plane.range().base, range.base, data,
                                                         region, p.samples, &mut buffers).and_then(|job| {
-                                                            draws(e, p.base, job, cache, Some(&buffers[job.offset as usize..]))
+                                                            draws_with(e, p.base, job, cache, Some(&buffers[job.offset as usize..]),
+                                                                |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, true))
                                                         });
                                                     if drawn.is_err() { buffers.truncate(start) }
                                                     mixed_jobs.push(drawn?);
@@ -540,7 +641,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 let job = Samples {
                                     plane: which, layer, rect: rect(p.width, p.height), offset: device_bytes, stride, mask: None,
                                 };
-                                let draw = draws(e, p.base, job, cache, None)?;
+                                let draw = draws_with(e, p.base, job, cache, None,
+                                    |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, false))?;
                                 let src = self.device_source(io.arena, p.base, range)?;
                                 let words = (0..p.samples).map(|sample| ms.plane_words(sample, layer, 0, layout.slice_size))
                                     .collect::<Option<Vec<_>>>().ok_or(which.layout_error())?;
@@ -549,21 +651,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 device_bytes = end;
                                 return Ok(None);
                             }
-                            self.raw_source_check(io.arena, range)?;
+                            let source = self.raw_source_check(io.arena, range);
+                            if let Err(why) = source {
+                                record_values(&self.contents.ledger.diagnostics, e, &Err(why), false);
+                            }
+                            source?;
                             let byte_len = usize::try_from(range.len).map_err(|_| which.layout_error())?;
                             let mut bytes = Vec::new();
                             bytes.try_reserve_exact(byte_len).map_err(|_| name::IMAGE_UPLOAD)?;
                             bytes.resize(byte_len, 0);
-                            io.arena.read(range, &mut bytes)?;
+                            let read = io.arena.read(range, &mut bytes);
+                            if let Err(why) = read {
+                                record_values(&self.contents.ledger.diagnostics, e, &Err(why), false);
+                            }
+                            read?;
                             let start = buffers.len();
                             let mut regions = Vec::new();
                             upload::detile_slice_msaa(ms, &bytes, layer, &mut buffers, &mut regions);
                             let data = &buffers[regions[0].buffer_offset as usize..];
                             let job = Samples { plane: which, layer, rect: rect(p.width, p.height), offset: regions[0].buffer_offset, stride, mask: None };
-                            let result = draws(e, p.base, job, cache, Some(data));
+                            let result = draws_with(e, p.base, job, cache, Some(data),
+                                |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, true));
                             if result.is_err() { buffers.truncate(start) }
                             result.map(Some)
                         })();
+                        self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_SOURCE, which as u8, &result, Some(u64::from(layer))));
                         match result {
                             Ok(Some(job)) => jobs.push(job),
                             Ok(None) => {}
@@ -591,11 +703,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else { Ok(()) };
                 if !device_sources.is_empty() {
                     let result = self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes);
+                    self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 1, &result, Some(device_bytes)));
                     self.observe_image_result(ImageStage::DepthRestoreDevice, &result, || Some(depth_batch_region(p, e)));
                     match result {
                         Ok(layers) => written.extend(layers),
                         Err(why) => { names.insert(why); }
                     }
+                } else {
+                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_BATCH, 1,
+                        Outcome::NotApplicable("no_device_depth_source"), None, None));
                 }
                 let clear_result = record_clear_regions(io.rec, e, p.base, &clears, Some(pattern));
                 if D::ENABLED && clear_result.is_err() {

@@ -48,7 +48,7 @@ use create::{createinfo, memplace};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 use diagnostics::{sheet, standin};
-pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithPictures};
+pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]
 pub(super) use diagnostics::WithoutCensus as ImageAllWhyOnly;
 pub(crate) use diagnostics::tool_rgba8::tool_rgba8;
@@ -2154,6 +2154,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn observe_image_command(&mut self, at: At) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.set_owner(Some(at)));
         self.contents.ledger.diagnostics.record(|out| {
             out.image_owner = Some(issue::allwhy::ImageOrigin { frame: out.frame, at });
         });
@@ -2167,7 +2168,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
     }
 
+    fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
+    }
+
     fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut issue::allwhy::Evidence, holes: Option<issue::allwhy::CommandHoles<'_>>) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.set_owner(None));
         self.contents.ledger.diagnostics.record(|observed| {
             if let Some(holes) = holes { evidence.actual_image_command_holes(holes, &observed.unowned_image_holes); }
             for (work, check) in observed.completed.drain(..) {

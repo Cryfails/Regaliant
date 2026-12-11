@@ -1927,6 +1927,7 @@ pub trait ImageStore {
     fn observe_image_command(&mut self, _at: At) {}
 
     fn finish_image_findings(&mut self, _allwhy: &mut super::allwhy::Frame) {}
+    fn finish_image_what_if(&mut self, _scope: &mut super::allwhy::what_if::Scope) {}
 
     fn observe_image_writes(&mut self, _cmd: u64, _ran: bool, evidence: &mut super::allwhy::Evidence, holes: Option<super::allwhy::CommandHoles<'_>>) {
         if let Some(holes) = holes { evidence.actual_holes(holes.at, holes.holes); }

@@ -23,6 +23,7 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::Evidence;
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
 
 /// What a create asks, from the plan alone.
 #[derive(Clone, Copy, Debug)]
@@ -156,17 +157,37 @@ pub(in crate::gpu::native_frame::images) fn decide(req: &Request, features: vk::
     })
 }
 
+#[cfg(test)]
 pub(in crate::gpu::native_frame::images) fn observe_request(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
     extent_fits: impl FnOnce(bool) -> Option<bool>, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence) {
+    observe_request_with(req, features, cube_limits, extent_fits, msaa, evidence, |_, _, _| {});
+}
+
+pub(in crate::gpu::native_frame::images) fn observe_request_with(
+    req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
+    extent_fits: impl FnOnce(bool) -> Option<bool>, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence,
+    mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
+) {
     let usage = match msaa {
-        Some(Ok(shape)) => Some((shape.usage, false)),
+        Some(Ok(shape)) => {
+            visit(w::CREATE_MSAA, Outcome::Exact(true), None);
+            Some((shape.usage, false))
+        }
         Some(Err(why)) => {
+            visit(w::CREATE_MSAA, Outcome::Exact(false), Some(why));
             evidence.failure(why);
             None
         }
         None => match decide(req, features, cube_limits) {
-            Ok(spec) => Some((spec.usage, spec.cube_ok)),
+            Ok(spec) => {
+                visit(w::CREATE_FORMAT, Outcome::Exact(true), None);
+                visit(w::CREATE_CUBE, Outcome::Selector { taken: spec.cube_ok, route: "cube_compatible" }, None);
+                Some((spec.usage, spec.cube_ok))
+            }
             Err(why) => {
+                let cube_failure = why == name::IMAGE_CUBE_UNSUPPORTED;
+                visit(w::CREATE_FORMAT, Outcome::Exact(cube_failure), None);
+                if cube_failure { visit(w::CREATE_CUBE, Outcome::Exact(false), Some(why)); }
                 evidence.failure(why);
                 // Cube compatibility does not change the usage requirement.
                 (why == name::IMAGE_CUBE_UNSUPPORTED).then(|| (usage_by_features(features, req.format, req.volume), true))
@@ -174,20 +195,29 @@ pub(in crate::gpu::native_frame::images) fn observe_request(req: &Request, featu
         }
     };
     if let Some((usage, cube)) = usage {
-        observe_usage_and_extent(Some(usage), features, extent_fits(cube), evidence);
+        observe_usage_and_extent(Some(usage), features, extent_fits(cube), evidence, visit);
     } else {
+        visit(w::CREATE_USAGE, Outcome::Unresolved("image_create_usage_flags"), None);
+        visit(w::CREATE_EXTENT, Outcome::Unresolved("image_create_extent_route"), None);
         evidence.unevaluated("image_create:usage_or_extent_flags");
     }
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence) {
-    if let Some(why) = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features)) {
+pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence,
+    mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
+) {
+    let refusal = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features));
+    visit(w::CREATE_USAGE, usage.map_or(Outcome::Unresolved("image_create_usage_flags"), |_| Outcome::Exact(refusal.is_none())), refusal);
+    if let Some(why) = refusal {
         evidence.failure(why);
     }
-    observe_extent(extent_fits, evidence);
+    observe_extent(extent_fits, evidence, visit);
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence) {
+pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence,
+    mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
+) {
+    visit(w::CREATE_EXTENT, extent_fits.map_or(Outcome::Unresolved("device_extent_or_cube_limits"), Outcome::Exact), None);
     match extent_fits {
         Some(false) => evidence.failure(name::IMAGE_OVER_LIMIT),
         None => evidence.unevaluated("image_create:device_extent_limits"),
@@ -333,13 +363,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, req.format) }.optimal_tiling_features;
         let (format, cache) = (req.format, &mut self.active.cube_limits);
-        decide(req, features, |usage| {
+        let spec = decide(req, features, |usage| {
             let l = *cache.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
                 unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }
                     .ok()
                     .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
             });
             l.map(|(extent, layers, mips)| CubeLimits { extent, layers, mips })
-        })
+        });
+        self.contents.ledger.diagnostics.what_if(|v| match &spec {
+            Ok(spec) => {
+                v.check(w::CREATE_FORMAT, 0, Outcome::Exact(true), None, None);
+                v.check(w::CREATE_CUBE, 0, Outcome::Selector { taken: spec.cube_ok, route: "cube_compatible" }, None, None);
+            }
+            Err(why) => {
+                let rule = if *why == name::IMAGE_CUBE_UNSUPPORTED { w::CREATE_CUBE } else { w::CREATE_FORMAT };
+                v.check(rule, 0, Outcome::Exact(false), None, Some(*why));
+            }
+        });
+        spec
     }
 }

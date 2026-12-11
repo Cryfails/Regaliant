@@ -1040,14 +1040,34 @@ pub fn note_proofs<const ALL_WHY: bool>(cx: &mut Ctx<'_>, at: &At, jobs: &[Job],
 /// for a buffer or a load, the image store's name for a surface), and the first such command gives `ring_taints_after:<seq>`
 /// (every picture from it on rests on a read the books do not prove). The marks are consumed.
 pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
-    strict_check_into::<false>(uses, unrun, None)
+    strict_check_into::<false>(uses, unrun, None, |_, _, _| {})
 }
 
 pub(super) fn strict_check_observed(uses: &[UseEntry], unrun: &Unrun, frame: &mut super::issue::allwhy::Frame) -> Vec<Hole> {
-    strict_check_into::<true>(uses, unrun, Some(frame))
+    strict_check_into::<true>(uses, unrun, Some(frame), |_, _, _| {})
 }
 
-fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut frame: Option<&mut super::issue::allwhy::Frame>) -> Vec<Hole> {
+pub(super) fn strict_check_what_if(uses: &[UseEntry], unrun: &Unrun, frame: &mut super::issue::allwhy::Frame) -> (Vec<Hole>, super::issue::allwhy::what_if::wifimg::Visits) {
+    use super::issue::allwhy::what_if::{Outcome, wifimg as w};
+    let mut visits = w::Visits::default();
+    let checked = strict_check_into::<true>(uses, unrun, Some(frame), |entry, marked, hole| {
+        let reason = hole.map(|h| match h.name.as_str() {
+            "ring_use_unmarked" => "ring_use_unmarked",
+            "ring_use_unknown" => "ring_use_unknown",
+            super::compute::refusal::UNRUN_WRITER_READ => super::compute::refusal::UNRUN_WRITER_READ,
+            _ => "ring_image_command_time_refusal",
+        });
+        visits.ring(entry.queue, entry.seq, w::RING_USE, Outcome::Exact(hole.is_none()), entry.addr, reason);
+        if !marked {
+            visits.ring(entry.queue, entry.seq, w::RING_USE, Outcome::Unresolved("resolver_command_time_mark"), entry.extra, None);
+        }
+    });
+    (checked, visits)
+}
+
+fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut frame: Option<&mut super::issue::allwhy::Frame>,
+    mut visit: impl FnMut(&UseEntry, bool, Option<&Hole>),
+) -> Vec<Hole> {
     let marks = MARKS.lock().take().unwrap_or_default();
     let observed = ALL_WHY.then(|| OBSERVED_USES.lock().take().unwrap_or_default());
     let mut out = Vec::new();
@@ -1061,7 +1081,8 @@ fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut 
                 frame.as_mut().expect("run-all frame").fenced_evidence(u.queue, u64::from(u.seq), evidence);
             }
         }
-        let hole = match marks.get(&(u.queue, u64::from(u.seq))) {
+        let mark = marks.get(&(u.queue, u64::from(u.seq)));
+        let hole = match mark {
             // A GPU-resolved read the walk made no note for: nothing proves it.
             None => Some(Hole::new("ring_use_unmarked", u.addr)),
             Some(m) => match u.code {
@@ -1095,6 +1116,7 @@ fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut 
                 _ => Some(Hole::new("ring_use_unknown", u.addr)),
             },
         };
+        visit(u, mark.is_some(), hole.as_ref());
         if let Some(mut h) = hole {
             h.at = Some(At { queue: u.queue, submit: 0, packet: u.addr, seq: u64::from(u.seq) });
             if ALL_WHY {

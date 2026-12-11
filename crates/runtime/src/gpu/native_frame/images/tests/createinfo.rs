@@ -66,6 +66,26 @@ fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
 }
 
 #[test]
+fn wifimg_known_cube_request_sees_both_device_limits_when_native_refuses() {
+    use crate::gpu::native_frame::issue::allwhy::{Evidence, what_if::{Outcome, wifimg as w}};
+    let cube = Request { cube: true, ..req(F::R8G8B8A8_UNORM, 64, 64, 1, 6) };
+    for extent in [63, 64, 65] {
+        for feature in [NONE, SAMPLE_ONLY] {
+            let cube_limit = CubeLimits { extent, layers: 6, mips: 1 };
+            let native = decide(&cube, feature, |_| Some(cube_limit));
+            let mut evidence = Evidence::default();
+            let mut visits = Vec::new();
+            observe_request_with(&cube, feature, |_| Some(cube_limit), |_| Some(extent >= 64), None,
+                &mut evidence, |rule, outcome, _| visits.push((rule, outcome)));
+            let cube_result = if native.is_ok() { Outcome::Selector { taken: true, route: "cube_compatible" } } else { Outcome::Exact(false) };
+            assert!(visits.contains(&(w::CREATE_CUBE, cube_result)));
+            assert!(visits.contains(&(w::CREATE_USAGE, Outcome::Exact(feature != NONE))));
+            assert!(visits.contains(&(w::CREATE_EXTENT, Outcome::Exact(extent >= 64))));
+        }
+    }
+}
+
+#[test]
 fn a_volume_is_type_3d_with_depth_slices_and_no_color_attachment() {
     for f in COLOR {
         for offer in OFFERS {

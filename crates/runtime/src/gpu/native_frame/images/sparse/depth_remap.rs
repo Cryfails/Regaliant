@@ -643,7 +643,11 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn restore_single_sample_htile(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
-        let (Some(contents), Some(proof)) = (&e.depth_contents, e.depth_layout) else { return };
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+        let (Some(contents), Some(proof)) = (&e.depth_contents, e.depth_layout) else {
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_RESTORE_SOURCE, 2, Outcome::Unresolved("single_sample_depth_contents_or_proof"), Some(p.base), None));
+            return;
+        };
         let mut upload = Incoming::default();
         let mut cache = MetadataCache::default();
         let mut completed = Vec::new();
@@ -672,6 +676,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     }
                     Ok(())
                 })();
+                self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_SOURCE, which as u8, &result, Some(u64::from(layer))));
                 if let Err(why) = result { upload.refused.push((r, why)); }
             }
         }
@@ -703,6 +708,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             self.observe_image_result(ImageStage::DepthRestoreClear, &result, || Some(depth_restore::depth_batch_region(p, e)));
             result
         })();
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_RESTORE_BATCH, 3, &record, Some(p.base)));
         if let Err(why) = record {
             e.pending.push(why.into());
             return;
@@ -1161,12 +1167,21 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     }
 
     fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         if !upload.transfers.is_empty() {
-            super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue())?;
-            self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers)?;
+            let queue = super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue());
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 7, &queue, Some(base)));
+            queue?;
+            let recorded = self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers);
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 8, &recorded, Some(base)));
+            recorded?;
         }
-        self.restore_samples_to_held(io, base, &upload.staged, &upload.multisample)?;
-        self.clear_regions_to_held(io, base, &upload.clears)?;
+        let restore = self.restore_samples_to_held(io, base, &upload.staged, &upload.multisample);
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 9, &restore, Some(base)));
+        restore?;
+        let clear = self.clear_regions_to_held(io, base, &upload.clears);
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 10, &clear, Some(base)));
+        clear?;
         for (r, why) in upload.refused {
             io.holes.hole(Hole { name: why.into(), addr: base, at: None, detail: None, span: None,
                 area: Some(Area { surface: base, x: r.rect.offset.x as u32, y: r.rect.offset.y as u32, w: r.rect.extent.width, h: r.rect.extent.height }) });

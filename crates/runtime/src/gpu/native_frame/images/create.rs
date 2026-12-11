@@ -1,4 +1,5 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
+use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 use super::*;
 
 #[path = "createinfo.rs"]
@@ -57,12 +58,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => ci,
         };
         let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
-        let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| {
+        let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) };
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.check(w::CREATE_CALL, 0, Outcome::Exact(image.is_ok()), None, None);
+            if image.is_err() {
+                for rule in [w::CREATE_MEMORY, w::CREATE_BIND] {
+                    v.check(rule, 0, Outcome::Unresolved("vkCreateImage_success"), None, None);
+                }
+            }
+        });
+        let image = image.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
             failure(&mut self.contents.ledger.diagnostics, CreateStage::Image, vk::Image::null());
             failure_name(CreateStage::Image)
         })?;
-        match self.active.placer.bind_on_with(c, image, |stage| failure(&mut self.contents.ledger.diagnostics, stage, image)) {
+        let diagnostics = &mut self.contents.ledger.diagnostics;
+        match self.active.placer.bind_on_with(c, image, |stage, pass| {
+            diagnostics.what_if(|v| {
+                let rule = if stage == CreateStage::Memory { w::CREATE_MEMORY } else { w::CREATE_BIND };
+                v.check(rule, 0, Outcome::Exact(pass), None, None);
+                if !pass && stage == CreateStage::Memory {
+                    v.check(w::CREATE_BIND, 0, Outcome::Unresolved("image_placement"), None, None);
+                }
+            });
+            if !pass { failure(diagnostics, stage, image); }
+        }) {
             Ok(m) => Ok((image, m)),
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
@@ -142,7 +162,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
             let uint = format_table::color(p.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
-            Some(msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
+            let shape = msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f));
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::CREATE_MSAA, 0, &shape, Some(u64::from(p.samples))));
+            Some(shape?)
         } else {
             None
         };
@@ -156,17 +178,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let cube_ok = spec.cube_ok;
         // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
         if let Some(o) = crate::gpu::offer::current() {
-            if !req.extent_fits(o, cube_ok) {
+            let fits = req.extent_fits(o, cube_ok);
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_EXTENT, 0, Outcome::Exact(fits), None, None));
+            if !fits {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
                 return Err(name::IMAGE_OVER_LIMIT);
             }
+        } else {
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_EXTENT, 0, Outcome::Unresolved("device_extent_limits"), None, None));
         }
         // The format's features against the usage (`Offer::image_usage_refusal`); the spec has already left out what they lack, except the
         // sampled usage every image asks for.
         {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
-            if let Some(refusal) = crate::gpu::offer::Offer::image_usage_refusal(spec.usage, features) {
+            let refusal = crate::gpu::offer::Offer::image_usage_refusal(spec.usage, features);
+            self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_USAGE, 0, Outcome::Exact(refusal.is_none()), Some(u64::from(spec.usage.as_raw())), refusal));
+            if let Some(refusal) = refusal {
                 crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
                 debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
                 return Err(name::IMAGE_FORMAT_USAGE);
@@ -502,16 +530,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
         match (&start_hole, &p.layout) {
             (Some(n), _) => {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.check(w::FILL_ROUTE, 0, Outcome::Exact(false), Some(p.base), Some(*n));
+                    let layout = p.layout.as_ref().map_err(|r| r.name());
+                    v.result(w::FILL_ROUTE, 1, &layout, Some(p.base));
+                    v.check(w::FILL_BYTES, 0, Outcome::Unresolved("saved_or_current_image_bytes"), Some(p.base), None);
+                });
                 names.insert(n.to_string());
             }
             (None, Err(r)) => {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.check(w::FILL_ROUTE, 1, Outcome::Exact(false), Some(p.base), Some(r.name()));
+                    v.check(w::FILL_BYTES, 0, Outcome::Unresolved("guest_image_layout"), Some(p.base), None);
+                });
                 names.insert(r.name().to_string());
             }
             (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.check(w::FILL_ROUTE, 2, Outcome::Exact(false), Some(p.base), Some(hole::READ_BEFORE_WRITE));
+                    v.check(w::FILL_BYTES, 0, Outcome::Unresolved("current_image_writer_bytes"), Some(p.base), None);
+                });
                 // Every byte a recorded command wrote here a skipped command wrote after it: nothing the arena holds is the contents.
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
             (None, Ok(layout)) => {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    for part in 0..3 { v.check(w::FILL_ROUTE, part, Outcome::Exact(true), Some(p.base), None); }
+                });
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
                 (done, uploaded) = if depth {
@@ -519,6 +564,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else {
                     first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions)
                 };
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    let sources = regions.iter().map(|r| r.layer).collect::<BTreeSet<_>>();
+                    let format = format_table::color(p.format).map(|f| w::Domain::CopyBits { bytes_per_block: f.block.bytes as u8 });
+                    let depth_domain = match depth_aspect_texel(p.format) {
+                        Some(2) => Some(w::Domain::CopyBits { bytes_per_block: 2 }),
+                        Some(4) if caps.depth_range_unrestricted => Some(w::Domain::CopyBits { bytes_per_block: 4 }),
+                        Some(4) => Some(w::Domain::FloatDepth { signed_zero: true, denorm: true }),
+                        _ => None,
+                    };
+                    let domain = if depth { depth_domain } else { format };
+                    for layer in p.skip_layers..p.layers {
+                        let outcome = if mask.is_some_and(|m| !m.layer_any(layer, 0, p.levels.saturating_sub(1))) {
+                            Outcome::NotApplicable("nonresident_layer")
+                        } else if sources.contains(&layer) {
+                            Outcome::Exact(true)
+                        } else {
+                            Outcome::Unresolved("saved_or_current_image_bytes")
+                        };
+                        v.check(w::FILL_BYTES, 0, outcome, Some(u64::from(layer)), None);
+                        if matches!(outcome, Outcome::Unresolved(_)) {
+                            let value = domain.map_or(Outcome::Unresolved("guest_texel_format"), Outcome::ImageDomain);
+                            let reason = matches!(domain, Some(w::Domain::FloatDepth { .. })).then_some(IMAGE_REFILL_DEPTH_RANGE);
+                            v.check(w::FILL_VALUE, 0, value, Some(u64::from(layer)), reason);
+                        }
+                    }
+                });
                 // The zero bytes the upload read under a span the save names non-resident are the device's value for a non-resident region
                 // (Vulkan, `residencyNonResidentStrict`; owner G391): the layers that hold them are marked (`Layer::DeviceValue`), no hole is named for them,
                 // and a later read that meets one is counted `prt_nonresident_device_value`. Texels taken from the old core's saved image are the save's,
@@ -558,6 +629,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // stencil aspect after the depth plane (a stencil hole only when the save has no such texels).
         let mut stencil_regions: Vec<Region> = Vec::new();
         let stencil_open = p.stencil_hole && stencil.is_none();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let outcome = if stencil_open { Outcome::Unresolved("saved_stencil_plane_bytes") }
+                else if stencil.is_some() { Outcome::Exact(true) }
+                else { Outcome::NotApplicable("no_saved_stencil_requested") };
+            v.check(w::FILL_STENCIL, 0, outcome, Some(p.base), None);
+            if stencil_open {
+                v.check(w::FILL_VALUE, 1, Outcome::ImageDomain(w::Domain::Stencil8), Some(p.base), None);
+            }
+            v.result(w::FILL_QUEUE, 0, &prt_queue, Some(p.base));
+        });
         if let Some(t) = stencil {
             let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
             upload_saved_layers_in(t.texels, first..=last, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
@@ -607,7 +688,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let range = full_range(aspect, p.levels, p.layers);
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+        let failed = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD));
+        self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_RECORD, 0, Outcome::Exact(failed.is_none()), Some(p.base), failed));
+        if let Some(why) = failed {
             return Err(why);
         }
         let mut cleared = false;
@@ -711,6 +794,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut fills: Vec<msaaimg::Fill> = Vec::new();
         let mut device_value: Vec<(u32, u32)> = Vec::new();
         let c = ctx();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.result(w::FILL_MSAA, 0, &m.offer.contents, Some(p.base));
+            let layout = p.layout.as_ref().map_err(|r| r.name());
+            v.result(w::FILL_MSAA, 1, &layout, Some(p.base));
+        });
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -726,6 +814,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     names.insert(why.to_string());
                 }
                 (Ok(()), Some(ms)) if msaaimg::available() => {
+                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(true), Some(p.base), None));
                     done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
                     // The zero bytes read under a span the save names non-resident are the device's value for a non-resident region (as `fill`'s).
                     device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
@@ -745,10 +834,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 // No layout of fragment planes, or no kernel: the contents are not moved, and the image says so.
                 (Ok(()), _) => {
+                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(false), Some(p.base), Some(name::IMAGE_MSAA_STORAGE)));
                     names.insert(name::IMAGE_MSAA_STORAGE.to_string());
                 }
             },
         }
+        self.contents.ledger.diagnostics.what_if(|v| {
+            for layer in p.skip_layers..p.layers {
+                let outcome = if done.contains(&layer) { Outcome::Exact(true) }
+                    else { Outcome::Unresolved("multisample_colour_source_or_layout") };
+                v.check(w::FILL_BYTES, 1, outcome, Some(u64::from(layer)), None);
+            }
+        });
         let whole = done.len() as u32 == p.layers;
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);
@@ -896,12 +993,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Evaluate image creation's device offer without querying a create or a bind.
     pub(super) fn observe_create_request(&self, req: &Request, samples: u32, locations: bool, work: super::super::issue::allwhy::ImageWork,
         evidence: &mut super::super::issue::allwhy::Evidence) {
+        let visit = |rule, outcome, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(rule, 0, outcome, None, reason));
         let extent_fits = |cube| crate::gpu::offer::current().map(|offer| req.extent_fits(offer, cube));
         let Some(features) = self.contents.ledger.diagnostics.state().and_then(|out| out.format_features.get(&req.format.as_raw())).copied() else {
             let plain = extent_fits(false);
             let cube = extent_fits(true);
             let extent = if req.cube { cube } else if samples > 1 || !createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) || plain == cube { plain } else { None };
-            createinfo::observe_extent(extent, evidence);
+            createinfo::observe_extent(extent, evidence, visit);
+            visit(w::CREATE_USAGE, Outcome::Unresolved("actual_format_features"), None);
             evidence.unevaluated("image_create:actual_format_features");
             return;
         };
@@ -919,23 +1018,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             })
         });
         if missing_sample_offer.get() {
+            visit(w::CREATE_MSAA, Outcome::Unresolved("observed_sample_count_offer"), None);
             evidence.image_pending(work, super::super::issue::allwhy::ImageCheck::SampleCountOffer);
-            createinfo::observe_usage_and_extent(None, features, extent_fits(false), evidence);
+            createinfo::observe_usage_and_extent(None, features, extent_fits(false), evidence, visit);
             return;
         }
         let mut cube_limits = None;
         if ms.is_none() && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
             let usage = createinfo::usage_by_features(features, req.format, req.volume);
             let Some(limits) = self.active.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied() else {
+                visit(w::CREATE_CUBE, Outcome::Unresolved("observed_cube_limits"), None);
                 evidence.image_pending(work, super::super::issue::allwhy::ImageCheck::CubeOffer);
                 let (plain, cube) = (extent_fits(false), extent_fits(true));
                 let known = if req.cube || plain == cube { cube } else { None };
-                createinfo::observe_usage_and_extent(Some(usage), features, known, evidence);
+                createinfo::observe_usage_and_extent(Some(usage), features, known, evidence, visit);
                 return;
             };
             cube_limits = limits.map(|(extent, layers, mips)| createinfo::CubeLimits { extent, layers, mips });
         }
-        createinfo::observe_request(req, features, |_| cube_limits, extent_fits, ms, evidence);
+        createinfo::observe_request_with(req, features, |_| cube_limits, extent_fits, ms, evidence, visit);
     }
 }
 

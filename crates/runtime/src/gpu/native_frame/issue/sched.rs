@@ -346,13 +346,16 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     fn prt_reads(&mut self, at: At, dispatch: bool, verdict: &Verdict, tainted: bool) {
         use super::super::prtpics::ReferenceTiming;
+        use super::allwhy::what_if::{Outcome, wifimg as wi};
         if !P::ENABLED {
             return;
         }
         let reads = self.images.take_prt_reads();
         if reads.resolver && *verdict != Verdict::Done {
             self.close_draw();
-            if let Err(reason) = self.rec.submit_wait() {
+            let waited = self.rec.submit_wait();
+            self.what_if_picture_wait(at, waited);
+            if let Err(reason) = waited {
                 P::collecting(&mut self.prt_pictures).coverage_issue(at, reason);
             }
         }
@@ -362,7 +365,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                 .collect();
             if reads.resolver {
                 self.close_draw();
-                match self.rec.submit_wait() {
+                let waited = self.rec.submit_wait();
+                self.what_if_picture_wait(at, waited);
+                match waited {
                     Ok(()) => {
                         for view in P::collecting(&mut self.prt_pictures).resolved_views(at, &mut self.rec) {
                             if let Some(key) = self.images.prt_picture_slot(&self.arena, view) {
@@ -390,6 +395,30 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                         P::collecting(&mut self.prt_pictures).capture(key, facts, timing, &mut self.rec);
                     }
                 }
+            }
+        }
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && !reads.resolver {
+            D::what_if(&mut self.allwhy).image_picture(at, wi::PICTURE_FENCE, 0,
+                Outcome::NotApplicable("no_device_resolved_picture_reads"), None, None);
+        }
+    }
+
+    #[inline]
+    fn what_if_picture_wait(&mut self, at: At, waited: Result<(), &'static str>) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            use super::allwhy::what_if::{Outcome, wifimg as wi};
+            let scope = D::what_if(&mut self.allwhy);
+            scope.image_picture(at, wi::PICTURE_FENCE, 0, Outcome::Exact(waited.is_ok()), None, waited.err());
+            match waited {
+                Ok(()) => match self.rec.picture_descriptors().map(|ring| ring.drain_status()) {
+                    Some((pending, overflow, count)) => {
+                        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Exact(!pending), Some(count as u64), None);
+                        scope.image_picture(at, wi::PICTURE_DRAIN, 1, Outcome::Exact(!overflow), Some(count as u64),
+                            overflow.then_some("prt_picture_descriptor_ring_overflow"));
+                    }
+                    None => scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("picture_descriptor_ring"), None, None),
+                },
+                Err(_) => scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("successful_picture_fence"), None, None),
             }
         }
     }
@@ -472,7 +501,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             self.images.finish_image_findings(D::collecting(&mut self.allwhy));
         }
         let (found, uses) = if D::ENABLED {
-            let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics();
+            let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics::<D::WhatIf>(|| D::what_if(&mut self.allwhy));
             let observed = D::collecting(&mut self.allwhy);
             observed.include_actual_holes(&self.holes.0);
             for hole in &exact {
@@ -492,13 +521,21 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let uses: Vec<_> = uses.into_iter().filter(|u| u.code != USE_KEYMISS_WORDS && u.code != rdna::kernels::USE_POINTER_CANONICAL).collect();
         let checked = if D::ENABLED {
             let observed = D::collecting(&mut self.allwhy);
-            crate::gpu::native_frame::resolve::strict_check_observed(&uses, &self.unrun, observed)
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let (checked, mut visits) = crate::gpu::native_frame::resolve::strict_check_what_if(&uses, &self.unrun, observed);
+                visits.drain_to(D::what_if(&mut self.allwhy));
+                checked
+            } else {
+                crate::gpu::native_frame::resolve::strict_check_observed(&uses, &self.unrun, observed)
+            }
         } else {
             crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun)
         };
         self.holes.0.extend(checked);
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            D::what_if(&mut self.allwhy).fence();
+            let scope = D::what_if(&mut self.allwhy);
+            self.images.finish_image_what_if(scope);
+            scope.fence();
         }
     }
 

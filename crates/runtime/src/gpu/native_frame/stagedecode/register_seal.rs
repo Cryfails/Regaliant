@@ -1,6 +1,6 @@
 //! Consumption of a vertex or pixel register specialization from the native decoder.
 
-use super::{Census, NativeStages, Refuse, Regs, Spec};
+use super::{Census, NativeStages, Refuse, Regs, Spec, pixel_seal};
 use crate::gpu::native_frame::compute::At;
 use rdna::seal::{Evaluation, Input, Occurrence, Off, On, Provenance, RowKey, Run, WitnessBatch};
 
@@ -51,13 +51,13 @@ impl RegisterAdoption<'_> {
             specialization: class,
         });
         if vertex {
-            stages.adopt_vertex_registers(regs, instance, &mut evaluation, super::native_pixel_interface)
+            stages.adopt_vertex_registers(regs, instance, &mut evaluation, super::vertex_legacy_stages, super::native_pixel_interface)
         } else {
             let mut state = ();
             let mut exports = Evaluation::<Off>::begin(&mut state, || unreachable!());
             stages.adopt_pixel_registers::<false, false, _, _>(
                 regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation,
-                super::native_pixel_interface, |_, info| super::native_mrt_class(info), super::pixel_pops,
+                pixel_seal::NativePixel, super::native_pixel_interface, |_, info| super::native_mrt_class(info), super::pixel_pops,
                 |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
             )
         }
@@ -153,7 +153,7 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
         let native = stages.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current());
         let result = stages.adopt_pixel_registers::<false, false, _, _>(
             regs, crate::gpu::offer_modes::current(), &mut Evaluation::off(), &mut Evaluation::off(),
-            |regs, pins, choices, free| super::close_seal::trial(
+            pixel_seal::NativePixel, |regs, pins, choices, free| super::close_seal::trial(
                 &mut batch, Run::Fixture, at, super::close_seal::PIXEL_INTERFACE, class,
                 Provenance::Varied {
                     domain: "pixel interface pins and choices in each native sample mode",

@@ -2172,9 +2172,9 @@ impl SavedRegistry {
     /// (`agc::shader::program_register`). A header that is there but whose registers or specials the saved blocks do not hold
     /// is a named hole (`SHADER_HEADER_UNREAD`), one that names another program than the code it follows too
     /// (`SHADER_HEADER_PROGRAM_DIFFERS`); a stage with no header after its code stays unregistered.
-    fn find_stage<const OBSERVE: bool, const REPLAY: bool>(&self, code: u64, extra: Option<&dyn Arena>) -> Staged {
+    fn find_stage<const OBSERVE: bool>(&self, code: u64) -> Staged {
         self.with_view(|v| {
-            let v = HeaderView::<REPLAY> { listed: v, extra };
+            let v = HeaderView::<false> { listed: v, extra: None };
             let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
             // A hole in registration refuses both the draw object and the program lookup.
             let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
@@ -2229,7 +2229,7 @@ impl SavedRegistry {
         if let Some(s) = self.stages.lock().get(&code) {
             return *s;
         }
-        let s = self.find_stage::<false, false>(code, None);
+        let s = self.find_stage::<false>(code);
         self.stages.lock().insert(code, s);
         s
     }
@@ -2266,12 +2266,7 @@ impl StageObjects for SavedRegistry {
 
     fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
         let known = self.stages.lock().get(&addr).copied();
-        let stage = known.unwrap_or_else(|| self.find_stage::<true, false>(addr, None));
-        Some((stage.object, stage.lookup))
-    }
-
-    fn inspect_replay(&self, addr: u64, extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
-        let stage = self.find_stage::<true, true>(addr, Some(extra));
+        let stage = known.unwrap_or_else(|| self.find_stage::<true>(addr));
         Some((stage.object, stage.lookup))
     }
 
@@ -2823,43 +2818,71 @@ mod tests {
     }
 
     pub(crate) fn replay_shader_header_fixtures() -> [StageObject; 2] {
-        use crate::gpu::native_frame::issue::seam::fakes::OneRun;
         use crate::hle::libs::agc::shader::{NUM_SH, SHADER_SIZE, TYPE};
 
         let header = OB + 0x100;
         let sh = OB + 0x180;
         let mut mem = vec![0; 0x190];
         put_header(&mut mem, OB, header, 1, OB, 0x100, sh, 0, 0);
-        let extra = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
-        let want = Lookup::Registered { number: header, size: 0x100 };
+        let (_, full) = cut_rig("replay-header-full", &mem, vec![(OB, mem.len() as u64)]);
+        let (registered, lookup) = full.inspect(OB).unwrap();
+        assert!(matches!(registered, StageObject::Found { header: h, kind: 1, .. } if h == header));
+        assert_eq!(lookup, Lookup::Registered { number: header, size: 0x100 });
+        assert_eq!(registered, full.object(OB));
+        assert_eq!(lookup, full.stage_lookup(OB));
 
-        // The AGC version, size, type, SH count and program pair can all fall
-        // outside the replay placement table even though the save holds them.
-        let mut recovered = StageObject::Absent;
+        // The backing save retains the entire header and program pair, but
+        // replay registration uses exactly the native placement table.
+        let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
         for cut in [header + 4, header + SHADER_SIZE, header + TYPE, header + NUM_SH, sh, sh + 12] {
-            let (host, reg) = cut_rig("replay-header-full", &mem, vec![(OB, cut - OB)]);
-            let canonical = reg.object(OB);
-            let (object, lookup) = reg.inspect_replay(OB, &extra).unwrap();
-            assert!(matches!(object, StageObject::Found { header: h, kind: 1, .. } if h == header));
-            assert_eq!(lookup, want);
-            assert_eq!(reg.object(OB), canonical, "survey changed strict registration");
+            let (host, reg) = cut_rig("replay-header-cut", &mem, vec![(OB, cut - OB)]);
+            let (object, lookup) = reg.inspect(OB).unwrap();
+            assert_eq!((object, lookup), (reg.object(OB), reg.stage_lookup(OB)));
+            assert!(!matches!(object, StageObject::Found { .. }));
+            if cut == sh + 12 {
+                assert_eq!((object, lookup), (unread, Lookup::Refused(refusal::SHADER_HEADER_UNREAD)));
+                let mut retained = [0xff; 4];
+                host.read_for_what_if(sh + 12, &mut retained).unwrap();
+                assert_eq!(retained, [0; 4]);
+                assert_eq!(reg.inspect(OB), Some((object, lookup)));
+            }
             assert!(host.holes().is_empty());
-            recovered = object;
         }
+        [registered, unread]
+    }
 
-        // The high program word really is absent everywhere in this save.
-        mem.truncate((sh + 12 - OB) as usize);
-        let (host, reg) = cut_rig("replay-header-missing", &mem, vec![(OB, mem.len() as u64)]);
-        let (missing, lookup) = reg.inspect_replay(OB, &extra).unwrap();
-        assert_eq!(missing, StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
-        assert_eq!(lookup, Lookup::Refused(refusal::SHADER_HEADER_UNREAD));
-        assert!(host.holes().is_empty());
-        let retained = OneRun { base: sh + 12, bytes: vec![0; 4], save_holes: Vec::new() };
-        let (available, lookup) = reg.inspect_replay(OB, &retained).unwrap();
-        assert!(matches!(available, StageObject::Found { header: h, kind: 1, .. } if h == header));
-        assert_eq!(lookup, want);
-        assert_eq!(reg.object(OB), missing);
-        [recovered, missing]
+    #[test]
+    fn replay_registration_refuses_the_retained_program_word_native_cannot_read() {
+        use crate::gpu::native_frame::{
+            draw::{StageMem, Stages},
+            issue::{allwhy::what_if::On, seam::fakes::{NoImages, OneRun}},
+            stagedecode::{DeviceFacts, NativeStages, descriptor_witness_regs},
+        };
+        use crate::hle::libs::agc::shader::NUM_SH;
+
+        replay_shader_header_fixtures();
+        let header = OB + 0x100;
+        let pair = OB + 0x180;
+        let mut bytes = vec![0; 0x190];
+        put_header(&mut bytes, OB, header, 1, OB, 0x100, pair, 0, 0);
+        assert_eq!(bytes[(header + NUM_SH - OB) as usize], 2);
+        let (_, registry) = cut_rig("replay-registration-parity", &bytes, vec![(OB, pair + 12 - OB)]);
+        let programs = Arc::new(DrawPrograms(registry.clone()));
+        let mut stages = NativeStages::<NoDiag>::with_objects(false, DeviceFacts::default(), programs, registry);
+        let regs = descriptor_witness_regs(OB, &[]).proven_for_test();
+        let held = OneRun { base: pair + 12, bytes: vec![0; 4], save_holes: Vec::new() };
+        let mem = StageMem { arena: &held, images: &NoImages, sub: Some(7), shaders: None };
+        let at = At { queue: 0, submit: 7, seq: 0, packet: 0 };
+        let mut scope = Scope::default();
+        scope.shader_checks.start_sealed_replay();
+
+        stages.what_if_stages(at, &regs, &mem, false, None, &mut scope);
+        assert_eq!(stages.prepare_stages(&regs, &mem).err(), Some(refusal::SHADER_HEADER_UNREAD));
+        let batch = On::seal_batch(&mut scope);
+        assert!(batch.events().any(|(event, _, input)| {
+            input.row.check == "stage.program.registration" && event.branch() == "translation.stage.object.refused"
+        }));
+        assert!(!batch.events().any(|(event, _, _)| event.predicate() == "translation.stage.program"));
     }
 
     #[test]

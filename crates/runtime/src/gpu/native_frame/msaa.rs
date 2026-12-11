@@ -450,17 +450,31 @@ fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: imp
 /// has the SAMPLE_COVERAGE VGPR (bit 14, ISA section on PS input VGPRs), and `Single` when it has not (the stage's translation does not depend on
 /// the sample count then, so it is the same stage as the one-sample draw's). Pure; two register reads and a bit test, nothing for a one-sample draw.
 pub fn pixel_mode(regs: &Regs, ps_input_addr: u32) -> rdna::translate::SampleMode {
-    pixel_mode_fields(ctx(regs, 0x28BE0) & 7, || (ctx(regs, 0x28804) >> 4) & 7, ps_input_addr)
+    pixel_mode_with(&mut rdna::seal::Evaluation::off(), regs, ps_input_addr)
+}
+
+#[inline(always)]
+pub(super) fn pixel_mode_with<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, ps_input_addr: u32,
+) -> rdna::translate::SampleMode {
+    check_pixel_mode(evaluation, ctx(regs, 0x28BE0) & 7, || (ctx(regs, 0x28804) >> 4) & 7, ps_input_addr)
 }
 
 #[inline]
 pub(super) fn pixel_mode_fields(aa_log2: u32, iter: impl FnOnce() -> u32, ps_input_addr: u32) -> rdna::translate::SampleMode {
+    check_pixel_mode(&mut rdna::seal::Evaluation::off(), aa_log2, iter, ps_input_addr)
+}
+
+#[inline(always)]
+fn check_pixel_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, aa_log2: u32, iter: impl FnOnce() -> u32, ps_input_addr: u32,
+) -> rdna::translate::SampleMode {
     use rdna::translate::SampleMode;
     if matches!(log2_samples_field(aa_log2), Ok(1..)) {
-        if iter() != 0 { return SampleMode::PerSample; }
-        if ps_input_addr & (1 << 14) != 0 { return SampleMode::Multi; }
+        if iter() != 0 { return rdna::decide!(P, evaluation, "translation.pixel.mode.per_sample", SampleMode::PerSample); }
+        if ps_input_addr & (1 << 14) != 0 { return rdna::decide!(P, evaluation, "translation.pixel.mode.multi", SampleMode::Multi); }
     }
-    SampleMode::Single
+    rdna::decide!(P, evaluation, "translation.pixel.mode.single", SampleMode::Single)
 }
 
 /// Whether the device runs a pixel stage for every sample of a pixel, from its own report (`Capabilities::sample_rate_shading`, the core feature

@@ -990,8 +990,6 @@ pub trait Stages {
     fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> allwhy::CensusRows { Default::default() }
 
-    fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
-    fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
     fn observe_binding_ranges(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, capture: &allwhy::what_if::wifrange::Capture<'_>) {
         use allwhy::what_if::wifrange::{RangeRule, Watch};
         capture.unknown(RangeRule::ResourcePlan, "stage_binding_visitor_unavailable");
@@ -10352,7 +10350,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if let Some(visit) = shadow.as_deref_mut() {
                 vgt::replay_census(c.regs, visit);
             }
-            self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
         }
         self.stood.clear();
         let mut prepared = None;
@@ -10415,8 +10412,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 };
                 if OBSERVE && applicable && prepared.is_none() && super::regs::regvalid::is_proof_refusal(s.name) {
                     let evidence = evidence.as_mut().expect("run-all evidence");
-                    let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-                    self.stages.observe_unprepared(c.regs, &mem, cx.unrun.book(), evidence);
                     Self::unknown_stages(evidence, "register_proof");
                 }
                 if OBSERVE && applicable && prepared.is_none() {
@@ -10470,8 +10465,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         self.observe_stages(at, c, cx, pair, self.stages.stand_ins().is_empty(), evidence, shadow.as_deref_mut());
                         evidence.unevaluated("draw_store:unreached");
                     } else {
-                        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-                        self.stages.observe_unprepared(c.regs, &mem, cx.unrun.book(), evidence);
                         if let Some(name) = prepare_err {
                             if let (refusal::STAGE_PREPARE_FAILED, Some(detail)) = (name, self.stages.last_refusal()) {
                                 evidence.failure(format!("{name}:{detail}"));

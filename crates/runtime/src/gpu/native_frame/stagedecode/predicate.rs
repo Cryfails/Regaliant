@@ -180,28 +180,18 @@ pub(super) fn program_proof_visit(pass: bool, lo: u32) -> StagePredicateVisit {
 
 #[inline]
 pub(super) fn survey_sample_applies(per_sample: Option<bool>) -> StagePredicateVisit {
-    visit!(native_field(Field::SurveySample(per_sample)); Check::Site(site::SURVEY_SAMPLE_APPLIES))
+    visit!(per_sample != Some(false); Check::Site(site::SURVEY_SAMPLE_APPLIES))
 }
 
 #[inline]
 pub(super) fn survey_barycentric(barycentric: bool) -> StagePredicateVisit {
-    visit!(native_field(Field::SurveyBarycentric(barycentric)); Check::Site(site::SURVEY_BARYCENTRIC))
+    visit!(!barycentric; Check::Site(site::SURVEY_BARYCENTRIC))
 }
 
 #[inline]
-pub(super) fn survey_wrap<const OBSERVE: bool>(word: u32, reserved: u32) -> Option<StagePredicateVisit> {
-    let word = outcome_seal::adopt_survey_wrap(&mut Evaluation::off(), word, reserved)?;
-    Some(wrap_visit::<OBSERVE>(word))
-}
-
-pub(super) fn wrap_visit<const OBSERVE: bool>(word: u32) -> StagePredicateVisit {
-    let pass = input_wrap(false, super::pixel_input_wrap(word) != 0).passes();
-    let visit = visit!(pass; Check::Site(site::SURVEY_WRAP_INPUT));
-    if OBSERVE {
-        visit.with_branch("survey_pixel_wrap", "wrap_supported", "wrap_unoffered")
-    } else {
-        visit
-    }
+pub(super) fn survey_wrap(word: u32, reserved: u32) -> Option<bool> {
+    let word = (native_field(Field::InputBits(word, reserved)) && native_field(Field::InputOffset(word))).then_some(word)?;
+    Some(input_wrap(false, super::pixel_input_wrap(word) != 0).passes())
 }
 
 #[inline]
@@ -283,7 +273,7 @@ pub(super) fn registration_visit(hole: Option<&'static str>) -> StagePredicateVi
 
 #[inline]
 pub(super) fn registration_hole(object: StageObject) -> Option<&'static str> {
-    let hole = outcome_seal::adopt_registration(&mut Evaluation::off(), object);
+    let hole = outcome_seal::adopt_object(&mut Evaluation::off(), object).err();
     #[cfg(test)]
     super::translation_checks::observe(super::translation_checks::Decision::Registration, hole.is_none());
     hole
@@ -418,12 +408,6 @@ pub(super) fn sample_position(baryc: u32) -> StagePredicateVisit {
 fn per_sample(mode: SampleMode) -> StagePredicateVisit {
     visit!(native_field(Field::SampleMode(mode));
         Check::SampleMode, Check::Site(site::SURVEY_SAMPLE), Check::Site(site::PS_SAMPLE))
-}
-
-#[inline]
-pub(super) fn pixel_mode(regs: &Regs, input: u32) -> (SampleMode, StagePredicateVisit) {
-    let mode = msaa::pixel_mode(regs, input);
-    (mode, per_sample(mode))
 }
 
 pub(super) fn sample_mode_fields(aa: u32, iter: u32) -> StagePredicateVisit {

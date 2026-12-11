@@ -7301,7 +7301,9 @@ impl allwhy::ParityFixture for DrawParity {
         let mut totals = D::Totals::default();
         let mut frame = D::start(&totals, 0);
         let mut verdicts = Vec::new();
-        for (seq, predicated) in [(1, true), (2, false)] {
+        // The clean control precedes the predicated command. A later draw of
+        // the same attachment can legitimately need the skipped writer.
+        for (seq, predicated) in [(1, false), (2, true)] {
             let at = At { queue: 0, submit: 1, packet: 0x2000 + 4 * seq, seq };
             let c = CommandCtx { queue: at.queue, submit: at.submit, seq, opcode: op::DRAW_INDEX_AUTO, at: at.packet,
                 payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0, dispatch_indirect_base: 0,
@@ -7323,7 +7325,7 @@ impl allwhy::ParityFixture for DrawParity {
             };
             verdicts.push(verdict);
         }
-        assert_eq!(verdicts, [Verdict::Skip(refusal::DRAW_PREDICATED), Verdict::Done]);
+        assert_eq!(verdicts, [Verdict::Done, Verdict::Skip(refusal::DRAW_PREDICATED)]);
         let report = D::finish(frame, &mut totals);
         assert_eq!(report.is_some(), D::ENABLED);
         if let Some(report) = report { assert!(report.contains(refusal::NUM_INSTANCES_UNSET)); }

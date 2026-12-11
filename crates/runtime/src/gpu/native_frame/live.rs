@@ -6664,6 +6664,8 @@ mod tests {
             "observe_refill_slots",
             "observe_guest_sync_range",
             "observe_image_frame",
+            "observe_image_command",
+            "finish_image_findings",
             "observe_image_writes",
             "observed_attachment_refused",
             "observe_attachment_history",

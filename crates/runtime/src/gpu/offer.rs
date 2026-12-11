@@ -1007,19 +1007,30 @@ impl Offer {
     /// Whether the device creates an image of `extent`/`layers` for `dim`: the dimension limits (`maxImageDimension2D`, `3D`, `Cube`,
     /// `maxImageArrayLayers`). `cube` is a cube-compatible 2D image.
     pub fn image_extent_fits(&self, dim: vk::ImageType, cube: bool, extent: [u32; 3], layers: u32) -> bool {
+        self.check_image_extent(dim, cube, extent, layers).passed()
+    }
+
+    pub(crate) fn check_image_extent(&self, dim: vk::ImageType, cube: bool, extent: [u32; 3], layers: u32) -> ImageExtentCheck {
         let l = &self.report.limits;
         if layers > l.max_image_array_layers {
-            return false;
+            return ImageExtentCheck(false);
         }
-        match dim {
+        ImageExtentCheck(match dim {
             vk::ImageType::TYPE_3D => extent.iter().all(|&e| e <= l.max_image_dimension_3d),
             vk::ImageType::TYPE_2D => {
                 let max = if cube { l.max_image_dimension_cube } else { l.max_image_dimension_2d };
                 extent[0] <= max && extent[1] <= max
             }
             _ => extent[0] <= l.max_image_dimension_2d,
-        }
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageExtentCheck(bool);
+
+impl ImageExtentCheck {
+    pub(crate) fn passed(self) -> bool { self.0 }
 }
 
 /// The device pick's decision: the index into the list the "Vulkan devices:" line prints, and why.

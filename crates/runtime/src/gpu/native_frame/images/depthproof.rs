@@ -82,6 +82,19 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OB
         (t.compressed.then_some((depth, meta)), "depth+HTILE"),
         ((t.stencil && t.compressed).then_some((stencil, meta)), "stencil+HTILE"),
     ] {
+        if OBSERVE && let Some((regs, at, scope)) = &mut checks.shadow {
+            let mut visit = Visit { at: *at, scope };
+            let outcome = if !depth_span_inputs(regs) {
+                Outcome::Unresolved("depth_plane_span_operand_absent")
+            } else {
+                match pair {
+                    Some((Some(a), Some(b))) => Outcome::Exact(!overlap(a, b)),
+                    Some(_) => Outcome::Unresolved("depth_plane_extent_not_proved"),
+                    None => Outcome::NotApplicable("depth_plane_unbound"),
+                }
+            };
+            visit.check(DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB), 8, outcome, None);
+        }
         match pair {
             Some((Some(a), Some(b))) => { checks.require(!overlap(a, b), DEPTH_RANGES_OVERLAP, field)?; }
             Some(_) => checks.blocked(field, "proved plane spans"),
@@ -89,6 +102,60 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OB
         }
     }
     Ok(())
+}
+
+fn depth_span_inputs(regs: &Regs) -> bool {
+    let proved = |addr| regs.proven_addr(addr);
+    if ![0x28008, 0x2801c, 0x28040, 0x28044].into_iter().all(proved) { return false; }
+    let zinfo = ctx_reg(regs, 0x28040);
+    let sinfo = ctx_reg(regs, 0x28044);
+    (zinfo & 3 == 0 || [0x28048, 0x28068].into_iter().all(proved))
+        && (sinfo & 1 == 0 || [0x2804c, 0x2806c].into_iter().all(proved))
+        && (!depth_htile_enabled(zinfo) || [0x28014, 0x28078, 0x28abc].into_iter().all(proved))
+}
+
+/// AMD CB/DB BASE and BASE_HI store address bits 39:8 and 47:40 respectively.
+pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option<u32>, mode: Option<u32>, visit: &mut Visit<'_>) {
+    let hi = hi.map(|word| word as u8);
+    let base = lo.zip(hi).map(|(lo, hi)| (u64::from(lo) << 8) | (u64::from(hi) << 40));
+    if let (Some(base), Some(mode)) = (base, mode) {
+        visit.check(rule, part, Outcome::Exact(base_ok(base, mode)), Some(base));
+    } else if let Some(base) = base {
+        visit.check(rule, part, wifdraw::field(None, 32, |mode| base_ok(base, mode)), Some(base));
+    } else {
+        let record = |block: u64, visit: &mut Visit<'_>| {
+            visit.check(rule, part, Outcome::DrawDomain(Domain::PlaneBase { lo, hi, low_mask: ((block >> 8) - 1) as u32 }), None);
+        };
+        if let Some(mode) = mode {
+            record(block_bytes(mode).unwrap_or(256), visit);
+        } else {
+            for (guard, representative) in [
+                ("SW_MODE in 0..=3,12..=15,28..=31", 0),
+                ("SW_MODE in 4..=7,20..=23", 4),
+                ("SW_MODE in 8..=11,16..=19,24..=27", 8),
+            ] {
+                visit.guarded(guard, |visit| record(block_bytes(representative).unwrap_or(256), visit));
+            }
+        }
+    }
+}
+
+pub(super) fn what_if_planes(regs: &Regs, visit: &mut Visit<'_>) {
+    const DEPTH: DrawRule = DrawRule::new("draw.depth.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
+    const STENCIL: DrawRule = DrawRule::new("draw.stencil.base", DEPTH_BASE_UNPROVEN, ADDRLIB);
+    let word = |addr| target_word(regs, addr);
+    for (rule, select, format_mask, lo, hi, guard) in [
+        (DEPTH, 0x28040, 3, 0x28048, 0x28068, "DB_Z_INFO.FORMAT!=0"),
+        (STENCIL, 0x28044, 1, 0x2804c, 0x2806c, "DB_STENCIL_INFO.FORMAT=1"),
+    ] {
+        let info = word(select);
+        let check = |visit: &mut Visit<'_>| what_if_base(rule, 8, word(lo), word(hi), info.map(|info| (info >> 4) & 31), visit);
+        match info {
+            Some(info) if info & format_mask == 0 => visit.check(rule, 8, Outcome::NotApplicable("plane_unbound"), None),
+            Some(_) => check(visit),
+            None => visit.guarded(guard, check),
+        }
+    }
 }
 
 /// The question `planes_disjoint` was last asked and its answer: the target, the HTILE base and PIPE_ALIGNED.

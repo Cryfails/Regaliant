@@ -60,10 +60,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
-    DsFacts, EmitState, EmitViewport as Viewport, RasterEmission, RasterFacts, Seven, scissor_of, POINT_SIZE_ONE,
+    BiasUnit, DsFacts, EmitState, EmitViewport as Viewport, RasterEmission, RasterFacts, Seven, StencilWords, scissor_of, POINT_SIZE_ONE,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
-use crate::gpu::native_pass::tables;
+use crate::gpu::native_pass::{rres_sampler::SampleUses, tables};
 use crate::gpu::desc::Tsharp;
 use crate::gpu::desc::Resolved;
 use crate::gpu::shaders::Translated;
@@ -881,25 +881,44 @@ fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'sta
 
 /// [`instance_slot_of`] for a draw known to be indirect or not.
 fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'static str> {
-    if !indirect {
-        // The one form of the vertex stage (`stagedecode`) takes the start instance from its slot in every draw: a
-        // direct draw passes the slot's user word as its first instance (`first_instance_of`).
-        return Ok(match pair.instance {
-            Instance::Slot(slot) => Some(slot),
-            _ => None,
-        });
-    }
+    instance_location::<false>(pair, InstanceLocation::Program { indirect }).value
+}
+
+#[derive(Clone, Copy)]
+enum InstanceLocation {
+    Program { indirect: bool },
+    IndirectPacket(u32),
+}
+
+#[inline]
+fn instance_location<const OBSERVE: bool>(
+    pair: &StagePair, location: InstanceLocation,
+) -> ProductionCheck<Result<Option<u8>, &'static str>> {
     let decoded = match pair.instance {
-        Instance::Unread => return Err(refusal::INSTANCE_SLOT_UNREAD),
-        Instance::NoSlot => None,
-        Instance::Slot(slot) => Some(slot),
+        Instance::Unread => Err(refusal::INSTANCE_SLOT_UNREAD),
+        Instance::NoSlot => Ok(None),
+        Instance::Slot(slot) => Ok(Some(slot)),
     };
-    if let Some(check) = pair.slot_check {
-        if check != Ok(decoded) {
-            return Err(refusal::INSTANCE_SLOT_UNREAD);
-        }
-    }
-    Ok(decoded)
+    let result = match location {
+        // The direct draw passes the declared user word as its first instance.
+        InstanceLocation::Program { indirect: false } => Ok(decoded.ok().flatten()),
+        InstanceLocation::Program { indirect: true } => decoded.and_then(|slot| {
+            if pair.slot_check.is_some_and(|proof| proof != Ok(slot)) {
+                Err(refusal::INSTANCE_SLOT_UNREAD)
+            } else {
+                Ok(slot)
+            }
+        }),
+        InstanceLocation::IndirectPacket(word) => decoded.and_then(|slot| {
+            if word == 0 || slot.is_some_and(|slot| word == GS_USER_DATA + u32::from(slot)) {
+                Ok(slot)
+            } else {
+                Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH)
+            }
+        }),
+    };
+    ProductionCheck::new::<OBSERVE>("draw.rs::instance_location", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
 /// What a stage's preparation reads: guest words through the walk's arena, and the image store (whether a sampled image
@@ -935,7 +954,7 @@ pub trait Stages {
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
-    /// Prepare stages with cached evidence for strict replay depth and stencil.
+    /// Prepare stages with cached depth and stencil evidence for saved replay.
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
@@ -1658,26 +1677,109 @@ pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, se
 /// culling the face's draw has (`drawstate::FRONT_FACES_ONLY` or `BACK_FACES_ONLY`, which replace the draw's two cull bits), so
 /// the cull mode, the depth bias and the polygon mode are the one face's. `None`: the draw's own.
 pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
-    state_of_faces_with::<false>(regs, t, facts, sel, indexed, faces)
+    state_of_faces_with::<false>(regs, t, facts, sel, indexed, faces).value
 }
 
-fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
+// State decisions used by the draw recorder. A replay asks for the same
+// decision without having to construct or submit a Vulkan command.
+mod state_predicate {
+    use super::*;
+    use super::super::drawstate as ds;
+
+    macro_rules! result_checks {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:block)*) => {
+            $(
+                #[inline]
+                pub(super) fn $name<const OBSERVE: bool>($($arg: $ty),*) -> ProductionCheck<Result<$ret, &'static str>> {
+                    let result = $body;
+                    ProductionCheck::new::<OBSERVE>(concat!("draw.rs::state_predicate::", stringify!($name)),
+                        result, |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+                }
+            )*
+        };
+    }
+
+    result_checks! {
+        topology(prim: u32) -> vk::PrimitiveTopology => {
+            ds::primitive(prim).and_then(|primitive| match primitive {
+                ds::Prim::Topology(topology) => Ok(topology),
+                // The translator lane owns rectangle expansion.
+                ds::Prim::Rect => Err(refusal::RECT_LIST),
+            })
+        }
+        polygon_mode(mode: u32, rect: bool) -> vk::PolygonMode => { ds::polygon_mode(mode, rect) }
+        points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> u16 => { ds::points(topology, polygon, vs_out, size, minmax) }
+        vertex_outputs(vs_out: u32, fill: bool) -> () => { ds::vs_out_outputs(vs_out, fill) }
+        assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool) -> () => { ds::assembly(mode, window_offset, vs_out, strmout, cliprect_rule, lines) }
+        line_mode(word: u32, lines: bool) -> vk::LineRasterizationModeEXT => { ds::line_mode(word, lines) }
+        line_width(word: u32, lines: bool) -> u32 => { ds::line_width(word, lines) }
+        shader_control(word: u32) -> () => { ds::shader_control(word) }
+        raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> () => { ds::raster_registers_ms(regs, lines, points, msaa) }
+        depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
+        depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
+        stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
+        sample_mask(w0: u32, w1: u32) -> [u32; 2] => { ds::sample_mask(w0, w1) }
+        alpha_to_coverage(word: u32) -> bool => { ds::alpha_to_coverage(word) }
+        viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> [u32; 6] => { ds::viewport(vte, console, range_free, negative_one) }
+        clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> (bool, bool, bool) => { ds::clip_volume(clip, render_override, zmin, zmax, depth) }
+        logic_operation(rop3: u32) -> Option<vk::LogicOp> => { ds::logic_op(rop3) }
+    }
+
+    #[inline]
+    pub(super) fn viewport_clamp<const OBSERVE: bool>(clip: u32, zmin: u32, zmax: u32, depth: [u32; 2], user: Option<[u32; 2]>) -> ProductionCheck<bool> {
+        let fits = ds::viewport_clamp_matches(clip, zmin, zmax, depth, user);
+        ProductionCheck::new::<OBSERVE>("draw.rs::state_predicate::viewport_clamp", fits, |fits| {
+            if *fits { Ok(()) } else { Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP) }
+        })
+    }
+
+    #[inline]
+    pub(super) fn blend_equation<const OBSERVE: bool>(control: u32) -> ProductionCheck<Result<tables::BlendEquation, &'static str>> {
+        let equation = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED);
+        ProductionCheck::new::<OBSERVE>("draw.rs::state_predicate::blend_equation", equation,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    pub(super) fn blend_offer<const OBSERVE: bool>(
+        format: vk::Format, offer: impl FnOnce(vk::Format) -> Option<bool>,
+    ) -> ProductionCheck<Option<bool>> {
+        let offered = offer(format);
+        ProductionCheck::new::<OBSERVE>("draw.rs::state_predicate::blend_offer", offered, |offered| match offered {
+            Some(true) => Ok(()),
+            Some(false) => Err(ds::refusal::BLEND_FORMAT),
+            None => Err("unknown:blend_format:device_offer"),
+        })
+    }
+
+    #[inline]
+    pub(super) fn logic_format<const OBSERVE: bool>(format: vk::Format) -> ProductionCheck<bool> {
+        let fits = ds::takes_logic_op(format);
+        ProductionCheck::new::<OBSERVE>("draw.rs::state_predicate::logic_format", fits, |fits| {
+            if *fits { Ok(()) } else { Err(ds::refusal::LOGIC_OP_FLOAT) }
+        })
+    }
+}
+
+fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> ProductionCheck<Result<EmitState, &'static str>> {
+    let result = state_of_faces_inner::<OBSERVE>(regs, t, facts, sel, indexed, faces);
+    ProductionCheck::new::<OBSERVE>("draw.rs::state_of_faces_with", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+}
+
+fn state_of_faces_inner<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
     // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
     let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    let topology = match ds::primitive(prim)? {
-        ds::Prim::Topology(t) => t,
-        // The rectangle list: the translator lane's rectangle expansion (`rect_list_gs`) owns it.
-        ds::Prim::Rect => return Err(refusal::RECT_LIST),
-    };
+    let topology = state_predicate::topology::<false>(prim).value?;
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
-    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
+    let viewport = state_predicate::viewport::<false>(ctx(regs, 0x28818), console, range_free, negative_one).value?;
     let (rects, vport) = targets::scissor_words(regs);
     let s = scissor_of(rects, vport, area);
     let scissor = vk::Rect2D {
@@ -1688,24 +1790,24 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         Some(only) => (ctx(regs, 0x28814) & !3) | only,
         None => ctx(regs, 0x28814),
     };
-    let polygon = ds::polygon_mode(mode, false)?;
+    let polygon = state_predicate::polygon_mode::<false>(mode, false).value?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    let point_size = ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
-    ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
+    let point_size = state_predicate::points::<false>(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04)).value?;
+    state_predicate::assembly::<false>(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines).value?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
-    ds::vs_out_outputs(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)?;
-    ds::shader_control(ctx(regs, 0x2880C))?;
-    ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)?;
+    state_predicate::vertex_outputs::<false>(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL).value?;
+    state_predicate::shader_control::<false>(ctx(regs, 0x2880C)).value?;
+    state_predicate::raster_registers_ms::<false>(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1).value?;
     let dctl = ctx(regs, 0x28800);
     let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
-    let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
-    let (bias_on, bias, _, bias_unit) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let stencil = state_predicate::stencil::<false>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test).value?;
+    let (bias_on, bias, _, bias_unit) = state_predicate::depth_bias::<false>(regs, mode, false, t.depth.map(|d| d.format)).value?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1721,15 +1823,12 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         bias,
     };
     let (depth_clamp, depth_clip, discard) =
-        ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])?;
+        state_predicate::clip_volume::<false>(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]).value?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
     let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
-    if let Some(r) = clamp_range {
-        let unit = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
-        if !range_free && !(unit(r[0]) && unit(r[1])) {
-            return Err(ds::refusal::CLAMP_RANGE);
-        }
+    if !clamp_range_fits(range_free, clamp_range) {
+        return Err(ds::refusal::CLAMP_RANGE);
     }
     // The viewports 1 to 15 of a draw whose vertex stage writes the viewport index (`drawstate::vs_out_viewports`): each from its own transform
     // words and viewport scissor, and its depth clamp the one Vulkan clamps it to. A slot never programmed (all six words zero) is no viewport:
@@ -1745,8 +1844,8 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
                 extra.push((Viewport(viewport), vk::Rect2D::default()));
                 continue;
             }
-            let v = ds::viewport(ctx(regs, 0x28818), words, range_free, negative_one)?;
-            if !ds::viewport_clamp_matches(ctx(regs, 0x28810), ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), [v[4], v[5]], clamp_range) {
+            let v = state_predicate::viewport::<false>(ctx(regs, 0x28818), words, range_free, negative_one).value?;
+            if !state_predicate::viewport_clamp::<false>(ctx(regs, 0x28810), ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), [v[4], v[5]], clamp_range).value {
                 return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
             }
             let (rects, vport) = targets::scissor_words_at(regs, n);
@@ -1758,12 +1857,12 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         }
     }
     // The seven fields: what the registers prove, or a refusal.
-    let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
+    let (bounds_on, depth_bounds) = state_predicate::depth_bounds::<false>(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)).value?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
-    let logic = ds::logic_op(rop3)?;
+    let logic = state_predicate::logic_operation::<false>(rop3).value?;
     let seven = Seven {
-        sample_mask: ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))?,
-        alpha_to_coverage: ds::alpha_to_coverage(ctx(regs, 0x28B70))?,
+        sample_mask: state_predicate::sample_mask::<false>(ctx(regs, 0x28C38), ctx(regs, 0x28C3C)).value?,
+        alpha_to_coverage: state_predicate::alpha_to_coverage::<false>(ctx(regs, 0x28B70)).value?,
         alpha_to_one: false,
         logic_enable: logic.is_some(),
         logic_op: logic,
@@ -1777,7 +1876,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
     let emission = RasterEmission {
         discard,
         polygon,
-        line_width: ds::line_width(ctx(regs, 0x28A08), lines)?,
+        line_width: state_predicate::line_width::<false>(ctx(regs, 0x28A08), lines).value?,
         // The rasterizer's samples (`msaa::decide`, in `Targets::raster`): the count of the bound attachments, one for every draw of the saved frames.
         samples: vk::SampleCountFlags::from_raw(t.raster.samples),
     };
@@ -1785,7 +1884,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
     state.extra = extra;
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
-    state.line_mode = ds::line_mode(ctx(regs, 0x28BDC), lines)?;
+    state.line_mode = state_predicate::line_mode::<false>(ctx(regs, 0x28BDC), lines).value?;
     state.clamp_range = clamp_range;
     state.sample_locations = t.raster.locations;
     state.depth_attached = t.depth.is_some();
@@ -1802,7 +1901,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
     for (i, slot) in t.colors.iter().enumerate() {
         let Some(slot) = slot else { continue };
         let control = ctx(regs, 0x28780 + 4 * i as u32);
-        let enable = control & (1 << 30) != 0;
+        let enable = !blend_disabled(control);
         let mut blend = state.colors[i];
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
@@ -1814,10 +1913,13 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
             // The equation (its factors, SRC1_* among them) is read only for a slot that blends: a bypassed slot never picks the dual-source
             // form (`form_need` reads `blend.enable`) and is never refused for an equation it does not use.
             if !super::targetstate::slot_bypasses_blend(ctx(regs, 0x28C70 + 0x3C * i as u32)) {
-                let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
+                let e = state_predicate::blend_equation::<false>(control).value?;
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
-                let blendable = if OBSERVE { ds::observed_blend_offer(slot.format).ok_or("unknown:blend_format:device_offer")? } else { ds::blendable(slot.format) };
+                let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
+                    if OBSERVE { ds::observed_blend_offer(format) } else { Some(ds::blendable(format)) }
+                }).value
+                    .ok_or("unknown:blend_format:device_offer")?;
                 if !blendable {
                     return Err(ds::refusal::BLEND_FORMAT);
                 }
@@ -1832,7 +1934,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
                 if enable {
                     return Err(ds::refusal::LOGIC_OP_BLEND);
                 }
-                if !ds::takes_logic_op(slot.format) {
+                if !state_predicate::logic_format::<false>(slot.format).value {
                     return Err(ds::refusal::LOGIC_OP_FLOAT);
                 }
             } else {
@@ -1841,7 +1943,7 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
         }
         state.colors[i] = blend;
     }
-    if rop_slots.0 && rop_slots.1 {
+    if !logic_slots_compatible(rop_slots) {
         return Err(ds::refusal::LOGIC_OP_SLOTS);
     }
     if count > 0 {
@@ -1894,9 +1996,37 @@ pub enum Item {
     Formatted { res: usize },
 }
 
+enum SamplerUse<'a> {
+    Single { smp: usize, bindless: bool },
+    Pair(&'a PairRow),
+}
+
+enum SamplerUses {
+    Single(SampleUses),
+    Pair(Vec<(PairKey, SampleUses)>),
+}
+
+impl SamplerUses {
+    fn single(self) -> SampleUses {
+        let Self::Single(uses) = self else { unreachable!("single sampler decision") };
+        uses
+    }
+
+    fn pair(self) -> Vec<(PairKey, SampleUses)> {
+        let Self::Pair(uses) = self else { unreachable!("paired sampler decision") };
+        uses
+    }
+}
+
 impl StageIo {
     /// The stage's bindings this lane binds; any other kind is refused by name (nothing is bound as a guess).
     pub fn items(&self) -> Result<Vec<Item>, &'static str> {
+        self.items_check::<false>().value
+    }
+
+    #[inline]
+    fn items_check<const OBSERVE: bool>(&self) -> ProductionCheck<Result<Vec<Item>, &'static str>> {
+        let result = (|| -> Result<Vec<Item>, &'static str> {
         if self.address_mode {
             return Err(refusal::ADDRESS_MODE);
         }
@@ -1939,6 +2069,9 @@ impl StageIo {
             }
         }
         Ok(out)
+        })();
+        ProductionCheck::new::<OBSERVE>("draw.rs::items_check", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
 
     /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
@@ -1989,6 +2122,16 @@ impl StageIo {
         }
     }
 
+    #[inline]
+    fn table_extent_admission<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<usize, &'static str>> {
+        let result = self.table_extent_len(res).and_then(|len| {
+            super::bindless::table_gate(len as u64)?;
+            Ok(len)
+        });
+        ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::table_extent_admission", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
     /// Shader reach for a vector V# without a byte limit.
     pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
         if !v.unchecked() {
@@ -2034,7 +2177,17 @@ impl StageIo {
     }
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
+    #[inline]
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        self.buffer_decision::<false>(res).result
+    }
+
+    #[inline]
+    fn buffer_decision<const OBSERVE: bool>(&self, res: usize) -> DrawDecision<(GuestRange, u32, u32)> {
+        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, self.resolve_buffer(res))
+    }
+
+    fn resolve_buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
         // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
         // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
@@ -2079,19 +2232,39 @@ impl StageIo {
     }
 
     fn texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
-        match self.resources.get(res) {
-            Some(Resolved::Image(t)) => Ok(t.raw),
-            Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
-            _ => Err(refusal::BINDING_MISMATCH),
-        }
+        self.image_descriptor::<false>(res, false).value
+    }
+
+    #[inline]
+    fn image_descriptor<const OBSERVE: bool>(&self, res: usize, write: bool) -> ProductionCheck<Result<[u32; 8], &'static str>> {
+        let result = if write && !self.is_written(res) {
+            Err(refusal::BINDING_MISMATCH)
+        } else {
+            match self.resources.get(res) {
+                Some(Resolved::Image(t)) => Ok(t.raw),
+                Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
+                _ => Err(refusal::BINDING_MISMATCH),
+            }
+        };
+        ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::image_descriptor", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
 
     /// The entries of an image table resource (None: no usable T#).
     fn table(&self, res: usize) -> Result<&[Option<Tsharp>], &'static str> {
+        self.table_check::<false>(res).value
+    }
+
+    #[inline]
+    fn table_check<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<&[Option<Tsharp>], &'static str>> {
+        let result = (|| -> Result<&[Option<Tsharp>], &'static str> {
         match self.resources.get(res) {
             Some(Resolved::ImageTable(e)) => Ok(e),
             _ => Err(refusal::BINDING_MISMATCH),
         }
+        })();
+        ProductionCheck::new::<OBSERVE>("draw.rs::table_check", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
 
     fn empty_image_table(&self, res: usize) -> bool {
@@ -2100,17 +2273,23 @@ impl StageIo {
 
     /// The T# a stage stores to: the resource must be one the stage's code writes.
     fn storage_texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
-        if !self.is_written(res) {
-            return Err(refusal::BINDING_MISMATCH);
-        }
-        self.texture(res)
+        self.image_descriptor::<false>(res, true).value
     }
 
     fn sampler(&self, res: usize) -> Result<[u32; 4], &'static str> {
+        self.sampler_check::<false>(res).value
+    }
+
+    #[inline]
+    fn sampler_check<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<[u32; 4], &'static str>> {
+        let result = (|| -> Result<[u32; 4], &'static str> {
         match self.resources.get(res) {
             Some(Resolved::Sampler(s)) => Ok(*s),
             _ => Err(refusal::BINDING_MISMATCH),
         }
+        })();
+        ProductionCheck::new::<OBSERVE>("draw.rs::sampler_check", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
 
     /// The border colour mapping sampler resource `smp` needs for the image whose T# is `t` (`images::border_map`: an opaque black S#
@@ -2169,7 +2348,21 @@ impl StageIo {
     /// opaque black border needs it (transparent black and opaque white hold one value in every component: a selector of 0 or 1 gives
     /// the constant the T# names whatever the border holds). In the fixed layout (no pair rows) one binding is one sampler object, so
     /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
-    fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
+    fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<SampleUses, &'static str> {
+        self.sampler_use::<false>(SamplerUse::Single { smp, bindless }).value.map(SamplerUses::single)
+    }
+
+    #[inline]
+    fn sampler_use<const OBSERVE: bool>(&self, kind: SamplerUse<'_>) -> ProductionCheck<Result<SamplerUses, &'static str>> {
+        let result = match kind {
+            SamplerUse::Single { smp, bindless } => self.single_sampler_uses(smp, bindless).map(SamplerUses::Single),
+            SamplerUse::Pair(p) => self.pair_sampler_uses(p).map(SamplerUses::Pair),
+        };
+        ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::sampler_use", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    fn single_sampler_uses(&self, smp: usize, bindless: bool) -> Result<SampleUses, &'static str> {
         let mut any = false;
         let uses = || self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0));
         let ok = uses().all(|&(img, _, plain, dim)| {
@@ -2240,8 +2433,12 @@ impl StageIo {
     /// mip, aniso-bias, lod-bias-sec"): a sampler held per pair has one object for each image, so one S# used with images of different
     /// perf_mod is one sampler object for each, with its own folded bias (`SampleUses::perf_mod`). Cost: a field read per pair or table entry
     /// of an S# with a secondary bias, nothing for any other S#.
-    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(PairKey, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
-        let base = self.uses_of(p.smp, false, true)?;
+    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(PairKey, SampleUses)>, &'static str> {
+        self.sampler_use::<false>(SamplerUse::Pair(p)).value.map(SamplerUses::pair)
+    }
+
+    fn pair_sampler_uses(&self, p: &PairRow) -> Result<Vec<(PairKey, SampleUses)>, &'static str> {
+        let base = self.single_sampler_uses(p.smp, true)?;
         let words = match self.resources.get(p.smp) {
             Some(Resolved::Sampler(s)) => Some(*s),
             _ => None,
@@ -2357,6 +2554,18 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
 /// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
 /// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw). A
 /// dispatch's table entries ask the same.
+#[inline]
+fn table_entry_admission<const OBSERVE: bool>(
+    unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore,
+    entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach,
+) -> ProductionCheck<Result<(), &'static str>> {
+    let result = match entry {
+        Some(entry) => table_entry_unproven(unrun, images, &entry.raw, reach).map_or(Ok(()), Err),
+        None => Err("unusable_in_prepare"),
+    };
+    ProductionCheck::new::<OBSERVE>("draw.rs::table_entry_admission", result, |result| *result)
+}
+
 pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
     if !unrun.is_replay() {
         return None;
@@ -2493,6 +2702,32 @@ fn stored_buffer_slot(program: &GraphicsProgram, stage: GfxStage, res: usize) ->
 
 /// The store names every resource the translation binds (`store_bindings_differ` otherwise).
 fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
+    program_binding_check::<false>(program, ProgramBinding::Resources(stage, items)).value
+}
+
+enum ProgramBinding<'a> {
+    Pixel(&'a StagePair),
+    Resources(GfxStage, &'a [Item]),
+}
+
+#[inline]
+fn program_binding_check<const OBSERVE: bool>(
+    program: &GraphicsProgram, binding: ProgramBinding<'_>,
+) -> ProductionCheck<Result<(), &'static str>> {
+    let result = match binding {
+        ProgramBinding::Pixel(pair) => {
+            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+                Ok(())
+            } else {
+                Err(refusal::STORE_BINDINGS_DIFFER)
+            }
+        }
+        ProgramBinding::Resources(stage, items) => check_program_resources(program, stage, items),
+    };
+    ProductionCheck::new::<OBSERVE>("draw.rs::program_binding_check", result, |result| *result)
+}
+
+fn check_program_resources(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
     let named = |res: usize, kind: BindKind| program.bindings.iter().any(|(s, b)| *s == stage && b.res as usize == res && b.kind == kind);
     for item in items {
         let ok = match *item {
@@ -2648,6 +2883,14 @@ fn has_image_jobs(pair: &StagePair) -> bool {
 
 fn stores_gpu_image(io: &StageIo) -> bool {
     io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table)
+}
+
+#[inline]
+fn pixel_storage_admission<const OBSERVE: bool>(
+    regs: &Regs, tgt: &Targets, early_tests: bool, order: Option<targets::PsOrder>,
+) -> ProductionCheck<Result<(), &'static str>> {
+    let result = pixel_storage_checks(regs, tgt, early_tests, order, Err);
+    ProductionCheck::new::<OBSERVE>("draw.rs::pixel_storage_admission", result, |result| *result)
 }
 
 fn pixel_storage_checks(regs: &Regs, tgt: &Targets, early_tests: bool, order: Option<targets::PsOrder>,
@@ -2972,7 +3215,7 @@ enum Issue {
 
 /// The rectangle of its target a draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
-/// issue. `split`: a draw made once for each face has the state of one face only. Only strict replay can use saved vertex bytes.
+/// issue. `split`: a draw made once for each face has the state of one face only. Saved vertex bytes must have current contents.
 fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: Option<&dyn coverproof::FetchMem>) -> Result<reads::Rect, &'static str> {
     let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
     if split {
@@ -3091,23 +3334,156 @@ const fn record_bytes(indexed: bool) -> u64 {
     if indexed { 20 } else { 16 }
 }
 
-/// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
-fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
-    super::ranges::guest_range(range.base, range.len)?;
-    let arena = cx.io.arena;
-    let buf = arena.locate(range)?;
-    if let Some(kind) = arena.save_hole(range) {
-        // Pages the CPU rewrote between reads, each with the version this submission sees in the save, are put on the
-        // device before the draw (`swap_pages`); any other hole stays the draw's refusal.
-        if super::guest::rewrote_pages(arena, &[], sub, range).is_none() {
-            // `--run-all`: the range's bytes are whatever the arena holds, and the draw is tainted by the save's own hole.
-            if !cx.unrun.run_all() {
-                return Err(save_kind_name(kind));
-            }
-            cx.unrun.taint_note(save_kind_name(kind), range.base, &[]);
+// The decision retains which gate selected the branch and its original refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrawGate {
+    InstanceCount,
+    IndirectBase,
+    RangeShape,
+    RangePlacement,
+    BufferDescriptor,
+    EmptyBuffer,
+    ImageTableIndex,
+    Production(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrawBranch {
+    Accepted(DrawGate),
+    Refused(DrawGate, &'static str),
+}
+
+#[cfg(test)]
+impl DrawBranch {
+    pub(super) fn predicate(self) -> &'static str {
+        let gate = match self {
+            Self::Accepted(gate) | Self::Refused(gate, _) => gate,
+        };
+        match gate {
+            DrawGate::InstanceCount => "draw.rs::instance_count_proof",
+            DrawGate::IndirectBase => "draw.rs::indirect_base_proof",
+            DrawGate::RangeShape => "draw.rs::draw_range_shape",
+            DrawGate::RangePlacement => "draw.rs::draw_range_placement",
+            DrawGate::BufferDescriptor => "draw.rs::StageIo::buffer_decision",
+            DrawGate::EmptyBuffer => "draw.rs::DrawLane::empty_buffer",
+            DrawGate::ImageTableIndex => "rdna/translate/mod.rs::ImageTableIndex::below",
+            DrawGate::Production(function) => function,
         }
     }
-    if buf.offset % align != 0 {
+}
+
+enum EmptyBuffer {
+    Address,
+    Descriptor,
+}
+
+pub(super) struct ProductionCheck<T> {
+    pub(super) value: T,
+    pub(super) branch: Option<DrawBranch>,
+}
+
+impl<T> ProductionCheck<T> {
+    #[inline]
+    pub(super) fn new<const OBSERVE: bool>(
+        function: &'static str, value: T, verdict: impl FnOnce(&T) -> Result<(), &'static str>,
+    ) -> Self {
+        let branch = if OBSERVE {
+            let gate = DrawGate::Production(function);
+            Some(match verdict(&value) {
+                Ok(()) => DrawBranch::Accepted(gate),
+                Err(name) => DrawBranch::Refused(gate, name),
+            })
+        } else {
+            None
+        };
+        Self { value, branch }
+    }
+}
+
+struct DrawDecision<T> {
+    result: Result<T, &'static str>,
+    branch: Option<DrawBranch>,
+}
+
+impl<T> DrawDecision<T> {
+    #[inline]
+    fn new<const OBSERVE: bool>(gate: DrawGate, result: Result<T, &'static str>) -> Self {
+        let branch = if OBSERVE {
+            Some(match &result {
+                Ok(_) => DrawBranch::Accepted(gate),
+                Err(reason) => DrawBranch::Refused(gate, reason),
+            })
+        } else {
+            None
+        };
+        Self { result, branch }
+    }
+}
+
+#[inline]
+fn instance_count_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<()> {
+    let result = if c.num_instances_set { Ok(()) } else { Err(refusal::NUM_INSTANCES_UNSET) };
+    DrawDecision::new::<OBSERVE>(DrawGate::InstanceCount, result)
+}
+
+#[inline]
+fn indirect_base_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<u64> {
+    let result = if c.bases_unknown & 1 == 0 { Ok(c.draw_indirect_base) } else { Err(refusal::SET_BASE_UNKNOWN) };
+    DrawDecision::new::<OBSERVE>(DrawGate::IndirectBase, result)
+}
+
+#[inline]
+fn draw_range_shape<const OBSERVE: bool>(range: GuestRange) -> DrawDecision<GuestRange> {
+    DrawDecision::new::<OBSERVE>(DrawGate::RangeShape, super::ranges::guest_range(range.base, range.len))
+}
+
+#[inline]
+fn draw_range_placement<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, range: GuestRange) -> DrawDecision<BufRef> {
+    DrawDecision::new::<OBSERVE>(DrawGate::RangePlacement, arena.locate(range))
+}
+
+fn range_offset_aligned(offset: u64, align: u64) -> bool {
+    range_offset_aligned_check::<false>(offset, align).value
+}
+
+#[inline]
+fn range_offset_aligned_check<const OBSERVE: bool>(offset: u64, align: u64) -> ProductionCheck<bool> {
+    let value = offset % align == 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::range_offset_aligned_check", value, |value| {
+        if *value { Ok(()) } else { Err("draw_range_misaligned") }
+    })
+}
+
+fn place_save_hole(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> Option<&str> {
+    place_save_hole_check::<false>(arena, sub, range).value
+}
+
+#[inline]
+fn place_save_hole_check<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> ProductionCheck<Option<&str>> {
+    let hole = arena.save_hole(range).filter(|_| super::guest::rewrote_pages(arena, &[], sub, range).is_none());
+    ProductionCheck::new::<OBSERVE>("draw.rs::place_save_hole_check", hole, |hole| hole.map_or(Ok(()), |kind| Err(save_kind_name(kind))))
+}
+
+#[inline]
+fn stage_save_hole_check<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> ProductionCheck<Option<&str>> {
+    let hole = super::guest::unversioned_save_hole(arena, sub, range);
+    ProductionCheck::new::<OBSERVE>("draw.rs::stage_save_hole_check", hole, |hole| hole.map_or(Ok(()), |kind| Err(save_kind_name(kind))))
+}
+
+/// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
+fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
+    draw_range_shape::<false>(range).result?;
+    let arena = cx.io.arena;
+    let buf = draw_range_placement::<false>(arena, range).result?;
+    // Rewritten pages with a saved version are put on the device before the draw.
+    if let Some(kind) = place_save_hole(arena, sub, range) {
+        // Run-all reads what the arena holds and taints the draw.
+        if !cx.unrun.run_all() {
+            return Err(save_kind_name(kind));
+        }
+        cx.unrun.taint_note(save_kind_name(kind), range.base, &[]);
+    }
+    if !range_offset_aligned(buf.offset, align) {
         return Err(misaligned);
     }
     Ok(Place { range, buf })
@@ -3128,13 +3504,31 @@ fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str>
     }
 }
 
-pub(super) fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
+// Minimum payload words, excluding the PM4 header (AMD PAL PFP draw packet definitions).
+#[inline]
+fn draw_packet_words(opcode: u32) -> usize {
+    match opcode {
+        op::DRAW_INDEX_AUTO => 2,
+        op::DRAW_INDEX_2 => 5,
+        op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 4,
+        op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => 9,
+        _ => 0,
+    }
+}
+
+fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule};
     shadow.check(at, Rule::DrawPredication, 0, Outcome::Exact(!c.predicated), None);
     if c.predicated {
-        shadow.check(at, Rule::DrawRoute, 0, Outcome::Unresolved("draw_predicate_unproved"), None);
-        return;
+        shadow.guarded(at, "draw_predicate_executes", |shadow| what_if_route(at, c, shadow));
+    } else {
+        what_if_route(at, c, shadow);
     }
+}
+
+fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
+    use allwhy::what_if::{Outcome, Rule, wifdraw::Visit};
+    use super::regs::regvalid;
     let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
     match mode {
         Some(mode) => shadow.check(at, Rule::DrawRoute, 0,
@@ -3143,16 +3537,18 @@ pub(super) fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::wh
             Outcome::Finite { encodings: 8, pass_bits: 1 << targets::CB_MODE_RESOLVE }, None),
     }
     if mode == Some(targets::CB_MODE_RESOLVE) {
+        regvalid::what_if_draw(c.regs, c.opcode, true, &mut Visit { at, scope: shadow });
         shadow.check(at, Rule::DrawIndexType, 0, Outcome::NotApplicable("cb_resolve"), None);
     } else if mode.is_none() {
-        shadow.guarded(at, "CB_COLOR_CONTROL.MODE in {0,1}", |shadow| what_if_geometry(at, c, shadow));
+        shadow.guarded(at, "CB_COLOR_CONTROL.MODE=3", |shadow| regvalid::what_if_draw(c.regs, c.opcode, true, &mut Visit { at, scope: shadow }));
+        shadow.guarded(at, "CB_COLOR_CONTROL.MODE!=3", |shadow| what_if_geometry(at, c, shadow));
     } else {
         what_if_geometry(at, c, shadow);
     }
 }
 
 fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
-    use allwhy::what_if::{Outcome, Rule};
+    use allwhy::what_if::{Outcome, Rule, wifdraw::Visit};
     let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
     let initiator = match c.opcode {
         op::DRAW_INDEX_AUTO => 1,
@@ -3164,6 +3560,7 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
             return;
         }
     };
+    super::regs::regvalid::what_if_draw(c.regs, c.opcode, false, &mut Visit { at, scope: shadow });
     vgt::what_if(at, c.regs, indexed, c.payload.get(initiator).copied(), shadow);
     if !indexed {
         shadow.check(at, Rule::DrawIndexType, 0, Outcome::NotApplicable("non_indexed"), None);
@@ -3182,7 +3579,13 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
     };
     let enabled = regs.proven_addr(0x28a94).then(|| targets::ctx(regs, 0x28a94) & 1 != 0);
     let prim = regs.proven_addr(0x30908).then(|| regs.get(Space::Uc, 0x242) & 0x3f);
-    if enabled == Some(false) || prim.is_some_and(|n| !(1..=6).contains(&n)) {
+    let count = match c.opcode {
+        op::DRAW_INDEX_2 => c.payload.get(3).copied(),
+        op::DRAW_INDEX_OFFSET_2 => c.payload.get(2).copied(),
+        op::DRAW_INDEX_INDIRECT_MULTI => c.payload.get(4).copied(),
+        _ => Some(1),
+    };
+    if count == Some(0) || enabled == Some(false) || prim.is_some_and(|n| !(1..=6).contains(&n)) {
         shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::NotApplicable("restart_inactive"), None);
         return;
     }
@@ -3192,13 +3595,24 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         let result = sentinel.map_or(Outcome::MaskEqual { mask: u32::MAX, expected }, |word| Outcome::Exact(word == expected));
         shadow.check(at, Rule::DrawRestartIndex, width as u8, result, sentinel.map(u64::from));
     };
-    match (enabled, prim, width) {
-        (Some(true), Some(_), Some(width)) => assign(shadow, width),
-        (Some(true), Some(_), None) if !regs.proven_addr(0x3090c) => {
+    let by_width = |shadow: &mut allwhy::what_if::Scope| match width {
+        Some(width) => assign(shadow, width),
+        None if !regs.proven_addr(0x3090c) => {
             shadow.guarded(at, "VGT_INDEX_TYPE.INDEX_TYPE=0", |shadow| assign(shadow, 2));
             shadow.guarded(at, "VGT_INDEX_TYPE.INDEX_TYPE=1", |shadow| assign(shadow, 4));
+            shadow.guarded(at, "VGT_INDEX_TYPE.INDEX_TYPE=2..=3", |shadow| {
+                shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::NotApplicable("unsupported_index_type"), None);
+            });
         }
-        _ => shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::Unresolved("restart_selector_or_index_width_unproved"), sentinel.map(u64::from)),
+        None => shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::NotApplicable("unsupported_index_type"), None),
+    };
+    if enabled.is_none() || prim.is_none() || count.is_none() {
+        shadow.guarded(at, "RESET_EN=1&&PRIM_TYPE=1..=6&&draw_count!=0", by_width);
+        shadow.guarded(at, "RESET_EN=0||PRIM_TYPE outside 1..=6||draw_count=0", |shadow| {
+            shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::NotApplicable("restart_inactive"), None);
+        });
+    } else {
+        by_width(shadow);
     }
 }
 
@@ -3222,6 +3636,332 @@ fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+#[inline]
+fn framebuffer_fits((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> bool {
+    framebuffer_fits_check::<false>((w, h), (max_w, max_h)).value
+}
+
+#[inline]
+fn framebuffer_fits_check<const OBSERVE: bool>((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> ProductionCheck<bool> {
+    let value = w <= max_w && h <= max_h;
+    ProductionCheck::new::<OBSERVE>("draw.rs::framebuffer_fits_check", value, |value| {
+        if *value { Ok(()) } else { Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE) }
+    })
+}
+
+#[inline]
+fn draw_target_state<const OBSERVE: bool>(
+    regs: &Regs, selection: ColorSelect, modes: &crate::gpu::offer_modes::Modes,
+) -> ProductionCheck<Result<(Targets, DsFacts), &'static str>> {
+    let result = targets::decode_with(regs, selection, modes);
+    ProductionCheck::new::<OBSERVE>("draw.rs::draw_target_state", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+}
+
+#[inline]
+fn sample_shading_check<const OBSERVE: bool>(per_sample: bool, caps: Capabilities) -> ProductionCheck<Result<(), &'static str>> {
+    let result = super::msaa::sample_shading_offered(per_sample, caps);
+    ProductionCheck::new::<OBSERVE>("draw.rs::sample_shading_check", result, |result| *result)
+}
+
+#[inline]
+fn scissors_empty_check<const OBSERVE: bool>(state: &EmitState) -> ProductionCheck<bool> {
+    let empty = state.scissors_empty();
+    ProductionCheck::new::<OBSERVE>("draw.rs::scissors_empty_check", empty, |empty| {
+        if *empty { Ok(()) } else { Err("draw_scissors_nonempty") }
+    })
+}
+
+#[inline]
+fn program_mrt_classes<const OBSERVE: bool>(program: &GraphicsProgram, bound: &[Option<vk::Format>; 8]) -> ProductionCheck<Result<(), &'static str>> {
+    let result = crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, bound).map_err(|reason| reason.name());
+    ProductionCheck::new::<OBSERVE>("draw.rs::program_mrt_classes", result, |result| *result)
+}
+
+#[inline]
+fn indirect_count_offer<const OBSERVE: bool>(dev: &dyn DrawDevice) -> ProductionCheck<bool> {
+    let offered = dev.has_draw_indirect_count();
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_count_offer", offered, |offered| {
+        if *offered { Ok(()) } else { Err(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE) }
+    })
+}
+
+#[inline]
+fn indirect_index_backing<const OBSERVE: bool>(count: u32) -> ProductionCheck<bool> {
+    let nonempty = !zero_draw_count(count);
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_index_backing", nonempty, |nonempty| {
+        if *nonempty { Ok(()) } else { Err(refusal::BUFFER_EMPTY) }
+    })
+}
+
+#[inline]
+pub(super) fn sampler_spec_check<const OBSERVE: bool>(
+    words: &[u32; 4], compare: bool, caps: crate::gpu::native_pass::rres_sampler::SamplerCaps,
+    uses: crate::gpu::native_pass::rres_sampler::SampleUses,
+) -> ProductionCheck<Result<crate::gpu::native_pass::rres_sampler::SamplerSpec, crate::gpu::native_pass::rres_sampler::SamplerRefusal>> {
+    use crate::gpu::native_pass::rres_sampler;
+    let result = rres_sampler::decode_for(*words, compare, caps, uses);
+    ProductionCheck::new::<OBSERVE>("draw.rs::sampler_spec_check", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&reason| rres_sampler::refusal_name(reason)))
+}
+
+fn stored_pixel_stage_matches(program: &GraphicsProgram, pair: &StagePair) -> bool {
+    program_binding_check::<false>(program, ProgramBinding::Pixel(pair)).value.is_ok()
+}
+
+fn resolver_jobs_fit(jobs: usize) -> bool {
+    resolver_jobs_fit_check::<false>(jobs).value
+}
+
+#[inline]
+fn resolver_jobs_fit_check<const OBSERVE: bool>(jobs: usize) -> ProductionCheck<bool> {
+    let value = jobs <= resolve::MAX_JOBS;
+    ProductionCheck::new::<OBSERVE>("draw.rs::resolver_jobs_fit_check", value, |value| {
+        if *value { Ok(()) } else { Err(resolve::refusal::TOO_MANY) }
+    })
+}
+
+fn resolver_ring_present(ring: u64) -> bool {
+    resolver_ring_present_check::<false>(ring).value
+}
+
+#[inline]
+fn resolver_ring_present_check<const OBSERVE: bool>(ring: u64) -> ProductionCheck<bool> {
+    let value = ring != 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::resolver_ring_present_check", value, |value| {
+        if *value { Ok(()) } else { Err(resolve::refusal::NO_RING) }
+    })
+}
+
+fn stored_tests_match(program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool) -> bool {
+    stored_tests_match_check::<false>(program, shader, writes, early_and_late).value
+}
+
+#[inline]
+fn stored_tests_match_check<const OBSERVE: bool>(program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool) -> ProductionCheck<bool> {
+    let value = program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late);
+    ProductionCheck::new::<OBSERVE>("draw.rs::stored_tests_match_check", value, |value| {
+        if *value { Ok(()) } else { Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS) }
+    })
+}
+
+fn stored_pops_match(program: &GraphicsProgram, pops: targets::PopsForm) -> bool {
+    stored_pops_match_check::<false>(program, pops).value
+}
+
+#[inline]
+fn stored_pops_match_check<const OBSERVE: bool>(program: &GraphicsProgram, pops: targets::PopsForm) -> ProductionCheck<bool> {
+    let value = program.ps_pops_interlock == (pops == targets::PopsForm::Interlock);
+    ProductionCheck::new::<OBSERVE>("draw.rs::stored_pops_match_check", value, |value| {
+        if *value { Ok(()) } else { Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS) }
+    })
+}
+
+fn storage_stage_supported(stage: GfxStage) -> bool {
+    storage_stage_supported_check::<false>(stage).value
+}
+
+#[inline]
+fn storage_stage_supported_check<const OBSERVE: bool>(stage: GfxStage) -> ProductionCheck<bool> {
+    let value = stage != GfxStage::Vertex;
+    ProductionCheck::new::<OBSERVE>("draw.rs::storage_stage_supported_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::STORAGE_IMAGE_VERTEX) }
+    })
+}
+
+fn blend_disabled(control: u32) -> bool {
+    blend_disabled_check::<false>(control).value
+}
+
+#[inline]
+fn blend_disabled_check<const OBSERVE: bool>(control: u32) -> ProductionCheck<bool> {
+    let value = control & (1 << 30) == 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::blend_disabled_check", value, |value| {
+        if *value { Ok(()) } else { Err(super::drawstate::refusal::LOGIC_OP_BLEND) }
+    })
+}
+
+fn logic_slots_compatible((enabled, disabled): (bool, bool)) -> bool {
+    logic_slots_compatible_check::<false>((enabled, disabled)).value
+}
+
+#[inline]
+fn logic_slots_compatible_check<const OBSERVE: bool>((enabled, disabled): (bool, bool)) -> ProductionCheck<bool> {
+    let value = !(enabled && disabled);
+    ProductionCheck::new::<OBSERVE>("draw.rs::logic_slots_compatible_check", value, |value| {
+        if *value { Ok(()) } else { Err(super::drawstate::refusal::LOGIC_OP_SLOTS) }
+    })
+}
+
+fn depth_plane_load_proved(no_holes: bool, covers: impl FnOnce() -> bool) -> bool {
+    depth_plane_load_proved_check::<false>(no_holes, covers).value
+}
+
+#[inline]
+fn depth_plane_load_proved_check<const OBSERVE: bool>(no_holes: bool, covers: impl FnOnce() -> bool) -> ProductionCheck<bool> {
+    let value = no_holes || covers();
+    ProductionCheck::new::<OBSERVE>("draw.rs::depth_plane_load_proved_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::TARGET_READ) }
+    })
+}
+
+fn resolver_jobs(pair: &StagePair, issue: &Issue) -> Result<usize, &'static str> {
+    Ok(pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
+        + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. })))
+}
+
+#[inline]
+fn clamp_range_fits(range_free: bool, clamp: Option<[u32; 2]>) -> bool {
+    clamp_range_fits_check::<false>(range_free, clamp).value
+}
+
+#[inline]
+fn clamp_range_fits_check<const OBSERVE: bool>(range_free: bool, clamp: Option<[u32; 2]>) -> ProductionCheck<bool> {
+    let value = range_free || clamp.is_none_or(|range| range.into_iter().all(|word| (0.0..=1.0).contains(&f32::from_bits(word))));
+    ProductionCheck::new::<OBSERVE>("draw.rs::clamp_range_fits_check", value, |value| {
+        if *value { Ok(()) } else { Err(super::drawstate::refusal::CLAMP_RANGE) }
+    })
+}
+
+#[inline]
+fn index_end_fits(max: u32, offset: u32, count: u32) -> bool {
+    index_end_fits_check::<false>(max, offset, count).value
+}
+
+#[inline]
+fn index_end_fits_check<const OBSERVE: bool>(max: u32, offset: u32, count: u32) -> ProductionCheck<bool> {
+    let value = u64::from(offset) + u64::from(count) <= u64::from(max);
+    ProductionCheck::new::<OBSERVE>("draw.rs::index_end_fits_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::INDEX_PAST_MAX_SIZE) }
+    })
+}
+
+fn draw_opcode_supported(opcode: u32) -> bool {
+    draw_opcode_supported_check::<false>(opcode).value
+}
+
+#[inline]
+fn draw_opcode_supported_check<const OBSERVE: bool>(opcode: u32) -> ProductionCheck<bool> {
+    let value = draw_packet_words(opcode) != 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::draw_opcode_supported_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::DRAW_OPCODE_UNSUPPORTED) }
+    })
+}
+
+fn draw_payload_complete(c: &CommandCtx<'_>) -> bool {
+    draw_packet_body::<false>(c).value.is_some()
+}
+
+#[inline]
+fn draw_packet_body<'a, const OBSERVE: bool>(c: &CommandCtx<'a>) -> ProductionCheck<Option<&'a [u32]>> {
+    let words = c.payload.get(..draw_packet_words(c.opcode));
+    ProductionCheck::new::<OBSERVE>("draw.rs::draw_packet_body", words,
+        |words| words.map(|_| ()).ok_or(refusal::DRAW_OPCODE_UNSUPPORTED))
+}
+
+fn zero_draw_count(count: u32) -> bool {
+    zero_draw_count_check::<false>(count).value
+}
+
+#[inline]
+fn zero_draw_count_check<const OBSERVE: bool>(count: u32) -> ProductionCheck<bool> {
+    let value = count == 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::zero_draw_count_check", value, |value| {
+        if *value { Ok(()) } else { Err("draw_nonzero_work") }
+    })
+}
+
+fn index_start(base: u64, offset: u32, width: u64) -> Option<u64> {
+    index_start_check::<false>(base, offset, width).value
+}
+
+#[inline]
+fn index_start_check<const OBSERVE: bool>(base: u64, offset: u32, width: u64) -> ProductionCheck<Option<u64>> {
+    let value = base.checked_add(u64::from(offset) * width);
+    ProductionCheck::new::<OBSERVE>("draw.rs::index_start_check", value, |value| {
+        if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
+    })
+}
+
+fn indirect_start(base: u64, offset: u32) -> Option<u64> {
+    indirect_start_check::<false>(base, offset).value
+}
+
+#[inline]
+fn indirect_start_check<const OBSERVE: bool>(base: u64, offset: u32) -> ProductionCheck<Option<u64>> {
+    let value = base.checked_add(u64::from(offset));
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_start_check", value, |value| {
+        if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
+    })
+}
+
+const INDIRECT_DRAW_INDEX_LOC: u32 = 0xffff;
+const INDIRECT_START_INDEX_ENABLE: u32 = 1 << 28;
+const INDIRECT_DRAW_INDEX_ENABLE: u32 = 1 << 31;
+const INDIRECT_USE_VGPRS: u32 = 1 << 27;
+const INDIRECT_COUNT_ALIGNMENT: u32 = 3;
+
+fn clear_packet_bits(word: u32, mask: u32) -> bool {
+    clear_packet_bits_check::<false>(word, mask).value
+}
+
+#[inline]
+fn clear_packet_bits_check<const OBSERVE: bool>(word: u32, mask: u32) -> ProductionCheck<bool> {
+    let value = word & mask == 0;
+    ProductionCheck::new::<OBSERVE>("draw.rs::clear_packet_bits_check", value, |value| {
+        if *value { Ok(()) } else { Err("draw_packet_bits_set") }
+    })
+}
+
+fn indirect_count_fits(count: u32, device_limit: u32) -> bool {
+    indirect_count_fits_check::<false>(count, device_limit).value
+}
+
+#[inline]
+fn indirect_count_fits_check<const OBSERVE: bool>(count: u32, device_limit: u32) -> ProductionCheck<bool> {
+    let value = count <= device_limit.max(1);
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_count_fits_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE) }
+    })
+}
+
+#[inline]
+fn indirect_first_instance_offered(caps: Capabilities) -> bool {
+    indirect_first_instance_offered_check::<false>(caps).value
+}
+
+#[inline]
+fn indirect_first_instance_offered_check<const OBSERVE: bool>(caps: Capabilities) -> ProductionCheck<bool> {
+    let value = caps.draw_indirect_first_instance;
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_first_instance_offered_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE) }
+    })
+}
+
+fn indirect_start_loc(word: u32) -> bool {
+    indirect_sgpr_check::<false>(word, true).value
+}
+
+#[inline]
+fn indirect_sgpr_check<const OBSERVE: bool>(word: u32, instance: bool) -> ProductionCheck<bool> {
+    let legal = word == 0 || (instance && (GS_USER_DATA..GS_USER_DATA + 32).contains(&word));
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_sgpr_check", legal, |legal| {
+        if *legal { Ok(()) } else { Err(refusal::INDIRECT_SGPR_LOCS) }
+    })
+}
+
+pub(super) fn indirect_stride_ok(stride: u32, record: u64) -> bool {
+    indirect_stride_ok_check::<false>(stride, record).value
+}
+
+#[inline]
+fn indirect_stride_ok_check<const OBSERVE: bool>(stride: u32, record: u64) -> ProductionCheck<bool> {
+    let value = stride % 4 == 0 && u64::from(stride) >= record;
+    ProductionCheck::new::<OBSERVE>("draw.rs::indirect_stride_ok_check", value, |value| {
+        if *value { Ok(()) } else { Err(refusal::MULTI_STRIDE) }
+    })
 }
 
 /// The hole area of a draw: the first target's base and the draw's scissor.
@@ -3324,7 +4064,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         // `--run-all`: the words were read as the arena holds them where the save does not prove them.
         if run_all {
             for &(base, len) in &io.reads {
-                if let Some(kind) = super::guest::unversioned_save_hole(cx.io.arena, sub, GuestRange { base, len }) {
+                if let Some(kind) = stage_save_hole_check::<false>(cx.io.arena, sub, GuestRange { base, len }).value {
                     found!(save_kind_name(kind), base, Vec::new(), false);
                 }
             }
@@ -3592,21 +4332,8 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 /// Whether the vertex stage takes the start instance from a user word (Some(true)), or none (false), and the refusals of
 /// the packet's start-instance location against that decision: the checks of an indirect draw that need only the stages.
 fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str> {
-    match pair.instance {
-        Instance::Unread => Err(refusal::INSTANCE_SLOT_UNREAD),
-        Instance::Slot(slot) => {
-            if start_loc != 0 && start_loc != GS_USER_DATA + u32::from(slot) {
-                return Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH);
-            }
-            Ok(true)
-        }
-        Instance::NoSlot => {
-            if start_loc != 0 {
-                return Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH);
-            }
-            Ok(false)
-        }
-    }
+    instance_location::<false>(pair, InstanceLocation::IndirectPacket(start_loc)).value
+        .map(|slot| slot.is_some())
 }
 
 impl DrawLane {
@@ -3720,9 +4447,22 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         false
     }
 
-    /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
-    /// V# or pointer): the copy and the kernel cannot be recorded inside a rendering instance, so one that is open ends first, and only when
-    /// a sync is owed (`ImageStore::guest_sync_owed`, one sorted lookup).
+    /// Empty buffer address items use the zero-page path. Descriptor items
+    /// need the device's null-descriptor offer.
+    #[inline]
+    fn empty_buffer<const OBSERVE: bool>(&self, item: Item) -> DrawDecision<EmptyBuffer> {
+        let result = if matches!(item, Item::Address { .. }) {
+            Ok(EmptyBuffer::Address)
+        } else if self.dev.null_descriptors() {
+            Ok(EmptyBuffer::Descriptor)
+        } else {
+            Err(refusal::BUFFER_EMPTY)
+        };
+        DrawDecision::new::<OBSERVE>(DrawGate::EmptyBuffer, result)
+    }
+
+    /// Serve the guest bytes of any image newer than a buffer-like read.
+    /// An owed copy cannot be recorded inside a rendering instance.
     fn serve_images(&mut self, cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
         if r.len == 0 || !cx.images.guest_sync_owed(cx.io.arena, r) {
             return Ok(());
@@ -3895,33 +4635,53 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
     }
 
+    #[inline]
     fn check_index_range(&self, arena: &dyn super::issue::seam::Arena, index: Place) -> Result<(), Skip> {
-        if self.dev.sized_index_binding() || arena.buffer_ends_at(index.range, index.buf) {
+        self.index_binding_proof(arena, Some(index)).expect("index is placed")
+    }
+
+    #[inline]
+    fn index_binding_proof(&self, arena: &dyn super::issue::seam::Arena, index: Option<Place>) -> Option<Result<(), Skip>> {
+        self.index_binding_proof_check::<false>(arena, index).value
+    }
+
+    #[inline]
+    fn index_binding_proof_check<const OBSERVE: bool>(&self, arena: &dyn super::issue::seam::Arena, index: Option<Place>) -> ProductionCheck<Option<Result<(), Skip>>> {
+        let result = (|| -> Option<Result<(), Skip>> {
+        if self.dev.sized_index_binding() {
+            return Some(Ok(()));
+        }
+        let index = index?;
+        Some(if arena.buffer_ends_at(index.range, index.buf) {
             Ok(())
         } else {
             Err(Skip::of("index_buffer_exact_binding_unavailable"))
-        }
+        })
+        })();
+        ProductionCheck::new::<OBSERVE>("draw.rs::index_binding_proof_check", result,
+            |result| {
+            result.as_ref().ok_or("index_backing_unplaced")?.as_ref().map(|_| ()).map_err(|skip| skip.name)
+        })
     }
-
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let Some(&[max_size, offset, count, initiator]) = draw_packet_body::<false>(c).value else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
-        if c.index_base % width != 0 {
+        if !range_offset_aligned(c.index_base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
-        if u64::from(offset) + u64::from(count) > u64::from(max_size) {
+        if !index_end_fits(max_size, offset, count) {
             return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
         }
-        if count == 0 {
+        if zero_draw_count(count) {
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
-        let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
+        let base = index_start(c.index_base, offset, width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
@@ -3935,17 +4695,17 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
     fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
+        let Some(&[max_size, lo, hi, count, initiator]) = draw_packet_body::<false>(c).value else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
-        if base % width != 0 {
+        if !range_offset_aligned(base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
-        if u64::from(count) > u64::from(max_size) {
+        if !index_end_fits(max_size, 0, count) {
             return Err(Skip::of(refusal::INDEX_PAST_MAX_SIZE));
         }
-        if count == 0 {
+        if zero_draw_count(count) {
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
@@ -3967,8 +4727,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let regs = c.regs;
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
-        let words = if multi { 9 } else { 4 };
-        if c.payload.len() < words {
+        if !draw_payload_complete(c) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         let p = |i: usize| c.payload[i];
@@ -3978,45 +4737,43 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
         // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
         // is: `check_indirect`).
-        if p(1) != 0 || (p(2) != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(&p(2))) {
+        if !indirect_sgpr_check::<false>(p(1), false).value || !indirect_start_loc(p(2)) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
-        if c.bases_unknown & 1 != 0 {
-            return Err(Skip::of(refusal::SET_BASE_UNKNOWN));
-        }
+        let indirect_base = indirect_base_proof::<false>(c).result?;
         let record = record_bytes(indexed);
         let caps = self.dev.caps();
         let mut count_addr = None;
         let (count, stride) = if multi {
             let flags = p(3);
             // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
-            if flags & 0xFFFF != 0 || (indexed && flags & (1 << 28) != 0) {
+            if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_LOC) || (indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE)) {
                 return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
             }
-            if !indexed && flags & (1 << 28) != 0 {
+            if !indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE) {
                 return Err(Skip::of(refusal::MULTI_RESERVED_BITS));
             }
-            if flags & (1 << 31) != 0 {
+            if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_ENABLE) {
                 return Err(Skip::of(refusal::MULTI_DRAW_INDEX));
             }
-            if flags & (1 << 27) != 0 {
+            if !clear_packet_bits(flags, INDIRECT_USE_VGPRS) {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
             let (mut count, stride) = (p(4), p(7));
             if flags & (1 << 30) != 0 {
                 // The count is read from memory when the draw executes: min(the word, `count`) records.
-                if !self.dev.has_draw_indirect_count() {
+                if !indirect_count_offer::<false>(&*self.dev).value {
                     return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
                 }
-                if p(5) & 3 != 0 {
+                if !clear_packet_bits(p(5), INDIRECT_COUNT_ALIGNMENT) {
                     return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
                 }
                 count_addr = Some(u64::from(p(5)) | u64::from(p(6)) << 32);
             }
-            if count == 0 {
+            if zero_draw_count(count) {
                 return Ok(None);
             }
-            if count > caps.max_indirect_count.max(1) {
+            if !indirect_count_fits(count, caps.max_indirect_count) {
                 // `--run-all` (stand-in `count_clamped`): the count is cut to the device's limit (`maxDrawIndirectCount`).
                 if !cx.unrun.run_all() {
                     return Err(Skip::of(refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE));
@@ -4024,7 +4781,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 self.stood.push(taint::StandIn { name: "count_clamped", hole: refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE, addr: c.index_base });
                 count = caps.max_indirect_count.max(1);
             }
-            if count > 1 && (stride % 4 != 0 || u64::from(stride) < record) {
+            if count > 1 && !indirect_stride_ok(stride, record) {
                 return Err(Skip::of(refusal::MULTI_STRIDE));
             }
             (count, if count > 1 { stride } else { record as u32 })
@@ -4032,20 +4789,20 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             (1, record as u32)
         };
         // Records may carry a start instance (the GPU wrote them: unread): Vulkan allows that only with the feature.
-        if !caps.draw_indirect_first_instance {
+        if !indirect_first_instance_offered(caps) {
             return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
         }
         let mut width = 0;
         let mut ty = vk::IndexType::UINT16;
         if indexed {
             (ty, width) = index_type_of(regs)?;
-            if c.index_base % width != 0 {
+            if !range_offset_aligned(c.index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
             restart_index_ok(regs, width)?;
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
-        let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
+        let args_base = indirect_start(indirect_base, p(0)).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
         let args_range = GuestRange { base: args_base, len: args_len };
         self.serve_images(cx, args_range)?;
@@ -4058,7 +4815,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             None => None,
         };
         let index = if indexed {
-            if c.index_count == 0 {
+            if !indirect_index_backing::<false>(c.index_count).value {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
@@ -4136,12 +4893,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         Ok(Vec::new())
     }
 
-    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
-        let _ = at;
-        self.dev.draw_start()?;
-        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
-        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
-        if !direct && !indirect {
+    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
+        let start = self.dev.draw_start();
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.result(survey::DRAW_START, 0, &start, None);
+        }
+        start?;
+        if !draw_opcode_supported(c.opcode) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if c.predicated {
@@ -4150,13 +4908,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
         // register is read as 0 for a value the game never gave.
         let proof = super::regs::regvalid::draw(c.regs, c.opcode)?;
-        if !c.num_instances_set {
-            return Err(Skip::of(refusal::NUM_INSTANCES_UNSET));
-        }
+        instance_count_proof::<false>(c).result?;
         // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
         if proof.is_resolve() {
             targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?;
-            let mut drawn = self.resolve_cb::<OBSERVE>(cx, c.regs, *at, evidence.as_deref_mut())?;
+            let mut drawn = self.resolve_cb::<OBSERVE>(cx, c.regs, *at, evidence.as_deref_mut(), shadow)?;
             if cx.unrun.records_uses() {
                 proof.note_defaults(c.regs, &mut drawn.notes);
             }
@@ -4168,33 +4924,55 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             .resolve(|| self.dev.pixel_interlock())?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
-                let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                if !draw_payload_complete(c) {
+                    return Err(refusal::DRAW_OPCODE_UNSUPPORTED.into());
+                }
+                let vertices = c.payload[0];
                 // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
-                vgt::initiator(c.payload.get(1).copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?, 2)?;
-                (vertices != 0).then_some(Issue::Auto(vertices))
+                vgt::initiator(c.payload[1], 2)?;
+                (!zero_draw_count(vertices)).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
             op::DRAW_INDEX_2 => self.plan_index2(c, cx)?,
             _ => self.plan_indirect(c, cx)?,
         };
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.check(survey::ISSUE_PLANNED, 0, allwhy::what_if::Outcome::Selector { taken: planned.is_some(), route: "issue_has_geometry" }, None);
+        }
         let Some(mut issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let stages = if cx.unrun.strict_replay() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
+        let stages = if cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
             self.stages.prepare_depth_cover(regs, &mem)
         } else {
             self.stages.prepare(regs, &mem)
         };
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.result(survey::STAGE_PREPARE, 0, &stages, None);
+        }
         let made = match stages {
             Ok(p) => Ok(p),
             Err(e) => {
                 // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
                 // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
                 // draw depends on it): the same inert draw as below, decided from the code alone.
-                if inert_regs(regs) && matches!(self.stages.code_only(regs, &mem), Ok(stores) if stores.is_empty()) {
-                    self.plan_inert_depth(regs, cx);
+                let regs_inert = inert_regs(regs);
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    visit.check(survey::INERT_REGISTERS, 0, allwhy::what_if::Outcome::Exact(regs_inert), None);
+                }
+                let code = regs_inert.then(|| self.stages.code_only(regs, &mem));
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    let outcome = match &code {
+                        Some(Ok(stores)) => allwhy::what_if::Outcome::Exact(stores.is_empty()),
+                        Some(Err(why)) => allwhy::what_if::Outcome::Unresolved(why),
+                        None => allwhy::what_if::Outcome::NotApplicable("registers_can_write"),
+                    };
+                    visit.check(survey::INERT_STAGE_CODE, 0, outcome, None);
+                }
+                if matches!(code, Some(Ok(stores)) if stores.is_empty()) {
+                    self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
                     return Ok(Drawn::default());
                 }
                 Err(Skip::of(e))
@@ -4233,12 +5011,12 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             // finds the depth image and not a second one of the same memory. Planning records no draw; making the image
             // records its first contents (a clear), which cannot sit inside a rendering instance, so one that is open
             // ends first, and only when an image has to be made.
-            self.plan_inert_depth(regs, cx);
+            self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
             return Ok(Drawn::default());
         }
         if OBSERVE {
             let evidence = evidence.as_deref_mut().expect("run-all evidence");
-            self.observe_stages(at, c, cx, pair, self.stood.is_empty(), evidence);
+            self.observe_stages(at, c, cx, pair, self.stood.is_empty(), evidence, shadow.as_deref_mut());
             evidence.unevaluated("draw_recording:command_buffer");
             evidence.unevaluated("draw_recording:target_and_resource_binding");
             evidence.unevaluated("draw_recording:state_and_descriptor_record");
@@ -4249,19 +5027,27 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence)
+        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence, shadow)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
     /// into the one-sample destination (slot 1, VK_RESOLVE_MODE_AVERAGE_BIT) when it ends, and no draw in it (`targets::decode_resolve`). The open instance
     /// ends first (the uses are declared outside one). The resolve consumes the entire source extent, with no raster scissor.
-    fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, at: At, mut evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
+    fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, at: At, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
         self.end_group();
         cx.images.refill_watch_begin();
         let area = (0, 0, pair.source.width, pair.source.height);
-        let src = cx.images.color_pass_target(&mut cx.io, regs, 0, Some((area, 1)));
-        let dst = cx.images.color_target(&mut cx.io, regs, 1);
+        let src = if OBSERVE && let Some(visit) = &mut shadow {
+            cx.images.color_pass_target_what_if(&mut cx.io, regs, 0, Some((area, 1)), visit)
+        } else {
+            cx.images.color_pass_target(&mut cx.io, regs, 0, Some((area, 1)))
+        };
+        let dst = if OBSERVE && let Some(visit) = &mut shadow {
+            cx.images.color_target_what_if(&mut cx.io, regs, 1, visit)
+        } else {
+            cx.images.color_target(&mut cx.io, regs, 1)
+        };
         let _ = cx.images.refill_watch_end();
         if OBSERVE {
             let evidence = evidence.as_deref_mut().expect("run-all evidence");
@@ -4276,28 +5062,59 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 evidence.unevaluated("resolve_recording:bound_views");
             }
         }
+        if OBSERVE && let Some(visit) = &mut shadow {
+            survey::what_if_resolve_views(&src, &dst, visit);
+        }
+        if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
+            survey::what_if_resolve_render_area(&pair, Some("resolve_views_bound"), visit);
+            survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
+        }
         let ((src, clear), dst) = (src?, dst?);
         if src.image == dst.image {
+            if OBSERVE && let Some(visit) = &mut shadow {
+                visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::NotApplicable("resolve_images_alias"), None);
+            }
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
         }
         let source_layers = (pair.source.slices.0, 1);
         let reads = [Some(color_pass::Read { surface: src, layers: source_layers, samples: pair.samples })];
-        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area, evidence)?;
+        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area, evidence, shadow.as_deref_mut());
+        if OBSERVE && let Some(visit) = &mut shadow {
+            if plan.as_ref().ok().and_then(|p| p.colors[0]).is_some_and(|(_, load)| load == ColorLoad::Diagnostic) {
+                visit.named(survey::RESOLVE_SOURCE_LOAD, 0, allwhy::what_if::Outcome::DrawTainted { pass: true, evidence: "diagnostic_color_load" }, None, refusal::COLOR_LOAD_UNPROVEN);
+            } else {
+                visit.result(survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
+            }
+            if plan.is_err() {
+                survey::what_if_resolve_render_area(&pair, Some("resolve_source_load_plan_legal"), visit);
+                survey::what_if_unreached_resolve_operations(visit, 0, "resolve_source_load_plan_legal");
+            }
+        }
+        let plan = plan?;
         cx.io.rec.image_uses(&[
             ImageUse::color(src.image, source_layers),
             ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
         ]);
-        if let Some(n) = cx.io.rec.failed() {
-            return Err(Skip::of(n));
+        let used = cx.io.rec.failed().map_or(Ok(()), Err);
+        if OBSERVE && let Some(visit) = &mut shadow {
+            survey::what_if_resolve_render_area(&pair, None, visit);
+            visit.result(survey::RESOLVE_RECORDING, 0, &used, None);
+            if used.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 1, "resolve_image_use_succeeds");
+            }
         }
+        used?;
         let cb = cx.io.rec.cmd();
-        if let Some(n) = cx.io.rec.failed() {
-            return Err(Skip::of(n));
+        let recorded = cx.io.rec.failed().or_else(|| (cb == vk::CommandBuffer::null()).then_some(refusal::DRAW_NO_COMMAND_BUFFER)).map_or(Ok(()), Err);
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.result(survey::RESOLVE_RECORDING, 1, &recorded, None);
+            if recorded.is_err() {
+                survey::what_if_unreached_resolve_operations(visit, 2, "resolve_has_recording_command_buffer");
+            }
         }
-        if cb == vk::CommandBuffer::null() {
-            return Err(Skip::of(refusal::DRAW_NO_COMMAND_BUFFER));
-        }
+        recorded?;
         let clears = clear.as_slice();
+        if OBSERVE && let Some(visit) = &mut shadow { cx.images.what_if_clear_claims(clears, None, visit); }
         let load = plan.colors[0].expect("fixed resolve source is bound").1;
         let loads = [reads[0].filter(|_| load == ColorLoad::Load)];
         let views = PassViews {
@@ -4309,7 +5126,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             depth_load: DepthLoad::default(),
             depth_form: DepthForm::Attachment,
         };
-        cx.images.begin_color_pass(&loads, area, clears, None, &mut |_| self.dev.begin_rendering(cb, &views))?;
+        let opened = cx.images.begin_color_pass(&loads, area, clears, None, &mut |_| self.dev.begin_rendering(cb, &views));
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.result(survey::RESOLVE_RECORDING, 2, &opened, None);
+        }
+        opened?;
         self.dev.end_rendering(cb);
         if !clears.is_empty() {
             cx.images.finish_color_clears(clears, None);
@@ -4361,21 +5182,27 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if pair.vertex.fetch.names_instance_id() == Ok(false) {
             return Ok(());
         }
-        self.instance_id_table_checks(pair, table, Err)?;
+        self.instance_id_table_admission::<false>(pair, table).value?;
         let range = GuestRange { base: table, len: 4 * u64::from(c.num_instances) };
         self.serve_images(cx, range)?;
         *ids = Some(place(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?);
         Ok(())
     }
 
+    #[inline]
+    fn instance_id_table_admission<const OBSERVE: bool>(&self, pair: &StagePair, table: u64) -> ProductionCheck<Result<(), &'static str>> {
+        let result = self.instance_id_table_checks(pair, table, Err);
+        ProductionCheck::new::<OBSERVE>("draw.rs::instance_id_table_admission", result, |result| *result)
+    }
+
     fn instance_id_table_checks(&self, pair: &StagePair, table: u64, mut refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
         if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
             refusal(refusal::MULTI_INSTANCED_IDS_BASE_FORM)?;
         }
-        if table % 4 != 0 {
+        if !range_offset_aligned(table, 4) {
             refusal(refusal::MULTI_INSTANCED_IDS_MISALIGNED)?;
         }
-        if !self.dev.caps().draw_indirect_first_instance {
+        if !indirect_first_instance_offered(self.dev.caps()) {
             refusal(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE)?;
         }
         Ok(())
@@ -4383,18 +5210,34 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 
     /// The depth surface an inert draw binds, planned (see the comment in `run`): made, or made again over an image only a
     /// read made; a rendering instance that is open ends first, and only when an image has to be made.
-    fn plan_inert_depth(&mut self, regs: &Regs, cx: &mut Ctx<'_>) {
+    fn plan_inert_depth<const OBSERVE: bool>(&mut self, regs: &Regs, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) {
         let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
-        if (zinfo & 3 != 0 || sinfo & 1 != 0) && !cx.images.depth_planned(regs) {
+        let bound = zinfo & 3 != 0 || sinfo & 1 != 0;
+        let needs_setup = bound && !cx.images.depth_planned(regs);
+        if OBSERVE && let Some(visit) = &mut shadow {
+            use allwhy::what_if::Outcome;
+            visit.check(survey::INERT_DEPTH_SETUP, 0, Outcome::Selector { taken: needs_setup, route: "inert_depth_needs_binding" }, None);
+            if !needs_setup {
+                visit.check(survey::INERT_DEPTH_SETUP, 1, Outcome::NotApplicable(if bound { "inert_depth_already_planned" } else { "inert_depth_unbound" }), None);
+            }
+        }
+        if needs_setup {
             self.end_group();
             // A refusal here is the later draw's to name: nothing was asked of the surface yet.
-            let _ = cx.images.depth_target(&mut cx.io, regs);
+            let result = if OBSERVE && let Some(visit) = &mut shadow {
+                cx.images.depth_target_what_if(&mut cx.io, regs, visit)
+            } else {
+                cx.images.depth_target(&mut cx.io, regs)
+            };
+            if OBSERVE && let Some(visit) = &mut shadow {
+                visit.result(survey::INERT_DEPTH_SETUP, 1, &result, None);
+            }
         }
     }
 
     fn issue<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
-        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>,
+        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
@@ -4433,11 +5276,23 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // A per-sample draw's pixel stage (SampleId, capability SampleRateShading) is not made on a device without the core feature: the stop is
         // named before the shader is asked for (`msaa::sample_shading_offered`, the device's own report; one bool test per draw). The targets are
         // decoded once, as before; only their order against the program moved.
-        let decoded = targets::decode(regs, sel);
-        if let Ok((t, _)) = &decoded {
-            super::msaa::sample_shading_offered(t.raster.per_sample, self.dev.caps())?;
+        let decoded = draw_target_state::<false>(regs, sel, crate::gpu::offer_modes::current()).value;
+        if OBSERVE && let Some(visit) = &mut shadow {
+            survey::what_if_target_decode(&decoded, cx.unrun.tainted_now(), visit);
         }
-        let program = cx.shaders.graphics(&key)?;
+        if let Ok((t, _)) = &decoded {
+            sample_shading_check::<false>(t.raster.per_sample, self.dev.caps()).value?;
+        }
+        let program = cx.shaders.graphics(&key);
+        if OBSERVE && let Some(visit) = &mut shadow {
+            if cx.unrun.tainted_now() {
+                let outcome = allwhy::what_if::Outcome::DrawTainted { pass: program.is_ok(), evidence: "store_key_equals_actual_run_all_graphics_key" };
+                visit.named(survey::PROGRAM_STORE, 0, outcome, key.key, program.as_ref().err().copied().unwrap_or("-"));
+            } else {
+                visit.result(survey::PROGRAM_STORE, 0, &program, key.key);
+            }
+        }
+        let program = program?;
         let (tgt, facts) = decoded?;
         // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
@@ -4452,7 +5307,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         } else {
             (pair, &program)
         };
-        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence) {
+        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -4539,7 +5394,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>,
+        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
@@ -4563,7 +5418,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         } else {
             (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
         };
-        if state.scissors_empty() {
+        if scissors_empty_check::<false>(&state).value {
             // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
             if OBSERVE {
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
@@ -4588,7 +5443,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
         // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
-        if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+        if tgt.attachless.is_some_and(|(w, h)| !framebuffer_fits((w, h), self.dev.max_framebuffer())) {
             return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
         }
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
@@ -4603,12 +5458,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         if OBSERVE {
             let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
-            self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops, evidence.as_mut().expect("run-all evidence"));
+            self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops,
+                evidence.as_mut().expect("run-all evidence"), shadow.as_deref_mut());
         }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         if pair.pixel_off.is_none() {
-            crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
+            program_mrt_classes::<false>(program, &bound).value?;
         }
         // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
         let locations = match (pair.pixel.as_ref(), program.form.as_ref()) {
@@ -4638,16 +5494,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if let Some(back) = &back {
             back.validate(caps, shaders)?;
         }
-        if program.pixel.is_some() != (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+        if !stored_pixel_stage_matches(program, pair) {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
-        let job_count = pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
-            + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }));
-        if job_count > resolve::MAX_JOBS {
+        let job_count = resolver_jobs(pair, issue)?;
+        if !resolver_jobs_fit(job_count) {
             return Err(resolve::refusal::TOO_MANY);
         }
-        if job_count != 0 && cx.ring == 0 {
+        if job_count != 0 && !resolver_ring_present(cx.ring) {
             return Err(resolve::refusal::NO_RING);
         }
         // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
@@ -4672,11 +5527,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 let early_and_late = crate::gpu::offer_modes::current().early_and_late;
                 let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
                 let shader = targets::ctx(regs, 0x2880C);
-                if program.ps_tests_declare != targets::tests_declare_of(shader, p.writes_memory == Some(true), early_and_late) {
+                if !stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late) {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 let interlock = pops == targets::PopsForm::Interlock;
-                if program.ps_pops_interlock != interlock {
+                if !stored_pops_match(program, pops) {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
@@ -4714,9 +5569,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // memory writes the draw's own stage list contradicts does not).
         // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
-            pixel_storage_checks(regs, tgt, program.ps_early_tests, Some(order), Err)?;
+            pixel_storage_admission::<false>(regs, tgt, program.ps_early_tests, Some(order)).value?;
         }
-        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
+        if !storage_stage_supported(GfxStage::Vertex)
+            && (v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex))
+        {
             return Err(refusal::STORAGE_IMAGE_VERTEX);
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
@@ -4889,7 +5746,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut());
+            let begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut());
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
@@ -4908,42 +5765,55 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
         self.check_recording(cb, cx.io.rec.recording());
         let reads = reads::reads_of(&state, tgt);
-        let strict = cx.unrun.strict_replay();
+        let replay = cx.unrun.records_uses();
+        let run_all = cx.unrun.run_all();
         // A shader-selected layer or viewport does not prove an overwrite from register state.
-        let overwrites = (cx.unrun.records_uses() && tgt.depth.is_some()).then(|| {
+        let overwrites = (replay && tgt.depth.is_some()).then(|| {
             if tgt.layered.is_some() || !state.extra.is_empty() {
                 reads::Overwrites::default()
             } else {
                 reads::overwrites_of(&state, tgt, &reads)
             }
         });
-        let rect = cx.unrun.records_uses().then_some(scissor);
+        let rect = replay.then_some(scissor);
         let rasterizer_discard = state.rasterizer_discard;
-        let proved = overwrites.as_ref().filter(|over| strict && (over.depth || over.stencil)).and_then(|_| {
+        let prove = |cx: &Ctx<'_>, census: &C::Rows| overwrites.as_ref().filter(|over| over.depth || over.stencil).and_then(|_| {
             let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
             let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
             let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
             let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), Some(&save));
             if C::ENABLED {
-                C::record(&self.census, |out| {
+                C::record(census, |out| {
                     let name = r.as_ref().map_or_else(|e| *e, |_| coverproof::name::PROVED);
                     *out.cover.entry(name).or_default() += 1;
                 });
             }
             r.ok()
         });
+        let proved = if replay && !run_all { prove(cx, &self.census) } else { None };
         if OBSERVE {
             self.observe_depth_load(cx, regs, &reads, rect, evidence.as_mut().expect("run-all evidence"));
         }
+        if OBSERVE && let Some(visit) = &mut shadow {
+            self.what_if_depth_load(cx, regs, &reads, rect, visit);
+        }
         self.check_depth_reads(cx, regs, &reads, rect)?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
-        if cx.unrun.run_all() {
+        if run_all {
             for (kind, addr) in cx.images.take_stand_ins() {
                 cx.unrun.taint_note(&kind, addr, &[]);
             }
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit))?;
+        let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census) } else { proved };
+        if OBSERVE && let Some(visit) = &mut shadow {
+            use allwhy::what_if::Outcome;
+            let result = if cx.unrun.tainted_now() { Outcome::NotApplicable("tainted_draw_cannot_prove_overwrite") }
+                else if !overwrites.as_ref().is_some_and(|over| over.depth || over.stencil) { Outcome::NotApplicable("no_writable_unconditional_depth_or_stencil_plane") }
+                else { Outcome::Exact(proved.is_some()) };
+            visit.check(survey::DEPTH_OVERWRITE, 8, result, None);
+        }
         let group = self.group.as_ref().expect("a group is open");
         // The vertex input: the vertex stage's attribute loads (`vtxin`), and which of its resources the vertex input unit does not serve
         // (read as raw buffers: their bind words and info blocks are written below).
@@ -5000,8 +5870,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             let fixed_dwords = data.len();
             if program.bindless {
                 for (res, layout) in io.table_layouts.iter().enumerate().filter_map(|(res, layout)| layout.map(|layout| (res, layout))) {
-                    let len = io.table_extent_len(res)?;
-                    super::bindless::table_gate(len as u64)?;
+                    let len = io.table_extent_admission::<false>(res).value?;
                     layout.reserve(&mut data, len);
                 }
             }
@@ -5236,10 +6105,12 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
                         let mut lod_overflow = false;
-                        let array = io.image_uses_of(res).array_form;
+                        let uses = io.image_uses_of(res);
+                        let array = uses.array_form;
                         for (k, entry) in entries.iter().enumerate() {
                             let Some(t) = entry else {
-                                failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
+                                let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, None, uses.reach).value;
+                                failed.push((k as u32, admission.expect_err("unusable row").to_string(), 0));
                                 continue;
                             };
                             // LOD feedback keeps its separate fixed row. Its existing overflow diagnostic is independent of sampling.
@@ -5248,13 +6119,13 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                             } else {
                                 lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
                             }
-                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
+                            if let Err(name) = table_entry_admission::<false>(&cx.unrun, &*cx.images, Some(t), uses.reach).value {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth);
                                 let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
-                                let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
+                                let purpose = if uses.srgb_view() { purpose.srgb_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
@@ -5642,7 +6513,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
         // The attachment plan is applied after the fallible draw bindings.
         if self.group.as_ref().is_some_and(|g| !g.rendering) {
-            self.open_group::<OBSERVE>(cx, *at, area, evidence.as_deref_mut())?;
+            self.open_group::<OBSERVE>(cx, *at, area, evidence.as_deref_mut(), shadow.as_deref_mut())?;
         }
         {
             let g = self.group.as_mut().expect("a group is open");
@@ -5713,7 +6584,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             // The ledger's cover is per image, not per plane: every plane the image holds must be overwritten. A depth clear draw
             // (`cover_depth_clear`) proves nothing.
             let cover = proved.filter(|_| {
-                if !strict {
+                if cx.unrun.tainted_now() {
                     return false;
                 }
                 if facts.clear_z || facts.clear_s {
@@ -5838,7 +6709,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
                 let names = reads::plane_names(all, stencil);
-                if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
+                if depth_plane_load_proved(names.is_empty(), || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r))) {
                     continue;
                 }
                 refused = true;
@@ -5877,7 +6748,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn prepare_group<const OBSERVE: bool>(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, bindless: bool, depth_draw: Option<DepthDraw>, area: super::images::CoverRect,
-        evidence: Option<&mut allwhy::Evidence>,
+        evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // The image uses this resolve asks for are kept with the group (`Group::refill`).
@@ -5889,7 +6760,24 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let begin = defer_color.then_some((area, tgt.layered.unwrap_or(1)));
         for (slot, decoded) in tgt.colors[..tgt.color_count()].iter().enumerate() {
             if decoded.is_some() {
-                let (surface, clear) = cx.images.color_pass_target(&mut cx.io, regs, slot as u32, begin)?;
+                let bound = if OBSERVE && let Some(visit) = &mut shadow {
+                    cx.images.color_pass_target_what_if(&mut cx.io, regs, slot as u32, begin, visit)
+                } else {
+                    cx.images.color_pass_target(&mut cx.io, regs, slot as u32, begin)
+                };
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    use allwhy::what_if::Outcome;
+                    visit.result(survey::TARGET_NATIVE_BIND, slot as u8, &bound, decoded.map(|d| d.base));
+                    if bound.is_err() {
+                        for later in tgt.colors[slot + 1..].iter().flatten() {
+                            visit.check(survey::TARGET_NATIVE_BIND, later.slot, Outcome::Unresolved("earlier_color_bind_refused"), Some(later.base));
+                        }
+                        if let Some(depth) = tgt.depth {
+                            visit.check(survey::TARGET_NATIVE_BIND, 8, Outcome::Unresolved("earlier_color_bind_refused"), Some(depth.base));
+                        }
+                    }
+                }
+                let (surface, clear) = bound?;
                 color_clears[slot] = clear;
                 colors.push(Some(surface));
             } else {
@@ -5902,7 +6790,14 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             // The deferred HTILE load clear proves exactly one slice. A layered pass uses the transfer clear.
             let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && area == (0, 0, d.width, d.height)
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
-            let (surface, clear) = cx.images.depth_target_draw(&mut cx.io, regs, depth_draw.map(|d| (d.pattern, d.custom)), defer)?;
+            let pattern = depth_draw.map(|d| (d.pattern, d.custom));
+            let bound = if OBSERVE && let Some(visit) = &mut shadow {
+                cx.images.depth_target_draw_what_if(&mut cx.io, regs, pattern, defer, visit)
+            } else {
+                cx.images.depth_target_draw(&mut cx.io, regs, pattern, defer)
+            };
+            if OBSERVE && let Some(visit) = &mut shadow { visit.result(survey::TARGET_NATIVE_BIND, 8, &bound, Some(d.base)); }
+            let (surface, clear) = bound?;
             (Some(surface), clear)
         } else {
             (None, None)
@@ -5943,21 +6838,18 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                         // A range with no byte in it (a V# of no records, a V# or a pointer with no memory behind it): every lane is out of range,
                         // reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2). Read by address its entry is the zero page's and
                         // there is nothing to place; any other form binds the null descriptor (`null_buffer`) where the device has one.
-                        if r.len == 0 && matches!(*item, Item::Address { .. }) {
-                            continue;
-                        }
                         let placed = if r.len == 0 {
-                            if !self.dev.null_descriptors() {
-                                return Err(refusal::BUFFER_EMPTY);
+                            match self.empty_buffer::<false>(*item).result? {
+                                EmptyBuffer::Address => continue,
+                                EmptyBuffer::Descriptor => null_buffer(),
                             }
-                            null_buffer()
                         } else {
                             // (Read through a descriptor over an image's memory: its guest bytes are put in the arena first. No rendering
                             // instance is open here: the draw begins a group.)
                             if io.is_read(res) {
                                 self.serve_images(cx, r)?;
                             }
-                            cx.io.arena.locate(r)?
+                            draw_range_placement::<false>(cx.io.arena, r).result?
                         };
                         g.buffers.push(((r.base, r.len), placed));
                     }
@@ -6167,7 +7059,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     }
 
     fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect,
-        evidence: Option<&mut allwhy::Evidence>) -> Result<(), &'static str> {
+        evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
         let layers = tgt.layered.unwrap_or(1);
@@ -6181,9 +7073,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         } else {
             area
         };
-        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads[..g.colors.len()], &g.color_clears.map(|c| c.map(|c| c.bits())), area, preferred, evidence)?;
+        if OBSERVE && let Some(visit) = &mut shadow { color_pass::what_if_attachment_uses(&g.colors, tgt, visit); }
+        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads[..g.colors.len()], &g.color_clears.map(|c| c.map(|c| c.bits())), area, preferred, evidence, shadow.as_deref_mut())?;
         let (area, colors) = (plan.area, plan.colors);
         let clears: Vec<_> = g.color_clears.iter().flatten().copied().collect();
+        if OBSERVE && let Some(visit) = &mut shadow { cx.images.what_if_clear_claims(&clears, g.depth_clear.as_ref(), visit); }
         let loads = std::array::from_fn::<_, 8, _>(|i| {
             reads[i].filter(|_| colors.get(i).is_some_and(|entry| entry.is_some_and(|(_, op)| op == ColorLoad::Load)))
         });
@@ -6393,17 +7287,24 @@ fn place_buffer(
 }
 
 use super::issue::allwhy;
+use allwhy::what_if::wifdraw::Visit as DrawVisit;
 
 impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
-    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
-        let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"));
+    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Verdict {
+        let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {
             self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
         }
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
-        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut());
+        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut());
+        if OBSERVE && let Some(visit) = &mut shadow {
+            let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
+            let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
+            targets::what_if_targets(c.regs, c.opcode, select, &crate::gpu::offer_modes::current(), visit);
+            survey::what_if_draw_result(&result, cx.unrun.tainted_now(), visit);
+        }
         if OBSERVE {
             let evidence = evidence.as_mut().expect("run-all evidence");
             if let Some(taint) = cx.unrun.taint() {
@@ -6433,6 +7334,16 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 self.end_group();
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
+                let writer_mark = if OBSERVE && shadow.is_some() {
+                    allwhy::what_if::wifdraw::WriterMark::before(&cx.unrun)
+                } else {
+                    None
+                };
+                let report_writers = |cx: &Ctx<'_>, shadow: Option<&mut DrawVisit<'_>>| {
+                    if let (Some(mark), Some(visit)) = (writer_mark, shadow) {
+                        mark.visit(visit, survey::REFUSED_WRITERS, &cx.unrun, cx.io.rec.write_epoch(), s.name);
+                    }
+                };
                 if OBSERVE && applicable && prepared.is_none() && super::regs::regvalid::is_proof_refusal(s.name) {
                     let evidence = evidence.as_mut().expect("run-all evidence");
                     let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
@@ -6444,6 +7355,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
                     cx.unrun.raise(s.name);
+                    report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
                     cx.io.holes.hole(hole);
@@ -6453,6 +7365,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
                     let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
                     Self::note_unproven_resolve(cx, c.regs);
+                    report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
                     cx.io.holes.hole(hole);
@@ -6485,7 +7398,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 if OBSERVE && applicable && prepared.is_none() {
                     let evidence = evidence.as_mut().expect("run-all evidence");
                     if let Some(pair) = pair {
-                        self.observe_stages(at, c, cx, pair, self.stages.stand_ins().is_empty(), evidence);
+                        self.observe_stages(at, c, cx, pair, self.stages.stand_ins().is_empty(), evidence, shadow.as_deref_mut());
                         evidence.unevaluated("draw_store:unreached");
                     } else {
                         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
@@ -6504,6 +7417,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
+                report_writers(cx, shadow);
                 for t in std::mem::take(&mut self.stored) {
                     let d = Tsharp::decode(&t);
                     cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&t));
@@ -6543,11 +7457,18 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        self.draw_with::<false>(at, c, cx, None)
+        self.draw_with::<false>(at, c, cx, None, None)
     }
 
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.draw_with::<true>(at, c, cx, Some(evidence))
+        self.draw_with::<true>(at, c, cx, Some(evidence), None)
+    }
+
+    fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, scope: &mut allwhy::what_if::Scope) -> Verdict {
+        what_if_packet(*at, c, scope);
+        let mut visit = DrawVisit { at: *at, scope };
+        self.what_if_prefix(c, cx, &mut visit);
+        self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit))
     }
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {
@@ -6602,10 +7523,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
-mod survey;
+pub(in crate::gpu::native_frame) mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
-mod tests;
+pub(in crate::gpu::native_frame) mod tests;
 
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {

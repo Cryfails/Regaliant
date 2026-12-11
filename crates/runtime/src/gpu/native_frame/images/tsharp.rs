@@ -884,6 +884,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.sampler_inner(s, compare, rres_sampler::SampleUses::default())
     }
 
+    #[inline]
+    pub(super) fn sampler_spec_check<const OBSERVE: bool>(
+        s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses, limits: vk::PhysicalDeviceLimits,
+    ) -> super::super::draw::ProductionCheck<Result<rres_sampler::SamplerSpec, rres_sampler::SamplerRefusal>> {
+        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: limits.max_sampler_lod_bias, max_anisotropy: limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
+        super::super::draw::sampler_spec_check::<OBSERVE>(s, compare, caps, uses)
+    }
+
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
         // The memo key holds what the decode reads of the uses (the border mapping, `non_volume`, `perf_mod` and `degamma_view`): a sampler
@@ -895,8 +903,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(v);
         }
         let c = ctx();
-        let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
-        let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
+        let spec = Self::sampler_spec_check::<false>(s, compare, uses, c.limits).value.map_err(|r| {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;

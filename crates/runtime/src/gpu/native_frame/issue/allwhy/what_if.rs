@@ -11,6 +11,7 @@ mod tests;
 mod transfer;
 pub(in crate::gpu::native_frame) mod shader_probe;
 pub(crate) mod wifcomp;
+pub(crate) mod wifdraw;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -80,6 +81,7 @@ pub(crate) enum Rule {
     DrawRestartIndex,
     DrawInitiator,
     DrawVgtState,
+    DrawCoverage(wifdraw::RuleId),
     TextureSelect,
     CopySource,
     CopyTarget,
@@ -96,6 +98,10 @@ pub(crate) enum Rule {
 }
 
 impl Rule {
+    fn metadata_with_draw(self, draw_rules: &wifdraw::RuleTable) -> (&'static str, &'static str, &'static str) {
+        if let Self::DrawCoverage(id) = self { let rule = draw_rules.get(id); (rule.id, rule.reason, rule.source) } else { self.metadata() }
+    }
+
     fn metadata(self) -> (&'static str, &'static str, &'static str) {
         use crate::gpu::native_frame::{compute::refusal as cs, issue::barrier::CP_UNALIGNED};
         match self {
@@ -118,6 +124,10 @@ impl Rule {
             Self::DrawRestartIndex => ("draw.index.restart", "restart_index_unsupported", "Vulkan Fixed-Function Vertex Processing / Primitive Restart"),
             Self::DrawInitiator => ("draw.initiator.field", "-", "Mesa gfx103 VGT_DRAW_INITIATOR and AMD PAL draw packet forms"),
             Self::DrawVgtState => ("draw.vgt.field", "-", "Mesa gfx103 VGT registers and AMD gc_10_3_0_sh_mask"),
+            Self::DrawCoverage(_) => unreachable!("draw metadata requires its rule table"),
+                let rule = draw_rules.get(id);
+                (rule.id, rule.reason, rule.source)
+            }
             Self::TextureSelect => ("texture.component_select", "texture_dst_sel_unmapped", "AMD RDNA2 ISA table 45; images::tsharp::component"),
             Self::CopySource => ("cp.copy.source", "-", "issue.Arena::locate"),
             Self::CopyTarget => ("cp.copy.destination", "-", "issue.FrameSpace::place_write"),
@@ -148,6 +158,8 @@ pub(crate) enum Outcome {
     Finite { encodings: u8, pass_bits: u64 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
+    DrawDomain(wifdraw::Domain),
+    DrawTainted { pass: bool, evidence: &'static str },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     WifComp(wifcomp::Domain),
@@ -166,14 +178,16 @@ struct Blocker {
 
 #[derive(Clone, Debug)]
 struct Check {
-    native: Option<wifcomp::NativePredicate>,
+    compute_native: Option<wifcomp::NativePredicate>,
     rule: Rule,
     part: u8,
+    records: Option<wifdraw::RecordSet>,
+    native: Option<wifdraw::NativePredicate>,
     outcome: Outcome,
     native_copy_predicate: bool,
     value: Option<u64>,
     reason: Option<&'static str>,
-    guard: Vec<&'static str>,
+    guard: wifdraw::GuardId,
     blockers: Vec<Blocker>,
     #[cfg(test)]
     native_predicate: bool,
@@ -184,8 +198,8 @@ impl Check {
         reason: Option<&'static str>, blockers: Vec<Blocker>,
     ) -> Self {
         Self {
-            rule, part, outcome, value, reason, blockers, guard: Vec::new(),
-            native: None, native_copy_predicate: false,
+            rule, part, outcome, value, reason, blockers, guard: Default::default(),
+            compute_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: true,
         }
@@ -214,6 +228,9 @@ pub(crate) struct Indirect {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
+    draw_rules: wifdraw::RuleTable,
+    guards: wifdraw::GuardTable,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, &'static str)>,
@@ -274,9 +291,9 @@ impl Scope {
             self.cp_completion.push((at, visits.len()));
         }
         visits.push(Check {
-            native: None,
+            compute_native: None, native: None, records: None,
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
-            reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
+            reason: None, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -294,7 +311,7 @@ impl Scope {
         for (at, index) in self.cp_completion.drain(..) {
             let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
             visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
-            visit.native = native;
+            visit.compute_native = native;
         }
     }
 
@@ -346,7 +363,7 @@ impl Scope {
                     let mut visit = Check::from_predicate(Rule::IndirectGroups, axis as u8,
                         Outcome::Tainted { pass, source: "versioned_indirect_argument" }, Some(u64::from(word)), None, blockers);
                     if snap.facts.start.contains(&None) {
-                        visit.guard.push("indirect_start_is_zero");
+                        visit.guard = self.guards.conjoin("indirect_start_is_zero", visit.guard);
                     }
                     checks.push(visit);
                 }
@@ -395,7 +412,7 @@ impl Scope {
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.checks.entry(at).or_default().push(Check {
-            rule, part, outcome, value, reason, guard: Vec::new(), native: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule, part, outcome, value, reason, guard: Default::default(), compute_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -419,7 +436,7 @@ impl Scope {
         reason: Option<&'static str>, predicate: wifcomp::NativePredicate,
     ) {
         self.checks.entry(at).or_default().push(Check {
-            native: Some(predicate), rule, part, outcome, value, reason, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
+            compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -430,7 +447,7 @@ impl Scope {
         visit(self);
         if let Some(checks) = self.checks.get_mut(&at) {
             for check in &mut checks[start..] {
-                check.guard.push(guard);
+                check.guard = self.guards.conjoin(guard, check.guard);
             }
         }
     }
@@ -493,7 +510,7 @@ impl Scope {
             Outcome::ZeroDepends
         };
         checks.push(Check {
-            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), native: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), compute_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -525,7 +542,7 @@ impl Scope {
             };
             let mut visit = Check::from_predicate(Rule::IndirectGroups, axis as u8, outcome, value.map(u64::from), None, sources);
             if start_guard && !matches!(outcome, Outcome::Assumed { .. }) {
-                visit.guard.push("indirect_start_is_zero");
+                visit.guard = self.guards.conjoin("indirect_start_is_zero", visit.guard);
             }
             checks.push(visit);
         }
@@ -560,7 +577,7 @@ impl Scope {
         }
     }
 
-    fn report(self, frame: usize, text: &mut String, totals: &mut Summary) {
+    fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
@@ -569,6 +586,18 @@ impl Scope {
         let mut used = BTreeSet::new();
         let mut classified = 0;
         let mut unresolved = 0;
+        if !self.draw_carry.is_empty() {
+            self.draw_carry.sort_unstable_by_key(|c| (c.key, c.incarnation));
+            let rule = wifdraw::CARRY;
+            let _ = writeln!(text, "rule={} source={:?}", rule.id, rule.source);
+            for carry in &self.draw_carry {
+                let (base, level, layer) = carry.key;
+                let cause = carry.verdict.err().unwrap_or("-");
+                let result = if carry.verdict.is_ok() { "PASS" } else { "FAIL" };
+                let _ = writeln!(text, "frame_check={} base={base:#x} mip={level} layer={layer} incarnation={} mode=EXACT outcome={result} reason={cause}", rule.id, carry.incarnation);
+                classified += 1;
+            }
+        }
         let mut open = self.tails.len() + self.events.len();
         let commands = self.packets.keys().chain(self.checks.keys()).chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
         for at in &commands {
@@ -586,24 +615,34 @@ impl Scope {
             let mut occurrences = BTreeMap::new();
             for check in self.checks.get(at).into_iter().flatten() {
                 used.insert(check.rule);
-                let occurrence = occurrences.entry((check.rule, check.part)).or_insert(0usize);
-                let (id, default_reason, _) = check.rule.metadata();
+                let occurrence = occurrences.entry((check.rule, check.part, check.records)).or_insert(0usize);
+                let (id, default_reason, _) = check.rule.metadata_with_draw(&self.draw_rules);
                 let reason = check.reason.unwrap_or(default_reason);
-                if reason != "-" && let Some(category) = category(check.outcome, !check.guard.is_empty()) {
+                if reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
+                if let Some(records) = check.records {
+                    records.write_to(text);
+                }
                 if check.native.is_some() {
+                    text.push_str(" native_predicate=yes");
+                }
+                if check.compute_native.is_some() {
                     text.push_str(" predicate=native");
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
                 }
-                if !check.guard.is_empty() {
-                    let _ = write!(text, " applicability={}", check.guard.join("&"));
+                if check.guard != Default::default() {
+                    text.push_str(" applicability=");
+                    for (i, guard) in self.guards.terms(check.guard).enumerate() {
+                        if i != 0 { text.push_str("&&"); }
+                        let _ = write!(text, "({guard})");
+                    }
                 }
                 if !check.blockers.is_empty() {
                     text.push_str(" blockers=[");
@@ -632,7 +671,7 @@ impl Scope {
         }
         wifcomp::catalogue_coverage(&self, text);
         for rule in used {
-            let (id, _, source) = rule.metadata();
+            let (id, _, source) = rule.metadata_with_draw(&self.draw_rules);
             let _ = writeln!(text, "rule={id} source={source:?}");
         }
         let mut choices = templates.into_iter().collect::<Vec<_>>();
@@ -643,7 +682,7 @@ impl Scope {
         for (blocker, waiters) in reverse {
             let _ = write!(text, "blocker={} waiters=[", DescribeBlocker(blocker));
             for (at, rule, part, occurrence) in waiters {
-                let _ = write!(text, "{}/{}/{part}/{occurrence};", Command(at), rule.metadata().0);
+                let _ = write!(text, "{}/{}/{part}/{occurrence};", Command(at), rule.metadata_with_draw(&self.draw_rules).0);
             }
             text.push_str("]\n");
         }
@@ -744,6 +783,8 @@ fn template_for(result: Outcome, reason: &str) -> String {
         }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
+        Outcome::DrawDomain(domain) => domain.report(reason),
+        Outcome::DrawTainted { pass, evidence } => format!("mode=ASSUMED({evidence}) outcome={} sample_only=true reason={reason}", label(pass)),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
@@ -767,6 +808,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
+        Outcome::DrawDomain(domain) => domain.category(conditional),
+        Outcome::DrawTainted { .. } => Some(8),
         Outcome::Tainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,

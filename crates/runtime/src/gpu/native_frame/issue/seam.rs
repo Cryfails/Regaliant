@@ -270,6 +270,15 @@ pub trait Arena {
     fn what_if_byte(&self, _addr: u64) -> Option<u8> {
         None
     }
+    /// Replay-only view of an aligned argument word. Missing bytes never enter the hole ledger.
+    fn what_if_word(&self, _addr: u64) -> Option<u32> {
+        None
+    }
+    /// Next span of candidate bytes for WhatIf, clipped to the requested half-open interval.
+    /// Spans may include bytes whose version or contents are unproven.
+    fn what_if_next_span(&self, _start: u64, _end: u64) -> Option<(u64, u64)> {
+        None
+    }
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
     /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
     /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is
@@ -841,8 +850,16 @@ impl Unrun {
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
     /// arguments, a shader's buffer).
     pub fn covers(&self, r: GuestRange) -> bool {
+        self.writer_coverage::<false>(r).value
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame) fn writer_coverage<const OBSERVE: bool>(&self, r: GuestRange) -> super::super::draw::ProductionCheck<bool> {
         let end = r.base.saturating_add(r.len);
-        self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end)
+        let covered = self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end);
+        super::super::draw::ProductionCheck::new::<OBSERVE>("issue/seam.rs::Unrun::writer_coverage", covered, |covered| {
+            if *covered { Err("unrun_writer") } else { Ok(()) }
+        })
     }
 
     /// [`Unrun::covers`] without the unknown writers: the ranges and images noted so far.
@@ -1067,11 +1084,6 @@ impl<'a> UnrunBook<'a> {
     /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
     pub fn records_uses(&self) -> bool {
         matches!(self.0, Kind::Replay(_))
-    }
-
-    /// Only strict saved-frame replay can use captured bytes as overwrite evidence.
-    pub fn strict_replay(&self) -> bool {
-        matches!(&self.0, Kind::Replay(u) if !u.run_all)
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
@@ -1663,12 +1675,19 @@ pub trait ImageStore {
     }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
+    fn color_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.color_target(io, regs, slot)
+    }
     /// The depth (and stencil) target from the DB registers.
     /// A writable colour view and an exact begin clear, if it can remain pending until this pass.
     fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, _begin: Option<(super::super::images::CoverRect, u32)>)
         -> Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str>
     {
         self.color_target(io, regs, slot).map(|surface| (surface, None))
+    }
+    fn color_pass_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(super::super::images::CoverRect, u32)>,
+        _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str> {
+        self.color_pass_target(io, regs, slot, begin)
     }
 
     /// Validate every pending fill before consuming any of them.
@@ -1712,10 +1731,17 @@ pub trait ImageStore {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
+    fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.depth_target(io, regs)
+    }
     /// Read-only admission before binding any target of a multisampled draw.
     fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, _pattern: Option<(super::barrier::Held, bool)>, _defer: bool) -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
         self.depth_target(io, regs).map(|surface| (surface, None))
+    }
+    fn depth_target_draw_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(super::barrier::Held, bool)>, defer: bool, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>)
+        -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
+        self.depth_target_draw(io, regs, pattern, defer)
     }
     fn claim_depth_clear(&mut self, _clear: &super::super::images::DepthClearJob) -> Result<super::super::targets::DepthLoad, &'static str> { Err("msaa_depth_clear_changed_before_recording") }
     fn finish_depth_clear(&mut self, _clear: super::super::images::DepthClearJob) {}
@@ -1917,6 +1943,9 @@ pub trait ImageStore {
     fn observe_texture(&self, _arena: &dyn Arena, _tsharp: &[u32; 8], _write: bool, _uses: ImageUses, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observe_target(&self, _io: &Io<'_>, _regs: &Regs, _slot: Option<u32>, _locations: Option<bool>, _evidence: &mut super::allwhy::Evidence) {}
+    fn observe_target_what_if(&self, io: &Io<'_>, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::allwhy::Evidence, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.observe_target(io, regs, slot, locations, evidence);
+    }
 
     fn observe_refill_slots(&self, _arena: &dyn Arena, _evidence: &mut super::allwhy::Evidence) {}
 
@@ -1937,6 +1966,8 @@ pub trait ImageStore {
     }
 
     fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
+    fn what_if_color_attachment(&self, _surface: &Surface, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
+    fn what_if_clear_claims(&self, _color: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
 
     fn observed_carried_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<super::allwhy::WriterRef> {
         Vec::new()
@@ -1947,6 +1978,13 @@ pub trait ImageStore {
     }
 
     fn observe_image_reads(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), _evidence: &mut super::allwhy::Evidence) {}
+    fn what_if_read_view(&self, base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {
+        use super::allwhy::what_if::{Outcome, wifdraw::DrawRule};
+        visit.check(DrawRule::new("draw.attachment.non_attachment_views", "-", "Vulkan VkImageSubresourceRange; native image ledger"),
+            0, Outcome::Unresolved("image_store_has_no_read_view_ledger"), Some(base));
+    }
+
+    fn what_if_carried_cover(&self, _frame: &FrameStart, _scope: &mut super::allwhy::what_if::Scope) {}
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         let _ = (tsharp, write, uses);
@@ -1955,6 +1993,10 @@ pub trait ImageStore {
     /// Report only: the refusal a sampler of these S# dwords would meet in decode (nothing is made). None by default.
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
         let _ = (ssharp, uses);
+        None
+    }
+    /// Replay-only sampler state decision from the actual decoder.
+    fn survey_sampler_branch(&self, _ssharp: &[u32; 4], _compare: bool, _uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<super::super::draw::DrawBranch> {
         None
     }
     /// [`ImageStore::survey_sampler`] for the depth-compare variant when `compare`.
@@ -2140,6 +2182,10 @@ pub trait ImageStore {
     /// `r` (or none does). Nothing is recorded. None by default.
     fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
         let _ = (arena, r);
+        None
+    }
+    /// Replay-only branch from the same preflight the image copy executes.
+    fn guest_sync_branch(&self, _arena: &dyn Arena, _r: GuestRange) -> Option<super::super::draw::DrawBranch> {
         None
     }
     /// Puts the guest-layout bytes of every image whose newest copy is the image's and whose guest memory meets `r` into the arena's device
@@ -2378,6 +2424,9 @@ pub trait DrawConsumer {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
+    }
+    fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence, _scope: &mut super::allwhy::what_if::Scope) -> Verdict {
+        self.draw_observed(at, c, cx, evidence)
     }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]

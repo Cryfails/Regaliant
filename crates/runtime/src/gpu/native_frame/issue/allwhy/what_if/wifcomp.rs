@@ -505,8 +505,8 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         };
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
-            native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
-            guard: Vec::new(), blockers: Vec::new(), native_copy_predicate: v.native_copy_predicate,
+            compute_native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: v.native_copy_predicate,
             #[cfg(test)]
             native_predicate: false,
         }));
@@ -638,7 +638,9 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
             if let Some(scope) = &mut self.scope {
                 scope.checks.entry(self.at).or_default().push(super::Check {
                     rule: check.rule(), part, outcome, value: Some(index), reason,
-                    guard: Vec::new(), blockers: Vec::new(), native_copy_predicate: true,
+                    guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: true, compute_native: None,
+                    #[cfg(test)]
+                    native_predicate: false,
                 });
             }
         }

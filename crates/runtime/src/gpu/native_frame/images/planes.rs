@@ -267,10 +267,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    pub(in crate::gpu::native_frame::images) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
+    pub(in crate::gpu::native_frame::images) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence,
+        mut shadow: Option<&mut crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::Visit<'_>>) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::DrawRule};
+        const IMPORT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
         for (base, which) in [(t.base, DsPlane::Depth), (t.stencil_base, DsPlane::Stencil)] {
-            if which == DsPlane::Stencil && !t.stencil { continue; }
-            if let Err(why) = self.preflight_import(t, proof, base, which) {
+            let part = u8::from(which == DsPlane::Stencil);
+            if which == DsPlane::Stencil && !t.stencil {
+                if let Some(visit) = &mut shadow {
+                    visit.check(IMPORT, part, Outcome::NotApplicable("stencil_unbound"), None);
+                }
+                continue;
+            }
+            let check = self.preflight_import(t, proof, base, which);
+            if let Some(visit) = &mut shadow { visit.result(IMPORT, part, &check, Some(base)); }
+            if let Err(why) = check {
                 evidence.failure(why);
                 evidence.detail(why, format!("{which:?} import base={base:#x}"));
                 evidence.unevaluated(format!("{which:?} import:source and transfer prerequisites"));

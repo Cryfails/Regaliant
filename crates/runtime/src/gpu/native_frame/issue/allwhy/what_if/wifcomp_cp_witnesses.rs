@@ -52,7 +52,7 @@ impl Witnesses {
             .checks
             .values()
             .flatten()
-            .filter(|visit| visit.native.is_some())
+            .filter(|visit| visit.compute_native.is_some())
         {
             let row = self.0.entry(visit.rule.metadata().0).or_default();
             match visit.outcome {
@@ -78,7 +78,7 @@ fn assert_visit(scope: &Scope, rule: Rule, part: u8, outcome: Outcome) {
             visit.rule == rule
                 && visit.part == part
                 && visit.outcome == outcome
-                && visit.native.is_some()
+                && visit.compute_native.is_some()
         }),
         "{} part={part} expected {outcome:?}",
         rule.metadata().0
@@ -98,7 +98,7 @@ fn fill_program(witnesses: &mut Witnesses) {
         let mut scope = Scope::default();
         Trace::<true>::new(Some(&mut scope), AT).program_shapes(1, 0x1000, 8, || Ok(code));
         if let Some(rule) = reject {
-            assert!(scope.checks[&AT].iter().any(|visit| visit.native.is_some()
+            assert!(scope.checks[&AT].iter().any(|visit| visit.compute_native.is_some()
                 && visit.rule == rule.rule()
                 && matches!(
                     visit.outcome,
@@ -274,7 +274,7 @@ fn fill_dispatch(witnesses: &mut Witnesses) {
         (Check::FillComponents, 1),
         (Check::FillFloat, 2),
     ] {
-        assert!(scope.checks[&AT].iter().any(|visit| visit.native.is_some()
+        assert!(scope.checks[&AT].iter().any(|visit| visit.compute_native.is_some()
             && visit.rule == rule.rule()
             && matches!(
                 (predicate, visit.outcome),
@@ -568,7 +568,7 @@ fn schedule(witnesses: &mut Witnesses, fixture: &SaveFixture) {
         } else {
             Outcome::Exact(true)
         };
-        assert!(scope.checks[&at].iter().any(|visit| visit.native.is_some()
+        assert!(scope.checks[&at].iter().any(|visit| visit.compute_native.is_some()
             && visit.rule == Check::CpCompletion.rule()
             && visit.outcome == expected));
     }

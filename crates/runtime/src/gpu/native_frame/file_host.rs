@@ -1006,10 +1006,20 @@ impl FileHost {
         self.gather(a, out, None);
     }
 
-    /// Replay diagnostic input already resident in the host. Leave the block
-    /// cache and canonical hole ledger untouched when data is missing.
+    /// A resident byte for the dispatch proof path.
     pub(super) fn what_if_byte(&self, addr: u64) -> Option<u8> {
         self.fast::<1>(addr).map(|[byte]| byte)
+    }
+
+    /// Read the command-time CPU view for replay diagnostics without counting a canonical hole.
+    /// Merge a lazily loaded saved block under the same lock as ordinary CPU reads and writes.
+    pub(super) fn what_if_word(&self, addr: u64) -> Option<u32> {
+        if let Some(bytes) = self.fast::<4>(addr) {
+            return Some(u32::from_le_bytes(bytes));
+        }
+        let state = self.st.lock();
+        self.block_for_read(&state, addr & BLOCK_MASK)?;
+        self.fast::<4>(addr).map(u32::from_le_bytes)
     }
 
     fn write_bytes(&self, a: u64, data: &[u8]) {

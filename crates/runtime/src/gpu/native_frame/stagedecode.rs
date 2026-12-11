@@ -3113,7 +3113,7 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         let (mut pair, vs, ps) = self.prepare_stages(regs, mem)?;
-        if let Some(vs) = vs.as_ref() {
+        if self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
             self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
         }
         Ok(pair)

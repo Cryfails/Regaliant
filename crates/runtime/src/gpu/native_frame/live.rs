@@ -6653,6 +6653,10 @@ mod tests {
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
         let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
         assert_eq!(missing, [
+            "color_target_what_if",
+            "color_pass_target_what_if",
+            "depth_target_what_if",
+            "depth_target_draw_what_if",
             "census_names",
             "note_float_module",
             "note_arena_runs",
@@ -6661,6 +6665,7 @@ mod tests {
             "note_ps_order",
             "observe_texture",
             "observe_target",
+            "observe_target_what_if",
             "observe_refill_slots",
             "observe_guest_sync_range",
             "observe_image_frame",
@@ -6669,14 +6674,20 @@ mod tests {
             "observe_image_writes",
             "observed_attachment_refused",
             "observe_attachment_history",
+            "what_if_color_attachment",
+            "what_if_clear_claims",
             "observed_carried_writers",
             "observed_refused_writers",
             "observe_image_reads",
+            "what_if_read_view",
+            "what_if_carried_cover",
+            "survey_sampler_branch",
             "take_prt_reads",
             "note_prt_resolver_reads",
             "prt_picture_key",
             "prt_picture_slot",
             "prt_picture_facts",
+            "guest_sync_branch",
         ]);
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {

@@ -441,7 +441,7 @@ impl ResolveInputs {
 fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
     let table = resolve_table();
     if !Masks::ok(&table.masks, &regs.proof.ctx)
-        && let Some(e) = table.always.iter().find(|e| !regs.proven_addr(e.addr))
+        && let Some(e) = table.always.iter().find(|e| !delivery::required(&regs.proof, Space::Ctx, e).passed())
     {
         return Err(missing_name(Space::Ctx, e, &regs.proof));
     }
@@ -459,7 +459,7 @@ fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
     if needed.dcc & 3 == 0 {
         needed.dcc = 0;
     }
-    if let Some(e) = needed.entries(table).find(|e| !regs.proven_addr(e.addr)) {
+    if let Some(e) = needed.entries(table).find(|e| !delivery::required(&regs.proof, Space::Ctx, e).passed()) {
         return Err(missing_name(Space::Ctx, e, &regs.proof));
     }
     Ok(needed)
@@ -728,10 +728,33 @@ fn after_reset_name(name: &'static str) -> &'static str {
     m.get(name).copied().unwrap_or(AFTER_ACB_RESET)
 }
 
+/// A per-register decision shared with the strict proof gate's first-missing search.
+mod delivery {
+    use super::{Ent, Proof, Space, index_of};
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::gpu::native_frame) struct Checked {
+        id: &'static str,
+        pass: bool,
+    }
+
+    impl Checked {
+        pub(in crate::gpu::native_frame) fn id(self) -> &'static str { self.id }
+        pub(in crate::gpu::native_frame) fn passed(self) -> bool { self.pass }
+    }
+
+    #[inline]
+    pub(super) fn required(bits: &Proof, space: Space, e: &Ent) -> Checked {
+        Checked { id: e.name, pass: bits.test(space, index_of(space, e.addr)) }
+    }
+}
+
+pub(in crate::gpu::native_frame) use delivery::Checked as RegisterDelivery;
+
 /// The first applied register of `list` under `g` whose bit in `bits` is clear.
 fn first_missing(space: Space, list: &'static [Ent], bits: &Proof, g: &Gates, always_only: bool) -> Option<&'static str> {
     list.iter()
-        .find(|e| (!always_only || e.gate == Gate::Always) && g.applies(e) && !bits.test(space, index_of(space, e.addr)))
+        .find(|e| (!always_only || e.gate == Gate::Always) && g.applies(e) && !delivery::required(bits, space, e).passed())
         .map(|e| missing_name(space, e, bits))
 }
 
@@ -773,7 +796,7 @@ use crate::gpu::native_frame::issue::allwhy::Evidence;
 
 fn observe_entry(regs: &Regs, space: Space, e: &Ent, applies: Option<bool>, evidence: &mut Evidence) {
     match applies {
-        Some(true) if !regs.proof.test(space, index_of(space, e.addr)) => {
+        Some(true) if !delivery::required(&regs.proof, space, e).passed() => {
             evidence.failure(missing_name(space, e, &regs.proof));
         }
         None => evidence.unevaluated(format!("register_applicability:{}", e.name)),
@@ -809,33 +832,41 @@ pub(crate) fn observe_draw(regs: &Regs, opcode: u32, evidence: &mut Evidence) {
         return;
     }
     if targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
-        let table = resolve_table();
-        for e in &table.always {
-            observe_entry(regs, Space::Ctx, e, Some(true), evidence);
-        }
-        let compressed = |i| regs.proven_addr(images::color_info_addr(i)).then(|| {
-            let info = ctx_word(regs, images::color_info_addr(i));
-            info & (1 << 28) != 0 && (info >> 2) & 31 != 0
-        });
-        let dcc = either(compressed(0), compressed(1));
-        for i in 0..8 {
-            let info = images::color_info_addr(i);
-            let valid = regs.proven_addr(info).then(|| (ctx_word(regs, info) >> 2) & 31 != 0);
-            for e in &table.view[i as usize] {
-                observe_entry(regs, Space::Ctx, e, valid, evidence);
-            }
-            for e in &table.dcc[i as usize] {
-                let applies = match (dcc, compressed(i)) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
-                };
-                observe_entry(regs, Space::Ctx, e, applies, evidence);
-            }
-        }
-        return;
+        visit_resolve_entries(regs, |e, applies| observe_entry(regs, Space::Ctx, e, applies, evidence));
+    } else {
+        visit_geometry_entries(regs, opcode, |space, e, applies| observe_entry(regs, space, e, applies, evidence));
     }
+}
 
+fn visit_resolve_entries(regs: &Regs, mut visit: impl FnMut(&Ent, Option<bool>)) {
+    use crate::gpu::native_frame::images;
+    let table = resolve_table();
+    for e in &table.always {
+        visit(e, Some(true));
+    }
+    let compressed = |i| regs.proven_addr(images::color_info_addr(i)).then(|| {
+        let info = ctx_word(regs, images::color_info_addr(i));
+        info & (1 << 28) != 0 && (info >> 2) & 31 != 0
+    });
+    let dcc = either(compressed(0), compressed(1));
+    for i in 0..8 {
+        let info = images::color_info_addr(i);
+        let valid = regs.proven_addr(info).then(|| (ctx_word(regs, info) >> 2) & 31 != 0);
+        for e in &table.view[i as usize] {
+            visit(e, valid);
+        }
+        for e in &table.dcc[i as usize] {
+            let applies = match (dcc, compressed(i)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            visit(e, applies);
+        }
+    }
+}
+
+fn visit_geometry_entries(regs: &Regs, opcode: u32, mut visit: impl FnMut(Space, &Ent, Option<bool>)) {
     let g = Gates::of_draw(regs, opcode);
     let ps_on = either(
         regs.proven_addr(PS_PGM_LO).then(|| sh_word(regs, PS_PGM_LO) != 0),
@@ -878,7 +909,79 @@ pub(crate) fn observe_draw(regs: &Regs, opcode: u32, evidence: &mut Evidence) {
                 Gate::PsUser(i) => (ps_on == Some(true) && regs.proven_addr(PS_RSRC2)).then(|| u32::from(i) < stage_user_count(sh_word(regs, PS_RSRC2))),
                 Gate::CsUser(_) => unreachable!("compute field in draw table"),
             };
-            observe_entry(regs, space, e, applies, evidence);
+            visit(space, e, applies);
+        }
+    }
+}
+
+pub(crate) fn what_if_draw(regs: &Regs, opcode: u32, resolve: bool, visit: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS}};
+    let mut entry = |space, e: &Ent, applies| {
+        let rule = DrawRule::new(e.name, e.name, REGISTERS);
+        let delivered = delivery::required(&regs.proof, space, e);
+        let proved = delivered.passed();
+        let value = proved.then(|| u64::from(regs.by_addr(e.addr)));
+        let reason = if proved { e.name } else { missing_name(space, e, &regs.proof) };
+        match applies {
+            Some(false) => visit.check(rule, u8::from(resolve), Outcome::NotApplicable("register_consumer_inactive"), None),
+            Some(true) => visit.register_delivery(delivered, u8::from(resolve), value, reason),
+            None => visit.guarded("register_consumer_active", |visit| visit.register_delivery(delivered, u8::from(resolve), value, reason)),
+        }
+    };
+    if resolve {
+        visit_resolve_entries(regs, |e, applies| entry(Space::Ctx, e, applies));
+    } else {
+        visit_geometry_entries(regs, opcode, entry);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn what_if_register_witnesses(record: &mut dyn FnMut(&crate::gpu::native_frame::issue::allwhy::what_if::Scope)) {
+    use crate::gpu::native_frame::{compute::At, images, targets, issue::allwhy::what_if::{Scope, wifdraw::Visit}};
+    use crate::hle::libs::agc_cmd::op;
+
+    let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+    let opcode = op::DRAW_INDEX_2;
+    for resolve in [false, true] {
+        let mut regs = Regs::new();
+        let mut set = |space, addr, word| regs.set(space, index_of(space, addr), word);
+        set(Space::Ctx, targets::CB_COLOR_CONTROL, if resolve { targets::CB_MODE_RESOLVE << 4 } else { 1 << 4 });
+        set(Space::Ctx, 0x28814, 1 << 3); // polygon mode makes line and point state applicable
+        set(Space::Ctx, 0x28040, 1); // depth bound
+        set(Space::Ctx, 0x28800, 1 << 3); // depth bounds
+        set(Space::Ctx, 0x28a48, 2); // viewport scissor
+        set(Space::Ctx, RESTART_ENABLE, 1);
+        set(Space::Uc, VGT_PRIMITIVE_TYPE, 4);
+        set(Space::Ctx, 0x28be0, 4); // 16 samples exercises every sample mask
+        for addr in [0x28238, 0x2823c, 0x28714] {
+            set(Space::Ctx, addr, u32::MAX);
+        }
+        for slot in 0..8 {
+            set(Space::Ctx, images::color_info_addr(slot), (1 << 28) | (1 << 2));
+        }
+        set(Space::Sh, PS_PGM_LO, 1);
+        set(Space::Ctx, 0x286d8, 32);
+        set(Space::Sh, GS_RSRC2, 1 << 27);
+        set(Space::Sh, PS_RSRC2, 1 << 27);
+        assert!(draw(&regs, opcode).is_ok());
+        let evaluate = |regs: &Regs, record: &mut dyn FnMut(&Scope)| {
+            let mut scope = Scope::default();
+            what_if_draw(regs, opcode, resolve, &mut Visit { at, scope: &mut scope });
+            record(&scope);
+        };
+        evaluate(&regs, record);
+        let mut fail_one = |space, e: &Ent, applies| {
+            if applies != Some(true) { return; }
+            let mut missing = regs.clone();
+            missing.proof.unset(space, index_of(space, e.addr));
+            assert_eq!(missing.by_addr(e.addr), regs.by_addr(e.addr));
+            assert_eq!(draw(&missing, opcode).err(), Some(e.name), "missing proof for {}", e.name);
+            evaluate(&missing, record);
+        };
+        if resolve {
+            visit_resolve_entries(&regs, |e, applies| fail_one(Space::Ctx, e, applies));
+        } else {
+            visit_geometry_entries(&regs, opcode, fail_one);
         }
     }
 }

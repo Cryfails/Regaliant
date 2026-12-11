@@ -3934,6 +3934,160 @@ pub fn desc_resolve_table_probe<const PICTURES: bool>() -> Vec<u32> {
     build_desc_resolve::<PICTURES, true>().expect("descriptor resolver table probe kernel")
 }
 
+// Vulkan VkDrawIndexedIndirectCommand and AMD PAL DrawIndexedIndirectArgs.
+// Generate the production SPIR-V and evaluate the CPU replay mirror from the same rules.
+trait DrawArgOps {
+    type Word: Copy;
+    type Flag: Copy;
+    type Error;
+
+    fn nonzero(&mut self, word: Self::Word) -> Result<Self::Flag, Self::Error>;
+    fn sum_above(&mut self, first: Self::Word, count: Self::Word, limit: Self::Word) -> Result<Self::Flag, Self::Error>;
+    fn both(&mut self, a: Self::Flag, b: Self::Flag) -> Result<Self::Flag, Self::Error>;
+}
+
+struct DrawArgDecision<B> {
+    failed: B,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawArgField {
+    Vertex,
+    Instance,
+    IndexEnd,
+}
+
+/// Created only from the predicates used to generate the production args job.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawArgWitness {
+    field: DrawArgField,
+    pass: bool,
+}
+
+impl DrawArgWitness {
+    pub fn field(self) -> DrawArgField { self.field }
+    pub fn passed(self) -> bool { self.pass }
+}
+
+fn draw_arg_zero<O: DrawArgOps>(ops: &mut O, require_zero: O::Flag, word: O::Word) -> Result<DrawArgDecision<O::Flag>, O::Error> {
+    let nonzero = ops.nonzero(word)?;
+    let failed = ops.both(require_zero, nonzero)?;
+    Ok(DrawArgDecision { failed })
+}
+
+fn draw_arg_index<O: DrawArgOps>(ops: &mut O, indexed: O::Flag, first: O::Word, count: O::Word, limit: O::Word) -> Result<DrawArgDecision<O::Flag>, O::Error> {
+    let past = ops.sum_above(first, count, limit)?;
+    let has_indices = ops.nonzero(count)?;
+    let past = ops.both(past, has_indices)?;
+    let failed = ops.both(past, indexed)?;
+    Ok(DrawArgDecision { failed })
+}
+
+struct SpirvDrawArgs<'a> {
+    kernel: &'a mut K,
+    zero: Word,
+}
+
+impl DrawArgOps for SpirvDrawArgs<'_> {
+    type Word = Word;
+    type Flag = Word;
+    type Error = rspirv::dr::Error;
+
+    fn nonzero(&mut self, word: Word) -> Rr<Word> {
+        self.kernel.ne(word, self.zero)
+    }
+
+    fn sum_above(&mut self, first: Word, count: Word, limit: Word) -> Rr<Word> {
+        let k = &mut self.kernel;
+        let a = k.b.u_convert(k.u64t, None, first)?;
+        let b = k.b.u_convert(k.u64t, None, count)?;
+        let end = k.b.i_add(k.u64t, None, a, b)?;
+        let have = k.b.u_convert(k.u64t, None, limit)?;
+        k.b.u_greater_than(k.bool_, None, end, have)
+    }
+
+    fn both(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.kernel.and(a, b)
+    }
+}
+
+struct CpuDrawArgs;
+
+impl DrawArgOps for CpuDrawArgs {
+    type Word = u32;
+    type Flag = bool;
+    type Error = std::convert::Infallible;
+
+    fn nonzero(&mut self, word: u32) -> Result<bool, Self::Error> {
+        Ok(word != 0)
+    }
+
+    fn sum_above(&mut self, first: u32, count: u32, limit: u32) -> Result<bool, Self::Error> {
+        Ok(u64::from(first) + u64::from(count) > u64::from(limit))
+    }
+
+    fn both(&mut self, a: bool, b: bool) -> Result<bool, Self::Error> {
+        Ok(a && b)
+    }
+}
+
+pub fn draw_arg_vertex(word: u32) -> DrawArgWitness {
+    let decision = draw_arg_zero(&mut CpuDrawArgs, true, word).unwrap();
+    DrawArgWitness { field: DrawArgField::Vertex, pass: !decision.failed }
+}
+
+pub fn draw_arg_instance(required: bool, word: u32) -> DrawArgWitness {
+    let decision = draw_arg_zero(&mut CpuDrawArgs, required, word).unwrap();
+    DrawArgWitness { field: DrawArgField::Instance, pass: !decision.failed }
+}
+
+pub fn draw_arg_index_end(first: u32, count: u32, limit: u32) -> DrawArgWitness {
+    let decision = draw_arg_index(&mut CpuDrawArgs, true, first, count, limit).unwrap();
+    DrawArgWitness { field: DrawArgField::IndexEnd, pass: !decision.failed }
+}
+
+// Keep the CPU replay evaluator and the SPIR-V resolver on the same count
+// clamp and loop-entry comparison. Both operations use unsigned dwords.
+#[inline]
+fn select_draw_argument_count<T, E>(word: T, count: T, unsigned_min: impl FnOnce(T, T) -> Result<T, E>) -> Result<T, E> {
+    unsigned_min(word, count)
+}
+
+#[inline]
+fn draw_argument_ordinal_selected<T, F, E>(ordinal: T, count: T, unsigned_less: impl FnOnce(T, T) -> Result<F, E>) -> Result<F, E> {
+    unsigned_less(ordinal, count)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SelectedDrawArguments {
+    count: u32,
+    entered: bool,
+}
+
+impl SelectedDrawArguments {
+    pub fn count(self) -> u32 { self.count }
+    pub fn entered(self) -> bool { self.entered }
+}
+
+pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArguments {
+    use std::convert::Infallible;
+    let count = word.map_or(count, |word| select_draw_argument_count(word, count, |a, b| Ok::<_, Infallible>(a.min(b))).unwrap());
+    let entered = draw_argument_ordinal_selected(0, count, |a, b| Ok::<_, Infallible>(a < b)).unwrap();
+    SelectedDrawArguments { count, entered }
+}
+
+#[test]
+fn draw_argument_selection_retains_each_count_boundary() {
+    for count in [0, 1, 20, u32::MAX] {
+        for runtime in [None, Some(0), Some(1), Some(19), Some(20), Some(21), Some(u32::MAX)] {
+            let selected = selected_draw_arguments(count, runtime);
+            let want = runtime.map_or(count, |word| word.min(count));
+            assert_eq!(selected.count(), want);
+            assert_eq!(selected.entered(), want != 0);
+        }
+    }
+}
+
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
 /// by writing a record that draws or launches nothing, a record Vulkan would not accept or the game's packet says nothing for:
 /// * a draw: `instanceCount` 0 for a record whose vertex word or first instance word is nonzero where the packet's location for
@@ -3962,8 +4116,10 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
         let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
         let ca = k.join(cl, ch)?;
         let word = k.ld(ca)?;
-        let less = k.b.u_less_than(k.bool_, None, word, count)?;
-        let n = k.b.select(k.u32t, None, less, word, count)?;
+        let n = select_draw_argument_count(word, count, |word, count| {
+            let less = k.b.u_less_than(k.bool_, None, word, count)?;
+            k.b.select(k.u32t, None, less, word, count)
+        })?;
         k.put32(an_v, n)?;
         let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
         let da = k.join(dl, dh)?;
@@ -3987,7 +4143,7 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
     k.while_(
         |k| {
             let (i, n) = (k.get32(ai_v)?, k.get32(an_v)?);
-            k.b.u_less_than(k.bool_, None, i, n)
+            draw_argument_ordinal_selected(i, n, |i, n| k.b.u_less_than(k.bool_, None, i, n))
         },
         |k| {
             let i = k.get32(ai_v)?;
@@ -4061,19 +4217,10 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
                     let w4 = k.get32(w4v)?;
                     let vertex_word = k.b.select(k.u32t, None, is_indexed, w3, w2)?;
                     let inst_word = k.b.select(k.u32t, None, is_indexed, w4, w3)?;
-                    let nz_v = k.ne(vertex_word, zero)?;
-                    let bad_v = k.and(zero_vertex, nz_v)?;
-                    let nz_i = k.ne(inst_word, zero)?;
-                    let bad_i = k.and(zero_instance, nz_i)?;
-                    // firstIndex + indexCount against the bound index buffer (indexCount 0 draws nothing).
-                    let a64 = k.b.u_convert(k.u64t, None, w2)?;
-                    let b64 = k.b.u_convert(k.u64t, None, w0)?;
-                    let end = k.b.i_add(k.u64t, None, a64, b64)?;
-                    let have = k.b.u_convert(k.u64t, None, index_elems)?;
-                    let past = k.b.u_greater_than(k.bool_, None, end, have)?;
-                    let some = k.ne(w0, zero)?;
-                    let past = k.and(past, some)?;
-                    let past = k.and(past, is_indexed)?;
+                    let mut predicates = SpirvDrawArgs { kernel: k, zero };
+                    let bad_v = draw_arg_zero(&mut predicates, zero_vertex, vertex_word)?.failed;
+                    let bad_i = draw_arg_zero(&mut predicates, zero_instance, inst_word)?.failed;
+                    let past = draw_arg_index(&mut predicates, is_indexed, w2, w0, index_elems)?.failed;
                     let (c_v, c_i, c_p) = (k.c(CODE_ARGS_VERTEX_WORD), k.c(CODE_ARGS_INSTANCE_WORD), k.c(CODE_ARGS_PAST_INDEX));
                     let code = k.b.select(k.u32t, None, past, c_p, zero)?;
                     let code = k.b.select(k.u32t, None, bad_i, c_i, code)?;

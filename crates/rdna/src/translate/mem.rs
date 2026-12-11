@@ -5219,13 +5219,16 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
-    let k5 = tr.u(5);
-    let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
+    let raw_index = super::ImageTableIndex::from_offset(off, |off, shift| {
+        let shift = tr.u(shift);
+        e(tr.b.shift_right_logical(u, None, off, shift))
+    })?;
+    let raw = raw_index.0;
     // The table's own count and, past the block's `IMAGE_TABLE_LEN` entries, where the rest are (the table's row of the bind block).
     let row = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32;
     let len = tr.sgpr_data(row + super::TABLE_ROW_LEN)?;
     let over = tr.sgpr_data(row + super::TABLE_ROW_OVERFLOW)?;
-    let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
+    let inr = raw_index.below(len, |raw, len| e(tr.b.u_less_than(bt, None, raw, len)))?;
     let z = tr.u(0);
     let safe = e(tr.b.select(u, None, inr, raw, z))?;
     let fixed = tr.u(super::IMAGE_TABLE_LEN);

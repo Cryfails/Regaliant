@@ -524,24 +524,62 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// See [`ImageStore::guest_sync_refusal`].
-    pub(super) fn guest_sync_refusal_of(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
-        if r.len == 0 {
-            return None;
-        }
+    fn guest_sync_layers<const COLLECT: bool>(
+        &self, arena: &dyn Arena, r: GuestRange,
+    ) -> Result<Vec<(u64, Vec<u32>)>, &'static str> {
         let end = r.base.saturating_add(r.len);
+        // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
+        // holds newest is left alone). A layer that cannot be given refuses the reader by its reason.
+        let mut plan: Vec<(u64, Vec<u32>)> = Vec::new();
         for base in self.over(r.base, end) {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
             let Some((lo, ss, layers)) = geometry(e) else { continue };
             let first = (r.base.max(lo) - lo) / ss;
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
+            let mut owed = Vec::new();
             for l in (first..=last).map(|l| l as u32) {
-                if let Verdict::Refuse(n) = self.layer_verdict(arena, base, e, l) {
-                    return Some(n);
+                match self.layer_verdict(arena, base, e, l) {
+                    Verdict::Arena => {}
+                    Verdict::Image if COLLECT => owed.push(l),
+                    Verdict::Image => {}
+                    Verdict::Refuse(n) => return Err(n),
                 }
             }
+            if !owed.is_empty() {
+                plan.push((base, owed));
+            }
         }
-        self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r))
+        Ok(plan)
+    }
+
+    #[inline]
+    fn guest_sync_check<const COLLECT: bool, const OBSERVE: bool>(
+        &self, arena: &dyn Arena, r: GuestRange,
+    ) -> super::super::draw::ProductionCheck<Result<Vec<(u64, Vec<u32>)>, &'static str>> {
+        let result = if r.len == 0 {
+            Ok(Vec::new())
+        } else if let Some(reason) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r)) {
+            Err(reason)
+        } else {
+            self.guest_sync_layers::<COLLECT>(arena, r)
+        };
+        super::super::draw::ProductionCheck::new::<OBSERVE>("images/guestsync.rs::guest_sync_check", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    pub(super) fn guest_sync_branch(&self, arena: &dyn Arena, r: GuestRange) -> super::super::draw::DrawBranch {
+        self.guest_sync_check::<false, true>(arena, r).branch.expect("guest sync preflight was observed")
+    }
+
+    /// See [`ImageStore::guest_sync_refusal`].
+    pub(super) fn guest_sync_refusal_of(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        if r.len == 0 {
+            return None;
+        }
+        // Other observers retain their historical layer-first reporting order.
+        self.guest_sync_layers::<false>(arena, r).err()
+            .or_else(|| self.auxiliary_meeting(r).map(|(_, why)| why))
+            .or_else(|| self.uncovered_hole(arena, r))
     }
 
     pub(super) fn observe_guest_sync(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
@@ -579,33 +617,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// See [`ImageStore::sync_to_arena`].
     pub(super) fn sync_to_arena_of(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
-        if r.len == 0 {
-            return Ok(0);
-        }
-        let end = r.base.saturating_add(r.len);
-        if let Some(n) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(io.arena, r)) {
-            return Err(n);
-        }
-        // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
-        // holds newest is left alone). A layer that cannot be given refuses the reader by its reason.
-        let mut plan: Vec<(u64, Vec<u32>)> = Vec::new();
-        for base in self.over(r.base, end) {
-            let Some(e) = self.active.surfaces.get(&base) else { continue };
-            let Some((lo, ss, layers)) = geometry(e) else { continue };
-            let first = (r.base.max(lo) - lo) / ss;
-            let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
-            let mut owed = Vec::new();
-            for l in (first..=last).map(|l| l as u32) {
-                match self.layer_verdict(io.arena, base, e, l) {
-                    Verdict::Arena => {}
-                    Verdict::Image => owed.push(l),
-                    Verdict::Refuse(n) => return Err(n),
-                }
-            }
-            if !owed.is_empty() {
-                plan.push((base, owed));
-            }
-        }
+        let plan = self.guest_sync_check::<true, false>(io.arena, r).value?;
         if plan.is_empty() {
             return Ok(0);
         }

@@ -409,7 +409,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn observe_refill_view(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence) {
+        self.observe_refill_view_with(arena, base, levels, layers, write, evidence, None)
+    }
+
+    pub(super) fn observe_refill_view_with(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence,
+        shadow: Option<(&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>, u8)>) {
+        use super::super::issue::allwhy::what_if::{Outcome, wifdraw::DrawRule};
+        const PREFLIGHT: DrawRule = DrawRule::new("draw.target.refill_plan", "-", "Vulkan copy and image usage; ordered refill and overwrite ledger");
         if !self.refill_will_serve(base) {
+            if let Some((visit, part)) = shadow {
+                visit.check(PREFLIGHT, part, Outcome::NotApplicable("no_pending_refill"), Some(base));
+            }
             return;
         }
         if write && self.refill_view_owed(base, levels, layers) {
@@ -421,6 +431,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let result = self.refill_plan_with::<true>(arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence));
+        if let Some((visit, part)) = shadow {
+            visit.result(PREFLIGHT, part, &result, Some(base));
+        }
         match result {
             Err(name) => evidence.failure(name),
             Ok(Some(plan)) => {

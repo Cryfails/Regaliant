@@ -4,6 +4,7 @@
 use super::*;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
+use crate::gpu::native_frame::images::Must;
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
@@ -14,6 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod parity;
+#[path = "../issue/allwhy/what_if/wifdraw/witness_survey.rs"]
+pub(in crate::gpu::native_frame) mod witness_survey;
 
 type Log = Rc<RefCell<Vec<String>>>;
 
@@ -33,6 +36,8 @@ struct FakeDev {
     /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
     args_at: u64,
     count_feature: Rc<Cell<bool>>,
+    sized_index: Rc<Cell<bool>>,
+    null_descriptor: Rc<Cell<bool>>,
     /// The device's (primitiveTopologyListRestart, VK_EXT_depth_bias_control FLOAT, largePoints), all off in the made-up report of a plain device.
     features: Rc<Cell<[bool; 3]>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
@@ -61,7 +66,7 @@ impl DrawDevice for FakeDev {
         }
     }
     fn null_descriptors(&self) -> bool {
-        true
+        self.null_descriptor.get()
     }
     fn has_draw_indirect_count(&self) -> bool {
         self.count_feature.get()
@@ -189,7 +194,7 @@ impl DrawDevice for FakeDev {
         let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
         self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
     }
-    fn sized_index_binding(&self) -> bool { true }
+    fn sized_index_binding(&self) -> bool { self.sized_index.get() }
 
     fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
         self.log.borrow_mut().push(format!("bind_index cb{} {} {:#x} {ty:?} size {}", cb.as_raw(), range.buffer.as_raw(), range.offset, range.len));
@@ -315,12 +320,28 @@ impl seam::Arena for Spy {
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         self.inner.locate(r)
     }
+    fn buffer_ends_at(&self, r: GuestRange, placed: BufRef) -> bool {
+        placed.offset.checked_add(r.len) == Some(self.inner.bytes.len() as u64)
+    }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
             return Err(cs_refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.inner.read(r, out)
+    }
+    fn what_if_byte(&self, addr: u64) -> Option<u8> {
+        self.inner.bytes.get(usize::try_from(addr.checked_sub(self.inner.base)?).ok()?).copied()
+    }
+    fn what_if_word(&self, addr: u64) -> Option<u32> {
+        let offset = usize::try_from(addr.checked_sub(self.inner.base)?).ok()?;
+        let bytes = self.inner.bytes.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+    fn what_if_next_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let lo = self.inner.base.max(start);
+        let hi = (self.inner.base + self.inner.bytes.len() as u64).min(end);
+        (lo < hi).then_some((lo, hi))
     }
     fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
@@ -389,6 +410,7 @@ struct Imgs {
     arena_runs: u32,
     /// The lowest base at or above the draw's buffer bases of memory that holds a GPU image (`ImageStore::guest_cut`).
     cut: Option<u64>,
+    sampler_caps: Option<crate::gpu::native_pass::rres_sampler::SamplerCaps>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -414,6 +436,16 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
+        self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
+    }
+    fn survey_sampler_compare(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        use crate::gpu::native_pass::rres_sampler;
+        match self.sampler_caps {
+            Some(caps) => rres_sampler::decode_for(*words, compare, caps, uses).err().map(rres_sampler::refusal_name),
+            None => compare.then_some("compare_sampler_unsupported"),
+        }
+    }
     fn note_arena_runs(&mut self, n: u32) {
         self.arena_runs += n;
     }
@@ -690,6 +722,8 @@ struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = 
     indirect: Rc<Cell<(u32, bool)>>,
     /// Whether the device has drawIndirectCount.
     count_feature: Rc<Cell<bool>>,
+    sized_index: Rc<Cell<bool>>,
+    null_descriptor: Rc<Cell<bool>>,
     /// The made-up device report of `FakeDev::features`.
     features: Rc<Cell<[bool; 3]>>,
     pixel_interlock: Rc<Cell<bool>>,
@@ -731,6 +765,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
+    let sized_index = Rc::new(Cell::new(true));
+    let null_descriptor = Rc::new(Cell::new(true));
     let features = Rc::new(Cell::new([false; 3]));
     let pixel_interlock = Rc::new(Cell::new(false));
     let msaa = Rc::new(Cell::new(None));
@@ -749,6 +785,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
                 indirect: indirect.clone(),
                 args_at: 0,
                 count_feature: count_feature.clone(),
+                sized_index: sized_index.clone(),
+                null_descriptor: null_descriptor.clone(),
                 features: features.clone(),
                 pixel_interlock: pixel_interlock.clone(),
                 joins: joins.clone(),
@@ -768,7 +806,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default() },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -777,6 +815,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         barrier,
         indirect,
         count_feature,
+        sized_index,
+        null_descriptor,
         features,
         pixel_interlock,
         joins,
@@ -796,6 +836,23 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
+    fn shadow_draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32]) -> (Verdict, At, allwhy::what_if::Scope) {
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
+        let c = CommandCtx {
+            queue: at.queue, submit: at.submit, seq: at.seq, opcode, at: at.packet, payload, regs,
+            index_base: self.index_base, index_count: self.index_count, draw_indirect_base: self.draw_indirect_base,
+            dispatch_indirect_base: 0, bases_unknown: self.bases_unknown,
+            num_instances: 1, num_instances_set: true, predicated: false, instance_ids: None,
+        };
+        self.unrun.cmd = at.cmd();
+        self.unrun.run_all = true;
+        let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
+        cx.ring = self.ring;
+        let mut scope = allwhy::what_if::Scope::default();
+        let verdict = self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
+        (verdict, at, scope)
+    }
+
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
         self.draw_ids(regs, opcode, payload, instances, predicated, None)
     }
@@ -3513,6 +3570,107 @@ fn a_metadata_draw_whose_stages_did_not_prepare_is_inert_when_its_code_stores_no
 }
 
 #[test]
+fn what_if_inert_code_and_refused_writer_visits_follow_real_stage_results() {
+    use allwhy::what_if::{Outcome, wifdraw::test_checks};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for (code, expected, verdict) in [
+        (Ok(Vec::new()), Outcome::Exact(true), Verdict::Done),
+        (Ok(vec![code_buffer_store()]), Outcome::Exact(false), Verdict::Skip(refusal::STAGE_PREPARE_FAILED)),
+        (Err("game_program_bytes_missing"), Outcome::Unresolved("game_program_bytes_missing"), Verdict::Skip(refusal::STAGE_PREPARE_FAILED)),
+    ] {
+        CODE_ONLY.with(|c| *c.borrow_mut() = Some(code));
+        let mut real = rig();
+        *real.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        let regs = decompress_regs();
+        assert_eq!(real.auto(&regs), verdict);
+        let mut shadow = rig();
+        *shadow.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        let (actual, at, scope) = shadow.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(actual, verdict);
+        assert_eq!(test_checks(&scope, at, "draw.inert_stage_code"), [(0, expected, None)]);
+        assert_eq!(test_checks(&scope, at, "draw.refused_writer_set").is_empty(), actual == Verdict::Done);
+        if actual == Verdict::Done {
+            assert!(!test_checks(&scope, at, "draw.inert_depth_setup").is_empty());
+        }
+        assert_eq!(shadow.take(), real.take());
+    }
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
+fn what_if_indirect_rare_late_record_and_fabricated_device_limits() {
+    what_if_indirect_witnesses(&mut |_| {});
+}
+
+pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mut dyn FnMut(&allwhy::what_if::Scope)) {
+    use allwhy::what_if::{Outcome, wifdraw::{test_checks, test_records}};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let mut bytes = vec![0; 0x4000];
+    let record = [4096u32, 1, 0, 0, 0];
+    const COUNT: u32 = 300;
+    const LATE: u32 = 275;
+    for i in 0..COUNT as usize {
+        for (j, value) in record.into_iter().enumerate() {
+            let offset = i * 20 + j * 4;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let late = LATE as usize * 20;
+    bytes[late + 8..late + 12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[late + 12..late + 16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    bytes[late + 16..late + 20].copy_from_slice(&0x74d0_2e37u32.to_le_bytes());
+    let payload = [0, 0, 0, 1 << 30, COUNT, 0x102000, 0, 20, 0];
+    bytes[0x2000..0x2004].copy_from_slice(&COUNT.to_le_bytes());
+    for (limit, offered) in [(COUNT, true), (COUNT - 1, false)] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.index_base = r.arena.inner.base + 0x1000;
+        r.index_count = 4096;
+        r.draw_indirect_base = r.arena.inner.base;
+        r.arena.inner.bytes.copy_from_slice(&bytes);
+        r.ring = 1;
+        r.indirect.set((limit, offered));
+        r.count_feature.set(offered);
+        let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_INDIRECT_MULTI, &payload);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.max_draw_count"), [(0, Outcome::Exact(offered), Some(u64::from(COUNT)))]);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.count_feature"), [(0, Outcome::Exact(offered), None)]);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.first_instance_offer"), [(0, Outcome::Exact(offered), None)]);
+        let checks = test_records(&scope, at, "draw.indirect.record_index_end");
+        assert_eq!(checks.len(), COUNT as usize);
+        for (ordinal, (first, end, outcome, value)) in checks.into_iter().enumerate() {
+            let i = ordinal as u32;
+            assert_eq!((first, end), (i, Some(i + 1)));
+            assert_eq!(outcome, Outcome::Exact(i != LATE));
+            assert_eq!(value, Some(if i == LATE { (1 << 32) | 4096 } else { 4096 }));
+        }
+        for (id, failed) in [("draw.indirect.record_vertex_word", 0x8000_0000), ("draw.indirect.record_instance_word", 0x74d0_2e37)] {
+            let values = test_records(&scope, at, id);
+            assert_eq!(values.len(), COUNT as usize);
+            assert_eq!(values[LATE as usize], (LATE, Some(LATE + 1), Outcome::Exact(false), Some(failed)));
+            assert_eq!(values[LATE as usize + 1], (LATE + 1, Some(LATE + 2), Outcome::Exact(true), Some(0)));
+        }
+        record_scope(&scope);
+    }
+}
+
+#[test]
+fn what_if_argument_array_skips_absent_ordinal_spans_and_keeps_later_records() {
+    let r = rig();
+    let base = r.arena.inner.base - 100;
+    let mut calls = Vec::new();
+    survey::walk_argument_array(&r.arena, base, 20, 20, u32::MAX, |first, end, address| {
+        calls.push((first, end, address));
+    });
+    let bytes = r.arena.inner.bytes.len() as u32;
+    let first_after = 5 + bytes.div_ceil(20);
+    assert_eq!(calls[0], (0, 5, None));
+    assert_eq!(calls[1], (5, 6, Some(r.arena.inner.base)));
+    assert_eq!(calls.last(), Some(&(first_after, u32::MAX, None)));
+    assert_eq!(calls.len(), bytes.div_ceil(20) as usize + 2);
+}
+
+#[test]
 fn a_draw_with_any_effect_is_not_inert() {
     let (vs, ps, _) = textured(0x1000, 0x10_0100);
     let ps = ps.unwrap();
@@ -4012,6 +4170,27 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     use super::super::images::Must;
     let pair = targets::decode_resolve(&regs).unwrap();
     let (width, height) = (pair.source.width, pair.source.height);
+    for cb in [0, 1] {
+        use allwhy::what_if::{Outcome, wifdraw::test_checks};
+        let mut real = rig();
+        *real.cb.borrow_mut() = cb;
+        let verdict = real.auto(&regs);
+        let mut diagnostic = rig();
+        *diagnostic.cb.borrow_mut() = cb;
+        let (observed, at, scope) = diagnostic.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(observed, verdict);
+        let recording = test_checks(&scope, at, "draw.resolve.recording");
+        assert_eq!(recording[0], (0, Outcome::Exact(true), None));
+        assert_eq!(recording[1], (1, Outcome::Exact(cb != 0), None));
+        assert_eq!(recording.len(), if cb == 0 { 2 } else { 3 });
+        let unreached = test_checks(&scope, at, "draw.resolve.unreached_environment");
+        if cb == 0 {
+            assert_eq!(unreached, [(2, Outcome::Unresolved("resolve_begin_pass_result_absent"), None)]);
+        } else {
+            assert!(unreached.is_empty());
+        }
+        assert_eq!(diagnostic.take(), real.take());
+    }
     for covered in [0, width - 1, width] {
         let mut r = rig();
         r.imgs.start = vec![(0x10_0000, hole::IMAGE_CONTENTS_UNPROVEN)];
@@ -5161,7 +5340,7 @@ fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
         let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
         let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
         let mut evidence = allwhy::Evidence::default();
-        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &clear, area, area, Some(&mut evidence));
+        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &clear, area, area, Some(&mut evidence), None);
         assert!(evidence.contains(refusal::COLOR_LOAD_UNPROVEN));
         assert!(evidence.contains(hole::IMAGE_CONTENTS_UNPROVEN));
         assert!(!evidence.contains(refusal::UNRUN_WRITER_READ));
@@ -5178,6 +5357,35 @@ fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
             assert_eq!(result.err(), Some(refusal::COLOR_LOAD_UNPROVEN));
         }
     }
+}
+
+#[test]
+fn what_if_color_load_assumption_matches_the_same_cells_after_a_real_producer() {
+    use allwhy::{CollectWithWhatIf as D, ReplayDiagnostics};
+    let at = At { queue: 0, submit: 0, seq: 2, packet: 0x2000 };
+    let area = (0, 0, 4, 4);
+    let base = 0x10_0000;
+    let requests = [Some(color_pass::Read {
+        surface: surface(base, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR), layers: (0, 1), samples: 1,
+    })];
+    let run = |produced: Option<super::super::images::CoverRect>, shadow: bool| {
+        let mut r = rig();
+        r.imgs.start.push((base, hole::READ_BEFORE_WRITE));
+        if let Some(rect) = produced { r.imgs.initialize_color(base, 0, Some(rect)); }
+        r.unrun.run_all = shadow;
+        let mut totals = <D as ReplayDiagnostics>::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let mut visit = DrawVisit { at, scope: D::what_if(&mut frame) };
+        let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
+        let mut evidence = allwhy::Evidence::default();
+        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &[None], area, area, Some(&mut evidence), shadow.then_some(&mut visit));
+        (result.map(|plan| plan.colors[0].unwrap().1), D::finish(frame, &mut totals).unwrap())
+    };
+    let (canonical, report) = run(None, true);
+    assert_eq!(canonical, Ok(ColorLoad::Diagnostic));
+    assert!(report.contains("ASSUMED(ordered_store_covers_same_attachment_cells) outcome=PASS"));
+    assert_eq!(run(Some(area), false).0, Ok(ColorLoad::Load));
+    assert_eq!(run(Some((0, 0, 3, 4)), false).0, Err(refusal::COLOR_LOAD_UNPROVEN));
 }
 
 #[test]
@@ -7284,4 +7492,102 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
     assert_eq!(strict.0.total(), 2);
     assert_eq!(strict, run(false, true));
     assert_eq!(baseline, run(true, true));
+}
+
+struct DrawParity { depth: bool }
+
+impl allwhy::ParityFixture for DrawParity {
+    type Outcome = (Vec<Verdict>, Vec<Hole>, Vec<(String, String)>, Vec<String>,
+        Vec<(&'static str, u64)>, Vec<(u64, (u32, u32), super::super::images::Must)>, super::super::issue::taint::Taint,
+        Vec<PassViews>, Vec<Vec<u32>>);
+
+    fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let regs = if self.depth { regs_with_depth(0x10d0980000, zctl(7), false) } else { regs_with(0x10d0980000) };
+        let mut r = rig_with::<D::Census, P>();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.lane.set_run_all(run_all);
+        r.unrun.run_all = run_all;
+        let mut totals = D::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let mut verdicts = Vec::new();
+        // The clean control precedes the predicated command. A later draw of
+        // the same attachment can legitimately need the skipped writer.
+        for (seq, predicated) in [(1, false), (2, true)] {
+            let at = At { queue: 0, submit: 1, packet: 0x2000 + 4 * seq, seq };
+            let c = CommandCtx { queue: at.queue, submit: at.submit, seq, opcode: op::DRAW_INDEX_AUTO, at: at.packet,
+                payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0, dispatch_indirect_base: 0,
+                bases_unknown: 0, num_instances: 1, num_instances_set: !predicated, predicated, instance_ids: None };
+            let start = r.holes.0.len();
+            r.unrun.cmd = at.cmd();
+            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+            let verdict = if D::ENABLED {
+                use allwhy::what_if::Policy;
+                let mut evidence = std::mem::take(D::collecting(&mut frame).start(at, c.opcode));
+                let verdict = if D::WhatIf::ENABLED {
+                    r.lane.draw_what_if(&at, &c, &mut cx, &mut evidence, D::what_if(&mut frame))
+                } else {
+                    r.lane.draw_observed(&at, &c, &mut cx, &mut evidence)
+                };
+                let holes = &r.holes.0[start..];
+                evidence.actual_holes(at, holes);
+                let frame = D::collecting(&mut frame);
+                *frame.start(at, c.opcode) = evidence;
+                frame.finish(at, c.opcode, verdict, allwhy::first_hole(holes, at, verdict), r.unrun.taint.is_tainted(at.cmd()), false);
+                verdict
+            } else {
+                r.lane.draw(&at, &c, &mut cx)
+            };
+            verdicts.push(verdict);
+        }
+        assert_eq!(verdicts, [Verdict::Done, Verdict::Skip(refusal::DRAW_PREDICATED)]);
+        let report = D::finish(frame, &mut totals);
+        assert_eq!(report.is_some(), D::ENABLED);
+        if let Some(report) = report {
+            use allwhy::what_if::Policy;
+            assert!(report.contains(refusal::NUM_INSTANCES_UNSET));
+            if D::WhatIf::ENABLED {
+                assert!(report.contains("check=draw.packet.required_words"));
+                assert!(report.contains("check=draw.color_pass.load_contents"));
+                assert!(report.contains("check=draw.depth.load_contents"));
+            }
+        }
+        r.close();
+        let census = r.lane.take_census_rows();
+        if !<D::Census as allwhy::Census>::ENABLED { assert!(census.cover.is_empty()); }
+        if self.depth {
+            assert!(r.imgs.covers.iter().any(|(base, _, must)| *base == DEPTH_BASE && matches!(must, Must::Rect { .. })), "depth overwrite coverage: {:?}", r.imgs.covers);
+        }
+        let operations = r.take();
+        let reasons = r.holes.1.iter().map(|reason| (reason.first_text(), reason.text())).collect();
+        let passes = r.passes.borrow().clone();
+        let uploads = r.uploads.borrow().clone();
+        (verdicts, r.holes.0, reasons, operations, r.imgs.writes, r.imgs.covers, r.unrun.taint, passes, uploads)
+    }
+}
+
+#[test]
+fn allwhy_draw_and_depth_preserve_recorded_work_across_replay_policies() {
+    allwhy::check_parity(DrawParity { depth: false });
+    allwhy::check_parity(DrawParity { depth: true });
+}
+
+#[test]
+fn what_if_draw_tainted_depth_does_not_publish_overwrite_coverage() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with_depth(0x10d0980000, zctl(7), false);
+    for tainted in [false, true] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.unrun.run_all = true;
+        r.unrun.cmd = 1;
+        if tainted { r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 }); }
+        r.seq = 3;
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(r.unrun.taint.is_tainted(3), tainted);
+        let cover = proved_covers(&r, DEPTH_BASE);
+        assert_eq!(cover.len(), 1);
+        assert_eq!(matches!(cover[0].1, Must::Rect { .. }), !tainted);
+    }
 }

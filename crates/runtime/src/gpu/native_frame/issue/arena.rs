@@ -183,6 +183,15 @@ impl RangeSet {
         self.0.range(from..end).filter(|&(_, &e)| e > start).map(|(&s, &e)| (s.max(start), e.min(end))).collect()
     }
 
+    /// First intersecting span, without visiting the rest or allocating a list.
+    fn next_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if start >= end {
+            return None;
+        }
+        self.span_at(start).map(|(_, e)| (start, e.min(end)))
+            .or_else(|| self.0.range(start..end).next().map(|(&s, &e)| (s, e.min(end))))
+    }
+
     pub fn ranges(&self) -> Vec<(u64, u64)> {
         self.0.iter().map(|(&s, &e)| (s, e)).collect()
     }
@@ -1380,6 +1389,17 @@ impl Arena for GpuArena {
     fn what_if_byte(&self, addr: u64) -> Option<u8> {
         self.space.place_read(&*self.table, GuestRange { base: addr, len: 1 }).ok()?;
         self.host.what_if_byte(addr)
+    }
+
+    fn what_if_word(&self, addr: u64) -> Option<u32> {
+        self.space.place_read(&*self.table, GuestRange { base: addr, len: 4 }).ok()?;
+        self.host.what_if_word(addr)
+    }
+
+    fn what_if_next_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        self.table.live.next_span(start, end).into_iter()
+            .chain(self.space.written.next_span(start, end))
+            .min_by_key(|&(lo, _)| lo)
     }
 
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {

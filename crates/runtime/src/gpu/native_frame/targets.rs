@@ -490,13 +490,17 @@ pub(super) fn pops_request(shader: u32) -> Result<PopsRequest, &'static str> {
 
 fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<PopsRequest, &'static str> {
     let ordered = shader & (1 << 16) != 0;
-    if ordered && (shader >> 20) & 7 > 4 {
+    if ordered && !pops_samples_supported((shader >> 20) & 7) {
         refuse(refusal::POPS_OVERLAP_SAMPLES_RESERVED)?;
     }
     if shader & (1 << 17) != 0 {
         refuse(refusal::DB_SHADER_ORDER_UNMODELED)?;
     }
     Ok(if ordered { PopsRequest::Required } else { PopsRequest::Off })
+}
+
+fn pops_samples_supported(log2: u32) -> bool {
+    log2 <= 4
 }
 
 pub(super) fn observe_pops(shader: u32, resolve: Option<bool>, pixel_interlock: impl FnOnce() -> bool, evidence: &mut super::issue::allwhy::Evidence) {
@@ -537,15 +541,24 @@ pub(in crate::gpu) const PA_SC_SHADER_CONTROL: u32 = 0x28C40;
 
 /// Check the particular draw's producer, including whether the register was written.
 pub(in crate::gpu) fn pops_delivery(regs: &Regs, required: u32) -> Result<(), &'static str> {
-    if required == 0 {
-        return Ok(());
-    }
-    // An unknown producer word cannot establish delivery of a required input.
-    if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
-        return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
-    }
-    let control = ctx(regs, PA_SC_SHADER_CONTROL);
-    rdna::translate::pops::check_delivery(required, control)
+    pops_delivery_check::<false>(regs, required).value
+}
+
+#[inline]
+pub(super) fn pops_delivery_check<const OBSERVE: bool>(regs: &Regs, required: u32) -> super::draw::ProductionCheck<Result<(), &'static str>> {
+    let result = (|| -> Result<(), &'static str> {
+        if required == 0 {
+            return Ok(());
+        }
+        // An unknown producer word cannot establish delivery of a required input.
+        if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
+            return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
+        }
+        let control = ctx(regs, PA_SC_SHADER_CONTROL);
+        rdna::translate::pops::check_delivery(required, control)
+    })();
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pops_delivery_check", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
 /// DEPTH_BEFORE_SHADER (bit 12) with Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE or STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): the console forces
@@ -585,24 +598,44 @@ pub(in crate::gpu) struct PsDraw {
 /// MASK_EXPORT_ENABLE 8) or the draw's alpha to mask is on (DB_ALPHA_TO_MASK bit 0). Vulkan defines a pipeline with no fragment shader (Fragment
 /// Operations: the fragment shader stage is optional), which is the draw this gives. A few bit tests per draw with a pixel stage.
 pub(in crate::gpu) fn ps_no_consumer(shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool) -> bool {
-    if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
-        return false;
-    }
-    let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
-    !((facts.z_write || facts.s_write) && changes_write)
+    !pixel_invocation_check::<false>(shader, alpha_to_mask, facts, color_written).value
+}
+
+#[inline]
+pub(super) fn pixel_invocation_check<const OBSERVE: bool>(
+    shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool,
+) -> super::draw::ProductionCheck<bool> {
+    let invoked = if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
+        true
+    } else {
+        let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
+        (facts.z_write || facts.s_write) && changes_write
+    };
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pixel_invocation_check", invoked, |invoked| {
+        if *invoked { Ok(()) } else { Err("pixel_stage_not_invoked") }
+    })
 }
 
 /// The pixel stage of a draw (`PsDraw`): `writes_memory` is `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name,
 /// nothing of it runs, unless the draw has no stage anyway), `early_and_late` the device's offer. The draw's two inputs beyond the program's own
 /// word are DB_ALPHA_TO_MASK and the decoded targets.
 pub(in crate::gpu) fn ps_draw_of(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> Result<PsDraw, &'static str> {
-    let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
-    if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
-        return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
-    }
-    let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
-    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
-    Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
+    ps_draw_of_check::<false>(regs, facts, t, writes_memory, early_and_late).value
+}
+
+#[inline]
+pub(super) fn ps_draw_of_check<const OBSERVE: bool>(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> super::draw::ProductionCheck<Result<PsDraw, &'static str>> {
+    let result = (|| -> Result<PsDraw, &'static str> {
+        let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
+        if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
+            return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
+        }
+        let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
+        let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
+        Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
+    })();
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::ps_draw_of_check", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
 
 /// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers
@@ -788,12 +821,24 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf, mode })
 }
 
+pub(super) fn geometry_mode_supported(mode: u32) -> bool {
+    geometry_mode_check::<false>(mode).value
+}
+
+#[inline]
+pub(super) fn geometry_mode_check<const OBSERVE: bool>(mode: u32) -> super::draw::ProductionCheck<bool> {
+    let supported = mode <= 1;
+    super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::geometry_mode_check", supported, |supported| {
+        if *supported { Ok(()) } else { Err(refusal::CB_MODE_UNSUPPORTED) }
+    })
+}
+
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
 /// written.
 fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
     let mut out = [None; MAX_COLOR];
     let cb_mode = cb_mode(regs);
-    if cb_mode > 1 {
+    if !geometry_mode_supported(cb_mode) {
         return Err(refusal::CB_MODE_UNSUPPORTED);
     }
     if cb_mode == 0 {
@@ -1081,6 +1126,134 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
 }
 
 use super::issue::allwhy::Evidence;
+use super::issue::allwhy::what_if::{Outcome as DrawOutcome, wifdraw::{self, DrawRule, REGISTERS, Visit as DrawVisit}};
+
+pub(super) fn what_if_pops(regs: &Regs, mode: Option<u32>, offer: impl Fn() -> bool, visit: &mut DrawVisit<'_>) {
+    const SAMPLES: DrawRule = DrawRule::new("draw.pops.overlap_samples", refusal::POPS_OVERLAP_SAMPLES_RESERVED, "AMD gfx103 DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER and OVERLAP_SAMPLE_COUNT");
+    const EXEC: DrawRule = DrawRule::new("draw.pops.exec_if_overlapped", refusal::DB_SHADER_ORDER_UNMODELED, "AMD gfx103 DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED and RDNA2 ISA 3.12.2");
+    const INTERLOCK: DrawRule = DrawRule::new("draw.pops.interlock_offer", refusal::PS_OVERLAP_ORDER_UNOFFERED, "Vulkan Fragment Operations / Interlocked Operations; PixelInterlockOrderedEXT");
+    let word = regs.proven_addr(DB_SHADER_CONTROL).then(|| ctx(regs, DB_SHADER_CONTROL));
+    visit.check(EXEC, 0, wifdraw::mask(word, 1 << 17, 0), word.map(u64::from));
+    let ordered = |visit: &mut DrawVisit<'_>| {
+        let samples = word.map(|word| (word >> 20) & 7);
+        visit.check(SAMPLES, 0, wifdraw::field(samples, 8, pops_samples_supported), samples.map(u64::from));
+        let device = |visit: &mut DrawVisit<'_>| visit.check(INTERLOCK, 0, DrawOutcome::Exact(offer()), None);
+        match mode {
+            Some(CB_MODE_RESOLVE) => visit.check(INTERLOCK, 0, DrawOutcome::NotApplicable("cb_resolve"), None),
+            Some(_) => device(visit),
+            None => visit.guarded("CB_COLOR_CONTROL.MODE!=3", device),
+        }
+    };
+    match word {
+        Some(word) if word & (1 << 16) != 0 => ordered(visit),
+        Some(_) => {
+            for rule in [SAMPLES, INTERLOCK] { visit.check(rule, 0, DrawOutcome::NotApplicable("primitive_ordered_pixel_shader_disabled"), None); }
+        }
+        None => visit.guarded("PRIMITIVE_ORDERED_PIXEL_SHADER=1", ordered),
+    }
+}
+
+pub(super) fn what_if_targets(regs: &Regs, opcode: u32, select: Option<ColorSelect>, modes: &Modes, visit: &mut DrawVisit<'_>) {
+    const COLOR_SLOT: DrawRule = DrawRule::new("draw.color.slot_selected", "-", REGISTERS);
+    const DEPTH_SLOT: DrawRule = DrawRule::new("draw.depth.attachment_selected", "-", REGISTERS);
+    const DEPTH_FORM: DrawRule = DrawRule::new("draw.depth.attachment_form", "-", "AMD DB_DEPTH_CONTROL and DB_Z_INFO; Vulkan depth/stencil attachments");
+    let mode = regs.proven_addr(CB_COLOR_CONTROL).then(|| cb_mode(regs));
+    let resolve = |visit: &mut DrawVisit<'_>| {
+        for slot in [0, 1] {
+            super::images::what_if_target_spec(regs, Some(slot), visit);
+        }
+        what_if_resolve(regs, visit);
+    };
+    let geometry = |visit: &mut DrawVisit<'_>| {
+        let color = |visit: &mut DrawVisit<'_>| {
+            for slot in 0..MAX_COLOR as u32 {
+                let shift = 4 * slot;
+                let masked_off = [0x28238, 0x2823c, 0x28714].into_iter().any(|addr| regs.proven_addr(addr) && (ctx(regs, addr) >> shift) & 15 == 0);
+                let masks_proved = [0x28238, 0x2823c, 0x28714].into_iter().all(|addr| regs.proven_addr(addr));
+                let active = if masked_off { Some(false) } else { select.filter(|_| masks_proved).map(|select| select.mask(slot as usize) != 0) };
+                let part = slot as u8;
+                visit.check(COLOR_SLOT, part, active.map_or(DrawOutcome::Finite { encodings: 2, pass_bits: 2 }, |taken| DrawOutcome::Selector { taken, route: "selected_color_slot" }), None);
+                let describe = |visit: &mut DrawVisit<'_>| {
+                    let format = super::images::color_info_addr(slot);
+                    let bound = regs.proven_addr(format).then(|| (ctx(regs, format) >> 2) & 31 != 0);
+                    reserved_bits::what_if_slot(regs, slot, bound, visit);
+                    super::images::what_if_target_spec(regs, Some(slot), visit);
+                };
+                match active {
+                    Some(false) => reserved_bits::what_if_slot(regs, slot, Some(false), visit),
+                    Some(true) => describe(visit),
+                    None => visit.guarded("slot_has_nonzero_target_shader_mask_format_and_pixel_export", describe),
+                }
+            }
+        };
+        match mode {
+            Some(1) => color(visit),
+            Some(_) => visit.check(COLOR_SLOT, 0, DrawOutcome::NotApplicable("CB_COLOR_CONTROL.MODE!=1"), None),
+            None => visit.guarded("CB_COLOR_CONTROL.MODE=1", color),
+        }
+
+        let select_inputs = [0x28040, 0x28044, 0x28800, 0x28000, 0x28008, 0x2880c, 0x2842c, 0x28430, 0x28434];
+        let selected = select_inputs.into_iter().all(|addr| regs.proven_addr(addr)).then(|| {
+            uses_depth_attachment(regs, ctx(regs, 0x28040) & 3 != 0, &ds_facts_of(regs))
+        });
+        visit.check(DEPTH_SLOT, 8, selected.map_or(DrawOutcome::Finite { encodings: 2, pass_bits: 2 }, |taken| DrawOutcome::Selector { taken, route: "depth_attachment_used" }), None);
+        let describe = |visit: &mut DrawVisit<'_>| {
+            reserved_bits::what_if_depth(regs, visit);
+            super::images::what_if_target_spec(regs, None, visit);
+            let shape = if super::regs::regvalid::draw(regs, opcode).is_ok_and(|proof| !proof.is_resolve()) {
+                depth_of(regs, modes).map(|_| ())
+            } else {
+                visit.check(DEPTH_FORM, 8, DrawOutcome::Unresolved("depth_target_form_registers_incomplete"), None);
+                return;
+            };
+            visit.named(DEPTH_FORM, 8, DrawOutcome::Exact(shape.is_ok()), None, shape.err().unwrap_or("-"));
+        };
+        match selected {
+            Some(true) => describe(visit),
+            Some(false) => visit.check(DEPTH_FORM, 8, DrawOutcome::NotApplicable("depth_attachment_unused"), None),
+            None => visit.guarded("draw_requires_depth_or_stencil_attachment", describe),
+        }
+    };
+    match mode {
+        Some(CB_MODE_RESOLVE) => resolve(visit),
+        Some(_) => geometry(visit),
+        None => {
+            visit.guarded("CB_COLOR_CONTROL.MODE=3", resolve);
+            visit.guarded("CB_COLOR_CONTROL.MODE!=3", geometry);
+        }
+    }
+}
+
+fn what_if_resolve(regs: &Regs, visit: &mut DrawVisit<'_>) {
+    const SAMPLES: DrawRule = DrawRule::new("draw.resolve.source_samples", super::msaa::refusal::RESOLVE_FORM, REGISTERS);
+    const SOURCE_EQAA: DrawRule = DrawRule::new("draw.resolve.source_fragments_match", refusal::TARGET_EQAA_UNMODELED, REGISTERS);
+    const SHAPE: DrawRule = DrawRule::new("draw.resolve.pair_form", super::msaa::refusal::RESOLVE_FORM, "AMD radeonsi si_do_CB_resolve; VkRenderingAttachmentInfo");
+    let word = |addr| regs.proven_addr(addr).then(|| ctx(regs, addr));
+    let attr = word(0x28c74);
+    let frags = attr.map(|word| (word >> 15) & 3);
+    visit.check(SAMPLES, 0, wifdraw::field(frags, 4, |f| (1..=3).contains(&f)), frags.map(u64::from));
+    visit.check(SOURCE_EQAA, 0, attr.map_or(DrawOutcome::DrawDomain(wifdraw::Domain::EqualSampleCounts { sample_max: 7, fragment_max: 3 }),
+        |word| DrawOutcome::Exact((word >> 12) & 7 == (word >> 15) & 3)), attr.map(u64::from));
+    for (part, (addr, mask, want)) in [
+        (0x28040, 3, 0), (0x28044, 1, 0), (0x28238, 0xf0, 0xf0),
+        (0x28784, 1 << 30, 0), (CB_COLOR_CONTROL, 0xff0000, 0xcc0000),
+    ].into_iter().enumerate() {
+        let value = word(addr);
+        visit.check(SHAPE, part as u8, wifdraw::mask(value, mask, want), value.map(u64::from));
+    }
+    for slot in [0, 1] {
+        let view = word(0x28c6c + 0x3c * slot);
+        let one_layer = view.map_or(DrawOutcome::Unresolved("resolve_slice_endpoints_absent"), |view| {
+            let (lo, hi) = super::images::color_view_slices(view);
+            DrawOutcome::Exact(lo == hi)
+        });
+        visit.check(SHAPE, 5 + slot as u8, one_layer, view.map(u64::from));
+    }
+    let src = word(0x28ec0);
+    let dst = word(0x28ec4);
+    let extents = src.zip(dst).map_or(DrawOutcome::Unresolved("resolve_extents_absent"), |(src, dst)| DrawOutcome::Exact((src ^ dst) & 0x0fff_ffff == 0));
+    visit.check(SHAPE, 7, extents, None);
+}
 
 #[inline]
 fn uses_depth_attachment(regs: &Regs, has_depth: bool, facts: &DsFacts) -> bool {
@@ -1109,7 +1282,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
     let log2 = super::msaa::log2_samples(regs).map_err(|name| evidence.failure(name)).ok();
     let mut colors = [None; MAX_COLOR];
     let mode = cb_mode(regs);
-    if mode > 1 {
+    if !geometry_mode_supported(mode) {
         evidence.failure(refusal::CB_MODE_UNSUPPORTED);
     }
     if let Some(sel) = select.filter(|_| mode == 1) {

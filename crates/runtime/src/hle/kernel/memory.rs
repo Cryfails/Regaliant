@@ -28,6 +28,9 @@ pub(crate) mod depth_test_mapping {
     }
 
     pub fn map(mut va: u64, size: u64, physical: i64) {
+        // A slow mapping enters hitch logging, which reads the process clock.
+        // The isolated depth and sparse-image fixtures do not boot the kernel.
+        super::super::time::init_fixture_once(4_000_000_000);
         let expected = va;
         let protection = mem::PROT_CPU_READ | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
         assert_eq!(unsafe { sceKernelMapDirectMemory(&mut va, size, protection as i32, MAP_FIXED, physical, PAGE) }, 0);

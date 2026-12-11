@@ -17,6 +17,8 @@ pub(super) struct ActiveImages {
     pub(super) placer: SharedPlacer,
     /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
     pub(super) cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+    #[cfg(test)]
+    pub(super) create_offer: Option<crate::gpu::offer::Offer>,
 }
 
 fn initial_region(p: &Plan, image: vk::Image, aspect: vk::ImageAspectFlags) -> super::super::issue::allwhy::ImageRegion {
@@ -155,7 +157,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let cube_ok = spec.cube_ok;
         // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
-        if let Some(o) = crate::gpu::offer::current() {
+        let offer = crate::gpu::offer::current();
+        #[cfg(test)]
+        let offer = self.active.create_offer.as_ref().or(offer);
+        if let Some(o) = offer {
             if !req.extent_fits(o, cube_ok) {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
                 return Err(name::IMAGE_OVER_LIMIT);

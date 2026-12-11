@@ -432,7 +432,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let result = self.refill_plan_with::<true>(arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence));
         if let Some((visit, part)) = shadow {
-            visit.result(PREFLIGHT, part, &result, Some(base));
+            super::target_spec::visit_target_result(visit, PREFLIGHT, part, &result, Some(base));
         }
         match result {
             Err(name) => evidence.failure(name),

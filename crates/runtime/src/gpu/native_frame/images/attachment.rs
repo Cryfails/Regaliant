@@ -1,5 +1,6 @@
 use crate::gpu::native_frame::images::{Area, CoverRect, Entry, FrameStart, Hole, ImageDiagnostics, NativeImages, Surface, cover, hole, name};
 use ash::vk;
+use super::predicate::ImagePredicate;
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, Visit}};
 
 const LOAD_SOURCE: &str = "Vulkan VkAttachmentLoadOp and VkRenderingInfo; current native image incarnation and ledger";
@@ -11,6 +12,26 @@ fn identity_matches(e: &Entry, surface: &Surface) -> bool {
 
 fn is_color(e: &Entry, surface: &Surface) -> bool {
     e.aspect == vk::ImageAspectFlags::COLOR && surface.aspect == e.aspect && surface.image_aspect == e.aspect
+}
+
+fn extent_nonzero((width, height): (u32, u32)) -> bool {
+    width != 0 && height != 0
+}
+
+fn image_shape(e: &Entry) -> bool {
+    !e.volume && e.levels != 0
+}
+
+fn area_inside(rect: CoverRect, extent: (u32, u32)) -> bool {
+    cover::clip(rect, extent) == Some(rect)
+}
+
+fn record(visit: &mut Visit<'_>, rule: DrawRule, part: u8, value: Option<u64>, result: Option<bool>, reason: &'static str) {
+    if let Some(passed) = result {
+        visit.image_predicate(rule, part, value, reason, ImagePredicate::evaluated(rule.id(), passed));
+    } else {
+        visit.check(rule, part, Outcome::Unresolved("attachment_incarnation_absent"), value);
+    }
 }
 
 fn inside_layers(first: u32, count: u32, layers: u32) -> Option<u32> {
@@ -34,15 +55,14 @@ pub(in crate::gpu::native_frame::images) fn holes<D: ImageDiagnostics>(images: &
     let Some(e) = images.active.surfaces.get(&base) else { return unproven() };
     let extent = (surface.extent.width, surface.extent.height);
     let Some(end) = inside_layers(first, count, e.layers) else { return unproven() };
-    if !identity_matches(e, surface) || extent.0 == 0 || extent.1 == 0
-        || e.volume || e.levels == 0 || !is_color(e, surface)
+    if !identity_matches(e, surface) || !extent_nonzero(extent) || !image_shape(e) || !is_color(e, surface)
     {
         return unproven();
     }
     if rect.0 >= rect.2 || rect.1 >= rect.3 {
         return Vec::new();
     }
-    if cover::clip(rect, extent) != Some(rect) {
+    if !area_inside(rect, extent) {
         return unproven();
     }
     let make = |n: &str, layer| Hole {
@@ -130,7 +150,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 for layer in layers.0..end {
                     let status = self.unproven_view(image, key, mip, mip, (layer, 1));
                     let cell = (u64::from(mip) << 32) | u64::from(layer);
-                    visit.named(VIEW_CONTENTS, part, Outcome::Exact(status.is_none()), Some(cell), status.map_or("-", |(why, _, _)| why));
+                    record(visit, VIEW_CONTENTS, part, Some(cell), Some(status.is_none()), status.map_or("-", |(why, _, _)| why));
                 }
             }
         });
@@ -139,22 +159,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn what_if_color_load(&self, surface: &Surface, (first, count): (u32, u32), rect: CoverRect, part: u8, visit: &mut Visit<'_>) {
         let base = self.canon(surface.base);
         let e = self.active.surfaces.get(&base);
+        let extent = (surface.extent.width, surface.extent.height);
         let checks = [
             ("draw.attachment.incarnation_present", Some(e.is_some())),
             ("draw.attachment.surface_identity", e.map(|e| identity_matches(e, surface))),
-            ("draw.attachment.extent_nonzero", Some(surface.extent.width != 0 && surface.extent.height != 0)),
-            ("draw.attachment.image_shape", e.map(|e| !e.volume && e.levels != 0)),
+            ("draw.attachment.extent_nonzero", Some(extent_nonzero(extent))),
+            ("draw.attachment.image_shape", e.map(image_shape)),
             ("draw.attachment.layer_span", e.map(|e| inside_layers(first, count, e.layers).is_some())),
             ("draw.attachment.color_aspect", e.map(|e| is_color(e, surface))),
         ];
         for (id, value) in checks {
-            visit.check(DrawRule::new(id, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE), part,
-                value.map_or(Outcome::Unresolved("attachment_incarnation_absent"), Outcome::Exact), Some(base));
+            record(visit, DrawRule::new(id, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE), part, Some(base), value, hole::IMAGE_CONTENTS_UNPROVEN);
         }
-        let extent = (surface.extent.width, surface.extent.height);
         let nonempty = rect.0 < rect.2 && rect.1 < rect.3;
-        let clip = if nonempty { Outcome::Exact(cover::clip(rect, extent) == Some(rect)) } else { Outcome::NotApplicable("empty_render_area") };
-        visit.check(DrawRule::new("draw.attachment.area_inside_extent", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE), part, clip, None);
+        let area = DrawRule::new("draw.attachment.area_inside_extent", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
+        if nonempty {
+            record(visit, area, part, None, Some(area_inside(rect, extent)), area.reason());
+        } else {
+            visit.check(area, part, Outcome::NotApplicable("empty_render_area"), None);
+        }
         const REFILL: DrawRule = DrawRule::new("draw.attachment.refill_current", name::IMAGE_MEMORY_WRITE_NOT_APPLIED, LOAD_SOURCE);
         const CONTENTS: DrawRule = DrawRule::new("draw.attachment.cell_contents", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
         if !nonempty {
@@ -165,16 +188,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             visit.check(CONTENTS, part, Outcome::Unresolved("attachment_cell_identity_unproved"), None);
             return;
         };
-        if !identity_matches(e, surface) || !is_color(e, surface) || e.volume || e.levels == 0 || cover::clip(rect, extent) != Some(rect) {
+        if !identity_matches(e, surface) || !is_color(e, surface) || !image_shape(e) || !area_inside(rect, extent) {
             visit.check(CONTENTS, part, Outcome::Unresolved("attachment_geometry_or_incarnation_unproved"), None);
             return;
         }
         for layer in first..end {
             let owed = self.refill_view_owed(base, (0, 0), (layer, 1));
-            visit.check(REFILL, part, Outcome::Exact(!owed), Some(u64::from(layer)));
+            record(visit, REFILL, part, Some(u64::from(layer)), Some(!owed), REFILL.reason());
             let created = e.filled.0 != 0 || e.holes().at(0, layer);
             let unproven = self.contents.ledger.unproven_attachment((base, 0, layer), rect, extent, created, e.incomplete);
-            visit.named(CONTENTS, part, Outcome::Exact(unproven.is_none()), Some(u64::from(layer)), unproven.unwrap_or("-"));
+            record(visit, CONTENTS, part, Some(u64::from(layer)), Some(unproven.is_none()), unproven.unwrap_or("-"));
         }
     }
 

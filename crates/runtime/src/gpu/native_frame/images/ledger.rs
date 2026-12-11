@@ -1388,7 +1388,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let pending = self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending);
                     if pending { Err("carried_cover_store_pending") } else { Ok(()) }
                 });
-            scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict });
+            scope.draw_carry.push(CarryCheck::from_image_predicate(key, 0, verdict, super::predicate::ImagePredicate::result("draw.attachment.carried_cover", &verdict)));
         }
         for list in self.contents.parked.values() {
             for (i, p) in list.iter().enumerate() {
@@ -1398,7 +1398,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             let pending = p.rows.color_stores.iter().any(|(k, store)| k == key && store.pending());
                             if pending { Err("carried_cover_store_pending") } else { Ok(()) }
                         });
-                    scope.draw_carry.push(CarryCheck { key: *key, incarnation: i + 1, verdict });
+                    scope.draw_carry.push(CarryCheck::from_image_predicate(*key, i + 1, verdict, super::predicate::ImagePredicate::result("draw.attachment.carried_cover", &verdict)));
                 }
             }
         }

@@ -93,7 +93,12 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OB
                     None => Outcome::NotApplicable("depth_plane_unbound"),
                 }
             };
-            visit.check(DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB), 8, outcome, None);
+            let rule = DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB);
+            if let Outcome::Exact(passed) = outcome {
+                visit.image_predicate(rule, 8, None, DEPTH_RANGES_OVERLAP, ImagePredicate::evaluated(field, passed));
+            } else {
+                visit.check(rule, 8, outcome, None);
+            }
         }
         match pair {
             Some((Some(a), Some(b))) => { checks.require(!overlap(a, b), DEPTH_RANGES_OVERLAP, field)?; }
@@ -119,7 +124,8 @@ pub(super) fn what_if_base(rule: DrawRule, part: u8, lo: Option<u32>, hi: Option
     let hi = hi.map(|word| word as u8);
     let base = lo.zip(hi).map(|(lo, hi)| (u64::from(lo) << 8) | (u64::from(hi) << 40));
     if let (Some(base), Some(mode)) = (base, mode) {
-        visit.check(rule, part, Outcome::Exact(base_ok(base, mode)), Some(base));
+        let passed = base_ok(base, mode);
+        visit.image_predicate(rule, part, Some(base), rule.reason(), ImagePredicate::evaluated(rule.id(), passed));
     } else if let Some(base) = base {
         visit.check(rule, part, wifdraw::field(None, 32, |mode| base_ok(base, mode)), Some(base));
     } else {

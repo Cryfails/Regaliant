@@ -280,7 +280,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             let check = self.preflight_import(t, proof, base, which);
-            if let Some(visit) = &mut shadow { visit.result(IMPORT, part, &check, Some(base)); }
+            if let Some(visit) = &mut shadow { super::target_spec::visit_target_result(visit, IMPORT, part, &check, Some(base)); }
             if let Err(why) = check {
                 evidence.failure(why);
                 evidence.detail(why, format!("{which:?} import base={base:#x}"));

@@ -1,4 +1,5 @@
 use super::*;
+use super::predicate::ImagePredicate;
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage};
 use super::super::issue::allwhy::what_if::{Outcome, Scope, wifdraw::{self, Domain, DrawRule, REGISTERS, Visit}};
 
@@ -9,9 +10,17 @@ const DEPTH_BIND: DrawRule = DrawRule::new("draw.target.depth_bind_and_refill", 
 const INITIAL_CONTENTS: DrawRule = DrawRule::new("draw.target.initial_contents", "-", TARGET_VK);
 const CLEAR_JOB: DrawRule = DrawRule::new("draw.target.color_clear_job", "-", "AMD AddrLib DCC codes and command-ordered fills");
 const REFILL: DrawRule = DrawRule::new("draw.target.refill_result", "-", TARGET_VK);
+const CREATE: DrawRule = DrawRule::new("draw.target.create_attempt", "-", "VkImageCreateInfo, device offer and native target creation");
+const IMPORT: DrawRule = DrawRule::new("draw.target.import_planes", "-", TARGET_VK);
+const VIEW: DrawRule = DrawRule::new("draw.target.view_creation", "-", TARGET_VK);
 
 fn bind_check<T>(shadow: &mut Option<&mut Visit<'_>>, rule: DrawRule, part: u8, result: &Result<T, &'static str>, base: u64) {
-    if let Some(visit) = shadow { visit.result(rule, part, result, Some(base)); }
+    if let Some(visit) = shadow { visit_target_result(visit, rule, part, result, Some(base)); }
+}
+
+pub(super) fn visit_target_result<T>(visit: &mut Visit<'_>, rule: DrawRule, part: u8, result: &Result<T, &'static str>, value: Option<u64>) {
+    visit.image_predicate(rule, part, value, result.as_ref().err().copied().unwrap_or(rule.reason()),
+        ImagePredicate::result(rule.id(), result));
 }
 
 #[path = "depthproof.rs"]
@@ -134,7 +143,7 @@ impl<'a> TargetChecks<'a, true> {
 impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
     #[inline(always)]
     fn require(&mut self, passed: bool, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
-        if OBSERVE { self.record_what_if(passed, name, field); }
+        if OBSERVE { self.record_what_if_inner(passed, name, field, true); }
         if passed {
             return Ok(true);
         }
@@ -153,11 +162,21 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
     }
 
     fn record_what_if(&mut self, passed: bool, name: &'static str, field: &'static str) {
+        self.record_what_if_inner(passed, name, field, false);
+    }
+
+    fn record_what_if_inner(&mut self, passed: bool, name: &'static str, field: &'static str, concrete: bool) {
         if let Some((regs, at, scope)) = &mut self.shadow
             && let Some((id, outcome, operand)) = target_requirement(regs, self.slot, field, passed)
         {
             let mut visit = Visit { at: *at, scope };
-            visit.check(DrawRule::new(id, name, REGISTERS), self.slot.unwrap_or(8) as u8, outcome, operand);
+            let rule = DrawRule::new(id, name, REGISTERS);
+            let part = self.slot.unwrap_or(8) as u8;
+            if concrete && outcome == Outcome::Exact(passed) {
+                visit.image_predicate(rule, part, operand, name, ImagePredicate::evaluated(id, passed));
+            } else {
+                visit.check(rule, part, outcome, operand);
+            }
         }
     }
 
@@ -347,13 +366,21 @@ fn color_sample_fields(attrib: u32) -> (u32, u32) {
     ((attrib >> 12) & 7, (attrib >> 15) & 3)
 }
 
+fn color_bound(info: u32) -> bool {
+    (info >> 2) & 31 != 0
+}
+
+fn depth_bound(format: u32, stencil: bool) -> bool {
+    format != 0 || stencil
+}
+
 fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<TargetSpec, &'static str> {
     if slot >= 8 {
         return Err(name::TARGET_UNBOUND);
     }
     let one = |slot: u32| -> Option<(u64, u32, u32, u32)> {
         let info = ctx_reg(regs, color_info_addr(slot));
-        if (info >> 2) & 0x1F == 0 {
+        if !color_bound(info) {
             return None;
         }
         let [lo, hi, view, attrib3] = color_view_inputs(slot);
@@ -420,7 +447,7 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
     let sinfo = ctx_reg(regs, 0x28044);
     let zfmt = zinfo & 3;
     let stencil = sinfo & 1 != 0;
-    if zfmt == 0 && !stencil {
+    if !depth_bound(zfmt, stencil) {
         return Err(name::TARGET_UNBOUND);
     }
     let format = checks.format(mapped_depth_format(zfmt, stencil))?;
@@ -598,13 +625,20 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
     let word = |addr| target_word(regs, addr);
     if let Some(slot) = slot {
         let info = word(color_info_addr(slot));
-        let bound = info.map(|info| (info >> 2) & 31 != 0);
-        visit.check(BOUND, slot as u8, wifdraw::field(info.map(|info| (info >> 2) & 31), 32, |format| format != 0), info.map(u64::from));
+        let bound = info.map(color_bound);
+        if let Some(info) = info {
+            visit.image_predicate(BOUND, slot as u8, Some(u64::from(info)), BOUND.reason(),
+                ImagePredicate::evaluated(BOUND.id(), color_bound(info)));
+        } else {
+            visit.check(BOUND, slot as u8, wifdraw::field(None, 32, |format| color_bound(format << 2)), None);
+        }
         let inspect = |visit: &mut Visit<'_>| {
             if let Some(info) = info {
                 let format = mapped_color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3);
-                visit.check(CB_FORMAT, (slot * 32 + ((info >> 2) & 31)) as u8, Outcome::Exact(format.is_ok()), Some(u64::from(info)));
-                let _ = color_target_spec_checked(regs, slot, &mut TargetChecks::what_if(regs, Some(slot), visit));
+                visit.image_predicate(CB_FORMAT, (slot * 32 + ((info >> 2) & 31)) as u8, Some(u64::from(info)), CB_FORMAT.reason(),
+                    ImagePredicate::result(CB_FORMAT.id(), &format));
+                let description = color_target_spec_checked(regs, slot, &mut TargetChecks::what_if(regs, Some(slot), visit));
+                observe_description(visit, SUMMARY, slot as u8, regs, Some(slot), &description);
             } else {
                 // One row per FORMAT encoding under FORMAT!=0. The 32 bits in each row classify
                 // NUMBER_TYPE | COMP_SWAP << 3, including every unmapped combination.
@@ -642,13 +676,19 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             (None, None, Some(false)) => wifdraw::field(None, 4, |zfmt| zfmt != 0),
             _ => wifdraw::field(None, 8, |format| format != 0),
         };
-        visit.check(BOUND, 8, bound_outcome, raw.map(u64::from));
+        if let (Some(zfmt), Some(stencil)) = (zfmt, stencil) {
+            visit.image_predicate(BOUND, 8, raw.map(u64::from), BOUND.reason(),
+                ImagePredicate::evaluated(BOUND.id(), depth_bound(zfmt, stencil)));
+        } else {
+            visit.check(BOUND, 8, bound_outcome, raw.map(u64::from));
+        }
         let inspect = |visit: &mut Visit<'_>| {
             match (zfmt, stencil) {
                 (Some(zfmt), Some(stencil)) => {
                     let mapped = mapped_depth_format(zfmt, stencil);
-                    visit.named(DB_FORMAT, 8, Outcome::Exact(mapped.is_ok()), raw.map(u64::from), mapped.err().unwrap_or("-"));
-                    let _ = depth_target_spec_checked(regs, &mut TargetChecks::what_if(regs, None, visit));
+                    visit_target_result(visit, DB_FORMAT, 8, &mapped, raw.map(u64::from));
+                    let description = depth_target_spec_checked(regs, &mut TargetChecks::what_if(regs, None, visit));
+                    observe_description(visit, SUMMARY, 8, regs, None, &description);
                 }
                 _ => {
                     // Each stencil encoding retains its own refusal and the matching feasible depth encodings.
@@ -676,6 +716,30 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             Some(false) => visit.check(SUMMARY, 8, Outcome::NotApplicable("depth_and_stencil_unbound"), None),
             None => visit.guarded("depth_or_stencil_bound", inspect),
         }
+    }
+}
+
+fn observe_description(visit: &mut Visit<'_>, rule: DrawRule, part: u8, regs: &Regs, slot: Option<u32>,
+    description: &Result<TargetSpec, &'static str>) {
+    let proved = |addr| regs.proven_addr(addr);
+    let complete = if let Some(slot) = slot {
+        let [base, hi, view, a3] = color_view_inputs(slot);
+        let [dcc, dcc_hi] = color_dcc_inputs(slot);
+        [base, hi, view, a3, color_info_addr(slot), 0x28c74 + 0x3c * slot, 0x28ec0 + 4 * slot,
+            0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot, 0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot, dcc, dcc_hi]
+            .into_iter().all(proved)
+            && (0..8).all(|other| {
+                let info = color_info_addr(other);
+                proved(info) && (!color_bound(ctx_reg(regs, info)) || color_view_inputs(other).into_iter().all(proved))
+            })
+    } else {
+        [0x28008, 0x2801c, 0x28040, 0x28044, 0x28048, 0x28068, 0x2804c, 0x2806c, 0x28014, 0x28078, 0x28abc]
+            .into_iter().all(proved)
+    };
+    if complete {
+        visit_target_result(visit, rule, part, description, None);
+    } else {
+        visit.check(rule, part, Outcome::Unresolved("target_description_registers_unproved"), None);
     }
 }
 
@@ -733,31 +797,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         const PLANES: DrawRule = DrawRule::new("draw.depth.bound_plane", "-", ADDRLIB);
         const GROW: DrawRule = DrawRule::new("draw.depth.resize_preflight", "-", ADDRLIB);
         const IMPORT: DrawRule = DrawRule::new("draw.depth.import_layout_resize", "-", ADDRLIB);
-        const CREATE: DrawRule = DrawRule::new("draw.target.create_attempt", "-", "VkImageCreateInfo, real device offer and native creation attempt");
         let part = slot.unwrap_or(8) as u8;
         let description = observe_target_spec(regs, slot, evidence);
         if let Some(visit) = &mut shadow {
-            visit.result(SPEC, part, &description, None);
-            visit.result(BIND, part, &description, None);
+            observe_description(visit, SPEC, part, regs, slot, &description);
+            observe_description(visit, BIND, part, regs, slot, &description);
         }
         let Ok(t) = description else { return; };
         let layers = (t.slice, t.slice_count.max(1));
         let held = self.active.surfaces.get(&t.base);
         if let Some(visit) = &mut shadow {
-            visit.check(HELD, part, Outcome::Selector { taken: held.is_some(), route: "existing_target_incarnation" }, Some(t.base));
+            visit.image_selector(HELD, part, Some(t.base), "existing_target_incarnation", ImagePredicate::evaluated(HELD.id(), held.is_some()));
         }
         self.observe_refill_view_with(arena, t.base, (0, 0), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part)));
         if slot.is_none() {
             let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
             let meta = t.compressed.then(|| htile_bind(regs, &t));
             let layout = stencil.and_then(|plane| DepthLayout::for_target(&t, meta.as_ref(), plane));
-            if let Some(visit) = &mut shadow { visit.result(LAYOUT, part, &layout, Some(t.base)); }
+            if let Some(visit) = &mut shadow { visit_target_result(visit, LAYOUT, part, &layout, Some(t.base)); }
             match layout {
                 Ok(layout) => {
                     if let Some(e) = held.filter(|e| e.made == Made::Depth) {
                         if let Some(visit) = &mut shadow {
                             let compatible = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED).and_then(|held| held.check_rebind(layout));
-                            visit.result(REBIND, part, &compatible, Some(t.base));
+                            visit_target_result(visit, REBIND, part, &compatible, Some(t.base));
                         }
                         match e.depth_layout {
                             Some(held) => held.observe_rebind(layout, evidence),
@@ -765,7 +828,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         }
                         for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
                             let bound = e.checked_plane(plane, e.image, (0, 1), (0, e.layers));
-                            if let Some(visit) = &mut shadow { visit.result(PLANES, u8::from(plane == DsPlane::Stencil), &bound, Some(t.base)); }
+                            if let Some(visit) = &mut shadow { visit_target_result(visit, PLANES, u8::from(plane == DsPlane::Stencil), &bound, Some(t.base)); }
                             if let Err(n) = bound {
                                 evidence.failure(n);
                             }
@@ -774,7 +837,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let missing_locations = e.samples > 1 && !e.locations && locations.is_none();
                         if e.layers < t.layers || remake {
                             let growth = self.preflight_growth_with(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true));
-                            if let Some(visit) = &mut shadow { visit.result(GROW, part, &growth, Some(t.base)); }
+                            if let Some(visit) = &mut shadow { visit_target_result(visit, GROW, part, &growth, Some(t.base)); }
                             if let Err(n) = growth {
                                 evidence.failure(n);
                             }
@@ -788,7 +851,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                     let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
                     let resized = layout.resized(layers);
-                    if let Some(visit) = &mut shadow { visit.result(IMPORT, part, &resized, Some(u64::from(layers))); }
+                    if let Some(visit) = &mut shadow { visit_target_result(visit, IMPORT, part, &resized, Some(u64::from(layers))); }
                     match resized {
                         Ok(layout) => self.observe_preflight_imports(&t, layout, evidence, shadow.as_deref_mut()),
                         Err(n) => {
@@ -875,7 +938,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         let target = color_target_spec(regs, slot);
-        if WHAT_IF && let Some(visit) = &mut shadow { visit.result(COLOR_BIND, slot as u8, &target, None); }
+        if WHAT_IF && let Some(visit) = &mut shadow { observe_description(visit, COLOR_BIND, slot as u8, regs, Some(slot), &target); }
         let target = target?;
         let surface = self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8);
         if WHAT_IF { bind_check(&mut shadow, INITIAL_CONTENTS, slot as u8, &surface, target.base); }
@@ -891,7 +954,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let job = self.color_clear_job(regs, slot, target, surface.image, meta);
             if WHAT_IF && let Some(visit) = &mut shadow {
-                visit.result(CLEAR_JOB, slot as u8, &job, Some(target.base));
+                visit_target_result(visit, CLEAR_JOB, slot as u8, &job, Some(target.base));
                 if let Ok(job) = &job {
                     visit.check(CLEAR_JOB, 8 + slot as u8, Outcome::Selector { taken: job.is_some(), route: "dcc_metadata_clear_available" }, Some(target.base));
                 }
@@ -912,8 +975,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let defer = begin.is_some_and(|(area, count)| area == full && clear.layers == (target.slice, count))
                         && !self.refill_view_owed(target.base, (0, 0), clear.layers);
                     if WHAT_IF && let Some(visit) = &mut shadow {
-                        visit.check(DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK), slot as u8,
-                            Outcome::Selector { taken: defer, route: "full_area_clear_without_refill" }, Some(target.base));
+                        let rule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
+                        visit.image_selector(rule, slot as u8, Some(target.base), "full_area_clear_without_refill",
+                            ImagePredicate::evaluated(rule.id(), defer));
                     }
                     if defer {
                         deferred = Some(clear);
@@ -1069,16 +1133,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 ImageStage::ColorClearOverlap => "draw.clear.color_claims_disjoint",
                 _ => unreachable!("color clear predicate"),
             };
-            let outcome = pass.map_or(Outcome::Unresolved("clear_refill_incarnation_changed"), Outcome::Exact);
-            visit.check(DrawRule::new(id, COLOR_CLEAR_CHANGED, CLEAR_SOURCE), part as u8, outcome, Some(clear.target.base));
+            let rule = DrawRule::new(id, COLOR_CLEAR_CHANGED, CLEAR_SOURCE);
+            let value = Some(clear.target.base);
+            match pass {
+                Some(passed) => visit.image_predicate(rule, part as u8, value, COLOR_CLEAR_CHANGED, ImagePredicate::evaluated(id, passed)),
+                None => visit.check(rule, part as u8, Outcome::Unresolved("clear_refill_incarnation_changed"), value),
+            }
             Ok(())
         });
         if let Some(clear) = depth {
             let (lo, hi) = clear.meta.void_range();
             for (part, color) in colors.iter().enumerate() {
-                visit.check(CROSS_OVERLAP, part as u8, Outcome::Exact(!color.overlaps(lo, hi)), Some(color.target.base));
+                let disjoint = !color.overlaps(lo, hi);
+                visit.image_predicate(CROSS_OVERLAP, part as u8, Some(color.target.base), COLOR_CLEAR_CHANGED,
+                    ImagePredicate::evaluated(CROSS_OVERLAP.id(), disjoint));
             }
-            visit.result(DEPTH_CLAIM, 8, &self.validate_depth_clear_claim(clear), Some(clear.target.base));
+            visit_target_result(visit, DEPTH_CLAIM, 8, &self.validate_depth_clear_claim(clear), Some(clear.target.base));
         } else {
             visit.check(DEPTH_CLAIM, 8, Outcome::NotApplicable("no_depth_clear_claim"), None);
         }
@@ -1130,7 +1200,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn bind_depth_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs);
-        if WHAT_IF && let Some(visit) = &mut shadow { visit.result(DEPTH_BIND, 8, &t, None); }
+        if WHAT_IF && let Some(visit) = &mut shadow { observe_description(visit, DEPTH_BIND, 8, regs, None, &t); }
         let t = t?;
         let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
         if WHAT_IF { bind_check(&mut shadow, DrawRule::new("draw.target.stencil_backing", "-", ADDRLIB), 8, &stencil, t.stencil_base); }
@@ -1334,11 +1404,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.target_with_clear::<false>(io, t, made, meta, stencil, false, None, 0).map(|(surface, _)| surface)
     }
 
+    #[inline(always)]
+    pub(super) fn saved_target_color<const WHAT_IF: bool>(&self, arena: &dyn Arena, t: TargetSpec, made: Made, no_fill: bool,
+        shadow: Option<&mut Visit<'_>>, part: u8) -> bool {
+        let depth = made == Made::Depth;
+        let saved = !depth && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some();
+        if WHAT_IF && let Some(visit) = shadow {
+            let rule = DrawRule::new("draw.target.saved_compressed_color", "-", "AMD AddrLib DCC layout and exact saved image format/extent");
+            if !depth && t.compressed {
+                visit.image_predicate(rule, part, Some(t.base), rule.reason(), ImagePredicate::evaluated(rule.id(), saved));
+            } else {
+                visit.check(rule, part, Outcome::NotApplicable("no_dcc_contents_required"), Some(t.base));
+            }
+        }
+        saved
+    }
+
+    #[inline(always)]
+    pub(super) fn import_target_planes<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: &TargetSpec,
+        planes: Vec<(u64, PlaneOf, Entry)>, mut shadow: Option<&mut Visit<'_>>, part: u8) -> Result<(), &'static str> {
+        let imported = self.import_planes(io, t, planes);
+        if WHAT_IF { bind_check(&mut shadow, IMPORT, part, &imported, t.base); }
+        imported
+    }
+
+    #[inline(always)]
+    pub(super) fn target_view<const WHAT_IF: bool>(&mut self, base: u64, key: ViewKey, mut shadow: Option<&mut Visit<'_>>, part: u8)
+        -> Result<vk::ImageView, &'static str> {
+        let view = self.view(base, key);
+        if WHAT_IF { bind_check(&mut shadow, VIEW, part, &view, base); }
+        view
+    }
+
     fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         const ALIAS: DrawRule = DrawRule::new("draw.target.reshape_alias", "-", TARGET_VK);
         const MAKE: DrawRule = DrawRule::new("draw.target.create_or_restore", "-", TARGET_VK);
-        const IMPORT: DrawRule = DrawRule::new("draw.target.import_planes", "-", TARGET_VK);
-        const VIEW: DrawRule = DrawRule::new("draw.target.view_creation", "-", TARGET_VK);
         let depth = made == Made::Depth;
         let mut depth_layout = depth.then(|| DepthLayout::for_target(&t, meta.as_ref(), stencil)).transpose()?;
         if let Some(asked) = depth_layout {
@@ -1478,11 +1578,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A depth target takes the saved depth plane of the old core's image the same way, with or without HTILE
             // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
             let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
-            let dcc_saved = !depth && no_fill && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some();
-            if WHAT_IF && let Some(visit) = &mut shadow {
-                visit.check(DrawRule::new("draw.target.saved_compressed_color", "-", "AMD AddrLib DCC layout and exact saved image format/extent"),
-                    part, if !depth && t.compressed { Outcome::Exact(dcc_saved) } else { Outcome::NotApplicable("no_dcc_contents_required") }, Some(t.base));
-            }
+            let dcc_saved = self.saved_target_color::<WHAT_IF>(io.arena, t, made, no_fill, shadow.as_deref_mut(), part);
             // Replay text only (`--run-all`): the live game builds no line.
             if self.stand.on && t.compressed && !dcc_saved && self.frame_census.target_lines.len() < 96 {
                 let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
@@ -1517,7 +1613,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // own creation records, as `grow` keeps them.
             let kept = planes.iter().find(|p| p.1 == PlaneOf::Depth && self.wrote(p.0, &p.2)).map(|p| self.keep_rows(t.base, p.2.layers));
             let created = self.create_reshaped(io, plan, unproven);
-            if WHAT_IF { bind_check(&mut shadow, MAKE, part, &created, t.base); }
+            if WHAT_IF {
+                bind_check(&mut shadow, CREATE, part, &created, t.base);
+                bind_check(&mut shadow, MAKE, part, &created, t.base);
+            }
             if let Err(why) = created {
                 return Err(self.put_back_planes(planes, why));
             }
@@ -1528,9 +1627,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.clear_stencil_plane(io, t.base, b);
             }
         }
-        let imported = self.import_planes(io, &t, planes);
-        if WHAT_IF { bind_check(&mut shadow, IMPORT, part, &imported, t.base); }
-        imported?;
+        self.import_target_planes::<WHAT_IF>(io, &t, planes, shadow.as_deref_mut(), part)?;
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if depth && t.stencil {
             self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
@@ -1551,12 +1648,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         });
         let aspect = self.active.surfaces[&t.base].aspect;
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
-        let view = self.view(
+        let view = self.target_view::<WHAT_IF>(
             t.base,
             ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
-        );
-        if WHAT_IF { bind_check(&mut shadow, VIEW, part, &view, t.base); }
-        let view = view?;
+            shadow, part,
+        )?;
         let image = self.active.surfaces[&t.base].image;
         let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true);
         Ok((surface, clear))

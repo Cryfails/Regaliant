@@ -1,0 +1,899 @@
+//! Draw target fixtures feed synthetic registers and retained image state into the
+//! same target and attachment producers used by WhatIf replay.
+
+use super::*;
+use crate::gpu::native_frame::{
+    compute::At,
+    issue::allwhy::{
+        Evidence,
+        what_if::{
+            Outcome, Scope,
+            wifdraw::{Visit, test_checks},
+        },
+    },
+    issue::seam::fakes::{NoteRecorder, OneRun},
+    regs::Space,
+};
+
+const AT: At = At {
+    queue: 0,
+    submit: 0,
+    seq: 0,
+    packet: 0,
+};
+const COLOR: u64 = 0x10_0000;
+const DEPTH: u64 = 0x20_0000;
+const STENCIL: u64 = 0x30_0000;
+const COLOR_META: u64 = 0x40_0000;
+const DEPTH_META: u64 = 0x50_0000;
+const SIDE: u32 = 64;
+const FULL: CoverRect = (0, 0, SIDE, SIDE);
+
+pub(in crate::gpu::native_frame) fn owns(owner: &str) -> bool {
+    owner.split_once("::").is_some_and(|(file, _)| {
+        matches!(
+            file,
+            "images/target_spec.rs"
+                | "images/attachment.rs"
+                | "images/colorproof.rs"
+                | "images/depthproof.rs"
+                | "images/refill.rs"
+                | "images/planes.rs"
+        )
+    })
+}
+
+pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) {
+    color_registers(record);
+    depth_registers(record);
+    attachment_state(record);
+    clear_claims(record);
+    target_preflights(record);
+    target_binds(record);
+    materialization(record);
+    creation(record);
+}
+
+fn observe(f: impl FnOnce(&mut Visit<'_>)) -> Scope {
+    let mut scope = Scope::default();
+    f(&mut Visit {
+        at: AT,
+        scope: &mut scope,
+    });
+    scope
+}
+
+fn assert_verdict(scope: &Scope, rule: &str, expected: bool) {
+    let checks = test_checks(scope, AT, rule);
+    assert!(checks.iter().any(|(_, outcome, _)| {
+        matches!(outcome, Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } if *pass == expected)
+    }), "{rule}: expected {expected}, saw {checks:?}");
+}
+
+fn write(regs: &mut Regs, address: u32, word: u32) {
+    regs.set(Space::Ctx, (address - 0x28000) / 4, word);
+}
+
+fn color_regs() -> Regs {
+    let mut regs = Regs::new();
+    // Gfx103 CB_FORMAT_8_8_8_8 UNORM, SW_64KB_R_X and RESOURCE_TYPE_2D.
+    write(&mut regs, 0x28c60, (COLOR >> 8) as u32);
+    write(&mut regs, 0x28c70, 10 << 2);
+    write(&mut regs, 0x28ec0, ((SIDE - 1) << 14) | (SIDE - 1));
+    write(&mut regs, 0x28ee0, (27 << 14) | (1 << 24) | (1 << 30));
+    write(&mut regs, 0x28c94, (COLOR_META >> 8) as u32);
+    regs
+}
+
+fn depth_regs(stencil: bool, htile: bool) -> Regs {
+    let mut regs = Regs::new();
+    // Gfx103 Z_32_FLOAT, optional STENCIL_8, SW_64KB_Z_X and aligned HTILE.
+    write(&mut regs, 0x28040, 3 | (24 << 4) | (u32::from(htile) << 29));
+    write(
+        &mut regs,
+        0x28044,
+        u32::from(stencil) | (24 << 4) | (1 << 29),
+    );
+    write(&mut regs, 0x28048, (DEPTH >> 8) as u32);
+    write(&mut regs, 0x2804c, (STENCIL >> 8) as u32);
+    write(&mut regs, 0x2801c, ((SIDE - 1) << 16) | (SIDE - 1));
+    write(&mut regs, 0x28014, (DEPTH_META >> 8) as u32);
+    write(&mut regs, 0x28abc, 1 << 18);
+    write(&mut regs, 0x2802c, 0.375_f32.to_bits());
+    regs
+}
+
+fn color_registers(record: &mut dyn FnMut(&Scope)) {
+    let emit = |regs: &Regs, record: &mut dyn FnMut(&Scope)| {
+        let scope = observe(|visit| what_if_target_spec(regs, Some(0), visit));
+        record(&scope);
+        scope
+    };
+    let mut regs = color_regs();
+    assert_verdict(&emit(&regs, record), "draw.target.description", true);
+    for format in 0..32 {
+        for number in 0..8 {
+            for swap in 0..4 {
+                write(&mut regs, 0x28c70, format << 2 | number << 8 | swap << 11);
+                let scope = emit(&regs, record);
+                assert_verdict(&scope, "draw.target.bound", format != 0);
+                if (format, number, swap) == (10, 0, 0) || (format, number, swap) == (10, 3, 0) {
+                    assert_verdict(&scope, "draw.color.bind_format", number == 0);
+                }
+            }
+        }
+    }
+    write(&mut regs, 0x28c70, 10 << 2);
+    for (address, shift, encodings, rule) in [
+        (0x28c70, 0, 4, "draw.color.endian"),
+        (0x28c6c, 26, 16, "draw.color.view_mip"),
+        (0x28ec0, 28, 16, "draw.color.max_mip"),
+        (0x28ee0, 24, 4, "draw.color.resource_type"),
+    ] {
+        let before = ctx_reg(&regs, address);
+        let mask = (encodings - 1) << shift;
+        for value in 0..encodings {
+            write(&mut regs, address, before & !mask | value << shift);
+            let passed = if address == 0x28ee0 {
+                value != 2
+            } else {
+                value == 0
+            };
+            assert_verdict(&emit(&regs, record), rule, passed);
+        }
+        write(&mut regs, address, before);
+    }
+    for first in [0, 1, 3071, 4096, 8191] {
+        for last in [0, 1, 3071, 4096, 8191] {
+            write(&mut regs, 0x28c6c, first | (last << 13));
+            assert_verdict(
+                &emit(&regs, record),
+                "draw.color.slice_order",
+                last >= first,
+            );
+        }
+    }
+    write(&mut regs, 0x28c6c, 0);
+    for samples in 0..8 {
+        for fragments in 0..4 {
+            write(&mut regs, 0x28c74, samples << 12 | fragments << 15);
+            for flags in 0..4 {
+                write(&mut regs, 0x28c70, (10 << 2) | flags << 13);
+                let scope = emit(&regs, record);
+                assert_verdict(
+                    &scope,
+                    "draw.color.sample_fragment_match",
+                    samples == fragments,
+                );
+                assert_verdict(
+                    &scope,
+                    "draw.color.multisample_metadata",
+                    fragments == 0 || flags == 0,
+                );
+            }
+        }
+    }
+    regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    for (base, dcc) in [(COLOR, COLOR_META), (COLOR + 0x100, 0)] {
+        write(&mut regs, 0x28c60, (base >> 8) as u32);
+        write(&mut regs, 0x28c94, (dcc >> 8) as u32);
+        let scope = emit(&regs, record);
+        assert_verdict(&scope, "draw.color.base", base == COLOR);
+        assert_verdict(&scope, "draw.color.dcc_base", dcc != 0);
+    }
+
+    regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    let planes = [0x28c60, 0x28c7c, 0x28c84, 0x28c94];
+    let names = ["colour", "cmask", "fmask", "dcc"];
+    for (i, address) in planes.into_iter().enumerate() {
+        write(
+            &mut regs,
+            address,
+            ((COLOR + i as u64 * 0x10_0000) >> 8) as u32,
+        );
+    }
+    let separated = emit(&regs, record);
+    assert_verdict(&separated, "draw.target.description", true);
+    for (i, address) in planes.into_iter().enumerate() {
+        for j in i + 1..planes.len() {
+            let rule = format!("target_ranges_overlap:{}+{}", names[i], names[j]);
+            assert_verdict(&separated, &rule, true);
+            let mut overlapping = regs.clone();
+            write(&mut overlapping, planes[j], ctx_reg(&regs, address));
+            let scope = emit(&overlapping, record);
+            assert_verdict(&scope, &rule, false);
+            assert_verdict(&scope, "draw.target.description", false);
+        }
+    }
+}
+
+fn depth_registers(record: &mut dyn FnMut(&Scope)) {
+    let emit = |regs: &Regs, record: &mut dyn FnMut(&Scope)| {
+        let scope = observe(|visit| what_if_target_spec(regs, None, visit));
+        record(&scope);
+        scope
+    };
+    let mut regs = depth_regs(false, false);
+    for z in 0..4 {
+        for stencil in 0..2 {
+            write(&mut regs, 0x28040, z | (24 << 4));
+            write(&mut regs, 0x28044, stencil | (24 << 4));
+            let scope = emit(&regs, record);
+            assert_verdict(&scope, "draw.target.bound", z != 0 || stencil != 0);
+            if z != 0 || stencil != 0 {
+                assert_verdict(
+                    &scope,
+                    "draw.depth.bind_format",
+                    z == 3 || (z == 1 && stencil == 0),
+                );
+            }
+        }
+    }
+    regs = depth_regs(true, false);
+    for (register, shift, rule) in [
+        (0x28008, 26, "draw.depth.view_mip"),
+        (0x28040, 16, "draw.depth.max_mip"),
+    ] {
+        let before = ctx_reg(&regs, register);
+        for mip in 0..16 {
+            write(&mut regs, register, before | mip << shift);
+            assert_verdict(&emit(&regs, record), rule, mip == 0);
+        }
+        write(&mut regs, register, before);
+    }
+    for first in [0, 1, 2047, 4096, 8191] {
+        for last in [0, 1, 2047, 4096, 8191] {
+            write(
+                &mut regs,
+                0x28008,
+                first | (last & 0x7ff) << 13 | (last >> 11) << 30,
+            );
+            assert_verdict(
+                &emit(&regs, record),
+                "draw.depth.slice_order",
+                last >= first,
+            );
+        }
+    }
+    write(&mut regs, 0x28008, 0);
+    for (address, base, rule) in [
+        (0x28048, DEPTH, "draw.depth.base"),
+        (0x2804c, STENCIL, "draw.stencil.base"),
+    ] {
+        for offset in [0, 0x100, 0x10000] {
+            write(&mut regs, address, ((base + offset) >> 8) as u32);
+            assert_verdict(&emit(&regs, record), rule, offset != 0x100);
+        }
+        write(&mut regs, address, (base >> 8) as u32);
+    }
+
+    regs = depth_regs(true, true);
+    let separated = emit(&regs, record);
+    for (first, second, rule) in [
+        (0x28048, 0x2804c, "depth+stencil"),
+        (0x28048, 0x28014, "depth+HTILE"),
+        (0x2804c, 0x28014, "stencil+HTILE"),
+    ] {
+        assert_verdict(&separated, rule, true);
+        let mut overlapping = regs.clone();
+        write(&mut overlapping, second, ctx_reg(&regs, first));
+        assert_verdict(&emit(&overlapping, record), rule, false);
+    }
+}
+
+fn color_entry(t: TargetSpec) -> Entry {
+    let mut entry = refill::entry(
+        t.base,
+        refill::layout_of(t.sw_mode, 56, t.width, t.height, 1, t.layers),
+        t.format,
+        Made::Color,
+        1,
+        t.layers,
+    );
+    entry.samples = t.samples;
+    entry
+}
+
+fn depth_entry(t: TargetSpec, regs: &Regs) -> Entry {
+    let bytes = if t.format == vk::Format::D16_UNORM {
+        14
+    } else {
+        56
+    };
+    let mut entry = refill::entry(
+        t.base,
+        refill::layout_of(t.sw_mode, bytes, t.width, t.height, 1, t.layers),
+        t.format,
+        Made::Depth,
+        1,
+        t.layers,
+    );
+    entry.samples = t.samples;
+    let stencil = t
+        .stencil
+        .then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).unwrap());
+    let meta = t.compressed.then(|| htile_bind(regs, &t));
+    let layout = DepthLayout::for_target(&t, meta.as_ref(), stencil).unwrap();
+    let range = layout.depth.range();
+    entry.range = Some((range.base, range.len));
+    entry.stencil = stencil.map(|r| (r.base, r.len));
+    if t.stencil {
+        entry.aspect |= vk::ImageAspectFlags::STENCIL;
+    }
+    entry.depth_layout = Some(layout);
+    entry
+}
+
+struct Rig(NativeImages);
+
+impl Rig {
+    fn new() -> Self {
+        let mut images = NativeImages::new();
+        images.refills.transfer_caps = Some(TransferCaps::default());
+        Self(images)
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // Fixture entries have no owned Vulkan handles.
+        self.0.active.surfaces.clear();
+        self.0.contents.parked.clear();
+        self.0.retirement.graveyard.clear();
+        self.0.retirement.doomed.clear();
+    }
+}
+
+fn surface(t: TargetSpec) -> Surface {
+    Surface {
+        base: t.base,
+        image: vk::Image::null(),
+        view: vk::ImageView::null(),
+        format: t.format,
+        extent: vk::Extent3D {
+            width: t.width,
+            height: t.height,
+            depth: 1,
+        },
+        aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR,
+    }
+}
+
+fn attachment_state(record: &mut dyn FnMut(&Scope)) {
+    let target = color_target_spec(&color_regs(), 0).unwrap();
+    let good = surface(target);
+    let mut rig = Rig::new();
+    let emit = |images: &NativeImages, surface: &Surface, layers, area| {
+        observe(|visit| images.what_if_color_load(surface, layers, area, 0, visit))
+    };
+    let missing = emit(&rig.0, &good, (0, 1), FULL);
+    assert_verdict(&missing, "draw.attachment.incarnation_present", false);
+    record(&missing);
+    rig.0.surf_insert(COLOR, color_entry(target));
+    let empty = emit(&rig.0, &good, (0, 1), FULL);
+    assert_verdict(&empty, "draw.attachment.cell_contents", false);
+    record(&empty);
+    record(&observe(|visit| {
+        rig.0.visit_read_view(COLOR, 0, 0, (0, 1), visit)
+    }));
+    rig.0.contents.ledger.initialize_cell((COLOR, 0, 0));
+    assert!(attachment::holes(&rig.0, &good, (0, 1), FULL).is_empty());
+    let proved = emit(&rig.0, &good, (0, 1), FULL);
+    assert_verdict(&proved, "draw.attachment.cell_contents", true);
+    record(&proved);
+    record(&observe(|visit| {
+        rig.0.visit_read_view(COLOR, 0, 0, (0, 1), visit)
+    }));
+
+    let mut wrong = good;
+    wrong.format = vk::Format::R8_UINT;
+    record(&emit(&rig.0, &wrong, (0, 1), FULL));
+    wrong = good;
+    wrong.extent.width = 0;
+    record(&emit(&rig.0, &wrong, (0, 1), FULL));
+    wrong = good;
+    wrong.aspect = vk::ImageAspectFlags::DEPTH;
+    record(&emit(&rig.0, &wrong, (0, 1), FULL));
+    record(&emit(&rig.0, &good, (0, 0), FULL));
+    record(&emit(&rig.0, &good, (u32::MAX, 1), FULL));
+    record(&emit(&rig.0, &good, (0, 1), (1, 0, SIDE + 1, SIDE)));
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().volume = true;
+    record(&emit(&rig.0, &good, (0, 1), FULL));
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().volume = false;
+    rig.0.refill_mark(GuestRange {
+        base: COLOR,
+        len: 1,
+    });
+    record(&emit(&rig.0, &good, (0, 1), FULL));
+    assert!(!attachment::holes(&rig.0, &good, (0, 1), FULL).is_empty());
+
+    let mut frame = FrameStart {
+        frame: 1,
+        changed: Default::default(),
+        prev: Default::default(),
+        memory: Default::default(),
+    };
+    for changed in [false, true] {
+        let block = if changed { COLOR } else { COLOR_META };
+        frame.changed = Arc::new(BTreeSet::from([block]));
+        let mut scope = Scope::default();
+        rig.0.visit_carried_cover(&frame, &mut scope);
+        assert_eq!(scope.draw_carry[0].verdict.is_ok(), !changed);
+        record(&scope);
+    }
+    frame.changed = Arc::new(BTreeSet::new());
+    frame.prev.unknown_writer = true;
+    let mut scope = Scope::default();
+    rig.0.visit_carried_cover(&frame, &mut scope);
+    assert_eq!(
+        scope.draw_carry[0].verdict,
+        Err("carried_cover_previous_writer_extent_unknown")
+    );
+    record(&scope);
+}
+
+fn clear_claims(record: &mut dyn FnMut(&Scope)) {
+    let mut rig = Rig::new();
+    let mut regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    let t = color_target_spec(&regs, 0).unwrap();
+    rig.0.surf_insert(COLOR, color_entry(t));
+    let meta = dcc_bind(&regs, 0, &t);
+    let (lo, hi) = meta.void_range();
+    assert!(hi > lo && hi < DEPTH_META);
+    rig.0.refills.meta.add(lo, hi, 0);
+    let clear = rig
+        .0
+        .color_clear_job(&regs, 0, t, vk::Image::null(), meta)
+        .unwrap()
+        .unwrap();
+
+    // A second clear over independent bytes is legal, even with the same DCC code.
+    let mut other_regs = regs.clone();
+    let other_base = COLOR + 0x60_0000;
+    write(&mut other_regs, 0x28c60, (other_base >> 8) as u32);
+    write(
+        &mut other_regs,
+        0x28c94,
+        ((DEPTH_META + 0x10_0000) >> 8) as u32,
+    );
+    let other_target = color_target_spec(&other_regs, 0).unwrap();
+    rig.0.surf_insert(other_base, color_entry(other_target));
+    let other_meta = dcc_bind(&other_regs, 0, &other_target);
+    let (other_lo, other_hi) = other_meta.void_range();
+    rig.0.refills.meta.add(other_lo, other_hi, 0);
+    let other = rig
+        .0
+        .color_clear_job(&other_regs, 0, other_target, vk::Image::null(), other_meta)
+        .unwrap()
+        .unwrap();
+
+    let regs = depth_regs(false, true);
+    let depth = depth_target_spec(&regs).unwrap();
+    rig.0.surf_insert(DEPTH, depth_entry(depth, &regs));
+    let meta = htile_bind(&regs, &depth);
+    let (zlo, zhi) = meta.void_range();
+    rig.0
+        .refills
+        .meta
+        .add(zlo, zhi, metaclear::htile_word(0.375, false));
+    let (fill, slices, value) = meta
+        .depth_clear(&rig.0.refills.meta, &depth, depth.layers)
+        .unwrap();
+    let mut depth_clear = DepthClearJob {
+        image: vk::Image::null(),
+        target: depth,
+        meta,
+        fill,
+        slices,
+        value,
+    };
+    assert!(rig.0.validate_color_clears(&[clear, other]).is_ok());
+    assert!(rig.0.validate_depth_clear_claim(&depth_clear).is_ok());
+    record(&observe(|visit| {
+        rig.0
+            .what_if_target_clear_claims(&[clear, other], Some(&depth_clear), visit)
+    }));
+
+    assert!(rig.0.validate_color_clears(&[clear, clear]).is_err());
+    record(&observe(|visit| {
+        rig.0
+            .what_if_target_clear_claims(&[clear, clear], Some(&depth_clear), visit)
+    }));
+
+    depth_clear.meta.base = lo;
+    assert!(rig.0.validate_depth_clear_claim(&depth_clear).is_err());
+    record(&observe(|visit| {
+        rig.0
+            .what_if_target_clear_claims(&[clear], Some(&depth_clear), visit)
+    }));
+
+    rig.0.refill_mark(GuestRange {
+        base: COLOR,
+        len: 1,
+    });
+    rig.0.refills.meta.take(lo, hi);
+    assert!(rig.0.validate_color_clears(&[clear]).is_err());
+    record(&observe(|visit| {
+        rig.0.what_if_target_clear_claims(&[clear], None, visit)
+    }));
+    rig.0.active.surfaces.remove(&COLOR);
+    record(&observe(|visit| {
+        rig.0.what_if_target_clear_claims(&[clear], None, visit)
+    }));
+}
+
+fn target_preflights(record: &mut dyn FnMut(&Scope)) {
+    let arena = OneRun {
+        base: COLOR,
+        bytes: vec![0; 0x10_0000],
+        save_holes: Vec::new(),
+    };
+    let rec = NoteRecorder::default();
+    let emit = |images: &NativeImages, regs: &Regs, slot, locations| {
+        observe(|visit| {
+            images.observe_target_bind(
+                &arena,
+                &rec,
+                regs,
+                slot,
+                locations,
+                &mut Evidence::default(),
+                Some(visit),
+            )
+        })
+    };
+    let mut rig = Rig::new();
+    let mut regs = color_regs();
+    record(&emit(&rig.0, &regs, Some(0), None));
+    let t = color_target_spec(&regs, 0).unwrap();
+    rig.0.surf_insert(COLOR, color_entry(t));
+    rig.0.refill_mark(GuestRange {
+        base: COLOR,
+        len: 1,
+    });
+    let legal = emit(&rig.0, &regs, Some(0), None);
+    assert_verdict(&legal, "draw.target.refill_plan", true);
+    record(&legal);
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().samples = 2;
+    let msaa = emit(&rig.0, &regs, Some(0), None);
+    assert_verdict(&msaa, "draw.target.refill_plan", false);
+    record(&msaa);
+    write(&mut regs, 0x28c6c, 7 << 26);
+    record(&emit(&rig.0, &regs, Some(0), None));
+
+    let regs = depth_regs(true, false);
+    let t = depth_target_spec(&regs).unwrap();
+    rig.0.surf_insert(DEPTH, depth_entry(t, &regs));
+    let legal = emit(&rig.0, &regs, None, None);
+    assert_verdict(&legal, "draw.depth.bind_layout", true);
+    assert_verdict(&legal, "draw.depth.rebind_preflight", true);
+    assert_verdict(&legal, "draw.depth.bound_plane", true);
+    record(&legal);
+    rig.0.active.surfaces.get_mut(&DEPTH).unwrap().stencil = None;
+    record(&emit(&rig.0, &regs, None, None));
+
+    let mut changed = regs.clone();
+    write(&mut changed, 0x2804c, ((STENCIL + 0x10_0000) >> 8) as u32);
+    let rebound = emit(&rig.0, &changed, None, None);
+    assert_verdict(&rebound, "draw.depth.rebind_preflight", false);
+    record(&rebound);
+
+    let mut vrs = depth_regs(true, true);
+    write(&mut vrs, 0x28abc, (1 << 18) | (1 << 19));
+    assert_verdict(
+        &emit(&rig.0, &vrs, None, None),
+        "draw.depth.bind_layout",
+        false,
+    );
+    record(&emit(&rig.0, &vrs, None, None));
+
+    let mut grow = depth_regs(false, false);
+    let t = depth_target_spec(&grow).unwrap();
+    rig.0.surf_insert(DEPTH, depth_entry(t, &grow));
+    write(&mut grow, 0x28008, 1 << 13);
+    let bigger = emit(&rig.0, &grow, None, None);
+    assert_verdict(&bigger, "draw.depth.resize_preflight", true);
+    record(&bigger);
+    rig.0.active.surfaces.get_mut(&DEPTH).unwrap().range = None;
+    record(&emit(&rig.0, &grow, None, None));
+
+    // One layer ends exactly at the stencil base. An older colour view holds
+    // two depth layers, so the import resize would cross into the stencil.
+    let mut near_stencil = depth_regs(true, false);
+    let first_layer = target_bytes(&depth_target_spec(&near_stencil).unwrap(), true).unwrap();
+    write(
+        &mut near_stencil,
+        0x2804c,
+        ((DEPTH + first_layer.len) >> 8) as u32,
+    );
+    let t = depth_target_spec(&near_stencil).unwrap();
+    let texture = refill::entry(
+        t.base,
+        refill::layout_of(t.sw_mode, 56, t.width, t.height, 1, 2),
+        vk::Format::R32_SFLOAT,
+        Made::Texture,
+        1,
+        2,
+    );
+    rig.0.surf_insert(DEPTH, texture);
+    let crosses = emit(&rig.0, &near_stencil, None, None);
+    assert_verdict(&crosses, "draw.depth.import_layout_resize", false);
+    record(&crosses);
+
+    // A stencil source with the wrong image family occupies the stencil base.
+    rig.0.surf_insert(
+        STENCIL,
+        color_entry(TargetSpec {
+            base: STENCIL,
+            ..color_target_spec(&color_regs(), 0).unwrap()
+        }),
+    );
+    let alias = emit(&rig.0, &regs, None, None);
+    assert_verdict(&alias, "draw.depth.import_plane_preflight", false);
+    record(&alias);
+}
+
+fn cached_view(entry: &mut Entry, t: TargetSpec) {
+    let ty = if t.slice_count == 1 {
+        vk::ImageViewType::TYPE_2D
+    } else {
+        vk::ImageViewType::TYPE_2D_ARRAY
+    };
+    entry.views.insert(
+        ViewKey {
+            ty: ty.as_raw(),
+            format: t.format.as_raw(),
+            aspect: entry.aspect.as_raw(),
+            comps: [0; 4],
+            levels: (0, 1),
+            layers: (t.slice, t.slice_count),
+            min_lod: 0,
+            purpose: if entry.made == Made::Depth {
+                Purpose::Depth
+            } else {
+                Purpose::Color
+            },
+        },
+        vk::ImageView::null(),
+    );
+}
+
+fn target_binds(record: &mut dyn FnMut(&Scope)) {
+    let arena = OneRun {
+        base: COLOR_META,
+        bytes: vec![0; 0x1_0000],
+        save_holes: Vec::new(),
+    };
+    let absent = OneRun {
+        base: 0,
+        bytes: Vec::new(),
+        save_holes: Vec::new(),
+    };
+    let bind_color = |images: &mut NativeImages, regs: &Regs, arena: &dyn Arena, begin| {
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io {
+            arena,
+            rec: &mut rec,
+            holes: &mut holes,
+        };
+        observe(|visit| {
+            let _ = images.bind_color_with::<true>(&mut io, regs, 0, begin, Some(visit));
+        })
+    };
+    let mut rig = Rig::new();
+    let mut regs = color_regs();
+    let t = color_target_spec(&regs, 0).unwrap();
+    let mut e = color_entry(t);
+    cached_view(&mut e, t);
+    rig.0.surf_insert(COLOR, e);
+    let observed = bind_color(&mut rig.0, &regs, &arena, Some((FULL, 1)));
+    assert_verdict(&observed, "draw.target.initial_contents", true);
+    record(&observed);
+    let mut rec = NoteRecorder::default();
+    let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+    let mut io = Io {
+        arena: &arena,
+        rec: &mut rec,
+        holes: &mut holes,
+    };
+    let (strict, clear) = rig
+        .0
+        .bind_color(&mut io, &regs, 0, Some((FULL, 1)))
+        .unwrap();
+    assert_eq!(strict, surface(t));
+    assert!(clear.is_none());
+    assert!(rec.0.is_empty() && holes.0.is_empty());
+    write(&mut regs, 0x28c6c, 1 << 26);
+    record(&bind_color(&mut rig.0, &regs, &arena, None));
+
+    regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    let t = color_target_spec(&regs, 0).unwrap();
+    let (lo, hi) = dcc_bind(&regs, 0, &t).void_range();
+    rig.0.refills.meta.add(lo, hi, 0);
+    let deferred = bind_color(&mut rig.0, &regs, &arena, Some((FULL, 1)));
+    assert_verdict(&deferred, "draw.target.color_clear_deferred", true);
+    record(&deferred);
+    let smaller = bind_color(&mut rig.0, &regs, &arena, Some(((0, 0, SIDE - 1, SIDE), 1)));
+    assert_verdict(&smaller, "draw.target.color_clear_deferred", false);
+    record(&smaller);
+    record(&bind_color(&mut rig.0, &regs, &absent, Some((FULL, 1))));
+    rig.0.refills.meta.add(lo, hi, 0x3131_3131);
+    record(&bind_color(&mut rig.0, &regs, &arena, Some((FULL, 1))));
+    rig.0.refill_mark(GuestRange {
+        base: COLOR,
+        len: 1,
+    });
+    let refill_error = bind_color(&mut rig.0, &regs, &arena, Some((FULL, 1)));
+    assert_verdict(&refill_error, "draw.target.refill_result", false);
+    record(&refill_error);
+
+    // Two writers in one command cannot reshape the same guest allocation.
+    let e = rig.0.active.surfaces.get_mut(&COLOR).unwrap();
+    e.bound_writer = Some((rig.0.contents.frame_no, rig.0.contents.ledger.cmd));
+    write(&mut regs, 0x28ec0, ((SIDE - 2) << 14) | (SIDE - 1));
+    let reshape = bind_color(&mut rig.0, &regs, &arena, None);
+    assert_verdict(&reshape, "draw.target.reshape_alias", false);
+    record(&reshape);
+
+    let bind_depth = |images: &mut NativeImages, regs: &Regs| {
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io {
+            arena: &arena,
+            rec: &mut rec,
+            holes: &mut holes,
+        };
+        observe(|visit| {
+            let _ = images.bind_depth_with::<true>(&mut io, regs, false, Some(visit));
+        })
+    };
+    let regs = depth_regs(true, false);
+    let t = depth_target_spec(&regs).unwrap();
+    let mut e = depth_entry(t, &regs);
+    cached_view(&mut e, t);
+    rig.0.surf_insert(DEPTH, e);
+    rig.0.depth_bindings.stencil_of.insert(STENCIL, DEPTH);
+    record(&bind_depth(&mut rig.0, &regs));
+    let mut bad = regs.clone();
+    write(&mut bad, 0x28044, 1 | (31 << 4));
+    record(&bind_depth(&mut rig.0, &bad));
+    write(&mut bad, 0x28040, 0);
+    write(&mut bad, 0x28044, 0);
+    record(&bind_depth(&mut rig.0, &bad));
+}
+
+fn materialization(record: &mut dyn FnMut(&Scope)) {
+    let mut regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    let t = color_target_spec(&regs, 0).unwrap();
+    let saved = SavedTexels {
+        base: COLOR,
+        vkformat: t.format.as_raw(),
+        width: SIDE,
+        height: SIDE,
+        layers: 1,
+        depth: 1,
+        levels: 1,
+        data: vec![0x6b; (SIDE * SIDE * 4) as usize],
+    };
+    let span = target_bytes(&t, false).unwrap();
+    let missing = OneRun {
+        base: COLOR,
+        bytes: Vec::new(),
+        save_holes: vec![(span, "target_contents".to_owned())],
+    };
+    let available = WithTexels {
+        run: OneRun {
+            base: COLOR,
+            bytes: Vec::new(),
+            save_holes: vec![(span, "target_contents".to_owned())],
+        },
+        texels: vec![saved],
+    };
+    let mut rig = Rig::new();
+    for (arena, unmodified, accepted) in [
+        (&available as &dyn Arena, true, true),
+        (&available as &dyn Arena, false, false),
+        (&missing as &dyn Arena, true, false),
+    ] {
+        record(&observe(|visit| {
+            assert_eq!(
+                rig.0
+                    .saved_target_color::<true>(arena, t, Made::Color, unmodified, Some(visit), 0),
+                accepted
+            );
+        }));
+    }
+
+    let mut rec = NoteRecorder::default();
+    let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+    let mut io = Io {
+        arena: &missing,
+        rec: &mut rec,
+        holes: &mut holes,
+    };
+    let key = ViewKey {
+        ty: vk::ImageViewType::TYPE_2D.as_raw(),
+        format: t.format.as_raw(),
+        aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+        comps: [0; 4],
+        levels: (0, 1),
+        layers: (0, 1),
+        min_lod: 0,
+        purpose: Purpose::Color,
+    };
+    record(&observe(|visit| {
+        assert!(
+            rig.0
+                .target_view::<true>(COLOR, key, Some(visit), 0)
+                .is_err()
+        );
+    }));
+
+    // Give the real import gate a written colour plane of the wrong texel width.
+    // Rejection occurs at the Vulkan depth/stencil aspect-copy format check.
+    let depth = depth_target_spec(&depth_regs(false, false)).unwrap();
+    let mut source = color_entry(TargetSpec {
+        base: depth.base,
+        format: vk::Format::R8_UINT,
+        ..t
+    });
+    source.native_made = true;
+    record(&observe(|visit| {
+        let result = rig.0.import_target_planes::<true>(
+            &mut io,
+            &depth,
+            vec![(depth.base, PlaneOf::Depth, source)],
+            Some(visit),
+            8,
+        );
+        assert_eq!(result, Err(name::SURFACE_ALIAS));
+    }));
+}
+
+fn creation(record: &mut dyn FnMut(&Scope)) {
+    use crate::gpu::offer::{Offer, Report};
+
+    // Exercise the real Vulkan create path on a small image. The second report
+    // excludes its width and the native create path returns its named limit refusal.
+    let _device = crate::mem::test_state::DEVICE.lock();
+    crate::gpu::vk::init().expect("the target allocation witness needs the Vulkan test device");
+    let arena = OneRun {
+        base: 0,
+        bytes: Vec::new(),
+        save_holes: Vec::new(),
+    };
+    let mut regs = color_regs();
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    for (limit, pass) in [(SIDE, true), (SIDE - 1, false)] {
+        let mut report = Report::everything();
+        report.limits.max_image_dimension_2d = limit;
+        report.limits.max_image_array_layers = 1;
+        let mut images = NativeImages::new();
+        images.active.create_offer = Some(Offer::from_report(report));
+        let mut rec = NoteRecorder::default();
+        let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+        let mut io = Io {
+            arena: &arena,
+            rec: &mut rec,
+            holes: &mut holes,
+        };
+        let scope = observe(|visit| {
+            let result = images.bind_color_with::<true>(&mut io, &regs, 0, None, Some(visit));
+            if pass {
+                assert!(result.is_ok(), "{:?}", result.err());
+            } else {
+                assert_eq!(result.err(), Some(name::IMAGE_OVER_LIMIT));
+            }
+        });
+        assert_verdict(&scope, "draw.target.create_attempt", pass);
+        assert_verdict(&scope, "draw.target.create_or_restore", pass);
+        record(&scope);
+    }
+}

@@ -127,7 +127,12 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
                         _ => Outcome::NotApplicable("color_plane_unbound"),
                     }
                 };
-                visit.check(DrawRule::new(name, name, ADDRLIB), slot as u8, outcome, None);
+                let rule = DrawRule::new(name, name, ADDRLIB);
+                if let Outcome::Exact(passed) = outcome {
+                    visit.image_predicate(rule, slot as u8, None, name, ImagePredicate::evaluated(name, passed));
+                } else {
+                    visit.check(rule, slot as u8, outcome, None);
+                }
             }
         }
     }

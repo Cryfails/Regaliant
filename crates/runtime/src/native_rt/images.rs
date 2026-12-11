@@ -3209,6 +3209,31 @@ impl Reg {
         (self.written_at.get(k).copied(), self.written.get(k).copied())
     }
 
+    /// The image heap index `i`'s view was made of (`storage`: a storage view's), if it holds one
+    /// (diagnosis: `native stalescan`).
+    pub fn view_owner_of(&self, i: u32, storage: bool) -> Option<ImageKey> {
+        if i == 0 {
+            return None;
+        }
+        self.idx_owner[storage as usize].get(i as usize).copied().flatten()
+    }
+
+    /// The latest other image the executor holds at `k`'s base that the GPU wrote more than a flip
+    /// after `k`'s last GPU write (or ever, where the GPU never wrote `k`), with its flip and
+    /// `k`'s: content a read of `k` misses when the two stand for one surface (diagnosis: `native
+    /// stalescan`).
+    pub fn written_beside(&self, k: &ImageKey) -> Option<(ImageKey, u64, Option<u64>)> {
+        let wk = self.written_at.get(k).copied();
+        self.at_base
+            .get(&k.base)?
+            .iter()
+            .filter(|x| *x != k && self.images.contains_key(*x))
+            .filter_map(|x| self.written_at.get(x).map(|&w| (*x, w)))
+            .filter(|&(_, w)| w > wk.unwrap_or(0) + 1)
+            .max_by_key(|&(_, w)| w)
+            .map(|(x, w)| (x, w, wk))
+    }
+
     /// The executor's image behind heap index `i`'s view (`storage`: a storage view's) and its
     /// key: the T# registered there, resolved (the upscalers' inputs and outputs, found by a
     /// record's handles).

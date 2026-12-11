@@ -959,19 +959,26 @@ fn poll_control(path: &Path, offset: &mut u64) {
                             _ => Err("usage: native cmpmirror <hex address> <hex length>".into()),
                         }
                     }
-                    // (`native cmpprog <hex hash>`: that program's buffers against guest memory
-                    // before its next dispatch, diagnosis.)
+                    // (`native cmpprog <hex hash> [n]`: that program's buffers against guest
+                    // memory before its next dispatch, or its next n, diagnosis.)
                     (Some("cmpprog"), _) => match line.split_whitespace().nth(2).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
                         Some(h) if h != 0 => {
-                            native_rt::exec::request_cmp_prog(h);
+                            let n = line.split_whitespace().nth(3).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            native_rt::exec::request_cmp_prog(h, n);
                             Ok(())
                         }
-                        _ => Err("usage: native cmpprog <hex hash>".into()),
+                        _ => Err("usage: native cmpprog <hex hash> [n]".into()),
                     },
                     // (`native cmplog`: the compare log armed again from the next flip, each
                     // program and resource logged once more, diagnosis.)
                     (Some("cmplog"), _) => {
                         native_rt::exec::request_cmp_log();
+                        Ok(())
+                    }
+                    // (`native stalescan`: for the next title flips, each image a command reads
+                    // checked against a later GPU write to another image at its base, diagnosis.)
+                    (Some("stalescan"), _) => {
+                        native_rt::exec::request_stale_scan();
                         Ok(())
                     }
                     // (`native replay <hex hash>+...`: each program's next dispatch checked whole

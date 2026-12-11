@@ -1128,7 +1128,7 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 /// The native line's alone mode (`native_rt::exec::alone`): its executor's command processor
 /// effects in guest memory, made as this command processor makes them (`wr32`, `cpu_timestamp`).
 pub fn native_guest_write(a: u64, data: &[u32]) {
-    if !valid(a, 4 * data.len() as u64) {
+    if !native_writable(a, 4 * data.len() as u64) {
         return;
     }
     // (With arming on, the range disarmed here first rather than faulting through the host.)
@@ -1157,10 +1157,29 @@ pub fn native_guest_invalidate(a: u64, len: u64) {
     }
 }
 
+/// The native executor's stores into guest memory (its command processor effects, write-backs and
+/// gathers): only into mapped memory. Memory the title has unmapped by then, or never mapped for
+/// the CPU, is left alone and logged (the first 32): a 4-byte write-back at 0xf00000000, where no
+/// mapping was left, ended the process at a reload through the title (run 20261211-182906).
+pub fn native_writable(a: u64, len: u64) -> bool {
+    if !valid(a, len) {
+        return false;
+    }
+    if crate::mem::readable(a, len) {
+        return true;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 32 || n.is_power_of_two() {
+        crate::warn!("native exec: a store of the executor's into unmapped guest memory at {a:#x}+{len:#x} left out ({} so far)", n + 1);
+    }
+    false
+}
+
 pub fn native_timestamp(a: u64) {
     // (Native on its own: the store alone, without main's front ends and caches.)
     if crate::native_rt::own() {
-        if valid(a, 8) {
+        if native_writable(a, 8) {
             crate::native_rt::exec::own_store(a, 8);
             unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
             TS_CPU.fetch_add(1, Ordering::Relaxed);

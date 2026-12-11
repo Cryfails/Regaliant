@@ -1356,12 +1356,22 @@ static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::
 static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Alone mode: a dispatch's ranges written back (`Disp::wb`): those of `WB_RANGE_MAX` or less, and
-/// the part of any other over the title's cull counts (`cullread::array_range`, 300 KB); their
+/// the part of any other over the title's cull counts (`cullread::array_ranges`, 300 KB); their
 /// blocks' writer noted for the title's reads.
-fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> WbRanges {
+fn alone_wb(wranges: &[(u64, u64)], queue: u32, prog: u64) -> WbRanges {
     let out = wb_filter(wranges);
     if out.is_empty() {
         return out;
+    }
+    // (A range outside the title's mappings: its write-back is left out at the store,
+    // `gpu::cp::native_writable`; the writer logged here, the first 16.)
+    for &(a, n) in &out {
+        if !crate::mem::readable(a, n) {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::warn!("native exec: alone mode: {prog:016x} on queue {queue:#x} writes [{a:#x}, +{n:#x}) outside the title's mappings (its write-back left out)");
+            }
+        }
     }
     // (`DS_NATIVE_ALONE_WB_WATCH=<hex address>`, diagnosis: the written ranges noted over that
     // address, with their queue and submission, the first 400.)
@@ -1391,7 +1401,7 @@ pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> WbRanges {
     if !alone_wb_on() {
         return out;
     }
-    let (ca, cn) = crate::cullread::array_range();
+    let arrays = crate::cullread::array_ranges();
     let all_end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
     for &(a, n) in wranges {
         if n == 0 {
@@ -1401,9 +1411,13 @@ pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> WbRanges {
         // writers tracked for the CPU's reads and its stores gathered.)
         if n <= WB_RANGE_MAX || (exact_all() && a >= MARKS_BASE && a + n <= all_end) {
             out.push((a, n));
-        } else if cn != 0 && a < ca + cn && ca < a + n {
-            let (lo, hi) = (a.max(ca), (a + n).min(ca + cn));
-            out.push((lo, hi - lo));
+        } else {
+            for &(ca, cn) in &arrays {
+                if cn != 0 && a < ca + cn && ca < a + n {
+                    let (lo, hi) = (a.max(ca), (a + n).min(ca + cn));
+                    out.push((lo, hi - lo));
+                }
+            }
         }
     }
     out
@@ -5409,7 +5423,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
         // its stores.)
         // (A held page's words are the mirror's, put back at its release.)
-        let ok = !::native::exec::held_page(base) && crate::gpu::cp::valid(base, 4096);
+        let ok = !::native::exec::held_page(base) && crate::gpu::cp::native_writable(base, 4096);
         if ok {
             own_store(base, 4096);
         }
@@ -6513,8 +6527,26 @@ pub fn request_cmp_mirror(addr: u64, len: u64) {
 /// holds them. Buffer ranges up to 64 MiB are dumped as the mirror holds them (cmpbuf-*.bin in
 /// the run folder): the GPU's results of the frames before, for a reference run to compare.
 static CMP_PROG: AtomicU64 = AtomicU64::new(0);
+/// `native cmpprog <hash> <n>`: the dispatches still to compare (0 or 1: the next one alone, as
+/// before, with dumps), and the totals of a request of several: [dispatches, ranges, ranges
+/// unlike, pages unlike, the first flip].
+static CMP_PROG_N: AtomicU64 = AtomicU64::new(0);
+static CMP_PROG_MANY: AtomicBool = AtomicBool::new(false);
+static CMP_PROG_SUM: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The ranges a request of several compared already (each compared once).
+static CMP_PROG_SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = parking_lot::Mutex::new(None);
 
-pub fn request_cmp_prog(hash: u64) {
+/// `native cmpprog <hash> [n]` (diagnosis): with n over 1 the program's next n dispatches, each
+/// buffer range compared with guest memory, only the ranges unlike it logged (no dumps, no
+/// images), and a total at the end: the culls' inputs of a whole frame seen as the executor holds
+/// them, not one object set's.
+pub fn request_cmp_prog(hash: u64, n: u64) {
+    CMP_PROG_N.store(n.max(1), Ordering::Relaxed);
+    CMP_PROG_MANY.store(n > 1, Ordering::Relaxed);
+    for c in &CMP_PROG_SUM {
+        c.store(0, Ordering::Relaxed);
+    }
+    *CMP_PROG_SEEN.lock() = Some(Default::default());
     CMP_PROG.store(hash, Ordering::Relaxed);
 }
 
@@ -7802,6 +7834,30 @@ static CMP_LOG_ROUND: AtomicU64 = AtomicU64::new(0);
 pub fn request_cmp_log() {
     CMP_LOG_ROUND.fetch_add(1, Ordering::Relaxed);
     CMP_LOG_AGAIN.store(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// `native stalescan` (control; diagnosis, the walls missing after a reload, 2026-12-11): for
+/// `STALE_FLIPS` title flips from the next, every image a command reads checked against the other
+/// images the executor holds at its base (`Reg::written_beside`): one the GPU wrote later is
+/// content the read misses when both stand for one surface (the reader's key not the writer's).
+/// Each program, resource and pair logged once a round.
+static STALE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static STALE_ROUND: AtomicU64 = AtomicU64::new(0);
+const STALE_FLIPS: u64 = 8;
+
+pub fn request_stale_scan() {
+    STALE_ROUND.fetch_add(1, Ordering::Relaxed);
+    STALE_AT.store(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// Whether `native stalescan`'s window is open.
+fn stale_due() -> bool {
+    let a = STALE_AT.load(Ordering::Relaxed);
+    if a == u64::MAX {
+        return false;
+    }
+    let f = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
+    f >= a && f < a + STALE_FLIPS
 }
 
 /// Whether the compare log is due: from title flip `DS_NATIVE_CMP_LOG` on, or `native cmplog`'s.
@@ -10673,7 +10729,7 @@ impl Front {
                 }
             }
         }
-        let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
+        let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() };
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
         }
@@ -11063,7 +11119,7 @@ impl Front {
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
         }
-        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -11950,7 +12006,8 @@ impl Front {
                 walk_slot_note(p.0.hash, ext, &p.2.pre.srcs.images, self.queue);
             }
         }
-        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { WbRanges::new() }, join, gpu: gl, items: Vec::new(), item_of: Vec::new(), item_args: Vec::new(), item_index: Vec::new() };
+        let vs_hash = vsr.0.hash;
+        let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue, vs_hash) } else { WbRanges::new() }, join, gpu: gl, items: Vec::new(), item_of: Vec::new(), item_args: Vec::new(), item_index: Vec::new() };
         if prog_census() {
             let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
             let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
@@ -16661,7 +16718,7 @@ impl Run {
         }
         let t0 = Instant::now();
         let Some(im) = self.imports.as_ref() else { return };
-        let (ca, cn) = crate::cullread::array_range();
+        let arrays = crate::cullread::array_ranges();
         let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
         let bit = |v: &[u64], m: usize| v.get(m / 64).is_some_and(|w| w >> (m % 64) & 1 != 0);
         let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
@@ -16681,7 +16738,7 @@ impl Run {
             for pg in ((a + 4095) >> 12)..((a + e.0).min(end) >> 12) {
                 let pa = pg << 12;
                 let m = (pa - MARKS_BASE) >> 20;
-                if m >= 32768 || read(m) || bit(&self.private_mibs, m as usize) || (ca != 0 && pa < ca + cn && ca < pa + 4096) || title_watched(pa) || ::native::exec::held_page(pa) {
+                if m >= 32768 || read(m) || bit(&self.private_mibs, m as usize) || crate::cullread::over_arrays(&arrays, pa, 4096) || title_watched(pa) || ::native::exec::held_page(pa) {
                     continue;
                 }
                 let i = (pg - base) as usize;
@@ -16740,7 +16797,7 @@ impl Run {
             let k = v.partition_point(|x| x.1 <= pa);
             k < v.len() && v[k].0 <= pa
         };
-        let (ca, cn) = crate::cullread::array_range();
+        let arrays = crate::cullread::array_ranges();
         let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
         let bit = |v: &[u64], m: usize| v.get(m / 64).is_some_and(|w| w >> (m % 64) & 1 != 0);
         let base = MARKS_BASE >> 12;
@@ -16774,7 +16831,7 @@ impl Run {
                 if bit(&self.private_mibs, m as usize) {
                     break 'w 6;
                 }
-                if ca != 0 && pa < ca + cn && ca < pa + 4096 {
+                if crate::cullread::over_arrays(&arrays, pa, 4096) {
                     break 'w 7;
                 }
                 if title_watched(pa) {
@@ -16896,7 +16953,7 @@ impl Run {
                     break;
                 }
             }
-            let (ca, cn) = crate::cullread::array_range();
+            let arrays = crate::cullread::array_ranges();
             let mut held = vec![0u64; 512];
             if self.clear_open {
                 for (&a, e) in &self.clear_ranges {
@@ -16906,7 +16963,7 @@ impl Run {
                     let (m0, m1) = ((a - MARKS_BASE + (1 << 20) - 1) >> 20, (a + e.0 - MARKS_BASE) >> 20);
                     for m in m0..m1.min(n as u64) {
                         let ma = MARKS_BASE + (m << 20);
-                        let cull = ca != 0 && ma < ca + cn && ca < ma + (1 << 20);
+                        let cull = crate::cullread::over_arrays(&arrays, ma, 1 << 20);
                         if !read(m) && !cull && crate::engine::owner(ma) == e.3 {
                             held[(m / 64) as usize] |= 1 << (m % 64);
                             now[(m / 64) as usize] |= 1 << (m % 64);
@@ -21095,6 +21152,12 @@ impl Lister {
         if dc {
             DEPTHCMP_COMMANDS.fetch_add(1, Ordering::Relaxed);
         }
+        if stale_due() {
+            self.stale_scan(d.vs.0, d.vs.2.words());
+            if let Some(x) = d.ps.as_ref() {
+                self.stale_scan(x.0, x.2.words());
+            }
+        }
         (vclasses, pclasses)
     }
 
@@ -21164,6 +21227,38 @@ impl Lister {
             }
         }
         any
+    }
+
+    /// `native stalescan`: each image command `prog` reads through record `rec` whose base holds
+    /// another image the GPU wrote later (`stale_due`), logged once a program, resource and pair.
+    #[cold]
+    fn stale_scan(&self, prog: &Prog, rec: &[u32]) {
+        use rdna::translate::native::HandleKind as H;
+        type Seen = HashSet<(u64, usize, crate::gpu::images::ImageKey, crate::gpu::images::ImageKey, u64)>;
+        static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        let round = STALE_ROUND.load(Ordering::Relaxed);
+        let fmt = |k: &crate::gpu::images::ImageKey| format!("{:#x} {:?} {}x{}x{} m{}{}{}", k.base, k.format, k.width, k.height, k.layers, k.levels, if k.cube { " cube" } else { "" }, if k.ty3d { " 3D" } else { "" });
+        for h in &prog.layout.handles {
+            let (storage, n) = match h.kind {
+                H::Sampled { .. } | H::Sampled3dOr2d { .. } => (false, 1),
+                H::Storage { .. } | H::StorageMips { .. } => (true, 1),
+                H::Table { .. } => (false, ::native::record::TABLE_LEN as usize),
+                H::Sampler => continue,
+            };
+            for j in 0..n {
+                let i = rec.get(h.at as usize + j).copied().unwrap_or(0);
+                let Some(k) = self.img.view_owner_of(i, storage) else { continue };
+                let Some((x, wx, wk)) = self.img.written_beside(&k) else { continue };
+                if !SEEN.lock().map(|mut g| g.get_or_insert_with(HashSet::default).insert((prog.hash, h.resource, k, x, round))).unwrap_or(false) {
+                    continue;
+                }
+                if LINES.fetch_add(1, Ordering::Relaxed) >= 2000 {
+                    return;
+                }
+                crate::info!("native exec: stale scan: {:016x} resource {}{} ({}) at executor flip {} reads {} (the GPU's last write at {:?}) while {} at its base was written at {}", prog.hash, h.resource, if n > 1 { format!(" entry {j}") } else { String::new() }, if storage { "storage" } else { "sampled" }, self.flips, fmt(&k), wk, fmt(&x), wx);
+            }
+        }
     }
 
     /// The image a compared handle's view holds when no depth variant takes it, once a program
@@ -21409,6 +21504,42 @@ impl Lister {
     /// mirror, in pieces of 8 MiB (pieces outside the mirror or unreadable counted apart).
     /// With `dump`, the mirror's bytes from the page at or below `a` go to that file as well
     /// (pieces not read as zeros): a GPU result as the executor holds it (`native cmpprog`).
+    /// `cmp_mirror` without its log line: (pages compared, pages unlike, dwords unlike, the first
+    /// three unlike pages with their first dword unlike, mirror and guest).
+    fn cmp_mirror_quiet(&mut self, a: u64, n: u64) -> (u64, u64, u64, String) {
+        const PIECE: u64 = 8 << 20;
+        let (a0, end) = (a & !(PAGE - 1), a.saturating_add(n));
+        let (mut pages, mut unlike, mut words) = (0u64, 0u64, 0u64);
+        let mut first: Vec<String> = Vec::new();
+        let mut buf = vec![0u8; PIECE.min((end - a0).next_multiple_of(PAGE)) as usize];
+        let mut at = a0;
+        while at < end {
+            let len = PIECE.min(end - at).next_multiple_of(PAGE);
+            let b = &mut buf[..len as usize];
+            if !self.ex.mirror.contains(at, len) || !readable(at, len) || self.ex.read(at, b).is_err() {
+                at += len;
+                continue;
+            }
+            let g = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+            for (p, (mp, gp)) in b.chunks(PAGE as usize).zip(g.chunks(PAGE as usize)).enumerate() {
+                pages += 1;
+                if mp == gp {
+                    continue;
+                }
+                unlike += 1;
+                let w = |s: &[u8], i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+                let diff: Vec<usize> = (0..mp.len() / 4).filter(|&i| w(mp, i) != w(gp, i)).collect();
+                words += diff.len() as u64;
+                if first.len() < 3 {
+                    let i = diff[0];
+                    first.push(format!("{:#x}: {} dwords, +{:#x}: mirror {:#x} guest {:#x}", at + p as u64 * PAGE, diff.len(), 4 * i, w(mp, i), w(gp, i)));
+                }
+            }
+            at += len;
+        }
+        (pages, unlike, words, first.join("; "))
+    }
+
     fn cmp_mirror(&mut self, a: u64, n: u64, dump: Option<std::path::PathBuf>) {
         const PIECE: u64 = 8 << 20;
         let (a0, end) = (a & !(PAGE - 1), a.saturating_add(n));
@@ -22419,8 +22550,35 @@ impl Lister {
         // (`native cmpprog <hash>`: this dispatch's buffer ranges compared whole with guest
         // memory before it runs.)
         let cp = CMP_PROG.load(Ordering::Relaxed);
-        let cmp_images = cp != 0 && cp == d.prog.hash;
-        if cmp_images {
+        let mut cmp_images = cp != 0 && cp == d.prog.hash;
+        if cmp_images && CMP_PROG_MANY.load(Ordering::Relaxed) {
+            cmp_images = false;
+            let left = CMP_PROG_N.fetch_sub(1, Ordering::Relaxed);
+            if left <= 1 {
+                CMP_PROG.store(0, Ordering::Relaxed);
+            }
+            let k = CMP_PROG_SUM[0].fetch_add(1, Ordering::Relaxed);
+            if k == 0 {
+                CMP_PROG_SUM[4].store(self.flips, Ordering::Relaxed);
+            }
+            let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+            for (r, base, size) in ranges {
+                if !CMP_PROG_SEEN.lock().get_or_insert_with(Default::default).insert((base, size)) {
+                    continue;
+                }
+                CMP_PROG_SUM[1].fetch_add(1, Ordering::Relaxed);
+                let (pages, unlike, words, first) = self.cmp_mirror_quiet(base, size.min(1 << 30));
+                if unlike > 0 {
+                    CMP_PROG_SUM[2].fetch_add(1, Ordering::Relaxed);
+                    CMP_PROG_SUM[3].fetch_add(unlike, Ordering::Relaxed);
+                    crate::info!("native exec: cmpprog {cp:016x} dispatch {k} at flip {}: r{r} {base:#x}+{size:#x}: {unlike} of {pages} pages unlike guest memory ({words} dwords): {first}", self.flips);
+                }
+            }
+            if left <= 1 {
+                let s: Vec<u64> = CMP_PROG_SUM.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+                crate::info!("native exec: cmpprog {cp:016x}: {} dispatches compared at flips {}-{}: {} buffer ranges (each once), {} unlike guest memory ({} pages)", s[0], s[4], self.flips, s[1], s[2], s[3]);
+            }
+        } else if cmp_images {
             CMP_PROG.store(0, Ordering::Relaxed);
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             crate::info!("native exec: cmpprog {cp:016x} at flip {}: {} buffer ranges: {}", self.flips, ranges.len(), ranges.iter().map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "));
@@ -22569,6 +22727,9 @@ impl Lister {
         let mut classes = std::mem::take(&mut self.cls_bufs[2]);
         self.image_classes_into(&d.prog.layout, d.rec.words(), &mut classes);
         variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
+        if stale_due() {
+            self.stale_scan(d.prog, d.rec.words());
+        }
         if self.depth_entries(d.prog, d.rec.words(), &mut classes) {
             DEPTHCMP_COMMANDS.fetch_add(1, Ordering::Relaxed);
         }

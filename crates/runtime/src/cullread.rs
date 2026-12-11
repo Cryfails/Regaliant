@@ -114,9 +114,10 @@ pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
 pub extern "sysv64" fn read_wait(r10: u64) {
     // (The native renderer's alone mode, `DS_NATIVE_ALONE=1`: its executor's culls are waited for
     // until written back; `ARRAY_SEQ` stays at its start, so the inline check calls this at every
-    // read.)
+    // read. The arrays read lately are noted, `note_array`: the executor writes back what its
+    // culls write over them.)
     if crate::native_rt::exec::alone() {
-        let _ = ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire);
+        note_array(r10);
         let _ = crate::native_rt::exec::alone_wait_writes(&[(r10, ARRAY_BYTES)], std::time::Duration::from_secs(1));
         return;
     }
@@ -267,13 +268,61 @@ fn mask_env() {
     });
 }
 
-/// The title's cull counts' array (its first byte, 0 until its first read) and size: the native
-/// renderer's alone mode writes them back (`native_rt::exec`).
-pub fn array_range() -> (u64, u64) {
-    match ARRAY.load(Ordering::Relaxed) {
-        0 => (0, 0),
-        a => (a, ARRAY_BYTES),
+/// Alone mode: the cull counts' arrays the title read lately, their first byte (0: none) and the
+/// title flip of their last read (`note_array`). Until 2026-12-11 only the first array read was
+/// known: an array elsewhere (another view's, or a level's placed elsewhere) would have had the
+/// culls' writes to it (300 KB ranges, over `WB_RANGE_MAX`) left unwritten and its objects read
+/// 0. The reloads of that day kept the first array (one in every run): not the walls missing
+/// after a reload, which were old shaders run in new ones' place (`shadow::registered`).
+const ARRAY_SLOTS: usize = 4;
+static ARRAYS: [AtomicU64; ARRAY_SLOTS] = [const { AtomicU64::new(0) }; ARRAY_SLOTS];
+static ARRAYS_AT: [AtomicU64; ARRAY_SLOTS] = [const { AtomicU64::new(0) }; ARRAY_SLOTS];
+/// Title flips an array stays known without a read (a loading screen's length and more).
+const ARRAY_KEEP_FLIPS: u64 = 3600;
+
+/// Alone mode: the title reads its cull counts at `a` (`read_wait`, ~3,400 reads a flip): a known
+/// array's flip refreshed once a flip, a new one put in the slot read longest ago, and logged.
+fn note_array(a: u64) {
+    let f = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
+    for i in 0..ARRAY_SLOTS {
+        if ARRAYS[i].load(Ordering::Acquire) == a {
+            if ARRAYS_AT[i].load(Ordering::Relaxed) != f {
+                ARRAYS_AT[i].store(f, Ordering::Relaxed);
+            }
+            return;
+        }
     }
+    static NEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = NEW.lock();
+    if ARRAYS.iter().any(|x| x.load(Ordering::Acquire) == a) {
+        return;
+    }
+    let i = (0..ARRAY_SLOTS).min_by_key(|&i| (ARRAYS[i].load(Ordering::Relaxed) != 0, ARRAYS_AT[i].load(Ordering::Relaxed))).unwrap_or(0);
+    ARRAYS_AT[i].store(f, Ordering::Relaxed);
+    let old = ARRAYS[i].swap(a, Ordering::AcqRel);
+    let _ = ARRAY.compare_exchange(0, a, Ordering::AcqRel, Ordering::Acquire);
+    let known: Vec<String> = (0..ARRAY_SLOTS).filter(|&j| j != i).filter_map(|j| match ARRAYS[j].load(Ordering::Relaxed) {
+        0 => None,
+        x => Some(format!("{x:#x} (read at title flip {})", ARRAYS_AT[j].load(Ordering::Relaxed))),
+    }).collect();
+    crate::info!("cullread: the title reads cull counts at {a:#x} from title flip {f}{}{}", if old != 0 { format!(", in place of {old:#x}") } else { String::new() }, if known.is_empty() { String::new() } else { format!("; also known: {}", known.join(", ")) });
+}
+
+/// Alone mode: the cull counts' arrays the title read within `ARRAY_KEEP_FLIPS` (first byte and
+/// size; (0, 0) for the free slots): the native executor writes back its writes over them
+/// (`native_rt::exec::wb_filter`) and holds none of their memory.
+pub fn array_ranges() -> [(u64, u64); ARRAY_SLOTS] {
+    let f = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
+    std::array::from_fn(|i| match ARRAYS[i].load(Ordering::Acquire) {
+        0 => (0, 0),
+        _ if f.saturating_sub(ARRAYS_AT[i].load(Ordering::Relaxed)) > ARRAY_KEEP_FLIPS => (0, 0),
+        a => (a, ARRAY_BYTES),
+    })
+}
+
+/// Whether `[a, a + n)` meets one of `array_ranges`.
+pub fn over_arrays(arrays: &[(u64, u64)], a: u64, n: u64) -> bool {
+    arrays.iter().any(|&(ca, cn)| cn != 0 && a < ca + cn && ca < a + n)
 }
 
 fn wait_masks(masks: &[(u64, u64)]) {
@@ -398,6 +447,32 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
         return;
     }
     let bytes = (count as u64).div_ceil(32) * 4;
+    // (The native renderer's alone mode: its executor's writes of the mask waited for until
+    // written back, as `wait_masks` and `read_wait` do. Until 2026-12-11 this walk waited only
+    // for main's executor, which does not run there: the static decals were drawn from the
+    // mask of a frame or more before, and after a reload through the title from the last
+    // session's (decals swapped for others at the same draws, run -185442's frame dumps).)
+    if crate::native_rt::exec::alone() {
+        if mode >= 1 {
+            let t = std::time::Instant::now();
+            match crate::native_rt::exec::alone_wait_writes(&[(mask, bytes)], std::time::Duration::from_secs(1)) {
+                Some(ok) => {
+                    DECAL_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                    DECAL_WAITS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    if !ok {
+                        DECAL_WAITS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    DECAL_WAITS[4].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if mask_blank(mask, count as u64) {
+            DECAL_WAITS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     if mode >= 2 {
         let _ = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
     }

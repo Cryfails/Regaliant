@@ -475,6 +475,9 @@ sysv! {
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    // (The native walk's programs at this address decoded again: another shader
+                    // may have been there before, `native_rt::shadow::registered`.)
+                    crate::native_rt::shadow::registered(addr);
                     // (The native walk's program decoded ahead of its first use, by the PGM_RSRC2
                     // the object sets: its user dwords.)
                     if stage <= 2 {

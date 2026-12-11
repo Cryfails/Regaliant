@@ -650,6 +650,9 @@ struct State {
     /// processor keeps it (`Cp::ctx_stack`).
     ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
     progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
+    /// Programs dropped from `progs` because the title made a shader object at their address
+    /// (`forget_registered`), by key: their hash, to tell at the remake whether the code changed.
+    forgotten: HashMap<(u64, u8, u16), u64>,
     /// This submission's commands recorded so far (`pre_records`' key).
     cmd_idx: u32,
     last_images: crate::gpu::fx::Set<[u32; 8]>,
@@ -1967,6 +1970,61 @@ fn decode_ahead_on() -> bool {
     *ON.get_or_init(|| walk_thread() && std::env::var("DS_NATIVE_DECODE_AHEAD").ok().as_deref() != Some("0"))
 }
 
+/// Code addresses the title made shader objects at since the walk last looked (`registered`).
+static REREG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static REREG_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Programs the walk made again at an address the title made a shader object at: [with the same
+/// code, with other code].
+pub(crate) static REMADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Code addresses the walk made programs at (`program`): a shader object made at one of them
+/// drops what the walk and the pre-walk decoded there (`registered`), one made elsewhere nothing.
+static WALK_ADDRS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// The keys a program at `addr` can have in the walk's maps: every stage kind (0 compute, 1 pixel,
+/// 2 the primitive shader) and user dword count.
+fn keys_at(addr: u64) -> impl Iterator<Item = (u64, u8, u16)> {
+    (0..=2u8).flat_map(move |k| (0..=32u16).map(move |u| (addr, k, u)))
+}
+
+/// The title made a shader object whose program is at `addr` (any stage, before `created`): the
+/// pre-walk's programs at that address dropped now, the walk's before its next lookup
+/// (`forget_registered`), so that both decode the code there again. Until 2026-12-11 the walk
+/// kept a program by its address for the whole run: after a reload through the title a shader
+/// the level put where another had been in the session before ran as that one (walls drawn
+/// with a depth-only material, decals with others, run -185442's frame dumps).
+pub(crate) fn registered(addr: u64) {
+    if !WALK_ADDRS.lock().as_ref().is_some_and(|w| w.contains(&addr)) {
+        return;
+    }
+    if let Some(m) = PRE_PROGS.write().as_mut() {
+        for k in keys_at(addr) {
+            m.remove(&k);
+        }
+    }
+    if let Some(m) = MET.lock().as_mut() {
+        for k in keys_at(addr) {
+            m.remove(&k);
+        }
+    }
+    REREG.lock().push(addr);
+    REREG_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// The walk's programs at the addresses the title made shader objects at since its last look
+/// dropped (`registered`), their hashes kept to tell at the remake whether the code changed.
+fn forget_registered(st: &mut State) {
+    REREG_ANY.store(false, std::sync::atomic::Ordering::Release);
+    let addrs = std::mem::take(&mut *REREG.lock());
+    for a in addrs {
+        for k in keys_at(a) {
+            if let Some(Some((p, _))) = st.progs.remove(&k) {
+                st.forgotten.insert(k, p.hash);
+            }
+        }
+    }
+}
+
 /// The title made a shader object for the program at `addr` (`kind` 0 compute, 1 pixel, 2 the
 /// primitive shader; `rsrc2` the PGM_RSRC2 the object sets): decoded ahead on a thread of its own
 /// (below normal priority) unless the walk has met it.
@@ -2047,9 +2105,15 @@ fn prog_addrs() -> bool {
 
 /// The program at `addr` for this stage, decoded and laid out once.
 fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'static Prog, &'static Writer<'static>)> {
+    if REREG_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        forget_registered(st);
+    }
     if let Some(p) = st.progs.get(&(addr, kind, user_sgprs)) {
         return *p;
     }
+    // (Noted before its code is read: a shader object the title makes there from now on drops
+    // what is made here, `registered`.)
+    WALK_ADDRS.lock().get_or_insert_with(Default::default).insert(addr);
     let t = Instant::now();
     let ahead = take_ahead((addr, kind, user_sgprs));
     let made = match ahead {
@@ -2087,6 +2151,16 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
             None
         }
     };
+    // (A program made again where the title made a shader object: whether the code there
+    // changed, counted, and the first changes logged.)
+    if let Some(old) = st.forgotten.remove(&(addr, kind, user_sgprs)) {
+        let new = made.map(|(p, _)| p.hash);
+        let changed = new != Some(old);
+        let n = REMADE[changed as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if changed && (n < 64 || n.is_power_of_two()) {
+            crate::info!("native shadow: the title made a shader object at {addr:#x} (stage {kind}, {user_sgprs} user dwords) where the walk had program {old:016x}: the code there is now {} ({} such so far, {} with the same code)", new.map_or("not decodable".to_string(), |h| format!("{h:016x}")), n + 1, REMADE[0].load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
     st.frame.prep_ns += t.elapsed().as_nanos() as u64;
     st.frame.new_progs += 1;
     // (The hitch census, NATIVE-DESIGN.md 9 step 1: a program's first decoding in the front.)

@@ -72,7 +72,7 @@ impl Policy {
     }
 
     /// An image of `size` bytes goes into a block unless it must (or, large, prefers to) have its own memory or does not fit a block.
-    fn dedicated(&self, size: u64, requires: bool, prefers: bool) -> bool {
+    pub(super) fn dedicated(&self, size: u64, requires: bool, prefers: bool) -> bool {
         requires || size > self.block || (prefers && size >= self.block / LARGE_DIV)
     }
 }
@@ -85,6 +85,235 @@ pub(in crate::gpu::native_frame::images) struct Req {
     /// `VkMemoryDedicatedRequirements`: the image must have its own allocation / would do better with one.
     pub requires_dedicated: bool,
     pub prefers_dedicated: bool,
+}
+
+pub(super) const DEVICE_LOCAL_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::place_on", check: "image.placement.device_local_type",
+    part: "0", prerequisite: "requirements bits and reported types", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_device_local<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, r: vk::MemoryRequirements, properties: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    match (0..properties.memory_type_count).find(|&i| r.memory_type_bits & (1 << i) != 0
+        && properties.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)) {
+        Some(ty) => rdna::decide!(P, evaluation, "image.seal.memory.type.found", Some(ty)),
+        None => None,
+    }
+}
+
+#[inline(always)]
+fn take_device_local<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, r: vk::MemoryRequirements, properties: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    let result = decide_device_local(evaluation, r, properties);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.type.consume", result)
+}
+
+pub(super) const DEDICATED_ROUTE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Placer::place", check: "image.placement.dedicated_route",
+    part: "0", prerequisite: "reported dedication and bytes", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_dedication<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, policy: Policy, req: Req) -> bool {
+    if policy.dedicated(req.size, req.requires_dedicated, req.prefers_dedicated) {
+        rdna::decide!(P, evaluation, "image.seal.memory.dedication.dedicated", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.memory.dedication.pool", false)
+    }
+}
+
+#[inline(always)]
+fn take_dedication<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, policy: Policy, req: Req) -> bool {
+    let result = decide_dedication(evaluation, policy, req);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.dedication.consume", result)
+}
+
+pub(super) const DEDICATED_BUDGET_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Placer::place", check: "image.placement.dedicated_budget",
+    part: "0", prerequisite: "dedicated route", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_budget<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, count: u32, policy: Policy) -> bool {
+    if count < policy.budget {
+        rdna::decide!(P, evaluation, "image.seal.memory.budget.available", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.memory.budget.spent", false)
+    }
+}
+
+#[inline(always)]
+fn take_budget<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, count: u32, policy: Policy) -> bool {
+    let result = decide_budget(evaluation, count, policy);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.budget.consume", result)
+}
+
+pub(super) const POOL_BUDGET_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Placer::place", check: "image.placement.pool_budget",
+    part: "0", prerequisite: "no sufficiently big free block range", ..w::HOST_STAGING_ROW
+};
+
+pub(super) const FREE_TOTAL_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Block::carve", check: "image.placement.free_total",
+    part: "0", prerequisite: "candidate block", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_free_total<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, total: u64, size: u64) -> bool {
+    if total >= size {
+        rdna::decide!(P, evaluation, "image.seal.memory.free_total.enough", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.memory.free_total.short", false)
+    }
+}
+
+#[inline(always)]
+fn take_free_total<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, total: u64, size: u64) -> bool {
+    let result = decide_free_total(evaluation, total, size);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.free_total.consume", result)
+}
+
+pub(super) const ALIGN_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Block::carve", check: "image.placement.align_overflow",
+    part: "0", prerequisite: "candidate free span and alignment", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_alignment<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, offset: u64, align: u64) -> Option<u64> {
+    match offset.checked_next_multiple_of(align) {
+        Some(at) => rdna::decide!(P, evaluation, "image.seal.memory.alignment.representable", Some(at)),
+        None => None,
+    }
+}
+
+#[inline(always)]
+fn take_alignment<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, offset: u64, align: u64) -> Option<u64> {
+    let result = decide_alignment(evaluation, offset, align);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.alignment.consume", result)
+}
+
+pub(super) const EXTENT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Block::carve", check: "image.placement.extent_overflow",
+    part: "0", prerequisite: "aligned span and requested size", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, at: u64, size: u64) -> Option<u64> {
+    match at.checked_add(size) {
+        Some(end) => rdna::decide!(P, evaluation, "image.seal.memory.extent.representable", Some(end)),
+        None => None,
+    }
+}
+
+#[inline(always)]
+fn take_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, at: u64, size: u64) -> Option<u64> {
+    let result = decide_extent(evaluation, at, size);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.extent.consume", result)
+}
+
+pub(super) const PREFIX_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Block::carve", check: "image.placement.retained_prefix",
+    part: "0", prerequisite: "successful carve leaves prefix", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_prefix<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, at: u64, off: u64) -> bool {
+    if at > off {
+        rdna::decide!(P, evaluation, "image.seal.memory.prefix.retained", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.memory.prefix.empty", false)
+    }
+}
+
+#[inline(always)]
+fn take_prefix<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, at: u64, off: u64) -> bool {
+    let result = decide_prefix(evaluation, at, off);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.prefix.consume", result)
+}
+
+pub(super) const SUFFIX_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Block::carve", check: "image.placement.retained_suffix",
+    part: "0", prerequisite: "successful carve leaves suffix", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_suffix<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, end: u64, limit: u64) -> bool {
+    if end < limit {
+        rdna::decide!(P, evaluation, "image.seal.memory.suffix.retained", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.memory.suffix.empty", false)
+    }
+}
+
+#[inline(always)]
+fn take_suffix<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, end: u64, limit: u64) -> bool {
+    let result = decide_suffix(evaluation, end, limit);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.suffix.consume", result)
+}
+
+pub(super) const REUSED_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::Placer::place", check: "image.placement.reuse_block",
+    part: "0", prerequisite: "pooled route", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_reusable<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, placed: Option<Placed>) -> Option<Placed> {
+    match placed {
+        Some(placed) => rdna::decide!(P, evaluation, "image.seal.memory.reuse.found", Some(placed)),
+        None => rdna::decide!(P, evaluation, "image.seal.memory.reuse.missing", None),
+    }
+}
+
+#[inline(always)]
+fn take_reusable<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, placed: Option<Placed>) -> Option<Placed> {
+    let result = decide_reusable(evaluation, placed);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.reuse.consume", result)
+}
+
+pub(super) const PLACE_IMAGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::make_image_with", check: "image.create.placement",
+    part: "0", prerequisite: "image created", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_placement_for_bind<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, placement: Result<Placed, String>) -> Result<Placed, String> {
+    match placement {
+        Ok(placed) => rdna::decide!(P, evaluation, "image.seal.memory.placement.ready", Ok(placed)),
+        Err(why) => rdna::decide!(P, evaluation, "image.seal.memory.placement.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_placement_for_bind<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, placement: Result<Placed, String>) -> Result<Placed, String> {
+    let result = decide_placement_for_bind(evaluation, placement);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.placement.consume", result)
+}
+
+pub(super) const REQUIREMENTS_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/memplace.rs::place_on", check: "image.placement.memory_requirements",
+    part: "0", prerequisite: "successful image create", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_image_requirements<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, c: &crate::gpu::vk::Ctx, image: vk::Image) -> (vk::MemoryRequirements, Req) {
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut report = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+    // vkGetImageMemoryRequirements2 returns the requirements through pMemoryRequirements.
+    // A query for a successfully created internal image has no VkResult.
+    unsafe { c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut report) };
+    let memory = report.memory_requirements;
+    let req = Req {
+        size: memory.size,
+        alignment: memory.alignment,
+        requires_dedicated: dedicated.requires_dedicated_allocation != 0,
+        prefers_dedicated: dedicated.prefers_dedicated_allocation != 0,
+    };
+    rdna::decide!(P, evaluation, "image.seal.memory.requirements.returned", (memory, req))
+}
+
+#[inline(always)]
+fn take_image_requirements<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, c: &crate::gpu::vk::Ctx, image: vk::Image) -> (vk::MemoryRequirements, Req) {
+    let result = decide_image_requirements(evaluation, c, image);
+    rdna::consume_decision!(P, evaluation, "image.seal.memory.requirements.consume", result)
 }
 
 fn budget_check(v: &mut w::Visits, rule: w::Rule, count: u32, policy: Policy) {
@@ -122,11 +351,12 @@ fn place_allocation<D: ImageDiagnostics>(dev: &mut dyn Device, diag: &D, rule: w
     result
 }
 
-fn device_local_type<D: ImageDiagnostics>(diag: &D, r: vk::MemoryRequirements,
+pub(super) fn device_local_type<D: ImageDiagnostics>(diag: &D, r: vk::MemoryRequirements,
     p: &vk::PhysicalDeviceMemoryProperties,
 ) -> Option<u32> {
-    let ty = (0..p.memory_type_count).find(|&i| r.memory_type_bits & (1 << i) != 0
-        && p.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+    let ty = w::with_image_evaluation(diag, DEVICE_LOCAL_ROW, DEVICE_LOCAL_ROW.prerequisite,
+            |evaluation| take_device_local(evaluation, r, p),
+            || take_device_local(&mut Evaluation::<SealOff>::off(), r, p));
     diag.what_if(|v| {
         let possible = u32::MAX.checked_shr(32 - p.memory_type_count.min(32)).unwrap_or(0);
         let local = p.memory_types.iter().take(p.memory_type_count as usize).enumerate()
@@ -208,7 +438,7 @@ fn take_image_binding<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     rdna::consume_decision!(P, evaluation, "image.create.bind.consume", result)
 }
 
-struct Block {
+pub(super) struct Block {
     memory: vk::DeviceMemory,
     size: u64,
     /// Free ranges: offset -> length, never touching (a returned range is joined to its neighbours).
@@ -217,13 +447,15 @@ struct Block {
 }
 
 impl Block {
-    fn new(memory: vk::DeviceMemory, size: u64) -> Block {
+    pub(super) fn new(memory: vk::DeviceMemory, size: u64) -> Block {
         Block { memory, size, free: BTreeMap::from([(0, size)]), free_total: size }
     }
 
     /// The first free range that holds `size` bytes at a multiple of `align`, carved out; its offset.
-    fn carve<D: ImageDiagnostics>(&mut self, size: u64, align: u64, diag: &D) -> Option<u64> {
-        let enough = self.free_total >= size;
+    pub(super) fn carve<D: ImageDiagnostics>(&mut self, size: u64, align: u64, diag: &D) -> Option<u64> {
+        let enough = w::with_image_evaluation(diag, FREE_TOTAL_ROW, FREE_TOTAL_ROW.prerequisite,
+            |evaluation| take_free_total(evaluation, self.free_total, size),
+            || take_free_total(&mut Evaluation::<SealOff>::off(), self.free_total, size));
         diag.what_if(|v| {
             wi::threshold(v, PlacementProof(()), wi::FREE_TOTAL, 0, "allocation_size", u64::MAX, Some(self.free_total), size);
             for (&off, &len) in &self.free {
@@ -252,15 +484,24 @@ impl Block {
         }
         let align = align.max(1);
         let (off, len, at) = self.free.iter().find_map(|(&off, &len)| {
-            let at = off.checked_next_multiple_of(align)?;
-            (at.checked_add(size)? <= off + len).then_some((off, len, at))
+            let at = w::with_image_evaluation(diag, ALIGN_ROW, ALIGN_ROW.prerequisite,
+            |evaluation| take_alignment(evaluation, off, align),
+            || take_alignment(&mut Evaluation::<SealOff>::off(), off, align))?;
+            let end = w::with_image_evaluation(diag, EXTENT_ROW, EXTENT_ROW.prerequisite,
+            |evaluation| take_extent(evaluation, at, size),
+            || take_extent(&mut Evaluation::<SealOff>::off(), at, size))?;
+            (end <= off + len).then_some((off, len, at))
         })?;
         self.free.remove(&off);
-        if at > off {
+        if w::with_image_evaluation(diag, PREFIX_ROW, PREFIX_ROW.prerequisite,
+            |evaluation| take_prefix(evaluation, at, off),
+            || take_prefix(&mut Evaluation::<SealOff>::off(), at, off)) {
             self.free.insert(off, at - off);
         }
         let end = at + size;
-        if end < off + len {
+        if w::with_image_evaluation(diag, SUFFIX_ROW, SUFFIX_ROW.prerequisite,
+            |evaluation| take_suffix(evaluation, end, off + len),
+            || take_suffix(&mut Evaluation::<SealOff>::off(), end, off + len)) {
             self.free.insert(end, off + len - end);
         }
         self.free_total -= size;
@@ -344,12 +585,16 @@ impl Placer {
 
     pub(in crate::gpu::native_frame::images) fn place_with<D: ImageDiagnostics>(&mut self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req, diag: &D) -> Result<Placed, Refusal> {
         let pol = Policy::new(dev.max_allocations(), dev.heap_size(ty));
-        let dedicated = pol.dedicated(req.size, req.requires_dedicated, req.prefers_dedicated);
+        let dedicated = w::with_image_evaluation(diag, DEDICATED_ROUTE_ROW, DEDICATED_ROUTE_ROW.prerequisite,
+            |evaluation| take_dedication(evaluation, pol, req),
+            || take_dedication(&mut Evaluation::<SealOff>::off(), pol, req));
         diag.what_if(|v| wi::partition(v, PlacementProof(()), wi::DEDICATED_ROUTE, 0, "requires,prefers,size,block",
             "requires||size>block||(prefers&&size>=block/8)",
             "!requires&&size<=block&&(!prefers||size<block/8)", dedicated, Some(req.size)));
         if dedicated {
-            let budget = self.count < pol.budget;
+            let budget = w::with_image_evaluation(diag, DEDICATED_BUDGET_ROW, DEDICATED_BUDGET_ROW.prerequisite,
+            |evaluation| take_budget(evaluation, self.count, pol),
+            || take_budget(&mut Evaluation::<SealOff>::off(), self.count, pol));
             diag.what_if(|v| {
                 budget_check(v, wi::DEDICATED_BUDGET, self.count, pol);
                 wi::na(v, &[wi::POOL_BUDGET, wi::REUSE_BLOCK, wi::ALLOCATE_BLOCK, wi::TRY_MINIMUM_BLOCK], "dedicated");
@@ -375,14 +620,19 @@ impl Placer {
             }).max();
             wi::threshold(v, PlacementProof(()), wi::REUSE_BLOCK, 0, "allocation_size", u64::MAX, capacity, req.size);
         });
-        for b in blocks.iter_mut() {
-            if let Some(offset) = b.carve(req.size, req.alignment, diag) {
-                diag.what_if(|v| wi::na(v, &[wi::POOL_BUDGET, wi::ALLOCATE_BLOCK, wi::TRY_MINIMUM_BLOCK], "free_block_reused"));
-                self.owned.insert(image.as_raw(), Owned::Range { ty, memory: b.memory, offset, size: req.size });
-                return Ok(Placed { memory: b.memory, offset });
-            }
+        let reused = blocks.iter_mut().find_map(|block| {
+            block.carve(req.size, req.alignment, diag).map(|offset| Placed { memory: block.memory, offset })
+        });
+        if let Some(placed) = w::with_image_evaluation(diag, REUSED_ROW, REUSED_ROW.prerequisite,
+            |evaluation| take_reusable(evaluation, reused),
+            || take_reusable(&mut Evaluation::<SealOff>::off(), reused)) {
+            diag.what_if(|v| wi::na(v, &[wi::POOL_BUDGET, wi::ALLOCATE_BLOCK, wi::TRY_MINIMUM_BLOCK], "free_block_reused"));
+            self.owned.insert(image.as_raw(), Owned::Range { ty, memory: placed.memory, offset: placed.offset, size: req.size });
+            return Ok(placed);
         }
-        let budget = self.count < pol.budget;
+        let budget = w::with_image_evaluation(diag, POOL_BUDGET_ROW, POOL_BUDGET_ROW.prerequisite,
+            |evaluation| take_budget(evaluation, self.count, pol),
+            || take_budget(&mut Evaluation::<SealOff>::off(), self.count, pol));
         diag.what_if(|v| {
             budget_check(v, wi::POOL_BUDGET, self.count, pol);
             if !budget {
@@ -634,11 +884,9 @@ impl SharedPlacer {
     }
 
     fn place_on_with<D: ImageDiagnostics>(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, diag: &D) -> Result<Placed, String> {
-        let mut ded = vk::MemoryDedicatedRequirements::default();
-        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);
-        unsafe { c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2) };
-        let r = req2.memory_requirements;
-        let (requires, prefers) = (ded.requires_dedicated_allocation != 0, ded.prefers_dedicated_allocation != 0);
+        let (r, req) = w::with_image_evaluation(diag, REQUIREMENTS_ROW, REQUIREMENTS_ROW.prerequisite,
+            |evaluation| take_image_requirements(evaluation, c, image),
+            || take_image_requirements(&mut Evaluation::<SealOff>::off(), c, image));
         let ty = device_local_type(diag, r, &c.mem_props);
         diag.what_if(|v| {
             if ty.is_none() {
@@ -646,7 +894,6 @@ impl SharedPlacer {
             }
         });
         let ty = ty.ok_or("no suitable memory type")?;
-        let req = Req { size: r.size, alignment: r.alignment, requires_dedicated: requires, prefers_dedicated: prefers };
         self.0.lock().place_with(&mut CtxDevice(c), image, ty, req, diag)
             .map_err(|e| format!("image memory ({} bytes): {e}", r.size))
     }
@@ -663,7 +910,18 @@ impl SharedPlacer {
         use super::createinfo::CreateStage;
         let placed = self.place_on_with(c, image, diag);
         observed(diag, CreateStage::Memory, placed.is_ok());
-        let placed = placed?;
+        let placed = if D::WHAT_IF {
+            let mut pending = Some(placed);
+            let mut adopted = None;
+            diag.what_if(|visits| {
+                if let Some(mut evaluation) = visits.image_evaluation(PLACE_IMAGE_ROW, PLACE_IMAGE_ROW.prerequisite) {
+                    adopted = Some(take_placement_for_bind(&mut evaluation, pending.take().unwrap()));
+                }
+            });
+            adopted.unwrap_or_else(|| take_placement_for_bind(&mut Evaluation::<SealOff>::off(), pending.take().unwrap()))
+        } else {
+            take_placement_for_bind(&mut Evaluation::<SealOff>::off(), placed)
+        }?;
         let bound = w::with_image_evaluation(diag, w::BIND_IMAGE_ROW, "image created and placed",
             |evaluation| take_image_binding(evaluation, c, image, placed),
             || take_image_binding(&mut Evaluation::<SealOff>::off(), c, image, placed));

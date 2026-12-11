@@ -52,6 +52,13 @@ pub(crate) const BLOCK_RETRY_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowK
     check: "image.placement.try_minimum_block", prerequisite: "block allocation fails and image is smaller", ..DEDICATED_ALLOC_ROW
 };
 
+#[cfg(test)]
+const STAGING_FIXTURE_ROWS: &[rdna::seal::RowKey<'static>] = &[
+    HOST_STAGING_ROW, MSAA_HOST_STAGING_ROW, DEVICE_STAGE_ROW,
+    DEPTH_DETILE_ROW, DEPTH_COMPUTE_ROW, DEPTH_EMPTY_ROW,
+    CREATE_IMAGE_ROW, BIND_IMAGE_ROW, DEDICATED_ALLOC_ROW, BLOCK_ALLOC_ROW, BLOCK_RETRY_ROW,
+];
+
 #[inline(always)]
 pub(crate) fn with_image_evaluation<D: crate::gpu::native_frame::images::ImageDiagnostics, T>(
     diagnostics: &D,
@@ -74,6 +81,7 @@ pub(crate) fn with_image_evaluation<D: crate::gpu::native_frame::images::ImageDi
 #[derive(Default)]
 struct Catalogue {
     parts: BTreeMap<&'static str, BTreeSet<u8>>,
+    rows: BTreeMap<(&'static str, u8), rdna::seal::RowKey<'static>>,
     open: usize,
 }
 
@@ -83,14 +91,24 @@ fn catalogue() -> &'static Catalogue {
         let mut catalogue = Catalogue::default();
         for line in CATALOGUE.lines().skip(1) {
             let mut fields = line.split('\t');
-            fields.next().expect("wifimg catalogue owner");
+            let owner = fields.next().expect("wifimg catalogue owner");
             let id = fields.next().expect("wifimg catalogue check");
             let parts = fields.next().expect("wifimg catalogue parts");
+            let prerequisite = fields.next().expect("wifimg catalogue prerequisite");
             if id.starts_with("open:") {
                 catalogue.open += 1;
             } else if id.starts_with("image.") {
                 let known = catalogue.parts.entry(id).or_default();
                 known.extend(parts.split('|').map(|p| p.parse::<u8>().expect("wifimg catalogue part")));
+                if owner.starts_with("images/create.rs::") || owner.starts_with("images/memplace.rs::")
+                    || owner.starts_with("images/refill.rs::")
+                {
+                    for part in parts.split('|') {
+                        catalogue.rows.insert((id, part.parse().expect("image shadow part")), rdna::seal::RowKey {
+                            family: "wifimg", owner, check: id, part: parts, prerequisite,
+                        });
+                    }
+                }
             }
         }
         catalogue
@@ -218,9 +236,12 @@ pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
     sealed: rdna::seal::WitnessBatch,
+    shadows: rdna::seal::Shadows,
     seal_capture: Option<u64>,
     #[cfg(test)]
     staging_fixture: bool,
+    #[cfg(test)]
+    fiximga_fixture: Option<rdna::seal::Input>,
     offers: wifimg_create::ImageOffers,
     pub(in crate::gpu::native_frame) sparse_host_offer: crate::gpu::native_frame::images::sparse::make::ProbeMemo,
     pub(in crate::gpu::native_frame) replay_planes: crate::gpu::native_frame::images::sparse::feed::ReplayPlanes,
@@ -237,7 +258,14 @@ impl Visits {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_IMAGE_CAPTURE: AtomicU64 = AtomicU64::new(1);
         #[cfg(test)]
-        if self.staging_fixture {
+        if let Some(input) = &self.fiximga_fixture {
+            return (input.row == row).then(|| {
+                let input = input.clone();
+                Evaluation::begin(&mut self.sealed, || input)
+            });
+        }
+        #[cfg(test)]
+        if self.staging_fixture && STAGING_FIXTURE_ROWS.contains(&row) {
             return Some(Evaluation::begin(&mut self.sealed, || Input {
                 row, scenario: "image_fixture", class: "native_input",
                 occurrence: Occurrence { command: 0, version: 0, generation: 0 }, run: Run::Fixture,
@@ -260,6 +288,11 @@ impl Visits {
     pub(crate) fn staging_fixture(&mut self) { self.staging_fixture = true; }
 
     #[cfg(test)]
+    pub(crate) fn fiximga_fixture(&mut self, input: rdna::seal::Input) {
+        self.fiximga_fixture = Some(input);
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_sealed(&mut self) -> rdna::seal::WitnessBatch { std::mem::take(&mut self.sealed) }
 
     pub(crate) fn check(&mut self, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
@@ -272,8 +305,42 @@ impl Visits {
     pub(crate) fn native_check(&mut self, rule: Rule, part: u8, predicate: fence::Predicate,
         value: Option<u64>, reason: Option<&'static str>,
     ) {
-        let origin = self.owner.map_or(Origin::Frame, Origin::Command);
-        self.items.push(predicate.visit(origin, rule, part, value, reason));
+        let shadow = match predicate {
+            fence::Predicate::ArenaCoverage { newer } => fence::tainted(newer, "arena_write_coverage_at_image_layer_stamp"),
+            fence::Predicate::ArenaRoute { device } => fence::tainted(device, "arena_source_equals_command_time_writer"),
+            fence::Predicate::SyncRefusal { refusal, proof } => fence::tainted(refusal.is_none(), proof),
+            fence::Predicate::SyncOwed { owed, proof } => fence::tainted(owed, proof),
+            _ => {
+                let origin = self.owner.map_or(Origin::Frame, Origin::Command);
+                self.items.push(predicate.visit(origin, rule, part, value, reason));
+                return;
+            }
+        };
+        self.image_shadow(rule, part, shadow, value, reason);
+    }
+
+    pub(super) fn image_shadow(&mut self, rule: Rule, part: u8, outcome: Outcome,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        use rdna::seal::{Estimate, Outcome as SealedOutcome, PartitionVisit, SurveyVisit};
+        let _ = (value, reason);
+        if let Some(&row) = catalogue().rows.get(&(rule.id, part)) {
+            match outcome {
+                Outcome::ImageValues { actual, .. } => self.shadows.partition(PartitionVisit {
+                    row, kind: "image input domain",
+                    class: match actual { Some(true) => "passing class", Some(false) => "failing class", None => "unobserved class" },
+                }),
+                Outcome::Assumed { proof, pass } | Outcome::ImageTainted { source: proof, pass }
+                | Outcome::ImageFenceTainted { specimen: proof, pass } => self.shadows.estimate(Estimate {
+                    row, premises: proof, outcome: if pass { SealedOutcome::Pass } else { SealedOutcome::Fail },
+                }),
+                _ => self.shadows.survey(SurveyVisit { row, operand: rule.source }),
+            }
+        }
+        // Historical fixture assertions can inspect what the diagnostic said.
+        // This view carries no predicate authority and is never replay evidence.
+        #[cfg(test)]
+        self.check(rule, part, outcome, value, reason);
     }
 
     pub(crate) fn native_ring(&mut self, queue: u32, seq: u32, rule: Rule, predicate: fence::Predicate,
@@ -294,6 +361,9 @@ impl Visits {
         scope.image_visits.append(&mut self.items);
         if self.sealed.events().next().is_some() {
             scope.image_sealed.push(std::mem::take(&mut self.sealed));
+        }
+        if !(self.shadows.surveys().is_empty() && self.shadows.estimates().is_empty() && self.shadows.partitions().is_empty()) {
+            scope.image_shadows.push(std::mem::take(&mut self.shadows));
         }
         self.owner = None;
     }
@@ -395,6 +465,19 @@ impl Scope {
             let _ = writeln!(text, "image_seal check={} branch={} command={:#x} version={} generation={} outcome={:?} kind={:?}",
                 input.row.check, witness.branch(), occurrence.command, occurrence.version, occurrence.generation,
                 witness.outcome(), input.provenance.kind());
+        }
+        for shadows in &self.image_shadows {
+            for survey in shadows.surveys() {
+                let _ = writeln!(text, "image_survey check={} part={} operand={:?}", survey.row.check, survey.row.part, survey.operand);
+            }
+            for estimate in shadows.estimates() {
+                let _ = writeln!(text, "image_estimate check={} part={} outcome={:?} premises={:?}",
+                    estimate.row.check, estimate.row.part, estimate.outcome, estimate.premises);
+            }
+            for partition in shadows.partitions() {
+                let _ = writeln!(text, "image_partition check={} part={} kind={:?} class={:?}",
+                    partition.row.check, partition.row.part, partition.kind, partition.class);
+            }
         }
         let defined = catalogue.parts.values().map(BTreeSet::len).sum::<usize>();
         let _ = writeln!(text, "wifimg_catalogue defined_parts={defined} visited_parts={} uninstantiated_parts={} open_definitions={} unknown_parts={}",

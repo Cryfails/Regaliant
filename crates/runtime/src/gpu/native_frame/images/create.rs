@@ -158,18 +158,66 @@ fn format_extent_fits(req: &Request, info: vk::ImageFormatProperties) -> bool {
         && req.layers <= info.max_array_layers && req.levels <= info.max_mip_levels
 }
 
+const CUBE_EXTENT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::observe_create_request", check: "image.create.cube_extent_selector",
+    part: "0", prerequisite: "effective image type, flags, usage and reported extent limits", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_image_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
+    // VkImageFormatProperties: maxExtent gives the maximum image dimensions.
+    match (general, offer) {
+        (Some(false), _) => rdna::decide!(P, evaluation, "image.seal.create.image.extent.device_limit", ExtentCheck::OverLimit),
+        (_, Some(None)) if !cube => rdna::decide!(P, evaluation, "image.seal.create.image.extent.format_unsupported", ExtentCheck::FormatUnsupported),
+        (_, Some(Some(info))) if !format_extent_fits(req, info) => {
+            rdna::decide!(P, evaluation, "image.seal.create.image.extent.format_limit", ExtentCheck::OverLimit)
+        }
+        (Some(true), Some(Some(_))) => rdna::decide!(P, evaluation, "image.seal.create.image.extent.fits", ExtentCheck::Fits),
+        _ => ExtentCheck::Missing,
+    }
+}
+
+#[inline(always)]
+fn take_image_extent<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
+    let result = decide_image_extent(evaluation, req, cube, general, offer);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.image.extent.consume", result)
+}
+
+const CUBE_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::observe_create_request", check: "image.create.cube_offer_cache",
+    part: "0", prerequisite: "cached query matched by format and usage", ..w::HOST_STAGING_ROW
+};
+
+const MSAA_CACHE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.create.msaa_offer_cache", prerequisite: "cached query matched by format, usage and flags",
+    ..CUBE_CACHE_ROW
+};
+
+#[inline(always)]
+fn decide_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
+    match limits {
+        Some(limits) if limits.fits(req.width, req.height, req.layers, req.levels) => {
+            rdna::decide!(P, evaluation, "image.seal.create.cube.offer.offered", Some(limits))
+        }
+        _ => rdna::decide!(P, evaluation, "image.seal.create.cube.offer.unavailable", None),
+    }
+}
+
+#[inline(always)]
+fn take_cube_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, req: &Request, limits: Option<createinfo::CubeLimits>) -> Option<createinfo::CubeLimits> {
+    let result = decide_cube_offer(evaluation, req, limits);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.cube.offer.consume", result)
+}
+
 fn observe_extent_offer(v: &mut w::Visits, req: &Request, cube: bool, general: Option<bool>,
     offer: Option<Option<vk::ImageFormatProperties>>,
 ) -> ExtentCheck {
     // vkGetPhysicalDeviceImageFormatProperties (also the *2 form): when the
     // combination "is not supported for images", it returns VK_ERROR_FORMAT_NOT_SUPPORTED.
     // Other failures do not establish a format offer.
-    let extent = match (general, offer) {
-        (Some(false), _) => ExtentCheck::OverLimit,
-        (_, Some(None)) if !cube => ExtentCheck::FormatUnsupported,
-        (_, Some(Some(info))) if !format_extent_fits(req, info) => ExtentCheck::OverLimit,
-        (Some(true), Some(Some(_))) => ExtentCheck::Fits,
-        _ => ExtentCheck::Missing,
+    let extent = match v.image_evaluation(CUBE_EXTENT_ROW, CUBE_EXTENT_ROW.prerequisite) {
+        Some(mut evaluation) => take_image_extent(&mut evaluation, req, cube, general, offer),
+        None => take_image_extent(&mut Evaluation::<SealOff>::off(), req, cube, general, offer),
     };
     let operand = Some(u64::from(cube));
     let (fits, reason) = match extent {
@@ -210,6 +258,372 @@ fn record_stage(v: &mut w::Visits, rule: w::Rule, bytes: usize, result: Option<b
         Some(false) => Some(name::IMAGE_UPLOAD),
         None => Some("unattempted_host_buffer_result"),
     });
+}
+
+const FORMAT_LIST_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::make_image_with", check: "image.create.mutable_format_list",
+    part: "0", prerequisite: "sRGB twin offered", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_format_list<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, twin: Option<vk::Format>) -> Option<vk::Format> {
+    match twin {
+        Some(twin) => rdna::decide!(P, evaluation, "image.seal.create.format.list.mutable", Some(twin)),
+        None => rdna::decide!(P, evaluation, "image.seal.create.format.list.plain", None),
+    }
+}
+
+#[inline(always)]
+fn take_format_list<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, twin: Option<vk::Format>) -> Option<vk::Format> {
+    let result = decide_format_list(evaluation, twin);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.format.list.consume", result)
+}
+
+const SHARING_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::make_image_with", check: "image.create.sharing_families",
+    part: "0", prerequisite: "sharing families supplied", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_sharing<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, families: Option<&'a [u32]>) -> Option<&'a [u32]> {
+    match families {
+        Some(families) => rdna::decide!(P, evaluation, "image.seal.create.sharing.concurrent", Some(families)),
+        None => rdna::decide!(P, evaluation, "image.seal.create.sharing.exclusive", None),
+    }
+}
+
+#[inline(always)]
+fn take_sharing<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, families: Option<&'a [u32]>) -> Option<&'a [u32]> {
+    let result = decide_sharing(evaluation, families);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.sharing.consume", result)
+}
+
+const FILL_START_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.route",
+    part: "0", prerequisite: "start bytes proof", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_start_bytes<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, hole: Option<&'static str>) -> Option<&'static str> {
+    match hole {
+        None => rdna::decide!(P, evaluation, "image.seal.create.start.bytes.known", None),
+        Some(why) => rdna::decide!(P, evaluation, "image.seal.create.start.bytes.hole", Some(why)),
+    }
+}
+
+#[inline(always)]
+fn take_start_bytes<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, hole: Option<&'static str>) -> Option<&'static str> {
+    let result = decide_start_bytes(evaluation, hole);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.start.bytes.consume", result)
+}
+
+const MSAA_START_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.create.msaa_start_hole",
+    part: "0", prerequisite: "MSAA plan saved/current bytes", ..w::HOST_STAGING_ROW
+};
+
+const FILL_LAYOUT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.route",
+    part: "1", prerequisite: "guest layout", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_source_layout<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: &'a Result<NativeLayout, Refusal>) -> Result<&'a NativeLayout, &'a Refusal> {
+    match layout {
+        Ok(layout) => rdna::decide!(P, evaluation, "image.seal.create.source.layout.laid_out", Ok(layout)),
+        Err(why) => rdna::decide!(P, evaluation, "image.seal.create.source.layout.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_source_layout<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: &'a Result<NativeLayout, Refusal>) -> Result<&'a NativeLayout, &'a Refusal> {
+    let result = decide_source_layout(evaluation, layout);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.source.layout.consume", result)
+}
+
+const MSAA_LAYOUT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.fill.msaa",
+    part: "1", prerequisite: "MSAA plan layout", ..w::HOST_STAGING_ROW
+};
+
+const STENCIL_SOURCE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.stencil_source",
+    part: "0", prerequisite: "saved stencil plane requested", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_stencil_source<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, stencil: Option<depth_layout::SavedPlane<'a>>) -> Option<depth_layout::SavedPlane<'a>> {
+    match stencil {
+        Some(plane) => rdna::decide!(P, evaluation, "image.seal.create.stencil.source.present", Some(plane)),
+        None => rdna::decide!(P, evaluation, "image.seal.create.stencil.source.missing", None),
+    }
+}
+
+#[inline(always)]
+fn take_stencil_source<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, stencil: Option<depth_layout::SavedPlane<'a>>) -> Option<depth_layout::SavedPlane<'a>> {
+    let result = decide_stencil_source(evaluation, stencil);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.stencil.source.consume", result)
+}
+
+const FILL_RECORD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.record",
+    part: "0", prerequisite: "native image-use applied", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_recording<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &dyn Recorder, cmd: vk::CommandBuffer) -> Option<&'static str> {
+    match rec.failed() {
+        Some(why) => Some(why),
+        None if cmd == vk::CommandBuffer::null() => Some(name::IMAGE_UPLOAD),
+        None => rdna::decide!(P, evaluation, "image.seal.create.recording.ready", None),
+    }
+}
+
+#[inline(always)]
+fn take_recording<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &dyn Recorder, cmd: vk::CommandBuffer) -> Option<&'static str> {
+    let result = decide_recording(evaluation, rec, cmd);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.recording.consume", result)
+}
+
+const FILL_QUEUE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.copy_queue",
+    part: "0", prerequisite: "depth image and sparse/dense PRT path", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_copy_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result: Result<(), &'static str>) -> Result<(), &'static str> {
+    match result {
+        Ok(()) => rdna::decide!(P, evaluation, "image.seal.create.copy.queue.allowed", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.seal.create.copy.queue.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_copy_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result: Result<(), &'static str>) -> Result<(), &'static str> {
+    let result = decide_copy_queue(evaluation, result);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.copy.queue.consume", result)
+}
+
+const D32_RANGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.d32_device_range",
+    part: "0", prerequisite: "device-written D32 fallback", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_device_depth_range<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, unrestricted: bool) -> bool {
+    if unrestricted {
+        rdna::decide!(P, evaluation, "image.seal.create.device.depth.range.unrestricted", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.create.device.depth.range.uninspected", false)
+    }
+}
+
+#[inline(always)]
+fn take_device_depth_range<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, unrestricted: bool) -> bool {
+    let result = decide_device_depth_range(evaluation, unrestricted);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.device.depth.range.consume", result)
+}
+
+const OUTSIDE_MIP_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.outside_mips",
+    part: "0", prerequisite: "view narrower than layout and not fully covered", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_outside_mip<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, mip: u32, view: (u32, u32), uploaded: Option<(u32, u32)>) -> bool {
+    if mip_outside(mip, view, uploaded) {
+        rdna::decide!(P, evaluation, "image.seal.create.outside.mip.outside", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.create.outside.mip.covered", false)
+    }
+}
+
+#[inline(always)]
+fn take_outside_mip<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, mip: u32, view: (u32, u32), uploaded: Option<(u32, u32)>) -> bool {
+    let result = decide_outside_mip(evaluation, mip, view, uploaded);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.outside.mip.consume", result)
+}
+
+const COMPLETE_COLOR_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.partial_value_exclusions",
+    part: "0", prerequisite: "PS5 layer/residency and Vulkan copied regions", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_color_cell<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, plan: &Plan, mask: Option<&sparse::units::LevelMask>, region: &Region) -> bool {
+    if region.width == (plan.width >> region.mip).max(1) && region.height == (plan.height >> region.mip).max(1)
+        && region.depth == (plan.depth >> region.mip).max(1)
+        && mask.is_none_or(|mask| mask.resident(region.layer, region.mip)) {
+        rdna::decide!(P, evaluation, "image.seal.create.color.cell.complete", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.create.color.cell.incomplete", false)
+    }
+}
+
+#[inline(always)]
+fn take_color_cell<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, plan: &Plan, mask: Option<&sparse::units::LevelMask>, region: &Region) -> bool {
+    let result = decide_color_cell(evaluation, plan, mask, region);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.color.cell.consume", result)
+}
+
+const START_PATTERN_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.start_pattern",
+    part: "0", prerequisite: "unproved cells after uploads", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_start_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, format: vk::Format, whole: bool, outside: bool, stencil_open: bool) -> Option<HolePattern> {
+    match start_pattern(format, whole, outside, stencil_open) {
+        Some(pattern) => rdna::decide!(P, evaluation, "image.seal.create.start.pattern.pattern", Some(pattern)),
+        None => rdna::decide!(P, evaluation, "image.seal.create.start.pattern.none", None),
+    }
+}
+
+#[inline(always)]
+fn take_start_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, format: vk::Format, whole: bool, outside: bool, stencil_open: bool) -> Option<HolePattern> {
+    let result = decide_start_pattern(evaluation, format, whole, outside, stencil_open);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.start.pattern.consume", result)
+}
+
+const CLEAR_QUEUE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.clear_queue",
+    part: "0", prerequisite: "depth hole-pattern clear", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_clear_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, graphics: bool) -> bool {
+    if graphics {
+        rdna::decide!(P, evaluation, "image.seal.create.clear.queue.offered", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.create.clear.queue.unsupported", false)
+    }
+}
+
+#[inline(always)]
+fn take_clear_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, graphics: bool) -> bool {
+    let result = decide_clear_queue(evaluation, graphics);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.clear.queue.consume", result)
+}
+
+const COLOR_PATTERN_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.color_pattern_value",
+    part: "0", prerequisite: "float or integer hole pattern", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_clear_color<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, pattern: HolePattern) -> Option<vk::ClearColorValue> {
+    match pattern {
+        HolePattern::ColorInt => rdna::decide!(P, evaluation, "image.seal.create.clear.color.uint", pattern.color_value()),
+        HolePattern::ColorFloat => rdna::decide!(P, evaluation, "image.seal.create.clear.color.float", pattern.color_value()),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn take_clear_color<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, pattern: HolePattern) -> Option<vk::ClearColorValue> {
+    let result = decide_clear_color(evaluation, pattern);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.clear.color.consume", result)
+}
+
+const COMPRESSED_PATTERN_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.create.compressed_pattern",
+    part: "0", prerequisite: "block-compressed fill", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_compressed_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, format: vk::Format) -> Result<u32, &'static str> {
+    match format_table::color(format).filter(|f| f.compressed()) {
+        Some(format) => rdna::decide!(P, evaluation, "image.seal.create.compressed.pattern.compressed", Ok(format.block.bytes)),
+        None => Err(name::IMAGE_GUEST_FORMAT),
+    }
+}
+
+#[inline(always)]
+fn take_compressed_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, format: vk::Format) -> Result<u32, &'static str> {
+    let result = decide_compressed_pattern(evaluation, format);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.compressed.pattern.consume", result)
+}
+
+const MSAA_OFFER_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.fill.msaa",
+    part: "0", prerequisite: "MSAA contents offer", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_contents_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result: Result<(), &'static str>) -> Result<(), &'static str> {
+    match result {
+        Ok(()) => rdna::decide!(P, evaluation, "image.seal.create.contents.offer.offered", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.seal.create.contents.offer.refused", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_contents_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result: Result<(), &'static str>) -> Result<(), &'static str> {
+    let result = decide_contents_offer(evaluation, result);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.contents.offer.consume", result)
+}
+
+const MSAA_UTILITY_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.fill.msaa",
+    part: "2", prerequisite: "contents offer and fragment layout", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_msaa_utility<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: &'a NativeLayout,
+    available: impl FnOnce() -> bool,
+) -> Result<&'a detile::MsaaLayout, &'static str> {
+    match layout.msaa.as_deref() {
+        Some(ms) if available() => rdna::decide!(P, evaluation, "image.seal.create.msaa.utility.offered", Ok(ms)),
+        Some(_) => rdna::decide!(P, evaluation, "image.seal.create.msaa.utility.unavailable", Err(name::IMAGE_MSAA_STORAGE)),
+        None => rdna::decide!(P, evaluation, "image.seal.create.msaa.utility.missing_layout", Err(name::IMAGE_MSAA_STORAGE)),
+    }
+}
+
+#[inline(always)]
+fn take_msaa_utility<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, layout: &'a NativeLayout,
+    available: impl FnOnce() -> bool,
+) -> Result<&'a detile::MsaaLayout, &'static str> {
+    let result = decide_msaa_utility(evaluation, layout, available);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.msaa.utility.consume", result)
+}
+
+const MSAA_PATTERN_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.create.msaa_pattern",
+    part: "0", prerequisite: "partial and uncompressed image", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_msaa_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, whole: bool, format: vk::Format) -> bool {
+    if !whole && !is_compressed(format) {
+        rdna::decide!(P, evaluation, "image.seal.create.msaa.pattern.needed", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.seal.create.msaa.pattern.unneeded", false)
+    }
+}
+
+#[inline(always)]
+fn take_msaa_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, whole: bool, format: vk::Format) -> bool {
+    let result = decide_msaa_pattern(evaluation, whole, format);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.msaa.pattern.consume", result)
+}
+
+const FORMAT_USAGE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::observe_create_request", check: "image.create.format_offer",
+    part: "0", prerequisite: "matching optimal-tiling features queried or cached in run-all", ..w::HOST_STAGING_ROW
+};
+
+#[inline(always)]
+fn decide_format_usage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags) -> Option<&'static str> {
+    match crate::gpu::offer::Offer::image_usage_refusal(usage, features) {
+        None => rdna::decide!(P, evaluation, "image.seal.create.format.usage.offered", None),
+        Some(why) => rdna::decide!(P, evaluation, "image.seal.create.format.usage.refused", Some(why)),
+    }
+}
+
+#[inline(always)]
+fn take_format_usage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags) -> Option<&'static str> {
+    let result = decide_format_usage(evaluation, usage, features);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.format.usage.consume", result)
 }
 
 type HostStage = (vk::Buffer, vk::DeviceMemory, *mut u8);
@@ -272,7 +686,9 @@ fn take_created_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
 fn color_pattern<D: ImageDiagnostics>(diag: &D, pattern: HolePattern, base: u64) -> Option<vk::ClearColorValue> {
     // VkClearColorValue chooses float32/uint32 here according to the format's numeric representation.
     // The native pattern has two forms, with the same four components in each.
-    let value = pattern.color_value();
+    let value = w::with_image_evaluation(diag, COLOR_PATTERN_ROW, COLOR_PATTERN_ROW.prerequisite,
+            |evaluation| take_clear_color(evaluation, pattern),
+            || take_clear_color(&mut Evaluation::<SealOff>::off(), pattern));
     diag.what_if(|v| wi::partition(v, CreateProof(()), wi::COLOR_PATTERN_VALUE, 0, "native_uncompressed_color_clear",
         "unsigned_integer_format", "float_or_normalized_format",
         matches!(pattern, HolePattern::ColorInt), Some(base)));
@@ -281,7 +697,9 @@ fn color_pattern<D: ImageDiagnostics>(diag: &D, pattern: HolePattern, base: u64)
 
 fn compressed_pattern<D: ImageDiagnostics>(diag: &D, format: vk::Format) -> Result<u32, &'static str> {
     // Vulkan Formats: compressed texel blocks have an implementation-independent format-defined byte size.
-    let block = format_table::color(format).filter(|f| f.compressed()).map(|f| f.block.bytes).ok_or(name::IMAGE_GUEST_FORMAT);
+    let block = w::with_image_evaluation(diag, COMPRESSED_PATTERN_ROW, COMPRESSED_PATTERN_ROW.prerequisite,
+            |evaluation| take_compressed_pattern(evaluation, format),
+            || take_compressed_pattern(&mut Evaluation::<SealOff>::off(), format));
     diag.what_if(|v| wi::partition(v, CreateProof(()), wi::COMPRESSED_PATTERN, 0, "native_color_format_table",
         "supported_block_compressed_format", "other_or_unsupported_format",
         block.is_ok(), block.as_ref().ok().map(|&bytes| u64::from(bytes))));
@@ -289,9 +707,9 @@ fn compressed_pattern<D: ImageDiagnostics>(diag: &D, format: vk::Format) -> Resu
 }
 
 fn complete_color_region<D: ImageDiagnostics>(diag: &D, p: &Plan, mask: Option<&sparse::units::LevelMask>, r: &Region) -> bool {
-    let complete = r.width == (p.width >> r.mip).max(1) && r.height == (p.height >> r.mip).max(1)
-        && r.depth == (p.depth >> r.mip).max(1)
-        && mask.is_none_or(|m| m.resident(r.layer, r.mip));
+    let complete = w::with_image_evaluation(diag, COMPLETE_COLOR_ROW, COMPLETE_COLOR_ROW.prerequisite,
+            |evaluation| take_color_cell(evaluation, p, mask, r),
+            || take_color_cell(&mut Evaluation::<SealOff>::off(), p, mask, r));
     diag.what_if(|v| wi::partition(v, CreateProof(()), wi::PARTIAL_VALUE_EXCLUSIONS, 0, "copied_cell",
         "whole_mip_extent&&resident", "partial_extent||nonresident", complete,
         Some((u64::from(r.layer) << 32) | u64::from(r.mip))));
@@ -304,7 +722,9 @@ fn mip_outside(mip: u32, view: (u32, u32), uploaded: Option<(u32, u32)>) -> bool
 
 fn outside_mip<D: ImageDiagnostics>(diag: &D, mip: u32, view: (u32, u32), uploaded: Option<(u32, u32)>) -> bool {
     // AMD RDNA2 ISA table 45, BASE_LEVEL and LAST_LEVEL. Both ends are inclusive.
-    let outside = mip_outside(mip, view, uploaded);
+    let outside = w::with_image_evaluation(diag, OUTSIDE_MIP_ROW, OUTSIDE_MIP_ROW.prerequisite,
+            |evaluation| take_outside_mip(evaluation, mip, view, uploaded),
+            || take_outside_mip(&mut Evaluation::<SealOff>::off(), mip, view, uploaded));
     diag.what_if(|v| wi::partition(v, CreateProof(()), wi::OUTSIDE_MIPS, 0, "layout_mip,BASE_LEVEL,LAST_LEVEL,uploaded_interval",
         "mip_outside_view&&mip_outside_upload", "mip_in_view||mip_in_upload", outside, Some(u64::from(mip))));
     outside
@@ -313,9 +733,16 @@ fn outside_mip<D: ImageDiagnostics>(diag: &D, mip: u32, view: (u32, u32), upload
 fn select_start_pattern<D: ImageDiagnostics>(diag: &D, format: vk::Format, whole: bool, outside: bool,
     outside_if_proven: impl FnOnce() -> bool, stencil_open: bool, graphics: impl FnOnce() -> bool, base: u64,
 ) -> (Option<HolePattern>, bool) {
-    let pattern = start_pattern(format, whole, outside, stencil_open);
+    let pattern = w::with_image_evaluation(diag, START_PATTERN_ROW, START_PATTERN_ROW.prerequisite,
+            |evaluation| take_start_pattern(evaluation, format, whole, outside, stencil_open),
+            || take_start_pattern(&mut Evaluation::<SealOff>::off(), format, whole, outside, stencil_open));
     let depth_clear = matches!(pattern, Some(HolePattern::Depth { .. }));
-    let queue_ok = !depth_clear || graphics();
+    let queue_ok = !depth_clear || {
+        let offered = graphics();
+        w::with_image_evaluation(diag, CLEAR_QUEUE_ROW, CLEAR_QUEUE_ROW.prerequisite,
+            |evaluation| take_clear_queue(evaluation, offered),
+            || take_clear_queue(&mut Evaluation::<SealOff>::off(), offered))
+    };
     diag.what_if(|v| {
         // Vary only source proof. Independent view and stencil inputs stay fixed.
         let shadow = start_pattern(format, true, outside_if_proven(), stencil_open);
@@ -333,9 +760,12 @@ fn select_start_pattern<D: ImageDiagnostics>(diag: &D, format: vk::Format, whole
 fn msaa_source_layout<'a, D: ImageDiagnostics>(diag: &D, p: &'a Plan, layout: &'a NativeLayout,
     contents: Result<(), &'static str>,
 ) -> Result<&'a detile::MsaaLayout, &'static str> {
-    let source = contents.and_then(|()| {
-        layout.msaa.as_deref().filter(|_| msaaimg::available()).ok_or(name::IMAGE_MSAA_STORAGE)
-    });
+    let contents = w::with_image_evaluation(diag, MSAA_OFFER_ROW, MSAA_OFFER_ROW.prerequisite,
+            |evaluation| take_contents_offer(evaluation, contents),
+            || take_contents_offer(&mut Evaluation::<SealOff>::off(), contents));
+    let source = contents.and_then(|()| w::with_image_evaluation(diag, MSAA_UTILITY_ROW, MSAA_UTILITY_ROW.prerequisite,
+            |evaluation| take_msaa_utility(evaluation, layout, msaaimg::available),
+            || take_msaa_utility(&mut Evaluation::<SealOff>::off(), layout, msaaimg::available)));
     diag.what_if(|v| wi::assumed(v, CreateProof(()), wi::MSAA_START_HOLE, 0, "msaa_source_bytes_proven",
         source.is_ok(), Some(p.base), source.as_ref().err().copied()));
     source
@@ -349,7 +779,9 @@ fn msaa_source_voided<D: ImageDiagnostics>(images: &NativeImages<D>, arena: &dyn
 }
 
 fn msaa_pattern<D: ImageDiagnostics>(diag: &D, whole: bool, format: vk::Format, base: u64) -> bool {
-    let needed = !whole && !is_compressed(format);
+    let needed = w::with_image_evaluation(diag, MSAA_PATTERN_ROW, MSAA_PATTERN_ROW.prerequisite,
+            |evaluation| take_msaa_pattern(evaluation, whole, format),
+            || take_msaa_pattern(&mut Evaluation::<SealOff>::off(), whole, format));
     diag.what_if(|v| wi::partition(v, CreateProof(()), wi::MSAA_PATTERN, 0, "coverage,format_class",
         "missing_cells&&uncompressed", "all_cells_covered||compressed", needed, Some(base)));
     needed
@@ -379,11 +811,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn make_image_with(&mut self, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>, sharing: &Option<Vec<u32>>,
         mut failure: impl FnMut(&mut D, CreateStage, vk::Image)) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
         let c = ctx();
+        let srgb_pair = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_LIST_ROW, FORMAT_LIST_ROW.prerequisite,
+            |evaluation| take_format_list(evaluation, srgb_pair),
+            || take_format_list(&mut Evaluation::<SealOff>::off(), srgb_pair));
         let view_formats = [spec.format, srgb_pair.unwrap_or(spec.format)];
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let ci = spec.info();
         let ci = if srgb_pair.is_some() { ci.flags(spec.flags | vk::ImageCreateFlags::MUTABLE_FORMAT) } else { ci };
-        let ci = match sharing {
+        let ci = match w::with_image_evaluation(&self.contents.ledger.diagnostics, SHARING_ROW, SHARING_ROW.prerequisite,
+            |evaluation| take_sharing(evaluation, sharing.as_deref()),
+            || take_sharing(&mut Evaluation::<SealOff>::off(), sharing.as_deref())) {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
@@ -529,7 +966,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
-            let refusal = crate::gpu::offer::Offer::image_usage_refusal(spec.usage, features);
+            let refusal = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_USAGE_ROW, FORMAT_USAGE_ROW.prerequisite,
+            |evaluation| take_format_usage(evaluation, spec.usage, features),
+            || take_format_usage(&mut Evaluation::<SealOff>::off(), spec.usage, features));
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::CREATE_USAGE, 0, Outcome::Exact(refusal.is_none()), Some(u64::from(spec.usage.as_raw())), refusal));
             if let Some(refusal) = refusal {
                 crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
@@ -852,10 +1291,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, dense_prt: bool, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps, uploaded_cells: &mut Vec<(u32, u32)>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         // A refused map refill can retire the image. A bind that makes it again must
         // prove the same queue capability for its new PRT upload.
-        let prt_queue = if depth && (mask.is_some() || dense_prt) {
+        let check_prt_queue = depth && (mask.is_some() || dense_prt);
+        let prt_queue = if check_prt_queue {
             sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_queue())
         } else {
             Ok(())
+        };
+        let require_prt_queue = |diagnostics: &D| {
+            if D::WHAT_IF && check_prt_queue {
+                w::with_image_evaluation(diagnostics, FILL_QUEUE_ROW, FILL_QUEUE_ROW.prerequisite,
+                    |evaluation| take_copy_queue(evaluation, prt_queue),
+                    || prt_queue)
+            } else {
+                prt_queue
+            }
         };
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
@@ -865,7 +1314,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut device_value: Vec<(u32, u32)> = Vec::new();
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
-        match (&start_hole, &p.layout) {
+        let start_hole = w::with_image_evaluation(&self.contents.ledger.diagnostics, FILL_START_ROW, FILL_START_ROW.prerequisite,
+            |evaluation| take_start_bytes(evaluation, start_hole),
+            || take_start_bytes(&mut Evaluation::<SealOff>::off(), start_hole));
+        let layout = if D::WHAT_IF && start_hole.is_none() {
+            w::with_image_evaluation(&self.contents.ledger.diagnostics, FILL_LAYOUT_ROW, FILL_LAYOUT_ROW.prerequisite,
+            |evaluation| take_source_layout(evaluation, &p.layout),
+            || take_source_layout(&mut Evaluation::<SealOff>::off(), &p.layout))
+        } else {
+            p.layout.as_ref()
+        };
+        match (&start_hole, layout) {
             (Some(n), _) => {
                 self.contents.ledger.diagnostics.what_if(|v| {
                     v.check(w::FILL_ROUTE, 0, Outcome::Exact(false), Some(p.base), Some(*n));
@@ -939,7 +1398,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
                 let device_written = take_pending_write_name(&mut names);
                 if device_written {
-                    let range_ok = !depth || depth_aspect_texel(p.format) != Some(4) || caps.depth_range_unrestricted;
+                    let range_ok = !depth || depth_aspect_texel(p.format) != Some(4) ||
+                        w::with_image_evaluation(&self.contents.ledger.diagnostics, D32_RANGE_ROW, D32_RANGE_ROW.prerequisite,
+            |evaluation| take_device_depth_range(evaluation, caps.depth_range_unrestricted),
+            || take_device_depth_range(&mut Evaluation::<SealOff>::off(), caps.depth_range_unrestricted));
                     self.contents.ledger.diagnostics.what_if(|v| {
                         if depth && depth_aspect_texel(p.format) == Some(4) {
                             d32_stand_in(v, caps.depth_range_unrestricted, p.base, None);
@@ -970,7 +1432,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if !range_ok {
                         return Err(IMAGE_REFILL_DEPTH_RANGE);
                     }
-                    prt_queue?;
+                    require_prt_queue(&self.contents.ledger.diagnostics)?;
                     let linear = select_linear_device_copies(&self.contents.ledger.diagnostics, io.arena, p, layout, &done);
                     match linear {
                         Some(copies) => {
@@ -1013,6 +1475,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The stencil plane the old core's image held (`saved_stencil`): its bytes are the plane's contents, uploaded into the
         // stencil aspect after the depth plane (a stencil hole only when the save has no such texels).
         let mut stencil_regions: Vec<Region> = Vec::new();
+        let stencil = if D::WHAT_IF && (p.stencil_hole || stencil.is_some()) {
+            w::with_image_evaluation(&self.contents.ledger.diagnostics, STENCIL_SOURCE_ROW, STENCIL_SOURCE_ROW.prerequisite,
+            |evaluation| take_stencil_source(evaluation, stencil),
+            || take_stencil_source(&mut Evaluation::<SealOff>::off(), stencil))
+        } else {
+            stencil
+        };
         let stencil_open = p.stencil_hole && stencil.is_none();
         self.contents.ledger.diagnostics.what_if(|v| {
             let outcome = if stencil_open { Outcome::Unresolved("saved_stencil_plane_bytes") }
@@ -1032,7 +1501,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             names.insert(name::TARGET_STENCIL.to_string());
         }
         if !regions.is_empty() || !stencil_regions.is_empty() {
-            prt_queue?;
+            require_prt_queue(&self.contents.ledger.diagnostics)?;
         }
         // Decline the depth hole-pattern clear on a compute-only family. Proven uploads
         // still run if present, but the cells the pattern would cover stay unproven.
@@ -1073,7 +1542,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let range = full_range(aspect, p.levels, p.layers);
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
-        let failed = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD));
+        let failed = w::with_image_evaluation(&self.contents.ledger.diagnostics, FILL_RECORD_ROW, FILL_RECORD_ROW.prerequisite,
+            |evaluation| take_recording(evaluation, &*io.rec, cmd),
+            || take_recording(&mut Evaluation::<SealOff>::off(), &*io.rec, cmd));
         self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_RECORD, 0, Outcome::Exact(failed.is_none()), Some(p.base), failed));
         if let Some(why) = failed {
             return Err(why);
@@ -1206,7 +1677,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 record_stage(v, wi::MSAA_HOST_STAGING, 0, None);
             }
         });
-        match (&p.start_hole, &p.layout) {
+        let start_hole = w::with_image_evaluation(&self.contents.ledger.diagnostics, MSAA_START_ROW, MSAA_START_ROW.prerequisite,
+            |evaluation| take_start_bytes(evaluation, p.start_hole),
+            || take_start_bytes(&mut Evaluation::<SealOff>::off(), p.start_hole));
+        let layout = if D::WHAT_IF && start_hole.is_none() {
+            w::with_image_evaluation(&self.contents.ledger.diagnostics, MSAA_LAYOUT_ROW, MSAA_LAYOUT_ROW.prerequisite,
+            |evaluation| take_source_layout(evaluation, &p.layout),
+            || take_source_layout(&mut Evaluation::<SealOff>::off(), &p.layout))
+        } else {
+            p.layout.as_ref()
+        };
+        match (&start_hole, layout) {
             (Some(n), layout) => {
                 if D::WHAT_IF {
                     if let Ok(layout) = layout {
@@ -1481,7 +1962,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let depth = vkformat::is_depth_stencil(req.format);
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(req.format);
             let uint = format_table::color(req.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
-            msaaimg::shape(samples, depth, locations, attach, storage_msaa(), uint, |usage, flags| {
+            msaaimg::shape_with_offer(samples, depth, locations, attach, storage_msaa(), uint, |usage, flags| {
                 let mut counts = if D::WHAT_IF { None } else { msaaimg::observed_sample_counts(req.format, usage, flags) };
                 diag.what_if(|v| {
                     let query = ImageOfferQuery { format: req.format, kind: vk::ImageType::TYPE_2D, usage, flags, twin: None };
@@ -1495,6 +1976,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     missing_sample_offer.set(true);
                     vk::SampleCountFlags::empty()
                 })
+            }, |samples, depth, report| {
+                if missing_sample_offer.get() {
+                    return msaaimg::offer(samples, depth, report);
+                }
+                w::with_image_evaluation(diag, MSAA_CACHE_ROW, MSAA_CACHE_ROW.prerequisite,
+                    |evaluation| msaaimg::take_sample_offer(evaluation, samples, depth, report),
+                    || msaaimg::offer(samples, depth, report))
             })
         });
         let (usage, msaa_flags) = ms.as_ref().and_then(|shape| shape.as_ref().ok())
@@ -1519,6 +2007,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     flags: vk::ImageCreateFlags::CUBE_COMPATIBLE, twin: None };
                 limits = cached_image_offer(v, query, &query_offer).map(|report| report.map(reported_cube_limits));
                 cube_offer(v, req, usage, limits);
+                if let Some(report) = limits {
+                    limits = Some(match v.image_evaluation(CUBE_CACHE_ROW, CUBE_CACHE_ROW.prerequisite) {
+                        Some(mut evaluation) => take_cube_offer(&mut evaluation, req, report),
+                        None => take_cube_offer(&mut Evaluation::<SealOff>::off(), req, report),
+                    });
+                }
             });
             let Some(limits) = limits else {
                 visit(w::CREATE_CUBE, Outcome::Unresolved("observed_cube_limits"), None);
@@ -1647,3 +2141,9 @@ mod route_tests {
 mod witnesses;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use witnesses::wifimg_create_witnesses;
+
+#[cfg(test)]
+#[path = "fiximga_witnesses.rs"]
+mod fiximga;
+#[cfg(test)]
+pub(crate) use fiximga::{fiximga_domains, fiximga_witnesses};

@@ -27,6 +27,7 @@ use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branc
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use std::sync::{Mutex, OnceLock};
 
 /// What the device reports for one image shape: the sample counts of `vkGetPhysicalDeviceImageFormatProperties` (empty when the call fails: the shape
@@ -90,7 +91,24 @@ pub(in crate::gpu::native_frame::images) struct Offer {
 /// (an unmodeled count, 1 or 16, is the same refusal: no `MsaaLayout` and no image of it). The contents are served only for a colour image on a device
 /// that enables `shaderStorageImageMultisample`.
 pub(in crate::gpu::native_frame::images) fn offer(samples: u32, depth: bool, r: &MsaaReport) -> Result<Offer, &'static str> {
-    let flag = count_flag(samples).filter(|f| r.counts.contains(*f)).ok_or(name::IMAGE_MSAA_SAMPLES)?;
+    take_sample_offer(&mut Evaluation::<SealOff>::off(), samples, depth, r)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn take_sample_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    samples: u32, depth: bool, report: &MsaaReport,
+) -> Result<Offer, &'static str> {
+    let result = decide_sample_offer(evaluation, samples, depth, report);
+    rdna::consume_decision!(P, evaluation, "image.seal.create.sample.offer.consume", result)
+}
+
+#[inline(always)]
+fn decide_sample_offer<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    samples: u32, depth: bool, r: &MsaaReport,
+) -> Result<Offer, &'static str> {
+    let Some(flag) = count_flag(samples).filter(|f| r.counts.contains(*f)) else {
+        return rdna::decide!(P, evaluation, "image.seal.create.sample.offer.refused", Err(name::IMAGE_MSAA_SAMPLES));
+    };
     let contents = if depth {
         Err(name::IMAGE_MSAA_DEPTH)
     } else if !r.storage {
@@ -98,7 +116,7 @@ pub(in crate::gpu::native_frame::images) fn offer(samples: u32, depth: bool, r: 
     } else {
         Ok(())
     };
-    Ok(Offer { flag, contents })
+    rdna::decide!(P, evaluation, "image.seal.create.sample.offer.offered", Ok(Offer { flag, contents }))
 }
 
 /// The unsigned integer format of the same texel size, through which a fragment's bytes are moved as they are.
@@ -179,11 +197,20 @@ pub(in crate::gpu::native_frame::images) struct Shape {
 /// device enables `shaderStorageImageMultisample` and the format has an integer view of its size; a device that lists the count only without it makes
 /// the image without it, and its contents are `image_msaa_storage_unsupported`. `counts(usage, flags)` is the device's list for a shape.
 pub(in crate::gpu::native_frame::images) fn shape(samples: u32, depth: bool, locations: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
+    shape_with_offer(samples, depth, locations, color_attachment, storage_feature, uint_view, counts, offer)
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn shape_with_offer(samples: u32, depth: bool, locations: bool,
+    color_attachment: bool, storage_feature: bool, uint_view: bool,
+    counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
+    offered: impl Fn(u32, bool, &MsaaReport) -> Result<Offer, &'static str>,
+) -> Result<Shape, &'static str> {
     let tries: &[bool] = if !depth && storage_feature && uint_view { &[true, false] } else { &[false] };
     let mut why = name::IMAGE_MSAA_SAMPLES;
     for &storage in tries {
         let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage, locations));
-        match offer(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
+        match offered(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
             Ok(offer) => return Ok(Shape { usage, flags, offer }),
             // The device lists the count for the shape without the locations flag only: the named fallback, a refusal of the draw.
             Err(_) if depth && locations => why = name::IMAGE_DEPTH_LOCATIONS,

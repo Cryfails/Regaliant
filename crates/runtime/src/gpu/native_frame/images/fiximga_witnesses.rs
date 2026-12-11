@@ -1,0 +1,984 @@
+use super::*;
+use crate::gpu::vk::test_failure::{Call, with_failures};
+use crate::gpu::native_frame::issue::{allwhy::{Evidence, ImageWork}, arena::Written, seam::fakes::OneRun};
+use ash::vk::Handle;
+use crate::seal_audit::{Direction, DomainProof};
+use rdna::seal::{Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
+
+type Diagnostics = WithImageWhatIf<NoDiag>;
+
+fn fixture() -> NativeImages<Diagnostics> {
+    let mut images = NativeImages::<Diagnostics>::with_diagnostics();
+    images.active.placer = memplace::SharedPlacer::new();
+    images.contents.ledger.diagnostics.what_if(w::Visits::staging_fixture);
+    images
+}
+
+fn color_spec() -> createinfo::CreateSpec {
+    createinfo::CreateSpec {
+        flags: vk::ImageCreateFlags::empty(),
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk::Format::R8G8B8A8_UNORM,
+        extent: vk::Extent3D { width: 16, height: 8, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage: vk::ImageUsageFlags::TRANSFER_DST,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        cube_ok: false,
+    }
+}
+
+fn create_and_bind(images: &mut NativeImages<Diagnostics>, c: &crate::gpu::vk::Ctx) {
+    let spec = color_spec();
+    for (failure, expected) in [(Call::CreateImage, CreateStage::Image), (Call::BindImageMemory, CreateStage::Bind)] {
+        let mut refused = None;
+        let result = with_failures(&[failure], || images.make_image_with(&spec, None, &None, |_, stage, image| {
+            assert!(refused.replace((stage, image)).is_none());
+        }));
+        assert_eq!(result, Err(name::IMAGE_CREATE));
+        let (stage, image) = refused.expect("native image refusal");
+        assert_eq!(stage, expected);
+        assert_eq!(images.active.placer.placed_of(&[image]), [None]);
+    }
+    let (image, _) = images.make_image(&spec, None, &None).expect("native image and binding");
+    assert!(images.active.placer.placed_of(&[image])[0].is_some());
+    unsafe { bindless::destroy_owned_image(&c.device, image) };
+    assert!(images.active.placer.release_on(c, image));
+
+    let mut off = NativeImages::<NoDiag>::with_diagnostics();
+    off.active.placer = memplace::SharedPlacer::new();
+    for failure in [Call::CreateImage, Call::BindImageMemory] {
+        let mut refused_image = vk::Image::null();
+        assert_eq!(
+            with_failures(&[failure], || off.make_image_with(&spec, None, &None, |_, _, image| {
+                refused_image = image;
+            })),
+            Err(name::IMAGE_CREATE),
+        );
+        assert_eq!(off.active.placer.placed_of(&[refused_image]), [None]);
+        off.active.placer.free_idle_on(c);
+        assert!(off.active.placer.is_empty());
+    }
+}
+
+fn replay_image_decisions(c: &crate::gpu::vk::Ctx) {
+    let mut images = NativeImages::<Diagnostics>::with_diagnostics();
+    images.active.placer = memplace::SharedPlacer::new();
+    let at = At { queue: 1, submit: 8, packet: 0x100, seq: 19 };
+    images.contents.ledger.diagnostics.what_if(|visits| visits.set_owner(Some(at)));
+    let (image, _) = images.make_image(&color_spec(), None, &None).unwrap();
+    unsafe { bindless::destroy_owned_image(&c.device, image) };
+    assert!(images.active.placer.release_on(c, image));
+    images.contents.ledger.diagnostics.what_if(|visits| {
+        let batch = visits.take_sealed();
+        for expected in [w::CREATE_IMAGE_ROW, w::BIND_IMAGE_ROW] {
+            assert!(batch.events().any(|(event, _, input)| {
+                input.row == expected
+                    && input.occurrence.command == at.cmd()
+                    && input.occurrence.version == at.submit
+                    && matches!(input.run, Run::Replay { .. })
+                    && event.outcome() == rdna::seal::Outcome::Pass
+            }));
+        }
+    });
+}
+
+fn placements(diag: &Diagnostics, c: &crate::gpu::vk::Ctx) {
+    use memplace::{CtxDevice, Device, Placer, Policy, Refusal, Req};
+
+    for (dedicated, first_fails, retry_fails) in [
+        (true, false, false), (true, true, false),
+        (false, false, false), (false, true, false), (false, true, true),
+    ] {
+        let image = unsafe { c.device.create_image(&color_spec().info(), None) }.unwrap();
+        let mut dedication = vk::MemoryDedicatedRequirements::default();
+        let mut report = vk::MemoryRequirements2::default().push_next(&mut dedication);
+        unsafe {
+            c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut report);
+        }
+        let memory = report.memory_requirements;
+        assert!(dedicated || dedication.requires_dedicated_allocation == vk::FALSE);
+        let ty = c.memory_type(memory.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+        let mut device = CtxDevice(c);
+        let block = Policy::new(device.max_allocations(), device.heap_size(ty)).block;
+        assert!(dedicated || memory.size < block);
+        let req = Req {
+            size: memory.size,
+            alignment: memory.alignment,
+            requires_dedicated: dedicated,
+            prefers_dedicated: false,
+        };
+        let mut failures = Vec::new();
+        if first_fails {
+            failures.push(Call::ImageMemory { bytes: if dedicated { req.size } else { block }, dedicated });
+        }
+        if retry_fails {
+            failures.push(Call::ImageMemory { bytes: req.size, dedicated: false });
+        }
+        let mut placer = Placer::default();
+        let placed = with_failures(&failures, || placer.place_with(&mut device, image, ty, req, diag));
+        if (dedicated && first_fails) || retry_fails {
+            assert!(matches!(placed, Err(Refusal::DeviceFull(_))));
+        } else {
+            let placed = placed.as_ref().unwrap();
+            assert_eq!(placed.offset, 0);
+            unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset) }.unwrap();
+        }
+        unsafe { c.device.destroy_image(image, None) };
+        assert_eq!(placer.release(&mut device, image), placed.is_ok());
+        placer.free_all(&mut device);
+        assert!(placer.is_empty());
+    }
+}
+
+fn staging(diag: &Diagnostics, c: &crate::gpu::vk::Ctx) {
+    for (multisampled, usage) in [
+        (false, vk::BufferUsageFlags::TRANSFER_SRC),
+        (true, vk::BufferUsageFlags::STORAGE_BUFFER),
+    ] {
+        // One 16x8 resolved RGBA image or four equally sized sample planes.
+        let size = 16 * 8 * 4 * if multisampled { 4 } else { 1 };
+        let allocate = || host_stage(diag, c, size, usage, multisampled);
+        let (buffer, memory, _) = allocate().unwrap();
+        unsafe {
+            c.device.unmap_memory(memory);
+            c.device.destroy_buffer(buffer, None);
+            c.device.free_memory(memory, None);
+        }
+        assert!(matches!(
+            with_failures(&[Call::HostBuffer(usage)], allocate),
+            Err(name::IMAGE_UPLOAD),
+        ));
+    }
+}
+
+pub(crate) fn fiximga_witnesses() -> WitnessBatch {
+    let _device = crate::mem::test_state::DEVICE.lock();
+    let mut images = fixture();
+    match crate::gpu::vk::init() {
+        Ok(()) => {
+            let c = ctx();
+            create_and_bind(&mut images, c);
+            replay_image_decisions(c);
+            let diag = &mut images.contents.ledger.diagnostics;
+            placements(diag, c);
+            staging(diag, c);
+            placement_for_creation(diag, c);
+            create_recording(diag);
+        }
+        Err(why) => eprintln!("fiximga Vulkan fixtures unavailable: {why}"),
+    }
+    let diag = &images.contents.ledger.diagnostics;
+    placement_inputs(diag);
+    carve_inputs(diag);
+    create_inputs(diag);
+    query_inputs(&images);
+    refill_inputs(&mut images);
+    let diag = &images.contents.ledger.diagnostics;
+    let mut batch = None;
+    diag.what_if(|visits| batch = Some(visits.take_sealed()));
+    batch.unwrap()
+}
+
+fn placement_for_creation(diag: &mut Diagnostics, c: &crate::gpu::vk::Ctx) {
+    use memplace::{CtxDevice, Device, PLACE_IMAGE_ROW, Policy, REQUIREMENTS_ROW, SharedPlacer};
+    let placer = SharedPlacer::new();
+    let spec = color_spec();
+    let image = unsafe { c.device.create_image(&spec.info(), None) }.unwrap();
+    let mut dedication = vk::MemoryDedicatedRequirements::default();
+    let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedication);
+    unsafe {
+        c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut requirements);
+    }
+    let req = requirements.memory_requirements;
+    let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+    let mut device = CtxDevice(c);
+    let policy = Policy::new(device.max_allocations(), device.heap_size(ty));
+    let dedicated = policy.dedicated(req.size, dedication.requires_dedicated_allocation != 0, dedication.prefers_dedicated_allocation != 0);
+    let mut errors = vec![Call::ImageMemory { bytes: if dedicated { req.size } else { policy.block }, dedicated }];
+    if !dedicated && req.size < policy.block {
+        errors.push(Call::ImageMemory { bytes: req.size, dedicated: false });
+    }
+    // All failures run before there is a reusable block or successful binding.
+    premise(diag, PLACE_IMAGE_ROW);
+    assert!(with_failures(&errors, || placer.bind_on_with(c, image, diag, |_, _, _| {})).is_err());
+    placer.free_idle(&mut device);
+    assert!(placer.is_empty());
+    placer.bind_on_with(c, image, diag, |_, _, _| {}).unwrap();
+    unsafe { c.device.destroy_image(image, None) };
+    assert!(placer.release_on(c, image));
+    placer.free_idle(&mut device);
+
+    let image = unsafe { c.device.create_image(&spec.info(), None) }.unwrap();
+    varied(diag, REQUIREMENTS_ROW, "valid_created_image", QUERY_PREMISES);
+    placer.bind_on_with(c, image, diag, |_, _, _| {}).unwrap();
+    unsafe { c.device.destroy_image(image, None) };
+    assert!(placer.release_on(c, image));
+    placer.free_idle(&mut device);
+}
+
+fn create_recording(diag: &Diagnostics) {
+    let mut recorder = super::super::wifimg_fixture::recorder();
+    let cmd = recorder.cmd();
+    premise(diag, FILL_RECORD_ROW);
+    let failure = w::with_image_evaluation(diag, FILL_RECORD_ROW, FILL_RECORD_ROW.prerequisite,
+        |evaluation| take_recording(evaluation, &recorder, cmd),
+        || unreachable!("fixture supplies a native recorder"));
+    assert!(failure.is_none());
+    recorder.settle().unwrap();
+}
+
+fn query_inputs(images: &NativeImages<Diagnostics>) {
+    let diag = &images.contents.ledger.diagnostics;
+    let mut reported = crate::gpu::offer::Report::nothing();
+    reported.limits.max_image_dimension_2d = 8192;
+    reported.limits.max_image_dimension_cube = 4096;
+    reported.limits.max_image_array_layers = 256;
+    let device = crate::gpu::offer::Offer::from_report(reported);
+    let format = vk::Format::R8G8B8A8_UNORM;
+    // Vulkan Additional Image Capabilities ties optimal 2D extents and
+    // layers to the device minima, and maxMipLevels to the complete chain.
+    let properties = vk::ImageFormatProperties {
+        max_extent: vk::Extent3D { width: 8192, height: 8192, depth: 1 },
+        max_array_layers: 256,
+        max_mip_levels: 14,
+        sample_counts: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
+        max_resource_size: 1 << 31,
+    };
+    let cube_properties = vk::ImageFormatProperties {
+        max_extent: vk::Extent3D { width: 4096, height: 4096, depth: 1 },
+        max_mip_levels: 13,
+        sample_counts: vk::SampleCountFlags::TYPE_1,
+        ..properties
+    };
+    let request = |width, height, layers, levels, cube, format| Request {
+        width, height, depth: 1, levels, layers, format, cube, volume: false,
+    };
+    let features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC
+        | vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+    let evaluations = std::cell::Cell::new(0);
+    let observe = |req: Request, samples, general: bool| {
+        let mut evidence = Evidence::default();
+        let unsupported = req.format == vk::Format::BC7_UNORM_BLOCK;
+        images.observe_create_request_with(&req, samples, false, None, ImageWork::Target(None),
+            &mut evidence, general.then_some(&device), || false,
+            || Some(if unsupported { vk::FormatFeatureFlags::empty() } else { features }), |key| {
+                evaluations.set(evaluations.get() + 1);
+                assert_eq!(key.format, req.format);
+                assert_eq!(key.kind, vk::ImageType::TYPE_2D);
+                assert!(key.usage.contains(vk::ImageUsageFlags::SAMPLED));
+                if unsupported {
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)
+                } else if key.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) {
+                    Ok(cube_properties)
+                } else {
+                    Ok(properties)
+                }
+            });
+        evidence
+    };
+    let cases = [
+        ("device_extent_or_layers", request(8193, 8, 1, 1, false, format), true, Some(name::IMAGE_OVER_LIMIT)),
+        ("device_extent_or_layers", request(32, 8, 257, 1, false, format), true, Some(name::IMAGE_OVER_LIMIT)),
+        ("ordinary_format_not_supported", request(16, 16, 1, 1, false, vk::Format::BC7_UNORM_BLOCK), true, Some(FORMAT_NOT_OFFERED)),
+        ("reported_format_extent_or_layers_or_mips", request(8193, 8, 1, 1, false, format), false, Some(name::IMAGE_OVER_LIMIT)),
+        ("reported_format_extent_or_layers_or_mips", request(8, 8193, 1, 1, false, format), false, Some(name::IMAGE_OVER_LIMIT)),
+        ("reported_format_extent_or_layers_or_mips", request(17, 16, 257, 1, false, format), false, Some(name::IMAGE_OVER_LIMIT)),
+        ("reported_format_extent_or_layers_or_mips", request(8192, 8191, 1, 15, false, format), true, Some(name::IMAGE_OVER_LIMIT)),
+        ("ordinary_image_fits", request(8192, 8191, 256, 14, false, format), true, None),
+        ("cube_compatible_image_fits", request(4096, 4096, 6, 13, true, format), true, None),
+    ];
+    for (class, req, general, refusal) in cases {
+        varied(diag, CUBE_EXTENT_ROW, class, "effective image type, flags and the independently reported format and device bounds");
+        let evidence = observe(req, 1, general);
+        assert_eq!(evidence.has_failure(), refusal.is_some());
+        if let Some(why) = refusal { assert!(evidence.contains(why)); }
+    }
+    premise(diag, CUBE_CACHE_ROW);
+    let before = evaluations.get();
+    assert!(!observe(request(4096, 4096, 6, 13, true, format), 1, true).has_failure());
+    assert!(observe(request(4097, 4097, 6, 13, true, format), 1, true).contains(name::IMAGE_CUBE_UNSUPPORTED));
+    assert_eq!(evaluations.get(), before, "reuse the same format and flags report for a changed extent");
+
+    premise(diag, MSAA_CACHE_ROW);
+    for samples in [2, 4, 8, 16, 32, 64] {
+        let req = request(16, 16, 1, 1, false, format);
+        let observed = observe(req, samples, true);
+        assert_eq!(observed.contains(name::IMAGE_MSAA_SAMPLES), samples != 4);
+        let queried = evaluations.get();
+        let _ = observe(req, samples, true);
+        assert_eq!(evaluations.get(), queried);
+    }
+}
+
+fn color_plan(samples: u32) -> Plan {
+    let desc = SurfaceDesc {
+        sw_mode: 27, format: 56, width: 16, height: 8, levels: 1, slices: 1, linear_pitch: None,
+    };
+    let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) };
+    Plan {
+        base: REFILL_BASE, format: vk::Format::R8G8B8A8_UNORM, width: desc.width, height: desc.height, levels: 1,
+        layers: 1, sw_mode: desc.sw_mode, cube: false, volume: false, depth: 1, made: Made::Texture, layout,
+        slice_extent: None, start_hole: None, stencil_hole: false, depth_layout: None, stencil_plane: None, view: None,
+        dcc_saved: false, dcc_clear: None, skip_layers: 0, samples, locations: false,
+    }
+}
+
+fn create_inputs(diag: &Diagnostics) {
+    for (class, pair) in [("offered_twin", Some(vk::Format::R8G8B8A8_SRGB)), ("no_twin", None)] {
+        varied(diag, FORMAT_LIST_ROW, class, "compatible offered base/twin list or plain image");
+        assert_eq!(w::with_image_evaluation(diag, FORMAT_LIST_ROW, FORMAT_LIST_ROW.prerequisite,
+            |evaluation| take_format_list(evaluation, pair),
+            || unreachable!("fixture supplies the image format list input")), pair);
+    }
+    for (class, families) in [("multiple_distinct_reported_families", Some(&[0, 1][..])), ("single_family", None)] {
+        varied(diag, SHARING_ROW, class, "deduplicated queue family report with one family or more than one");
+        assert_eq!(w::with_image_evaluation(diag, SHARING_ROW, SHARING_ROW.prerequisite,
+            |evaluation| take_sharing(evaluation, families),
+            || unreachable!("fixture supplies the sharing input")), families);
+    }
+    premise(diag, FORMAT_USAGE_ROW);
+    for (features, expected) in [
+        (vk::FormatFeatureFlags::SAMPLED_IMAGE, None),
+        (vk::FormatFeatureFlags::empty(), Some(name::IMAGE_FORMAT_USAGE)),
+    ] {
+        let usage = vk::ImageUsageFlags::SAMPLED;
+        assert_eq!(w::with_image_evaluation(diag, FORMAT_USAGE_ROW, FORMAT_USAGE_ROW.prerequisite,
+            |evaluation| take_format_usage(evaluation, usage, features),
+            || unreachable!("fixture supplies the supported format use")), expected);
+    }
+
+    for row in [FILL_START_ROW, MSAA_START_ROW] {
+        premise(diag, row);
+        for hole in [None, Some(hole::READ_BEFORE_WRITE)] {
+            assert_eq!(w::with_image_evaluation(diag, row, row.prerequisite,
+                |evaluation| take_start_bytes(evaluation, hole),
+                || unreachable!("fixture supplies the named start state")), hole);
+        }
+    }
+    let plan = color_plan(1);
+    for (row, samples) in [(FILL_LAYOUT_ROW, 1), (MSAA_LAYOUT_ROW, 4)] {
+        let configured = color_plan(samples);
+        let refused = Err(detile::Refusal::SwizzleModeNotOnChip);
+        for (class, layout, expected) in [
+            ("usable_guest_layout", &configured.layout, true),
+            ("refused_guest_layout", &refused, false),
+        ] {
+            varied(diag, row, class, "single-sample or fragment native layouts and named guest layout refusal");
+            assert_eq!(w::with_image_evaluation(diag, row, row.prerequisite,
+                |evaluation| take_source_layout(evaluation, layout),
+                || unreachable!("fixture supplies the native layout input")).is_ok(), expected);
+        }
+    }
+
+    let saved = savefmt::SavedTexels {
+        base: REFILL_BASE, vkformat: vk::Format::S8_UINT.as_raw(), width: 1, height: 1,
+        layers: 1, depth: 1, levels: 1, data: vec![0xfe],
+    };
+    let plane = depth_layout::SavedPlane { texels: &saved, from_consumer: true };
+    for (class, selected) in [("saved_stencil_plane", Some(plane)), ("no_saved_stencil_plane", None)] {
+        varied(diag, STENCIL_SOURCE_ROW, class, "saved S8 plane selection");
+        assert_eq!(w::with_image_evaluation(diag, STENCIL_SOURCE_ROW, STENCIL_SOURCE_ROW.prerequisite,
+            |evaluation| take_stencil_source(evaluation, selected),
+            || unreachable!("fixture supplies the stencil input")), selected);
+    }
+
+    premise(diag, FILL_QUEUE_ROW);
+    for (graphics, expected) in [(false, Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE)), (true, Ok(()))] {
+        let copy = sparse::dense::check_map_copy_queue(vk::ImageAspectFlags::DEPTH, graphics);
+        assert_eq!(w::with_image_evaluation(diag, FILL_QUEUE_ROW, FILL_QUEUE_ROW.prerequisite,
+            |evaluation| take_copy_queue(evaluation, copy),
+            || unreachable!("fixture supplies the requested queue")), expected);
+    }
+    for (class, unrestricted) in [("extension_enabled", true), ("extension_disabled", false)] {
+        varied(diag, D32_RANGE_ROW, class, "device-written D32 bytes with and without depth_range_unrestricted");
+        assert_eq!(w::with_image_evaluation(diag, D32_RANGE_ROW, D32_RANGE_ROW.prerequisite,
+            |evaluation| take_device_depth_range(evaluation, unrestricted),
+            || unreachable!("fixture supplies the device depth offer")), unrestricted);
+    }
+
+    for (class, view, upload, mip, expected) in [
+        ("outside_view_no_upload", (3, 5), None, 2, true),
+        ("outside_both", (3, 5), Some((6, 7)), 8, true),
+        ("within_view", (3, 5), Some((5, 7)), 3, false),
+        ("within_view", (3, 5), Some((5, 7)), 5, false),
+        ("within_upload_only", (3, 5), Some((6, 7)), 7, false),
+    ] {
+        varied(diag, OUTSIDE_MIP_ROW, class, "inclusive view and saved-upload intervals");
+        assert_eq!(outside_mip(diag, mip, view, upload), expected);
+    }
+    let sparse_offer = sparse::FormatSparse {
+        granularity: [16, 8, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 1,
+        tail_size: 0, tail_offset: 0, tail_stride: 0,
+    };
+    let nonresident = sparse::units::LevelMask::of(&[], 1, 1, &sparse_offer);
+    for (class, width, height, depth, mask, complete) in [
+        ("whole_resident_cell", plan.width, plan.height, 1, None, true),
+        ("partial_extent", plan.width - 1, plan.height, 1, None, false),
+        ("partial_extent", plan.width, plan.height - 1, 1, None, false),
+        ("partial_extent", plan.width, plan.height, 2, None, false),
+        ("whole_nonresident_cell", plan.width, plan.height, 1, Some(&nonresident), false),
+    ] {
+        let region = Region { width, height, depth, mip: 0, layer: 0, buffer_offset: 0 };
+        varied(diag, COMPLETE_COLOR_ROW, class, "copied region extent and native sparse residency");
+        assert_eq!(complete_color_region(diag, &plan, mask, &region), complete);
+    }
+
+    let format = vk::Format::D16_UNORM;
+    premise(diag, START_PATTERN_ROW);
+    assert!(select_start_pattern(diag, format, false, false, || false, false, || true, plan.base).0.is_some());
+    assert!(select_start_pattern(diag, format, true, false, || false, false, || panic!("no clear"), plan.base).0.is_none());
+    premise(diag, CLEAR_QUEUE_ROW);
+    for graphics in [true, false] {
+        let (pattern, queue) = select_start_pattern(diag, format, false, false, || false, false, || graphics, plan.base);
+        assert!(pattern.is_some());
+        assert_eq!(queue, graphics);
+    }
+    for (class, pattern, bits) in [
+        ("unsigned_integer_format", HolePattern::ColorInt, 1),
+        ("float_or_normalized_format", HolePattern::ColorFloat, 1.0_f32.to_bits()),
+    ] {
+        varied(diag, COLOR_PATTERN_ROW, class, "native color hole pattern and Vulkan clear union interpretation");
+        assert_eq!(unsafe { color_pattern(diag, pattern, plan.base).unwrap().uint32 }, [bits, 0, bits, bits]);
+    }
+    varied(diag, COMPRESSED_PATTERN_ROW, "supported_compressed_format", COMPRESSED_PREMISES);
+    assert!(test_compressed_formats(diag));
+
+    let msaa = color_plan(4);
+    let msaa_layout = msaa.layout.as_ref().unwrap();
+    premise(diag, MSAA_OFFER_ROW);
+    for contents in [Ok(()), Err(name::IMAGE_MSAA_STORAGE), Err(name::IMAGE_MSAA_DEPTH)] {
+        assert_eq!(w::with_image_evaluation(diag, MSAA_OFFER_ROW, MSAA_OFFER_ROW.prerequisite,
+            |evaluation| take_contents_offer(evaluation, contents),
+            || unreachable!("fixture supplies the MSAA contents feature")), contents);
+    }
+    premise(diag, MSAA_UTILITY_ROW);
+    for (layout, available, expected) in [
+        (msaa_layout, true, true),
+        (msaa_layout, false, false),
+        (plan.layout.as_ref().unwrap(), false, false),
+    ] {
+        assert_eq!(w::with_image_evaluation(diag, MSAA_UTILITY_ROW, MSAA_UTILITY_ROW.prerequisite,
+            |evaluation| take_msaa_utility(evaluation, layout, || {
+                assert!(layout.msaa.is_some(), "availability is queried only with fragment planes");
+                available
+            }),
+            || unreachable!("fixture supplies the MSAA utility report")).is_ok(), expected);
+    }
+    for (class, whole, format, expected) in [
+        ("missing_uncompressed", false, plan.format, true),
+        ("already_complete", true, plan.format, false),
+        ("already_complete", true, vk::Format::BC1_RGBA_UNORM_BLOCK, false),
+        ("missing_compressed", false, vk::Format::BC1_RGBA_UNORM_BLOCK, false),
+    ] {
+        varied(diag, MSAA_PATTERN_ROW, class, "complete MSAA coverage and the native format class");
+        assert_eq!(msaa_pattern(diag, whole, format, plan.base), expected);
+    }
+}
+
+fn varied(diag: &Diagnostics, row: RowKey<'static>, class: &'static str, domain: &'static str) {
+    supply(diag, row, class, Provenance::Varied {
+        domain,
+        representative: class,
+        preserved: "same native image operation with correlated fields",
+    });
+}
+
+fn supply(diag: &Diagnostics, row: RowKey<'static>, class: &'static str, provenance: Provenance) {
+    diag.what_if(|visits| visits.fiximga_fixture(Input {
+        row,
+        scenario: "image_fixture",
+        class,
+        occurrence: Occurrence { command: 1, version: 1, generation: 1 },
+        run: Run::Fixture,
+        provenance,
+        device_offer: 0,
+        specialization: "native image decision",
+    }));
+}
+
+fn premise(diag: &Diagnostics, row: RowKey<'static>) {
+    supply(diag, row, "native_input", Provenance::Premise {
+        missing: row.prerequisite,
+        preserved: "native refill or image operation",
+    });
+}
+
+const REFILL_BASE: u64 = 0x10_0000;
+
+fn refill_surface(format: vk::Format, guest_format: u16) -> Entry {
+    let layout = NativeLayout::for_game(&SurfaceDesc {
+        sw_mode: 27, format: guest_format, width: 512, height: 512, levels: 3, slices: 2, linear_pitch: None,
+    }).unwrap();
+    super::super::tests::refill::entry(REFILL_BASE, layout, format, Made::Texture, 3, 2)
+}
+
+fn hold_refill_surface(images: &mut NativeImages<Diagnostics>, entry: Entry, level: u32) {
+    images.active.surfaces.clear();
+    images.refills.refill.stale.clear();
+    let (start, end) = entry.cell_span(level, 0).unwrap();
+    images.surf_insert(REFILL_BASE, entry);
+    images.refill_mark(GuestRange { base: start, len: end - start });
+}
+
+fn refill_inputs(images: &mut NativeImages<Diagnostics>) {
+    use super::super::refill::*;
+
+    let color = || refill_surface(vk::Format::R8G8B8A8_UNORM, 56);
+    let arena = OneRun { base: REFILL_BASE, bytes: Vec::new(), save_holes: Vec::new() };
+    let caps = TransferCaps::default();
+    images.refills.transfer_caps = Some(caps);
+    let base = REFILL_BASE;
+    let full = (1, 1);
+    let layer = (0, 1);
+    let observe = |images: &NativeImages<Diagnostics>, levels, layers, write| {
+        let mut evidence = Evidence::default();
+        images.observe_refill_view(&arena, base, levels, layers, write, &mut evidence);
+        evidence
+    };
+    let plan = |images: &NativeImages<Diagnostics>, levels, layers| {
+        images.refill_plan(&arena, base, levels, layers, caps, &|| panic!("CPU arena has no device-write cell"))
+    };
+
+    premise(&images.contents.ledger.diagnostics, REFILL_CURRENT_ROW);
+    assert!(!observe(images, full, layer, false).has_failure());
+    hold_refill_surface(images, color(), 1);
+    assert!(!observe(images, full, layer, false).has_failure());
+
+    premise(&images.contents.ledger.diagnostics, CELL_LEDGER_ROW);
+    assert!(plan(images, full, layer).unwrap().is_some());
+    images.refills.refill.stale.clear();
+    assert!(plan(images, full, layer).unwrap().is_none());
+    hold_refill_surface(images, color(), 1);
+
+    for (class, levels, layers, owed) in [
+        ("intersecting_cells", full, layer, true),
+        ("intersecting_cells", (0, u32::MAX), layer, true),
+        ("no_intersection", (0, 0), layer, false),
+        ("no_intersection", full, (1, 1), false),
+    ] {
+        varied(&images.contents.ledger.diagnostics, CELL_INTERSECT_ROW, class, "clamped mip and layer rectangle versus marked cells");
+        assert_eq!(plan(images, levels, layers).unwrap().is_some(), owed);
+    }
+
+    for (samples, class) in [(1, "single_sample"), (2, "multisample"), (4, "multisample"), (8, "multisample")] {
+        images.active.surfaces.get_mut(&base).unwrap().samples = samples;
+        varied(&images.contents.ledger.diagnostics, REFILL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
+        assert_eq!(observe(images, full, layer, true).contains(name::IMAGE_MSAA_COPY), samples > 1);
+        varied(&images.contents.ledger.diagnostics, CELL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
+        assert_eq!(plan(images, full, layer).err(), (samples > 1).then_some(name::IMAGE_MSAA_COPY));
+    }
+    premise(&images.contents.ledger.diagnostics, REFILL_PLAN_ROW);
+    assert!(observe(images, full, layer, false).contains(name::IMAGE_MSAA_COPY));
+    images.active.surfaces.get_mut(&base).unwrap().samples = 1;
+    assert!(!observe(images, full, layer, false).has_failure());
+    assert!(!observe(images, (0, 0), layer, false).has_failure());
+
+    // The same arming inputs as the storage bind: a full rectangle for mip 1,
+    // layer 0. Mip 0 still owes its bytes.
+    let t = [
+        (base >> 8) as u32, (56 << 20) | (3 << 30), 63 | (255 << 14) | (1 << 31),
+        4 | (5 << 3) | (6 << 6) | (7 << 9) | (1 << 12) | (1 << 16) | (9 << 20) | (9 << 28),
+        0, 2 << 4, 0, 0,
+    ];
+    images.refill_overwrite(&t, &|| vec![(0, (0, 0, 256, 256))]);
+    assert_eq!(images.refills.refill.armed, [(base, 1, 0)]);
+    images.refills.refill.skip = std::mem::take(&mut images.refills.refill.armed);
+    let (start, end) = images.active.surfaces[&base].cell_span(0, 0).unwrap();
+    images.refill_mark(GuestRange { base: start, len: end - start });
+    for row in [REFILL_OVERWRITE_ROW, CELL_OWED_ROW] {
+        premise(&images.contents.ledger.diagnostics, row);
+        assert!(plan(images, full, layer).unwrap().is_none());
+        let still_owed = plan(images, (0, 1), layer).unwrap().unwrap();
+        assert_eq!(still_owed.cells.iter().map(|c| (c.level, c.layer)).collect::<Vec<_>>(), [(0, 0)]);
+    }
+    images.refills.refill.skip.clear();
+
+    for (class, compressed) in [("compression_off", false), ("compression_on", true)] {
+        images.active.surfaces.get_mut(&base).unwrap().dcc = compressed;
+        varied(&images.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, class, "native guest compression state of the marked surface");
+        assert_eq!(plan(images, full, layer).err(), compressed.then_some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    }
+    hold_refill_surface(images, color(), 1);
+    premise(&images.contents.ledger.diagnostics, CELL_LAYOUT_ROW);
+    assert!(plan(images, full, layer).unwrap().is_some());
+    let entry = images.active.surfaces.get_mut(&base).unwrap();
+    entry.layout = Err(detile::Refusal::SwizzleModeNotOnChip);
+    assert_eq!(plan(images, full, layer).unwrap_err(), name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+
+    let (layout, slice) = {
+        let e = color();
+        (e.layout.unwrap(), e.slice.unwrap())
+    };
+    let diag = &images.contents.ledger.diagnostics;
+    for (class, bytes, volume, mip, good) in [
+        ("matching_slice", slice, false, 1, true),
+        ("volume_level_zero", slice, true, 0, true),
+        ("zero_slice", 0, false, 1, false),
+        ("wrong_slice", slice - 1, false, 1, false),
+        ("nonzero_volume_level", slice, true, 1, false),
+    ] {
+        varied(diag, CELL_STRIDE_ROW, class, "positive matching stride and legal mip for volume copies");
+        let want = [(mip, 0)];
+        assert_eq!(w::with_image_evaluation(diag, CELL_STRIDE_ROW, CELL_STRIDE_ROW.prerequisite,
+            |evaluation| take_stride(evaluation, bytes, &layout, volume, &want),
+            || unreachable!("fixture supplies the stride input")), good);
+    }
+
+    for (class, format, elem_log2, unrestricted, refusal) in [
+        ("color", vk::Format::R8G8B8A8_UNORM, 2, false, None),
+        ("unhandled_packing", vk::Format::D24_UNORM_S8_UINT, 2, false, Some(IMAGE_REFILL_DEPTH_PACKING)),
+        ("element_mismatch", vk::Format::D16_UNORM, 2, false, Some(IMAGE_REFILL_DEPTH_PACKING)),
+        ("restricted_d32", vk::Format::D32_SFLOAT, 2, false, Some(IMAGE_REFILL_DEPTH_RANGE)),
+        ("d16", vk::Format::D16_UNORM, 1, false, None),
+        ("unrestricted_d32", vk::Format::D32_SFLOAT_S8_UINT, 2, true, None),
+    ] {
+        varied(diag, CELL_DEPTH_FORMAT_ROW, class, "depth aspect packing, guest element bytes and Vulkan depth-range offer");
+        let caps = TransferCaps::of_device(unrestricted);
+        assert_eq!(w::with_image_evaluation(diag, CELL_DEPTH_FORMAT_ROW, CELL_DEPTH_FORMAT_ROW.prerequisite,
+            |evaluation| take_depth_format(evaluation, format, elem_log2, caps),
+            || unreachable!("fixture supplies the depth transfer input")), refusal);
+        assert_eq!(depth_refusal(format, elem_log2, caps), refusal);
+    }
+
+    for (class, format, elem_log2, good) in [
+        ("depth_aspect", vk::Format::D32_SFLOAT, 2, true),
+        ("matching_color", vk::Format::R8G8B8A8_UNORM, 2, true),
+        ("mismatched_color", vk::Format::R8_UNORM, 2, false),
+        ("unknown_color", vk::Format::UNDEFINED, 2, false),
+    ] {
+        varied(diag, CELL_COLOR_FORMAT_ROW, class, "format/aspect size against one native guest element");
+        assert_eq!(w::with_image_evaluation(diag, CELL_COLOR_FORMAT_ROW, CELL_COLOR_FORMAT_ROW.prerequisite,
+            |evaluation| take_color_format(evaluation, format, elem_log2),
+            || unreachable!("fixture supplies the color transfer input")), good);
+    }
+
+    hold_refill_surface(images, color(), 1);
+    varied(&images.contents.ledger.diagnostics, CELL_REACH_ROW, "contained_span", "one requested cell and its native layer interval");
+    assert!(plan(images, full, layer).unwrap().is_some());
+    refill_depth_and_detile(images);
+    images.active.surfaces.clear();
+}
+
+fn refill_depth_and_detile(images: &mut NativeImages<Diagnostics>) {
+    use super::super::refill::*;
+    let base = REFILL_BASE;
+    let levels = (0, 0);
+    let layers = (0, 1);
+    let caps = TransferCaps::default();
+    let arena = OneRun { base, bytes: Vec::new(), save_holes: Vec::new() };
+    hold_refill_surface(images, refill_surface(vk::Format::D16_UNORM, 14), 0);
+    premise(&images.contents.ledger.diagnostics, CELL_PLANE_ROW);
+    assert!(images.refill_plan(&arena, base, levels, layers, caps, &|| false).is_ok());
+    images.active.surfaces.get_mut(&base).unwrap().depth_layout = None;
+    assert_eq!(
+        images.refill_plan(&arena, base, levels, layers, caps, &|| false).unwrap_err(),
+        name::TARGET_DEPTH_LAYOUT_CHANGED,
+    );
+
+    struct Writer(Written);
+    impl Arena for Writer {
+        fn locate(&self, _range: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
+        fn read(&self, _range: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> { Err(hole::ARENA_GAP) }
+        fn save_hole(&self, _range: GuestRange) -> Option<&str> { None }
+        fn gpu_written(&self, range: GuestRange) -> bool { self.0.overlaps(range.base, range.base + range.len) }
+        fn gpu_written_newer(&self, range: GuestRange, stamp: u64) -> bool { self.0.newer_than(range.base, range.base + range.len, stamp) }
+    }
+    hold_refill_surface(images, refill_surface(vk::Format::R8G8B8A8_UNORM, 56), 0);
+    let (start, end) = images.active.surfaces[&base].cell_span(0, 0).unwrap();
+    let writer = Writer(Written::default());
+    writer.0.add(start, end);
+    premise(&images.contents.ledger.diagnostics, CELL_DETILE_ROW);
+    for available in [false, true] {
+        let plan = images.refill_plan(&writer, base, levels, layers, caps, &|| available);
+        match plan {
+            Ok(Some(plan)) if available => assert_eq!(plan.cells[0].route, Route::Device),
+            Err(name::IMAGE_GPU_DETILE_UNAVAILABLE) if !available => {}
+            other => panic!("unexpected detile offer result: {other:?}"),
+        }
+    }
+}
+
+// Models heap size and count for the CPU placement predicates. API result
+// witnesses come from placements(), which calls the real Vulkan device.
+#[derive(Default)]
+struct PlacementDevice(u64);
+
+impl memplace::Device for PlacementDevice {
+    fn max_allocations(&self) -> u32 { 4096 }
+    fn heap_size(&self, _ty: u32) -> u64 { 8192 }
+    fn allocate(&mut self, _ty: u32, _size: u64, _dedicated: Option<vk::Image>) -> Result<vk::DeviceMemory, String> {
+        self.0 += 1;
+        Ok(vk::DeviceMemory::from_raw(self.0))
+    }
+    fn free(&mut self, _memory: vk::DeviceMemory) {}
+}
+
+fn placement_inputs(diag: &Diagnostics) {
+    use memplace::*;
+
+    varied(diag, DEVICE_LOCAL_ROW, "internal_image", DEVICE_LOCAL_PREMISES);
+    assert!(test_all_local_indices(diag));
+    let req = |size, requires_dedicated, prefers_dedicated| Req {
+        size, alignment: 4, requires_dedicated, prefers_dedicated,
+    };
+    let block_size = Policy::new(4096, 8192).block;
+    let preferred_min = block_size / 8;
+    let image = vk::Image::from_raw(1);
+    for (class, req, dedicated) in [
+        ("required", req(4, true, false), true),
+        ("oversize", req(block_size + 1, false, false), true),
+        ("large_preferred", req(preferred_min, false, true), true),
+        ("small_preferred", req(preferred_min - 1, false, true), false),
+        ("fits_without_preference", req(block_size, false, false), false),
+    ] {
+        varied(diag, DEDICATED_ROUTE_ROW, class, "ordered required, too-large and preferred dedication conditions");
+        let mut placer = Placer::default();
+        placer.place_with(&mut PlacementDevice::default(), image, 0, req, diag).unwrap();
+        assert_eq!(placer.placed(image).unwrap().dedicated, dedicated);
+    }
+
+    for (row, dedicated) in [(DEDICATED_BUDGET_ROW, true), (POOL_BUDGET_ROW, false)] {
+        let mut placer = Placer::default();
+        let mut dev = PlacementDevice::default();
+        let budget = Policy::new(4096, 8192).budget;
+        for raw in 1..u64::from(budget) {
+            placer.place(&mut dev, vk::Image::from_raw(raw), 0, req(4, true, false)).unwrap();
+        }
+        varied(diag, row, "below_limit", "count of retained allocations, bounded by image policy");
+        // A fresh memory type forces the pool path to need a fresh block.
+        placer.place_with(&mut dev, vk::Image::from_raw(u64::from(budget)), 1, req(4, dedicated, false), diag).unwrap();
+        varied(diag, row, "at_limit", "count of retained allocations, bounded by image policy");
+        assert_eq!(
+            placer.place_with(&mut dev, vk::Image::from_raw(u64::from(budget) + 1), 2, req(4, dedicated, false), diag),
+            Err(Refusal::CountSpent),
+        );
+        assert_eq!(placer.allocations(), budget);
+    }
+
+    let mut placer = Placer::default();
+    let mut dev = PlacementDevice::default();
+    varied(diag, REUSED_ROW, "no_existing_block", "pooled range search");
+    let first = placer.place_with(&mut dev, image, 0, req(4, false, false), diag).unwrap();
+    varied(diag, REUSED_ROW, "fits_existing_range", "pooled range search");
+    let reused = placer.place_with(&mut dev, vk::Image::from_raw(2), 0, req(block_size - 4, false, false), diag).unwrap();
+    assert_eq!((reused.memory, reused.offset), (first.memory, 4));
+    varied(diag, REUSED_ROW, "no_range_fits", "pooled range search");
+    let next = placer.place_with(&mut dev, vk::Image::from_raw(3), 0, req(4, false, false), diag).unwrap();
+    assert_ne!(next.memory, first.memory);
+}
+
+fn carve_inputs(diag: &Diagnostics) {
+    use memplace::*;
+
+    // Each range is made by a prior successful carve. The offset, retained
+    // fragments and free byte count all belong to the same native block.
+    for (row, class, start, size, align, expected) in [
+        (FREE_TOTAL_ROW, "at_least_size", 4, 8, 4, Some(4)),
+        (FREE_TOTAL_ROW, "below_size", 4, 9, 4, None),
+        (PREFIX_ROW, "alignment_padding", 1, 8, 4, Some(4)),
+        (PREFIX_ROW, "already_aligned", 4, 8, 4, Some(4)),
+        (SUFFIX_ROW, "bytes_after_allocation", 4, 4, 4, Some(4)),
+        (SUFFIX_ROW, "allocation_ends_span", 4, 8, 4, Some(4)),
+    ] {
+        let mut block = Block::new(vk::DeviceMemory::null(), 12);
+        let mut off = Block::new(vk::DeviceMemory::null(), 12);
+        assert_eq!(block.carve(start, 1, &NoDiag::default()), Some(0));
+        assert_eq!(off.carve(start, 1, &NoDiag::default()), Some(0));
+        varied(diag, row, class, "the free interval and the aligned requested subrange");
+        assert_eq!(block.carve(size, align, diag), expected);
+        assert_eq!(off.carve(size, align, &NoDiag::default()), expected);
+        assert_eq!(block.carve(1, 1, &NoDiag::default()), off.carve(1, 1, &NoDiag::default()));
+    }
+
+    for row in [ALIGN_ROW, EXTENT_ROW] {
+        let bound = Policy::new(4096, u64::MAX).block;
+        for (class, alignment) in [("alignment_at_most_block", bound), ("alignment_larger_than_block", 1 << 63)] {
+            let mut block = Block::new(vk::DeviceMemory::null(), bound);
+            assert_eq!(block.carve(bound - 1, 1, &NoDiag::default()), Some(0));
+            varied(diag, row, class, CARVE_PREMISES);
+            assert_eq!(block.carve(1, alignment, diag), None, "aligned start outside the free range");
+        }
+    }
+}
+
+const DEVICE_LOCAL_PREMISES: &str = "internal Vulkan image with no external memory handles";
+const CARVE_PREMISES: &str = "Vulkan allocation count at least 4096 and image alignment a power of two";
+const COMPRESSED_PREMISES: &str = "the fill selected HolePattern::CompressedBytes";
+const RECORDING_PREMISES: &str = "a replay VkRecorder constructed successfully and returned from cmd";
+const QUERY_PREMISES: &str = "a successfully created ordinary non-disjoint image, queried before binding";
+const CARVE_CLASSES: &[(&str, &str)] = &[
+    ("image_fixture", "alignment_at_most_block"),
+    ("image_fixture", "alignment_larger_than_block"),
+];
+
+fn test_all_local_indices<D: ImageDiagnostics>(diag: &D) -> bool {
+    (0..32).all(|ty| {
+        let req = vk::MemoryRequirements { size: 8192, alignment: 256, memory_type_bits: 1 << ty };
+        let mut report = vk::PhysicalDeviceMemoryProperties { memory_type_count: ty + 1, ..Default::default() };
+        report.memory_types[ty as usize].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        memplace::device_local_type(diag, req, &report) == Some(ty)
+    })
+}
+
+fn internal_image_type_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == [("image_fixture", "internal_image")]
+        && premises == DEVICE_LOCAL_PREMISES
+        && test_all_local_indices(&NoDiag::default())
+}
+
+fn bounded_carve_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    if classes != CARVE_CLASSES || premises != CARVE_PREMISES {
+        return false;
+    }
+    // Vulkan Required Limits gives 4096 as the min maxMemoryAllocationCount.
+    // Resource Creation says "The alignment member is a power of two."
+    // All offsets and sizes in a pooled block are bounded above by Policy's
+    // block limit at the largest heap and lowest allocation count. For each
+    // possible alignment, even rounding that bound up and then adding it
+    // fits in VkDeviceSize. This bounds every smaller offset and size.
+    let bound = memplace::Policy::new(4096, u64::MAX).block;
+    bound == 1 << 53 && (0..64).all(|shift| {
+        bound.checked_next_multiple_of(1 << shift).and_then(|at| at.checked_add(bound)).is_some()
+    })
+}
+
+fn test_compressed_formats<D: ImageDiagnostics>(diag: &D) -> bool {
+    // Vulkan core BC1 through BC7 form the full block-compressed native
+    // table. The format table has the same 8-/16-byte block interpretation.
+    [
+        (vk::Format::BC1_RGB_UNORM_BLOCK, 8), (vk::Format::BC1_RGB_SRGB_BLOCK, 8),
+        (vk::Format::BC1_RGBA_UNORM_BLOCK, 8), (vk::Format::BC1_RGBA_SRGB_BLOCK, 8),
+        (vk::Format::BC2_UNORM_BLOCK, 16), (vk::Format::BC2_SRGB_BLOCK, 16),
+        (vk::Format::BC3_UNORM_BLOCK, 16), (vk::Format::BC3_SRGB_BLOCK, 16),
+        (vk::Format::BC4_UNORM_BLOCK, 8), (vk::Format::BC4_SNORM_BLOCK, 8),
+        (vk::Format::BC5_UNORM_BLOCK, 16), (vk::Format::BC5_SNORM_BLOCK, 16),
+        (vk::Format::BC6H_UFLOAT_BLOCK, 16), (vk::Format::BC6H_SFLOAT_BLOCK, 16),
+        (vk::Format::BC7_UNORM_BLOCK, 16), (vk::Format::BC7_SRGB_BLOCK, 16),
+    ].into_iter().all(|(format, bytes)| {
+        matches!(start_pattern(format, false, false, false), Some(HolePattern::CompressedBytes))
+            && compressed_pattern(diag, format) == Ok(bytes)
+    })
+}
+
+fn compressed_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == [("image_fixture", "supported_compressed_format")]
+        && premises == COMPRESSED_PREMISES
+        && test_compressed_formats(&NoDiag::default())
+}
+
+fn recording_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    if classes != [("image_fixture", "native_input")] || premises != RECORDING_PREMISES {
+        return false;
+    }
+    let _device = crate::mem::test_state::DEVICE.lock();
+    if crate::gpu::vk::try_ctx().is_none() {
+        return false;
+    }
+    // Cmd is the same allocated handle across begin and settle. Allocation
+    // errors exit construction and begin errors stop before cmd returns.
+    let mut recorder = super::super::wifimg_fixture::recorder();
+    let cmd = recorder.cmd();
+    let ready = cmd != vk::CommandBuffer::null() && recorder.failed().is_none();
+    recorder.settle().is_ok() && ready
+}
+
+fn requirements_proof(classes: &[(&str, &str)], premises: &str) -> bool {
+    let _: vk::PFN_vkGetImageMemoryRequirements2 = ctx().device.fp_v1_1().get_image_memory_requirements2;
+    classes == [("image_fixture", "valid_created_image")] && premises == QUERY_PREMISES
+}
+
+pub(crate) fn fiximga_domains() -> [DomainProof<'static>; 6] {
+    use memplace::*;
+
+    [
+        DomainProof {
+            row: DEVICE_LOCAL_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.memory.type",
+            branch: "image.seal.memory.type.found",
+            source: "VkMemoryRequirements.memoryTypeBits",
+            premises: DEVICE_LOCAL_PREMISES,
+            classes: &[("image_fixture", "internal_image")],
+            // Vulkan Resource Creation requires a memoryTypeBits set bit for a
+            // DEVICE_LOCAL type when the external handleTypes is zero.
+            exclusion: "every allowed report has a compatible DEVICE_LOCAL bit; the search visits all reported indices",
+            test: "fiximga_witnesses",
+            executable: internal_image_type_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: COMPRESSED_PATTERN_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.create.compressed.pattern",
+            branch: "image.seal.create.compressed.pattern.compressed",
+            source: "Vulkan format texel block size and actual resident cells",
+            premises: COMPRESSED_PREMISES,
+            classes: &[("image_fixture", "supported_compressed_format")],
+            exclusion: "start_pattern selects compressed storage only when the same native format table resolves a compressed texel block",
+            test: "fiximga_witnesses",
+            executable: compressed_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: FILL_RECORD_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.create.recording",
+            branch: "image.seal.create.recording.ready",
+            source: "Recorder::failed and Vulkan command-buffer recording state",
+            premises: RECORDING_PREMISES,
+            classes: &[("image_fixture", "native_input")],
+            exclusion: "VkRecorder has no failed override, successful allocation returns a handle, and a begin error stops before cmd returns",
+            test: "fiximga_witnesses",
+            executable: recording_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: REQUIREMENTS_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.memory.requirements",
+            branch: "image.seal.memory.requirements.returned",
+            source: "VkMemoryRequirements2 and VkMemoryDedicatedRequirements",
+            premises: QUERY_PREMISES,
+            classes: &[("image_fixture", "valid_created_image")],
+            exclusion: "the Vulkan query fills its output structures and has no return status on this legal input domain",
+            test: "fiximga_witnesses",
+            executable: requirements_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: ALIGN_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.memory.alignment",
+            branch: "image.seal.memory.alignment.representable",
+            source: "VkMemoryRequirements.alignment",
+            premises: CARVE_PREMISES,
+            classes: CARVE_CLASSES,
+            exclusion: "block offsets are at most 2^53 and the highest power-of-two alignment is 2^63",
+            test: "fiximga_witnesses",
+            executable: bounded_carve_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+        DomainProof {
+            row: EXTENT_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "image.seal.memory.extent",
+            branch: "image.seal.memory.extent.representable",
+            source: "VkMemoryRequirements.size",
+            premises: CARVE_PREMISES,
+            classes: CARVE_CLASSES,
+            exclusion: "rounded block offsets are at most 2^63 and requested bytes are at most 2^53",
+            test: "fiximga_witnesses",
+            executable: bounded_carve_proof,
+            earlier_stop: None,
+            stop_inputs: &[],
+        },
+    ]
+}

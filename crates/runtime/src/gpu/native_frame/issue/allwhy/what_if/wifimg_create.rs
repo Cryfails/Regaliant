@@ -31,6 +31,10 @@ pub(crate) fn native(v: &mut Visits, proof: impl Into<Predicate>, rule: Rule, pa
     value: Option<u64>, reason: Option<&'static str>,
 ) {
     let predicate = proof.into();
+    if matches!(predicate.0, Producer::Create | Producer::Placement) {
+        v.image_shadow(rule, part, outcome, value, reason);
+        return;
+    }
     #[cfg(test)]
     {
         let source = match predicate.0 {
@@ -397,10 +401,7 @@ fn wifimg_create_catalogue_witness_audit() {
     }
     crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
     crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
-    let sealed_rows = [super::HOST_STAGING_ROW, super::MSAA_HOST_STAGING_ROW, super::DEVICE_STAGE_ROW,
-        super::DEPTH_DETILE_ROW, super::DEPTH_COMPUTE_ROW, super::DEPTH_EMPTY_ROW,
-        super::CREATE_IMAGE_ROW, super::BIND_IMAGE_ROW, super::DEDICATED_ALLOC_ROW,
-        super::BLOCK_ALLOC_ROW, super::BLOCK_RETRY_ROW];
+    let sealed_rows = super::STAGING_FIXTURE_ROWS;
     let catalogue = crate::seal_audit::catalogues::Catalogue::in_tree(crate::seal_audit::catalogues::runtime_path(), "wifimg").unwrap();
     let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter().filter(|r| sealed_rows.contains(&r.key)).collect();
     let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|e| sealed_rows.contains(&e.row)).collect();
@@ -418,10 +419,11 @@ fn wifimg_create_catalogue_witness_audit() {
         };
         let Some(&rule) = owned.iter().find(|rule| &rule.id == id) else { continue };
         assert!(seen.insert(*id), "duplicate owned check {id}");
+        // Create and placement evidence is gated by the shared seal audit.
+        // The older image reports remain available as descriptive fixture checks.
+        if owner.starts_with("images/create.rs::") || owner.starts_with("images/memplace.rs::") { continue; }
         if sealed_rows.iter().any(|row| row.check == *id) { continue; }
-        let expected = if owner.starts_with("images/create.rs::") { Predicate(Producer::Create) }
-            else if owner.starts_with("images/memplace.rs::") { Predicate(Producer::Placement) }
-            else if owner.starts_with("images/depth_restore.rs::") { Predicate(Producer::Restore) }
+        let expected = if owner.starts_with("images/depth_restore.rs::") { Predicate(Producer::Restore) }
             else {
                 missing.push(format!("{id}: unexpected owner {owner}"));
                 continue;

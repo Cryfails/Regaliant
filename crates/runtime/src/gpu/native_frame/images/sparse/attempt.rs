@@ -483,11 +483,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn observe_saved_residency_layout(
         records: &make::State, base: u64, entry: &super::super::Entry, planes: &mut super::feed::ReplayPlanes,
     ) {
-        let Some(record) = entry.sparse.and_then(|id| records.record(id)) else { return };
+        let Some(id) = entry.sparse else { return };
+        let Some(record) = records.record(id) else { return };
         let Ok(layout) = &entry.layout else { return };
         let primary = ImageUnits { layout: layout.clone(), base, layers: record.layers, levels: record.levels, fs: record.fs };
         let geometry = ImagePlanes { primary, stencil: record.stencil.as_deref().cloned(), meta: record.extra.meta };
         planes.register_units(base, record.units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
+        let range = |(base, len)| GuestRange { base, len };
+        if let Some(primary) = entry.range {
+            planes.register_feed(id, record.image, range(primary), [entry.stencil.map(range), entry.metadata_range().map(range)],
+                Box::new(geometry), &record.units);
+        }
     }
 
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
@@ -712,6 +718,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
             let geometry = ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta };
             v.replay_planes.register_units(p.base, units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
+            let extras = [stencil_whole.filter(|_| guest.is_some()), p.depth_layout.and_then(|p| p.htile_range())];
+            v.replay_planes.register_feed(id, image, whole, extras, Box::new(geometry), &units);
         });
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         if let Some(lane) = &self.sparse.lane {
@@ -784,6 +792,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The feed stops following sparse image `id`.
     fn sparse_forget_follow(&self, id: SparseId) {
+        if D::WHAT_IF {
+            self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.unregister_feed(id));
+        }
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.unregister(id));
         }

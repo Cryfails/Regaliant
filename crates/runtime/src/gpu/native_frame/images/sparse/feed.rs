@@ -512,7 +512,11 @@ fn census_input<'a, P: EvaluationPolicy>(
         let premise = row == CENSUS_EMPTY_ROW || row == CENSUS_DEDUP_ROW;
         let class = if premise { "feed_state" } else if extent.is_some() { "declared_interval" } else { "no_interval" };
         let provenance = match run {
-            Run::Replay { .. } => Provenance::Exact { facts: "followed images and saved map change ranges in Feed" },
+            Run::Replay { .. } => Provenance::Exact { facts: if premise {
+                "saved mapchg lines and the replay feed registration epoch and census key"
+            } else {
+                "registered sparse image unit extent against the replay's merged saved mapchg ranges"
+            } },
             Run::Fixture if premise => Provenance::Premise {
                 missing: "saved map change lines at the feed call",
                 preserved: "native feed registration epoch and previous census key",

@@ -2,7 +2,7 @@
 
 use crate::gpu::native_frame::{
     compute::GuestRange,
-    file_host::Save,
+    file_host::{Meta, Save},
     issue::allwhy::what_if::{
         On, Policy, Scope,
         wifimg::{
@@ -15,7 +15,10 @@ use crate::gpu::native_frame::{
 use crate::mem::{self, BackingMapping, MapChange, MapOperation, MapRec, VmaKind};
 use ash::vk;
 use rdna::seal::{Evaluation, Input, Occurrence, Off, Provenance, RowKey, Run};
-use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, sync::Arc};
+
+use super::{Feed, UnitMap};
+use super::super::{Part, Residency, SparseId};
 
 #[path = "feed_replay/saved_planes.rs"]
 mod saved_planes;
@@ -97,6 +100,9 @@ pub(in crate::gpu::native_frame) struct ReplayPlanes {
     residency: BTreeMap<u64, Vec<Vec<Span>>>,
     dense: BTreeMap<u64, super::super::dense::Dense>,
     copy_samples: BTreeMap<u64, u32>,
+    // Only images the replay actually made sparse can enter the feed census.
+    // The plane index above also contains candidates with unproved lifetimes.
+    census: RefCell<Feed>,
 }
 
 impl ReplayPlanes {
@@ -211,6 +217,24 @@ impl ReplayPlanes {
         dense: &super::super::dense::Dense,
     ) {
         self.dense.insert(dense.base, dense.clone());
+    }
+
+    pub(in crate::gpu::native_frame::images::sparse) fn register_feed(
+        &mut self, id: SparseId, image: vk::Image, primary: GuestRange, extra: [Option<GuestRange>; 2],
+        map: Box<dyn UnitMap + Send>, units: &[(Part, Residency)],
+    ) {
+        let spans: Vec<_> = std::iter::once(primary).chain(extra.into_iter().flatten())
+            .map(|range| (range.base, range.base + range.len)).collect();
+        // The saved feed never follows the kernel log, so its live cursor starts at zero.
+        self.census.get_mut().register_planes(id, image, &spans, map, units.to_vec(), 0);
+    }
+
+    pub(in crate::gpu::native_frame::images::sparse) fn unregister_feed(&mut self, id: SparseId) {
+        self.census.get_mut().unregister(id);
+    }
+
+    fn count_feed_changes(&self, meta: &Meta, frame: usize, run: Run, scope: &mut Scope) -> u64 {
+        self.census.borrow_mut().replay_changes_with::<On>(&meta.mapchg[frame], On::seal_batch(scope), run)
     }
 }
 
@@ -501,6 +525,7 @@ impl MappingTable {
 
 #[derive(Default)]
 struct MapCounts {
+    replay_units: u64,
     exact: usize,
     domain: usize,
     passes: usize,
@@ -1557,6 +1582,9 @@ pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
     scope: &mut Scope,
 ) {
     let counts = observe_saved_frame(save, frame, planes, scope);
+    if counts.replay_units != 0 {
+        crate::info!("{} frame={frame} units={}", super::name::PRT_REPLAY_MAP_CHANGE, counts.replay_units);
+    }
     if counts.exact + counts.domain == 0 && counts.command_joins == CommandJoinCounts::default()
         && counts.input_gaps.is_empty()
     {
@@ -1628,7 +1656,9 @@ fn observe_saved_frame(
         .collect();
     let gen0 = save.meta.maps[frame].as_ref().map_or(0, |meta| meta.gen0);
     let saved = SavedPlaneIndex::read(save, frame, gen0);
-    observe_map_changes(
+    let run = saved.run.expect("saved plane scan has a replay identity");
+    let replay_units = planes.count_feed_changes(&save.meta, frame, run, scope);
+    let mut counts = observe_map_changes(
         changes,
         hold.as_deref(),
         &exact,
@@ -1637,7 +1667,9 @@ fn observe_saved_frame(
         planes,
         &saved,
         scope,
-    )
+    );
+    counts.replay_units = replay_units;
+    counts
 }
 
 #[cfg(test)]
@@ -1648,6 +1680,59 @@ pub(super) mod tests {
 
     const BASE: u64 = crate::mem::GUEST_BASE;
     const OTHER: u64 = BASE + 8 * PAGE;
+
+    #[test]
+    fn wifimg_fiximgk2_replay_feed_records_consumed_decisions() {
+        use super::super::super::Unit;
+        use rdna::seal::{InputKind, Outcome};
+
+        struct PairedPlane;
+        impl UnitMap for PairedPlane {
+            fn units(&self, _: &[Span]) -> Result<Vec<(Part, Residency)>, &'static str> {
+                panic!("the replay feed does not requery residency");
+            }
+            fn extent(&self, _: Part) -> Option<Span> { Some((BASE, BASE + PAGE)) }
+            fn second_extent(&self, _: Part) -> Option<Span> { Some((OTHER, OTHER + PAGE)) }
+        }
+
+        let meta = Meta::parse(&format!(
+            "format=NFSAVE1\nscreen=test\nexe=test.exe\nframes=2\nframe.0.flip=2\nframe.1.flip=3\nmapchg.1.0=7 {OTHER:x} {:x}\n",
+            OTHER + PAGE,
+        )).unwrap();
+        let mut planes = ReplayPlanes::default();
+        let mut scope = Scope::default();
+        let run = Run::Replay { capture: 7 };
+        assert_eq!(planes.count_feed_changes(&meta, 0, run, &mut scope), 0);
+        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
+
+        let id = SparseId(3);
+        planes.register_feed(id, vk::Image::null(), GuestRange { base: BASE, len: PAGE },
+            [Some(GuestRange { base: OTHER, len: PAGE }), None], Box::new(PairedPlane),
+            &[(Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::NonResident)]);
+        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 1);
+        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
+        planes.unregister_feed(id);
+        assert_eq!(planes.count_feed_changes(&meta, 1, run, &mut scope), 0);
+
+        let got: Vec<_> = scope.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
+            .map(|(witness, _, input)| {
+                assert_eq!(input.run, run);
+                assert_eq!(input.provenance.kind(), InputKind::Exact);
+                (input.row.check, witness.branch(), witness.outcome(), input.occurrence.generation)
+            }).collect();
+        assert_eq!(got, [
+            ("census:range_images_empty", "image.sparse.census.ready.no_lines", Outcome::Fail, 0),
+            ("census:range_images_empty", "image.sparse.census.ready.no_images", Outcome::Fail, 0),
+            ("census:range_images_empty", "image.sparse.census.ready.followed", Outcome::Pass, 1),
+            ("census:dedup", "image.sparse.census.fresh.new_key", Outcome::Pass, 1),
+            ("census:primary_unit_extent", "image.sparse.census.extent.before", Outcome::Fail, 1),
+            ("census:secondary_unit_extent", "image.sparse.census.extent.meets", Outcome::Pass, 1),
+            ("census:range_images_empty", "image.sparse.census.ready.followed", Outcome::Pass, 1),
+            ("census:dedup", "image.sparse.census.fresh.repeated", Outcome::Fail, 1),
+            ("census:range_images_empty", "image.sparse.census.ready.no_images", Outcome::Fail, 2),
+        ]);
+        assert_eq!(std::mem::size_of::<rdna::seal::Evaluation<'static, Off>>(), 0);
+    }
 
     fn row(start: u64, size: u64, kind: VmaKind, physical: u64) -> MapRec {
         MapRec {

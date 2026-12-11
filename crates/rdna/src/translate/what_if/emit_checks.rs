@@ -801,7 +801,7 @@ impl Field {
 }
 
 macro_rules! field {
-    ($name:ident, $id:literal, $refusal:literal, $source:expr) => {
+    ($name:ident, $id:literal, $refusal:expr, $source:expr) => {
         const $name: &Field = &Field {
             site: Site {
                 id: $id,

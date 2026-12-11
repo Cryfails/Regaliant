@@ -1775,6 +1775,27 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
 
 const LOGIC_BLEND_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
 
+const VIEWPORT_CLASSES: [&str; 16] = [
+    "viewport0", "viewport1", "viewport2", "viewport3",
+    "viewport4", "viewport5", "viewport6", "viewport7",
+    "viewport8", "viewport9", "viewport10", "viewport11",
+    "viewport12", "viewport13", "viewport14", "viewport15",
+];
+
+#[inline]
+fn state_viewport<const SEAL: bool>(
+    vte: u32, words: [u32; 6], range_free: bool, negative_one: bool, viewport: usize, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<[u32; 6], &'static str> {
+    use super::drawstate as ds;
+    if SEAL && let Some(mut evaluation) = visit.and_then(|visit| {
+        visit.exact_guard_evaluation("draw.state.viewport", 0, Some(VIEWPORT_CLASSES[viewport]))
+    }) {
+        ds::admit_viewport(&mut evaluation, vte, words, range_free, negative_one)
+    } else {
+        ds::viewport(vte, words, range_free, negative_one)
+    }
+}
+
 fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>,
     mut shadow: Option<&mut DrawVisit<'_>>,
@@ -1790,7 +1811,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
-    let viewport = state_predicate::viewport::<false>(ctx(regs, 0x28818), console, range_free, negative_one).value?;
+    let viewport = state_viewport::<SEAL>(ctx(regs, 0x28818), console, range_free, negative_one, 0, shadow.as_deref_mut())?;
     let (rects, vport) = targets::scissor_words(regs);
     let s = scissor_of(rects, vport, area);
     let scissor = vk::Rect2D {
@@ -1801,14 +1822,32 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         Some(only) => (ctx(regs, 0x28814) & !3) | only,
         None => ctx(regs, 0x28814),
     };
-    let polygon = state_predicate::polygon_mode::<false>(mode, false).value?;
+    let polygon = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.polygon", 0, None))
+    {
+        ds::admit_polygon_mode(&mut evaluation, mode, false)
+    } else {
+        ds::polygon_mode(mode, false)
+    }?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    let point_size = state_predicate::points::<false>(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04)).value?;
+    let point_size = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.point_size", 0, None))
+    {
+        ds::admit_points(&mut evaluation, topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))
+    } else {
+        ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))
+    }?;
     state_predicate::assembly::<false>(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines).value?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
-    state_predicate::vertex_outputs::<false>(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL).value?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.vertex_outputs", 0, None))
+    {
+        ds::admit_vs_out_outputs(&mut evaluation, ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)
+    } else {
+        ds::vs_out_outputs(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)
+    }?;
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.shader_control", 0, None))
     {
@@ -1824,7 +1863,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
     let stencil = state_predicate::stencil::<false>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test).value?;
-    let (bias_on, bias, _, bias_unit) = state_predicate::depth_bias::<false>(regs, mode, false, t.depth.map(|d| d.format)).value?;
+    let (bias_on, bias, _, bias_unit) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bias", 0, None))
+    {
+        ds::admit_depth_bias(&mut evaluation, regs, mode, false, t.depth.map(|d| d.format))
+    } else {
+        ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))
+    }?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1840,7 +1885,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         bias,
     };
     let (depth_clamp, depth_clip, discard) =
-        state_predicate::clip_volume::<false>(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]).value?;
+        if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
+        {
+            ds::admit_clip_volume(&mut evaluation, ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+        } else {
+            ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+        }?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
     let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
@@ -1868,8 +1919,18 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 extra.push((Viewport(viewport), vk::Rect2D::default()));
                 continue;
             }
-            let v = state_predicate::viewport::<false>(ctx(regs, 0x28818), words, range_free, negative_one).value?;
-            if !state_predicate::viewport_clamp::<false>(ctx(regs, 0x28810), ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), [v[4], v[5]], clamp_range).value {
+            let v = state_viewport::<SEAL>(ctx(regs, 0x28818), words, range_free, negative_one, n as usize, shadow.as_deref_mut())?;
+            let clip = ctx(regs, 0x28810);
+            let zmin = ctx(regs, 0x282D0 + 8 * n);
+            let zmax = ctx(regs, 0x282D4 + 8 * n);
+            let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(VIEWPORT_CLASSES[n as usize]))
+            }) {
+                ds::admit_viewport_clamp_matches(&mut evaluation, clip, zmin, zmax, [v[4], v[5]], clamp_range)
+            } else {
+                ds::viewport_clamp_matches(clip, zmin, zmax, [v[4], v[5]], clamp_range)
+            };
+            if !fits {
                 return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
             }
             let (rects, vport) = targets::scissor_words_at(regs, n);
@@ -3610,8 +3671,27 @@ fn range_offset_aligned(offset: u64, align: u64) -> bool {
 }
 
 #[inline]
+pub(super) fn admit_range_alignment<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offset: u64, align: u64,
+) -> bool {
+    let result = range_aligned_predicate(evaluation, offset, align);
+    rdna::consume_decision!(P, evaluation, "draw.range.alignment.consume", result)
+}
+
+#[inline]
+fn range_aligned_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, offset: u64, align: u64,
+) -> bool {
+    if offset % align == 0 {
+        rdna::decide!(P, evaluation, "draw.range.alignment.aligned", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.range.alignment.misaligned", false)
+    }
+}
+
+#[inline]
 fn range_offset_aligned_check<const OBSERVE: bool>(offset: u64, align: u64) -> ProductionCheck<bool> {
-    let value = offset % align == 0;
+    let value = admit_range_alignment(&mut rdna::seal::Evaluation::off(), offset, align);
     ProductionCheck::new::<OBSERVE>("draw.rs::range_offset_aligned_check", value, |value| {
         if *value { Ok(()) } else { Err("draw_range_misaligned") }
     })
@@ -3709,8 +3789,27 @@ fn draw_predication<const REPORT: bool>(predicated: bool, visit: Option<&mut Dra
 }
 
 #[inline]
+pub(super) fn admit_cb_resolve_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    let result = color_route_predicate(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "draw.color_route.consume", result)
+}
+
+#[inline]
+fn color_route_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    if mode == targets::CB_MODE_RESOLVE {
+        rdna::decide!(P, evaluation, "draw.color_route.resolve", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_route.geometry", false)
+    }
+}
+
+#[inline]
 pub(super) fn resolve_route<const REPORT: bool>(mode: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let resolve = mode == targets::CB_MODE_RESOLVE;
+    let resolve = admit_cb_resolve_mode(&mut rdna::seal::Evaluation::off(), mode);
     if REPORT && let Some(visit) = visit {
         visit.branch_for(allwhy::what_if::Rule::DrawRoute, 0, if resolve { Edge::Pass } else { Edge::Fail },
             Some(u64::from(mode)), None, DecisionForm::Selector("resolve"));
@@ -3727,9 +3826,18 @@ fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope
             resolve_route::<true>(mode, Some(&mut Visit { at, scope: shadow }));
         }
         None => {
-            use allwhy::what_if::wifdraw;
-            // MODE is three bits. Enumerate each encoding through route admission.
-            shadow.check(at, Rule::DrawRoute, 0, wifdraw::field(None, 8, targets::is_cb_resolve_mode), None);
+            let mut visit = Visit { at, scope: shadow };
+            let mut resolve_bits = 0;
+            // MODE is three bits. A missing value permits all eight encodings.
+            for mode in 0..8 {
+                let resolve = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.color_route", "cb_route") {
+                    admit_cb_resolve_mode(&mut evaluation, mode)
+                } else {
+                    targets::is_cb_resolve_mode(mode)
+                };
+                resolve_bits |= u64::from(resolve) << mode;
+            }
+            shadow.check(at, Rule::DrawRoute, 0, Outcome::Finite { encodings: 8, pass_bits: resolve_bits }, None);
         }
     }
     if mode.is_some_and(targets::is_cb_resolve_mode) {
@@ -4400,8 +4508,27 @@ fn index_start(base: u64, offset: u32, width: u64) -> Option<u64> {
 }
 
 #[inline]
+pub(super) fn admit_index_address<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32, width: u64,
+) -> Option<u64> {
+    let result = index_address_predicate(evaluation, base, offset, width);
+    rdna::consume_decision!(P, evaluation, "draw.index.byte_address.consume", result)
+}
+
+#[inline]
+fn index_address_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32, width: u64,
+) -> Option<u64> {
+    if let Some(address) = base.checked_add(u64::from(offset) * width) {
+        rdna::decide!(P, evaluation, "draw.index.byte_address.address", Some(address))
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.byte_address.overflow", None)
+    }
+}
+
+#[inline]
 fn index_start_check<const OBSERVE: bool>(base: u64, offset: u32, width: u64) -> ProductionCheck<Option<u64>> {
-    let value = base.checked_add(u64::from(offset) * width);
+    let value = admit_index_address(&mut rdna::seal::Evaluation::off(), base, offset, width);
     ProductionCheck::new::<OBSERVE>("draw.rs::index_start_check", value, |value| {
         if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
     })
@@ -4412,8 +4539,27 @@ fn indirect_start(base: u64, offset: u32) -> Option<u64> {
 }
 
 #[inline]
+pub(super) fn admit_indirect_address<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32,
+) -> Option<u64> {
+    let result = indirect_address_predicate(evaluation, base, offset);
+    rdna::consume_decision!(P, evaluation, "draw.indirect.byte_address.consume", result)
+}
+
+#[inline]
+fn indirect_address_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, base: u64, offset: u32,
+) -> Option<u64> {
+    if let Some(address) = base.checked_add(u64::from(offset)) {
+        rdna::decide!(P, evaluation, "draw.indirect.byte_address.address", Some(address))
+    } else {
+        rdna::decide!(P, evaluation, "draw.indirect.byte_address.overflow", None)
+    }
+}
+
+#[inline]
 fn indirect_start_check<const OBSERVE: bool>(base: u64, offset: u32) -> ProductionCheck<Option<u64>> {
-    let value = base.checked_add(u64::from(offset));
+    let value = admit_indirect_address(&mut rdna::seal::Evaluation::off(), base, offset);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_start_check", value, |value| {
         if value.is_some() { Ok(()) } else { Err(hole::ARENA_GAP) }
     })

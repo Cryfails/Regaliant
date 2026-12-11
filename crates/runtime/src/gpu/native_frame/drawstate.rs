@@ -379,10 +379,25 @@ fn visible_faces(mode: u32, rect: bool) -> (bool, bool) {
 /// `POLY_MODE = polygon_mode != X_DRAW_TRIANGLES` and both types from the Vulkan polygon mode, `radv_emit_raster_state`). Vulkan
 /// has one polygon mode: the two types must agree for the faces that rasterize. Any other type value is not defined.
 pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static str> {
+    admit_polygon_mode(&mut rdna::seal::Evaluation::off(), mode, rect)
+}
+
+#[inline]
+pub(super) fn admit_polygon_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32, rect: bool,
+) -> Result<vk::PolygonMode, &'static str> {
+    let result = polygon_mode_predicate(evaluation, mode, rect);
+    rdna::consume_decision!(P, evaluation, "draw.state.polygon.consume", result)
+}
+
+#[inline]
+fn polygon_mode_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32, rect: bool,
+) -> Result<vk::PolygonMode, &'static str> {
     match (mode >> 3) & 3 {
-        0 => return Ok(vk::PolygonMode::FILL),
+        0 => return rdna::decide!(P, evaluation, "draw.state.polygon.fixed", Ok(vk::PolygonMode::FILL)),
         1 => {}
-        _ => return Err("polygon_mode_unsupported"),
+        _ => return rdna::decide!(P, evaluation, "draw.state.polygon.unknown_mode", Err("polygon_mode_unsupported")),
     }
     let ty = |t: u32| match t & 7 {
         0 => Ok(vk::PolygonMode::POINT),
@@ -390,12 +405,19 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
         2 => Ok(vk::PolygonMode::FILL),
         _ => Err(refusal::POLYGON_PTYPE),
     };
-    let (front, back) = (ty(mode >> 5)?, ty(mode >> 8)?);
+    let front = match ty(mode >> 5) {
+        Ok(polygon) => polygon,
+        Err(name) => return rdna::decide!(P, evaluation, "draw.state.polygon.front_type", Err(name)),
+    };
+    let back = match ty(mode >> 8) {
+        Ok(polygon) => polygon,
+        Err(name) => return rdna::decide!(P, evaluation, "draw.state.polygon.back_type", Err(name)),
+    };
     match visible_faces(mode, rect) {
-        (true, true) if front != back => Err(refusal::POLYGON_FACES),
-        (true, _) => Ok(front),
-        (false, true) => Ok(back),
-        (false, false) => Ok(vk::PolygonMode::FILL),
+        (true, true) if front != back => rdna::decide!(P, evaluation, "draw.state.polygon.different_faces", Err(refusal::POLYGON_FACES)),
+        (true, _) => rdna::decide!(P, evaluation, "draw.state.polygon.front", Ok(front)),
+        (false, true) => rdna::decide!(P, evaluation, "draw.state.polygon.back", Ok(back)),
+        (false, false) => rdna::decide!(P, evaluation, "draw.state.polygon.culled", Ok(vk::PolygonMode::FILL)),
     }
 }
 
@@ -471,16 +493,31 @@ pub fn depth_bias_unit(fmt_cntl: u32, format: vk::Format) -> Result<BiasUnit, &'
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
 /// attachment has nothing to bias.
 pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>, bool, BiasUnit), &'static str> {
+    admit_depth_bias(&mut rdna::seal::Evaluation::off(), regs, mode, rect, depth)
+}
+
+#[inline]
+pub(super) fn admit_depth_bias<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>,
+) -> Result<(bool, Option<[u32; 3]>, bool, BiasUnit), &'static str> {
+    let result = depth_bias_predicate(evaluation, regs, mode, rect, depth);
+    rdna::consume_decision!(P, evaluation, "draw.state.depth_bias.consume", result)
+}
+
+#[inline]
+fn depth_bias_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>,
+) -> Result<(bool, Option<[u32; 3]>, bool, BiasUnit), &'static str> {
     // A draw with no depth attachment has nothing to bias (whatever the faces say).
-    if depth.is_none() {
-        return Ok((false, None, false, BiasUnit::Format));
-    }
+    let Some(format) = depth else {
+        return rdna::decide!(P, evaluation, "draw.state.depth_bias.no_attachment", Ok((false, None, false, BiasUnit::Format)));
+    };
     let (front, back) = visible_faces(mode, rect);
     let en = |bit: u32| mode & (1 << bit) != 0;
     let [clamp, front_scale, front_offset, back_scale, back_offset] = [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a));
     // The face the state is taken from, and whether the other rasterized face has the same state.
     let (enabled, scale, offset, approx) = match (front, back) {
-        (false, false) => return Ok((false, None, false, BiasUnit::Format)),
+        (false, false) => return rdna::decide!(P, evaluation, "draw.state.depth_bias.culled", Ok((false, None, false, BiasUnit::Format))),
         (true, false) => (en(11), front_scale, front_offset, false),
         (false, true) => (en(12), back_scale, back_offset, false),
         (true, true) => {
@@ -489,11 +526,13 @@ pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>)
         }
     };
     if !enabled {
-        return Ok((false, None, approx, BiasUnit::Format));
+        return rdna::decide!(P, evaluation, "draw.state.depth_bias.disabled", Ok((false, None, approx, BiasUnit::Format)));
     }
-    let Some(format) = depth else { return Ok((false, None, approx, BiasUnit::Format)) };
-    let unit = depth_bias_unit(ctx(regs, 0x28B78), format)?;
-    Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx, unit))
+    let unit = match depth_bias_unit(ctx(regs, 0x28B78), format) {
+        Ok(unit) => unit,
+        Err(name) => return rdna::decide!(P, evaluation, "draw.state.depth_bias.unit", Err(name)),
+    };
+    rdna::decide!(P, evaluation, "draw.state.depth_bias.bias", Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx, unit)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -623,15 +662,30 @@ pub fn stencil_ops_commute(state: &crate::gpu::native_pass::direct::part::EmitSt
 /// takes the range as it is). `range_free` says the depth attachment is not fixed-point (a float format, or none): only then is
 /// a range outside [0, 1] taken, and then it must be finite.
 pub fn viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> Result<[u32; 6], &'static str> {
+    admit_viewport(&mut rdna::seal::Evaluation::off(), vte, console, range_free, negative_one)
+}
+
+#[inline]
+pub(super) fn admit_viewport<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, vte: u32, console: [u32; 6], range_free: bool, negative_one: bool,
+) -> Result<[u32; 6], &'static str> {
+    let result = viewport_predicate(evaluation, vte, console, range_free, negative_one);
+    rdna::consume_decision!(P, evaluation, "draw.state.viewport.consume", result)
+}
+
+#[inline]
+fn viewport_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, vte: u32, console: [u32; 6], range_free: bool, negative_one: bool,
+) -> Result<[u32; 6], &'static str> {
     if vte & 0x3F != 0x3F {
-        return Err(refusal::VIEWPORT_TRANSFORM);
+        return rdna::decide!(P, evaluation, "draw.state.viewport.partial_transform", Err(refusal::VIEWPORT_TRANSFORM));
     }
     if vte & 0x300 != 0 {
-        return Err(refusal::VIEWPORT_VERTEX_FORMAT);
+        return rdna::decide!(P, evaluation, "draw.state.viewport.vertex_format", Err(refusal::VIEWPORT_VERTEX_FORMAT));
     }
     let [xs, xo, ys, yo, zs, zo] = console.map(f32::from_bits);
     if xs == 0.0 || ys == 0.0 || !xs.is_finite() || !ys.is_finite() || !xo.is_finite() || !yo.is_finite() {
-        return Err(refusal::VIEWPORT_SCALE);
+        return rdna::decide!(P, evaluation, "draw.state.viewport.scale", Err(refusal::VIEWPORT_SCALE));
     }
     // The viewport transform of a Vulkan viewport (Vulkan, Controlling the Viewport): oz = minDepth and pz = maxDepth - minDepth,
     // or with negativeOneToOne (VK_EXT_depth_clip_control) oz = (maxDepth + minDepth) / 2 and pz = (maxDepth - minDepth) / 2
@@ -639,9 +693,9 @@ pub fn viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: boo
     let (zmin, zmax) = if negative_one { (zo - zs, zo + zs) } else { (zo, zo + zs) };
     let unit = (0.0..=1.0).contains(&zmin) && (0.0..=1.0).contains(&zmax);
     if !unit && !(range_free && zmin.is_finite() && zmax.is_finite()) {
-        return Err(refusal::VIEWPORT_DEPTH_RANGE);
+        return rdna::decide!(P, evaluation, "draw.state.viewport.depth_range", Err(refusal::VIEWPORT_DEPTH_RANGE));
     }
-    Ok([xo - xs, yo - ys, 2.0 * xs, 2.0 * ys, zmin, zmax].map(f32::to_bits))
+    rdna::decide!(P, evaluation, "draw.state.viewport.mapped", Ok([xo - xs, yo - ys, 2.0 * xs, 2.0 * ys, zmin, zmax].map(f32::to_bits)))
 }
 
 /// What PA_CL_CLIP_CNTL, DB_RENDER_OVERRIDE and PA_SC_VPORT_ZMIN/ZMAX say about the clip volume, as Vulkan's three states:
@@ -668,35 +722,50 @@ pub fn viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: boo
 ///   state and the draw is recorded with that named hole (`depth_clip_near_far_differ`); the exact form needs a clip distance
 ///   in the translated vertex stage (the translator lane).
 pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> Result<(bool, bool, bool), &'static str> {
+    admit_clip_volume(&mut rdna::seal::Evaluation::off(), clip, render_override, zmin, zmax, depth)
+}
+
+#[inline]
+pub(super) fn admit_clip_volume<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2],
+) -> Result<(bool, bool, bool), &'static str> {
+    let result = clip_volume_predicate(evaluation, clip, render_override, zmin, zmax, depth);
+    rdna::consume_decision!(P, evaluation, "draw.state.clip_volume.consume", result)
+}
+
+#[inline]
+fn clip_volume_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2],
+) -> Result<(bool, bool, bool), &'static str> {
     // DX_CLIP_SPACE_DEF clear is the clip volume -w <= z <= w, which VK_EXT_depth_clip_control's `negativeOneToOne` is (RADV writes
     // DX_CLIP_SPACE_DEF = !negativeOneToOne). Its near plane is z = -w, where the vertex stage's clip distance for a one-sided z
     // clip disable (`clip_plane_bits`) is z: that combination is refused; both planes clipped or both unclipped need none.
     if clip & (1 << 19) == 0 && clip_approximated(clip) {
-        return Err(refusal::CLIP_SPACE);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.clip_space", Err(refusal::CLIP_SPACE));
     }
     if clip & (1 << 16) != 0 {
-        return Err(refusal::CLIP_DISABLED);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.clip_disabled", Err(refusal::CLIP_DISABLED));
     }
     if clip & 0x3F != 0 {
-        return Err(refusal::CLIP_PLANES);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.user_planes", Err(refusal::CLIP_PLANES));
     }
     if clip & (1 << 18) != 0 {
-        return Err(refusal::CLIP_EDGE_FLAG);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.edge_flag", Err(refusal::CLIP_EDGE_FLAG));
     }
     let discard = clip & (1 << 22) != 0;
     if clip & (3 << 26) == 0 {
-        return Ok((false, true, discard));
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.normal_clip", Ok((false, true, discard)));
     }
     if render_override & (1 << 16) != 0 {
-        return Err(refusal::CLAMP_OFF);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.clamp_disabled", Err(refusal::CLAMP_OFF));
     }
     // The hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0, which must be an ordered range of numbers; when it is not the
     // viewport's, the draw has its own clamp range (`clamp_range`).
     let _ = depth;
     if !(f32::from_bits(zmin) <= f32::from_bits(zmax)) {
-        return Err(refusal::CLAMP_RANGE);
+        return rdna::decide!(P, evaluation, "draw.state.clip_volume.reversed_range", Err(refusal::CLAMP_RANGE));
     }
-    Ok((true, false, discard))
+    rdna::decide!(P, evaluation, "draw.state.clip_volume.clamped", Ok((true, false, discard)))
 }
 
 /// The depth clamp range of a draw whose clamp is on (a Z clip disable is set, `clip_volume`) when it is not the viewport's range:
@@ -1085,10 +1154,25 @@ pub(super) fn assembly_checks(mode: u32, window_offset: u32, vs_out: u32, strmou
 /// state for it (`refusal::VS_OUT_EDGE_FLAG`, the polygon mode text). `fill`: the polygon mode is fill (`PolygonMode::FILL`). The layer
 /// and the viewport index are `vs_out_layers` and `vs_out_viewports`' rules. Cost: one compare per draw.
 pub fn vs_out_outputs(vs_out: u32, fill: bool) -> Result<(), &'static str> {
+    admit_vs_out_outputs(&mut rdna::seal::Evaluation::off(), vs_out, fill)
+}
+
+#[inline]
+pub(super) fn admit_vs_out_outputs<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, vs_out: u32, fill: bool,
+) -> Result<(), &'static str> {
+    let result = vs_out_outputs_predicate(evaluation, vs_out, fill);
+    rdna::consume_decision!(P, evaluation, "draw.state.vertex_outputs.consume", result)
+}
+
+#[inline]
+fn vs_out_outputs_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, vs_out: u32, fill: bool,
+) -> Result<(), &'static str> {
     if vs_out & (1 << 17) != 0 && !fill {
-        return Err(refusal::VS_OUT_EDGE_FLAG);
+        return rdna::decide!(P, evaluation, "draw.state.vertex_outputs.edge_flag", Err(refusal::VS_OUT_EDGE_FLAG));
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "draw.state.vertex_outputs.admissible", Ok(()))
 }
 
 /// The layers of the rendering a draw whose vertex stage writes `Layer` needs: `None` for every draw that writes no layer (the rendering is
@@ -1146,18 +1230,38 @@ pub fn viewport_unprogrammed(console: [u32; 6]) -> bool {
 /// or with VK_EXT_depth_clamp_control's user range to that one range for every viewport (`user`, viewport 0's `clamp_range`). No clamp
 /// (both Z clip disables clear): always true. `depth`: the viewport's own depth range words (`viewport`'s fifth and sixth). Pure.
 pub fn viewport_clamp_matches(clip: u32, zmin: u32, zmax: u32, depth: [u32; 2], user: Option<[u32; 2]>) -> bool {
+    admit_viewport_clamp_matches(&mut rdna::seal::Evaluation::off(), clip, zmin, zmax, depth, user)
+}
+
+#[inline]
+pub(super) fn admit_viewport_clamp_matches<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clip: u32, zmin: u32, zmax: u32, depth: [u32; 2], user: Option<[u32; 2]>,
+) -> bool {
+    let result = viewport_clamp_matches_predicate(evaluation, clip, zmin, zmax, depth, user);
+    rdna::consume_decision!(P, evaluation, "draw.state.viewport_clamp.consume", result)
+}
+
+#[inline]
+fn viewport_clamp_matches_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clip: u32, zmin: u32, zmax: u32, depth: [u32; 2], user: Option<[u32; 2]>,
+) -> bool {
     if clip & (3 << 26) == 0 {
-        return true;
+        return rdna::decide!(P, evaluation, "draw.state.viewport_clamp.clip_enabled", true);
     }
     let (lo, hi) = (f32::from_bits(zmin), f32::from_bits(zmax));
     if !(lo <= hi) {
-        return false;
+        return rdna::decide!(P, evaluation, "draw.state.viewport_clamp.unordered", false);
     }
     let [a, b] = depth.map(f32::from_bits);
     let own = (a.min(b), a.max(b));
-    match user {
-        Some(r) => (f32::from_bits(r[0]), f32::from_bits(r[1])) == (lo, hi),
-        None => own == (lo, hi),
+    let wanted = match user {
+        Some(r) => (f32::from_bits(r[0]), f32::from_bits(r[1])),
+        None => own,
+    };
+    if wanted == (lo, hi) {
+        rdna::decide!(P, evaluation, "draw.state.viewport_clamp.range_matches", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.viewport_clamp.range_mismatch", false)
     }
 }
 
@@ -1186,24 +1290,39 @@ pub fn provoking_last(mode: u32) -> bool {
 /// square) `point_size_not_square`; MIN_SIZE above MAX_SIZE `point_size_limits_inverted`; the clamped size zero `point_size_zero` (no source defines a point
 /// of no size; Vulkan would clamp it up). Cost: a dozen bit operations per draw that has points, none for any other.
 pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<u16, &'static str> {
+    admit_points(&mut rdna::seal::Evaluation::off(), topology, polygon, vs_out, size, minmax)
+}
+
+#[inline]
+pub(super) fn admit_points<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32,
+) -> Result<u16, &'static str> {
+    let result = points_predicate(evaluation, topology, polygon, vs_out, size, minmax);
+    rdna::consume_decision!(P, evaluation, "draw.state.point_size.consume", result)
+}
+
+#[inline]
+fn points_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32,
+) -> Result<u16, &'static str> {
     use crate::gpu::native_pass::direct::part::{POINT_SIZE_ONE, POINT_SIZE_VERTEX};
     if topology != vk::PrimitiveTopology::POINT_LIST && polygon != vk::PolygonMode::POINT {
-        return Ok(POINT_SIZE_ONE);
+        return rdna::decide!(P, evaluation, "draw.state.point_size.inactive", Ok(POINT_SIZE_ONE));
     }
     let (min, max) = (minmax & 0xFFFF, minmax >> 16);
     if min > max {
-        return Err(refusal::POINT_SIZE_LIMITS);
+        return rdna::decide!(P, evaluation, "draw.state.point_size.reversed_limits", Err(refusal::POINT_SIZE_LIMITS));
     }
     if vs_out & (1 << 16) != 0 {
-        return Ok(POINT_SIZE_VERTEX);
+        return rdna::decide!(P, evaluation, "draw.state.point_size.shader_size", Ok(POINT_SIZE_VERTEX));
     }
     let (height, width) = (size & 0xFFFF, size >> 16);
     if height != width {
-        return Err(refusal::POINT_SIZE_RECT);
+        return rdna::decide!(P, evaluation, "draw.state.point_size.rectangular", Err(refusal::POINT_SIZE_RECT));
     }
     match width.clamp(min, max) {
-        0 => Err(refusal::POINT_SIZE_ZERO),
-        n => Ok(n as u16),
+        0 => rdna::decide!(P, evaluation, "draw.state.point_size.zero", Err(refusal::POINT_SIZE_ZERO)),
+        n => rdna::decide!(P, evaluation, "draw.state.point_size.fixed_size", Ok(n as u16)),
     }
 }
 

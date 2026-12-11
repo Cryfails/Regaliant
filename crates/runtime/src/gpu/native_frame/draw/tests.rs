@@ -7843,3 +7843,84 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
     }
     scope.take_sealed()
 }
+
+pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for mode in 0..2048 {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.polygon", 0, None).unwrap();
+        assert_eq!(ds::admit_polygon_mode(&mut evaluation, mode, false), ds::polygon_mode(mode, false));
+    }
+
+    let whole = 24 << 16;
+    let equal_size = 8 << 16 | 8;
+    for (topology, polygon, out, size, limits, expected) in [
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 0, 0, 1, true),
+        (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL, 0, equal_size, whole, true),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 1 << 16, 1, whole, true),
+        (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL, 0, equal_size, 1, false),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 1, whole, false),
+        (vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 0, whole, false),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.point_size", 0, None).unwrap();
+        assert_eq!(ds::admit_points(&mut evaluation, topology, polygon, out, size, limits).is_ok(), expected);
+    }
+
+    for edge in [false, true] {
+        for fill in [false, true] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.vertex_outputs", 0, None).unwrap();
+            assert_eq!(ds::admit_vs_out_outputs(&mut evaluation, u32::from(edge) << 17, fill).is_ok(), fill || !edge);
+        }
+    }
+
+    let mut regs = regs_with(0x10d0980000);
+    let depth = Some(vk::Format::D32_SFLOAT);
+    for (word, cull, format, expected) in [(0, 1 << 11, None, true), (0, 3, depth, true), (0, 0, depth, true),
+        (0x1e9, 1 << 11, depth, true), (1 << 9, 1 << 11, depth, false)] {
+        set(&mut regs, 0x28B78, word);
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.depth_bias", 0, None).unwrap();
+        assert_eq!(ds::admit_depth_bias(&mut evaluation, &regs, cull, false, format).is_ok(), expected);
+    }
+
+    let good_view = [10.0f32, 10.0, 10.0, 10.0, 1.0, 0.0].map(f32::to_bits);
+    let bad_scale = [0, good_view[1], good_view[2], good_view[3], good_view[4], good_view[5]];
+    let too_deep = [good_view[0], good_view[1], good_view[2], good_view[3], 2.0f32.to_bits(), 0];
+    for (n, _) in VIEWPORT_CLASSES.iter().enumerate() {
+        for (vte, view, free, negative_one, accepted) in [
+            (0x3f, good_view, false, false, true),
+            (0x3f, too_deep, true, false, true),
+            (0x3f, good_view, true, true, true),
+            (0x3e, good_view, false, false, false),
+            (0x13f, good_view, false, false, false),
+            (0x3f, bad_scale, false, false, false),
+            (0x3f, too_deep, false, false, false),
+        ] {
+            assert_eq!(state_viewport::<true>(vte, view, free, negative_one, n, Some(&mut visit)).is_ok(), accepted);
+        }
+    }
+
+    let z = [0, 1.0f32.to_bits()];
+    for (clip, override_word, min, max, accepted) in [
+        (0, 0, z[0], z[1], true), (3 << 26, 0, z[0], z[1], true),
+        (1 << 26, 0, z[0], z[1], false), (1 << 16, 0, z[0], z[1], false),
+        (1, 0, z[0], z[1], false), (1 << 18, 0, z[0], z[1], false),
+        (3 << 26, 1 << 16, z[0], z[1], false), (3 << 26, 0, z[1], z[0], false),
+    ] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.clip_volume", 0, None).unwrap();
+        assert_eq!(ds::admit_clip_volume(&mut evaluation, clip, override_word, min, max, z).is_ok(), accepted);
+    }
+
+    for class in VIEWPORT_CLASSES.into_iter().skip(1) {
+        for (clip, min, max, user, accepted) in [
+            (0, z[1], z[0], None, true), (3 << 26, z[0], z[1], None, true),
+            (3 << 26, z[0], z[1], Some(z), true), (3 << 26, z[1], z[0], None, false),
+            (3 << 26, z[0], z[1], Some([z[0], z[0]]), false),
+        ] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(class)).unwrap();
+            assert_eq!(ds::admit_viewport_clamp_matches(&mut evaluation, clip, min, max, z, user), accepted);
+        }
+    }
+    scope.take_sealed()
+}

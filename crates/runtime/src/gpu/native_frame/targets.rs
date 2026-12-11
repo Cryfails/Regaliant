@@ -994,8 +994,27 @@ pub(super) fn geometry_mode_supported(mode: u32) -> bool {
 }
 
 #[inline]
+pub(super) fn admit_geometry_color_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    let result = geometry_mode_predicate(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "draw.geometry.cb_mode.consume", result)
+}
+
+#[inline]
+fn geometry_mode_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32,
+) -> bool {
+    if mode <= 1 {
+        rdna::decide!(P, evaluation, "draw.geometry.cb_mode.supported", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.geometry.cb_mode.unsupported", false)
+    }
+}
+
+#[inline]
 pub(super) fn geometry_mode_check<const OBSERVE: bool>(mode: u32) -> super::draw::ProductionCheck<bool> {
-    let supported = mode <= 1;
+    let supported = admit_geometry_color_mode(&mut rdna::seal::Evaluation::off(), mode);
     super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::geometry_mode_check", supported, |supported| {
         if *supported { Ok(()) } else { Err(refusal::CB_MODE_UNSUPPORTED) }
     })

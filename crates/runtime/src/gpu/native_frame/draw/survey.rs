@@ -648,11 +648,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 // MODE is three bits; mode 3 dispatches the separate resolve route.
                 let feasible = 0xff & !(1 << targets::CB_MODE_RESOLVE);
-                let checks = std::array::from_fn::<_, 8, _>(|mode| targets::geometry_mode_check::<true>(mode as u32));
-                let outcome = wifdraw::field_subset(feasible, |mode| checks[mode as usize].value);
-                let branches = checks.into_iter().enumerate()
-                    .filter(|(mode, _)| feasible & (1 << mode) != 0).filter_map(|(_, check)| check.branch);
-                visit.production_partition(CB_GEOMETRY_MODE, 0, outcome, None, branches);
+                let passes = geometry_mode_partition(visit);
+                let outcome = wifdraw::field_subset(feasible, |mode| passes & (1 << mode) != 0);
+                visit.check(CB_GEOMETRY_MODE, 0, outcome, None);
             }
             production(Some(visit), PAYLOAD, 0, Some(c.payload.len() as u64), draw_packet_body::<true>(c));
             let packet = |i| c.payload.get(i).copied();
@@ -713,6 +711,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 return;
             }
             let Some((base, offset)) = base.zip(offset) else {
+                if let Some(base) = base.filter(|base| range_offset_aligned(*base, width)) {
+                    index_offset_partition(base, width, visit);
+                } else if base.is_none() && let Some(offset) = offset {
+                    index_base_partition(offset, width, visit);
+                }
                 visit.check(INDEX_BASE_ADD, 0, Outcome::Unresolved("joint_index_address_or_offset_absent"), base);
                 return;
             };
@@ -756,9 +759,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // A wider unsigned sum succeeds exactly up to its
                 // overflow boundary. Its upper class may be empty.
                 let max = (u64::MAX - base).min(u64::from(u32::MAX)) as u32;
-                let cases = [Some(max), max.checked_add(1)].into_iter().flatten()
-                    .map(|offset| indirect_start_check::<true>(base, offset).branch.unwrap());
-                visit.production_partition(INDIRECT_ADD, 0, Outcome::Interval { pass_through: max }, None, cases);
+                indirect_address_partition(base, visit);
+                visit.check(INDIRECT_ADD, 0, Outcome::Interval { pass_through: max }, None);
                 None
             }
         } else {
@@ -1904,6 +1906,22 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
     for (part, mask) in [INDIRECT_DRAW_INDEX_LOC, INDIRECT_START_INDEX_ENABLE, INDIRECT_DRAW_INDEX_ENABLE, INDIRECT_USE_VGPRS].into_iter().enumerate() {
         capture_mask(&mut visit, INDIRECT_FLAGS, part as u8, None, mask, None);
     }
+    assert_eq!(geometry_mode_partition(&mut visit), 3);
+    for width in [2, 4] {
+        alignment_partition(&mut visit, INDEX_BASE_ALIGN, 0, width);
+        alignment_partition(&mut visit, RANGE_ALIGN, 0, width);
+        index_offset_partition(u64::MAX & !(width - 1), width, &mut visit);
+        index_base_partition(1, width, &mut visit);
+    }
+    for part in [1, 2, 5] {
+        alignment_partition(&mut visit, RANGE_ALIGN, part, 4);
+    }
+    indirect_address_partition(u64::MAX - 7, &mut visit);
+    // The route's two branches are selected separately by the register proof.
+    for mode in 0..8 {
+        let mut evaluation = visit.packet_range_evaluation("draw.color_route", "cb_route").unwrap();
+        assert_eq!(admit_cb_resolve_mode(&mut evaluation, mode), mode == targets::CB_MODE_RESOLVE);
+    }
     capture_mask(&mut visit, INDIRECT_COUNT_ALIGN, 0, None, INDIRECT_COUNT_ALIGNMENT, None);
     for indexed in [false, true] { what_if_stride(&mut visit, record_bytes(indexed)); }
     for (max, offset, count, class, ok) in [(3, 2, 1, "within", true), (u32::MAX, u32::MAX, 1, "past", false)] {
@@ -2075,11 +2093,73 @@ pub(in crate::gpu::native_frame) fn seal_argument_fixtures() -> rdna::seal::Witn
     batch
 }
 
+fn geometry_mode_partition(visit: &mut DrawVisit<'_>) -> u64 {
+    let mut passes = 0;
+    for mode in (0..8).filter(|&mode| !targets::is_cb_resolve_mode(mode)) {
+        let admitted = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.geometry.cb_mode", "geometry_cb_mode") {
+            targets::admit_geometry_color_mode(&mut evaluation, mode)
+        } else {
+            targets::geometry_mode_supported(mode)
+        };
+        passes |= u64::from(admitted) << mode;
+    }
+    passes
+}
+
+fn indirect_address_partition(base: u64, visit: &mut DrawVisit<'_>) {
+    let max = (u64::MAX - base).min(u64::from(u32::MAX)) as u32;
+    for offset in [Some(max), max.checked_add(1)].into_iter().flatten() {
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.indirect.byte_address", "set_base_offset") {
+            admit_indirect_address(&mut evaluation, base, offset);
+        }
+    }
+}
+
+fn index_offset_partition(base: u64, width: u64, visit: &mut DrawVisit<'_>) {
+    // At a fixed aligned base and width, every u32 offset through the
+    // quotient fits. The next offset represents all larger offsets.
+    let max = ((u64::MAX - base) / width).min(u64::from(u32::MAX)) as u32;
+    for offset in [Some(max), max.checked_add(1)].into_iter().flatten() {
+        let class = if width == 2 { "index_u16" } else { "index_u32" };
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.byte_address", class) {
+            admit_index_address(&mut evaluation, base, offset, width);
+        }
+    }
+}
+
+fn index_base_partition(offset: u32, width: u64, visit: &mut DrawVisit<'_>) {
+    // Preserve the captured element index. The greatest aligned base at or
+    // below MAX - bytes fits. Advancing by one element is the first overflow.
+    let bytes = u64::from(offset) * width;
+    let last = (u64::MAX - bytes) & !(width - 1);
+    for base in [Some(last), last.checked_add(width)].into_iter().flatten() {
+        let class = if width == 2 { "index_u16" } else { "index_u32" };
+        if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.byte_address", class) {
+            admit_index_address(&mut evaluation, base, offset, width);
+        }
+    }
+}
+
 fn alignment_partition(visit: &mut DrawVisit<'_>, rule: DrawRule, part: u8, alignment: u64) {
     // The formats of these operands require 2- or 4-byte alignment.
     // Divisibility partitions all offsets into aligned and misaligned classes.
-    let cases = [0, 1].map(|offset| range_offset_aligned_check::<true>(offset, alignment).branch.unwrap());
-    visit.production_partition(rule, part, Outcome::MaskEqual { mask: alignment as u32 - 1, expected: 0 }, None, cases);
+    let class = match (rule.id(), part, alignment) {
+        ("draw.range.device_alignment", 1, 4) => "indirect_count",
+        ("draw.range.device_alignment", 2, 4) => "indirect_records",
+        ("draw.range.device_alignment", 5, 4) => "instance_ids",
+        (_, 0, 2) => "index_u16",
+        (_, 0, 4) => "index_u32",
+        _ => {
+            visit.check(rule, part, Outcome::Unresolved("alignment_partition_not_proved"), None);
+            return;
+        }
+    };
+    for offset in [0, 1] {
+        if let Some(mut evaluation) = visit.packet_range_evaluation(rule.id(), class) {
+            admit_range_alignment(&mut evaluation, offset, alignment);
+        }
+    }
+    visit.check(rule, part, Outcome::MaskEqual { mask: alignment as u32 - 1, expected: 0 }, None);
 }
 
 fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, align: u64, alignment: &'static str, writer: &'static str, visit: &mut DrawVisit<'_>) -> Option<super::super::issue::seam::BufRef> {

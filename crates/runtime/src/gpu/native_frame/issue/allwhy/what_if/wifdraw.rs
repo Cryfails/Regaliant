@@ -493,6 +493,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::tests::seal_exact_draw_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_fixed_draw_state_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_draw_geometry_state_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
     batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
@@ -776,6 +777,45 @@ impl Visit<'_> {
         }, 0, "native_target_selection")
     }
 
+    pub(crate) fn packet_range_evaluation(&mut self, check: &str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let (row, domain) = match check {
+            "draw.geometry.cb_mode" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => targets.rs::geometry_mode_check", check: "draw.geometry.cb_mode",
+                    part: "predicate part", prerequisite: "CB_COLOR_CONTROL.MODE!=3" },
+                "three MODE bits excluding CB_RESOLVE",
+            ),
+            "draw.color_route" => (
+                RowKey { family: "wifdraw", owner: "draw.rs::what_if_route", check: "draw.color_route",
+                    part: "0", prerequisite: "draw route selection" },
+                "three CB_COLOR_CONTROL.MODE bits",
+            ),
+            "draw.index.guest_base_alignment" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_index_range => draw.rs::range_offset_aligned_check", check: "draw.index.guest_base_alignment",
+                    part: "predicate part", prerequisite: "indexed geometry and supported width" },
+                "all guest base addresses and the actual index element size",
+            ),
+            "draw.range.device_alignment" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_range/what_if_range => draw.rs::range_offset_aligned_check", check: "draw.range.device_alignment",
+                    part: "predicate part", prerequisite: "range and known alignment" },
+                "placed buffer offset with the actual Vulkan alignment",
+            ),
+            "draw.indirect.byte_address" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_indirect => draw.rs::indirect_start_check", check: "draw.indirect.byte_address",
+                    part: "predicate part", prerequisite: "indirect base plus unsigned offset" },
+                "u32 data offset below or above the u64 addition boundary at the actual SET_BASE",
+            ),
+            "draw.index.byte_address" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_index_range => draw.rs::index_start_check", check: "draw.index.byte_address",
+                    part: "predicate part", prerequisite: "nonzero indexed count and known width" },
+                "joint aligned index base and u32 offset at widths two and four",
+            ),
+            _ => return None,
+        };
+        self.evaluation(row, "missing_operand", class, Provenance::Varied {
+            domain, representative: class, preserved: "actual packet form, operands known at this command, and alignment",
+        }, 0, "draw_packet_range")
+    }
+
     pub(crate) fn target_format_evaluation(&mut self, rule: DrawRule, part: u8, class: &'static str) -> Option<Evaluation<'_, On>> {
         const PARTS: [&str; 9] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "depth"];
         let scenario = *PARTS.get(part as usize)?;
@@ -908,6 +948,41 @@ impl Visit<'_> {
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::logic_format", check: "draw.state.logic_format", part: "occurrence",
                     prerequisite: "draw state descendant with proved register and route inputs" },
                 input_class?, "actual held color format of an active ROP3 slot",
+            ),
+            "draw.state.polygon" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::polygon_mode", check: "draw.state.polygon", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "polygon", "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.point_size" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::points", check: "draw.state.point_size", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "point_size", "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.vertex_outputs" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::vertex_outputs", check: "draw.state.vertex_outputs", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "vertex_outputs", "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.depth_bias" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::depth_bias", check: "draw.state.depth_bias", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "depth_bias", "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.viewport" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::viewport", check: "draw.state.viewport", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.clip_volume" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::clip_volume", check: "draw.state.clip_volume", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "clip_volume", "actual decoded draw registers and selected geometry or attachment facts",
+            ),
+            "draw.state.viewport_clamp" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::viewport_clamp", check: "draw.state.viewport_clamp", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual decoded draw registers and selected geometry or attachment facts",
             ),
             _ => return None,
         };

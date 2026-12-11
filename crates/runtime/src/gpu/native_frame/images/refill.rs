@@ -257,6 +257,18 @@ fn take_refill_home<P: EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "image.refill.home.consume", route)
 }
 
+/// The aspect the held image's writes are recorded under: depth when it has a depth plane, else the held aspect.
+fn held_aspect(e: &Entry) -> vk::ImageAspectFlags {
+    if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect }
+}
+
+/// Every kind of resource the bytes of one refill cell can come from, as read positions for the one executed-write log:
+/// the arena buffer, and the held image's own resident version of this (level, layer) cell. Replay only; live asks nothing.
+fn cell_sources(e: &Entry, level: u32, layer: u32) -> [ReadVersion; 2] {
+    let image = ImageVersion { incarnation: e.image.as_raw(), aspect: held_aspect(e).as_raw(), mip: level, layer, home: Home::Resident };
+    [ReadVersion::Ordered(Resource::Buffer), ReadVersion::Ordered(Resource::Image(image))]
+}
+
 pub(super) const REFILL_SYNC_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     check: "image.refill.sync_requirement", part: "0|1",
     prerequisite: "newer held image can own bytes", ..REFILL_NEWER_ROW
@@ -1066,7 +1078,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let stamp = (if e.volume { self.contents.ledger.latest.get(&base) } else { self.contents.ledger.latest_layer.get(&(base, layer)) }).copied().unwrap_or(0);
             let diag = &self.contents.ledger.diagnostics;
             let newer = if SEAL && recorder.is_some() {
-                w::with_image_writer(diag, recorder, REFILL_NEWER_ROW, abs, ReadVersion::Ordered(Resource::Buffer),
+                w::with_image_writers(diag, recorder, REFILL_NEWER_ROW, abs, &cell_sources(e, level, layer),
                     |evaluation| match evaluation {
                         Some(evaluation) => take_newer(evaluation, arena, abs, stamp),
                         None => take_newer(&mut Evaluation::<SealOff>::off(), arena, abs, stamp),
@@ -1078,7 +1090,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 sync_layers.insert(layer);
             }
             let route = if SEAL && recorder.is_some() {
-                w::with_image_writer(diag, recorder, REFILL_HOME_ROW, abs, ReadVersion::Ordered(Resource::Buffer),
+                w::with_image_writers(diag, recorder, REFILL_HOME_ROW, abs, &cell_sources(e, level, layer),
                     |evaluation| match evaluation {
                         Some(evaluation) => take_refill_home(evaluation, arena, abs),
                         None => take_refill_home(&mut Evaluation::<SealOff>::off(), arena, abs),
@@ -1112,8 +1124,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             let sync = if SEAL && D::WHAT_IF && recorder.is_some() && e.levels == 1 {
-                let aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
-                let image = ImageVersion { incarnation: e.image.as_raw(), aspect: aspect.as_raw(), mip: 0, layer, home: Home::Resident };
+                let image = ImageVersion { incarnation: e.image.as_raw(), aspect: held_aspect(e).as_raw(), mip: 0, layer, home: Home::Resident };
                 w::with_image_writer(&self.contents.ledger.diagnostics, recorder, REFILL_SYNC_ROW, r,
                     ReadVersion::Ordered(Resource::Image(image)), |evaluation| match evaluation {
                         Some(evaluation) => self.take_sync_requirement(evaluation, arena, r),

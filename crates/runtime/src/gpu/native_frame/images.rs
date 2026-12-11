@@ -42,8 +42,6 @@ pub(in crate::gpu::native_frame) use create::wifimg_create_witnesses;
 pub(crate) use create::{cube_extent_domains, fiximga_domains, fiximga_witnesses, fixm2a2_writer_batches};
 #[cfg(test)]
 mod fixm2a2_writers;
-#[cfg(test)]
-pub(crate) use fixm2a2_writers::sparse_layout_refused_batch as fixm2a2_sparse_layout_refused;
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;

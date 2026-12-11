@@ -370,37 +370,3 @@ impl Arena for PrtApron {
     fn save_hole(&self, _r: GuestRange) -> Option<&str> { None }
     fn prt_region(&self, r: GuestRange) -> bool { r.base < self.hi && self.lo < r.base + r.len }
 }
-
-/// The refused branch of the sparse target allocation: a depth target over a PRT aperture whose depth layout proof is absent. The creation names the
-/// refusal and makes no image (`draw.target.create_attempt.sparse_layout_refused`).
-pub(crate) fn sparse_layout_refused_batch() -> WitnessBatch {
-    use rdna::seal::{Evaluation, On};
-    let _device = crate::mem::test_state::DEVICE.lock();
-    crate::gpu::vk::init().expect("the sparse target fixture needs the Vulkan test device");
-    let mut images = NativeImages::new();
-    attach_test_sparse(&mut images);
-    let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 24, format: 14, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None }).unwrap();
-    let bytes = layout.slice_size;
-    let base = 0x20_0000u64;
-    let plan = Plan {
-        base, format: vk::Format::D32_SFLOAT, width: 64, height: 64, layers: 1, levels: 1, samples: 1, sw_mode: 24,
-        cube: false, volume: false, depth: 1, made: Made::Texture, layout: Ok(layout), slice_extent: Some(bytes), start_hole: None,
-        stencil_hole: false, depth_layout: None, stencil_plane: None, view: None, dcc_saved: false, dcc_clear: None,
-        skip_layers: 0, locations: false,
-    };
-    let ci = vk::ImageCreateInfo::default().usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED);
-    let arena = PrtApron { lo: base - 0x1_0000, hi: base + 0x10_0000 };
-    let mut rec = crate::gpu::native_frame::issue::seam::fakes::NoteRecorder::default();
-    let mut holes = HoleList::default();
-    let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
-    let mut batch = WitnessBatch::default();
-    let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
-        row: super::create::TARGET_CREATE_ATTEMPT_ROW, scenario: "target_create", class: "depth", run: Run::Fixture,
-        provenance: Provenance::Device { offer: 0, observation: "native sparse image allocation and initial residency" },
-        specialization: "draw_target", occurrence: Occurrence { command: 0, version: 0, generation: 0 }, device_offer: 0,
-    });
-    let made = images.admit_sparse_target(&mut evaluation, &mut io, &plan, &ci, vk::ImageAspectFlags::DEPTH);
-    assert!(matches!(made, sparse::attempt::Made::Refused(_)), "the missing depth proof refuses the sparse target");
-    drop(evaluation);
-    batch
-}

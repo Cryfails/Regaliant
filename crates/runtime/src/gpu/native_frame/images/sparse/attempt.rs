@@ -461,6 +461,9 @@ pub(crate) mod fiximgc_witnesses;
 #[cfg(test)]
 #[path = "attempt/fixrsparse2_tests.rs"]
 pub(crate) mod fixrsparse2_tests;
+#[cfg(test)]
+#[path = "attempt/fixm3b4_proof.rs"]
+pub(crate) mod fixm3b4_proof;
 
 /// The creation rule (pure). `slice`: the layout's `slice_size`, None when the layout is unavailable. `has_spans`: the span holds a non-resident byte
 /// now (asked only for a layout with bytes). `region`: whether the image's span meets a PRT aperture (asked only when the answer decides: no byte is
@@ -584,7 +587,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 |evaluation| take_depth_registration(evaluation, p.depth_layout, which, layout, p.base, p.levels, p.layers, &stencil),
                 || take_depth_registration(&mut Evaluation::<Off>::off(), p.depth_layout, which, layout, p.base, p.levels, p.layers, &stencil));
             if let Err(why) = checked {
-                return rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_layout_refused", Made::Refused(why));
+                // No legal depth plan reaches this arm: a depth target bind and a depth twin texture both carry the layout proof of
+                // the very layout the registration asks, so it holds. `fixm3b4_proof` proves that claim over the legal domain; the
+                // arm stays as the guard of an input outside it and carries no marker.
+                return Made::Refused(why);
             }
         }
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.

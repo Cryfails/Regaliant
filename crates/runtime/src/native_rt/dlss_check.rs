@@ -37,7 +37,7 @@ fn nvapi() -> Option<PathBuf> {
 /// the line differs (a new driver, DLSS file or version of the port).
 fn files_line(dir: &Path) -> String {
     let mut files: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
-    for f in ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.pcl.dll", "sl.reflex.dll", "sl.dlss_g.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"] {
+    for f in ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.pcl.dll", "sl.reflex.dll", "sl.dlss_g.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll", "NvLowLatencyVk.dll"] {
         files.push(dir.join(f));
     }
     files.extend(nvapi());
@@ -237,7 +237,7 @@ pub fn probe(dir: &Path) -> ! {
     crash_test(1);
     let code = {
         let _g = super::upscale::no_foreign_layers();
-        match ::native::upscale::dlss::Sl::load(dir, None).and_then(|sl| sl.requirements().map(|r| (sl, r))) {
+        match ::native::upscale::dlss::Sl::load(dir, None, &super::upscale::sl_features(dir)).and_then(|sl| sl.requirements().map(|r| (sl, r))) {
             Ok((sl, req)) => {
                 ask_support(&sl, &req);
                 LOADED

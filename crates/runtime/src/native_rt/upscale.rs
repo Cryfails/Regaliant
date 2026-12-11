@@ -339,7 +339,7 @@ fn chosen_mode() -> Mode {
 
 /// Streamline, started before the executor's device where the upscalers' folder has DLSS's files
 /// (`make_device`), kept for the run.
-static SL: OnceLock<Sl> = OnceLock::new();
+pub(crate) static SL: OnceLock<Sl> = OnceLock::new();
 /// The device took DLSS's additions and Streamline has it (`Gpu::extras_on`).
 static SL_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A frame went out through Streamline's vkQueuePresentKHR (`note_present`). DLSS evaluates only
@@ -359,6 +359,18 @@ const SL_WARNINGS: u64 = 2000;
 /// The files DLSS needs in the upscalers' folder: Streamline's and NVIDIA's DLSS (the player's
 /// own copy, never shipped).
 const DLSS_FILES: [&str; 4] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
+
+/// The features Streamline is started with from `dir`: DLSS, and DLSS-G with Reflex where the
+/// folder has their files (`DS_NATIVE_DLSSG=0`: never DLSS-G).
+pub(crate) fn sl_features(dir: &std::path::Path) -> Vec<u32> {
+    use ::native::upscale::dlss::{FEATURE_DLSS, FEATURE_DLSS_G, FEATURE_PCL, FEATURE_REFLEX, files_of};
+    let mut v = vec![FEATURE_DLSS];
+    let g_off = std::env::var("DS_NATIVE_DLSSG").ok().as_deref() == Some("0");
+    if !g_off && [FEATURE_DLSS_G, FEATURE_REFLEX, FEATURE_PCL].iter().all(|&f| files_of(f).iter().all(|n| dir.join(n).is_file())) {
+        v.extend([FEATURE_DLSS_G, FEATURE_REFLEX]);
+    }
+    v
+}
 
 /// Streamline's log lines into the run's log.
 fn sl_messages() {
@@ -447,14 +459,15 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         crate::warn!("native upscaler: DLSS not offered: {why}");
         return ::native::gpu::Gpu::new_asking(None, asks);
     }
+    let features = sl_features(&dir);
     let started = {
         let _t = super::dlss_check::trial("Streamline's load");
         super::dlss_check::crash_test(2);
         let _g = no_foreign_layers();
-        Sl::load(&dir, crate::run_dir()).and_then(|sl| sl.requirements().map(|r| (sl, r)))
+        Sl::load(&dir, crate::run_dir(), &features).and_then(|sl| sl.requirements().map(|r| (sl, r)))
     };
     sl_messages();
-    let (sl, req) = match started {
+    let (sl, mut req) = match started {
         Ok(x) => x,
         Err(e) => {
             crate::warn!("native upscaler: DLSS not offered: Streamline could not be started: {e}");
@@ -462,6 +475,29 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         }
     };
     let names = |v: &[std::ffi::CString]| v.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
+    // (Frame generation's and Reflex's needs beside DLSS's: each plugin's queues added.)
+    for &f in features.iter().filter(|&&f| f != ::native::upscale::dlss::FEATURE_DLSS) {
+        match sl.requirements_of(f) {
+            Ok(r) => {
+                crate::info!(
+                    "native upscaler: {} asks for the instance extensions [{}], the device extensions [{}], the features [{}] [{}], {} graphics, {} compute and {} optical flow queues; flags {:#x}; the driver {:?}, it needs {:?}",
+                    ::native::upscale::dlss::feature_name(f),
+                    names(&r.instance_exts),
+                    names(&r.device_exts),
+                    r.features12.join(", "),
+                    r.features13.join(", "),
+                    r.graphics_queues,
+                    r.compute_queues,
+                    r.optical_flow_queues,
+                    r.flags,
+                    r.driver.0,
+                    r.driver.1
+                );
+                req.merge(&r);
+            }
+            Err(e) => crate::warn!("native upscaler: {}'s needs not known ({e}): frame generation not offered", ::native::upscale::dlss::feature_name(f)),
+        }
+    }
     crate::info!(
         "native upscaler: Streamline started from {} (signed by {}); DLSS asks for the instance extensions [{}], the device extensions [{}], the features [{}] [{}], {} graphics and {} compute queues more; the driver {:?}, DLSS needs {:?}",
         sl.path.display(),
@@ -481,10 +517,13 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         super::dlss_check::crash_test(3);
         crate::mem::with_cuda_window("native's Vulkan device with DLSS's extensions", || f())
     };
-    let made = |i: vk::Instance, d: vk::Device, p: vk::PhysicalDevice, g: (u32, u32), c: (u32, u32)| -> Result<(), String> {
+    let made = |i: vk::Instance, d: vk::Device, p: vk::PhysicalDevice, g: (u32, u32), c: (u32, u32), of: Option<(u32, u32)>| -> Result<(), String> {
         let _t = super::dlss_check::trial("Streamline's start of NGX and DLSS's support query");
         let _g = no_foreign_layers();
-        crate::mem::with_cuda_window("Streamline's start of NGX", || sl.set_vulkan_info(i, d, p, g, c))?;
+        crate::mem::with_cuda_window("Streamline's start of NGX", || sl.set_vulkan_info(i, d, p, g, c, of))?;
+        if sl.features.contains(&::native::upscale::dlss::FEATURE_DLSS_G) {
+            super::framegen::note_support(sl, p);
+        }
         sl.supported(p)
     };
     let x = ::native::gpu::Extras {
@@ -495,6 +534,7 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         features13: req.features13.clone(),
         graphics_queues: req.graphics_queues,
         compute_queues: req.compute_queues,
+        optical_flow_queues: req.optical_flow_queues,
         around_device: &around,
         made: &made,
         proxies: (sl.get_instance_proc_addr(), sl.get_device_proc_addr()),
@@ -504,6 +544,9 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
     let g = g?;
     crate::info!("native upscaler: DLSS's additions to the device {}{}", g.extras_said, if g.extras_on { "; the window's surface and the swapchain through Streamline's proxies" } else { "" });
     SL_DEVICE.store(g.extras_on, Relaxed);
+    if g.extras_on {
+        super::framegen::start(sl);
+    }
     Ok(g)
 }
 

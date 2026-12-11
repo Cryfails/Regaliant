@@ -1679,12 +1679,16 @@ pub struct Extras<'a> {
     /// family.
     pub graphics_queues: u32,
     pub compute_queues: u32,
+    /// Queues of an optical flow family of its own (DLSS-G's native optical flow: the first
+    /// family with optical flow, from its first queue, with VK_NV_optical_flow and its feature;
+    /// where the device has none the SDK runs its optical flow another way).
+    pub optical_flow_queues: u32,
     /// vkCreateDevice is run inside it (the runtime's window for CUDA's address space).
     pub around_device: &'a dyn Fn(&mut dyn FnMut()),
     /// Told the device once it is made with them: the instance, the device, the physical device,
-    /// the SDK's first graphics and compute queues (family, index). Ok: the present functions
-    /// are taken from `proxies`.
-    pub made: &'a dyn Fn(vk::Instance, vk::Device, vk::PhysicalDevice, (u32, u32), (u32, u32)) -> Result<(), String>,
+    /// the SDK's first graphics and compute queues (family, index) and its optical flow queue.
+    /// Ok: the present functions are taken from `proxies`.
+    pub made: &'a dyn Fn(vk::Instance, vk::Device, vk::PhysicalDevice, (u32, u32), (u32, u32), Option<(u32, u32)>) -> Result<(), String>,
     /// The vkGetInstanceProcAddr and vkGetDeviceProcAddr the surface's and the swapchain's
     /// functions come from (the SDK's hooks of them).
     pub proxies: (vk::PFN_vkGetInstanceProcAddr, vk::PFN_vkGetDeviceProcAddr),
@@ -2246,6 +2250,8 @@ impl Gpu {
             counts.push((c, if cq2 { 2 } else { 1 }));
         }
         let mut sl_queues = ((family, 0u32), (family, 0u32));
+        let mut sl_of: Option<(u32, u32)> = None;
+        let mut of_said = String::new();
         let mut sl_f12: Option<Vec<vk::Bool32>> = None;
         let mut sl_f13: Option<Vec<vk::Bool32>> = None;
         let use_extras = match extras {
@@ -2283,6 +2289,36 @@ impl Gpu {
                 } else if short {
                     extras_why = Some(format!("too few queues for {} graphics and {} compute queues more", x.graphics_queues, x.compute_queues));
                 }
+                // (The optical flow queue: the first family with optical flow, its first queue, a
+                // family none of native's own uses; with the extension and its feature.)
+                let of_family = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::OPTICAL_FLOW_NV)).map(|i| i as u32);
+                let of_ok = if x.optical_flow_queues == 0 {
+                    false
+                } else if let Some(of) = of_family {
+                    let mut off = vk::PhysicalDeviceOpticalFlowFeaturesNV::default();
+                    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut off);
+                    if has_ext(ash::nv::optical_flow::NAME) {
+                        unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+                    }
+                    if !has_ext(ash::nv::optical_flow::NAME) || off.optical_flow != vk::TRUE {
+                        of_said = format!("; optical flow its own way (the device lacks {})", if has_ext(ash::nv::optical_flow::NAME) { "the opticalFlow feature" } else { "VK_NV_optical_flow" });
+                        false
+                    } else if c.iter().any(|q| q.0 == of) || x.optical_flow_queues > families[of as usize].queue_count {
+                        of_said = format!("; optical flow its own way (family {of} is native's or has too few queues)");
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    of_said = "; optical flow its own way (no optical flow family)".to_string();
+                    false
+                };
+                if of_ok && extras_why.is_none() {
+                    let of = of_family.unwrap_or(0);
+                    c.push((of, x.optical_flow_queues));
+                    sl_of = Some((of, 0));
+                    of_said = format!("; {} optical flow queue(s) of family {of}", x.optical_flow_queues);
+                }
                 if extras_why.is_none() {
                     counts = c;
                     sl_queues = ((family, g0), (sl_cfam, c0));
@@ -2293,6 +2329,9 @@ impl Gpu {
                         if !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n.as_c_str()) {
                             ext_names.push(n.as_ptr());
                         }
+                    }
+                    if sl_of.is_some() && !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == ash::nv::optical_flow::NAME) {
+                        ext_names.push(ash::nv::optical_flow::NAME.as_ptr());
                     }
                 }
                 extras_why.is_none()
@@ -2362,6 +2401,10 @@ impl Gpu {
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
         let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        let mut of_f = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
+        if use_extras && sl_of.is_some() {
+            dinfo = dinfo.push_next(&mut of_f);
+        }
         if want_mutable {
             dinfo = dinfo.push_next(&mut mutable_f);
         }
@@ -2413,8 +2456,8 @@ impl Gpu {
         let device = vkr(made_dev.ok_or("the device was not made")?, "device")?;
         let (extras_on, extras_said) = match (extras, use_extras) {
             (None, _) => (false, String::new()),
-            (Some(x), true) => match (x.made)(instance.handle(), device.handle(), pick, sl_queues.0, sl_queues.1) {
-                Ok(()) => (true, format!("made: {} instance and {} device extensions, {} features, {} graphics and {} compute queues more", x.instance_exts.len(), x.device_exts.len(), x.features12.len() + x.features13.len(), x.graphics_queues, x.compute_queues)),
+            (Some(x), true) => match (x.made)(instance.handle(), device.handle(), pick, sl_queues.0, sl_queues.1, sl_of) {
+                Ok(()) => (true, format!("made: {} instance and {} device extensions, {} features, {} graphics and {} compute queues more{of_said}", x.instance_exts.len(), x.device_exts.len(), x.features12.len() + x.features13.len(), x.graphics_queues, x.compute_queues)),
                 Err(e) => (false, format!("made, but {e}")),
             },
             (Some(_), false) => (false, format!("not made: {}", extras_why.unwrap_or_default())),

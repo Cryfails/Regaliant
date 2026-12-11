@@ -52,14 +52,40 @@ const T_CONSTANTS: Guid = Guid(0xdcd35ad7, 0x4e4a, 0x4bad, [0xa9, 0x0c, 0xe0, 0x
 const T_DLSS_OPTIONS: Guid = Guid(0x6ac826e4, 0x4c61, 0x4101, [0xa9, 0x2d, 0x63, 0x8d, 0x42, 0x10, 0x57, 0xb8]);
 const T_DLSS_OPTIMAL: Guid = Guid(0xef1d0957, 0xfd58, 0x4df7, [0xb5, 0x04, 0x8b, 0x69, 0xd8, 0xaa, 0x6b, 0x76]);
 const T_ADAPTER: Guid = Guid(0x0677315f, 0xa746, 0x4492, [0x9f, 0x42, 0xcb, 0x61, 0x42, 0xc9, 0xc3, 0xd4]);
+const T_DLSSG_OPTIONS: Guid = Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]);
+const T_DLSSG_STATE: Guid = Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]);
+const T_REFLEX_OPTIONS: Guid = Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]);
+const T_REFLEX_STATE: Guid = Guid(0xf0bb5985, 0xdaf9, 0x4728, [0xb2, 0xfd, 0xae, 0x80, 0xa2, 0xbd, 0x79, 0x89]);
+const T_REFLEX_REPORT: Guid = Guid(0x0d569b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
+const T_REFLEX_REPORT2: Guid = Guid(0x68bb0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
+const T_PCL_STATE: Guid = Guid(0xcfa32f9b, 0x023c, 0x420e, [0x90, 0x56, 0x68, 0x32, 0xb7, 0x4f, 0x89, 0xb5]);
 
 /// sl_version.h's kSDKVersion for 2.14.16.
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
-const FEATURE_DLSS: u32 = 0;
+/// sl_core_types.h's features: DLSS super resolution, Reflex, PC latency statistics (loaded by
+/// Streamline with every start), DLSS frame generation.
+pub const FEATURE_DLSS: u32 = 0;
+pub const FEATURE_REFLEX: u32 = 3;
+pub const FEATURE_PCL: u32 = 4;
+pub const FEATURE_DLSS_G: u32 = 1000;
+
+/// The files a feature needs in the upscalers' folder beside Streamline's interposer and common
+/// plugin (NVIDIA's nvngx files the player's own copies, never shipped; Reflex's Vulkan library
+/// from Streamline's SDK).
+pub fn files_of(feature: u32) -> &'static [&'static str] {
+    match feature {
+        FEATURE_DLSS => &["sl.dlss.dll", "nvngx_dlss.dll"],
+        FEATURE_DLSS_G => &["sl.dlss_g.dll", "nvngx_dlssg.dll"],
+        FEATURE_REFLEX => &["sl.reflex.dll", "NvLowLatencyVk.dll"],
+        FEATURE_PCL => &["sl.pcl.dll"],
+        _ => &[],
+    }
+}
 
 // PreferenceFlags.
 const PF_DISABLE_CL_STATE_TRACKING: u64 = 1 << 0;
+const PF_DISABLE_DEBUG_TEXT: u64 = 1 << 1;
 const PF_USE_MANUAL_HOOKING: u64 = 1 << 2;
 const PF_FRAME_BASED_TAGGING: u64 = 1 << 7;
 
@@ -73,9 +99,16 @@ const BT_SCALING_IN: u32 = 3;
 const BT_SCALING_OUT: u32 = 4;
 const BT_EXPOSURE: u32 = 13;
 const BT_BIAS_CURRENT_COLOR: u32 = 29;
+pub const BT_HUDLESS: u32 = 2;
+pub const BT_UI_ALPHA: u32 = 69;
+pub const BT_BACKBUFFER: u32 = 53;
 
 // ResourceLifecycle.
 const LIFE_VALID_UNTIL_EVALUATE: u32 = 2;
+/// sl::ResourceLifecycle: copied by Streamline into its own image in the tag's command buffer,
+/// valid until the frame's present.
+pub const LIFE_ONLY_VALID_NOW: u32 = 0;
+pub const LIFE_VALID_UNTIL_PRESENT: u32 = 1;
 
 // Boolean (a char).
 const B_FALSE: u8 = 0;
@@ -281,6 +314,119 @@ struct DlssOptimal {
     render_height_max: u32,
 }
 
+/// sl::DLSSGOptions (version 5, sl_dlss_g.h).
+#[repr(C)]
+struct DlssgOptions {
+    base: Base,
+    mode: u32,
+    num_frames_to_generate: u32,
+    flags: u32,
+    dynamic_res_width: u32,
+    dynamic_res_height: u32,
+    num_back_buffers: u32,
+    mvec_depth_width: u32,
+    mvec_depth_height: u32,
+    color_width: u32,
+    color_height: u32,
+    color_buffer_format: u32,
+    mvec_buffer_format: u32,
+    depth_buffer_format: u32,
+    hud_less_buffer_format: u32,
+    ui_buffer_format: u32,
+    on_error_callback: *const c_void,
+    reserved15: u8,
+    queue_parallelism_mode: u32,
+    enable_user_interface_recomposition: u8,
+    dynamic_target_frame_rate: f32,
+}
+
+/// sl::DLSSGState (version 4).
+#[repr(C)]
+struct DlssgState {
+    base: Base,
+    estimated_vram_usage_in_bytes: u64,
+    status: u32,
+    min_width_or_height: u32,
+    num_frames_actually_presented: u32,
+    num_frames_to_generate_max: u32,
+    reserved4: u8,
+    is_vsync_support_available: u8,
+    inputs_processing_completion_fence: *mut c_void,
+    last_present_inputs_processing_completion_fence_value: u64,
+    is_dynamic_mfg_supported: u8,
+}
+
+// DLSSGMode, DLSSGFlags.
+const DLSSG_OFF: u32 = 0;
+const DLSSG_ON: u32 = 1;
+const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+
+/// sl::ReflexOptions (version 1, sl_reflex.h).
+#[repr(C)]
+struct ReflexOptions {
+    base: Base,
+    mode: u32,
+    frame_limit_us: u32,
+    use_markers_to_optimize: bool,
+    virtual_key: u16,
+    id_thread: u32,
+}
+
+/// sl::ReflexReport (version 1): one frame's times as the driver saw them.
+#[repr(C)]
+struct ReflexReport {
+    base: Base,
+    frame_id: u64,
+    input_sample_time: u64,
+    sim_start_time: u64,
+    sim_end_time: u64,
+    render_submit_start_time: u64,
+    render_submit_end_time: u64,
+    present_start_time: u64,
+    present_end_time: u64,
+    driver_start_time: u64,
+    driver_end_time: u64,
+    os_render_queue_start_time: u64,
+    os_render_queue_end_time: u64,
+    gpu_render_start_time: u64,
+    gpu_render_end_time: u64,
+    gpu_active_render_time_us: u32,
+    gpu_frame_time_us: u32,
+}
+
+/// sl::ReflexReport2 (version 1).
+#[repr(C)]
+struct ReflexReport2 {
+    base: Base,
+    camera_constructed_time: u64,
+    cross_adapter_copy_time_us: u32,
+}
+
+const REFLEX_REPORTS: usize = 64;
+
+/// sl::ReflexState (version 2).
+#[repr(C)]
+struct ReflexState {
+    base: Base,
+    low_latency_available: bool,
+    latency_report_available: bool,
+    stats_window_message: u32,
+    frame_report: [ReflexReport; REFLEX_REPORTS],
+    flash_indicator_driver_controlled: bool,
+    frame_report2: [ReflexReport2; REFLEX_REPORTS],
+}
+
+/// sl::PCLState (version 1, sl_pcl.h).
+#[repr(C)]
+struct PclState {
+    base: Base,
+    stats_window_message: u32,
+}
+
+// ReflexMode.
+const REFLEX_OFF: u32 = 0;
+const REFLEX_LOW_LATENCY: u32 = 1;
+
 // DLSSMode.
 const DLSS_MAX_PERFORMANCE: u32 = 1;
 const DLSS_BALANCED: u32 = 2;
@@ -313,6 +459,14 @@ type FnFreeResources = unsafe extern "C" fn(u32, *const Viewport) -> i32;
 type FnFeatureFunction = unsafe extern "C" fn(u32, *const c_char, *mut *mut c_void) -> i32;
 type FnOptimal = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimal) -> i32;
 type FnSetOptions = unsafe extern "C" fn(*const Viewport, *const DlssOptions) -> i32;
+type FnSetFeatureLoaded = unsafe extern "C" fn(u32, bool) -> i32;
+type FnGSetOptions = unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32;
+type FnGGetState = unsafe extern "C" fn(*const Viewport, *mut DlssgState, *const DlssgOptions) -> i32;
+type FnReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
+type FnReflexSleep = unsafe extern "C" fn(*const c_void) -> i32;
+type FnReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
+type FnPclSetMarker = unsafe extern "C" fn(u32, *const c_void) -> i32;
+type FnPclGetState = unsafe extern "C" fn(*mut PclState) -> i32;
 
 /// sl_result.h's names (sl::Result).
 fn result_name(r: i32) -> &'static str {
@@ -402,8 +556,40 @@ pub struct Requirements {
     pub features13: Vec<String>,
     pub graphics_queues: u32,
     pub compute_queues: u32,
+    /// Queues of an optical flow family of its own (DLSS-G's native optical flow; without
+    /// them it runs its optical flow another way).
+    pub optical_flow_queues: u32,
+    /// sl::FeatureRequirementFlags (4 Vulkan, 8 vertical sync off while it runs, 16 the
+    /// system's hardware scheduling).
+    pub flags: u32,
     /// The driver it found and the one it needs (major, minor, build).
     pub driver: ((u32, u32, u32), (u32, u32, u32)),
+}
+
+impl Requirements {
+    /// These and `o`'s together: every extension and feature once, the queues added (each
+    /// plugin's own, as Streamline's own device path adds them).
+    pub fn merge(&mut self, o: &Requirements) {
+        for (to, from) in [(&mut self.instance_exts, &o.instance_exts), (&mut self.device_exts, &o.device_exts)] {
+            for e in from {
+                if !to.contains(e) {
+                    to.push(e.clone());
+                }
+            }
+        }
+        for (to, from) in [(&mut self.features12, &o.features12), (&mut self.features13, &o.features13)] {
+            for f in from {
+                if !to.contains(f) {
+                    to.push(f.clone());
+                }
+            }
+        }
+        self.graphics_queues += o.graphics_queues;
+        self.compute_queues += o.compute_queues;
+        self.optical_flow_queues += o.optical_flow_queues;
+        self.flags |= o.flags;
+        self.driver.1 = self.driver.1.max(o.driver.1);
+    }
 }
 
 /// Streamline, started (`slInit`) and kept for the run.
@@ -422,7 +608,10 @@ pub struct Sl {
     evaluate: FnEvaluate,
     free_resources: FnFreeResources,
     feature_function: FnFeatureFunction,
+    set_feature_loaded: FnSetFeatureLoaded,
     _shutdown: FnShutdown,
+    /// The features `slInit` was asked to load.
+    pub features: Vec<u32>,
 }
 
 // SAFETY: Streamline's functions are thread-safe by its guide; the module handle is process-wide.
@@ -435,12 +624,12 @@ const PROJECT_ID: &CStr = c"6f0c2b1e-5d4a-4c7e-9a3b-2e8d71f4c905";
 
 impl Sl {
     /// sl.interposer.dll in `dir`, loaded once NVIDIA's signature verifies, and `slInit` with
-    /// DLSS: manual hooking, frame-based tags, Vulkan, no downloads (`eAllowOTA` and
-    /// `eLoadDownloadedPlugins` off), its plugins and NVIDIA's DLSS file from `dir`; its own log
-    /// file in `logs` where given.
-    pub fn load(dir: &Path, logs: Option<&Path>) -> Result<Sl, String> {
+    /// `features` (DLSS; DLSS-G with Reflex): manual hooking, frame-based tags, Vulkan, no
+    /// downloads (`eAllowOTA` and `eLoadDownloadedPlugins` off), no debug text, its plugins and
+    /// NVIDIA's files from `dir`; its own log file in `logs` where given.
+    pub fn load(dir: &Path, logs: Option<&Path>, features: &[u32]) -> Result<Sl, String> {
         let path = dir.join("sl.interposer.dll");
-        for need in ["sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"] {
+        for need in std::iter::once("sl.common.dll").chain(features.iter().flat_map(|&f| files_of(f).iter().copied())) {
             if !dir.join(need).is_file() {
                 return Err(format!("{need} is not in {}", dir.display()));
             }
@@ -459,7 +648,9 @@ impl Sl {
             evaluate: lib.sym("slEvaluateFeature")?,
             free_resources: lib.sym("slFreeResources")?,
             feature_function: lib.sym("slGetFeatureFunction")?,
+            set_feature_loaded: lib.sym("slSetFeatureLoaded")?,
             _shutdown: lib.sym("slShutdown")?,
+            features: features.to_vec(),
             signer: lib.signer.clone(),
             path: path.clone(),
             _lib: lib,
@@ -467,7 +658,6 @@ impl Sl {
         let wdir: Vec<u16> = dir.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         let paths = [wdir.as_ptr()];
         let wlogs: Option<Vec<u16>> = logs.map(|l| l.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect());
-        let features = [FEATURE_DLSS];
         let prefs = Preferences {
             base: Base::new(T_PREFERENCES, 1),
             show_console: false,
@@ -478,7 +668,7 @@ impl Sl {
             allocate_callback: std::ptr::null(),
             release_callback: std::ptr::null(),
             log_message_callback: Some(on_log),
-            flags: PF_DISABLE_CL_STATE_TRACKING | PF_USE_MANUAL_HOOKING | PF_FRAME_BASED_TAGGING,
+            flags: PF_DISABLE_CL_STATE_TRACKING | PF_DISABLE_DEBUG_TEXT | PF_USE_MANUAL_HOOKING | PF_FRAME_BASED_TAGGING,
             features_to_load: features.as_ptr(),
             num_features_to_load: features.len() as u32,
             application_id: 0,
@@ -494,10 +684,15 @@ impl Sl {
 
     /// What DLSS needs of the instance and the device.
     pub fn requirements(&self) -> Result<Requirements, String> {
+        self.requirements_of(FEATURE_DLSS)
+    }
+
+    /// What `feature` needs of the instance and the device.
+    pub fn requirements_of(&self, feature: u32) -> Result<Requirements, String> {
         // SAFETY: a zeroed structure of plain fields and pointers, its head set.
         let mut r: FeatureRequirements = unsafe { std::mem::zeroed() };
         r.base = Base::new(T_REQUIREMENTS, 2);
-        check("slGetFeatureRequirements(DLSS)", unsafe { (self.requirements)(FEATURE_DLSS, &mut r) })?;
+        check(&format!("slGetFeatureRequirements({})", feature_name(feature)), unsafe { (self.requirements)(feature, &mut r) })?;
         // SAFETY: arrays of NUL-terminated names Streamline keeps, read here.
         let names = |n: u32, p: *const *const c_char| -> Vec<CString> {
             if p.is_null() {
@@ -513,19 +708,41 @@ impl Sl {
             features13: names(r.vk_num_features13, r.vk_features13).into_iter().map(|c| c.to_string_lossy().into_owned()).collect(),
             graphics_queues: r.vk_num_graphics_queues,
             compute_queues: r.vk_num_compute_queues,
+            optical_flow_queues: r.vk_num_optical_flow_queues,
+            flags: r.flags,
             driver: (v(r.driver_detected), v(r.driver_required)),
         })
     }
 
     /// Whether DLSS runs on `pdev` (its card and driver).
     pub fn supported(&self, pdev: vk::PhysicalDevice) -> Result<(), String> {
+        self.supported_of(FEATURE_DLSS, pdev)
+    }
+
+    /// Whether `feature` runs on `pdev` (its card, driver and system).
+    pub fn supported_of(&self, feature: u32, pdev: vk::PhysicalDevice) -> Result<(), String> {
         let a = AdapterInfo { base: Base::new(T_ADAPTER, 1), luid: std::ptr::null_mut(), luid_size: 0, vk_physical_device: pdev.as_raw() as *mut c_void };
-        check("slIsFeatureSupported(DLSS)", unsafe { (self.supported)(FEATURE_DLSS, &a) })
+        check(&format!("slIsFeatureSupported({})", feature_name(feature)), unsafe { (self.supported)(feature, &a) })
+    }
+
+    /// `feature` loaded or unloaded (DLSS-G: unloaded while it is off, so the swapchain made
+    /// then is the window system's own; the guide's section 18).
+    pub fn set_feature_loaded(&self, feature: u32, loaded: bool) -> Result<(), String> {
+        check(&format!("slSetFeatureLoaded({}, {loaded})", feature_name(feature)), unsafe { (self.set_feature_loaded)(feature, loaded) })
+    }
+
+    /// Streamline's frame token for `index` (the same token for the same index in a row; its
+    /// ring holds `MAX_FRAMES_IN_FLIGHT` of them).
+    pub fn token(&self, index: u32) -> Result<*mut c_void, String> {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        check("slGetNewFrameToken", unsafe { (self.frame_token)(&mut token, &index) })?;
+        Ok(token)
     }
 
     /// The device made with the requirements, told to Streamline: its queues for its own work the
-    /// first ones after native's (`graphics` and `compute`: family, index).
-    pub fn set_vulkan_info(&self, instance: vk::Instance, device: vk::Device, pdev: vk::PhysicalDevice, graphics: (u32, u32), compute: (u32, u32)) -> Result<(), String> {
+    /// first ones after native's (`graphics` and `compute`: family, index), and its optical flow
+    /// queue where the device has one for it.
+    pub fn set_vulkan_info(&self, instance: vk::Instance, device: vk::Device, pdev: vk::PhysicalDevice, graphics: (u32, u32), compute: (u32, u32), optical_flow: Option<(u32, u32)>) -> Result<(), String> {
         let info = VulkanInfo {
             base: Base::new(T_VULKAN_INFO, 3),
             device: device.as_raw() as *mut c_void,
@@ -535,9 +752,9 @@ impl Sl {
             compute_queue_family: compute.0,
             graphics_queue_index: graphics.1,
             graphics_queue_family: graphics.0,
-            optical_flow_queue_index: 0,
-            optical_flow_queue_family: 0,
-            use_native_optical_flow: false,
+            optical_flow_queue_index: optical_flow.map_or(0, |o| o.1),
+            optical_flow_queue_family: optical_flow.map_or(0, |o| o.0),
+            use_native_optical_flow: optical_flow.is_some(),
             compute_queue_create_flags: 0,
             graphics_queue_create_flags: 0,
             optical_flow_queue_create_flags: 0,
@@ -560,8 +777,31 @@ impl Sl {
     /// DLSS's resources of `viewport` freed (once the GPU is past its evaluations: the guide's
     /// rule for `slFreeResources`).
     pub fn free_viewport(&self, viewport: u32) -> Result<(), String> {
+        self.free_feature(FEATURE_DLSS, viewport)
+    }
+
+    /// `feature`'s resources of `viewport` freed.
+    pub fn free_feature(&self, feature: u32, viewport: u32) -> Result<(), String> {
         let v = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
-        check("slFreeResources(DLSS)", unsafe { (self.free_resources)(FEATURE_DLSS, &v) })
+        check(&format!("slFreeResources({})", feature_name(feature)), unsafe { (self.free_resources)(feature, &v) })
+    }
+
+    /// A plugin's function (`slGetFeatureFunction`).
+    fn function(&self, feature: u32, name: &CStr) -> Result<*mut c_void, String> {
+        let mut f: *mut c_void = std::ptr::null_mut();
+        check(&format!("slGetFeatureFunction({})", name.to_string_lossy()), unsafe { (self.feature_function)(feature, name.as_ptr(), &mut f) })?;
+        if f.is_null() { Err(format!("{} has no {}", feature_name(feature), name.to_string_lossy())) } else { Ok(f) }
+    }
+}
+
+/// A feature's name for messages.
+pub fn feature_name(f: u32) -> &'static str {
+    match f {
+        FEATURE_DLSS => "DLSS",
+        FEATURE_REFLEX => "Reflex",
+        FEATURE_PCL => "PCL",
+        FEATURE_DLSS_G => "DLSS-G",
+        _ => "a feature",
     }
 }
 
@@ -654,6 +894,74 @@ fn view_of(c: &Camera) -> M4 {
 /// The image formats Streamline's Vulkan side knows (its table from Vulkan's formats to its own,
 /// read in its source 2.14.16: an image of any other format is described to DLSS without a
 /// format, and Streamline logs "Cannot have undefined format" for it at every evaluation).
+/// One frame's view as Streamline's constants take it (`constants`): the render size, the
+/// jitter in render pixels as the sample's offset, the motion vectors' scale to render pixels,
+/// the camera's planes and field of view, a cut, the camera.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub render: (u32, u32),
+    pub jitter: (f32, f32),
+    pub mv_scale: (f32, f32),
+    pub near: f32,
+    pub far: f32,
+    pub fov_y: f32,
+    pub reset: bool,
+    pub camera: Option<Camera>,
+}
+
+/// Streamline's constants for `v` (`prev_vp`: the last frame's view-projection, kept for the
+/// next; none at a cut or without a camera).
+fn constants(v: &View, prev_vp: &mut Option<M4>) -> Constants {
+    // (The camera: the projection without the jitter, its inverse, the previous frame's
+    // view-projection for the clip-to-previous-clip matrix.)
+    let (proj, inv_proj, c2p, p2c, cam) = match v.camera {
+        Some(c) => {
+            let vp = mul(&view_of(&c), &c.proj);
+            let inv_vp = inverse(&vp);
+            let c2p = match (inv_vp, *prev_vp) {
+                (Some(i), Some(p)) if !v.reset => mul(&i, &p),
+                _ => IDENTITY,
+            };
+            *prev_vp = Some(vp);
+            (c.proj, inverse(&c.proj).unwrap_or(IDENTITY), c2p, inverse(&c2p).unwrap_or(IDENTITY), Some(c))
+        }
+        None => {
+            *prev_vp = None;
+            (IDENTITY, IDENTITY, IDENTITY, IDENTITY, None)
+        }
+    };
+    Constants {
+        base: Base::new(T_CONSTANTS, 2),
+        camera_view_to_clip: proj,
+        clip_to_camera_view: inv_proj,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: c2p,
+        prev_clip_to_clip: p2c,
+        jitter_offset: [v.jitter.0, v.jitter.1],
+        // (Streamline's vectors: a fraction of the screen, from the current place to the
+        // previous; the view's scale is to pixels of the render size.)
+        mvec_scale: [v.mv_scale.0 / v.render.0.max(1) as f32, v.mv_scale.1 / v.render.1.max(1) as f32],
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: cam.map_or([0.0; 3], |c| c.pos),
+        camera_up: cam.map_or([0.0, 1.0, 0.0], |c| c.up),
+        camera_right: cam.map_or([1.0, 0.0, 0.0], |c| c.right),
+        camera_fwd: cam.map_or([0.0, 0.0, 1.0], |c| c.fwd),
+        camera_near: v.near,
+        camera_far: v.far,
+        camera_fov: v.fov_y,
+        camera_aspect_ratio: v.render.0 as f32 / v.render.1.max(1) as f32,
+        motion_vectors_invalid_value: 0.0,
+        depth_inverted: B_TRUE,
+        camera_motion_included: B_TRUE,
+        motion_vectors_3d: B_FALSE,
+        reset: if v.reset { B_TRUE } else { B_FALSE },
+        orthographic_projection: B_FALSE,
+        motion_vectors_dilated: B_FALSE,
+        motion_vectors_jittered: B_FALSE,
+        min_relative_linear_depth_object_separation: 40.0,
+    }
+}
+
 pub fn sl_knows(f: vk::Format) -> bool {
     use vk::Format as F;
     matches!(
@@ -715,14 +1023,9 @@ pub struct Frame {
 
 impl Dlss {
     pub fn new(sl: &Sl) -> Result<Dlss, String> {
-        let get = |name: &CStr| -> Result<*mut c_void, String> {
-            let mut f: *mut c_void = std::ptr::null_mut();
-            check(&format!("slGetFeatureFunction({})", name.to_string_lossy()), unsafe { (sl.feature_function)(FEATURE_DLSS, name.as_ptr(), &mut f) })?;
-            if f.is_null() { Err(format!("DLSS has no {}", name.to_string_lossy())) } else { Ok(f) }
-        };
         // SAFETY: the functions' declarations are sl_dlss.h's.
-        let set_options: FnSetOptions = unsafe { std::mem::transmute(get(c"slDLSSSetOptions")?) };
-        let optimal: FnOptimal = unsafe { std::mem::transmute(get(c"slDLSSGetOptimalSettings")?) };
+        let set_options: FnSetOptions = unsafe { std::mem::transmute(sl.function(FEATURE_DLSS, c"slDLSSSetOptions")?) };
+        let optimal: FnOptimal = unsafe { std::mem::transmute(sl.function(FEATURE_DLSS, c"slDLSSGetOptimalSettings")?) };
         Ok(Dlss { set_options, optimal, viewport: 0, given: None, evals: 0, prev_vp: None })
     }
 
@@ -790,60 +1093,22 @@ impl Dlss {
             return Err("DLSS evaluated before its options were given".into());
         }
         let viewport = self.vp();
-        let mut token: *mut c_void = std::ptr::null_mut();
-        check("slGetNewFrameToken", unsafe { (sl.frame_token)(&mut token, &f.index) })?;
-        // (The camera: the projection without the jitter, its inverse, the previous frame's
-        // view-projection for the clip-to-previous-clip matrix.)
-        let (proj, inv_proj, c2p, p2c, cam) = match f.camera {
-            Some(c) => {
-                let vp = mul(&view_of(&c), &c.proj);
-                let inv_vp = inverse(&vp);
-                let c2p = match (inv_vp, self.prev_vp) {
-                    (Some(i), Some(p)) if !e.reset => mul(&i, &p),
-                    _ => IDENTITY,
-                };
-                self.prev_vp = Some(vp);
-                (c.proj, inverse(&c.proj).unwrap_or(IDENTITY), c2p, inverse(&c2p).unwrap_or(IDENTITY), Some(c))
-            }
-            None => {
-                self.prev_vp = None;
-                (IDENTITY, IDENTITY, IDENTITY, IDENTITY, None)
-            }
-        };
-        let consts = Constants {
-            base: Base::new(T_CONSTANTS, 2),
-            camera_view_to_clip: proj,
-            clip_to_camera_view: inv_proj,
-            clip_to_lens_clip: IDENTITY,
-            clip_to_prev_clip: c2p,
-            prev_clip_to_clip: p2c,
+        let token = sl.token(f.index)?;
+        let view = View {
+            render: e.render,
             // (DLSS's convention: the sample's offset in the motion vectors' direction, NVIDIA's
             // guide 3.7.3: the opposite of the image's shift as drawn, which FSR is told. Told
             // the image's shift, DLSS's picture was 1.1-2.9 dB further from native 4K on a still
             // camera, NATIVE-TRIED.md 2026-12-11.)
-            jitter_offset: [-e.jitter.0, -e.jitter.1],
-            // (Streamline's vectors: a fraction of the screen, from the current place to the
-            // previous; `Eval`'s scale is to pixels of the render size.)
-            mvec_scale: [e.mv_scale.0 / e.render.0.max(1) as f32, e.mv_scale.1 / e.render.1.max(1) as f32],
-            camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: cam.map_or([0.0; 3], |c| c.pos),
-            camera_up: cam.map_or([0.0, 1.0, 0.0], |c| c.up),
-            camera_right: cam.map_or([1.0, 0.0, 0.0], |c| c.right),
-            camera_fwd: cam.map_or([0.0, 0.0, 1.0], |c| c.fwd),
-            camera_near: e.near,
-            camera_far: e.far,
-            camera_fov: e.fov_y,
-            camera_aspect_ratio: e.render.0 as f32 / e.render.1.max(1) as f32,
-            motion_vectors_invalid_value: 0.0,
-            depth_inverted: B_TRUE,
-            camera_motion_included: B_TRUE,
-            motion_vectors_3d: B_FALSE,
-            reset: if e.reset { B_TRUE } else { B_FALSE },
-            orthographic_projection: B_FALSE,
-            motion_vectors_dilated: B_FALSE,
-            motion_vectors_jittered: B_FALSE,
-            min_relative_linear_depth_object_separation: 40.0,
+            jitter: (-e.jitter.0, -e.jitter.1),
+            mv_scale: e.mv_scale,
+            near: e.near,
+            far: e.far,
+            fov_y: e.fov_y,
+            reset: e.reset,
+            camera: f.camera,
         };
+        let consts = constants(&view, &mut self.prev_vp);
         check("slSetConstants", unsafe { (sl.set_constants)(&consts, token, &viewport) })?;
         let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
         let render = Extent { top: 0, left: 0, width: e.render.0, height: e.render.1 };
@@ -877,6 +1142,238 @@ impl Dlss {
     }
 }
 
+// ---- Frame generation (DLSS-G) with Reflex and PCL (NATIVE-UPSCALERS.md "Frame generation") ----
+
+/// The last frame's view-projection for the next frame's constants (one for each viewport).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prev(Option<M4>);
+
+/// An image tagged for a viewport (`Sl::tag`): None for a null tag (the guide's rule while the
+/// inputs are not valid: loads, menus, videos), its buffer type, lifecycle and area (x, y,
+/// width, height; all zero: the whole image).
+#[derive(Clone, Copy, Debug)]
+pub struct Tag {
+    pub img: Option<Img>,
+    pub usage: vk::ImageUsageFlags,
+    pub ty: u32,
+    pub life: u32,
+    pub area: (u32, u32, u32, u32),
+}
+
+/// The depth and motion vectors' buffer types for DLSS-G's tags.
+pub const BT_DEPTH_G: u32 = BT_DEPTH;
+pub const BT_MVEC_G: u32 = BT_MVEC;
+
+impl Sl {
+    /// Streamline's constants for `viewport` at `frame` (once a frame for each viewport: the
+    /// guide's rule).
+    pub fn set_view(&self, frame: u32, viewport: u32, v: &View, prev: &mut Prev) -> Result<(), String> {
+        let token = self.token(frame)?;
+        let c = constants(v, &mut prev.0);
+        let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
+        check("slSetConstants", unsafe { (self.set_constants)(&c, token, &vp) })
+    }
+
+    /// `tags` for `viewport` at `frame`, recorded into `cmd` where Streamline copies an image at
+    /// once (`LIFE_ONLY_VALID_NOW`; a null command buffer where none is copied).
+    pub fn tag(&self, frame: u32, viewport: u32, tags: &[Tag], cmd: vk::CommandBuffer) -> Result<(), String> {
+        let token = self.token(frame)?;
+        let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
+        let mut res: Vec<Option<Resource>> = tags.iter().map(|t| t.img.as_ref().map(|i| resource(i, t.usage))).collect();
+        let list: Vec<ResourceTag> = tags
+            .iter()
+            .zip(res.iter_mut())
+            .map(|(t, r)| {
+                let extent = match (t.area, t.img) {
+                    ((0, 0, 0, 0), Some(i)) => Extent { top: 0, left: 0, width: i.width, height: i.height },
+                    ((x, y, w, h), _) => Extent { top: y, left: x, width: w, height: h },
+                };
+                ResourceTag { base: Base::new(T_TAG, 1), resource: r.as_mut().map_or(std::ptr::null_mut(), |r| r as *mut Resource), ty: t.ty, lifecycle: t.life, extent }
+            })
+            .collect();
+        let cb = if cmd == vk::CommandBuffer::null() { std::ptr::null_mut() } else { cmd.as_raw() as *mut c_void };
+        check("slSetTagForFrame", unsafe { (self.set_tag)(token, &vp, list.as_ptr(), list.len() as u32, cb) })
+    }
+}
+
+/// PCL's markers (sl::PCLMarker): the frame's simulation, its submission to the GPU and its
+/// present, at the points they happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Marker {
+    SimulationStart = 0,
+    SimulationEnd = 1,
+    RenderSubmitStart = 2,
+    RenderSubmitEnd = 3,
+    PresentStart = 4,
+    PresentEnd = 5,
+    Ping = 8,
+}
+
+/// DLSS-G's options as native gives them (`FrameGen::set_options`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GOptions {
+    pub on: bool,
+    /// Frames generated between two of the title's (1: twice the frames).
+    pub frames: u32,
+    /// Off for a short while: its resources kept (the guide's 6.4).
+    pub retain: bool,
+    pub back_buffers: u32,
+    pub mvec_depth: (u32, u32),
+    pub color: (u32, u32),
+    pub color_format: vk::Format,
+    pub mvec_format: vk::Format,
+    pub depth_format: vk::Format,
+    pub hudless_format: vk::Format,
+    pub ui_format: vk::Format,
+    /// The scene and the HUD made apart and put together again (needs the HUD-less picture and
+    /// the HUD's alpha).
+    pub ui_recomposition: bool,
+}
+
+/// DLSS-G's state (`slDLSSGGetState`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GState {
+    pub vram: u64,
+    /// sl::DLSSGStatus: 0 running as it should; 1 the back buffer too small, 2 Reflex not seen,
+    /// 4 an HDR format it does not take, 8 the constants not valid.
+    pub status: u32,
+    pub min_size: u32,
+    /// Frames presented since the call before.
+    pub presented: u32,
+    /// The most frames it generates between two of the title's.
+    pub max_generated: u32,
+    pub vsync: bool,
+}
+
+/// Reflex's state (`slReflexGetState`): its low-latency mode offered, its reports, PCL's window
+/// message, and the newest reports (the frame, simulation start to present end in
+/// microseconds, the GPU's render time, its frame time).
+#[derive(Clone, Debug, Default)]
+pub struct ReflexSummary {
+    pub low_latency: bool,
+    pub reports: bool,
+    pub stats_message: u32,
+    pub newest: Vec<(u64, u64, u32, u32)>,
+}
+
+/// DLSS-G's, Reflex's and PCL's functions (after `Sl::set_vulkan_info`).
+pub struct FrameGen {
+    set_options: FnGSetOptions,
+    get_state: FnGGetState,
+    reflex_set_options: FnReflexSetOptions,
+    reflex_sleep: FnReflexSleep,
+    reflex_get_state: FnReflexGetState,
+    pcl_marker: FnPclSetMarker,
+    pcl_get_state: FnPclGetState,
+}
+
+// SAFETY: function pointers of Streamline's plugins, alive for the process; each function's
+// own thread rule kept by its callers (the options and states on the presenting thread).
+unsafe impl Send for FrameGen {}
+unsafe impl Sync for FrameGen {}
+
+impl FrameGen {
+    pub fn new(sl: &Sl) -> Result<FrameGen, String> {
+        // SAFETY: the functions' declarations are sl_dlss_g.h's, sl_reflex.h's and sl_pcl.h's.
+        unsafe {
+            Ok(FrameGen {
+                set_options: std::mem::transmute(sl.function(FEATURE_DLSS_G, c"slDLSSGSetOptions")?),
+                get_state: std::mem::transmute(sl.function(FEATURE_DLSS_G, c"slDLSSGGetState")?),
+                reflex_set_options: std::mem::transmute(sl.function(FEATURE_REFLEX, c"slReflexSetOptions")?),
+                reflex_sleep: std::mem::transmute(sl.function(FEATURE_REFLEX, c"slReflexSleep")?),
+                reflex_get_state: std::mem::transmute(sl.function(FEATURE_REFLEX, c"slReflexGetState")?),
+                pcl_marker: std::mem::transmute(sl.function(FEATURE_PCL, c"slPCLSetMarker")?),
+                pcl_get_state: std::mem::transmute(sl.function(FEATURE_PCL, c"slPCLGetState")?),
+            })
+        }
+    }
+
+    /// Reflex's options: its low-latency mode on or off, its frame limit (0: none).
+    pub fn reflex(&self, low_latency: bool, frame_limit_us: u32) -> Result<(), String> {
+        let o = ReflexOptions { base: Base::new(T_REFLEX_OPTIONS, 1), mode: if low_latency { REFLEX_LOW_LATENCY } else { REFLEX_OFF }, frame_limit_us, use_markers_to_optimize: false, virtual_key: 0, id_thread: 0 };
+        check("slReflexSetOptions", unsafe { (self.reflex_set_options)(&o) })
+    }
+
+    /// Reflex's sleep at the start of `frame` (every frame, whatever its mode: the guide's rule).
+    pub fn sleep(&self, sl: &Sl, frame: u32) -> Result<(), String> {
+        let token = sl.token(frame)?;
+        check("slReflexSleep", unsafe { (self.reflex_sleep)(token) })
+    }
+
+    /// PCL's marker `m` of `frame`.
+    pub fn marker(&self, sl: &Sl, m: Marker, frame: u32) -> Result<(), String> {
+        let token = sl.token(frame)?;
+        check("slPCLSetMarker", unsafe { (self.pcl_marker)(m as u32, token) })
+    }
+
+    /// DLSS-G's options for `viewport` (on the presenting thread: they take effect at its next
+    /// present).
+    pub fn set_options(&self, viewport: u32, o: &GOptions) -> Result<(), String> {
+        let f = |x: vk::Format| x.as_raw() as u32;
+        let g = DlssgOptions {
+            base: Base::new(T_DLSSG_OPTIONS, 5),
+            mode: if o.on { DLSSG_ON } else { DLSSG_OFF },
+            num_frames_to_generate: o.frames.max(1),
+            flags: if o.retain { DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 },
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: o.back_buffers,
+            mvec_depth_width: o.mvec_depth.0,
+            mvec_depth_height: o.mvec_depth.1,
+            color_width: o.color.0,
+            color_height: o.color.1,
+            color_buffer_format: f(o.color_format),
+            mvec_buffer_format: f(o.mvec_format),
+            depth_buffer_format: f(o.depth_format),
+            hud_less_buffer_format: f(o.hudless_format),
+            ui_buffer_format: f(o.ui_format),
+            on_error_callback: std::ptr::null(),
+            reserved15: 2,
+            queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: if o.ui_recomposition { B_TRUE } else { B_FALSE },
+            dynamic_target_frame_rate: 0.0,
+        };
+        let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
+        check("slDLSSGSetOptions", unsafe { (self.set_options)(&vp, &g) })
+    }
+
+    /// DLSS-G's state for `viewport` (on the presenting thread).
+    pub fn state(&self, viewport: u32) -> Result<GState, String> {
+        // SAFETY: a zeroed structure of plain fields and pointers, its head set.
+        let mut st: DlssgState = unsafe { std::mem::zeroed() };
+        st.base = Base::new(T_DLSSG_STATE, 4);
+        let vp = Viewport { base: Base::new(T_VIEWPORT, 1), value: viewport };
+        check("slDLSSGGetState", unsafe { (self.get_state)(&vp, &mut st, std::ptr::null()) })?;
+        Ok(GState { vram: st.estimated_vram_usage_in_bytes, status: st.status, min_size: st.min_width_or_height, presented: st.num_frames_actually_presented, max_generated: st.num_frames_to_generate_max, vsync: st.is_vsync_support_available == B_TRUE })
+    }
+
+    /// Reflex's state and its newest `n` reports.
+    pub fn reflex_state(&self, n: usize) -> Result<ReflexSummary, String> {
+        // SAFETY: zeroed structures of plain fields, each head set as its constructor sets it.
+        let mut st: Box<ReflexState> = Box::new(unsafe { std::mem::zeroed() });
+        st.base = Base::new(T_REFLEX_STATE, 2);
+        for r in st.frame_report.iter_mut() {
+            r.base = Base::new(T_REFLEX_REPORT, 1);
+        }
+        for r in st.frame_report2.iter_mut() {
+            r.base = Base::new(T_REFLEX_REPORT2, 1);
+        }
+        check("slReflexGetState", unsafe { (self.reflex_get_state)(&mut *st) })?;
+        let mut newest: Vec<(u64, u64, u32, u32)> = st.frame_report.iter().filter(|r| r.frame_id != 0).map(|r| (r.frame_id, r.present_end_time.saturating_sub(r.sim_start_time), r.gpu_active_render_time_us, r.gpu_frame_time_us)).collect();
+        newest.sort_by_key(|r| std::cmp::Reverse(r.0));
+        newest.truncate(n);
+        Ok(ReflexSummary { low_latency: st.low_latency_available, reports: st.latency_report_available, stats_message: st.stats_window_message, newest })
+    }
+
+    /// PCL's window message (the latency ping the window answers with `Marker::Ping`).
+    pub fn pcl_message(&self) -> Result<u32, String> {
+        let mut st = PclState { base: Base::new(T_PCL_STATE, 1), stats_window_message: 0 };
+        check("slPCLGetState", unsafe { (self.pcl_get_state)(&mut st) })?;
+        Ok(st.stats_window_message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +1397,20 @@ mod tests {
         assert_eq!(std::mem::size_of::<DlssOptions>(), 88);
         assert_eq!(std::mem::offset_of!(VulkanInfo, compute_queue_index), 56);
         assert_eq!(std::mem::offset_of!(FeatureRequirements, vk_num_compute_queues), 104);
+        assert_eq!(std::mem::offset_of!(DlssgOptions, on_error_callback), 96);
+        assert_eq!(std::mem::offset_of!(DlssgOptions, queue_parallelism_mode), 108);
+        assert_eq!(std::mem::offset_of!(DlssgOptions, dynamic_target_frame_rate), 116);
+        assert_eq!(std::mem::size_of::<DlssgOptions>(), 120);
+        assert_eq!(std::mem::offset_of!(DlssgState, inputs_processing_completion_fence), 64);
+        assert_eq!(std::mem::size_of::<DlssgState>(), 88);
+        assert_eq!(std::mem::offset_of!(ReflexOptions, virtual_key), 42);
+        assert_eq!(std::mem::size_of::<ReflexOptions>(), 48);
+        assert_eq!(std::mem::size_of::<ReflexReport>(), 152);
+        assert_eq!(std::mem::size_of::<ReflexReport2>(), 48);
+        assert_eq!(std::mem::offset_of!(ReflexState, frame_report), 40);
+        assert_eq!(std::mem::offset_of!(ReflexState, flash_indicator_driver_controlled), 9768);
+        assert_eq!(std::mem::offset_of!(ReflexState, frame_report2), 9776);
+        assert_eq!(std::mem::size_of::<ReflexState>(), 12848);
     }
 
     #[test]

@@ -193,6 +193,59 @@ fn main() {
     // `native-survey <game> --unsampled`: by kind, the programs with images no instruction samples
     // (no image_sample, image_gather4 or image_get_lod), which a view's class could reach at run
     // time (NATIVE-DESIGN.md 9).
+    // `native-survey <game> --lodmix`: the samplers a program's explicit-level samples use
+    // (`image_sample_l`, `_lz` and their kin) against those its other samples use, by program
+    // kind: how many samplers serve both (the upscalers' texture bias is left out for every
+    // sampler of an explicit-level sample, `rdna::translate::native::Handle::unbiased`).
+    if std::env::args().any(|a| a == "--lodmix") {
+        let mut seen = std::collections::HashSet::new();
+        let mut n: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
+        let mut mixed = Vec::new();
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let Ok(insts) = rdna::decode_program(code) else { continue };
+                let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(code.len());
+                let h = native::shaderlib::hash_words(&code[..end]);
+                if !seen.insert((h, o.kind().name())) {
+                    continue;
+                }
+                let plan = rdna::analysis::analyze(&insts, o.user_sgprs(), o.kind().user_base());
+                let (mut ex, mut im) = (std::collections::BTreeMap::<usize, u32>::new(), std::collections::BTreeMap::<usize, u32>::new());
+                for i in &insts {
+                    let nm = i.name().unwrap_or("");
+                    if !(nm.starts_with("image_sample") || nm.starts_with("image_gather")) {
+                        continue;
+                    }
+                    let Some(&(_, Some(si))) = plan.inst_res.get(&i.pc) else { continue };
+                    let explicit = nm.split('_').any(|p| p == "l" || p == "lz");
+                    *if explicit { ex.entry(si).or_default() } else { im.entry(si).or_default() } += 1;
+                }
+                let both: Vec<usize> = ex.keys().copied().filter(|s| im.contains_key(s)).collect();
+                let e = n.entry(o.kind().name()).or_default();
+                e[0] += 1;
+                e[1] += !ex.is_empty() as u64;
+                e[2] += !im.is_empty() as u64;
+                e[3] += !both.is_empty() as u64;
+                e[4] += both.iter().map(|s| im[s] as u64).sum::<u64>();
+                e[5] += im.values().map(|&v| v as u64).sum::<u64>();
+                if !both.is_empty() {
+                    mixed.push(format!("{h:016x} {} implicit {} explicit {} ({})", o.kind().name(), both.iter().map(|s| im[s]).sum::<u32>(), both.iter().map(|s| ex[s]).sum::<u32>(), b.path));
+                }
+            }
+        }
+        for (k, v) in n {
+            println!("{k}: {} programs, {} with explicit-level samples, {} with others, {} with a sampler serving both ({} of their {} other samples through it)", v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
+        let out = cwd.join("local-data").join("native");
+        if std::fs::create_dir_all(&out).is_ok() {
+            let _ = std::fs::write(out.join("lodmix.txt"), mixed.join("\n"));
+            println!("{} programs listed in {}", mixed.len(), out.join("lodmix.txt").display());
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--unsampled") {
         let mut seen = std::collections::HashSet::new();
         let mut n: std::collections::BTreeMap<String, [u64; 6]> = Default::default();

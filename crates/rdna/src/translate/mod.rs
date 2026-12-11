@@ -1064,6 +1064,9 @@ pub(crate) struct T<'a> {
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// The native binding model's samplers for explicit-level samples through a sampler the
+    /// program's other samples use too (`native::sampler_placeholder_unbiased`).
+    pub unbiased_sampler_vars: HashMap<usize, Word>,
     /// The native binding model's heap (`native::translate_native`), else None.
     pub native: Option<native::Heap>,
     pub sampler_ty: Word,
@@ -3073,6 +3076,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        unbiased_sampler_vars: HashMap::default(),
         native,
         sampler_ty,
         bindings: Vec::new(),

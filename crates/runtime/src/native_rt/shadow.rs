@@ -210,6 +210,17 @@ pub(crate) fn clear_reads_report(window: &str, flips: u64) {
     }
 }
 
+/// Whether guest memory holds `[addr, addr + n)` (diagnosis: `exec::slot_poll`).
+pub(super) fn guest_mapped(addr: u64, n: u64) -> bool {
+    guest_known(addr, n)
+}
+
+/// The 8 words of a T# at `addr` as guest memory holds them now, read on the executor's order
+/// side (`Run::turn_tsharps`), without the walk's diagnoses.
+pub(super) fn guest_tsharp(addr: u64) -> Option<[u32; 8]> {
+    guest_known(addr, 32).then(|| unsafe { std::ptr::read_unaligned(addr as *const [u32; 8]) })
+}
+
 impl Memory for Guest {
     fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
         if ::native::exec::clear_reads_on() {
@@ -230,6 +241,11 @@ impl Memory for Guest {
             ::native::exec::PRIVATE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         super::exec::clear_watch_read(addr, n);
+        if out.len() == 8 && super::exec::SLOT_TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut w8 = [0u32; 8];
+            unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, w8.as_mut_ptr(), 8) };
+            super::exec::slot_walk_read(addr, &w8);
+        }
         // (The common sizes copied inline, a pointer's 2 dwords, a V#'s or S#'s 4, a T#'s 8: the
         // library's copy of any size, with its call, was ~9% of the records' thread's busy time at
         // the level load, run -124805.)
@@ -271,7 +287,9 @@ struct IdRegistry {
     scan_after: u64,
     recycled: u64,
     scans: u64,
-    samplers: crate::gpu::fx::Map<([u32; 4], bool), u32>,
+    /// The samplers' heap indices by S# and kind (0 as it is, 1 with depth comparison, 2 without
+    /// the upscalers' texture bias, `Registry::sampler_unbiased`).
+    samplers: crate::gpu::fx::Map<([u32; 4], u8), u32>,
     frame_images: crate::gpu::fx::Set<[u32; 8]>,
     /// Whether `frame_images` is kept this flip: only the two flips before its report (`every`),
     /// an insert for each image a record names was ~4% of the walk's thread, run -062400.
@@ -294,7 +312,7 @@ struct IdRegistry {
     next_view: [[u32; 3]; 2],
     next_sampler: u32,
     new_views: Vec<(u32, [u32; 8], View)>,
-    new_samplers: Vec<(u32, [u32; 4], bool)>,
+    new_samplers: Vec<(u32, [u32; 4], u8)>,
 }
 impl IdRegistry {
     /// A heap index for a new view: one given back first, else the next never given (storage mips
@@ -408,7 +426,10 @@ impl Registry for IdRegistry {
         self.image_keyed(raw, &t, view)
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
-        self.sampler_of(s, compare)
+        self.sampler_of(s, compare as u8)
+    }
+    fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
+        self.sampler_of(s, 2)
     }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
         reg_address(addr, size)
@@ -486,8 +507,8 @@ impl IdRegistry {
         Ok(i)
     }
 
-    fn sampler_of(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
-        if let Some(&i) = self.samplers.get(&(*s, compare)) {
+    fn sampler_of(&mut self, s: &[u32; 4], kind: u8) -> Result<u32, String> {
+        if let Some(&i) = self.samplers.get(&(*s, kind)) {
             return Ok(i);
         }
         let i = self.next_sampler;
@@ -495,8 +516,8 @@ impl IdRegistry {
             return Err("the sampler heap is full".into());
         }
         self.next_sampler = i + 1;
-        self.samplers.insert((*s, compare), i);
-        self.new_samplers.push((i, *s, compare));
+        self.samplers.insert((*s, kind), i);
+        self.new_samplers.push((i, *s, kind));
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
     }
@@ -4147,7 +4168,11 @@ impl Registry for LazyReg {
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
         let _p = crate::recslab::Pause::new();
-        reg().sampler_of(s, compare)
+        reg().sampler_of(s, compare as u8)
+    }
+    fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
+        let _p = crate::recslab::Pause::new();
+        reg().sampler_of(s, 2)
     }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
         reg_address(addr, size)
@@ -4486,6 +4511,8 @@ pub(crate) fn hand_clock_ns() -> u64 {
 /// its records' words were all read after it (the pre-walk's as the walk's), so a page the takes
 /// copied no later than it holds no CPU write those words miss (`Run::loads_changed`).
 pub(crate) static CUR_H: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The queue of the submission the walk thread walks (diagnosis, `exec::slot_walk_read`).
+pub(crate) static CUR_WALK_Q: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The walk's thread's id (the guest profiler's `DS_PROFILE_EXEC=1`).
 pub static WALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The records' pre-walk thread's id (the guest profiler's `DS_PROFILE_EXEC=1`): ~20-30 ms a flip at
@@ -4595,6 +4622,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                         CUR_SEQ.store(WALKED.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                         CUR_H.store(h, std::sync::atomic::Ordering::Release);
                         CUR_HAND_NS.store(at, std::sync::atomic::Ordering::Release);
+                        CUR_WALK_Q.store(q, std::sync::atomic::Ordering::Relaxed);
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
                         progress_notify();
@@ -4627,14 +4655,15 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             let _ = ptx.send((queue, buffers.to_vec(), hand_clock_ns()));
         }
         let t = Instant::now();
-        let _ = tx.send((queue, buffers.to_vec(), h, hand_clock_ns()));
+        let hand_ns = hand_clock_ns();
+        let _ = tx.send((queue, buffers.to_vec(), h, hand_ns));
         drop(order);
         let blocked = t.elapsed();
         SEND_BLOCKED_NS.fetch_add(blocked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // (The timeline's flips: the title's side, its hand-over and the walk's backlog then.)
         if TIMELINE_ON.load(std::sync::atomic::Ordering::Relaxed) {
             let dwords: u64 = buffers.iter().map(|b| b.1 as u64).sum();
-            crate::info!("native shadow: submit timeline: the title hands over queue {queue:#x} ({dwords} dwords), {} submissions not yet walked, blocked {:.2} ms; thread {}", n.saturating_sub(WALKED.load(std::sync::atomic::Ordering::Acquire)), blocked.as_secs_f64() * 1e3, crate::log::thread_name());
+            crate::info!("native shadow: submit timeline: the title hands over queue {queue:#x} ({dwords} dwords) at {} us, {} submissions not yet walked, blocked {:.2} ms; thread {}", hand_ns / 1000, n.saturating_sub(WALKED.load(std::sync::atomic::Ordering::Acquire)), blocked.as_secs_f64() * 1e3, crate::log::thread_name());
         }
         return;
     }

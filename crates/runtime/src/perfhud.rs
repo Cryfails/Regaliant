@@ -3,7 +3,10 @@
 //! bar, and the top-right the souls):
 //! - the frame rate over the last second, and its 1% and 0.1% lows over the last 20 seconds: the
 //!   mean of the slowest 1% and 0.1% of the flips' intervals, as a rate (a hitch stays in them
-//!   for 20 s);
+//!   for 20 s). With frame generation the frames shown (every present below DLSS-G's or AMD's
+//!   swapchain, generated ones included: the native presenter's hook, `note_shown`) give the
+//!   rate and the lows, and the game's own rate follows them ("game") where it differs by more
+//!   than a tenth (the user, 2026-12-11: the overlay showed only the game's rate);
 //! - the CPU use of the game's busiest thread: the share of the time it ran, 100% a whole core
 //!   (the frame rate's limit when one thread holds it, which the total over all cores hides).
 //!   Players asked for the main thread's, but the title's thread of that name only starts the
@@ -31,6 +34,10 @@ pub static MODE: AtomicU8 = AtomicU8::new(0);
 static FLIPS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 const LOWS_US: u64 = 20_000_000;
 const RATE_US: u64 = 1_000_000;
+
+/// The frames shown below frame generation (process time, us) over the last `LOWS_US`: each
+/// present below DLSS-G's or AMD's swapchain (`note_shown`).
+static SHOWN: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 
 /// The card Vulkan uses: its vendor and device id (NVML's devices are matched by it).
 static DEVICE: Mutex<Option<(u32, [u8; 16])>> = Mutex::new(None);
@@ -64,6 +71,7 @@ pub fn set_mode(mode: u8) {
     crate::info!("performance overlay: {}", ["off", "the frame rate", "full"][mode.min(2) as usize]);
     if mode == 0 {
         FLIPS.lock().clear();
+        SHOWN.lock().clear();
         *PICTURE.lock() = None;
         return;
     }
@@ -87,6 +95,19 @@ pub fn note_flip(us: u64) {
     }
 }
 
+/// A frame shown at `us` (process time) below frame generation's present (the native
+/// presenter's hook below DLSS-G's or AMD's swapchain): generated frames and the game's own.
+pub fn note_shown(us: u64) {
+    if MODE.load(Relaxed) == 0 {
+        return;
+    }
+    let mut q = SHOWN.lock();
+    q.push_back(us);
+    while q.front().is_some_and(|&t| t + LOWS_US < us) || q.len() > 80_000 {
+        q.pop_front();
+    }
+}
+
 /// The picture to put over a frame `frame_h` lines high (HDR10 or not), None while the overlay
 /// is off or not drawn for this frame yet (the next sample draws it, within half a second).
 pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
@@ -98,10 +119,11 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
     PICTURE.lock().clone().filter(|p| p.frame == key)
 }
 
-/// The frame rate over the last second, and the 1% and 0.1% lows over the flips kept.
-fn rates(now: u64) -> Option<(f64, f64, f64)> {
+/// The frame rate over the last second, and the 1% and 0.1% lows over the times kept: the
+/// game's flips (`FLIPS`) or the frames shown below frame generation (`SHOWN`).
+fn rates(now: u64, times: &Mutex<VecDeque<u64>>) -> Option<(f64, f64, f64)> {
     // (Copied: the flip thread takes this lock at every flip, the sorting is done outside it.)
-    let q: Vec<u64> = FLIPS.lock().iter().copied().collect();
+    let q: Vec<u64> = times.lock().iter().copied().collect();
     if q.len() < 3 {
         return None;
     }
@@ -251,9 +273,15 @@ impl Sampler {
         let v = |s: String| (s, true);
         let l = |s: &str| (s.to_string(), false);
         let mut out = Vec::new();
-        out.push(match rates(now) {
-            Some((fps, low1, low01)) => vec![l("FPS "), v(format!("{fps:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))],
-            None => vec![l("FPS "), v("-".into())],
+        // (Frame generation's frames shown while it presents: its presents within the last second.)
+        let game = rates(now, &FLIPS);
+        let shown = SHOWN.lock().back().is_some_and(|&t| t + RATE_US >= now).then(|| rates(now, &SHOWN)).flatten();
+        out.push(match (shown, game) {
+            (Some((fps, low1, low01)), Some((g, _, _))) if fps > g * 1.1 => {
+                vec![l("FPS "), v(format!("{fps:.0}")), l("   game "), v(format!("{g:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))]
+            }
+            (_, Some((fps, low1, low01))) => vec![l("FPS "), v(format!("{fps:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))],
+            _ => vec![l("FPS "), v("-".into())],
         });
         if mode < 2 {
             self.threads = None;
@@ -442,7 +470,7 @@ mod tests {
             q.push_back(t);
         }
         drop(q);
-        let (fps, low1, low01) = rates(t).unwrap();
+        let (fps, low1, low01) = rates(t, &FLIPS).unwrap();
         assert!((fps - 60.0).abs() < 0.1, "{fps}");
         // 0.1% of 999 intervals: the slowest one (10 fps); 1%: the slowest ten.
         assert!((low01 - 10.0).abs() < 0.01, "{low01}");

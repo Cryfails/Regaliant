@@ -346,6 +346,13 @@ pub struct Handle {
     pub at: u32,
     pub dwords: u32,
     pub kind: HandleKind,
+    /// A sampler only the program's explicit-level samples use (`image_sample_l`, `_lz` and
+    /// their kin, `lod_samplers`): given without the upscalers' texture bias, which would move
+    /// the level the program chose (the title blurs by level: the character creator's
+    /// background, sharp under the upscalers until 2026-12-11). A sampler its other samples use
+    /// too has three dwords, the third the same S# without the bias for its explicit-level
+    /// samples (`sampler_placeholder_unbiased`).
+    pub unbiased: bool,
 }
 
 /// Where the handles are: after the translated layout's dwords
@@ -357,6 +364,43 @@ pub struct Layout {
     pub dwords: u32,
 }
 
+/// Whether a sampling instruction selects its level itself (its name's parts hold `l` or `lz`:
+/// `image_sample_l`, `image_sample_c_lz_o`, `image_gather4_lz`).
+pub(crate) fn explicit_lod(name: &str) -> bool {
+    (name.starts_with("image_sample") || name.starts_with("image_gather")) && name.split('_').any(|p| p == "l" || p == "lz")
+}
+
+/// `DS_NATIVE_LOD_SPLIT=0` (a test, with a cache folder of its own, `DS_NATIVE_CACHE_DIR`: the
+/// translations differ): explicit-level samples given the program's sampler with the upscalers'
+/// texture bias like its other samples (`lod_samplers`, `sampler_placeholder_unbiased`; as
+/// before 2026-12-11).
+pub(crate) fn lod_split() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_LOD_SPLIT").ok().as_deref() != Some("0"))
+}
+
+/// The samplers the program's explicit-level samples use (`explicit_lod`) and those its other
+/// samples use (`image_get_lod` among them), as the translator finds them.
+fn lod_samplers(code: &[Inst], plan: &Plan) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let (mut explicit, mut other) = (BTreeSet::new(), BTreeSet::new());
+    if !lod_split() {
+        return (explicit, other);
+    }
+    for i in code {
+        let Some(n) = i.name() else { continue };
+        if !(n.starts_with("image_sample") || n.starts_with("image_gather") || n == "image_get_lod") {
+            continue;
+        }
+        let Some(&(_, Some(s))) = plan.inst_res.get(&i.pc) else { continue };
+        if explicit_lod(n) {
+            explicit.insert(s);
+        } else {
+            other.insert(s);
+        }
+    }
+    (explicit, other)
+}
+
 /// Images whose instructions select a mip level (as the translator finds them).
 fn mip_resources(code: &[Inst], plan: &Plan) -> BTreeSet<usize> {
     code.iter().filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip"))).filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri)).collect()
@@ -366,6 +410,7 @@ fn mip_resources(code: &[Inst], plan: &Plan) -> BTreeSet<usize> {
 /// guide to what to write where).
 pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
     let mips = mip_resources(code, plan);
+    let (explicit, other) = lod_samplers(code, plan);
     let mut at = super::sgpr_data_dwords(plan);
     let mut handles = Vec::new();
     for (i, r) in plan.resources.iter().enumerate() {
@@ -392,12 +437,14 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         };
+        let both = kind == HandleKind::Sampler && explicit.contains(&i) && other.contains(&i);
         let dwords = match kind {
+            HandleKind::Sampler if both => 3,
             HandleKind::Sampled3dOr2d { .. } | HandleKind::Sampler => 2,
             HandleKind::Table { .. } => NATIVE_TABLE_LEN,
             _ => 1,
         };
-        handles.push(Handle { resource: i, at, dwords, kind });
+        handles.push(Handle { resource: i, at, dwords, kind, unbiased: kind == HandleKind::Sampler && explicit.contains(&i) && !both });
         at += dwords;
     }
     Ok(Layout { handles, dwords: at })
@@ -704,6 +751,23 @@ pub(crate) fn sampler_placeholder(tr: &mut T, i: usize, compare: bool) -> R<Word
     } else {
         tr.samplers.insert(i, ph);
     }
+    Ok(ph)
+}
+
+/// The placeholder of sampler resource `i` for an explicit-level sample (`explicit_lod`): its
+/// handle's third dword when the program's other samples use it too (`Handle::unbiased`), else
+/// its plain one.
+pub(crate) fn sampler_placeholder_unbiased(tr: &mut T, i: usize) -> R<Word> {
+    let h = heap(tr)?.handle(i)?;
+    if h.dwords < 3 {
+        return sampler_placeholder(tr, i, false);
+    }
+    if let Some(&v) = tr.unbiased_sampler_vars.get(&i) {
+        return Ok(v);
+    }
+    let ph = tr.b.id();
+    heap(tr)?.sampler_handles.insert(ph, h.at + 2);
+    tr.unbiased_sampler_vars.insert(i, ph);
     Ok(ph)
 }
 

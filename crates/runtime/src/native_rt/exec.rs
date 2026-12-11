@@ -1627,6 +1627,247 @@ fn exec_ready_wait() {
     EXEC_READY.store(true, Ordering::Release);
 }
 
+/// `DS_NATIVE_EXEC_CPW_TRACE=<addr>+<addr>`: the title's CP writes (WRITE_DATA, DMA_DATA's
+/// copies and fills, COPY_DATA) over those addresses logged as the walk meets them (diagnosis:
+/// T#s the title changes on the GPU's timeline, `cpw_trace_note`).
+fn cpw_trace() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("DS_NATIVE_EXEC_CPW_TRACE").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
+        if !v.is_empty() {
+            SLOT_TRACE_ON.store(true, Ordering::Relaxed);
+            let w = v.clone();
+            let _ = std::thread::Builder::new().name("native-slotpoll".into()).spawn(move || slot_poll(w));
+        }
+        v
+    })
+}
+
+/// `cpw_trace`'s slots also watched: their T#s as guest memory holds them, each change logged by a
+/// thread that looks every 200 us (`slot_poll`), and each different one the walk reads
+/// (`slot_walk_read`, from `shadow::Guest::read`); diagnosis of T#s a frame writes twice.
+pub(super) static SLOT_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SLOT_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// The slots' log while the submit timeline runs (`native timeline`), else from
+/// `DS_NATIVE_EXEC_TSHARP_TRACE_FROM` on where that is set.
+fn slot_window() -> bool {
+    super::shadow::TIMELINE_ON.load(Ordering::Relaxed) || (tsharp_trace_from() > 0 && WALK_FLIP.load(Ordering::Relaxed) >= tsharp_trace_from())
+}
+
+/// Diagnosis (`DS_NATIVE_EXEC_CPW_TRACE`): a write the order side notes over a traced slot's page
+/// (GPU work, a CP write, a fill, a copy), once per kind, program and start, inside `slot_window`.
+fn slot_page_note(kind: &str, prog: u64, q: u32, flip: u64, a: u64, n: u64) {
+    if !slot_window() {
+        return;
+    }
+    for &t in cpw_trace() {
+        let pg = t >> 12 << 12;
+        if a < pg + 4096 && pg < a + n.max(1) {
+            static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+            let mut g = SEEN.lock();
+            let m = g.get_or_insert_with(Default::default);
+            if m.len() < 300 && m.insert((prog, a, n)) {
+                crate::info!("native exec: {kind} over slot {t:#x}'s page at flip {flip}, queue {q:#x}, program or source {prog:#x}: {a:#x}+{n:#x}");
+            }
+            return;
+        }
+    }
+}
+
+fn slot_desc(w: &[u32]) -> String {
+    let mut a = [0u32; 8];
+    a.copy_from_slice(&w[..8]);
+    let t = crate::gpu::desc::Tsharp::decode(&a);
+    format!("{:#x} {}x{} format {}", t.base, t.width, t.height, t.format)
+}
+
+/// `DS_NATIVE_SLOT_FORCE=1` (diagnosis, with `DS_NATIVE_EXEC_CPW_TRACE`): every read of a traced
+/// slot again at the lister given the last full-size T# the poller saw there (`slot_poll`).
+fn slot_force() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_SLOT_FORCE").ok().as_deref() == Some("1"))
+}
+
+/// The last T# of a width of 1280 or more the poller saw at each traced slot.
+static SLOT_FULL: parking_lot::Mutex<Vec<(u64, [u32; 8])>> = parking_lot::Mutex::new(Vec::new());
+
+fn slot_full(a: u64) -> Option<[u32; 8]> {
+    SLOT_FULL.lock().iter().find(|e| e.0 == a).map(|e| e.1)
+}
+
+fn slot_poll(slots: Vec<u64>) {
+    let mut last: Vec<Option<[u32; 8]>> = vec![None; slots.len()];
+    // (`DS_NATIVE_EXEC_POLL_WORDS=<addr>+<addr>`: words polled beside them, the waits' labels.)
+    let words: Vec<u64> = std::env::var("DS_NATIVE_EXEC_POLL_WORDS").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
+    let mut wlast: Vec<Option<u32>> = vec![None; words.len()];
+    let mut wn = 0u32;
+    loop {
+        if SLOT_LINES.load(Ordering::Relaxed) >= 900 && !slot_force() {
+            return;
+        }
+        if slot_window() && wn < 1500 {
+            for (k, &t) in words.iter().enumerate() {
+                if !super::shadow::guest_mapped(t, 4) {
+                    continue;
+                }
+                let now: u32 = unsafe { std::ptr::read_volatile(t as *const u32) };
+                if wlast[k] != Some(now) {
+                    if wlast[k].is_some() {
+                        wn += 1;
+                        crate::info!("native exec: word {t:#x} changed in guest memory at walk flip {}: now {now:#x}", WALK_FLIP.load(Ordering::Relaxed));
+                    }
+                    wlast[k] = Some(now);
+                }
+            }
+        }
+        if slot_force() {
+            for &t in &slots {
+                if !super::shadow::guest_mapped(t, 32) {
+                    continue;
+                }
+                let now: [u32; 8] = unsafe { std::ptr::read_unaligned(t as *const [u32; 8]) };
+                if crate::gpu::desc::Tsharp::decode(&now).width >= 1280 {
+                    let mut g = SLOT_FULL.lock();
+                    match g.iter_mut().find(|e| e.0 == t) {
+                        Some(e) => e.1 = now,
+                        None => g.push((t, now)),
+                    }
+                }
+            }
+        }
+        if slot_window() {
+            for (k, &t) in slots.iter().enumerate() {
+                if !super::shadow::guest_mapped(t, 32) {
+                    continue;
+                }
+                let now: [u32; 8] = unsafe { std::ptr::read_unaligned(t as *const [u32; 8]) };
+                if last[k] != Some(now) {
+                    if last[k].is_some() {
+                        SLOT_LINES.fetch_add(1, Ordering::Relaxed);
+                        crate::info!("native exec: slot {t:#x} changed in guest memory at walk flip {}: now {}", WALK_FLIP.load(Ordering::Relaxed), slot_desc(&now));
+                    }
+                    last[k] = Some(now);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// `SLOT_TRACE_ON`: a T# the walk read at `addr`, logged where it differs from the last the walk read
+/// there.
+pub(super) fn slot_walk_read(addr: u64, out: &[u32]) {
+    let slots = cpw_trace();
+    let Some(k) = slots.iter().position(|&t| t == addr) else { return };
+    if !slot_window() || SLOT_LINES.load(Ordering::Relaxed) >= 900 || std::thread::current().name() == Some("native-list") {
+        return;
+    }
+    static LAST: parking_lot::Mutex<Vec<[u32; 8]>> = parking_lot::Mutex::new(Vec::new());
+    let mut g = LAST.lock();
+    if g.len() < slots.len() {
+        g.resize(slots.len(), [0; 8]);
+    }
+    let mut now = [0u32; 8];
+    now.copy_from_slice(&out[..8]);
+    // (Every read of the first slot, with the submission's queue and hand-over: which hand-over
+    // carries the passes that read it; the others' at a change.)
+    if g[k] != now {
+        g[k] = now;
+        SLOT_LINES.fetch_add(1, Ordering::Relaxed);
+        crate::info!("native exec: the walk read slot {addr:#x} at walk flip {} for queue {:#x}'s submission handed over at {} us: {}", WALK_FLIP.load(Ordering::Relaxed), super::shadow::CUR_WALK_Q.load(Ordering::Relaxed), super::shadow::CUR_HAND_NS.load(Ordering::Relaxed) / 1000, slot_desc(&now));
+    }
+}
+
+/// Diagnosis (`DS_NATIVE_EXEC_CPW_TRACE`): a pass the walk makes that reads a traced slot, with
+/// its program, its size (`disp_extent`, or its draw's target) and its submission, inside
+/// `slot_window`.
+fn walk_slot_note(prog: u64, ext: u64, images: &[(u32, u64, u8)], q: u32) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if !slot_window() || N.load(Ordering::Relaxed) >= 1500 {
+        return;
+    }
+    let slots = cpw_trace();
+    if let Some(&(_, a, _)) = images.iter().find(|(_, a, _)| slots.contains(a)) {
+        N.fetch_add(1, Ordering::Relaxed);
+        let what = if ext == 1 << 63 { "an indirect dispatch".to_string() } else if ext >> 63 == 1 { format!("a dispatch over {}x{}", (ext >> 32) & 0x7fff_ffff, ext & 0xffff_ffff) } else { format!("a draw into {}x{}", ext >> 32, ext & 0xffff_ffff) };
+        crate::info!("native exec: the walk makes {what}, program {prog:016x}, reading slot {a:#x}, in queue {q:#x}'s submission handed over at {} us (walk flip {})", super::shadow::CUR_HAND_NS.load(Ordering::Relaxed) / 1000, WALK_FLIP.load(Ordering::Relaxed));
+    }
+}
+
+/// `cpw_trace`: a CP write over `[dst, dst + bytes)` (its data where the packet holds it, else
+/// its source's guest memory at the walk), a line for each traced address it covers.
+fn cpw_trace_note(flip: u64, queue: u32, kind: &str, dst: u64, bytes: u64, data: Option<&[u32]>, src: Option<u64>) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    for &t in cpw_trace() {
+        if t + 32 <= dst || t >= dst + bytes || N.load(Ordering::Relaxed) >= 600 {
+            continue;
+        }
+        N.fetch_add(1, Ordering::Relaxed);
+        let off = t.saturating_sub(dst);
+        let mut w8 = [0u32; 8];
+        let have = if let Some(d) = data {
+            let i = (off / 4) as usize;
+            d.len() >= i + 8 && {
+                w8.copy_from_slice(&d[i..i + 8]);
+                true
+            }
+        } else if let Some(sa) = src {
+            ::native::record::Memory::read(&mut super::shadow::Guest, sa + off, &mut w8)
+        } else {
+            false
+        };
+        let what = if have && t >= dst && t + 32 <= dst + bytes {
+            let tt = crate::gpu::desc::Tsharp::decode(&w8);
+            format!("a T# of {:#x} {}x{} format {}", tt.base, tt.width, tt.height, tt.format)
+        } else {
+            "not a whole T#".to_string()
+        };
+        crate::info!("native exec: CP write over {t:#x} at walk flip {flip}, queue {queue:#x}: {kind} of {bytes} bytes at {dst:#x}{}: {what}", src.map_or(String::new(), |s| format!(" from {s:#x}")));
+    }
+}
+
+/// `DS_NATIVE_EXEC_TSHARP_TRACE_FROM=<flip>`: the T# checks' log from that flip on.
+fn tsharp_trace_from() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TSHARP_TRACE_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `DS_NATIVE_TSHARP_TURN=0`: every T# read again at the lister's turn, none given by the
+/// title's block copies the order side followed (`Run::turn_tsharps`; as before 2026-12-11, for
+/// A/Bs).
+fn turn_off() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_TURN").ok().as_deref() == Some("0"))
+}
+
+/// `DS_NATIVE_TSHARP_UNLANDED=keep`: a T# on a page GPU work wrote whose gather has not landed
+/// keeps the walk's (`Run::unlanded_tsharps`; as from 2026-12-02 to 2026-12-11, for A/Bs).
+fn unlanded_keep() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_UNLANDED").ok().as_deref() == Some("keep"))
+}
+
+/// The program whose T#s `redo_tsharps` reads again, for the T# checks' log.
+static TRACE_PROG: AtomicU64 = AtomicU64::new(0);
+/// Its draw's first target's size (width << 32 | height), or its dispatch's threads (the same,
+/// with bit 63; bit 63 alone: an indirect dispatch), for the same log.
+static TRACE_TGT: AtomicU64 = AtomicU64::new(0);
+
+fn disp_extent(g: &Groups, local: [u32; 3]) -> u64 {
+    match g {
+        Groups::Direct(n) => 1 << 63 | ((n[0] as u64 * local[0] as u64) & 0x7fff_ffff) << 32 | (n[1] as u64 * local[1] as u64) & 0xffff_ffff,
+        Groups::Indirect(_) => 1 << 63,
+    }
+}
+
+/// `DS_NATIVE_EXEC_TSHARP_TRACE=<base>+<base>`: T# checks of images at those bases logged
+/// (`redo_tsharps_guest`).
+fn tsharp_trace() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TSHARP_TRACE").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
 /// `DS_NATIVE_ALONE_EXEC_TAKES=1` with the coherence model and imports (NATIVE-DESIGN.md 7k, the
 /// frame-rate route's step 2): the walk no longer hashes, copies or snapshots the map window's
 /// pages a command reads or writes; it lists them (`Op::Take`), and the executor takes the write
@@ -1802,7 +2043,9 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fgdiag" => &super::framegen::AB_FG_DIAG,
         "fgshow" => &super::framegen::AB_FG_SHOW,
         "fgkind" => &super::framegen::AB_FG_KIND,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, fgkind, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "upfail" => &super::upscale::AB_UP_FAIL,
+        "upbias" => &super::upscale::AB_UP_BIAS,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, fgkind, upfail, upbias, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -1947,6 +2190,22 @@ fn gather_seq_report(window: &str, seq: &mut Vec<(u64, u32, u32, Vec<(u8, u32)>,
 
 /// The title's buffer clear (`cs_memset32`: dst[i] = src[i mod n] for i < count).
 const CS_MEMSET32: u64 = 0x9bd4e2b821404a17;
+
+/// A block copy of the title's (`CS_MEMSET32`) the order side followed (`Run::note_pcopy`): the
+/// words it stores over [lo, hi), and the flip of its turn.
+struct PCopy {
+    lo: u64,
+    hi: u64,
+    words: Vec<u32>,
+    flip: u64,
+}
+
+/// The largest block copy followed (bytes): blocks of T#s, not the frame's buffers' clears.
+const PCOPY_MAX: u64 = 64 << 10;
+/// The flips a followed copy is kept for (`Run::note_pcopy`).
+const PCOPY_FLIPS: u64 = 3;
+/// The title's block copies met at their turn on the order side and those followed.
+static PCOPIES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// `DS_NATIVE_CLEAR_READS`: a clear's written ranges' pages marked (`native::exec::CLEAR_PAGES`)
 /// and its ranges counted.
@@ -2525,6 +2784,18 @@ pub fn request_counts() {
 }
 
 static COUNTS_REQ: AtomicBool = AtomicBool::new(false);
+
+/// A surface's identity for its metadata (`Front::meta_at`, `Front::metas`' lists): its base,
+/// size and format. A layered surface's draws name different layer counts of one surface, and two
+/// sizes at one base are two surfaces, each with its own metadata.
+/// (`DS_NATIVE_META_BY_BASE=1`, for A/Bs: by its base alone, as before 2026-12-11.)
+fn meta_ident(k: &crate::gpu::images::ImageKey) -> (u64, u32, u32, i32) {
+    static BY_BASE: OnceLock<bool> = OnceLock::new();
+    if *BY_BASE.get_or_init(|| std::env::var("DS_NATIVE_META_BY_BASE").ok().as_deref() == Some("1")) {
+        return (k.base, 0, 0, 0);
+    }
+    (k.base, k.width, k.height, k.format.as_raw())
+}
 
 /// Walk flips within which an image sharing a metadata block with the newest binding must have
 /// been bound to take a write of the block too (`Front::metas`; issue #6's pair is bound every
@@ -8466,7 +8737,7 @@ enum Op {
     /// its place by the lister (`Lister::safe_wait`).
     SafeWait(i32, i32),
     /// Heap indices the title side's registry gave (`native_rt::images`).
-    Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
+    Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], u8)>),
     /// The title's ordering point (a partial flush or cache event,
     /// ACQUIRE_MEM): what came before completes first.
     Barrier,
@@ -8736,6 +9007,8 @@ struct FStats {
     arg_traces: u64,
     /// Fast-clear ops after writes that reached metadata (`fast_clears`).
     fast_clears: u64,
+    /// Surfaces met at a base another surface with metadata of its own already had (logged).
+    meta_views: u64,
     /// Bindings of a metadata address another image's metadata already starts at (`metas`).
     meta_shared: u64,
     /// Draws whose stages were not recorded whole, reported (`draw_end`).
@@ -8967,9 +9240,13 @@ pub struct Front {
     /// smeared and washed-out picture players saw at 4K with main, its issue #6; 2026-12-10,
     /// NATIVE-HARDWARE.md 5.)
     metas: BTreeMap<u64, smallvec::SmallVec<[(crate::gpu::images::ImageKey, [u32; 2], u64); 2]>>,
-    /// Each image's metadata address in `metas` (by its base): an image bound with another
-    /// address leaves the old one's list.
-    meta_at: HashMap<u64, u64>,
+    /// Each surface's metadata address in `metas` (by `meta_ident`: its base, size and format): a
+    /// surface bound with another address leaves the old one's list. (Keyed by the base alone, the
+    /// title's half-res and quarter-res effects buffers at one base, each with its own metadata,
+    /// took each other's place every frame: its clear of the half-res one's metadata reached the
+    /// quarter-res one alone, and the half-res one kept every frame's sparks, the fire smeared
+    /// over the tutorial's flooded floor, 2026-12-11.)
+    meta_at: HashMap<(u64, u32, u32, i32), u64>,
     /// The 64 KiB blocks holding a metadata block's start or a layer's (`fast_clears` looks at
     /// `metas` only for a write over one of them: the search for every range every dispatch
     /// writes was ~5% of the walk's thread in heavy views, run -062400). Only added to.
@@ -8990,7 +9267,7 @@ pub struct Front {
     /// The held frame made again at its flip, waiting for the check to be
     /// sent with the heap indices its records named (`release`).
     rewritten: bool,
-    pending_views: (Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
+    pending_views: (Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], u8)>),
     /// Each queue's latest wait's snapshot in the held frame (`SNAPS`).
     snap_of: HashMap<u32, usize>,
     /// The submission walked: its index on main's queue (`Snap::cp`), and its start snapshot.
@@ -9101,7 +9378,7 @@ impl Front {
     }
 
     /// The held frame's views to send with it, and it waits for the check.
-    pub fn keep_views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+    pub fn keep_views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         self.pending_views.0.extend(views);
         self.pending_views.1.extend(samplers);
         self.rewritten = true;
@@ -9338,7 +9615,7 @@ impl Front {
 
     /// The held frame to the executor, after the heap indices its records
     /// written again named.
-    pub fn send_held(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+    pub fn send_held(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         self.release_due = false;
         let mut held = std::mem::take(&mut self.held);
         if !views.is_empty() || !samplers.is_empty() {
@@ -10380,6 +10657,9 @@ impl Front {
             }
         }
         let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
+        if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+            walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
+        }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
@@ -10763,6 +11043,9 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
+        if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+            walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
+        }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
@@ -11082,7 +11365,7 @@ impl Front {
                 }
                 if trace_target_on(self.flips) {
                     let t = trace_target().0;
-                    let parts: Vec<String> = p.colors.iter().enumerate().filter_map(|(i, c)| c.filter(|c| c.key.base == t).map(|c| format!("MRT{i} {:?} {}x{} mip {} slice {}, CB_BLEND {:#x}, mask {:#x}", c.key.format, c.key.width, c.key.height, c.mip, c.slice, p.desc.blend[i], p.desc.masks[i]))).collect();
+                    let parts: Vec<String> = p.colors.iter().enumerate().filter_map(|(i, c)| c.filter(|c| c.key.base == t).map(|c| format!("MRT{i} {:?} {}x{} mip {} slice {}, CB_BLEND {:#x}, mask {:#x}, metadata {:#x}", c.key.format, c.key.width, c.key.height, c.mip, c.slice, p.desc.blend[i], p.desc.masks[i], c.meta))).collect();
                     crate::info!("native exec: trace target at flip {}: a draw, vs {:016x} ps {:016x}: {}; depth {:?}; extent {:?}", self.flips, vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash), parts.join("; "), p.depth.as_ref().map(|(d, _)| (d.key.base, d.key.format)), p.extent);
                 }
                 p
@@ -11514,9 +11797,19 @@ impl Front {
             }
             // (The walk's own maps, kept: on the heap, `walkslab`.)
             let _p = crate::recslab::Pause::new();
-            if let Some(old) = self.meta_at.insert(s.key.base, s.meta).filter(|&m| m != s.meta) {
+            let fresh = !self.meta_at.contains_key(&meta_ident(&s.key));
+            if fresh && self.stats.meta_views < 24 {
+                // (Another surface at its base with metadata of its own: until 2026-12-11 the two
+                // took each other's place, and the title's clears reached the last bound alone.)
+                let others: Vec<String> = self.meta_at.iter().filter(|(i, m)| i.0 == s.key.base && **m != s.meta).map(|(i, m)| format!("{}x{} {:?} (metadata {m:#x})", i.1, i.2, ash::vk::Format::from_raw(i.3))).collect();
+                if !others.is_empty() {
+                    self.stats.meta_views += 1;
+                    crate::info!("native exec: metadata at walk flip {}: {:#x} {}x{}x{} {:?} with metadata {:#x}, beside the same base's {}", self.flips, s.key.base, s.key.width, s.key.height, s.key.layers, s.key.format, s.meta, others.join(", "));
+                }
+            }
+            if let Some(old) = self.meta_at.insert(meta_ident(&s.key), s.meta).filter(|&m| m != s.meta) {
                 if let Some(l) = self.metas.get_mut(&old) {
-                    l.retain(|(k, _, _)| k.base != s.key.base);
+                    l.retain(|(k, _, _)| meta_ident(k) != meta_ident(&s.key));
                     if l.is_empty() {
                         self.metas.remove(&old);
                     }
@@ -11524,7 +11817,7 @@ impl Front {
             }
             let flip = self.flips;
             let list = self.metas.entry(s.meta).or_default();
-            let at = list.iter().position(|(k, _, _)| k.base == s.key.base);
+            let at = list.iter().position(|(k, _, _)| meta_ident(k) == meta_ident(&s.key));
             let key = match at.map(|i| list[i].0) {
                 Some(old) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
                 _ => s.key,
@@ -11539,7 +11832,9 @@ impl Front {
                 None => {
                     list.insert(0, (key, s.clear, flip));
                     if let Some((k, _, _)) = (list.len() > 4).then(|| list.pop()).flatten() {
-                        self.meta_at.remove(&k.base);
+                        if self.meta_at.get(&meta_ident(&k)) == Some(&s.meta) {
+                            self.meta_at.remove(&meta_ident(&k));
+                        }
                     }
                     if list.len() > 1 {
                         self.stats.meta_shared += 1;
@@ -11631,6 +11926,13 @@ impl Front {
         drop(stage_ranges);
         let rec_of = |i: usize| (stages[i].prog, stages[i].w, RecRef::new(stages[i].pre.clone()));
         let (vsr, psr) = (rec_of(vs.unwrap()), ps.map(rec_of));
+        if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+            let t = plan.colors.iter().flatten().next().map(|s| s.key).or_else(|| plan.depth.as_ref().map(|(s, _)| s.key));
+            let ext = t.map_or(0, |k| (k.width as u64) << 32 | k.height as u64);
+            if let Some(p) = psr.as_ref() {
+                walk_slot_note(p.0.hash, ext, &p.2.pre.srcs.images, self.queue);
+            }
+        }
         let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { WbRanges::new() }, join, gpu: gl, items: Vec::new(), item_of: Vec::new(), item_args: Vec::new(), item_index: Vec::new() };
         if prog_census() {
             let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
@@ -11879,7 +12181,7 @@ impl Front {
 
     /// New heap indices from the title side's registry: for the executor,
     /// and their image bases kept here (taint).
-    pub fn views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+    pub fn views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         for (i, t, v) in &views {
             let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
             self.idx_base.insert((v.storage, *i), base);
@@ -12110,6 +12412,9 @@ impl Front {
                 let no_incr = (c >> 16) & 1 != 0;
                 if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
                     let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    if !cpw_trace().is_empty() {
+                        cpw_trace_note(self.flips, self.queue, "WRITE_DATA", a64(w(1), w(2)), 4 * vals.len() as u64, Some(&vals), None);
+                    }
                     let guest = alone().then(|| vals.clone());
                     self.cp_write(a64(w(1), w(2)), vals, true);
                     if let Some(data) = guest {
@@ -12140,6 +12445,12 @@ impl Front {
                     self.flush_takes();
                 }
                 gc_note(self.queue, "wait", 0, &[(addr, if wide { 8 } else { 4 }, false)]);
+                if SLOT_TRACE_ON.load(Ordering::Relaxed) && slot_window() {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 400 {
+                        crate::info!("native exec: the walk meets a wait at {addr:#x} (function {}, reference {reference:#x}) in queue {:#x}'s submission handed over at {} us: the label now {:x?}", c & 7, self.queue, super::shadow::CUR_HAND_NS.load(Ordering::Relaxed) / 1000, guest_value(addr, wide));
+                    }
+                }
                 self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
                 // (The commands after the wait: what the CPU wrote before releasing it, if it did
                 // before the walk read its label just now, `take_stamp_sub`.)
@@ -12188,9 +12499,16 @@ impl Front {
                     return;
                 }
                 if dst_sel != 0 || das || daic || saic || bytes & 3 != 0 || !in_span(dst, bytes) {
+                    if !cpw_trace().is_empty() {
+                        cpw_trace_note(self.flips, self.queue, "DMA_DATA left out", dst, bytes, None, Some(src));
+                    }
                     dma_left_out(self.flips, c1, c6, src, dst, bytes);
                     { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; };
                     return;
+                }
+                if !cpw_trace().is_empty() {
+                    let fill = (src_sel == 2).then(|| vec![src as u32; (bytes / 4).min(4096) as usize]);
+                    cpw_trace_note(self.flips, self.queue, if src_sel == 2 { "DMA_DATA fill" } else { "DMA_DATA copy" }, dst, bytes, fill.as_deref(), (src_sel != 2).then_some(src));
                 }
                 let mut ups = Vec::new();
                 match src_sel {
@@ -12257,6 +12575,9 @@ impl Front {
                 static CD_LOGGED: AtomicU64 = AtomicU64::new(0);
                 if CD_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                     crate::info!("native exec: alone mode: COPY_DATA at walk flip {}: source {src} {src_v:#x}, destination {dst} {dst_a:#x}, {n} bytes", self.flips);
+                }
+                if !cpw_trace().is_empty() {
+                    cpw_trace_note(self.flips, self.queue, "COPY_DATA", dst_a, n, None, matches!(src, 1 | 2).then_some(src_v));
                 }
                 if matches!(dst, 1 | 2 | 5) {
                     let g = match src {
@@ -13219,6 +13540,8 @@ struct LStats {
     /// Programs reported with a T# of no known format (`note_null_tsharps`).
     null_reported: HashSet<u64>,
     tsharp_walk: u64,
+    /// Given by the title's block copies the order side followed (`Run::turn_tsharps`).
+    tsharp_turn: u64,
     tsharp_same: u64,
     tsharp_redone: u64,
     tsharp_bad: u64,
@@ -13316,6 +13639,13 @@ struct Run {
     known: Vec<u64>,
     /// The takes' floor: `LOOK_CLOCK` at the last passed wait.
     look_floor: u64,
+    /// The title's block copies (`CS_MEMSET32`) the order side followed, by their destination's
+    /// start: what each stored, as its source held it at its turn (`note_pcopy`, `turn_tsharps`).
+    pcopies: BTreeMap<u64, PCopy>,
+    /// Their destinations' span (none: no copies kept).
+    pcopy_span: Option<(u64, u64)>,
+    /// The flip the kept copies were last pruned at.
+    pcopy_pruned: u64,
     /// Alone mode: each label dword the executor's CP writes set, and the timeline value of the
     /// command buffer that wrote it: its effect (`Op::Guest`) writes guest memory once the guest
     /// thread is past that value (`GUEST_V_DONE`), and from then guest memory decides a wait on it
@@ -13582,7 +13912,14 @@ impl Run {
     /// from guest memory when it runs the work (`Lister::redo_tsharps_guest`), this found where
     /// the work stands in the order (NATIVE-DESIGN.md 10).
     fn unlanded_tsharps(&self, rec: &RecRef, snap: Option<usize>) -> Vec<u32> {
-        if snap.is_some() || !exec_takes() || !continuous() {
+        // (Off by default since 2026-12-11: the walk reads guest memory as it is at the walk (no
+        // overlay of the GPU's writes), so keeping its T# where GPU work wrote the page kept an
+        // older read of the same memory, never the GPU's words. A block of T#s the title clears
+        // on the GPU every frame and then writes from the CPU (the menu's, CS_MEMSET32 over it,
+        // its gathers ~450 marks behind) was always pending: its passes kept the walk's T#s from
+        // before the CPU's writes, and the menu's character was drawn with the background's
+        // quarter-size depth, stencil and visibility, runs -120822 and -121406.)
+        if !unlanded_keep() || snap.is_some() || !exec_takes() || !continuous() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -13594,6 +13931,123 @@ impl Run {
         out
     }
 
+    /// The T#s a draw or dispatch reads that the title's block copies wrote before it in the
+    /// GPU's order (`note_pcopy`), for `redo_tsharps_guest`: 9 words a T#, its place in the
+    /// record's images, then its words. With `DS_NATIVE_TSHARP_UNLANDED=keep`, the places of
+    /// those whose page has not landed instead (`unlanded_tsharps`). The others the lister reads
+    /// from guest memory at its own turn.
+    ///
+    /// (The title copies a view's block of T#s into a fixed block with its pattern copy on the
+    /// GPU before the view's passes: the menus copy the full-size view's depth, stencil and
+    /// visibility T#s there, run its passes, then copy the background's quarter-size ones over
+    /// them for its own. Read from guest memory when the lister ran a pass, the block held
+    /// whichever copy had last landed, most often the quarter-size one: the menu's character
+    /// was lit from the background's depth and visibility, a dark silhouette, and the character
+    /// creator's picture with it (runs -122641 to -124502; the poller saw no CPU write there and
+    /// the watchpoint no thread, the copies are the GPU's).)
+    fn turn_tsharps(&self, rec: &RecRef, snap: Option<usize>) -> Vec<u32> {
+        if unlanded_keep() {
+            return self.unlanded_tsharps(rec, snap);
+        }
+        let Some((lo, hi)) = self.pcopy_span else { return Vec::new() };
+        if turn_off() || snap.is_some() || !exec_takes() || !continuous() {
+            return Vec::new();
+        }
+        let imgs = &rec.pre.srcs.images;
+        let mut out = Vec::new();
+        for (j, &(_, a, _)) in imgs.iter().enumerate() {
+            if a < lo || a + 32 > hi {
+                continue;
+            }
+            if let Some(w) = self.pcopy_words(a) {
+                if out.is_empty() {
+                    out.reserve(9 * imgs.len());
+                }
+                out.push(j as u32);
+                out.extend_from_slice(&w);
+            }
+        }
+        out
+    }
+
+    /// The T# at `a` as the newest followed copy over it stored it, if one did (the kept copies
+    /// never overlap: `note_pcopy` ends those a copy writes over).
+    fn pcopy_words(&self, a: u64) -> Option<[u32; 8]> {
+        let (_, c) = self.pcopies.range(..=a).next_back()?;
+        if a + 32 > c.hi || (a - c.lo) % 4 != 0 {
+            return None;
+        }
+        let o = ((a - c.lo) / 4) as usize;
+        let mut t = [0u32; 8];
+        t.copy_from_slice(&c.words[o..o + 8]);
+        Some(t)
+    }
+
+    /// A dispatch of the title's block copy (`CS_MEMSET32`: dst[i] = src[i mod n] for i < count,
+    /// typed loads and stores; the V#s in user words 0-3 the source, 4-7 the destination, 8-11
+    /// its count at +0 and n at +4, main's `pcopy_census`) at its turn on the order side: a
+    /// plain copy (count <= n) of 32-bit components, at most `PCOPY_MAX` bytes, from a source
+    /// and with counts guest memory holds (no GPU work's results pending there), kept as what it
+    /// stores (`turn_tsharps`) for `PCOPY_FLIPS` flips; any other copy ends the kept ones it
+    /// overlaps.
+    fn note_pcopy(&mut self, user: &[u32]) {
+        if user.len() < 12 || turn_off() || unlanded_keep() {
+            return;
+        }
+        // (Those older than `PCOPY_FLIPS` flips dropped once a flip: the title copies its blocks
+        // again each frame, and a CPU write over one would not end it.)
+        if self.pcopy_pruned != self.flips {
+            self.pcopy_pruned = self.flips;
+            let old = self.flips.saturating_sub(PCOPY_FLIPS);
+            self.pcopies.retain(|_, c| c.flip >= old);
+            self.pcopy_span = self.pcopies.values().fold(None, |s, c| Some(s.map_or((c.lo, c.hi), |(a, b): (u64, u64)| (a.min(c.lo), b.max(c.hi)))));
+        }
+        let src = crate::gpu::desc::Vsharp::decode(&user[0..4]);
+        let dst = crate::gpu::desc::Vsharp::decode(&user[4..8]);
+        let cst = crate::gpu::desc::Vsharp::decode(&user[8..12]);
+        let consts = super::shadow::guest_mapped(cst.base, 8) && !self.gpu_unlanded(cst.base, 8);
+        let rd = |a: u64| consts.then(|| unsafe { std::ptr::read_unaligned(a as *const u32) });
+        let fmt = rdna::format::gfx10(dst.format as u16);
+        let elem = fmt.map_or(0, |f| f.bytes() as u64);
+        let raw = src.format == dst.format && fmt.is_some_and(|f| !f.block && f.bits.iter().filter(|&&b| b != 0).all(|&b| b == 32));
+        let dense = elem > 0 && (src.stride as u64 == elem || src.stride == 0) && (dst.stride as u64 == elem || dst.stride == 0);
+        let (count, n) = (rd(cst.base), rd(cst.base + 4));
+        let bytes = count.map_or(0, |c| c as u64 * elem);
+        let follow = raw && dense && count.zip(n).is_some_and(|(c, n)| c > 0 && c <= n) && bytes <= PCOPY_MAX && super::shadow::guest_mapped(src.base, bytes) && !self.gpu_unlanded(src.base, bytes);
+        let (lo, hi) = (dst.base, dst.base + if bytes > 0 { bytes } else { (dst.num_records as u64).max(1) * elem.max(4) });
+        // (What it stores over the kept copies' words: theirs no longer.)
+        self.pcopy_drop(lo, hi);
+        PCOPIES[0].fetch_add(1, Ordering::Relaxed);
+        if !follow {
+            return;
+        }
+        let words: Vec<u32> = unsafe { std::slice::from_raw_parts(src.base as *const u32, (bytes / 4) as usize) }.to_vec();
+        self.pcopies.insert(lo, PCopy { lo, hi, words, flip: self.flips });
+        self.pcopy_span = Some(self.pcopy_span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        PCOPIES[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The kept copies' words over [lo, hi) ended: other GPU work, a CP write or a DMA wrote
+    /// there, or a copy the order side does not follow. (Disjoint and ordered by their starts,
+    /// the kept copies' ends are ordered too: those overlapping are the last ones starting
+    /// before `hi`, back to the first ending at or before `lo`.)
+    fn pcopy_drop(&mut self, lo: u64, hi: u64) {
+        let Some((a, b)) = self.pcopy_span else { return };
+        if hi <= a || b <= lo {
+            return;
+        }
+        let mut gone: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+        for (&k, c) in self.pcopies.range(..hi).rev() {
+            if c.hi <= lo {
+                break;
+            }
+            gone.push(k);
+        }
+        for k in gone {
+            self.pcopies.remove(&k);
+        }
+    }
+
     /// A draw's or dispatch's written ranges (`wb`, of program `prog`) noted by the order side
     /// before the lister runs it (NATIVE-DESIGN.md 10): the coherence sets, the learning of the
     /// clears' and holds' ranges, the write-backs' census. Noted whether or not its pipeline is
@@ -13603,6 +14057,20 @@ impl Run {
     fn note_written(&mut self, q: u32, wb: &[(u64, u64)], prog: u64, draw: bool) {
         if !alone() || wb.is_empty() {
             return;
+        }
+        if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+            for &(a, n) in wb {
+                slot_page_note(if draw { "a draw" } else { "a dispatch" }, prog, q, self.flips, a, n);
+                for &t in cpw_trace() {
+                    if a <= t && t < a + n {
+                        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = parking_lot::Mutex::new(None);
+                        let mut g = SEEN.lock();
+                        if g.get_or_insert_with(Default::default).insert((prog, t)) && g.as_ref().map_or(0, |m| m.len()) <= 200 {
+                            crate::info!("native exec: GPU work writes over slot {t:#x}: program {prog:016x} on queue {q:#x} at flip {}, its range {a:#x}+{n:#x} ({})", self.flips, if draw { "a draw" } else { "a dispatch" });
+                        }
+                    }
+                }
+            }
         }
         wbc_note(&mut self.stats, self.wbc_on, self.flips, prog, wb);
         let learn = !no_pipe_known(prog);
@@ -14631,7 +15099,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (in pages GPU work wrote that guest memory does not hold yet, or unreadable), changed {} (to one of no image (a null T#, or none main's cache holds) {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (unreadable, or with DS_NATIVE_TSHARP_UNLANDED=keep in pages GPU work wrote that guest memory does not hold yet), given by the title's block copies the order side followed {} (of {} copies met, {} followed), changed {} (to one of no image (a null T#, or none main's cache holds) {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -14690,6 +15158,9 @@ impl Run {
                 self.lsnap.tsharp_checked,
                 self.lsnap.tsharp_same,
                 self.lsnap.tsharp_walk,
+                self.lsnap.tsharp_turn,
+                PCOPIES[0].load(Ordering::Relaxed),
+                PCOPIES[1].load(Ordering::Relaxed),
                 self.lsnap.tsharp_redone,
                 self.lsnap.tsharp_bad,
                 self.lsnap.tsharp_full
@@ -17361,7 +17832,21 @@ impl Run {
                 }
                 // (Its T#s' pages as the coherence sets hold them before its own writes, then its
                 // writes noted: both before the lister runs it, NATIVE-DESIGN.md 10.)
-                let unl = if d.prog.layout.handles.is_empty() { Vec::new() } else { self.unlanded_tsharps(&d.rec, d.snap) };
+                let unl = if d.prog.layout.handles.is_empty() { Vec::new() } else { self.turn_tsharps(&d.rec, d.snap) };
+                // (The title's block copies followed in the GPU's order, its batch's members too:
+                // `note_pcopy`. Other work's written ranges end the kept copies there.)
+                if d.prog.hash == CS_MEMSET32 {
+                    let user = d.rec.pre.user.clone();
+                    self.note_pcopy(&user);
+                    let members: Vec<Vec<u32>> = d.batch.iter().map(|m| m.0.user.clone()).collect();
+                    for u in members {
+                        self.note_pcopy(&u);
+                    }
+                } else if self.pcopy_span.is_some() {
+                    for &(a, n) in d.wb.iter() {
+                        self.pcopy_drop(a, a + n);
+                    }
+                }
                 self.note_written(q, &d.wb, d.prog.hash, false);
                 if alone() && !d.wb.is_empty() {
                     self.wb_maybe = true;
@@ -17382,7 +17867,7 @@ impl Run {
                             self.snap_disp(&mut e);
                             e.own_loads.sort_unstable();
                             e.own_loads.dedup();
-                            let unl = if prog.layout.handles.is_empty() { Vec::new() } else { self.unlanded_tsharps(&e.rec, None) };
+                            let unl = if prog.layout.handles.is_empty() { Vec::new() } else { self.turn_tsharps(&e.rec, None) };
                             self.k.send(link::Item::Dispatch(Box::new(e), unl));
                         }
                     }
@@ -17399,6 +17884,10 @@ impl Run {
                 r
             }
             Op::Write { addr, data, wd } => {
+                if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+                    slot_page_note("a CP write", 0, q, self.flips, addr, 4 * data.len() as u64);
+                }
+                self.pcopy_drop(addr, addr + 4 * data.len() as u64);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
@@ -17451,6 +17940,10 @@ impl Run {
                 Ok(())
             }
             Op::Fill { addr, bytes, value } => {
+                if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+                    slot_page_note("a fill", 0, q, self.flips, addr, bytes);
+                }
+                self.pcopy_drop(addr, addr + bytes);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
@@ -17463,6 +17956,10 @@ impl Run {
                 Ok(())
             }
             Op::Copy { src, dst, bytes } => {
+                if SLOT_TRACE_ON.load(Ordering::Relaxed) {
+                    slot_page_note("a copy", src, q, self.flips, dst, bytes);
+                }
+                self.pcopy_drop(dst, dst + bytes);
                 let wb = alone() && alone_wb_on();
                 if wb {
                     self.wb_maybe = true;
@@ -17563,9 +18060,14 @@ impl Run {
                     self.order.push((self.seq, q, "draw".to_string()));
                 }
                 let unl = [
-                    if d.vs.0.layout.handles.is_empty() { Vec::new() } else { self.unlanded_tsharps(&d.vs.2, d.snap) },
-                    d.ps.as_ref().filter(|ps| !ps.0.layout.handles.is_empty()).map_or_else(Vec::new, |ps| self.unlanded_tsharps(&ps.2, d.snap)),
+                    if d.vs.0.layout.handles.is_empty() { Vec::new() } else { self.turn_tsharps(&d.vs.2, d.snap) },
+                    d.ps.as_ref().filter(|ps| !ps.0.layout.handles.is_empty()).map_or_else(Vec::new, |ps| self.turn_tsharps(&ps.2, d.snap)),
                 ];
+                if self.pcopy_span.is_some() {
+                    for &(a, n) in d.wb.iter() {
+                        self.pcopy_drop(a, a + n);
+                    }
+                }
                 self.note_written(q, &d.wb, d.vs.0.hash, true);
                 if alone() && !d.wb.is_empty() {
                     self.wb_maybe = true;
@@ -20198,12 +20700,67 @@ impl Lister {
     /// (`tsharp_same`); a changed one gets an index of the executor's own (`tsharp_changed`).
     fn redo_tsharps_guest(&mut self, rec: &mut RecRef, walk: &[(u32, u64, u8)], unl: &[u32]) {
         let mut guest = super::shadow::Guest;
+        // (`unl`: the T#s the title's block copies stored before the op in the GPU's order, 9
+        // words each, `Run::turn_tsharps`; with `DS_NATIVE_TSHARP_UNLANDED=keep`, the places of
+        // those whose page had not landed.)
+        let keep = unlanded_keep();
+        let mut ci = 0usize;
         for (j, &(at, a, kind)) in walk.iter().enumerate() {
             self.stats.tsharp_checked += 1;
             let mut now = [0u32; 8];
-            // (Its memory holding GPU results guest memory does not hold yet, as the order side
-            // found it when it sent the work, `Run::unlanded_tsharps`.)
-            if unl.contains(&(j as u32)) || !::native::record::Memory::read(&mut guest, a, &mut now) {
+            let unlanded = keep && unl.contains(&(j as u32));
+            let turn = if keep {
+                None
+            } else {
+                while unl.get(ci * 9).is_some_and(|&x| (x as usize) < j) {
+                    ci += 1;
+                }
+                unl.get(ci * 9..ci * 9 + 9).filter(|c| c[0] as usize == j).map(|c| {
+                    let mut t = [0u32; 8];
+                    t.copy_from_slice(&c[1..9]);
+                    t
+                })
+            };
+            if turn.is_some() {
+                self.stats.tsharp_turn += 1;
+            }
+            let mut read = match turn {
+                Some(t) => {
+                    now = t;
+                    true
+                }
+                None => !unlanded && ::native::record::Memory::read(&mut guest, a, &mut now),
+            };
+            if slot_force() && cpw_trace().contains(&a) {
+                if let Some(t) = slot_full(a) {
+                    now = t;
+                    read = true;
+                }
+            }
+            // (`DS_NATIVE_EXEC_TSHARP_TRACE=<base>+<base>`: each check of a T# whose image, at the
+            // walk or now, lies at one of those bases, once per what it found; diagnosis.)
+            if !tsharp_trace().is_empty() && self.flips >= tsharp_trace_from() {
+                let storage = kind == 1 || kind == 2;
+                let wk = rec.words().get(at as usize).and_then(|&i| self.img.registered(i, storage)).map(|(r, _)| crate::gpu::desc::Tsharp::decode(&r));
+                // (Guest memory's words looked at even where its page has not landed: the log only.)
+                let mut peek = [0u32; 8];
+                let pk = ::native::record::Memory::read(&mut guest, a, &mut peek).then(|| crate::gpu::desc::Tsharp::decode(&peek));
+                let (wb, pb) = (wk.as_ref().map_or(0, |t| t.base), pk.as_ref().map_or(0, |t| t.base));
+                let tb = turn.map_or(pb, |t| crate::gpu::desc::Tsharp::decode(&t).base);
+                if (tsharp_trace().contains(&wb) || tsharp_trace().contains(&pb) || tsharp_trace().contains(&tb)) && (wb != pb || wb != tb) {
+                    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, u64, bool, u64)>>> = parking_lot::Mutex::new(None);
+                    let prog = TRACE_PROG.load(Ordering::Relaxed);
+                    let key = (prog, wb, pb, unlanded, self.flips);
+                    let mut g = SEEN.lock();
+                    if g.get_or_insert_with(Default::default).insert(key) && g.as_ref().map_or(0, |m| m.len()) <= 4000 {
+                        let f = |t: &Option<crate::gpu::desc::Tsharp>| t.as_ref().map_or("none".to_string(), |t| format!("{:#x} {}x{} format {}", t.base, t.width, t.height, t.format));
+                        let tg = TRACE_TGT.load(Ordering::Relaxed);
+                        let tk = turn.map(|t| crate::gpu::desc::Tsharp::decode(&t));
+                        crate::info!("native exec: T# check at flip {} for program {prog:016x} (handle at {at}, its T# at {a:#x}{}; {}): the walk's {}, guest memory's now {}{}", self.flips, if unlanded { ", its page not landed: the walk's kept" } else { "" }, if tg == 1 << 63 { "an indirect dispatch".to_string() } else if tg >> 63 == 1 { format!("a dispatch over {}x{}", (tg >> 32) & 0x7fff_ffff, tg & 0xffff_ffff) } else { format!("drawing {}x{}", tg >> 32, tg & 0xffff_ffff) }, f(&wk), f(&pk), if tk.is_some() { format!(", from the block copy before it {}", f(&tk)) } else { String::new() });
+                    }
+                }
+            }
+            if !read {
                 self.stats.tsharp_walk += 1;
                 continue;
             }
@@ -21067,6 +21624,10 @@ impl Lister {
         }
         if super::shadow::item_runs() == 2 {
             if continuous() && !d.prog.layout.handles.is_empty() {
+                if !tsharp_trace().is_empty() {
+                    TRACE_PROG.store(d.prog.hash, Ordering::Relaxed);
+                    TRACE_TGT.store(disp_extent(&d.groups, d.local), Ordering::Relaxed);
+                }
                 self.redo_tsharps(d.w, &mut d.rec, d.snap, unl);
             }
             let mut full = d.rec.words().to_vec();
@@ -21830,6 +22391,10 @@ impl Lister {
             }
         }
         if continuous() && !d.prog.layout.handles.is_empty() {
+            if !tsharp_trace().is_empty() {
+                TRACE_PROG.store(d.prog.hash, Ordering::Relaxed);
+                TRACE_TGT.store(disp_extent(&d.groups, d.local), Ordering::Relaxed);
+            }
             self.redo_tsharps(d.w, &mut d.rec, d.snap, unl);
             self.note_null_tsharps(d.prog, d.rec.words());
         }
@@ -22309,12 +22874,22 @@ impl Lister {
         }
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
+            if !tsharp_trace().is_empty() {
+                let t = d.plan.colors.iter().flatten().next().map(|s| s.key).or_else(|| d.plan.depth.as_ref().map(|(s, _)| s.key));
+                TRACE_TGT.store(t.map_or(0, |k| (k.width as u64) << 32 | k.height as u64), Ordering::Relaxed);
+            }
             if !d.vs.0.layout.handles.is_empty() {
+                if !tsharp_trace().is_empty() {
+                    TRACE_PROG.store(d.vs.0.hash, Ordering::Relaxed);
+                }
                 self.redo_tsharps(d.vs.1, &mut d.vs.2, d.snap, &unl[0]);
                 self.note_null_tsharps(d.vs.0, d.vs.2.words());
             }
             if let Some(ps) = d.ps.as_mut() {
                 if !ps.0.layout.handles.is_empty() {
+                    if !tsharp_trace().is_empty() {
+                        TRACE_PROG.store(ps.0.hash, Ordering::Relaxed);
+                    }
                     self.redo_tsharps(ps.1, &mut ps.2, d.snap, &unl[1]);
                     self.note_null_tsharps(ps.0, ps.2.words());
                 }
@@ -23105,7 +23680,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

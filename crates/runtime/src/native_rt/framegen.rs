@@ -260,6 +260,9 @@ static REFUSED: AtomicU8 = AtomicU8::new(0);
 pub fn refused(on: bool, e: &str) {
     crate::warn!("native framegen: DLSS-G not turned {}: {e}", if on { "on" } else { "off" });
     REFUSED.store(if on { 1 } else { 2 }, Relaxed);
+    if on {
+        crate::pcsettings::popup::note("PC_NOTE_FG", "PC_NOTE_FG_OFF");
+    }
 }
 
 /// DLSS-G loaded now: the swapchain made now is frame generation's.

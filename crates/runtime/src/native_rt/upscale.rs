@@ -135,7 +135,7 @@ pub fn own_factor(mode: u32) -> Option<u32> {
 /// DLSS (XeSS's without), so that surfaces keep the detail the output shows; 0 with the title's
 /// own TAA (its own biases at every size).
 pub fn mip_bias16() -> i32 {
-    if !active() {
+    if !active() || AB_UP_BIAS.load(Relaxed) == 0 {
         return 0;
     }
     let r = crate::dispmode::render_size();
@@ -150,6 +150,10 @@ pub fn mip_bias16() -> i32 {
     };
     (((r.1 as f32 / o.1 as f32).log2() - less) * 16.0).round() as i32
 }
+
+/// `native set upbias 0|1` (live, a test): 0 the upscalers' texture bias left out
+/// (`mip_bias16`), 1 given.
+pub static AB_UP_BIAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// `native set fsr 0|1|3` (live, for A/Bs and the bursts): the title's TAA, FSR or DLSS while
 /// the game runs (2, the boot's value: the settings').
@@ -176,6 +180,10 @@ pub static AB_MV_CLEAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 pub static AB_POKE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_POKE_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_POKE_N: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(8);
+
+/// `native set upfail 1` (a test of the player's notice): the chosen upscaler stops at its next
+/// frame as after an error.
+pub static AB_UP_FAIL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The reactive mask the upscaler is given (`native set fsrmask 0|1`, NATIVE-UPSCALERS.md): 1
 /// native's kernel's from the title's mask (`MASK_WEIGHTS`), 0 none (a test).
@@ -227,6 +235,20 @@ pub static AB_FSR_JIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 /// Each upscaler that could not run (said once; the title's TAA then while it is chosen, and the
 /// display mode's sizes the title's again), by `Choice`.
 static FAILED: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+/// Upscaler `c` stops for the session: the player is told once, in gameplay, by a notice in the
+/// title's HUD (`pcsettings::popup`), as the menu still shows it chosen.
+fn set_failed(c: Choice) {
+    if c == Choice::Off || FAILED[c as usize].swap(true, Relaxed) {
+        return;
+    }
+    let small = match c {
+        Choice::Dlss => "PC_NOTE_DLSS",
+        Choice::Fsr => "PC_NOTE_FSR",
+        _ => "PC_NOTE_XESS",
+    };
+    crate::pcsettings::popup::note(small, "PC_NOTE_TAA");
+}
 
 /// Whether native runs an upscaler in the TAA's place (`gpu::upscale::active` while native
 /// renders: the display mode then renders below the screen by the Upscaling mode and the
@@ -669,9 +691,9 @@ pub fn taa_res() -> [usize; 5] {
     })
 }
 
-/// Flips a smaller TAA than the scene's last one is left to the title (the equipment menu's
-/// character preview runs its own TAA at 640x360 in turn with the scene's); after them any size
-/// is the scene's.
+/// Flips a smaller TAA than the scene's last one is left to the title (the menus' and the
+/// character creator's backgrounds run their own TAA at a quarter of the character's view in
+/// turn with it); after them any size is the scene's.
 const VIEW_HOLD: u64 = 120;
 
 /// The upscalers' state on the executor (one executor thread; a static so that the executor's
@@ -1080,8 +1102,9 @@ fn fg_view(render: (u32, u32), jitter: (f32, f32), reset: bool, cam: Option<crat
 /// the motion vectors' finite copy made by the motion kernel in a hook of its own, then the
 /// frame's constants and its depth and copy tagged there (`framegen::tag_frame`).
 /// Whether image `i` covers `size` (the upscalers and frame generation read depth and vectors
-/// by pixel: the menu's character view runs the title's TAA with a 640x360 depth under a
-/// 2560x1440 colour, which the title's TAA reads by fraction).
+/// by pixel). (Until 2026-12-11 the menu's character view met its TAA with its background's
+/// 640x360 depth under its 2560x1440 colour: not the title's way but the lister's T#s read after
+/// the background's block copy had landed, `exec::Run::turn_tsharps`.)
 fn covers(i: &Img, size: (u32, u32)) -> bool {
     i.width >= size.0 && i.height >= size.1
 }
@@ -1199,7 +1222,7 @@ impl Up {
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
     fn fail(&mut self, c: Choice, e: String) {
         crate::warn!("native upscaler: {e}: the title's TAA while {} is chosen", c.name());
-        FAILED[c as usize].store(true, Relaxed);
+        set_failed(c);
         self.failed[c as usize] = Some(e);
     }
 
@@ -1502,6 +1525,9 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let ch = choice();
     let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
     let up = g.get_or_insert_with(Up::new);
+    if ch != Choice::Off && AB_UP_FAIL.swap(0, Relaxed) == 1 {
+        up.fail(ch, "a test (`native set upfail 1`)".into());
+    }
     // (DLSS's viewports left by a change of size, freed once the GPU is past this frame: their
     // last evaluations were recorded before it.)
     let stale = std::mem::take(&mut *DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2137,7 +2163,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             Err(e) => {
                 // (The frames after this take the title's TAA: a composite drawn from an image
                 // this frame did not write would show an older frame.)
-                FAILED[ch as usize].store(true, Relaxed);
+                set_failed(ch);
                 if RECORD_FAILS.fetch_add(1, Relaxed) < 4 {
                     crate::warn!("native upscaler: {e}: the title's TAA from now on");
                 }
@@ -2408,7 +2434,7 @@ pub fn stage_b_failed(why: String) {
     let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_mut() {
         Some(up) => up.fail(choice(), format!("upscaling stopped: {why}")),
-        None => FAILED[choice() as usize].store(true, Relaxed),
+        None => set_failed(choice()),
     }
 }
 

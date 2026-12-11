@@ -3642,7 +3642,10 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
+    // (An explicit-level sample's sampler without the upscalers' texture bias, the level the
+    // program chose: `native::Handle::unbiased`.)
+    let compare = has_c && !manual_cmp && !get_lod;
+    let svar = if tr.native.is_some() && !compare && super::native::lod_split() && super::native::explicit_lod(name) { super::native::sampler_placeholder_unbiased(tr, sidx)? } else { tr.sampler_var(sidx, compare)? };
     let sampler = if tr.native.is_some() { super::native::load_sampler(tr, svar)? } else { e(tr.b.load(tr.sampler_ty, None, svar, None, []))? };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;

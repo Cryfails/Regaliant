@@ -159,7 +159,7 @@ pub fn get(hash: u32) -> Option<u32> {
         Some(Live::Count(g)) => return Some(crate::achievements::count(g).0),
         Some(Live::Popup) => return Some(super::popup::visible() as u32),
         Some(Live::PopupName) => return Some(super::popup::name_hash()),
-        Some(Live::PopupTitle) => return Some(super::cgpr::fnv1a(super::popup::TITLE_KEY.as_bytes())),
+        Some(Live::PopupTitle) => return Some(super::popup::title_hash()),
         Some(Live::Prompts(w)) => return Some(super::prompts::shown_setting(w)),
         Some(Live::Binding(a)) => return Some(super::bindings::index_of(a as usize)),
         Some(Live::PadBinding(a)) => return Some(super::bindings::pad_index_of(a as usize)),

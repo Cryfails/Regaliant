@@ -776,12 +776,143 @@ pub fn take_ready() -> Vec<Ready> {
 }
 
 /// The checking thread's state of a texture: its generation, its parts' hashes as last copied in
-/// (or `NONE`, `UNMAPPED`, `ZEROED`), its checks so far.
+/// (or `NONE`, `UNMAPPED`, `ZEROED`), its checks so far, its memory and layout (the audit).
 struct Seen {
     generation: u64,
     hashes: Vec<u64>,
     checks: u64,
+    base: u64,
+    plan: Arc<Plan>,
+    region: u32,
+    /// The checking thread's batch that last checked it (`BATCHES`): the audit tells the
+    /// textures in use (checked in the last few batches) from the idle ones.
+    last: u64,
 }
+
+/// The checking thread's batches so far.
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_TEX_AUDIT=1` (diagnosis, the green floor after a reload; the user, 2026-12-11):
+/// each texture's parts hashed once after its first check, so that `native texaudit` can tell
+/// every part whose bytes in guest memory differ from what was copied in.
+fn audit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_AUDIT").ok().as_deref() == Some("1"))
+}
+
+/// An audit asked (`native texaudit`): 1 to log, 2 to log and copy the stale parts in.
+static AUDIT: AtomicU64 = AtomicU64::new(0);
+
+/// `native texaudit [fix]` (control): at the checking thread's next batch, every texture it
+/// knows hashed whole against what was copied in (`audit`).
+pub fn request_audit(fix: bool) {
+    AUDIT.store(if fix { 2 } else { 1 }, Ordering::Relaxed);
+    if !audit_on() {
+        crate::info!("native textures: an audit asked without DS_NATIVE_TEX_AUDIT=1: only the parts hashed before are compared");
+    }
+}
+
+/// The parts of `s` not hashed yet hashed now where mapped (the audit's baseline), after its
+/// check: a write found by the check was copied in first.
+fn hash_ahead(s: &mut Seen) {
+    let n = s.plan.parts();
+    let todo: Vec<usize> = (0..n).filter(|&i| s.hashes[i] == NONE).collect();
+    if todo.is_empty() {
+        return;
+    }
+    let table = map_table(s.base, &s.plan, &todo);
+    let _readers = crate::mem::GUEST_READERS.read();
+    let mapped = mapped_now(&table, s.base, &s.plan, &todo);
+    let hs = hash_parts(s.base, &s.plan, &todo, &mapped);
+    for (k, &i) in todo.iter().enumerate() {
+        if hs[k] != UNMAPPED {
+            s.hashes[i] = hs[k];
+        }
+    }
+}
+
+/// Every known texture checked as at a flip (its marks taken, what they show copied in), then
+/// hashed whole against its hashes as copied in: a part that differs then changed with no mark
+/// to show it (a missed update). Logged: the first 40 such textures, whether each is in use
+/// (checked in the last 8 batches) and whether the write watch knows its memory, and the totals.
+/// With `fix` the stale parts are copied in at the executor's next flip.
+fn audit(seen: &mut crate::gpu::fx::Map<ImageKey, Seen>, fix: bool, pages: &mut Vec<u64>) {
+    let t0 = std::time::Instant::now();
+    let now = BATCHES.load(Ordering::Relaxed);
+    let (mut textures, mut parts_n, mut compared, mut not_known, mut logged) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // (Stale textures, parts and MiB: [in use, idle] x [memory known, not known].)
+    let mut st = [[(0u64, 0u64, 0u64); 2]; 2];
+    let mut pending = 0u64;
+    for (k, s) in seen.iter_mut() {
+        textures += 1;
+        let n = s.plan.parts();
+        parts_n += n as u64;
+        let j = Job { key: *k, generation: s.generation, base: s.base, plan: s.plan.clone(), region: s.region, zeroed: Arc::new(Vec::new()) };
+        if let Some(r) = check(&j, s, pages) {
+            pending += r.parts.len() as u64;
+            HELD.fetch_add(r.bytes.len() as u64, Ordering::Relaxed);
+            READY.lock().push(r);
+        }
+        pages.clear();
+        let known = super::watch::take(s.base, s.plan.size, pages, Some(s.region), 4).is_some();
+        if !pages.is_empty() {
+            // (Written between the check and this take: left to the next check.)
+            super::watch::mark_region(s.region, pages);
+        }
+        let all: Vec<usize> = (0..n).collect();
+        let table = map_table(s.base, &s.plan, &all);
+        let readers = crate::mem::GUEST_READERS.read();
+        let mapped = mapped_now(&table, s.base, &s.plan, &all);
+        let hs = hash_parts(s.base, &s.plan, &all, &mapped);
+        let mut up = Vec::new();
+        let mut bytes_up = 0u64;
+        for i in 0..n {
+            let (h, before) = (hs[i], s.hashes[i]);
+            if h == UNMAPPED {
+                continue;
+            }
+            if before == NONE || before == UNMAPPED || before == ZEROED {
+                not_known += 1;
+                continue;
+            }
+            compared += 1;
+            if h != before {
+                bytes_up += s.plan.range(i).1;
+                up.push(i);
+            }
+        }
+        if up.is_empty() {
+            drop(readers);
+            continue;
+        }
+        let in_use = now.saturating_sub(s.last) <= 8;
+        let e = &mut st[!in_use as usize][!known as usize];
+        e.0 += 1;
+        e.1 += up.len() as u64;
+        e.2 += bytes_up;
+        if logged < 40 && in_use {
+            logged += 1;
+            crate::info!("native textures: audit: {:#x} {}x{}x{} {:?} ({} levels), in use, its memory {}: {} of its {} parts changed with no mark (the first {:?}; checks {})", k.base, k.width, k.height, k.layers, k.format, k.levels, if known { "watched" } else { "not watched" }, up.len(), n, &up[..up.len().min(6)], s.checks);
+        }
+        if fix {
+            let (parts, len) = lay_out(&s.plan, up.iter().copied());
+            let mut bytes = vec![0u8; len];
+            let end = up.iter().map(|&i| s.plan.range(i)).map(|(o, l)| o + l).max().unwrap_or(0);
+            // SAFETY: as in `first_fill`.
+            let src = unsafe { std::slice::from_raw_parts(s.base as *const u8, end as usize) };
+            detile_parts(&s.plan, src, &parts, &mut bytes);
+            for &i in &up {
+                s.hashes[i] = hs[i];
+            }
+            HELD.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            READY.lock().push(Ready { key: *k, generation: s.generation, parts, bytes });
+        }
+        drop(readers);
+    }
+    let f = |e: (u64, u64, u64)| format!("{} textures, {} parts, {:.1} MiB", e.0, e.1, e.2 as f64 / 1048576.0);
+    crate::info!("native textures: audit{}: {textures} textures ({parts_n} parts): {compared} parts compared, {not_known} never hashed; {pending} parts written since their last check copied in first; changed with no mark: in use, memory watched: {}; in use, not watched: {}; idle, watched: {}; idle, not watched: {}; {:.0} ms", if fix { " (the stale parts copied in)" } else { "" }, f(st[0][0]), f(st[0][1]), f(st[1][0]), f(st[1][1]), t0.elapsed().as_secs_f64() * 1000.0);
+}
+
 
 fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
     let mut seen: crate::gpu::fx::Map<ImageKey, Seen> = Default::default();
@@ -805,17 +936,26 @@ fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
                         *h = ZEROED;
                     }
                 }
-                Seen { generation: j.generation, hashes, checks: 0 }
+                Seen { generation: j.generation, hashes, checks: 0, base: j.base, plan: j.plan.clone(), region: j.region, last: 0 }
             };
             let s = seen.entry(j.key).or_insert_with(fresh);
             if s.generation != j.generation || s.hashes.len() != n {
                 *s = fresh();
             }
+            s.last = BATCHES.load(Ordering::Relaxed);
             if let Some(r) = check(&j, s, &mut pages) {
                 HELD.fetch_add(r.bytes.len() as u64, Ordering::Relaxed);
                 READY.lock().push(r);
             }
+            if audit_on() && s.checks == 1 {
+                hash_ahead(s);
+            }
         }
+        let a = AUDIT.swap(0, Ordering::Relaxed);
+        if a != 0 {
+            audit(&mut seen, a == 2, &mut pages);
+        }
+        BATCHES.fetch_add(1, Ordering::Relaxed);
         add(WORK_US, t0.elapsed().as_micros() as u64);
     }
 }

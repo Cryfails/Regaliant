@@ -926,6 +926,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_frame_dump();
                         Ok(())
                     }
+                    // (`native texaudit [fix]`: every native texture's bytes against guest memory's,
+                    // the stale ones logged (with fix, copied in), diagnosis: `tex::request_audit`.)
+                    (Some("texaudit"), _) => {
+                        native_rt::tex::request_audit(line.split_whitespace().nth(2) == Some("fix"));
+                        Ok(())
+                    }
                     // (`native syncups`: alone mode's uploads after the GPU's effects, diagnosis.)
                     (Some("syncups"), _) => {
                         native_rt::exec::request_sync_ups();

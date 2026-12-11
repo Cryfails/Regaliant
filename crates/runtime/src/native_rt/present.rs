@@ -1352,6 +1352,7 @@ pub fn below_count() -> u64 {
 unsafe fn below_present(real: vk::PFN_vkQueuePresentKHR, queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
     use std::sync::atomic::Ordering::Relaxed;
     let us = below_us();
+    crate::perfhud::note_shown(crate::hle::kernel::time::process_time_us());
     let sub = BELOW_SUB.fetch_add(1, Relaxed);
     let frame = BELOW_FRAME.load(Relaxed);
     let n = BELOW_COUNT.fetch_add(1, Relaxed);

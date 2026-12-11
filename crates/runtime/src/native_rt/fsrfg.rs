@@ -105,6 +105,9 @@ pub fn switch_due() -> Option<bool> {
 pub fn refused(on: bool, e: &str) {
     crate::warn!("native framegen: FSR frame generation not turned {}: {e}", if on { "on" } else { "off" });
     REFUSED.store(if on { 1 } else { 2 }, Relaxed);
+    if on {
+        crate::pcsettings::popup::note("PC_NOTE_FG", "PC_NOTE_FG_OFF");
+    }
 }
 
 /// A frame's view for the prepare (FSR's upscaler's conventions: the offset of the sample from

@@ -129,6 +129,16 @@ pub fn unwatch(id: u32) {
     t.free.push(id);
 }
 
+/// Pages a caller took for region `id` and leaves to its next check (the texture audit's take
+/// after its check): marked on the region again.
+pub fn mark_region(id: u32, pages: &[u64]) {
+    let mut g = TRACK.lock();
+    let Some(r) = g.as_mut().and_then(|t| t.regions.get_mut(id as usize)).and_then(|r| r.as_mut()) else { return };
+    for &p in pages {
+        r.mark(Some((p, PAGE)));
+    }
+}
+
 /// What was written in the region since the last call (None: nothing; Some(None): unknown parts,
 /// read it all), its marks cleared.
 pub fn take_dirty(id: u32) -> Option<Option<Vec<(u64, u64)>>> {

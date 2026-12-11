@@ -74,6 +74,11 @@ pub trait Registry {
     /// The heap index of the sampler `s` describes (with depth comparison
     /// when `compare`).
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String>;
+    /// The heap index of the sampler `s` describes as the title made it, without the upscalers'
+    /// texture bias: for the samplers of a program's explicit-level samples (`Handle::unbiased`).
+    fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
+        self.sampler(s, false)
+    }
     /// The device address of guest address `addr` and the bytes the GPU's
     /// view of guest memory holds from there (`size` are wanted), if it holds
     /// `addr`. The record's range is clamped to them: the module's accesses
@@ -1058,8 +1063,11 @@ impl<'a> Writer<'a> {
                 }
                 HandleKind::Sampler => {
                     if let Some(s) = self.desc::<4>(h.resource, c) {
-                        out[at] = reg.sampler(&s, false)?;
+                        out[at] = if h.unbiased { reg.sampler_unbiased(&s)? } else { reg.sampler(&s, false)? };
                         out[at + 1] = reg.sampler(&s, true)?;
+                        if h.dwords >= 3 {
+                            out[at + 2] = reg.sampler_unbiased(&s)?;
+                        }
                     }
                 }
                 HandleKind::Table { dim, class } => {

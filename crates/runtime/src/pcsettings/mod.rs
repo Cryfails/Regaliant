@@ -1557,6 +1557,7 @@ fn text(orig: &[u8]) -> Vec<u8> {
     lines.push(("PC_TROPHIES_OPEN_TIP".into(), "Every trophy and what it asks for.".into()));
     lines.push(("PC_TROPHIES_HEADING".into(), "TROPHIES".into()));
     lines.push((popup::TITLE_KEY.into(), "TROPHY UNLOCKED".into()));
+    lines.extend(popup::NOTE_TEXTS.iter().map(|(k, t)| (k.to_string(), t.to_string())));
     for (t, _) in crate::achievements::list() {
         lines.push((popup::name_key(t.id), t.name.clone()));
     }

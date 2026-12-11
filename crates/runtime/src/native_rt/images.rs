@@ -312,7 +312,9 @@ pub struct Reg {
     /// registered, for every image made: 32% of the images' preparing in the arrivals' frames,
     /// run -054033.
     by_base: HashMap<u64, Vec<(u32, bool)>>,
-    samplers: HashMap<u32, ([u32; 4], bool)>,
+    /// The samplers by heap index: their S# and kind (`shadow::IdRegistry`'s: 0 as it is, 1 with
+    /// depth comparison, 2 without the upscalers' texture bias).
+    samplers: HashMap<u32, ([u32; 4], u8)>,
     /// The same T#s and views by heap index in dense tables (the sampled heap's, the storage
     /// heap's), and the storage heap's image keys (`Images::key_of` of their T#s): the draws and
     /// dispatches read them for every handle (`registered`, `view_class`, `prepare`), where the
@@ -422,6 +424,14 @@ pub struct Reg {
     /// Uncompressed images of 8- or 16-byte texels GPU work stored, by base: the blocks of a
     /// block-compressed image there when one is (`feed_blocks`).
     block_srcs: HashMap<u64, Vec<ImageKey>>,
+    /// Bases the title streamed a texture into while the GPU held images there, with the flip of
+    /// the note (`release_streamed`, `STREAM_RELEASE_AFTER` flips later).
+    stream_release: Vec<(u64, u64)>,
+    /// Bases whose GPU claims a streamed texture ended (`release_streamed`): an image made there
+    /// is a texture filled from guest memory until the GPU writes there again (`note_written`).
+    streamed_over: HashSet<u64>,
+    /// Bases released so far and the images given up with them.
+    streamed_released: (u64, u64),
     /// `native dumpframe` (diagnosis): the images stored to or drawn into during the frame being
     /// recorded, in the order first touched, and what wrote each (`frame_dump_tick`).
     frame_touched: Option<(Vec<ImageKey>, HashMap<ImageKey, u64>)>,
@@ -435,6 +445,10 @@ pub struct Reg {
     /// lines (`probe_after`), written beside a dumped frame's images as `probe.txt`.
     probe_last: HashMap<ImageKey, Vec<u8>>,
     probe_lines: Vec<String>,
+    /// `DS_NATIVE_PROBE_SAVE=1` (with `DS_NATIVE_PROBE`): each changed box's texels as read,
+    /// written beside `probe.txt` as `probe-<op>-<base>-<format>-<w>x<h>x1.bin` (`dumppng.py`
+    /// reads them): what a pass added where the dump's own images were cleared by the frame's end.
+    probe_saves: Vec<(String, Vec<u8>)>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -618,6 +632,17 @@ pub fn note_streamed(base: u64) {
     g.push(base);
 }
 
+/// Flips between the note of a texture streamed into the GPU's memory and the end of the GPU's
+/// claims there (`release_streamed`): past the title's frames in flight at the note.
+const STREAM_RELEASE_AFTER: u64 = 8;
+
+/// `DS_NATIVE_STREAM_RELEASE=0`: the GPU's claims on memory the title streams a texture into
+/// kept (`release_streamed` never runs, as before 2026-12-11; for A/Bs).
+fn stream_release_off() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_STREAM_RELEASE").ok().as_deref() == Some("0"))
+}
+
 /// Alone mode: textures asked of main's cache at every flip for this many flips after they were
 /// made, beside the others' turns (`Reg::refresh_inner`): their streamed texels reach the executor
 /// within a flip or two. `DS_NATIVE_RETEX_FRESH=<flips>` (0: in turn only, as before 2026-12-01).
@@ -754,6 +779,16 @@ fn main_holds(key: &ImageKey) -> bool {
     }
     crate::gpu::images::with(|im| im.keys_at(key.base).iter().any(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_class(k.format, key.format)))
 }
+
+/// Programs whose every bound image is logged at each use (`DS_NATIVE_EXEC_PROG_BINDS=<hash>+<hash>`,
+/// `prepare`; diagnosis, the menu's unlit character preview, 2026-12-11).
+fn prog_binds() -> &'static [u64] {
+    static B: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_PROG_BINDS").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// Lines `DS_NATIVE_EXEC_PROG_BINDS` has written (at most 600).
+static BINDS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Image bases whose users are logged (`DS_NATIVE_EXEC_IMAGE_USERS`, `prepare`).
 fn image_users() -> &'static [u64] {
@@ -1010,7 +1045,7 @@ fn unit_of(f: vk::Format) -> u32 {
 
 impl Reg {
     /// The indices the title side's registry gave since the last call.
-    pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+    pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         for (i, t, v) in views {
             let prev = self.t_insert(i, t, v);
             self.dense_set(i, t, v);
@@ -1121,13 +1156,17 @@ impl Reg {
             }
         };
         let op = self.frame_progs.len().saturating_sub(1);
-        for (k, v) in keys.iter().zip(vals) {
+        let save = std::env::var("DS_NATIVE_PROBE_SAVE").ok().as_deref() == Some("1");
+        for ((k, v), b) in keys.iter().zip(vals).zip(&boxes) {
             if self.probe_last.get(k) == Some(&v) {
                 continue;
             }
             let first = !self.probe_last.contains_key(k);
             let (max, hot, bad, mean) = probe_stats(k.format, &v);
             self.probe_lines.push(format!("op {op} ({}){}: {:#x} {:?} {}x{}: max {max:.3} hot {hot} nan/inf {bad} mean {mean:.4}", self.frame_progs.last().map_or("-", |s| s.as_str()), if first { " first read" } else { "" }, k.base, k.format, k.width, k.height));
+            if save && self.probe_saves.len() < 400 {
+                self.probe_saves.push((format!("probe-{op:05}-{:x}-{:?}-{}x{}x1.bin", k.base, k.format, b.2, b.3), v.clone()));
+            }
             self.probe_last.insert(*k, v);
         }
     }
@@ -1703,9 +1742,15 @@ impl Reg {
     /// or one over a depth image's memory, one whose memory the executor wrote before, or one a
     /// registered storage T# writes.
     fn for_gpu(&self, key: &ImageKey) -> bool {
-        self.for_write
-            || crate::gpu::images::is_depth(key.format)
-            || self.gpu_made.contains(&gpu_mem(key))
+        if self.for_write || crate::gpu::images::is_depth(key.format) {
+            return true;
+        }
+        // (The title streamed a texture into this memory since the GPU last wrote there: its
+        // bytes are the texture's, `release_streamed`.)
+        if self.streamed_over.contains(&key.base) {
+            return false;
+        }
+        self.gpu_made.contains(&gpu_mem(key))
             || self.storage_writes(key)
             || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)))
     }
@@ -1954,6 +1999,44 @@ impl Reg {
         })
     }
 
+    /// The title streamed a texture into `b`, the GPU's memory before (`tex_tick`): the GPU's
+    /// claims there end. The blocks its stores left there for block-compressed images and its
+    /// images' content kept in system memory are dropped, its marks of that memory as its own
+    /// cleared, and the images there native does not fill from guest memory given up: made again
+    /// at their next use, a texture filled from guest memory (`for_gpu`, `streamed_over`), until
+    /// the GPU writes there again (`note_written`).
+    fn release_streamed(&mut self, ex: &mut Exec, b: u64) {
+        self.block_srcs.remove(&b);
+        let pk: Vec<ImageKey> = self.paged.keys().filter(|p| p.base == b).copied().collect();
+        for p in pk {
+            if let Some(pg) = self.paged.remove(&p) {
+                self.paged_bytes -= pg.bytes;
+                self.paged_at.remove(&p);
+                ex.drop_page(pg);
+            }
+        }
+        self.gpu_made.retain(|m| m.0 != b);
+        self.lost_gpu.retain(|m| m.0 != b);
+        let gone: Vec<ImageKey> = self.at_base.get(&b).map(|v| v.iter().filter(|k| self.images.contains_key(k) && !self.ntex.contains_key(k) && !self.cpu_fed.contains_key(k)).copied().collect()).unwrap_or_default();
+        for k in &gone {
+            self.drawn.remove(k);
+            self.write_gen.remove(k);
+            self.last_drawn.remove(k);
+            self.fed.remove(k);
+            self.written.remove(k);
+            self.unfilled.remove(k);
+            self.retire_one(ex, *k, "the title streamed a texture into its memory");
+        }
+        self.streamed_over.insert(b);
+        self.streamed_released.0 += 1;
+        self.streamed_released.1 += gone.len() as u64;
+        let n = self.streamed_released.0;
+        if n <= 40 || n.is_power_of_two() {
+            let names: Vec<String> = gone.iter().take(4).map(|k| format!("{:?} {}x{}x{}", k.format, k.width, k.height, k.layers)).collect();
+            crate::info!("native exec: {b:#x}: the title streamed a texture into the GPU's memory there: its claims ended at flip {} ({} images given up: {}; {n} bases so far, {} images)", self.now, gone.len(), names.join(", "), self.streamed_released.1);
+        }
+    }
+
     /// Native textures: `k` no longer filled from guest memory (retired, or the GPU's now).
     fn tex_forget(&mut self, k: &ImageKey) {
         if let Some(n) = self.ntex.remove(k) {
@@ -2002,6 +2085,29 @@ impl Reg {
         if !streamed.is_empty() {
             self.stats.streamed_notes += streamed.len() as u64;
             self.stats.streamed_known += self.ntex.keys().filter(|k| streamed.contains(&k.base)).count() as u64;
+            // (A texture streamed into memory where the GPU holds images, or held them, that
+            // native does not fill from guest memory: the title gave that memory to the texture,
+            // so the GPU's claims on it end once the executor has passed the title's frames in
+            // flight, `release_streamed`. Before 2026-12-11 such a texture kept the GPU's old
+            // content there: blocks the GPU had compressed, or a target's content put back from
+            // system memory (the user's green floor after a reload through the title).)
+            let claimed_bases: HashSet<u64> = self.gpu_made.iter().map(|m| m.0).chain(self.paged.keys().map(|p| p.base)).chain(self.block_srcs.keys().copied()).filter(|b| streamed.contains(b)).collect();
+            for b in &streamed {
+                let held = claimed_bases.contains(b) || self.at_base.get(b).is_some_and(|v| v.iter().any(|k| self.images.contains_key(k) && !self.ntex.contains_key(k) && !self.cpu_fed.contains_key(k)));
+                if held && !stream_release_off() && !self.stream_release.iter().any(|(x, _)| x == b) {
+                    self.stream_release.push((*b, self.now));
+                }
+            }
+        }
+        if !self.stream_release.is_empty() {
+            let now = self.now;
+            let due: Vec<u64> = self.stream_release.iter().filter(|(_, at)| now >= at + STREAM_RELEASE_AFTER).map(|(b, _)| *b).collect();
+            if !due.is_empty() {
+                self.stream_release.retain(|(_, at)| now < at + STREAM_RELEASE_AFTER);
+                for b in due {
+                    self.release_streamed(ex, b);
+                }
+            }
         }
         let images = &self.images;
         let jobs: Vec<super::tex::Job> = self
@@ -2642,6 +2748,9 @@ impl Reg {
     /// The GPU wrote image `k` (a draw to it, a store, a depth feed): its write's flip, and kept
     /// as `carried` when a sampled view read it after its previous write's flip.
     fn note_written(&mut self, k: ImageKey) {
+        if !self.streamed_over.is_empty() {
+            self.streamed_over.remove(&k.base);
+        }
         let now = self.now;
         match self.written_at.insert(k, now) {
             Some(p) if p < now => {
@@ -3307,10 +3416,11 @@ impl Reg {
             return r.clone();
         }
         let r: Result<(), String> = (|| {
-            let (s, c) = self.samplers.get(&i).copied().ok_or_else(|| format!("sampler {i} not given by the registry"))?;
-            // (The player's texture filtering and the upscalers' bias they were made for.)
+            let (s, kind) = self.samplers.get(&i).copied().ok_or_else(|| format!("sampler {i} not given by the registry"))?;
+            // (The player's texture filtering and the upscalers' bias they were made for; none for
+            // a program's explicit-level samples, `Handle::unbiased`.)
             let (aniso_pc, bias16) = self.sampler_gen;
-            let smp = ex.gpu.sampler_from(&s, c, aniso_pc, bias16)?;
+            let smp = ex.gpu.sampler_from(&s, kind == 1, aniso_pc, if kind == 2 { 0 } else { bias16 })?;
             ex.heap_put(HEAP_SAMPLERS, i, vk::ImageView::null(), smp);
             self.made_samplers.push(smp);
             self.stats.samplers += 1;
@@ -3480,6 +3590,36 @@ impl Reg {
                 }
             }
         }
+        if !prog_binds().is_empty() && prog_binds().contains(&writer) && BINDS_LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 600 {
+            let mut parts = Vec::new();
+            for h in &layout.handles {
+                if !matches!(h.kind, HandleKind::Sampled { .. } | HandleKind::Sampled3dOr2d { .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }) {
+                    continue;
+                }
+                let idx = rec.get(h.at as usize).copied().unwrap_or(0);
+                let storage = matches!(h.kind, HandleKind::Storage { .. } | HandleKind::StorageMips { .. });
+                let raw = if storage { self.storage.get(&idx) } else { self.sampled.get(&idx) }.map(|(r, _)| *r);
+                match raw.and_then(|r| Images::key_of(&Tsharp::decode(&r))) {
+                    Some(k) => {
+                        // (The image it resolves to, when another: `resolve`'s aliases.)
+                        let r = self.resolved(&k);
+                        let to = if r != k { format!(" -> {:#x} {}x{}x{} {:?}", r.base, r.width, r.height, r.layers, r.format) } else { String::new() };
+                        parts.push(format!("{}{idx} {:#x} {}x{}x{} {:?}{to}", if storage { "s" } else { "t" }, k.base, k.width, k.height, k.layers, k.format));
+                    }
+                    None => parts.push(format!("{}{idx} none", if storage { "s" } else { "t" })),
+                }
+            }
+            // (A line for each set of images the program is met with, once: the TAA's history
+            // images alternate.)
+            static SEEN: parking_lot::Mutex<Option<HashSet<(u64, String)>>> = parking_lot::Mutex::new(None);
+            let line = parts.join("; ");
+            let mut g = SEEN.lock();
+            let m = g.get_or_insert_with(HashSet::default);
+            if m.insert((writer, line.clone())) {
+                BINDS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("native exec: binds of {writer:016x} at flip {}: {line}", self.title_flip);
+            }
+        }
         self.cur_writer = writer;
         for h in &layout.handles {
             let at = h.at as usize;
@@ -3575,8 +3715,9 @@ impl Reg {
                     }
                 }
                 HandleKind::Sampler => {
-                    self.ensure_sampler(ex, get(0))?;
-                    self.ensure_sampler(ex, get(1))?;
+                    for k in 0..h.dwords.min(3) as usize {
+                        self.ensure_sampler(ex, get(k))?;
+                    }
                 }
             }
         }
@@ -4207,6 +4348,9 @@ impl Reg {
             if !self.probe_lines.is_empty() {
                 let _ = std::fs::write(dir.join("probe.txt"), std::mem::take(&mut self.probe_lines).join("\n") + "\n");
             }
+            for (name, b) in std::mem::take(&mut self.probe_saves) {
+                let _ = std::fs::write(dir.join(name), b);
+            }
             self.probe_last.clear();
             crate::info!("native exec: frame dump at flip {flip}: {n} images ({} MiB) in {}", bytes >> 20, dir.display());
             return;
@@ -4232,6 +4376,7 @@ impl Reg {
             self.frame_touched = Some((Vec::new(), HashMap::default()));
             self.frame_progs.clear();
             self.probe_lines.clear();
+            self.probe_saves.clear();
             self.probe_last.clear();
             crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
         }

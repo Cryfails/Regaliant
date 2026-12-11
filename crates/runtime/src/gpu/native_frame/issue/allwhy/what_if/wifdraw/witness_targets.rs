@@ -11,7 +11,7 @@ use crate::gpu::native_frame::{
             wifdraw::{Visit, test_checks},
         },
     },
-    issue::seam::fakes::{NoteRecorder, OneRun},
+    issue::seam::fakes::{HoleList, NoteRecorder, OneRun},
     regs::Space,
 };
 
@@ -695,7 +695,7 @@ fn target_binds(record: &mut dyn FnMut(&Scope)) {
     assert_verdict(&observed, "draw.target.initial_contents", true);
     record(&observed);
     let mut rec = NoteRecorder::default();
-    let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+    let mut holes = HoleList::default();
     let mut io = Io {
         arena: &arena,
         rec: &mut rec,
@@ -817,7 +817,7 @@ fn materialization(record: &mut dyn FnMut(&Scope)) {
     }
 
     let mut rec = NoteRecorder::default();
-    let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+    let mut holes = HoleList::default();
     let mut io = Io {
         arena: &missing,
         rec: &mut rec,
@@ -902,7 +902,7 @@ fn creation(record: &mut dyn FnMut(&Scope)) {
         let mut images = NativeImages::new();
         images.active.create_offer = Some(Offer::from_report(report));
         let mut rec = NoteRecorder::default();
-        let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+        let mut holes = HoleList::default();
         let mut io = Io {
             arena: &arena,
             rec: &mut rec,

@@ -422,6 +422,7 @@ pub(crate) struct Scope {
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
+    pub(crate) seal_replay: Option<(u64, u64)>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,

@@ -1146,7 +1146,7 @@ mod tests {
             return;
         }
 
-        use crate::gpu::native_frame::{draw, regs::regvalid};
+        use crate::gpu::native_frame::draw;
         // Target fixtures initialize Vulkan before the native recorder is
         // constructed. Request the shader-object device first in this child.
         crate::gpu::native_pass::direct::device::enable_tool();
@@ -1156,9 +1156,9 @@ mod tests {
         draw::tests::what_if_indirect_witnesses(&mut collect);
         draw::tests::witness_survey::collect(&mut collect);
         let mut native = |scope: &Scope| witnesses.observe(scope, true);
-        regvalid::what_if_register_witnesses(&mut native);
         let fixture_failures = draw::tests::witness_draw::collect(&mut native);
-        let missing = witnesses.missing(CATALOGUE, |_| true);
+        // The shared seal audit tests the migrated per-entry register decisions.
+        let missing = witnesses.missing(CATALOGUE, |owner| !owner.starts_with("regvalid.rs::"));
         use std::io::Write;
         let mut log = std::io::stderr().lock();
         witnesses.print_survey(&mut log);

@@ -368,7 +368,9 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let (register_batch, register_domain) = crate::gpu::native_frame::regs::regvalid::seal_fixtures();
+    let proofs = Proofs { domains: &[register_domain], ..Proofs::default() };
+    let audit = verify(rows, &entries, [&register_batch], AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

@@ -368,13 +368,20 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::fixrangeb;
-    let (range_b, range_b_expected) = fixrangeb::collect();
-    let range_b_domains = fixrangeb::domains();
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::{fixrangea_fixtures, fixrangeb, seal_fixtures};
+    let (range, mut range_inputs) = seal_fixtures::collect();
+    let range_a = fixrangea_fixtures::collect(&mut range_inputs);
+    let (range_b, range_b_inputs) = fixrangeb::collect();
+    range_inputs.extend(range_b_inputs);
+    let mut domains = seal_fixtures::domains();
+    domains.extend(fixrangeb::domains());
+    use crate::gpu::native_frame::issue::allwhy::what_if::table_readback::tests::sealed_table_decisions;
+    let (table, gpu_inputs) = sealed_table_decisions();
+    range_inputs.extend_from_slice(gpu_inputs);
     let audit = verify(
-        rows, &entries, [&range_b],
-        AuditMode::Unit { expected: &range_b_expected },
-        &Proofs { domains: &range_b_domains, ..Proofs::default() },
+        rows, &entries, [&range, &range_a, &range_b, table],
+        AuditMode::Unit { expected: &range_inputs },
+        &Proofs { domains: &domains, ..Default::default() },
     ).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()

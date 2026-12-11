@@ -2093,16 +2093,25 @@ pub(super) fn store_form_bindless(spec: &Spec) -> bool {
 /// prove is 0 takes Vulkan's layer clamp (`translate::mem::slice_clamp`), and the draw views the T# as a 2D array of layerCount 1
 /// (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
 fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
+    decide_stage_dimension(dim, f, &mut rdna::seal::Evaluation::off())
+}
+
+#[inline(always)]
+fn decide_stage_dimension<P: rdna::seal::EvaluationPolicy>(
+    dim: &mut ImageDim, f: &translate::MimgFacts, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
     let exact = f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim));
     let promoted = !exact && translate::array_view_of_2d(*dim, f);
-    if !descriptor_branch!(ResourceSpec, exact || promoted) { return false; }
+    if !descriptor_branch!(ResourceSpec, exact || promoted) {
+        return rdna::decide!(P, evaluation, "range.stage_dimension.refuse", false);
+    }
     if exact {
-        // A 2D T# the code also reads with the 2D-array DIM: the translation reads the one layer it is for the 2D-array instruction (its
-        // slice is dropped, the clamp to the one layer).
-        return true;
+        // A 2D T# the code also reads with the 2D-array DIM: its
+        // one-layer view clamps the extra array coordinate.
+        return rdna::decide!(P, evaluation, "range.stage_dimension.exact", true);
     }
     *dim = ImageDim::D2Array;
-    true
+    rdna::decide!(P, evaluation, "range.stage_dimension.promoted", true)
 }
 
 /// Sample an existing run-all word through the same lax reader. A zero
@@ -2163,11 +2172,19 @@ fn observe_resource_dim(w3: Option<u32>, w4: Option<u32>, facts: &translate::Mim
 
 /// `dim_agrees` and the named refusal of a pair it does not agree: `image_type_not_dim` (the pair is counted).
 fn form_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> Result<(), &'static str> {
-    if !dim_agrees(dim, f) {
+    form_agrees_evaluated(dim, f, &mut rdna::seal::Evaluation::off())
+}
+
+pub(super) fn form_agrees_evaluated<P: rdna::seal::EvaluationPolicy>(
+    dim: &mut ImageDim, f: &translate::MimgFacts, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let result = if decide_stage_dimension(dim, f, evaluation) {
+        Ok(())
+    } else {
         note_type_dim(*dim, &f.dims);
-        return Err("image_type_not_dim");
-    }
-    Ok(())
+        Err("image_type_not_dim")
+    };
+    rdna::consume_decision!(P, evaluation, "range.stage_dimension.use", result)
 }
 
 /// RDNA2 ISA, MIMG DIM names the resource type. Use the whole-game table form (`wholeset::image_choices`): cube array,
@@ -2188,12 +2205,20 @@ pub(crate) fn table_form(f: &translate::MimgFacts) -> Result<ResSpec, &'static s
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
 pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64) -> Result<(), &'static str> {
+    one_form_images_watched(resources, facts, compared, ())
+}
+
+fn one_form_images_watched(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64, watch: impl Watch) -> Result<(), &'static str> {
     for (i, f) in facts {
         let Some(ResSpec::Image { dim, class, .. }) = resources.get_mut(*i) else { continue };
         if f.dims.is_empty() {
             continue;
         }
-        form_agrees(dim, f)?;
+        watch.resource(*i);
+        super::issue::allwhy::what_if::wifrange::evaluate_range!(watch,
+            "stagedecode.rs::NativeStages::resolve", "binding.resource.spec",
+            "the selected image's T# dimension and the graphics shader's MIMG dimensions",
+            form_agrees_evaluated, dim, f)?;
         if f.class_agnostic() {
             *class = NumClass::Any;
         }
@@ -2440,13 +2465,44 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn plan(&mut self, code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, Refuse> {
+        self.plan_evaluated(code, user_sgprs, user_base, &mut rdna::seal::Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn plan_evaluated<P: rdna::seal::EvaluationPolicy>(
+        &mut self, code: &Code, user_sgprs: u16, user_base: u16,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Arc<Planned>, Refuse> {
+        let plan = self.decide_stage_plan(code, user_sgprs, user_base, evaluation);
+        rdna::consume_decision!(P, evaluation, "range.stage_plan.use", plan)
+    }
+
+    fn decide_stage_plan<P: rdna::seal::EvaluationPolicy>(
+        &mut self, code: &Code, user_sgprs: u16, user_base: u16,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Arc<Planned>, Refuse> {
         let key = (code.hash, user_sgprs, user_base);
-        if let Some(found) = self.plans.get(&key) {
-            return found.clone().map_err(failed);
+        let planned = match self.plans.get(&key) {
+            Some(found) => found.clone(),
+            None => {
+                let made = Self::make_plan(code, user_sgprs, user_base);
+                self.plans.insert(key, made.clone());
+                made
+            }
+        };
+        match planned {
+            Ok(plan) => rdna::decide!(P, evaluation, "range.stage_plan.accept", Ok(plan)),
+            Err(name) => rdna::decide!(P, evaluation, "range.stage_plan.refuse", Err(failed(name))),
         }
-        let made = Self::make_plan(code, user_sgprs, user_base);
-        self.plans.insert(key, made.clone());
-        made.map_err(failed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn range_plan_fixture(
+        &mut self, words: Vec<u32>, users: u16, evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) -> bool {
+        let hash = content_hash(&words);
+        let code = Self::decode_words(words, hash).expect("decoded graphics plan fixture");
+        self.plan_evaluated(&code, users, 0, evaluation).is_ok()
     }
 
     #[inline]
@@ -2675,7 +2731,18 @@ impl<C: Census> NativeStages<C> {
     }
 
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
-    fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
+    fn stage_pre(
+        &mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>,
+    ) -> Result<Pre, Refuse> {
+        self.stage_pre_with(kind, regs, mem, addr, base_instance, ())
+    }
+
+    fn stage_pre_with(
+        &mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>, watch: impl Watch,
+    ) -> Result<Pre, Refuse> {
+        if watch.seals_ranges() {
+            watch.stage(if matches!(kind, StageKind::Vertex) { "vertex" } else { "pixel" });
+        }
         use super::issue::allwhy::what_if::wiftrans_stage as site;
 
         let (mut spec, user_data) = if predicate::vertex(kind).passes() {
@@ -2694,9 +2761,12 @@ impl<C: Census> NativeStages<C> {
                 Some(translation_checks::Input::Premise(translation_checks::POPS_PREMISE))
             }).unwrap_or(error)
         };
-        let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
+        let planned = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+            watch, "stagedecode.rs::NativeStages::observe_unprepared_with", "binding.plan",
+            "registered graphics program and adopted user SGPR allocation",
+            Self::plan_evaluated, self, &code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
         let facts = predicate::result(
-            translation_decision!(Resources, self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)), Result::is_ok),
+            translation_decision!(Resources, self.facts_with(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base), watch), Result::is_ok),
             site::PRE_FACTS,
         ).0.map_err(preserve_pops)?;
         self.stand_now.extend(facts.stood.iter().copied());
@@ -2707,7 +2777,7 @@ impl<C: Census> NativeStages<C> {
         }
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
         stage_resource_spec(&planned, &facts, &mut spec)?;
-        self.finish_stage_spec(regs, &code, &planned, &mut spec)?;
+        self.finish_stage_spec_observed_with::<false>(regs, &code, &planned, &mut spec, |_, _| {}, watch)?;
         Ok(Pre { code, planned, spec, facts })
     }
 
@@ -2722,6 +2792,10 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn finish_stage_spec_observed<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str)) -> Result<(), Refuse> {
+        self.finish_stage_spec_observed_with::<OBSERVE>(regs, code, planned, spec, visit, ())
+    }
+
+    fn finish_stage_spec_observed_with<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str), watch: impl Watch) -> Result<(), Refuse> {
         use super::issue::allwhy::what_if::wiftrans_stage as site;
 
         if predicate::finish_kind(spec.stage).passes() {
@@ -2734,7 +2808,7 @@ impl<C: Census> NativeStages<C> {
         // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
         // says the same: one function, `lod_stats_under`).
         spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
-        let (result, marker) = predicate::result(translation_decision!(ImageForm, one_form_images(&mut spec.resources, &planned.images, planned.compared), Result::is_ok), site::PRE_ONE_FORM_IMAGES);
+        let (result, marker) = predicate::result(translation_decision!(ImageForm, one_form_images_watched(&mut spec.resources, &planned.images, planned.compared, watch), Result::is_ok), site::PRE_ONE_FORM_IMAGES);
         if OBSERVE {
             visit(marker, result.as_ref().err().copied().unwrap_or("-"));
         }
@@ -2754,9 +2828,11 @@ impl<C: Census> NativeStages<C> {
     }
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
-    fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
-        let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
-        let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
+    fn stages(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>, watch: impl Watch,
+    ) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+        let vs = self.stage_pre_with(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from), watch)?;
+        let ps = if ps_addr != 0 { Some(self.stage_pre_with(StageKind::Fragment, regs, mem, ps_addr, None, watch)?) } else { None };
         let vs = self.stage_post(vs)?;
         let ps = match ps {
             Some(p) => Some(self.stage_post(p)?),
@@ -2819,6 +2895,12 @@ impl<C: Census> NativeStages<C> {
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
+        self.facts_with(mem, code, planned, user, addr, counts, ())
+    }
+
+    fn facts_with(
+        &mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32], addr: u64, counts: (u16, u16), watch: impl Watch,
+    ) -> Result<Arc<Facts>, Refuse> {
         let mut key_user = [0; 32];
         key_user[..user.len()].copy_from_slice(user);
         let empty_image_tables = self.run_all || self.capture_empty_image_tables;
@@ -2838,7 +2920,10 @@ impl<C: Census> NativeStages<C> {
         self.lax_scratch.borrow_mut().clear();
         let mut table_extents = C::Tables::EMPTY;
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch: () };
+            let guest = super::guest::GuestReader::<false, _> {
+                arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)),
+                blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch,
+            };
             let mut stood = Vec::new();
             let (spec_resources, resources, gpu) = translation_decision!(Resources,
                 self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None, None),
@@ -2963,7 +3048,10 @@ impl<C: Census> NativeStages<C> {
                 let mut any_gpu = false;
                 let mut missing_word = false;
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
-                    let resolved = guest.chain_prov(p, user, addr);
+                    let resolved = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                        watch, "stagedecode.rs::NativeStages::resolve", "binding.resource.word",
+                        "the original resource dword of the selected graphics stage",
+                        compute::resource_word_evaluated, || guest.chain_prov(p, user, addr));
                     #[cfg(test)]
                     if !matches!(resolved, Ok(Val::Gpu(_))) {
                         descriptor_branch!(ResourceWord, resolved.is_ok());
@@ -3011,7 +3099,7 @@ impl<C: Census> NativeStages<C> {
                     }
                     words.push(v.src());
                 }
-                if watch.enabled() {
+                if watch.surveys_operands() {
                     match res.kind {
                         ResKind::Buffer => {
                             super::fmtbuf::observe_vsharp_fields(known[3], watch);
@@ -3127,7 +3215,7 @@ impl<C: Census> NativeStages<C> {
                         // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
                         // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
                         // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
-                        super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
+                        super::fmtbuf::v_sharp_fields_watched(&v, watch).map_err(failed)?;
                         // The consuming draw checks the span when it binds the buffer.
                         specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                         resources.push(Resolved::Buffer(v));
@@ -3408,7 +3496,7 @@ impl<C: Census> NativeStages<C> {
                             descriptor_branch!(SgprPlacement, placement.is_ok());
                             watch.predicate("Arena::locate").assumed(R::SgprPlacement, 0, placement.is_ok(),
                                 "ordered_device_source_selected", Some(range.base), placement.as_ref().err().copied());
-                            if watch.enabled() {
+                            if watch.surveys_operands() {
                                 watch.route(R::SgprDevice, true, "sgpr_known_device_copy_span");
                                 for word in ((start - base) / 4 + 1)..((at - base) / 4) {
                                     watch.predicate("NativeStages::sgpr_block")
@@ -3422,13 +3510,13 @@ impl<C: Census> NativeStages<C> {
                             }
                             placement.map_err(failed)?;
                             if let Some(kind) = super::issue::allwhy::what_if::wifrange::seal_range!(watch, "binding.sgpr.device_contents", index, (guest.arena, range), Self::check_sgpr_contents) {
-                                if watch.enabled() { continue; }
+                                if watch.surveys_operands() { continue; }
                                 return Err(failed(not_proven_detail(kind)));
                             }
                             guest.note_read(range);
                             loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
                         }
-                        Err(_) if watch.enabled() => at += 4,
+                        Err(_) if watch.surveys_operands() => at += 4,
                         Err(why) => return Err(refused(why)),
                     }
                 }
@@ -3532,11 +3620,17 @@ impl<C: Census> NativeStages<C> {
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
-        self.stages(regs, mem, addr, ps_addr, Some(slot)).map(|(vs, _)| vs)
+        self.stages(regs, mem, addr, ps_addr, Some(slot), ()).map(|(vs, _)| vs)
     }
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
+        self.prepare_stages_with(regs, mem, ())
+    }
+
+    fn prepare_stages_with(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, watch: impl Watch,
+    ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.last_error = None;
         self.last_addr = None;
         self.stand_now.clear();
@@ -3554,7 +3648,7 @@ impl<C: Census> NativeStages<C> {
             Instance::Slot(slot) => Some(slot),
             _ => None,
         };
-        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
+        let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot, watch).map_err(|r| fail(self, r))?;
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -3725,6 +3819,17 @@ impl<C: Census> Stages for NativeStages<C> {
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         let (mut pair, vs, ps) = self.prepare_stages(regs, mem)?;
         if self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
+            self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
+    }
+
+    fn prepare_range_replay(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, cover: bool,
+        capture: &super::issue::allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Result<StagePair, &'static str> {
+        let (mut pair, vs, ps) = self.prepare_stages_with(regs, mem, capture)?;
+        if cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
             self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
         }
         Ok(pair)

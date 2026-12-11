@@ -166,11 +166,6 @@ const SLOT_FITS: Decision = Decision::new(
     R::PointerFits,
     "aligned_scalar_slot_contains_two_words",
 );
-const SCALAR_LAYOUT: Decision = Decision::new(
-    "guest.rs::scalar_vsharp_range",
-    R::BufferScalar,
-    "scalar_vsharp_has_linear_layout",
-);
 const BYTE_EXTENT: Decision = Decision::new(
     "compute.rs::buffer_range",
     R::BufferRange,
@@ -430,10 +425,9 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
         });
     }
 
-    // Table 37: all combinations of swizzle enable, cache swizzle and ADD_TID.
-    partitions.prove(watch, SCALAR_LAYOUT,
-        "Table 37 has three one-bit layout controls; enumerate their eight combinations. The address, stride and record count do not enter this decision.",
-        1 << 3, 0..1u32 << 3, |control| {
+    // Table 37: swizzle enable, cache swizzle and ADD_TID. The shared
+    // seal fixtures collect the admitted and refused scalar branches.
+    for control in 0..8 {
         let raw = [
             WORDS as u32,
             (control & 3) << 30,
@@ -448,8 +442,7 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
             outcome.map_err(|why| why.verdict),
             crate::gpu::native_frame::guest::scalar_vsharp_range(&v).map_err(|why| why.verdict)
         );
-        Some(linear)
-    });
+    }
 }
 
 fn resource(kind: ResKind, dwords: Vec<Prov>) -> Resource {
@@ -2274,7 +2267,6 @@ fn demonstrated(
         (_, "guest.pointer.address_form") => &[POINTER_FORM],
         (_, "guest.pointer.slot_aligned") => &[SLOT_ALIGNMENT],
         (_, "guest.pointer.slot_fits") => &[SLOT_FITS],
-        (_, "descriptor.vsharp.scalar_linear") => &[SCALAR_LAYOUT],
         (_, "descriptor.vsharp.byte_extent") => &[BYTE_EXTENT],
         (_, "table.source.pointer") => &[BIASED_POINTER],
         (_, "table.source.nonempty") => &[DECLARED_ROW, REMAINING_ROW],
@@ -2520,6 +2512,9 @@ pub(super) fn audit() {
             continue;
         }
         count += 1;
+        if id == "descriptor.vsharp.scalar_linear" {
+            continue;
+        }
         if !demonstrated(&observed, &partitions, owner, id, mode) {
             let seen: Vec<_> = observed
                 .iter()

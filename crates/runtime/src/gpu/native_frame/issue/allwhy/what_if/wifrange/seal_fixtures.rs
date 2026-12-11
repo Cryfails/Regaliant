@@ -704,16 +704,14 @@ fn wifrange_seal_audit_native_decisions() {
     expected.extend(range_b_expected);
     let mut proofs = domains();
     proofs.extend(fixrangeb::domains());
-    let batches = [&batch, &range_b];
+    let range_a = super::fixrangea_fixtures::collect(&mut expected);
+    let (gpu, gpu_inputs) = super::super::table_readback::tests::sealed_table_decisions();
+    expected.extend_from_slice(gpu_inputs);
+    let batches = [&batch, &range_a, &range_b, gpu];
     let mode = AuditMode::Unit { expected: &expected };
     let audit = seal_audit::verify(catalogue().iter().copied(), &entries, batches, mode,
         &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     use std::io::Write;
     std::io::stdout().lock().write_all(audit.report().as_bytes()).unwrap();
-    // Check crosswalk entries against the same matcher. The complete report
-    // above retains every unregistered obligation.
-    let checked = catalogue().iter().copied().filter(|row| entries.iter().any(|entry| entry.row == row.key));
-    let audit = seal_audit::verify(checked, &entries, batches, mode,
-        &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }

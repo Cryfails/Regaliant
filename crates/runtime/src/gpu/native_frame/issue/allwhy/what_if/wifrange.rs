@@ -16,6 +16,8 @@ mod witness_ranges;
 pub(crate) mod seal_fixtures;
 #[cfg(test)]
 pub(crate) mod fixrangeb;
+#[cfg(test)]
+pub(crate) mod fixrangea_fixtures;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
@@ -541,6 +543,17 @@ pub(crate) trait Watch: Copy {
     fn seals_ranges(self) -> bool { false }
 
     #[inline(always)]
+    fn with_native_capture<T>(self, run: impl FnOnce(Option<&Capture<'_>>) -> T) -> T {
+        run(None)
+    }
+
+    #[inline(always)]
+    fn texture_operand(self, _: &[u32; 8], _: bool) -> Option<rdna::seal::Input> { None }
+
+    #[inline(always)]
+    fn surveys_operands(self) -> bool { Self::ENABLED && !self.seals_ranges() }
+
+    #[inline(always)]
     fn under_exact_vsharp<T>(self, _: bool, f: impl FnOnce() -> T) -> T { f() }
 
     #[inline(always)]
@@ -554,7 +567,22 @@ pub(crate) trait Watch: Copy {
         Err(operand)
     }
 
+    #[inline(always)]
+    fn defer_window<T>(self, run: impl FnOnce(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T) -> T {
+        run(None)
+    }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>);
+
+    /// Run one native operation with evidence when the command has a replay
+    /// occurrence. The disabled path never asks for the replay operands.
+    #[inline(always)]
+    fn seal_range_call<T>(
+        self, _: &'static str, _: &'static str, _: &'static str,
+        run: impl FnOnce(Option<(&mut rdna::seal::WitnessBatch, rdna::seal::Input)>) -> T,
+    ) -> T {
+        run(None)
+    }
 
     #[inline(always)]
     #[track_caller]
@@ -584,6 +612,9 @@ pub(crate) trait Watch: Copy {
 
     #[inline(always)]
     fn enabled(self) -> bool { Self::ENABLED }
+
+    #[inline(always)]
+    fn substituted_operand(self) {}
 
     fn texture_components(self, _: Option<u16>) {}
 
@@ -638,6 +669,21 @@ pub(crate) trait Watch: Copy {
         self.record(rule, 0, Outcome::Selector { taken, route }, None, None);
     }
 }
+
+// Both arms call the same producer. Its return arms alone can submit a
+// witness. The operands of the Off call are evaluated only once.
+macro_rules! evaluate_range {
+    ($watch:expr, $owner:expr, $check:expr, $facts:expr, $producer:expr $(, $operand:expr)* $(,)?) => {
+        $watch.seal_range_call($owner, $check, $facts, |context| match context {
+            Some((batch, input)) => {
+                let mut evaluation = $crate::gpu::native_frame::issue::allwhy::what_if::wifrange::command_evaluation(batch, input);
+                ($producer)($($operand,)* &mut evaluation)
+            }
+            None => ($producer)($($operand,)* &mut rdna::seal::Evaluation::off()),
+        })
+    };
+}
+pub(crate) use evaluate_range;
 
 // The catalogue gate takes its branch evidence from production decisions.
 // Replay reports are useful for checking evaluation modes, but their labels
@@ -741,12 +787,34 @@ impl<W: Watch> Watch for PredicateWatch<W> {
     const ENABLED: bool = W::ENABLED;
 
     #[inline(always)]
+    #[inline(always)]
+    fn seals_ranges(self) -> bool { self.0.seals_ranges() }
+
+    #[inline(always)]
+    fn seal_range<A, T>(
+        self, predicate: &'static str, part: usize, operand: A,
+        decide: impl FnOnce(A, &mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
+    ) -> Result<T, A> {
+        self.0.seal_range(predicate, part, operand, decide)
+    }
+
+    #[inline(always)]
+    fn substituted_operand(self) { self.0.substituted_operand(); }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.0.record_location(self.1, rule, part, result, value, reason);
     }
 
     fn texture_components(self, words: Option<u16>) { self.0.texture_components(words); }
     fn under_proof<T>(self, proof: &'static str, f: impl FnOnce() -> T) -> T { self.0.under_proof(proof, f) }
+
+    #[inline(always)]
+    fn seal_range_call<T>(
+        self, owner: &'static str, check: &'static str, facts: &'static str,
+        run: impl FnOnce(Option<(&mut rdna::seal::WitnessBatch, rdna::seal::Input)>) -> T,
+    ) -> T {
+        self.0.seal_range_call(owner, check, facts, run)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -763,6 +831,53 @@ impl Watch for () {
     fn record(self, _: RangeRule, _: u8, _: Outcome, _: Option<u64>, _: Option<&'static str>) {}
 }
 
+/// Only the selected S# and its paired view facts reach the sampler cache miss.
+pub(in crate::gpu::native_frame) struct SamplerCapture<'a> {
+    batch: RefCell<&'a mut rdna::seal::WitnessBatch>,
+    capture: u64,
+    device_offer: u64,
+    command: u64,
+}
+
+impl<'a> SamplerCapture<'a> {
+    pub(in crate::gpu::native_frame) fn new(
+        batch: &'a mut rdna::seal::WitnessBatch, capture: u64, device_offer: u64, command: u64,
+    ) -> Self {
+        Self { batch: RefCell::new(batch), capture, device_offer, command }
+    }
+}
+
+impl Watch for &SamplerCapture<'_> {
+    const ENABLED: bool = true;
+
+    fn seals_ranges(self) -> bool { true }
+
+    fn record(self, _: RangeRule, _: u8, _: Outcome, _: Option<u64>, _: Option<&'static str>) {}
+
+    fn seal_range<A, T>(
+        self, predicate: &'static str, part: usize, operand: A,
+        decide: impl FnOnce(A, &mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
+    ) -> Result<T, A> {
+        use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run};
+        let Some(row) = replay_predicate_row(predicate) else { return Err(operand) };
+        let mut batch = self.batch.borrow_mut();
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
+            row,
+            scenario: "observed",
+            class: "command-input",
+            occurrence: Occurrence { command: self.command, version: 0, generation: 0 },
+            run: Run::Replay { capture: self.capture },
+            provenance: Provenance::CommandOperand {
+                facts: "resolved S# and the sampled view's uses under the device sampler offer",
+                resource: None, element: None, operand: Some(part),
+            },
+            device_offer: self.device_offer,
+            specialization: "sampler",
+        });
+        Ok(decide(operand, &mut evaluation))
+    }
+}
+
 pub(crate) struct Capture<'a> {
     scope: RefCell<&'a mut Scope>,
     at: At,
@@ -773,18 +888,59 @@ pub(crate) struct Capture<'a> {
     user: Cell<u32>,
     site: Cell<Site>,
     epoch: u64,
-    replay_capture: Option<u64>,
+    native: bool,
     exact_range: Cell<bool>,
+    seal_in_progress: Cell<bool>,
+    substituted: Cell<bool>,
 }
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
         Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None), taint: Cell::new(None), predicate: Cell::new(None),
-            user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch, replay_capture: None, exact_range: Cell::new(false) }
+            user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch, native: false, exact_range: Cell::new(false), seal_in_progress: Cell::new(false), substituted: Cell::new(false) }
     }
 
-    pub(in crate::gpu::native_frame) fn native_draw(at: At, scope: &'a mut Scope, epoch: u64, replay_capture: u64) -> Self {
-        Self { replay_capture: Some(replay_capture), ..Self::new(at, scope, epoch) }
+    pub(in crate::gpu::native_frame) fn native(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
+        Self { native: scope.range_replay_identity().is_some(), ..Self::new(at, scope, epoch) }
+    }
+
+    fn with_operand<T>(
+        &self,
+        row: rdna::seal::RowKey<'static>,
+        facts: &'static str,
+        operand: Option<usize>,
+        run: impl FnOnce(&mut rdna::seal::WitnessBatch, rdna::seal::Input) -> T,
+    ) -> T {
+        use rdna::seal::{Input, Occurrence, Provenance, Run};
+        let (capture, device_offer) = self.scope.borrow().range_replay_identity()
+            .expect("native range capture has a replay identity");
+        let site = self.site.get();
+        let input = Input {
+            row,
+            scenario: "observed",
+            class: "command-input",
+            occurrence: Occurrence { command: self.at.cmd(), version: self.epoch, generation: 0 },
+            run: Run::Replay { capture },
+            provenance: Provenance::CommandOperand { facts, resource: site.resource, element: site.row, operand },
+            device_offer,
+            specialization: site.stage,
+        };
+        // A pointer decision can call into another watched guest read. Each
+        // one gets its own candidate and may report through this same Scope.
+        let nested = self.seal_in_progress.replace(true);
+        let mut batch = if nested {
+            rdna::seal::WitnessBatch::default()
+        } else {
+            std::mem::take(&mut self.scope.borrow_mut().sealed)
+        };
+        let result = batch.while_proved(|batch| run(batch, input), || !self.substituted.get());
+        if nested {
+            self.scope.borrow_mut().append_range_batch(batch);
+        } else {
+            self.scope.borrow_mut().sealed = batch;
+            self.seal_in_progress.set(false);
+        }
+        result
     }
 
     pub(crate) fn set_context(&self, context: &'static str) {
@@ -820,7 +976,33 @@ impl<'a> Capture<'a> {
 impl Watch for &Capture<'_> {
     const ENABLED: bool = true;
 
-    fn seals_ranges(self) -> bool { self.replay_capture.is_some() }
+    fn substituted_operand(self) {
+        if self.native { self.substituted.set(true); }
+    }
+
+    fn seals_ranges(self) -> bool { self.native }
+
+    fn with_native_capture<T>(self, run: impl FnOnce(Option<&Capture<'_>>) -> T) -> T {
+        run(self.native.then_some(self))
+    }
+
+    fn texture_operand(self, words: &[u32; 8], storage: bool) -> Option<rdna::seal::Input> {
+        use rdna::seal::{Input, Occurrence, Provenance, Run};
+        if !self.native || self.substituted.get() || self.assumption.get().is_some() || self.taint.get().is_some() {
+            return None;
+        }
+        let site = self.site.get();
+        let resource = site.resource?;
+        let (capture, device_offer) = self.scope.borrow().range_replay_identity()?;
+        Some(Input {
+            row: replay_row("images/tsharp.rs::texture_spec_mapped", "descriptor.tsharp.unmapped_bits"),
+            scenario: "observed", class: "command-input",
+            occurrence: Occurrence { command: self.at.cmd(), version: self.epoch, generation: 0 },
+            run: Run::Replay { capture },
+            provenance: Provenance::TextureDescriptor { resource, element: site.row, words: *words, storage },
+            device_offer, specialization: site.stage,
+        })
+    }
 
     fn under_exact_vsharp<T>(self, exact: bool, f: impl FnOnce() -> T) -> T {
         let outer = self.exact_range.replace(exact);
@@ -832,43 +1014,36 @@ impl Watch for &Capture<'_> {
     fn seal_range<A, T>(
         self,
         predicate: &'static str,
-        _: usize,
+        part: usize,
         operand: A,
         decide: impl FnOnce(A, &mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
     ) -> Result<T, A> {
-        // The stage has already read the V# for the actual binding. A
-        // survey or a buffer without that resolved descriptor has no input.
-        let Some(capture) = self.replay_capture else { return Err(operand) };
-        let site = self.site.get();
-        if predicate != "descriptor.vsharp.oob_extent" || !self.exact_range.get() || site.resource.is_none() {
+        if !self.native || self.substituted.get() || self.assumption.get().is_some() || self.taint.get().is_some() {
             return Err(operand);
         }
-        use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run};
-        let mut scope = self.scope.borrow_mut();
-        let mut evaluation = Evaluation::<On>::begin(&mut scope.sealed, || Input {
-            row: RowKey {
-                family: "wifrange",
-                owner: "../desc.rs::Vsharp::isa_bytes",
-                check: "descriptor.vsharp.oob_extent",
-                part: "0",
-                prerequisite: "All OOB_SELECT values jointly with the record count, before a shader extent is used",
-            },
-            scenario: "observed",
-            class: "resolved-vsharp",
-            occurrence: Occurrence {
-                command: self.at.cmd(),
-                version: self.epoch,
-                // The predicate consumes a resolved descriptor value. It
-                // does not query a backing allocation or reuse a receipt.
-                generation: 0,
-            },
-            run: Run::Replay { capture },
-            provenance: Provenance::Exact { facts: "resolved native buffer descriptor" },
-            device_offer: 0,
-            specialization: site.stage,
-        });
-        Ok(decide(operand, &mut evaluation))
+        if predicate == "descriptor.vsharp.oob_extent" &&
+            (!self.exact_range.get() || self.site.get().resource.is_none()) {
+            return Err(operand);
+        }
+        let Some(row) = replay_predicate_row(predicate) else {
+            return Err(operand);
+        };
+        Ok(self.with_operand(row, "native check operand", Some(part), |batch, input| {
+            let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::begin(batch, || input);
+            decide(operand, &mut evaluation)
+        }))
     }
+
+    fn seal_range_call<T>(
+        self, owner: &'static str, check: &'static str, facts: &'static str,
+        run: impl FnOnce(Option<(&mut rdna::seal::WitnessBatch, rdna::seal::Input)>) -> T,
+    ) -> T {
+        if !self.native || self.substituted.get() || self.assumption.get().is_some() || self.taint.get().is_some() {
+            return run(None);
+        }
+        self.with_operand(replay_row(owner, check), facts, None, |batch, input| run(Some((batch, input))))
+    }
+
     fn texture_components(self, words: Option<u16>) { self.components(words); }
     fn user_proven(self, index: usize) -> bool { index < 32 && self.user.get() & (1 << index) != 0 }
     fn user_mask(self, mask: u32) { self.user.set(mask); }
@@ -972,6 +1147,96 @@ impl Watch for &Capture<'_> {
             native_predicate: false,
         });
     }
+}
+
+pub(super) fn audit_replay<'a>(
+    capture: u64, expected: &'a [rdna::seal::Input], batches: impl IntoIterator<Item = &'a rdna::seal::WitnessBatch>,
+) -> Result<crate::seal_audit::Audit, String> {
+    use crate::seal_audit::{self, AuditMode, Proofs};
+    use rdna::seal::registry::{self, Entry};
+    use std::sync::OnceLock;
+    static ENTRIES: OnceLock<Result<Vec<Entry<'static>>, String>> = OnceLock::new();
+    let rows = seal_audit::catalogues::parse("wifrange", include_str!("../catalogue/wifrange.tsv"))?;
+    let entries = ENTRIES.get_or_init(|| registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv")))
+        .as_ref().map_err(Clone::clone)?;
+    seal_audit::verify(rows, entries, batches, AuditMode::Replay { capture, expected }, &Proofs::default())
+}
+
+pub(in crate::gpu::native_frame) fn replay_row(owner: &'static str, check: &'static str) -> rdna::seal::RowKey<'static> {
+    use std::{collections::BTreeMap, sync::OnceLock};
+    type Key = (&'static str, &'static str);
+    static ROWS: OnceLock<BTreeMap<Key, rdna::seal::RowKey<'static>>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        crate::seal_audit::catalogues::parse("wifrange", include_str!("../catalogue/wifrange.tsv"))
+            .expect("range catalogue")
+            .into_iter().map(|row| ((row.key.owner, row.key.check), row.key)).collect()
+    })[&(owner, check)]
+}
+
+pub(in crate::gpu) fn command_evaluation(
+    batch: &mut rdna::seal::WitnessBatch, input: rdna::seal::Input,
+) -> rdna::seal::Evaluation<'_, rdna::seal::On> {
+    use std::{collections::BTreeMap, sync::OnceLock};
+    use rdna::seal::{CommandRows, Evaluation, RowKey};
+    static COHORTS: OnceLock<BTreeMap<RowKey<'static>, CommandRows>> = OnceLock::new();
+    let cohorts = COHORTS.get_or_init(|| {
+        let entries = rdna::seal::registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv"))
+            .expect("range seal crosswalk");
+        let mut consumers = BTreeMap::<_, Vec<_>>::new();
+        for entry in &entries {
+            consumers.entry(entry.binding.consumption).or_default().push(entry);
+        }
+        let mut cohorts = BTreeMap::<_, CommandRows>::new();
+        for group in consumers.values() {
+            for root in group {
+                let rows = cohorts.entry(root.row).or_default();
+                for entry in group {
+                    if entry.row == root.row || !group.iter().any(|other|
+                        other.row != entry.row && other.binding.branch == entry.binding.branch)
+                    {
+                        rows.insert(entry.binding.branch, entry.row);
+                    }
+                }
+            }
+        }
+        cohorts
+    });
+    match cohorts.get(&input.row) {
+        Some(rows) => Evaluation::begin_command(batch, input, rows),
+        None => Evaluation::begin(batch, || input),
+    }
+}
+
+pub(super) fn registered_event(witness: &rdna::seal::DecisiveWitness, input: &rdna::seal::Input) -> bool {
+    use std::{collections::BTreeSet, sync::OnceLock};
+    type Key = (rdna::seal::RowKey<'static>, &'static str, &'static str);
+    static ROWS: OnceLock<BTreeSet<Key>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        rdna::seal::registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv"))
+            .expect("range seal crosswalk").into_iter()
+            .map(|entry| (entry.row, entry.binding.predicate, entry.binding.branch)).collect()
+    }).contains(&(input.row, witness.predicate(), witness.branch()))
+}
+
+fn replay_predicate_row(predicate: &'static str) -> Option<rdna::seal::RowKey<'static>> {
+    use std::{collections::BTreeMap, sync::OnceLock};
+    use rdna::seal::RowKey;
+    static ROWS: OnceLock<BTreeMap<&'static str, Option<RowKey<'static>>>> = OnceLock::new();
+    let rows = ROWS.get_or_init(|| {
+        let mut rows = BTreeMap::new();
+        for entry in rdna::seal::registry::parse("wifrange", include_str!("../catalogue/wifrange.seal.tsv"))
+            .expect("range seal crosswalk") {
+            rows.entry(entry.binding.predicate)
+                .and_modify(|row| {
+                    if *row != Some(entry.row) {
+                        *row = None;
+                    }
+                })
+                .or_insert(Some(entry.row));
+        }
+        rows
+    });
+    rows.get(predicate).copied().flatten()
 }
 
 impl Capture<'_> {

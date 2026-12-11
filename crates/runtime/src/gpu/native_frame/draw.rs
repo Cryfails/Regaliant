@@ -963,6 +963,11 @@ pub trait Stages {
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
+    fn prepare_range_replay(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, cover: bool, _: &allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Result<StagePair, &'static str> {
+        if cover { self.prepare_depth_cover(regs, mem) } else { self.prepare(regs, mem) }
+    }
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
@@ -2669,14 +2674,14 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
 #[allow(clippy::too_many_arguments)]
 fn texel_index(
     program: &GraphicsProgram, stage: GfxStage, io: &StageIo, res: usize, len: u64, stride: u32, placed: BufRef, limits: &super::fmtbuf::Limits,
-    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool,
+    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, watch: impl RangeWatch,
 ) -> Result<(TexelWord, super::fmtbuf::TexelInfo), &'static str> {
     let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
     // Storage when the code stores through the resource (the translator's rule, `FormatPlan::texel_of`), not by the first row the
     // store names for it (that can be its address row).
     let (class, storage) = io.fmt.texel_of(res).ok_or(refusal::BINDING_MISMATCH)?;
     let mine: Vec<_> = io.fmt.texels.iter().filter(|t| t.res == res).collect();
-    let (bind, view_class, info) = super::fmtbuf::texel_view(limits, supports, v, &mine, class, storage, stride, len, placed.offset)?;
+    let (bind, view_class, info) = super::fmtbuf::texel_view_with_watch(limits, supports, v, &mine, class, storage, stride, len, placed.offset, watch)?;
     let class_word = (class == tr::NumClass::Any).then(|| view_class.code());
     match bind {
         super::fmtbuf::TexelBind::View { format, range } => {
@@ -2689,7 +2694,13 @@ fn texel_index(
             let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
             // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
             // (A range of no whole element has no view: slot 0 of the array, the null descriptor, `fmtbuf::texel_view`.)
-            let index = if range == 0 { 0 } else { table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?.index };
+            let index = if range == 0 { 0 } else {
+                super::issue::allwhy::what_if::wifrange::evaluate_range!(watch,
+                    "bindless.rs::observe_texel_registration", "binding.register.allocation",
+                    "the actual texel buffer, descriptor range, format and table binding",
+                    super::bindless::Table::texel_evaluated, &mut table, placed.buffer, placed.offset - info.back,
+                    range, format, binding)?.index
+            };
             // (A class the code does not say: the translation picks its variable by this word of the bind block.)
             Ok((TexelWord::View { index, class_word }, info))
         }
@@ -2923,7 +2934,7 @@ fn pixel_storage_checks(regs: &Regs, tgt: &Targets, early_tests: bool, order: Op
 #[allow(clippy::too_many_arguments)]
 fn bind_texture(
     cx: &mut Ctx<'_>, g: &mut Group, grown: &mut u64, facts: &DsFacts, pair: &StagePair, v_items: &[Item], p_items: &[Item],
-    t: [u32; 8], array: bool, table_uses: ImageUses,
+    t: [u32; 8], array: bool, table_uses: ImageUses, watch: impl RangeWatch,
 ) -> Result<(), &'static str> {
     if g.textures.iter().any(|(k, _)| *k == (t, array)) {
         return Ok(());
@@ -2942,7 +2953,7 @@ fn bind_texture(
         }
     }
     let uses = with_degamma_scope(uses, pair, v_items, p_items, t, array);
-    let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+    let s = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, false, uses, watch)?;
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
     if cx.images.grown() != *grown {
@@ -5013,11 +5024,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let stages = if cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
-            self.stages.prepare_depth_cover(regs, &mem)
-        } else {
-            self.stages.prepare(regs, &mem)
-        };
+        let cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        let stages = watch.with_native_capture(|capture| match capture {
+            Some(capture) => self.stages.prepare_range_replay(regs, &mem, cover, capture),
+            None if cover => self.stages.prepare_depth_cover(regs, &mem),
+            None => self.stages.prepare(regs, &mem),
+        });
         if OBSERVE && let Some(visit) = &mut shadow {
             let (edge, reason) = match &stages { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
             visit.branch(survey::STAGE_PREPARE, 0, edge, None, reason, DecisionForm::Exact);
@@ -5952,7 +5964,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     Item::Sgpr { binding, uniform } => sgpr_item = Some((binding, uniform)),
                     Item::Address { res } => {
                         // The range starts at the address itself (no bias): `{bias 0, stride, bytes, limit}` and `{address, bytes, marks}`.
-                        let (r, stride, limit) = io.buffer(res)?;
+                        watch.resource(res);
+                        let (r, stride, limit) = io.buffer_with(res, watch)?;
                         // (An MTBUF load with a standard unpack reads the range by address: the V#'s layout and swizzle are checked.)
                         if io.fmt.has_form(res, Form::Unpacked) {
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
@@ -5985,11 +5998,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // here as a raw texel buffer's are. A texel buffer is a view in the bindless table whose index the bind block holds.
                         let raw_attr = if si == 0 { vplan.raw.iter().find(|a| a.res == res).copied() } else { None };
                         if io.fmt.has_form(res, Form::Texel) {
-                            let (r, stride, limit) = io.buffer(res)?;
+                            watch.resource(res);
+                            let (r, stride, limit) = io.buffer_with(res, watch)?;
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                             let limits = self.dev.fmt_limits();
                             // (A resource whose attributes are raw has one bind word for both forms: its texel accesses are raw too.)
-                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| raw_attr.is_none() && self.dev.buffer_format_supports(f, features))?;
+                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits,
+                                &|f, features| raw_attr.is_none() && self.dev.buffer_format_supports(f, features), watch)?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
                             if let TexelWord::Raw { view_refusal, layout, .. } = word {
                                 if !io.addressing.on {
@@ -6864,10 +6879,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut grown = cx.images.grown();
         let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
-        for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+        for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
+            watch.stage(stage);
             for item in items {
                 if let Item::StorageImage { res, .. } = *item {
+                    watch.resource(res);
                     let t = io.storage_texture(res)?;
                     // The form the binding reads the T# in (`ImageUses::array_form`, `plain_form`): a written 2D T# its stage reads as a
                     // 2D array is the one-layer 2D-array storage view, as a sampled one is. A T# two bindings read in both forms has a
@@ -6877,7 +6894,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         continue;
                     }
                     let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, ..ImageUses::default() };
-                    let s = cx.images.texture_used(&mut cx.io, &t, true, forms)?;
+                    let s = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, true, forms, watch)?;
                     if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                         return Err(refusal::STORAGE_IMAGE_ALIASED);
                     }
@@ -6921,8 +6938,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         g.buffers.push(((r.base, r.len), placed));
                     }
                     Item::Image { res, .. } => {
+                        watch.resource(res);
                         let t = io.texture(res)?;
-                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, io.image_uses_of(res).array_form, ImageUses::default())?;
+                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, io.image_uses_of(res).array_form, ImageUses::default(), watch)?;
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
@@ -6940,12 +6958,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     }
                     Item::ImageTable { res, .. } => {
                         // An entry that cannot be bound is the null slot with its reason (`table_failed`), not a refusal of the draw.
-                        for t in io.table(res)?.iter().flatten().map(|t| t.raw) {
+                        watch.resource(res);
+                        for (entry, t) in io.table(res)?.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t.raw))) {
+                            watch.row(entry as u64);
                             let array = io.image_uses_of(res).array_form;
                             if g.textures.iter().any(|(k, _)| *k == (t, array)) || g.table_failed.iter().any(|(k, _)| *k == t) {
                                 continue;
                             }
-                            let resolved = cx.images.texture_used(&mut cx.io, &t, false, with_degamma_scope(io.image_uses_of(res), pair, v_items, p_items, t, array)).and_then(|s| {
+                            let uses = with_degamma_scope(io.image_uses_of(res), pair, v_items, p_items, t, array);
+                            let resolved = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, false, uses, watch).and_then(|s| {
                                 if g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image) {
                                     return Err(refusal::TEXTURE_IS_TARGET);
                                 }
@@ -7340,8 +7361,10 @@ fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
     watch: impl RangeWatch,
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
-    place_buffer_evaluated(io, res, size, placed, align, max, stride, limit, data, watch,
-        &mut rdna::seal::Evaluation::off())
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "ranges.rs::storage_window", "range.storage.positive",
+        "placed buffer, descriptor length, and the device's storage offset and range limits",
+        place_buffer_evaluated, io, res, size, placed, align, max, stride, limit, data, watch)
 }
 
 #[inline(always)]
@@ -7703,13 +7726,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
 
     fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, scope: &mut allwhy::what_if::Scope) -> Verdict {
         what_if_packet(*at, c, scope);
-        let range_replay = scope.range_replay_capture();
+        let mut range_scope = scope.range_call_scope();
         let mut visit = DrawVisit { at: *at, scope };
         self.what_if_prefix(c, cx, &mut visit);
-        let mut range_scope = allwhy::what_if::Scope::default();
-        let capture = allwhy::what_if::wifrange::Capture::native_draw(
-            *at, &mut range_scope, cx.io.rec.write_epoch(), range_replay,
-        );
+        let capture = allwhy::what_if::wifrange::Capture::native(*at, &mut range_scope, cx.io.rec.write_epoch());
         capture.set_context("draw_reaches_resource_binding");
         let verdict = self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit), &capture);
         scope.append_range_checks(*at, range_scope);

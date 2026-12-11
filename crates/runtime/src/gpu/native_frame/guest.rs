@@ -23,7 +23,9 @@ pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result
 }
 
 pub(super) fn scalar_vsharp_range_deciding<W: Watch>(v: &Vsharp, watch: W, on_linearity: impl FnOnce(bool)) -> Result<GuestRange, Why> {
-    scalar_vsharp_range_evaluated(v, watch, on_linearity, &mut Evaluation::off())
+    super::issue::allwhy::what_if::wifrange::evaluate_range!(
+        watch, "guest.rs::scalar_vsharp_range", "descriptor.vsharp.scalar_linear",
+        "resolved scalar buffer layout controls", scalar_vsharp_range_evaluated, v, watch, on_linearity)
 }
 
 #[inline(always)]
@@ -57,7 +59,7 @@ pub(super) fn scalar_vsharp_range_with_linearity<W: Watch>(
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
     }
-    super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
+    super::fmtbuf::v_sharp_fields_watched(v, watch).map_err(|name| Why::at(name, v.base))?;
     if !linearity(v) {
         on_linearity(false);
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
@@ -650,7 +652,14 @@ fn check_pair_form<'a, P: EvaluationPolicy>(
 }
 impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     fn pointer(&self, value: u64) -> Result<u64, Why> {
-        let result = if OBSERVE {
+        let result = if self.watch.seals_ranges() {
+            super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                self.watch, "guest.rs::GuestReader::ptr_addr", "guest.pointer.address_form",
+                "ordered raw pointer word pair", pointer_form_evaluated, value).map(|(addr, canonical)| {
+                    if !OBSERVE && canonical { add_pointer_canonical_high(1); }
+                    addr
+                })
+        } else if OBSERVE {
             pointer_form(value).map(|(address, _)| address)
         } else {
             pointer_address(value)
@@ -724,7 +733,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         }
         if blocked {
             match self.lax {
-                Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
+                Some(l) => {
+                    self.watch.substituted_operand();
+                    l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ));
+                },
                 None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
             }
         }
@@ -835,7 +847,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }
             if !seal_range!(self.watch, "guest.word.contents_proved", 0, version, check_contents_proved) {
                 match self.lax {
-                    Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),
+                    Some(l) => {
+                        self.watch.substituted_operand();
+                        l.borrow_mut().push((addr, super::draw::save_kind_name(kind)));
+                    },
                     None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, addr)),
                 }
             }
@@ -857,8 +872,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     // The actual run-all path keeps its stand-in. The
                     // shadow report needs an observed word: an arena gap
                     // supplies no bytes for this predicate to evaluate.
-                    Err(hole::ARENA_GAP) if self.lax.is_some() && !W::ENABLED => {
+                    Err(hole::ARENA_GAP) if self.lax.is_some() && !self.watch.surveys_operands() => {
                         if let Some(l) = self.lax {
+                            self.watch.substituted_operand();
                             l.borrow_mut().push((addr, hole::ARENA_GAP));
                         }
                         b = [0u8; 4];
@@ -961,7 +977,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 seal_range!(self.watch, "guest.pointer.raw_high_word", 1, || self.word(at + 4), check_pointer_high)
             }
         };
-        if W::ENABLED {
+        if self.watch.surveys_operands() {
             let high = read_high();
             self.word_result(R::PointerLo, 0, &low);
             self.word_result(R::PointerHi, 1, &high);
@@ -1075,7 +1091,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     *word = value;
                     if W::ENABLED { known[i] = Some(value); }
                 }
-                Err(why) if !W::ENABLED => return Err(why),
+                Err(why) if !self.watch.surveys_operands() => return Err(why),
                 Err(why) => { first.get_or_insert(why); }
             }
         }
@@ -1098,7 +1114,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     }
 
     fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
-        self.pointer_slot_evaluated(range, off, &mut Evaluation::off())
+        super::issue::allwhy::what_if::wifrange::evaluate_range!(
+            self.watch, "guest.rs::GuestReader::pointer_slot", "guest.pointer.slot_aligned",
+            "resolved scalar buffer and pointer offset", Self::pointer_slot_evaluated, self, range, off)
     }
 
     #[inline(always)]
@@ -1137,7 +1155,11 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     pub(super) fn pointer_in_binding_evaluated<P: EvaluationPolicy>(
         &self, range: GuestRange, off: u32, evaluation: &mut Evaluation<'_, P>,
     ) -> Result<Addr, Why> {
-        let at = self.pointer_slot_evaluated(range, off, evaluation)?;
+        let at = if P::SEALED_EVALUATION {
+            self.pointer_slot_evaluated(range, off, evaluation)
+        } else {
+            self.pointer_slot(range, off)
+        }?;
         let device = seal_range!(self.watch, "guest.pointer.device_slot", 0, || self.gpu_written(at, 8), check_slot_device);
         if W::ENABLED {
             self.watch.under_predicate("guest.rs::GuestReader::pointer_in_binding", || {
@@ -1155,7 +1177,8 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             if W::ENABLED {
                 return self.pointer(raw).map(Addr::Known);
             }
-            Ok(Addr::Known(pointer_address(raw)?))
+            let value = if self.watch.seals_ranges() { self.pointer(raw) } else { pointer_address(raw) };
+            Ok(Addr::Known(value?))
         }
     }
 
@@ -1187,7 +1210,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             }
             [lo, hi] => {
                 let l = self.chain_prov(lo, user, code_base);
-                let (l, h) = if W::ENABLED {
+                let (l, h) = if self.watch.surveys_operands() {
                     let h = self.chain_prov(hi, user, code_base);
                     (l?, h?)
                 } else {

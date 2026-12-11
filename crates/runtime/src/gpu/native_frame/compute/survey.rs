@@ -957,7 +957,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut unknown_writers_done = false;
         for (i, res) in plan.resources.iter().enumerate() {
             watch.resource(i);
-            let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
+            let slot = slots.and_then(|slots| super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                watch, "compute/survey.rs::survey_resources", "binding.resource.slot",
+                "the proven store binding list and resource index", super::resource_slot_evaluated, slots, i));
             if watch.enabled() {
                 watch.under_predicate("compute/survey.rs::survey_resources", || {
                     if slots.is_some() {
@@ -989,7 +991,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             };
             for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 let word = watch.under_predicate("compute/survey.rs::survey_resources", || {
-                    guest.word_with_evidence(R::ResourceWord, k as u8, || guest.prov(p, &user, code_base))
+                    guest.word_with_evidence(R::ResourceWord, k as u8, || {
+                        super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                            watch, "compute/survey.rs::survey_resources", "binding.resource.word",
+                            "the table's actual word provenance and register words", super::resource_word_evaluated,
+                            || guest.prov(p, &user, code_base))
+                    })
                 });
                 match word {
                     Ok(v) => {
@@ -1041,7 +1048,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let v = Vsharp::decode(&w);
                         let mut binding_proved = false;
                         if let Some(slot) = slot {
-                            let spec_matches = buffer_spec(res.formatted, &v) == slot.spec;
+                            let spec_matches = super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
+                                watch, "compute/survey.rs::survey_resources", "binding.resource.spec",
+                                "the decoded buffer and selected stored resource spec", super::buffer_spec_evaluated,
+                                res.formatted, &v, slot.spec);
                             binding_proved = watch.enabled() && spec_matches && slot.unsupported.is_none();
                             if watch.enabled() {
                                 watch.under_predicate("compute/survey.rs::survey_resources", || {

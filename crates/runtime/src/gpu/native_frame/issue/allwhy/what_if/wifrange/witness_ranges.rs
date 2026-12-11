@@ -317,11 +317,8 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         assert_eq!(actual.is_some(), valid && linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));
-                        let scalar_check = checks.iter().position(|check| check.rule == Rule::Range(R::BufferScalar));
-                        assert_eq!(branch.is_some(), valid);
-                        assert_eq!(scalar_check.is_some(), valid);
+                        assert_eq!(branch.is_some(), valid, "V# fields gate the scalar decoder");
                         if let Some(branch) = branch {
-                            assert!(scalar_check.unwrap() < branch, "the scalar decoder must own the guard");
                             assert_eq!(checks[branch].predicate, Some(PredicateVisit::Branch {
                                 id: TARGET_LINEAR, edge: PredicateEdge::of(linear),
                             }));

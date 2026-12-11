@@ -1547,13 +1547,14 @@ fn wifrange_fixrangeb_observed_draw_extent() {
 
     let at = At { queue: 1, submit: 0, packet: 0, seq: 7 };
     let mut scope = Scope::default();
-    let mut draw = Scope::default();
-    let replay_id = scope.range_replay_capture();
+    let replay_id = 1;
+    scope.seal_capture = Some((replay_id, 2));
+    let mut draw = scope.range_call_scope();
     let bounded = Vsharp::decode(&[BASE as u32, 0, 32, 0]);
     let unbounded = Vsharp::decode(&[BASE as u32, 0, 32, 2 << 28]);
     for (exact, from_draw) in [(false, true), (true, false), (true, true)] {
         let capture = if from_draw {
-            Capture::native_draw(at, &mut draw, 8, replay_id)
+            Capture::native(at, &mut draw, 8)
         } else {
             Capture::new(at, &mut draw, 8)
         };
@@ -1568,13 +1569,14 @@ fn wifrange_fixrangeb_observed_draw_extent() {
         });
     }
     scope.append_range_checks(at, draw);
-    let events: Vec<_> = scope.range_replay_batches[0].events().collect();
+    let events: Vec<_> = scope.range_call_batches.iter().flat_map(|batch| batch.events())
+        .filter(|(witness, _, _)| witness.predicate() == "descriptor.vsharp.oob_extent").collect();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].0.branch(), "descriptor.vsharp.oob_extent.bounded");
     assert_eq!(events[1].0.branch(), "descriptor.vsharp.oob_extent.unbounded");
     for (_, _, input) in events {
         assert_eq!(input.run, Run::Replay { capture: replay_id });
         assert_eq!(input.occurrence.command, at.cmd());
-        assert!(matches!(input.provenance, Provenance::Exact { .. }));
+        assert!(matches!(input.provenance, Provenance::CommandOperand { resource: Some(3), operand: Some(0), .. }));
     }
 }

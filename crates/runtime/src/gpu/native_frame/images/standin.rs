@@ -119,7 +119,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// past the resource's chain) is, with the stand-ins on, taken at face value: the decode's own fields. Every other refusal
     /// (a type, format or mip range the decode cannot lay out) stands.
     pub(in crate::gpu::native_frame::images) fn spec_face(&mut self, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<TextureSpec, &'static str> {
-        let strict = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, write);
+        let lax = self.texture_decode.lax_unread;
+        let stand_in = self.stand.on;
+        let strict = if D::WHAT_IF && !lax && let Some(replay) = self.contents.ledger.diagnostics.range_replay()
+            && let Some(input) = replay.texture.take()
+        {
+            let keep = std::cell::Cell::new(true);
+            replay.batch.while_proved(|batch| {
+                let mut evaluation = crate::gpu::native_frame::issue::allwhy::what_if::wifrange::command_evaluation(batch, input);
+                let result = tsharp::texture_spec_evaluated(tsharp, false, false, write, uses,
+                    vkformat::resolve, &mut evaluation);
+                keep.set(!(stand_in && matches!(result, Err(name::TEXTURE_WORDS | name::TEXTURE_MIPS))));
+                result
+            }, || keep.get())
+        } else {
+            texture_spec_view(tsharp, lax, uses, write)
+        };
         let Err(n) = strict else { return strict };
         if !self.stand.on || !(n == name::TEXTURE_WORDS || n == name::TEXTURE_MIPS) {
             return Err(n);

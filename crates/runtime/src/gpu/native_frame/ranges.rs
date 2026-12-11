@@ -1,5 +1,6 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
+use super::issue::allwhy::what_if::wifrange::evaluate_range;
 use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch, seal_range}};
 use super::issue::seam::Arena;
 use super::compute::GuestRange;
@@ -33,11 +34,25 @@ impl NativeRangeVisit {
 pub(super) struct StorageWindowVisits<W> {
     watch: W,
     visits: RefCell<[Option<NativeRangeVisit>; 5]>,
+    pending: RefCell<Option<rdna::seal::PendingDecision>>,
 }
 
 impl<W: Watch> StorageWindowVisits<W> {
     pub(super) fn new(watch: W) -> Self {
-        Self { watch, visits: RefCell::new([const { None }; 5]) }
+        Self { watch, visits: RefCell::new([const { None }; 5]), pending: RefCell::default() }
+    }
+
+    pub(super) fn adopt<T>(self, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        let pending = self.pending.borrow_mut().take();
+        let watch = self.watch;
+        self.binding_decision();
+        let Some(pending) = pending else { return result };
+        watch.seal_range_call("ranges.rs::storage_window", "range.storage.positive",
+            "the computed window adopted by the storage descriptor", |context| {
+                let Some((batch, _)) = context else { return result };
+                let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::resume(batch, pending);
+                adopt_storage_window(&mut evaluation, result)
+            })
     }
 
     pub(super) fn binding_decision(self) {
@@ -56,6 +71,18 @@ impl<W: Watch> Watch for &StorageWindowVisits<W> {
 
     fn record(self, _: R, _: u8, _: RangeOutcome, _: Option<u64>, _: Option<&'static str>) {
         unreachable!("storage windows emit only native predicate visits");
+    }
+
+    fn defer_window<T>(self, run: impl FnOnce(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T) -> T {
+        use super::issue::allwhy::what_if::wifrange::command_evaluation;
+        self.watch.seal_range_call("ranges.rs::storage_window", "range.storage.positive",
+            "placed buffer offset, length and exact offered storage limits", |context| {
+                let Some((batch, input)) = context else { return run(None) };
+                let mut evaluation = command_evaluation(batch, input);
+                let result = run(Some(&mut evaluation));
+                self.pending.replace(Some(evaluation.defer()));
+                result
+            })
     }
 
     fn range_predicate(self, visit: NativeRangeVisit) {
@@ -165,7 +192,7 @@ pub(super) fn check_guest_address<P: EvaluationPolicy>(base: u64, evaluation: &m
 }
 
 fn guest_address(base: u64, watch: impl Watch) -> bool {
-    exact(watch, R::GuestAddress, GUEST_ADDRESS, check_guest_address(base, &mut Evaluation::off()), Some(base))
+    exact(watch, R::GuestAddress, GUEST_ADDRESS, seal_range!(watch, "range.address", 0, base, check_guest_address), Some(base))
 }
 
 fn guest_length_fits(base: u64, len: u64) -> bool { len <= GUEST_END - base }
@@ -186,7 +213,8 @@ pub(super) fn check_guest_length<P: EvaluationPolicy>(base: u64, len: u64, evalu
 }
 
 fn guest_length(base: u64, len: u64, watch: impl Watch) -> bool {
-    exact(watch, R::GuestLength, GUEST_LENGTH, check_guest_length(base, len, &mut Evaluation::off()), Some(len))
+    exact(watch, R::GuestLength, GUEST_LENGTH, evaluate_range!(watch, "ranges.rs::guest_range", "range.length",
+            "validated guest base and requested binding span", check_guest_length, base, len), Some(len))
 }
 
 pub(super) fn observe_guest_range(base: Option<u64>, len: Option<u64>, watch: impl Watch) {
@@ -250,7 +278,8 @@ fn scalar_span_fits(range: GuestRange) -> bool {
 }
 
 pub(super) fn checked_scalar_span(v: &Vsharp, watch: impl Watch) -> Option<GuestRange> {
-    checked_scalar_span_evaluated(v, watch, &mut Evaluation::off())
+    evaluate_range!(watch, "ranges.rs::scalar_span", "range.scalar_span",
+        "resolved scalar buffer descriptor", checked_scalar_span_evaluated, v, watch)
 }
 
 #[inline(always)]
@@ -595,7 +624,8 @@ pub(super) fn linear_bytes(v: &Vsharp, access: Option<(u32, u32)>) -> Option<u64
 }
 
 pub(super) fn linear_bytes_with(v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch) -> Option<u64> {
-    linear_bytes_evaluated(v, access, watch, &mut Evaluation::off())
+    evaluate_range!(watch, "ranges.rs::linear_bytes", "range.linear_reach",
+        "resolved linear descriptor and proved shader reach", linear_bytes_evaluated, v, access, watch)
 }
 
 #[inline(always)]
@@ -647,7 +677,8 @@ pub(super) fn vector_access(res: &Resource) -> Option<(u32, u32)> {
 }
 
 pub(super) fn vector_access_with(res: &Resource, watch: impl Watch) -> Option<(u32, u32)> {
-    vector_access_evaluated(res, watch, &mut Evaluation::off())
+    evaluate_range!(watch, "ranges.rs::vector_access", "range.vector_reach",
+        "selected shader resource's analysed access", vector_access_evaluated, res, watch)
 }
 
 #[inline(always)]
@@ -691,7 +722,8 @@ impl RecordedBuffer {
     }
 
     fn remaining_with(self, base: u64, watch: impl Watch) -> Option<u64> {
-        self.remaining_evaluated(base, watch, &mut Evaluation::off())
+        evaluate_range!(watch, "ranges.rs::RecordedBuffer::remaining", "range.target.remaining",
+            "selected declaration and requested base", Self::remaining_evaluated, self, base, watch)
     }
 
     #[inline(always)]
@@ -743,7 +775,8 @@ impl<'a> RecordedBindings<'a> {
     pub(super) fn pointer<const OBSERVE: bool>(
         &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, prov: &'a [Prov], user: &[u32], code_base: u64,
     ) -> Result<(Addr, u32), Why> {
-        self.pointer_evaluated(guest, prov, user, code_base, &mut Evaluation::off())
+        evaluate_range!(guest.watch, "ranges.rs::RecordedBindings::pointer", "range.pointer.source_pair",
+            "selected pointer provenance and ordered guest memory", Self::pointer_evaluated, self, guest, prov, user, code_base)
     }
 
     #[inline(always)]
@@ -900,7 +933,9 @@ impl<'a> RecordedBindings<'a> {
     pub(super) fn global_range<const OBSERVE: bool>(
         &self, guest: &GuestReader<'_, OBSERVE, impl Watch>, res: &'a Resource, user: &[u32], code_base: u64, table_bytes: Option<Option<u64>>,
     ) -> Result<(u64, Option<u64>), Why> {
-        self.global_range_evaluated(guest, res, user, code_base, table_bytes, &mut Evaluation::off())
+        evaluate_range!(guest.watch, "ranges.rs::RecordedBindings::global_range", "range.global.pointer",
+            "ordered guest pointer resolution and command-local extent", Self::global_range_evaluated,
+            self, guest, res, user, code_base, table_bytes)
     }
 
     #[inline(always)]
@@ -1214,7 +1249,8 @@ impl TableBackings {
     }
 
     pub(super) fn include_with(&mut self, backing: usize, bias: u32, entries: u64, watch: impl Watch) {
-        self.include_evaluated(backing, bias, entries, watch, &mut Evaluation::off());
+        evaluate_range!(watch, "ranges.rs::TableBackings::include", "range.backing.empty",
+            "accepted table source and selected command-local backing", Self::include_evaluated, self, backing, bias, entries, watch);
     }
 
     #[inline(always)]
@@ -1243,7 +1279,8 @@ impl TableBackings {
     }
 
     pub(super) fn declare_with(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer, watch: impl Watch) {
-        self.declare_evaluated(backing, base, table_bias, view, watch, &mut Evaluation::off());
+        evaluate_range!(watch, "ranges.rs::TableBackings::declare", "range.backing.origin",
+            "actual table source and its backing declaration", Self::declare_evaluated, self, backing, base, table_bias, view, watch);
     }
 
     #[inline(always)]
@@ -1281,7 +1318,8 @@ impl TableBackings {
     }
 
     pub(super) fn bytes_with(&self, resource: usize, watch: impl Watch) -> Result<Option<Option<u64>>, &'static str> {
-        self.bytes_evaluated(resource, watch, &mut Evaluation::off())
+        evaluate_range!(watch, "ranges.rs::TableBackings::bytes", "range.backing.present",
+            "command-local table declarations and the selected backing", Self::bytes_evaluated, self, resource, watch)
     }
 
     #[inline(always)]
@@ -1453,7 +1491,8 @@ pub(super) fn require_bytes(size: Option<u64>, kind: ResKind) -> Result<u64, &'s
 }
 
 pub(super) fn require_bytes_with(size: Option<u64>, kind: ResKind, watch: impl Watch) -> Result<u64, &'static str> {
-    let result = checked_bytes(size, kind, &mut Evaluation::off());
+    let result = evaluate_range!(watch, "ranges.rs::require_bytes", "range.require_bytes",
+        "resolved extent and requested binding class", checked_bytes, size, kind);
     exact(watch, R::RequiredBytes, "finite_byte_span_required", result.is_ok(), size);
     result
 }
@@ -1645,7 +1684,10 @@ pub(super) fn storage_window(offset: u64, len: u64, align: u64, max: u64) -> Res
 }
 
 pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) -> Result<(u64, u64, u32), &'static str> {
-    storage_window_decision(offset, len, align, max, watch, &mut Evaluation::off())
+    watch.defer_window(|pending| match pending {
+        Some(evaluation) => storage_window_decision(offset, len, align, max, watch, evaluation),
+        None => storage_window_decision(offset, len, align, max, watch, &mut Evaluation::off()),
+    })
 }
 
 #[inline(always)]

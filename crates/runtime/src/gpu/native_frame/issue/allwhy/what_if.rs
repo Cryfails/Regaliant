@@ -12,7 +12,10 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod witness_audit;
 mod transfer;
+#[cfg(not(test))]
 pub(in crate::gpu::native_frame) mod table_readback;
+#[cfg(test)]
+pub(crate) mod table_readback;
 pub(crate) mod wiftrans_rdna;
 pub(crate) mod shader_probe;
 pub(crate) mod wifcomp;
@@ -422,8 +425,9 @@ pub(crate) struct Scope {
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
-    range_replay_capture: Option<u64>,
-    range_replay_batches: Vec<rdna::seal::WitnessBatch>,
+    seal_capture: Option<(u64, u64)>,
+    range_call_batches: Vec<rdna::seal::WitnessBatch>,
+    range_expected: Vec<rdna::seal::Input>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -459,6 +463,30 @@ struct Snapshot {
 }
 
 impl Scope {
+    pub(super) fn begin_range_seal(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // One immutable engine offer serves this process. Its allocation
+        // identity is local to this run and never selects engine behavior.
+        static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+        self.seal_capture = crate::gpu::offer::current().map(|offer| (
+            NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed),
+            std::ptr::from_ref(offer) as usize as u64,
+        ));
+    }
+
+    pub(crate) fn range_replay_identity(&self) -> Option<(u64, u64)> {
+        self.seal_capture
+    }
+
+    pub(crate) fn append_range_batch(&mut self, batch: rdna::seal::WitnessBatch) {
+        if batch.events().next().is_some() {
+            self.range_call_batches.push(batch);
+        }
+    }
+
+    pub(crate) fn range_call_scope(&self) -> Self {
+        Self { seal_capture: self.seal_capture, ..Self::default() }
+    }
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn native_outcomes(
         &self, rule: Rule, part: u8,
@@ -615,20 +643,13 @@ impl Scope {
         }
     }
 
-    pub(in crate::gpu::native_frame) fn range_replay_capture(&mut self) -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        *self.range_replay_capture.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-
     pub(crate) fn append_range_checks(&mut self, at: At, mut source: Scope) {
-        if source.sealed.events().next().is_some() {
-            self.range_replay_batches.push(std::mem::take(&mut source.sealed));
-        }
-
         if let Some(mut checks) = source.checks.remove(&at) {
             self.checks.entry(at).or_default().append(&mut checks);
         }
+        self.append_range_batch(source.sealed);
+        self.range_call_batches.append(&mut source.range_call_batches);
+        self.range_expected.append(&mut source.range_expected);
     }
 
     pub(crate) fn fence(&mut self) {
@@ -945,15 +966,23 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
-        // Actual exact replay decisions are distinct from fixture partitions.
-        let mut range_branches = BTreeMap::new();
-        for batch in &self.range_replay_batches {
-            for (witness, _, input) in batch.events() {
-                *range_branches.entry((input.row.check, witness.branch(), witness.outcome())).or_insert(0usize) += 1;
+        let mut consumed = BTreeMap::new();
+        for (witness, _, input) in std::iter::once(&self.sealed).chain(&self.range_call_batches).flat_map(|batch| batch.events()) {
+            if wifrange::registered_event(witness, input) {
+                *consumed.entry((input.row.owner, input.row.check, witness.branch(), witness.outcome())).or_insert(0usize) += 1;
             }
         }
-        for ((row, branch, outcome), count) in range_branches {
-            let _ = writeln!(text, "range_seal_observed check={row} branch={branch} outcome={outcome:?} count={count}");
+        for ((owner, check, branch, outcome), occurrences) in consumed {
+            let _ = writeln!(text, "seal owner={owner} check={check} branch={branch} outcome={outcome:?} occurrences={occurrences}");
+        }
+        if let Some((capture, _)) = self.range_replay_identity() {
+            text.push_str("# Range seal replay audit\n");
+            match wifrange::audit_replay(capture, &self.range_expected,
+                std::iter::once(&self.sealed).chain(&self.range_call_batches))
+            {
+                Ok(audit) => text.push_str(&audit.report()),
+                Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }
+            }
         }
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();

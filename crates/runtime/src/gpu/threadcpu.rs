@@ -52,6 +52,7 @@ pub fn known_thread_cycles() -> Vec<(u32, u64)> {
         .collect();
     tids.extend(super::cpu_threads().into_iter().map(|(_, t)| t));
     tids.extend(super::compute_threads().into_iter().map(|(_, t)| t));
+    tids.extend(crate::thread::native_thread_ids());
     tids.sort_unstable();
     tids.dedup();
     tids.into_iter().filter_map(|t| thread_cycles(t).map(|c| (t, c))).collect()

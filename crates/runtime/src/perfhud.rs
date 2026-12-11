@@ -279,7 +279,8 @@ impl Sampler {
             gpu.push(v(format!("{mhz} MHz")));
         }
         out.push(gpu);
-        let local = crate::gpu::vk::try_ctx().and_then(|c| c.local_heap_use());
+        // (The native renderer's device where it runs, else the translated renderer's.)
+        let local = crate::native_rt::local_heap_use().or_else(|| crate::gpu::vk::try_ctx().and_then(|c| c.local_heap_use()));
         let ours = local.map(|x| x.0).or(host.map(|h| h.vram_ours as u64));
         let all = nv.and_then(|n| n.2).or_else(|| Some(((host?.vram_ours + host?.vram_other) as u64, local?.1)));
         let mut vram = vec![l("VRAM "), v(ours.map_or("-".into(), gb))];

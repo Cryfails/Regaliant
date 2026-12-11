@@ -203,6 +203,19 @@ impl Budget {
         self.heap(false)
     }
 
+    /// This process's usage of the largest device-local heap and the heap's size, bytes.
+    pub fn device_and_size(&self) -> Option<(u64, u64)> {
+        if !self.on {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let props = p2.memory_properties;
+        let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
+        Some((budget.heap_usage[i], props.memory_heaps[i].size))
+    }
+
     fn heap(&self, local: bool) -> Option<(u64, u64)> {
         if !self.on {
             return None;

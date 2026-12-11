@@ -227,6 +227,12 @@ pub fn pin_native() {
 /// The native threads `pin_native` placed: a handle of each and its name (`walk_core`).
 static NATIVE_PINNED: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
+/// The host thread ids of the native threads `pin_native` placed (the performance overlay's
+/// busiest thread, `gpu::threadcpu::known_thread_cycles`).
+pub fn native_thread_ids() -> Vec<u32> {
+    NATIVE_PINNED.lock().iter().map(|&(h, _)| unsafe { windows_sys::Win32::System::Threading::GetThreadId(h as _) }).filter(|&t| t != 0).collect()
+}
+
 /// The native threads `pin_native` placed whose names the guest profiler does not list itself
 /// (`guestprof`, `DS_PROFILE_EXEC=1`): their host thread ids and names, the recording worker's
 /// and the submission thread's among them.

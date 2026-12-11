@@ -22919,6 +22919,10 @@ fn run(rx: Receiver<Msg>) {
     }
     // (With DLSS's additions where the upscalers' folder has its files: `upscale::make_device`.)
     let ex = match super::upscale::make_device().and_then(|mut g| {
+        // (The performance overlay's card, `perfhud`: NVML's device matched by it, and its video
+        // memory from this device's budget.)
+        crate::perfhud::set_device(unsafe { g.instance.get_physical_device_properties(g.pdev) }.vendor_id, g.device_uuid);
+        let _ = super::BUDGET.set(g.budget());
         crate::info!("native exec: the Vulkan devices: {}; the executor's: {}; the wave as one subgroup (NATIVE-DESIGN.md 10): {}", g.devices, g.name, if ::native::gpu::WAVE_SG.load(Ordering::Relaxed) { "on" } else { "off" });
         // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
         // first checked frame made ~125 of them in 136 s after a driver update.)

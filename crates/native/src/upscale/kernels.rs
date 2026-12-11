@@ -345,6 +345,143 @@ fn build_motion() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// The sharpening kernel's SPIR-V (the PC setting Sharpening, the native presenter's pass over
+/// the window's picture): each pixel of binding 0 moved away from the mean of its eight
+/// neighbours by the amount, kept within the range of its 3x3 block (no halos), into binding 1
+/// with an alpha of 1; at the edges the edge's pixels stand for those beyond. Push constants (the
+/// mask kernel's count): the size, then the amount (a float), then unused.
+pub fn sharpen_spirv() -> Vec<u32> {
+    build_sharpen().expect("the presenter's sharpening kernel")
+}
+
+fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::GlslStd450Op as GLOp;
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageReadWithoutFormat);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v3f = b.type_vector(f32t, 3);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let members: Vec<Word> = (0..MASK_PC_DWORDS).map(|_| u32t).collect();
+    let pc = b.type_struct(members);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..MASK_PC_DWORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let mut imgs = Vec::new();
+    for binding in 0..2u32 {
+        let v = global(&mut b, p_img, StorageClass::UniformConstant);
+        b.decorate(v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(v, Decoration::Binding, [lit(binding)]);
+        imgs.push(v);
+    }
+    let c: Vec<Word> = (0..3).map(|v| b.constant_bit32(u32t, v)).collect();
+    let zero_u = b.constant_bit32(u32t, 0);
+    let one_u = b.constant_bit32(u32t, 1);
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let eighth = b.constant_bit32(f32t, 0.125f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::new();
+    for &ci in &c {
+        let p = b.access_chain(p_pcu, None, pcv, [ci])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let g = b.load(v3u, None, gid, None, [])?;
+    let x = b.composite_extract(u32t, None, g, [0])?;
+    let y = b.composite_extract(u32t, None, g, [1])?;
+    let in_x = b.u_less_than(bool_, None, x, pcw[0])?;
+    let in_y = b.u_less_than(bool_, None, y, pcw[1])?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    // (The neighbours' coordinates, an edge's own beyond it.)
+    let mut sides = Vec::new();
+    for (v, n) in [(x, pcw[0]), (y, pcw[1])] {
+        let at0 = b.i_equal(bool_, None, v, zero_u)?;
+        let less = b.i_sub(u32t, None, v, one_u)?;
+        let lo = b.select(u32t, None, at0, v, less)?;
+        let more = b.i_add(u32t, None, v, one_u)?;
+        let fits = b.u_less_than(bool_, None, more, n)?;
+        let hi = b.select(u32t, None, fits, more, v)?;
+        let mut three = Vec::new();
+        for w in [lo, v, hi] {
+            three.push(b.bitcast(i32t, None, w)?);
+        }
+        sides.push(three);
+    }
+    let src = b.load(img, None, imgs[0], None, [])?;
+    let (mut centre, mut sum, mut lo, mut hi) = (None, None, None, None);
+    let mut centre_at = None;
+    for dy in 0..3 {
+        for dx in 0..3 {
+            let at = b.composite_construct(v2i, None, [sides[0][dx], sides[1][dy]])?;
+            let px = b.image_read(v4f, None, src, at, None, [])?;
+            let v = b.vector_shuffle(v3f, None, px, px, [0, 1, 2])?;
+            if (dx, dy) == (1, 1) {
+                centre = Some(v);
+                centre_at = Some(at);
+            } else {
+                sum = Some(match sum {
+                    Some(s) => b.f_add(v3f, None, s, v)?,
+                    None => v,
+                });
+            }
+            lo = Some(match lo {
+                Some(m) => b.ext_inst(v3f, None, glsl, GLOp::FMin as u32, [Operand::IdRef(m), Operand::IdRef(v)])?,
+                None => v,
+            });
+            hi = Some(match hi {
+                Some(m) => b.ext_inst(v3f, None, glsl, GLOp::FMax as u32, [Operand::IdRef(m), Operand::IdRef(v)])?,
+                None => v,
+            });
+        }
+    }
+    let (centre, sum, lo, hi, at) = (centre.expect("the centre"), sum.expect("the neighbours"), lo.expect("a pixel"), hi.expect("a pixel"), centre_at.expect("the centre"));
+    let mean = b.vector_times_scalar(v3f, None, sum, eighth)?;
+    let away = b.f_sub(v3f, None, centre, mean)?;
+    let amount = b.bitcast(f32t, None, pcw[2])?;
+    let push = b.vector_times_scalar(v3f, None, away, amount)?;
+    let moved = b.f_add(v3f, None, centre, push)?;
+    let kept = b.ext_inst(v3f, None, glsl, GLOp::FClamp as u32, [Operand::IdRef(moved), Operand::IdRef(lo), Operand::IdRef(hi)])?;
+    let mut rgb = Vec::new();
+    for k in 0..3u32 {
+        rgb.push(b.composite_extract(f32t, None, kept, [k])?);
+    }
+    let out = b.composite_construct(v4f, None, [rgb[0], rgb[1], rgb[2], one])?;
+    let dst = b.load(img, None, imgs[1], None, [])?;
+    b.image_write(dst, at, out, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL, MERGE_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
 /// The merge's pipeline, its layouts and its descriptor sets: one set per three views, written
 /// once and never changed (a set the GPU may still read is never written again); the sets of
 /// views that go are freed with them (`forget`).
@@ -370,6 +507,11 @@ impl Merge {
     /// constants).
     pub fn mask(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
         Self::kernel(device, &mask_spirv(), MASK_PC_DWORDS, make)
+    }
+
+    /// The sharpening kernel in the merge's kind of layout (the mask kernel's push constants).
+    pub fn sharpen(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
+        Self::kernel(device, &sharpen_spirv(), MASK_PC_DWORDS, make)
     }
 
     /// The motion kernel in the merge's kind of layout (the mask kernel's push constants).
@@ -526,6 +668,15 @@ mod tests {
         let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
         if let Err(e) = val.validate(super::motion_spirv(), None) {
             panic!("the motion kernel does not validate: {e}");
+        }
+    }
+
+    #[test]
+    fn the_sharpen_kernel_validates() {
+        use spirv_tools::val::Validator;
+        let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+        if let Err(e) = val.validate(super::sharpen_spirv(), None) {
+            panic!("the sharpening kernel does not validate: {e}");
         }
     }
 

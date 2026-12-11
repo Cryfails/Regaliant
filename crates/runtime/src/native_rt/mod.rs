@@ -42,6 +42,15 @@ pub mod hold;
 /// system's announcements (file reads into guest memory, mapping changes) reach native's own
 /// write tracking (`watch`) instead of main's caches. `DS_NATIVE_MAIN_TEX=1` keeps main's parts
 /// (the old way, for an A/B).
+/// The executor's device's video memory budget (`perfhud`'s video memory).
+pub static BUDGET: std::sync::OnceLock<::native::gpu::Budget> = std::sync::OnceLock::new();
+
+/// This process's use of the executor's device's largest device-local heap and the heap's size,
+/// bytes (None before the device or without VK_EXT_memory_budget).
+pub fn local_heap_use() -> Option<(u64, u64)> {
+    BUDGET.get()?.device_and_size()
+}
+
 pub fn own() -> bool {
     tex::on()
 }

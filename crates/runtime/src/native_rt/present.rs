@@ -505,9 +505,223 @@ struct Own {
     /// FSR frame generation's slots beside the pictures' slots (`attach_fgx`): each picture's
     /// depth and motion vectors, and the vectors' format.
     fgx_slots: Option<(Vec<vk::Image>, Vec<vk::Image>, vk::Format)>,
+    /// The performance overlay's pixels (`own_perf`).
+    perf: Option<OwnPerf>,
+    /// The sharpening pass (`own_sharp`).
+    sharp: Option<OwnSharp>,
 }
 
 unsafe impl Send for Own {}
+
+/// The performance overlay's pixels (`crate::perfhud`) for each frame in flight: a host buffer
+/// of `w` x `h` texels each, and the overlay picture's generation it holds (0 none).
+struct OwnPerf {
+    w: u32,
+    h: u32,
+    bufs: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
+}
+
+fn own_perf_free(d: &ash::Device, p: OwnPerf) {
+    for (b, m, _, _) in p.bufs {
+        unsafe {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+    }
+}
+
+/// The sharpening pass (the PC setting Sharpening): native's kernel (`kernels::sharpen_spirv`), and
+/// at the window picture's size the image the picture is blitted into and the one the kernel
+/// writes, in `format` (8 bits a channel for an 8-bit swapchain, else half floats), with their
+/// descriptor set.
+struct OwnSharp {
+    k: ::native::upscale::kernels::Merge,
+    size: (u32, u32),
+    format: vk::Format,
+    images: Option<[(vk::Image, vk::DeviceMemory, vk::ImageView); 2]>,
+    set: vk::DescriptorSet,
+}
+
+fn own_sharp_free(d: &ash::Device, sh: OwnSharp) {
+    if let Some(imgs) = sh.images {
+        for (i, m, v) in imgs {
+            unsafe {
+                d.destroy_image_view(v, None);
+                d.destroy_image(i, None);
+                d.free_memory(m, None);
+            }
+        }
+    }
+    drop(sh.k);
+}
+
+/// The sharpening pass's kernel and images for a window picture of `size`, made or made again
+/// (after the presenter's other frames in flight; `current` is being recorded).
+unsafe fn own_sharp_ready(o: &mut Own, current: usize, size: (u32, u32)) -> Result<(), String> {
+    let format = match o.format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        _ => vk::Format::R16G16B16A16_SFLOAT,
+    };
+    if o.sharp.as_ref().is_some_and(|sh| sh.size == size && sh.format == format && sh.images.is_some()) {
+        return Ok(());
+    }
+    unsafe {
+        if o.sharp.is_none() {
+            let d = o.device.clone();
+            let make = |spirv: &[u32], layout: vk::PipelineLayout| -> Result<vk::Pipeline, String> {
+                let m = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None).map_err(|e| e.to_string())?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                let r = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+                d.destroy_shader_module(m, None);
+                r.map(|v| v[0]).map_err(|(_, e)| e.to_string())
+            };
+            let k = ::native::upscale::kernels::Merge::sharpen(&o.device, make)?;
+            o.sharp = Some(OwnSharp { k, size: (0, 0), format, images: None, set: vk::DescriptorSet::null() });
+        }
+        // (The images the other frames may still use: their fences waited before they go.)
+        if o.sharp.as_ref().is_some_and(|sh| sh.images.is_some()) {
+            let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &x)| x).collect();
+            if !others.is_empty() {
+                o.device.wait_for_fences(&others, true, u64::MAX).ok();
+            }
+        }
+        let sh = o.sharp.as_mut().expect("made above");
+        if let Some(imgs) = sh.images.take() {
+            let sets = sh.k.forget(imgs[0].2);
+            ::native::upscale::kernels::Merge::free_sets(&o.device, sh.k.pool(), &sets);
+            for (i, m, v) in imgs {
+                o.device.destroy_image_view(v, None);
+                o.device.destroy_image(i, None);
+                o.device.free_memory(m, None);
+            }
+        }
+        let storage = vk::ImageUsageFlags::STORAGE;
+        let a = own_image_for(o, format, size, storage | vk::ImageUsageFlags::TRANSFER_DST)?;
+        let b = match own_image_for(o, format, size, storage | vk::ImageUsageFlags::TRANSFER_SRC) {
+            Ok(b) => b,
+            Err(e) => {
+                o.device.destroy_image_view(a.2, None);
+                o.device.destroy_image(a.0, None);
+                o.device.free_memory(a.1, None);
+                return Err(e);
+            }
+        };
+        let sh = o.sharp.as_mut().expect("made above");
+        sh.images = Some([a, b]);
+        sh.size = size;
+        sh.format = format;
+        sh.set = sh.k.set_for([a.2, b.2, b.2])?;
+        crate::info!("native present: sharpening at {}x{} in {format:?}", size.0, size.1);
+    }
+    Ok(())
+}
+
+/// The sharpening pass's image the picture is blitted into (`own_sharp_ready` made it).
+fn own_sharp_target(o: &Own) -> Option<vk::Image> {
+    o.sharp.as_ref().and_then(|sh| sh.images.map(|i| i[0].0))
+}
+
+/// The sharpening pass recorded: its target (the picture blitted into it, in
+/// TRANSFER_DST_OPTIMAL) sharpened by `amount` into its second image, which is blitted into the
+/// window's picture `dst` (in TRANSFER_DST_OPTIMAL) at `rect`.
+unsafe fn own_sharp_run(o: &Own, cmd: vk::CommandBuffer, amount: f32, dst: vk::Image, (rx, ry, rw, rh): (u32, u32, u32, u32)) {
+    let Some(sh) = o.sharp.as_ref() else { return };
+    let Some([a, b]) = sh.images else { return };
+    let d = &o.device;
+    own_barrier(d, cmd, a.0, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+    own_barrier(d, cmd, b.0, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+    let pc = [rw, rh, amount.to_bits(), 0, 0, 0, 0];
+    unsafe { ::native::upscale::kernels::Merge::record_mask(d, cmd, sh.k.pipeline, sh.k.layout, sh.set, pc) };
+    own_barrier(d, cmd, b.0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+    own_barrier(d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    own_blit(d, cmd, b.0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, rw, rh), dst, (rx, ry, rw, rh));
+}
+
+/// The performance overlay (`crate::perfhud`, the PC setting Performance Overlay) copied into the
+/// window's picture `dst` (in TRANSFER_DST_OPTIMAL, at `rect` in it) at the picture's bottom-right
+/// corner, clear of the HUD's health bar, souls and items, from frame `f`'s host buffer (its fence
+/// waited): its bytes as drawn into a BGRA swapchain, red and blue swapped into an RGBA one. None
+/// while the overlay is off or not drawn yet for this picture's height, or where it does not fit.
+unsafe fn own_perf(o: &mut Own, cmd: vk::CommandBuffer, f: usize, dst: vk::Image, (rx, ry, rw, rh): (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let pic = crate::perfhud::picture(rh, false)?;
+    let (w, h) = (pic.w, pic.h);
+    let margin = (rh / 90).max(6);
+    if w == 0 || h == 0 || w + 2 * margin > rw || h + 2 * margin > rh || pic.px.len() < w as usize * h as usize * 4 {
+        return None;
+    }
+    let swap = match o.format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => false,
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => true,
+        other => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::warn!("native present: the performance overlay is not drawn into a {other:?} swapchain"));
+            return None;
+        }
+    };
+    unsafe {
+        if o.perf.as_ref().is_none_or(|p| (p.w, p.h) != (w, h)) {
+            // (The other frames' buffers may still be read: their fences waited first.)
+            if let Some(old) = o.perf.take() {
+                let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != f).map(|(_, &x)| x).collect();
+                if !others.is_empty() {
+                    o.device.wait_for_fences(&others, true, u64::MAX).ok();
+                }
+                own_perf_free(&o.device, old);
+            }
+            let mut p = OwnPerf { w, h, bufs: Vec::new() };
+            let bytes = w as u64 * h as u64 * 4;
+            for _ in 0..OWN_FRAMES {
+                let d = &o.device;
+                let Ok(b) = d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_SRC), None) else { break };
+                let req = d.get_buffer_memory_requirements(b);
+                let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let mt = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(host));
+                let mem = mt.and_then(|mt| d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).ok());
+                let Some(mem) = mem else {
+                    d.destroy_buffer(b, None);
+                    break;
+                };
+                match d.bind_buffer_memory(b, mem, 0).and_then(|_| d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())) {
+                    Ok(ptr) => p.bufs.push((b, mem, ptr as *mut u8, 0)),
+                    Err(_) => {
+                        d.destroy_buffer(b, None);
+                        d.free_memory(mem, None);
+                        break;
+                    }
+                }
+            }
+            if p.bufs.len() < OWN_FRAMES {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::warn!("native present: no host buffers for the performance overlay at {w}x{h}");
+                }
+                own_perf_free(&o.device, p);
+                return None;
+            }
+            o.perf = Some(p);
+        }
+        let p = o.perf.as_mut()?;
+        let b = &mut p.bufs[f];
+        if b.3 != pic.generation {
+            let out = std::slice::from_raw_parts_mut(b.2, w as usize * h as usize * 4);
+            out.copy_from_slice(&pic.px[..out.len()]);
+            if swap {
+                for px in out.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            b.3 = pic.generation;
+        }
+        let (x, y) = (rx + rw - margin - w, ry + rh - margin - h);
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let region = vk::BufferImageCopy::default().image_subresource(layers).image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 }).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        // (After the picture's blit into `dst`: the two writes in order.)
+        own_barrier(&o.device, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        o.device.cmd_copy_buffer_to_image(cmd, b.0, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        Some((x, y, w, h))
+    }
+}
 
 /// FSR frame generation while it is on (`own_ffx_switch`): AMD's swapchain and the frame
 /// generation context, whether generation is on as configured (a change waits for AMD's
@@ -1302,6 +1516,8 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             ffx_lib: None,
             ffx: None,
             fgx_slots: None,
+            perf: None,
+            sharp: None,
         };
         let r = (|| -> Result<(), String> {
             if !o.surface_i.get_physical_device_surface_support(o.pdev, gpu.family, o.surface).unwrap_or(false) {
@@ -1413,6 +1629,12 @@ fn own_free(mut o: Own) {
         }
         if let Some(c) = cap {
             own_cap_free(d, c);
+        }
+        if let Some(p) = o.perf.take() {
+            own_perf_free(d, p);
+        }
+        if let Some(sh) = o.sharp.take() {
+            own_sharp_free(d, sh);
         }
         if o.swapchain != vk::SwapchainKHR::null() {
             o.swapchain_d.destroy_swapchain(o.swapchain, None);
@@ -2095,7 +2317,12 @@ fn own_fg_back_free(d: &ash::Device, b: FgBack) {
 
 /// An image of the presenter's at `w`x`h` in `format` (copied and blitted to, sampled), in its
 /// own device-local memory, with a view of it.
-unsafe fn own_image(o: &Own, format: vk::Format, (w, h): (u32, u32)) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+unsafe fn own_image(o: &Own, format: vk::Format, size: (u32, u32)) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+    unsafe { own_image_for(o, format, size, vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED) }
+}
+
+/// `own_image`'s with `usage`.
+unsafe fn own_image_for(o: &Own, format: vk::Format, (w, h): (u32, u32), usage: vk::ImageUsageFlags) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
     let d = &o.device;
     unsafe {
         let ici = vk::ImageCreateInfo::default()
@@ -2106,7 +2333,7 @@ unsafe fn own_image(o: &Own, format: vk::Format, (w, h): (u32, u32)) -> Result<(
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED);
+            .usage(usage);
         let image = d.create_image(&ici, None).map_err(|e| format!("a {w}x{h} {format:?} image: {e}"))?;
         let req = d.get_image_memory_requirements(image);
         let mt = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
@@ -2379,7 +2606,28 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         // (The slot in GENERAL, as the executor's copy left it; its writes visible through the
         // submission's wait on the executor's timeline. Halvings while the picture is more than
         // twice the window's size.)
-        let (level, fw, fh) = own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, dst, (rx, ry, rw, rh));
+        // (Sharpening, the PC setting: the picture blitted at the window's size into the pass's
+        // image, sharpened there and blitted into the window's.)
+        let amount = f32::from_bits(crate::gpu::vk::sharpen::AMOUNT.load(Relaxed));
+        let sharp = amount > 0.0 && amount.is_finite() && match own_sharp_ready(o, f, (rw, rh)) {
+            Ok(()) => true,
+            Err(e) => {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, Relaxed) < 4 {
+                    crate::warn!("native present: no sharpening ({e})");
+                }
+                false
+            }
+        };
+        let (level, fw, fh) = match own_sharp_target(o).filter(|_| sharp) {
+            Some(target) => {
+                own_barrier(&d, cmd, target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                let r = own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, target, (0, 0, rw, rh));
+                own_sharp_run(o, cmd, amount, dst, (rx, ry, rw, rh));
+                r
+            }
+            None => own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, dst, (rx, ry, rw, rh)),
+        };
         // (Frame generation's HUD-less picture and UI alpha of this picture at the window's
         // size, made the same way, tagged for its frame here: Streamline copies them in this
         // command buffer, NATIVE-UPSCALERS.md, DLSS-G.)
@@ -2400,6 +2648,8 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         if o.ffx.is_some() {
             own_ffx_frame(o, cmd, &p, slot, fg_in.map(|x| x.0), (rx, ry, rw, rh));
         }
+        // (The performance overlay over the picture, in what reaches the screen and its bursts.)
+        own_perf(o, cmd, f, dst, (rx, ry, rw, rh));
         // (The picture handed to the present in the layout its swapchain takes: AMD's replacement
         // images in SHADER_READ_ONLY_OPTIMAL, as its swapchain samples them and moves them
         // between its queues in that layout, never out of PRESENT_SRC_KHR; NATIVE-UPSCALERS.md.)

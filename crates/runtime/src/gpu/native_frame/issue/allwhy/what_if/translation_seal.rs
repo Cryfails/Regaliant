@@ -325,9 +325,14 @@ impl Candidate {
 pub(crate) fn lower_in_process(
     program: u64, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &translate::Spec,
 ) -> (Adopted, translate::R<translate::Output>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FORM: AtomicU64 = AtomicU64::new(0);
+    // The worker creates the specialization before a draw adopts it. Keep its
+    // origin on the evaluation and report the consuming draw separately.
+    let run = Run::Replay { capture: NEXT_FORM.fetch_add(1, Ordering::Relaxed) };
     let (pending, result) = capture_lowering(program, code, plan, spec, |decision, offer| {
         let (check, version, class) = operand(decision, code, plan);
-        canonical_input(class, check, version, offer, "native form lowering")
+        Input { run, ..canonical_input(class, check, version, offer, "native form lowering") }
     });
     let identity = result.as_ref().map(|output| module_identity(&output.spirv))
         .unwrap_or_else(|error| digest(error));
@@ -431,6 +436,13 @@ struct Stop {
     origin: Result<std::sync::Arc<Adopted>, &'static str>,
 }
 
+impl Stop {
+    fn missing_receipts(&self) -> bool {
+        self.name == stored::ABSENT
+            || self.origin.as_ref().is_err_and(|reason| *reason == stored::ABSENT || self.stage != translate::Stage::Compute)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SelectedIdentity {
     Graphics(GraphicsKey, translate::Stage, vk::ShaderEXT, Option<usize>),
@@ -456,12 +468,12 @@ impl Selections {
         for (at, adopted) in &self.carried {
             report_at(adopted, Some(*at), text);
         }
-        for Stop { at, stage, name, origin } in &self.stops {
+        for stop @ Stop { at, stage, name, origin } in &self.stops {
             let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={name}", at.cmd());
             match origin {
                 Ok(adopted) => report_at(adopted, Some(*at), text),
                 Err(reason) => {
-                    if (*reason == stored::ABSENT || *stage != translate::Stage::Compute) && *name != stored::ABSENT {
+                    if stop.missing_receipts() && *name != stored::ABSENT {
                         let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={}", at.cmd(), stored::ABSENT);
                     }
                     let _ = writeln!(text, "shader_seal_gap command={} stage={stage:?} reason={reason}", at.cmd());
@@ -475,6 +487,39 @@ impl Selections {
             let _ = writeln!(text, "shader_seal_reuse command={} origin={} stage={stage:?} result={module:016x}",
                 at.cmd(), origin.cmd());
         }
+    }
+
+    pub(super) fn feed_replay(&self, audit: &mut crate::seal_audit::replay::Frame<'_>, text: &mut String) {
+        for (at, adopted) in &self.carried {
+            adopted.feed_replay(audit, Some(*at), text);
+        }
+        for stop in &self.stops {
+            if let Ok(adopted) = &stop.origin {
+                adopted.feed_replay(audit, Some(stop.at), text);
+            }
+            if stop.missing_receipts() {
+                let origin = stop.origin.as_ref().err().copied().unwrap_or(stop.name);
+                audit.finding("selected_shader_origin", None, stop.at.cmd(), stored::ABSENT,
+                    format_args!("stage={:?} refusal={:?} origin={origin:?}", stop.stage, stop.name), text);
+            }
+        }
+    }
+}
+
+impl Adopted {
+    pub(super) fn feed_replay(
+        &self, audit: &mut crate::seal_audit::replay::Frame<'_>, at: Option<At>, text: &mut String,
+    ) {
+        // Imported store projections have a separate receipt report. They do
+        // not have the in-process authority of an original sealed batch.
+        if self.stored.is_some() {
+            return;
+        }
+        let selected = crate::seal_audit::replay::TranslationUse {
+            command: at.as_ref().map(At::cmd), stage: self.stage, program: self.program,
+            specialization: self.specialization, result: Some(self.result),
+        };
+        audit.batch("selected_native_lowering", &self.batch, |_| Some(selected), text);
     }
 }
 
@@ -840,8 +885,14 @@ mod tests {
             let mut report = String::new();
             scope.translation_selections.report(&mut report);
             assert_eq!(report.matches("refusal=lowering_receipts_absent").count(), missing.len(), "{report}");
+            let mut collected = String::new();
+            let mut audit = crate::seal_audit::replay::Frame::new(crate::seal_audit::replay::registry().unwrap(), &[]);
+            scope.translation_selections.feed_replay(&mut audit, &mut collected);
+            assert_eq!(collected.matches("seal_runtime_gap=lowering_receipts_absent").count(), missing.len(), "{collected}");
+            assert!(!collected.contains("seal_event="), "stored projections are separate: {collected}");
             for stage in missing {
                 assert!(report.contains(&format!("stage={stage} refusal=lowering_receipts_absent")), "{report}");
+                assert!(collected.contains(&format!("stage={stage}")), "{collected}");
             }
             assert_eq!(report.contains("sealed_check="), carried, "{report}");
             assert_eq!(report.contains("provenance=substitute"), substitute);

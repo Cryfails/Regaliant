@@ -74,8 +74,9 @@ mod close_seal;
 mod writer_seal;
 #[cfg(test)]
 pub(crate) use writer_seal::stage_writer_attribution_fixtures;
+pub(crate) use close_seal::census_domain_proof;
 #[cfg(test)]
-pub(crate) use close_seal::{census_domain_proof, stage_close_fixtures};
+pub(crate) use close_seal::stage_close_fixtures;
 pub(super) mod lowering_seal;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;

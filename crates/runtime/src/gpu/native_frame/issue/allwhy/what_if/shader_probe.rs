@@ -786,8 +786,8 @@ fn compute_lowering(
                 lowering.clear();
                 evidence = rdna::seal::WitnessBatch::default();
                 let path = if spec.lane_pad { "captured padded compute specialization" } else { "captured compute specialization" };
-                let source = scope.translation_seal.operands(at.cmd(), COMPUTE, modes.digest_bits(), path);
                 crate::gpu::shaders::translate_code_unkept_with_plan(words, hash, spec, true, |code, plan, spec| {
+                    let source = scope.translation_seal.lowering_operands(at.cmd(), COMPUTE, modes.digest_bits(), path, hash, spec);
                     modes.translate_sealed::<false>(code, plan, spec, &mut evidence, source, |row| lowering.push(row))
                 })
             })

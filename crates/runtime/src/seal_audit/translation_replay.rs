@@ -110,6 +110,7 @@ pub(crate) struct Operands {
     offer: u64,
     identity: OperandIdentity,
     path: &'static str,
+    translation: Option<super::replay::TranslationUse>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,7 +121,20 @@ enum OperandIdentity {
 
 impl Capture {
     pub(crate) fn operands(&mut self, command: u64, part: u8, offer: u64, path: &'static str) -> Operands {
-        self.allocate(command, offer, path, OperandIdentity::Stage(part))
+        self.allocate(command, offer, path, OperandIdentity::Stage(part), None)
+    }
+
+    pub(crate) fn lowering_operands(
+        &mut self, command: u64, part: u8, offer: u64, path: &'static str,
+        program: u64, spec: &rdna::translate::Spec,
+    ) -> Operands {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (spec, offer).hash(&mut hasher);
+        let translation = super::replay::TranslationUse {
+            command: Some(command), stage: spec.stage, program, specialization: hasher.finish(), result: None,
+        };
+        self.allocate(command, offer, path, OperandIdentity::Stage(part), Some(translation))
     }
 
     pub(crate) fn store_vgpr_operands(
@@ -131,15 +145,18 @@ impl Capture {
         if !self.sized_records.insert(record) {
             return None;
         }
-        let operands = self.allocate(command, offer(), "selected compute store sizing record", OperandIdentity::StoreRecord(record));
+        let operands = self.allocate(command, offer(), "selected compute store sizing record", OperandIdentity::StoreRecord(record), None);
         Some(rows().sizing.iter().map(|(&predicate, &row)| (predicate, operands.input(row, 0))).collect())
     }
 
-    fn allocate(&mut self, command: u64, offer: u64, path: &'static str, identity: OperandIdentity) -> Operands {
+    fn allocate(
+        &mut self, command: u64, offer: u64, path: &'static str,
+        identity: OperandIdentity, translation: Option<super::replay::TranslationUse>,
+    ) -> Operands {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let capture = *self.id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed));
         let sequence = self.scopes.len() as u64;
-        let operands = Operands { capture, command, sequence, offer, identity, path };
+        let operands = Operands { capture, command, sequence, offer, identity, path, translation };
         self.scopes.push(operands);
         operands
     }
@@ -148,6 +165,20 @@ impl Capture {
         if batch.events().next().is_some() {
             self.adopted.push(batch);
         }
+    }
+
+    pub(crate) fn adopted_batches(&self) -> impl Iterator<Item = &WitnessBatch> {
+        self.adopted.iter()
+    }
+
+    pub(crate) fn specialization(&self, input: &Input) -> Option<super::replay::TranslationUse> {
+        let capture = self.id?;
+        if input.scenario != OBSERVED || input.run != (Run::Replay { capture }) {
+            return None;
+        }
+        let scope = self.scopes.get(usize::try_from(input.occurrence.version).ok()?)?;
+        let operand = input.occurrence.generation & ((1 << 56) - 1);
+        (scope.input(input.row, operand) == *input).then_some(scope.translation).flatten()
     }
 
     pub(crate) fn report(&self, batch: &WitnessBatch, text: &mut String) {

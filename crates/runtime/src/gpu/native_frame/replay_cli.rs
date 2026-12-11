@@ -612,7 +612,7 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
 }
 
 fn write_allwhy(a: &ReplayArgs, text: &str, frames: &[usize], abort: Option<(usize, &str)>) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::io::{BufReader, BufWriter, Write};
     let filename = a.frame.map_or_else(|| "allwhy.txt".to_owned(), |i| format!("allwhy-{i}.txt"));
     let path = a.out.join(filename);
     let write = || -> std::io::Result<()> {
@@ -624,20 +624,9 @@ fn write_allwhy(a: &ReplayArgs, text: &str, frames: &[usize], abort: Option<(usi
             } else {
                 writeln!(out, "whatif_session={} completed_frames={}", if frames.is_empty() { "empty" } else { "fenced" }, frames.len())?;
             }
-            let mut line = Vec::new();
             for &frame in frames {
-                let mut input = BufReader::new(std::fs::File::open(a.out.join(format!("allreasons-{frame}.txt")))?);
-                loop {
-                    line.clear();
-                    if input.read_until(b'\n', &mut line)? == 0 {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame {frame} has no WhatIf section")));
-                    }
-                    if line.starts_with(b"# WHATIF v1 frame=") {
-                        out.write_all(&line)?;
-                        std::io::copy(&mut input, &mut out)?;
-                        break;
-                    }
-                }
+                let input = BufReader::new(std::fs::File::open(a.out.join(format!("allreasons-{frame}.txt")))?);
+                copy_what_if_frame(input, &mut out, frame)?;
             }
         }
         out.flush()
@@ -645,6 +634,21 @@ fn write_allwhy(a: &ReplayArgs, text: &str, frames: &[usize], abort: Option<(usi
     write().map_err(|e| format!("{}: {e}", path.display()))?;
     print!("{text}");
     Ok(())
+}
+
+fn copy_what_if_frame(
+    mut input: impl std::io::BufRead, mut out: impl std::io::Write, frame: usize,
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        if line.starts_with(b"# WHATIF v1 frame=") {
+            out.write_all(&line)?;
+            std::io::copy(&mut input, &mut out)?;
+            return Ok(());
+        }
+        line.clear();
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame {frame} has no WhatIf section")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -961,6 +965,18 @@ mod tests {
         let want: Vec<u8> = rows.concat();
         assert_eq!(got.rgba, want);
         assert!(decode_png(b"nope").is_err());
+    }
+
+    #[test]
+    fn fixm2c_session_report_copies_the_frame_audit() {
+        let strict = "# ALL REASONS frame 2\nq0 #2 strict:\"refusal\"\n";
+        let what_if = "# WHATIF v1 frame=2 fence=complete\n# SEALED REPLAY frame=2 fenced=true\nseal_row=gap row=wifrange\n";
+        let input = format!("{strict}{what_if}");
+        let mut session = Vec::new();
+        copy_what_if_frame(std::io::Cursor::new(&input), &mut session, 2).unwrap();
+        assert_eq!(session, what_if.as_bytes());
+        assert_eq!(copy_what_if_frame(std::io::Cursor::new(strict), &mut session, 2).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData);
     }
 
     #[test]

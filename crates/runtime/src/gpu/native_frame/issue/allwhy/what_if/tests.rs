@@ -4,6 +4,99 @@ use crate::hle::libs::agc_cmd::op;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn fixm2c_synthetic_replay_reports_native_seals_and_every_reason() {
+    use super::super::{Collect, CollectWithWhatIf, ReplayDiagnostics};
+    use crate::gpu::native_frame::compute::{DispatchPacket, INITIATOR_COMPUTE_SHADER_EN};
+    use crate::gpu::native_frame::reader::CommandCtx;
+    use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+    use crate::gpu::offer_modes::Modes;
+    use rdna::seal::{Run, WitnessBatch};
+    use rdna::translate::Stage;
+
+    struct Hook<D: ReplayDiagnostics>(Arc<Mutex<D::Frame>>);
+    impl<D: ReplayDiagnostics> CommandHook for Hook<D>
+    where D::Frame: Send {
+        fn command(&mut self, _: &CommandCtx<'_>) {}
+
+        fn with_what_if_packet_decisions(&mut self, visit: &mut dyn FnMut(&mut WitnessBatch, Run)) {
+            let mut frame = self.0.lock().unwrap();
+            let scope = D::what_if(&mut frame);
+            visit(&mut scope.sealed, scope.sealed_run.unwrap());
+        }
+
+        fn what_if_packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
+            let mut frame = self.0.lock().unwrap();
+            D::what_if(&mut frame).packet(at, opcode, header, words, predicated);
+        }
+
+        fn replay_dispatch_packet(&mut self, at: At, opcode: u32, _: &Regs, _: &Result<DispatchPacket, &'static str>) {
+            let mut frame = self.0.lock().unwrap();
+            let canonical = D::collecting(&mut frame);
+            canonical.start(at, opcode).failure("fixture_second");
+            canonical.finish(at, opcode, Verdict::Skip("fixture_first"), Some("fixture_first".into()), false, false);
+            if D::WhatIf::ENABLED {
+                let scope = D::what_if(&mut frame);
+                scope.named(at, Rule::ArgumentWriter, 0, Outcome::Exact(false), None, Some("writer_refused"));
+                scope.named(at, Rule::IndirectGroups, 1, Outcome::Exact(false), None, Some("group_limit"));
+                scope.replay_finding(at, None, "fenced_shader_lookup", "lookup_marker_missing", "fixture lookup");
+                let modes = Modes::NONE;
+                let spec = common_spec_of(&DeviceFacts::default(), Stage::Compute);
+                let words = [0xbf8d_0001, 0xbf81_0000]; // S_SETHALT and S_ENDPGM
+                let code = rdna::decode_native_program(&words).unwrap();
+                let plan = rdna::analysis::analyze_native(&code, 0, 0, &Default::default());
+                let source = scope.translation_seal.lowering_operands(at.cmd(), 2, modes.digest_bits(),
+                    "synthetic compute specialization", 0x54, &spec);
+                let mut batch = WitnessBatch::default();
+                let _ = modes.translate_sealed::<true>(&code, &plan, &spec, &mut batch, source, |_| {});
+                assert!(batch.events().next().is_some());
+                scope.translation_seal.adopt(batch);
+            }
+        }
+    }
+
+    fn run<D: ReplayDiagnostics + 'static>() -> String
+    where D::Frame: Send + 'static {
+        let host = Arc::new(SparseHost::new());
+        let base = 0x20_0000;
+        host.put(base, &[
+            (3 << 30) | (2 << 16) | (op::DISPATCH_INDIRECT << 8), 0x1000, 0, INITIATOR_COMPUTE_SHADER_EN,
+            2 << 30, // Type-2 padding
+        ]);
+        let mut totals = D::Totals::default();
+        let frame = Arc::new(Mutex::new(D::start(&totals, 7)));
+        let mut reader = Reader::<D>::with_diagnostics("synthetic-seal-replay", 1, true, host, Default::default());
+        reader.enable_compute(Arc::new(crate::gpu::native_frame::compute::AgcRegistry));
+        reader.hook = Some(Box::new(Hook::<D>(frame.clone())));
+        reader.run(base, 5);
+        drop(reader);
+        let frame = Arc::into_inner(frame).unwrap().into_inner().unwrap();
+        D::finish(frame, &mut totals).unwrap()
+    }
+
+    let strict = run::<Collect>();
+    let all = run::<CollectWithWhatIf>();
+    let (canonical, diagnostic) = all.split_once("# WHATIF").unwrap();
+    assert_eq!(canonical, strict);
+    let command = canonical.lines().find(|line| line.contains("fixture_first")).unwrap();
+    assert!(command.contains("first=Some(\"fixture_first\")"));
+    assert!(command.contains("strict:\"fixture_first\"") && command.contains("strict:\"fixture_second\""));
+    assert!(diagnostic.contains("finding=failing_now reason=\"writer_refused\""));
+    assert!(diagnostic.contains("finding=failing_now reason=\"group_limit\""));
+    assert!(diagnostic.contains("# SEALED REPLAY frame=7"));
+    assert!(diagnostic.lines().any(|line| line.starts_with("seal_event=prescribed provider=native_command")
+        && line.contains("native PM4 packet reader")), "{diagnostic}");
+    assert!(diagnostic.lines().any(|line| line.starts_with("seal_event=observed provider=native_shader_translation")
+        && line.contains("stage=Compute program=0000000000000054 translation_specialization=")), "{diagnostic}");
+    assert!(diagnostic.contains("lookup_marker_missing=1"));
+    for family in crate::seal_audit::catalogues::FAMILIES {
+        assert!(diagnostic.lines().any(|line| line.starts_with(&format!("{family} | "))));
+    }
+    assert!(!strict.contains("seal_event="));
+    assert_eq!(std::mem::size_of::<<Off as Policy>::Frame>(), 0);
+    assert_eq!(std::mem::size_of::<Evaluation<'_, Off>>(), 0);
+}
+
+#[test]
 fn a_skipped_writer_hides_independent_and_value_dependent_indirect_checks() {
     use crate::gpu::native_frame::compute::{DispatchPacket, INITIATOR_COMPUTE_SHADER_EN};
     use crate::gpu::native_frame::issue::seam::Unrun;

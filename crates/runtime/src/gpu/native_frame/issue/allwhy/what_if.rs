@@ -36,6 +36,7 @@ pub(crate) use rdna::seal::{Off, On};
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
 use crate::gpu::native_frame::effects::{LabelBook, fixcompa_capture};
 use std::sync::Arc;
+use crate::seal_audit::{self, replay};
 
 mod sealed {
     pub trait Sealed {}
@@ -519,6 +520,7 @@ pub(crate) struct Scope {
     range_seal_capture: Option<(u64, u64)>,
     range_call_batches: Vec<rdna::seal::WitnessBatch>,
     range_expected: Vec<rdna::seal::Input>,
+    replay_findings: Vec<ReplayFinding>,
     fill_program_sealed: WitnessBatch,
     overwrite_requests: WitnessBatch,
     device_seal: WitnessBatch,
@@ -561,6 +563,14 @@ struct Snapshot {
     slot: usize,
 }
 
+struct ReplayFinding {
+    at: At,
+    row: Option<rdna::seal::RowKey<'static>>,
+    provider: &'static str,
+    reason: &'static str,
+    detail: String,
+}
+
 pub(in crate::gpu::native_frame) const DRAW_RECORDING_BATCH_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     family: "wifdraw", owner: "issue/barrier.rs::VkRecorder::submit_wait_with_draw_seal",
     check: "draw.recording.batch_result", part: "batch",
@@ -568,6 +578,13 @@ pub(in crate::gpu::native_frame) const DRAW_RECORDING_BATCH_ROW: rdna::seal::Row
 };
 
 impl Scope {
+    pub(crate) fn replay_finding(
+        &mut self, at: At, row: Option<rdna::seal::RowKey<'static>>, provider: &'static str,
+        reason: &'static str, detail: impl std::fmt::Display,
+    ) {
+        self.replay_findings.push(ReplayFinding { at, row, provider, reason, detail: detail.to_string() });
+    }
+
     pub(in crate::gpu::native_frame) fn draw_batch_result(
         &mut self, api: &'static str, result: Result<(), ash::vk::Result>, recording: u64, offer: u64,
     ) -> Option<rdna::seal::Evaluation<'_, On>> {
@@ -961,6 +978,7 @@ impl Scope {
         self.append_range_batch(source.sealed);
         self.range_call_batches.append(&mut source.range_call_batches);
         self.range_expected.append(&mut source.range_expected);
+        self.replay_findings.append(&mut source.replay_findings);
     }
 
     pub(crate) fn fence(&mut self) {
@@ -1255,6 +1273,10 @@ impl Scope {
                 self.named(row.at, Rule::Range(rule), 0, Outcome::Exact(false), None, Some(reason));
             }
             self.canonical.insert(row.at, (row.verdict, row.first.clone()));
+            if row.evidence.strict.contains_key("writer_ambiguous") || row.evidence.unknown.contains("writer_ambiguous") {
+                self.replay_finding(row.at, None, "ordered_replay_writer", "writer_ambiguous",
+                    format_args!("packet={:#x} submit={}", row.at.packet, row.at.submit));
+            }
             let blocked = self.residual.entry(row.at).or_default();
             for name in &row.evidence.unknown {
                 if &**name != "indirect_args_words"
@@ -1269,8 +1291,58 @@ impl Scope {
         }
     }
 
+    fn report_replay_seals(&self, frame: usize, text: &mut String) {
+        if self.sealed_capture.is_none() {
+            return;
+        }
+        let _ = writeln!(text, "# SEALED REPLAY frame={frame} fenced={}", self.fenced);
+        let registry = match replay::registry() {
+            Ok(registry) => registry,
+            Err(reason) => {
+                let _ = writeln!(text, "seal_replay_failed={reason:?}");
+                return;
+            }
+        };
+        let mut audit = replay::Frame::new(registry, &self.range_expected);
+        audit.batch("native_command", &self.sealed, |input| self.translation_seal.specialization(input), text);
+        for batch in self.translation_seal.adopted_batches() {
+            audit.batch("native_shader_translation", batch, |input| self.translation_seal.specialization(input), text);
+        }
+        for adopted in &self.sealed_translations {
+            adopted.feed_replay(&mut audit, None, text);
+        }
+        self.translation_selections.feed_replay(&mut audit, text);
+        for batch in self.image_witness_batches().skip(1) {
+            audit.batch("native_image_or_fence", batch, |_| None, text);
+        }
+        for batch in &self.range_call_batches {
+            audit.batch("native_range_operand", batch, |_| None, text);
+        }
+        for (provider, batch) in [
+            ("native_fill_program", &self.fill_program_sealed),
+            ("native_compute_overwrite", &self.overwrite_requests),
+            ("device_initialization", &self.device_seal),
+        ] {
+            audit.batch(provider, batch, |_| None, text);
+        }
+        for batch in &self.cp_seal_batches {
+            audit.batch("native_cp_queue", batch, |_| None, text);
+        }
+        for finding in &self.replay_findings {
+            audit.finding(finding.provider, finding.row, finding.at.cmd(), finding.reason,
+                format_args!("queue={} seq={} submit={} {}", finding.at.queue, finding.at.seq, finding.at.submit, finding.detail), text);
+        }
+        let rows: Vec<_> = registry.rows().collect();
+        let mut live_only = wifcomp::live_only_proofs(&rows);
+        live_only.extend(crate::gpu::native_frame::reader::replay_live_only_proofs());
+        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof()];
+        let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, ..seal_audit::Proofs::default() };
+        audit.finish(&proofs, text);
+    }
+
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
+        self.report_replay_seals(frame, text);
         translation_seal::report(&self.sealed, text);
         for adopted in &self.sealed_translations {
             translation_seal::report_adopted(adopted, text);
@@ -1290,15 +1362,6 @@ impl Scope {
         }
         for ((owner, check, branch, outcome), occurrences) in consumed {
             let _ = writeln!(text, "seal owner={owner} check={check} branch={branch} outcome={outcome:?} occurrences={occurrences}");
-        }
-        if let Some((capture, _)) = self.range_replay_identity() {
-            text.push_str("# Range seal replay audit\n");
-            match wifrange::audit_replay(capture, &self.range_expected,
-                std::iter::once(&self.sealed).chain(&self.range_call_batches))
-            {
-                Ok(audit) => text.push_str(&audit.report()),
-                Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }
-            }
         }
         let _ = writeln!(text, "compute_shadow estimates={} partitions={}",
             self.compute_shadows.estimates().len(), self.compute_shadows.partitions().len());
@@ -1329,7 +1392,7 @@ impl Scope {
         let mut open = self.tails.len() + self.events.len() + image_open;
         let commands = self.packets.keys().chain(self.checks.keys()).chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
         for at in &commands {
-            let _ = write!(text, "command={} frame={frame} submit={} packet={:#x}", Command(*at), at.submit, at.packet);
+            let _ = write!(text, "command={} frame={frame} submit={} packet={:#x} id={}", Command(*at), at.submit, at.packet, at.cmd());
             if let Some(packet) = self.packets.get(at) {
                 let _ = write!(text, " opcode={:#x} header={:#x} words={} predicated={}", packet.opcode, packet.header, packet.words, packet.predicated);
                 if let Some((flow, private_opcode)) = packet.end {
@@ -1350,13 +1413,23 @@ impl Scope {
                     shader_visits.insert((id, reason));
                 }
                 let executable = !check.records.is_some_and(wifdraw::RecordSet::not_selected);
-                if executable && reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default() || check.range_guard.is_some() || check.assumption.is_some()) {
+                let category = category(check.outcome, check.guard != Default::default() || check.range_guard.is_some() || check.assumption.is_some());
+                if executable && reason != "-" && let Some(category) = category {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Residual(_) | Outcome::Unresolved(_) | Outcome::ProbeOverflow { .. }) { unresolved += 1; } else { classified += 1; }
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
+                if let (true, Some(class)) = (executable, category) {
+                    let status = match class {
+                        1 => "failing_now",
+                        2 => "failing_after_assumptions",
+                        4 => "value_dependent",
+                        _ => "unresolved_or_tainted",
+                    };
+                    let _ = write!(text, " finding={status} reason={reason:?}");
+                }
                 if let Some(records) = check.records {
                     records.write_to(text);
                 }

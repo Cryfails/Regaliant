@@ -4,7 +4,7 @@ use crate::gpu::native_frame::{
     effects::{FlipInfo, Words},
     issue::allwhy::{CollectWithWhatIf, StrictCensus},
 };
-use crate::seal_audit::{self, AuditMode, Direction, DomainProof, LiveOnlyProof, Proofs};
+use crate::seal_audit::{self, AuditMode, Direction, DomainProof, Proofs};
 use rdna::seal::{RowKey, Run, WitnessBatch, registry::SiteOwner};
 use std::{cell::Cell, ops::Range, sync::Mutex, time::Duration};
 
@@ -524,18 +524,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
     ]
 }
 
-pub(crate) fn live_only_proofs() -> [LiveOnlyProof<'static>; 1] {
-    [LiveOnlyProof {
-        row: RowKey {
-            family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/reader.rs::load_pairs",
-            check: "site.b0dc05cb93d6.1", part: "0",
-            prerequisite: "reached reader or stage decision under the named prerequisites",
-        },
-        boundary: SiteOwner { file: "crates/runtime/src/gpu/native_frame/reader.rs", function: "Reader<D>::load_pairs" },
-        reason: "the probe samples game heap allocations after the title loader installs in-process hooks",
-        reference: "loader::load, heapprobe::install_hooks and the no-game replay entry in main",
-    }]
-}
+pub(crate) use super::seal_boundaries::live_only_proofs;
 
 #[test]
 fn fixtrreadb_sealed_reader() {

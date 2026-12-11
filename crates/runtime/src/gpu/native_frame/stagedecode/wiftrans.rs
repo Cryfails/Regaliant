@@ -3467,7 +3467,8 @@ impl Visit<'_, '_> {
                 let plain = plain_spec(spec);
                 let inputs = lowering_seal::Inputs { modes, code: &code.insts, plan, spec: &plain };
                 let translated = if let Some(run) = run {
-                    let operands = capture.operands(at.cmd(), stage.part, modes.digest_bits(), "captured graphics specialization");
+                    let operands = capture.lowering_operands(at.cmd(), stage.part, modes.digest_bits(),
+                        "captured graphics specialization", code.hash, &plain);
                     let native = modes.translate_sealed::<true>(&code.insts, plan, &plain, batch, operands, |row| emission.push(row));
                     let lower = || lowering_seal::adopt_lowering_with(&mut rdna::seal::Evaluation::off(), || native, |_| {});
                     if let Some((shader, physical)) = crate::gpu::offer::shader_current().zip(crate::gpu::offer::current()) {

@@ -457,6 +457,163 @@ fn pixel_modes(regs: &Regs) -> [Option<(u32, u32)>; 2] {
     cases
 }
 
+fn pixel_mode_proved(regs: &Regs) -> bool {
+    use super::super::super::msaa;
+    regs.proven_addr(AA) && (!matches!(msaa::log2_samples(regs), Ok(1..))
+        || context(regs, EQAA).is_some_and(|word| word >> 4 & 7 != 0 || regs.proven_addr(SPI_PS_INPUT_ADDR)))
+}
+
+pub(super) fn exact_pixel_prefix(regs: &Regs) -> pixel_seal::Inputs {
+    let mode = pixel_mode_proved(regs);
+    let folded = folded();
+    let slots = if mode && [SPI_PS_INPUT_ADDR, SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, SPI_SHADER_COL_FORMAT, SPI_BARYC_CNTL]
+        .into_iter().all(|addr| regs.proven_addr(addr))
+        && folded.pixel.iter().all(|pin| regs.proven_addr(pin.addr))
+        && folded.pixel_choices.iter().all(|choice| regs.proven_addr(choice.addr))
+    {
+        pixel_input_count(regs.by_addr(SPI_PS_IN_CONTROL))
+    } else {
+        None
+    };
+    let controls = slots.map_or(0, |count| (0..count)
+        .find(|slot| !regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot))
+        .unwrap_or(count));
+    pixel_seal::Inputs::ExactPrefix { mode, controls, wrap: slots == Some(controls) }
+}
+
+// These are inputs to the native consumer, with only the named guard sealed.
+// For mode, the native decoder projects the two three-bit sample fields and
+// the one coverage bit. For later guards, Single and Multi share the same
+// prerequisites, and PerSample is the only other prerequisite class.
+pub(super) fn pixel_partitions(regs: &Regs, mut visit: impl FnMut(&Regs, pixel_seal::Guard, &'static str)) {
+    use pixel_seal::Guard;
+
+    let aa = context(regs, AA).map(|word| word & 7);
+    let iter = context(regs, EQAA).map(|word| word >> 4 & 7);
+    let coverage = context(regs, SPI_PS_INPUT_ADDR).map(|word| word & (1 << 14));
+    if !pixel_mode_proved(regs) {
+        let mut trial = regs.clone();
+        let mut seen = [false; 3];
+        for raster in (0..8).filter(|&value| aa.is_none_or(|known| value == known)) {
+            for shader in (0..8).filter(|&value| iter.is_none_or(|known| value == known)) {
+                for address in [0, 1 << 14].into_iter().filter(|&value| coverage.is_none_or(|known| value == known)) {
+                    use translate::SampleMode;
+                    let mode = super::super::super::msaa::pixel_mode_fields(raster, || shader, address);
+                    let (index, class) = match mode {
+                        SampleMode::Single => (0, "single_sample_mode"),
+                        SampleMode::Multi => (1, "coverage_multisample_mode"),
+                        SampleMode::PerSample => (2, "per_sample_mode"),
+                    };
+                    if !seen[index] {
+                        seen[index] = true;
+                        set_unknown(regs, &mut trial, AA, raster);
+                        set_unknown(regs, &mut trial, EQAA, shader << 4);
+                        set_unknown(regs, &mut trial, SPI_PS_INPUT_ADDR, address);
+                        visit(&trial, Guard::Mode, class);
+                    }
+                }
+            }
+        }
+    }
+
+    let count = context(regs, SPI_PS_IN_CONTROL).map(|word| word & 63);
+    let control_addr = |slot| SPI_PS_INPUT_CNTL_0 + 4 * slot;
+    if count.is_some_and(|count| count > 32 || (0..count).all(|slot| regs.proven_addr(control_addr(slot)))) {
+        return;
+    }
+    let reserved = folded().cntl_mask;
+    for (per_sample, pair) in pixel_modes(regs).into_iter().enumerate() {
+        let Some((raster, shader)) = pair else { continue };
+        let Some(mut trial) = pixel_prefix(regs, per_sample != 0, raster, shader) else { continue };
+        let control = trial.by_addr(SPI_PS_IN_CONTROL) & !63;
+        // NUM_INTERP's six bits enter this guard only as <=32. Larger
+        // values stop before the control array. Smaller ones declare a prefix.
+        if count.is_none() {
+            for (value, class) in [(0, "num_interp_in_bounds"), (33, "num_interp_out_of_bounds")] {
+                set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | value);
+                visit(&trial, Guard::Count, class);
+            }
+        }
+        // All-zero formats pass every native MRT nibble if the word is missing.
+        // A held refusal stays in place and blocks the subsequent guards.
+        set_unknown(regs, &mut trial, SPI_SHADER_COL_FORMAT, 0);
+        let last = count.unwrap_or(32);
+        for addr in (0..last).map(control_addr) {
+            set_unknown(regs, &mut trial, addr, 0);
+        }
+        for slot in 0..last {
+            let addr = control_addr(slot);
+            set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | (slot + 1));
+            if regs.proven_addr(addr) {
+                if count.is_none() {
+                    visit(&trial, Guard::Control(slot), "declared_held_control");
+                }
+            } else {
+                // The native order is reserved bits, then the joint OFFSET/
+                // FLAT_SHADE predicate. Any set reserved bit takes the first
+                // exit. With those clear, an invalid pair or a valid pair
+                // exhausts the remaining branch choices.
+                for (word, class) in [(reserved, "reserved_control_bits"), (63, "unsupported_offset_flat_pair"), (0, "accepted_control")] {
+                    set_unknown(regs, &mut trial, addr, word);
+                    visit(&trial, Guard::Control(slot), class);
+                }
+            }
+        }
+        // For a fixed count, all missing valid controls set to zero show
+        // whether the held controls already require wrap. For an unknown
+        // count, the empty prefix is the zero class. In either case, one
+        // valid interpolated control with a nonzero channel mask suffices:
+        // the native stage ORs wrap over all valid, declared controls.
+        set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | count.unwrap_or(0));
+        visit(&trial, Guard::Wrap, "no_added_wrap_in_declared_prefix");
+        if let Some(slot) = (0..last).find(|&slot| {
+            let addr = control_addr(slot);
+            context(regs, addr).is_none_or(|word| pixel_input_wrap(word) != 0)
+        }) {
+            let addr = control_addr(slot);
+            // The smallest prefix reaching this control avoids unrelated
+            // later refusals. If this word or an earlier held word refuses,
+            // every larger prefix also stops before the wrap guard.
+            set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | (slot + 1));
+            set_unknown(regs, &mut trial, addr, 1 << 13);
+            visit(&trial, Guard::Wrap, "nonzero_wrap_in_declared_prefix");
+        }
+    }
+}
+
+fn pixel_prefix(regs: &Regs, per_sample: bool, aa: u32, iter: u32) -> Option<Regs> {
+    let mut trial = regs.clone();
+    set_unknown(regs, &mut trial, AA, aa);
+    set_unknown(regs, &mut trial, EQAA, iter << 4);
+    let f = folded();
+    let mut rules = folded_clauses(&f.pixel, &f.pixel_choices, pixel_free_fields(per_sample));
+    if per_sample {
+        rules.extend([
+            Clause::fixed(SPI_BARYC_CNTL, 3 << 16, 2 << 16),
+            Clause::fixed(SPI_PS_INPUT_ADDR, 1 << 14, 0),
+        ]);
+    }
+    let mut grouped = BTreeMap::<u32, Vec<_>>::new();
+    for rule in &rules {
+        let addr = if rule.addr == SPI_PS_INPUT_ENA { SPI_PS_INPUT_ADDR } else { rule.addr };
+        grouped.entry(addr).or_default().push(rule);
+    }
+    grouped.entry(SPI_PS_INPUT_ADDR).or_default();
+    for (addr, rules) in grouped {
+        let mut word = known(regs, addr);
+        if addr == SPI_PS_INPUT_ADDR {
+            let enable = known(regs, SPI_PS_INPUT_ENA);
+            word = word.extend(enable.mask, enable.bits)?;
+        }
+        let bits = satisfying(word, &rules)?;
+        set_unknown(regs, &mut trial, addr, bits);
+        if addr == SPI_PS_INPUT_ADDR {
+            set_unknown(regs, &mut trial, SPI_PS_INPUT_ENA, bits);
+        }
+    }
+    Some(trial)
+}
+
 fn pixel_clauses(regs: &Regs, per_sample: bool, barycentric: bool, interlock: bool) -> Vec<Clause> {
     let f = folded();
     let mut clauses = folded_clauses(&f.pixel, &f.pixel_choices, pixel_free_fields(per_sample));

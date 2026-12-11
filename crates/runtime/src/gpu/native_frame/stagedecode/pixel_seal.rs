@@ -111,32 +111,54 @@ pub(super) struct RecordPixel<F> {
     pub batch: F,
     pub run: Option<Run>,
     pub at: At,
-    pub varied: bool,
+    pub inputs: Inputs,
     pub barycentric: bool,
+    pub next_control: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Guard { Mode, Count, Control(u32), Wrap }
+
+#[derive(Clone, Copy)]
+pub(super) enum Inputs {
+    Exact,
+    ExactPrefix { mode: bool, controls: u32, wrap: bool },
+    Partition { guard: Guard, representative: &'static str },
 }
 
 impl<F: FnMut(&mut dyn FnMut(&mut WitnessBatch))> RecordPixel<F> {
     fn record<R>(
-        &mut self, rows: &[(RowKey<'static>, bool)], domain: &'static str,
+        &mut self, guard: Guard, rows: &[(RowKey<'static>, bool)], domain: &'static str,
         reached: impl Fn(RowKey<'static>) -> bool,
         mut evaluate: impl FnMut(&mut Evaluation<'_, On>) -> R,
     ) -> Option<R> {
         let mut result = None;
         let run = self.run?;
-        let (at, varied, barycentric) = (self.at, self.varied, self.barycentric);
+        let representative = match self.inputs {
+            Inputs::Exact => None,
+            Inputs::ExactPrefix { mode, controls, wrap } => match guard {
+                Guard::Mode if mode => None,
+                Guard::Control(slot) if slot < controls => None,
+                Guard::Wrap if wrap => None,
+                _ => return None,
+            },
+            Inputs::Partition { guard: selected, representative } if guard == selected => Some(representative),
+            Inputs::Partition { .. } => return None,
+        };
+        let (at, barycentric) = (self.at, self.barycentric);
         (self.batch)(&mut |batch| {
             for &(row, row_varied) in rows {
-                if row_varied != varied || !reached(row) { continue; }
+                if row_varied != representative.is_some() || !reached(row) { continue; }
                 let mut evaluation = Evaluation::<On>::begin(batch, || Input {
                     row, scenario: "adopted_pixel_plan", class: "native_pixel_input", run,
                     occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
-                    provenance: if varied {
+                    provenance: if let Some(representative) = representative {
                         Provenance::Varied {
-                            domain, representative: "native pixel-stage input",
-                            preserved: "remaining registers and device offer",
+                            domain, representative,
+                            preserved: "proved command-time registers and the device offer",
                         }
                     } else {
-                        Provenance::Exact { facts: "proved pixel-stage registers and the current device offer" }
+                        Provenance::Exact { facts: "proved operands and prerequisites of the reached pixel guard" }
                     },
                     device_offer: u64::from(barycentric), specialization: "pixel_register_plan",
                 });
@@ -149,27 +171,29 @@ impl<F: FnMut(&mut dyn FnMut(&mut WitnessBatch))> RecordPixel<F> {
 
 impl<F: FnMut(&mut dyn FnMut(&mut WitnessBatch))> PixelPlan for RecordPixel<F> {
     fn sample_mode(&mut self, regs: &Regs, input: u32) -> SampleMode {
-        self.record(MODE, "all raster and iteration encodings and both coverage-bit values", |_| true,
+        self.record(Guard::Mode, MODE, "all raster and iteration encodings and both coverage-bit values", |_| true,
             |evaluation| adopt_sample_mode(evaluation, regs, input))
             .unwrap_or_else(|| NativePixel.sample_mode(regs, input))
     }
 
     fn count(&mut self, count: u32) -> bool {
-        self.record(COUNT, "all 64 NUM_INTERP encodings", |_| true,
+        self.record(Guard::Count, COUNT, "NUM_INTERP 0 through 32 or 33 through 63", |_| true,
             |evaluation| adopt_field(evaluation, Field::InputCount(count)))
             .unwrap_or_else(|| NativePixel.count(count))
     }
 
     fn control(&mut self, word: u32, mask: u32) -> Control {
         let barycentric = self.barycentric;
-        self.record(CONTROLS, "reserved-bit classes and each correlated OFFSET, FLAT_SHADE and CYL_WRAP encoding",
+        let slot = self.next_control;
+        self.next_control += 1;
+        self.record(Guard::Control(slot), CONTROLS, "declared slot; reserved bits and correlated OFFSET and FLAT_SHADE",
             |row| row.check != "site.5e6155cb608f.1" || !barycentric,
             |evaluation| adopt_control(evaluation, word, mask))
             .unwrap_or_else(|| NativePixel.control(word, mask))
     }
 
     fn wrap(&mut self, barycentric: bool, needed: bool) -> bool {
-        self.record(WRAP, "both device offers and zero or nonzero native wrap",
+        self.record(Guard::Wrap, WRAP, "declared valid inputs; zero or nonzero aggregate native wrap at the captured device offer",
             |row| row.check != "site.ce30bf9c8bab.1" || needed,
             |evaluation| adopt_field(evaluation, Field::InputWrap { barycentric, needed }))
             .unwrap_or_else(|| NativePixel.wrap(barycentric, needed))

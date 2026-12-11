@@ -65,6 +65,32 @@ fn context(regs: &Regs, addr: u32) -> Option<u32> {
     regs.proven_addr(addr).then(|| targets::ctx(regs, addr))
 }
 
+pub(super) fn seal_pixel_partitions<C: Census>(
+    stages: &NativeStages<C>, regs: &Regs, at: At, run: rdna::seal::Run, batch: &mut rdna::seal::WitnessBatch,
+) {
+    let mut record = |trial: &Regs, inputs| {
+        // Each partition is a hypothetical register-plan consumption. It
+        // can stop at an earlier native guard and never enters translation.
+        let _ = stages.adopt_pixel_registers::<false, false, _, _>(
+            trial, crate::gpu::offer_modes::current(),
+            &mut rdna::seal::Evaluation::off(), &mut rdna::seal::Evaluation::off(),
+            pixel_seal::RecordPixel {
+                batch: |record: &mut dyn FnMut(&mut rdna::seal::WitnessBatch)| record(batch),
+                run: Some(run), at, inputs,
+                barycentric: stages.device.barycentric, next_control: 0,
+            },
+            native_pixel_interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
+        );
+    };
+    let exact = spec_domain::exact_pixel_prefix(regs);
+    if matches!(exact, pixel_seal::Inputs::ExactPrefix { mode: true, .. }) {
+        record(regs, exact);
+    }
+    spec_domain::pixel_partitions(regs, |trial, guard, representative| {
+        record(trial, pixel_seal::Inputs::Partition { guard, representative });
+    });
+}
+
 fn masked(word: Option<u32>, mask: u32, expected: u32) -> Outcome {
     if mask == 0 {
         Outcome::Exact(true)
@@ -1085,8 +1111,7 @@ pub(super) mod tests {
         for (header, control, object_branch, pixel_branch) in [
             (Header::Registered, 0, "translation.stage.object.registered", "translation.pixel.control.accept"),
             (Header::Registered, 63, "translation.stage.object.registered", "translation.pixel.control.offset"),
-            // Run-all still builds the independent register spec after the program is refused.
-            (Header::Unread, 0, "translation.stage.object.refused", "translation.pixel.control.accept"),
+            (Header::Headerless, 0, "translation.stage.object.headerless", "translation.pixel.control.accept"),
         ] {
             assert!(regs.write_by_addr(SPI_PS_INPUT_CNTL_0, control));
             let stages: ShaderFixture<NoDiag> = ShaderFixture::new(ADDR, &[END_PGM], header, DeviceFacts::default());
@@ -1101,6 +1126,117 @@ pub(super) mod tests {
             assert!(reached("site.1ca5613b7342.1", "translation.pixel.mode.single"));
             assert!(reached("site.5e6155cb608f.1", pixel_branch));
         }
+    }
+
+    #[test]
+    fn replay_adopts_the_native_object_stop_before_either_program() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let arena = OneRun { base: ADDR, bytes: END_PGM.to_le_bytes().to_vec(), save_holes: Vec::new() };
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        let mut regs = iface_baseline().proven_for_test();
+        for (header, reason) in [
+            (Header::Unread, refusal::SHADER_HEADER_UNREAD),
+            (Header::DifferentProgram, refusal::SHADER_HEADER_PROGRAM_DIFFERS),
+            (Header::NoProgramRegister, refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER),
+        ] {
+            for site in [ES_PGM_LO, PS_PGM_LO] {
+                regs.set(Space::Sh, ES_PGM_LO, 0);
+                regs.set(Space::Sh, PS_PGM_LO, 0);
+                regs.set(Space::Sh, site, (ADDR >> 8) as u32);
+                let mut stages: ShaderFixture<NoDiag> = ShaderFixture::new(ADDR, &[END_PGM], header, DeviceFacts::default());
+                if matches!(header, Header::DifferentProgram) {
+                    let (_, lookup) = stages.inspect_replay_object(ADDR, &arena).unwrap();
+                    assert_eq!(lookup, Lookup::Absent);
+                    assert_eq!(NativeStages::<NoDiag>::program_words(&arena, ADDR, lookup), Ok(vec![END_PGM]));
+                }
+                assert_eq!(stages.prepare_stages(&regs, &mem).err(), Some(reason));
+
+                let mut scope = Scope::default();
+                scope.shader_checks.start_sealed_replay();
+                let mut visit = Visit { at: AT, regs: &regs, mem: &mem, instance_table: false, unrun: None, scope: &mut scope };
+                let stage = if site == ES_PGM_LO { VERTEX } else { PIXEL };
+                assert_eq!(visit.stage_object(&stages, stage).err(), Some(reason));
+
+                let mut scope = Scope::default();
+                scope.shader_checks.start_sealed_replay();
+                stages.what_if_stages(AT, &regs, &mem, false, None, &mut scope);
+                let batch = On::seal_batch(&mut scope);
+                assert_eq!(batch.events().filter(|(event, _, _)| event.branch() == "translation.stage.object.refused").count(), outcome_seal::OBJECT_E.len());
+                assert!(!batch.events().any(|(event, _, _)| event.predicate() == "translation.stage.program" || event.predicate().starts_with("translation.pixel.")));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_seals_only_pixel_partitions_from_unproved_inputs() {
+        use rdna::seal::{Provenance, Run};
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let arena = OneRun { base: ADDR, bytes: END_PGM.to_le_bytes().to_vec(), save_holes: Vec::new() };
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        let mut baseline = iface_baseline().proven_for_test();
+        baseline.set(Space::Sh, ES_PGM_LO, (ADDR >> 8) as u32);
+        baseline.set(Space::Sh, PS_PGM_LO, (ADDR >> 8) as u32);
+        assert!(baseline.write_by_addr(SPI_PS_IN_CONTROL, 32));
+        let last = SPI_PS_INPUT_CNTL_0 + 4 * 31;
+        let run = |regs: &Regs, barycentric| {
+            let stages: ShaderFixture<NoDiag> = ShaderFixture::new(ADDR, &[END_PGM], Header::Registered, DeviceFacts { barycentric, ..DeviceFacts::default() });
+            let mut scope = Scope::default();
+            scope.shader_checks.start_sealed_replay();
+            stages.what_if_stages(AT, regs, &mem, false, None, &mut scope);
+            let mut varied = std::collections::BTreeSet::new();
+            let mut exact = std::collections::BTreeSet::new();
+            for (event, _, input) in On::seal_batch(&mut scope).events() {
+                assert!(matches!(input.run, Run::Replay { .. }));
+                match input.provenance {
+                    Provenance::Varied { .. } => { varied.insert(event.branch()); }
+                    Provenance::Exact { .. } => { exact.insert(event.branch()); }
+                    _ => {}
+                }
+            }
+            (varied, exact)
+        };
+        let (varied, exact) = run(&baseline, false);
+        assert!(!varied.iter().any(|branch| branch.starts_with("translation.pixel.")));
+        assert!(exact.contains("translation.pixel.mode.single"));
+        let mut lazy = baseline.clone();
+        lazy.unprove_addr(0x28804);
+        let (varied, exact) = run(&lazy, false);
+        assert!(!varied.iter().any(|branch| branch.starts_with("translation.pixel.mode.")));
+        assert!(exact.contains("translation.pixel.mode.single"));
+        let mut sample = baseline.clone();
+        for addr in [0x28be0, 0x28804, SPI_PS_INPUT_ADDR] {
+            sample.unprove_addr(addr);
+        }
+        let (modes, _) = run(&sample, false);
+        for route in ["translation.pixel.mode.single", "translation.pixel.mode.multi", "translation.pixel.mode.per_sample"] {
+            assert!(modes.contains(route));
+        }
+        let mut held_iter = baseline.clone();
+        assert!(held_iter.write_by_addr(0x28804, 2 << 4));
+        held_iter.unprove_addr(0x28be0);
+        let (modes, _) = run(&held_iter, false);
+        assert!(modes.contains("translation.pixel.mode.single"));
+        assert!(modes.contains("translation.pixel.mode.per_sample"));
+        assert!(!modes.contains("translation.pixel.mode.multi"));
+        let mut count = baseline.clone();
+        count.unprove_addr(SPI_PS_IN_CONTROL);
+        let (counts, _) = run(&count, false);
+        assert!(counts.contains("translation.field.input_count.pass"));
+        assert!(counts.contains("translation.field.input_count.fail"));
+        let mut control = baseline.clone();
+        control.unprove_addr(last);
+        let (branches, _) = run(&control, false);
+        for branch in ["translation.pixel.control.accept", "translation.pixel.control.bits", "translation.pixel.control.offset",
+            "translation.field.input_wrap.pass", "translation.field.input_wrap.fail"] {
+            assert!(branches.contains(branch), "{branch}");
+        }
+        assert!(!run(&control, true).0.contains("translation.field.input_wrap.fail"));
+        assert!(control.write_by_addr(SPI_PS_INPUT_CNTL_0, 63));
+        let (blocked, _) = run(&control, false);
+        assert!(!blocked.iter().any(|branch| branch.starts_with("translation.pixel.control.") || branch.starts_with("translation.field.input_wrap.")));
+        assert!(control.write_by_addr(SPI_PS_IN_CONTROL, 0));
+        let (inactive, _) = run(&control, false);
+        assert!(!inactive.iter().any(|branch| branch.starts_with("translation.pixel.control.") || branch.starts_with("translation.field.input_wrap.")));
     }
 
     pub(crate) fn audit_stage_fixtures() {
@@ -1485,6 +1621,11 @@ pub(super) fn stages<C: Census>(
     unrun: Option<BookRef<'_>>,
     scope: &mut Scope,
 ) {
+    let mut visit = Visit { at, regs, mem, instance_table, unrun, scope };
+    // prepare_stages resolves both objects before it prepares either stage.
+    let Ok(vertex_object) = visit.stage_object(stages, VERTEX) else { return };
+    let Ok(pixel_object) = visit.stage_object(stages, PIXEL) else { return };
+    let scope = &mut *visit.scope;
     let vertex = context(regs, VGT_SHADER_STAGES_EN);
     if let Some(word) = vertex {
         let pass = replay_field(scope, at, Field::VertexLegacy(word), false);
@@ -1518,15 +1659,7 @@ pub(super) fn stages<C: Census>(
         at,
         scope,
     );
-    let mut visit = Visit {
-        at,
-        regs,
-        mem,
-        instance_table,
-        unrun,
-        scope,
-    };
-    visit.stage(stages, VERTEX);
+    visit.stage(stages, VERTEX, vertex_object);
     let pixel = PIXEL.address(regs);
     if let Some(addr) = pixel {
         let enabled = replay_field(visit.scope, at, Field::PixelEnable(addr), false);
@@ -1534,12 +1667,10 @@ pub(super) fn stages<C: Census>(
         for site in [sites::PROGRAM_PIXEL_DISABLED, sites::PROGRAM_PIXEL_EXIT, sites::SURVEY_PS_DISABLE, sites::SURVEY_PS_DISABLE_EXIT] {
             visit.source(PIXEL, site, Outcome::Exact(enabled), Some(addr), "-");
         }
-        if !enabled {
-            visit.program_address(PIXEL);
-        } else {
+        if enabled {
             pixel_registers(regs, stages.device.barycentric, at, visit.scope);
             visit.semantics(stages, addr);
-            visit.stage(stages, PIXEL);
+            visit.stage(stages, PIXEL, pixel_object);
         }
     } else {
         // The two MEM_BASE halves are independent. PGM_HI bits above bit 7
@@ -1586,7 +1717,7 @@ pub(super) fn stages<C: Census>(
             });
         }
         if can_enable || can_disable {
-            visit.stage(stages, PIXEL);
+            visit.stage(stages, PIXEL, pixel_object);
         }
     }
 }
@@ -1820,6 +1951,12 @@ struct ProgramSample {
     tainted: bool,
 }
 
+struct StageRegistration {
+    addr: u64,
+    lookup: Option<Lookup>,
+    slot: Option<u16>,
+}
+
 struct Visit<'a, 'm> {
     at: At,
     regs: &'a Regs,
@@ -2004,7 +2141,7 @@ impl Visit<'_, '_> {
         self.check(stage, check, Outcome::Unresolved(why), None, "-");
     }
 
-    fn stage<C: Census>(&mut self, stages: &NativeStages<C>, stage: Stage) {
+    fn stage<C: Census>(&mut self, stages: &NativeStages<C>, stage: Stage, registration: Option<StageRegistration>) {
         let vertex = stage.part == VERTEX.part;
         let kind = if vertex {
             StageKind::Vertex
@@ -2019,7 +2156,7 @@ impl Visit<'_, '_> {
             None,
             "-",
         );
-        let Some(program) = self.program(stages, stage) else {
+        let Some(program) = registration.and_then(|object| self.program(stages, stage, object)) else {
             self.stage_spec(stages, stage, None);
             self.residual(stage, Check::Plan, "program_subtree_unavailable");
             self.residual(
@@ -2401,16 +2538,20 @@ impl Visit<'_, '_> {
         }
     }
 
-    fn program<C: Census>(
+    fn stage_object<C: Census>(
         &mut self,
         stages: &NativeStages<C>,
         stage: Stage,
-    ) -> Option<ProgramSample> {
+    ) -> Result<Option<StageRegistration>, &'static str> {
         let address = self.program_address(stage);
         let Some(addr) = address else {
             self.residual(stage, Check::ProgramAddress, "program_registers_unproved");
-            return None;
+            return Ok(None);
         };
+        // The native registration entry does not consult the registry at zero.
+        if addr == 0 {
+            return Ok((stage.part == VERTEX.part).then_some(StageRegistration { addr, lookup: None, slot: None }));
+        }
         let extra = HeaderAux { mem: self.mem, unrun: self.unrun };
         let version = self.mem.arena.content_stamp().map(|stamp| {
             (stamp, self.unrun.map_or(0, |book| book.log_len()), self.unrun.map_or(0, |book| book.unknown()))
@@ -2441,18 +2582,14 @@ impl Visit<'_, '_> {
                 Check::Registration,
                 "shader_registration_unavailable",
             );
-            return None;
+            return Ok(None);
         };
         let registered = outcome_seal::replay(self.scope, self.at, false, outcome_seal::OBJECT_E,
             |evaluation| outcome_seal::adopt_object(evaluation, object),
             || outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object),
         );
-        let slot = registered.as_ref().ok().and_then(|registered| match registered.instance {
-            Instance::Slot(slot) => Some(u16::from(slot)),
-            Instance::NoSlot | Instance::Unread => None,
-        });
         let has_header = registered.as_ref().is_ok_and(|registered| registered.header.is_some());
-        let hole = registered.err();
+        let hole = registered.as_ref().err().copied();
         let registration = predicate::registration_visit(hole);
         record_stage(
             self.scope,
@@ -2462,9 +2599,30 @@ impl Visit<'_, '_> {
             Some(addr),
             hole.unwrap_or("-"),
         );
+        // Use the native object's result before looking at its program lookup.
+        // A mismatched header can carry Lookup::Absent and still stop the draw.
+        let registered = registered?;
         if !has_header {
             self.held_registration(stages, stage, addr);
         }
+        let slot = match registered.instance {
+            Instance::Slot(slot) => Some(u16::from(slot)),
+            Instance::NoSlot | Instance::Unread => None,
+        };
+        Ok(Some(StageRegistration { addr, lookup: Some(lookup), slot }))
+    }
+
+    fn program<C: Census>(
+        &mut self,
+        stages: &NativeStages<C>,
+        stage: Stage,
+        StageRegistration { addr, lookup, slot }: StageRegistration,
+    ) -> Option<ProgramSample> {
+        let lookup = lookup.or_else(|| stages.inspect_object(addr).map(|(_, lookup)| lookup));
+        let Some(lookup) = lookup else {
+            self.residual(stage, Check::Registration, "shader_program_lookup_unavailable");
+            return None;
+        };
         let observed = Tried::new(self.mem.arena);
         let mut raw = if let Lookup::Registered { size, .. } = lookup {
             Some(NativeStages::<C>::registered_words(&observed, addr, size))
@@ -2826,6 +2984,9 @@ impl Visit<'_, '_> {
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
         let exact = proved_except_color && (vertex || regs.proven_addr(SPI_SHADER_COL_FORMAT) && pixel_slots_proved());
+        if !vertex && !exact && let Some(run) = self.scope.shader_checks.seal_run() {
+            seal_pixel_partitions(stages, regs, self.at, run, On::seal_batch(self.scope));
+        }
         let stand_in = if exact {
             None
         } else {
@@ -2862,7 +3023,8 @@ impl Visit<'_, '_> {
                             record(<rdna::seal::On as Policy>::seal_batch(&mut scope));
                         },
                         run: pixel_run,
-                        at: self.at, varied: false, barycentric: stages.device.barycentric,
+                        at: self.at, inputs: pixel_seal::Inputs::Exact,
+                        barycentric: stages.device.barycentric, next_control: 0,
                     },
                     interface,
                     |slot, word| outcome_seal::replay_mrt_class(&mut scope.borrow_mut(), self.at, slot, word),

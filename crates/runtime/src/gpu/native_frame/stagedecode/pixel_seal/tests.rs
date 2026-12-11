@@ -14,13 +14,13 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
         if let Ok(spec) = &native {
             assert_eq!(spec.sample_mode, expected_mode);
         }
-        for varied in [false, true] {
+        {
             let before = batch.events().count();
             let got = stages.adopt_pixel_registers::<false, false, _, _>(
                 regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
                 RecordPixel {
                     batch: |record: &mut dyn FnMut(&mut WitnessBatch)| record(&mut batch),
-                    run: Some(Run::Fixture), at, varied, barycentric,
+                    run: Some(Run::Fixture), at, inputs: Inputs::Exact, barycentric, next_control: 0,
                 },
                 native_pixel_interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
             );
@@ -30,12 +30,12 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
                 SampleMode::Multi => "translation.pixel.mode.multi",
                 SampleMode::PerSample => "translation.pixel.mode.per_sample",
             };
-            assert_row_branches(&batch, before, varied, MODE, |_| Some(mode));
-            assert_row_branches(&batch, before, varied, COUNT, |_| count);
-            assert_row_branches(&batch, before, varied, CONTROLS, |row| {
+            assert_exact_branches(&batch, before, MODE, |_| Some(mode));
+            assert_exact_branches(&batch, before, COUNT, |_| count);
+            assert_exact_branches(&batch, before, CONTROLS, |row| {
                 if row.check == "site.5e6155cb608f.1" && barycentric { None } else { control }
             });
-            assert_row_branches(&batch, before, varied, WRAP, |row| {
+            assert_exact_branches(&batch, before, WRAP, |row| {
                 if row.check == "site.ce30bf9c8bab.1" && !wrap_needed { None } else { wrap }
             });
         }
@@ -122,14 +122,28 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
         set(&mut regs, SPI_PS_IN_CONTROL, slot + 1);
         check(&regs, false, SampleMode::Single, count_pass, Some("translation.pixel.control.offset"), None, Some("ps_input_offset"), false);
     }
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let stages: NativeStages = NativeStages::with_device(false, DeviceFacts::default());
+    for missing in [
+        &[0x28be0, 0x28804, SPI_PS_INPUT_ADDR][..],
+        &[SPI_PS_IN_CONTROL],
+        &[SPI_PS_INPUT_CNTL_0],
+    ] {
+        let mut partial = base.clone();
+        set(&mut partial, SPI_PS_IN_CONTROL, 1);
+        for &address in missing {
+            partial.unprove_addr(address);
+        }
+        wiftrans::seal_pixel_partitions(&stages, &partial, at, Run::Fixture, &mut batch);
+    }
     batch
 }
 
-fn assert_row_branches(
-    batch: &WitnessBatch, before: usize, varied: bool, rows: &[(RowKey<'static>, bool)],
+fn assert_exact_branches(
+    batch: &WitnessBatch, before: usize, rows: &[(RowKey<'static>, bool)],
     branch: impl Fn(RowKey<'static>) -> Option<&'static str>,
 ) {
-    for &(row, _) in rows.iter().filter(|(_, row_varied)| *row_varied == varied) {
+    for &(row, _) in rows.iter().filter(|(_, row_varied)| !*row_varied) {
         let mut branches = batch.events().skip(before).filter(|(_, _, input)| input.row == row).map(|(event, _, _)| event.branch());
         if let Some(branch) = branch(row) {
             assert!(branches.any(|actual| actual == branch), "{}: {branch}", row.check);

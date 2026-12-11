@@ -109,6 +109,13 @@ impl WriteHomes {
         })
     }
 
+    /// The newest home may be unknown from a skipped writer or from the
+    /// native depth writer having no guest metadata bytes to export.
+    pub(in crate::gpu::native_frame::images) fn has_skipped_writer(&self, start: u64, end: u64) -> bool {
+        let from = self.map.range(..=start).next_back().map_or(start, |(&k, _)| k);
+        self.map.range(from..end).any(|(_, &(e, home, _))| e > start && home == Home::Unknown(hole::READ_BEFORE_WRITE))
+    }
+
     /// Whether every byte of `[start, end)` has a home and `pred` holds of each piece (the span is wholly one kind of home).
     pub(in crate::gpu::native_frame::images) fn all_of(&self, start: u64, end: u64, pred: impl Fn(&Home) -> bool) -> bool {
         let mut at = start;

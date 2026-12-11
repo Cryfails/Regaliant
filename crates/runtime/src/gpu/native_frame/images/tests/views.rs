@@ -70,7 +70,7 @@ impl Rig {
     }
 
     /// Submits what is recorded and waits; the store's upload buffers are free after.
-    fn flush(&mut self, store: &mut NativeImages) {
+    fn flush<D: ImageDiagnostics>(&mut self, store: &mut NativeImages<D>) {
         self.rec.submit_wait().expect("submit");
         store.release_staging();
     }
@@ -108,7 +108,7 @@ fn usage_of_purpose(p: Purpose) -> vk::ImageUsageFlags {
     }
 }
 
-fn next_command(store: &mut NativeImages) {
+fn next_command<D: ImageDiagnostics>(store: &mut NativeImages<D>) {
     store.ledger.cmd += 1;
 }
 
@@ -315,7 +315,7 @@ fn pattern(texel: usize) -> Vec<u8> {
 }
 
 /// Writes `bytes` (tightly packed texels of one 64x64 plane) into the `copy` aspect of `image` with `vkCmdCopyBufferToImage`.
-fn put_plane(rig: &mut Rig, store: &mut NativeImages, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy: vk::ImageAspectFlags, bytes: &[u8]) {
+fn put_plane<D: ImageDiagnostics>(rig: &mut Rig, store: &mut NativeImages<D>, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy: vk::ImageAspectFlags, bytes: &[u8]) {
     rig.flush(store);
     let c = gvk::ctx();
     let (buf, mem, ptr) = c.host_buffer(bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).expect("host buffer");
@@ -440,8 +440,8 @@ fn a_pre_draw_copy_of_the_depth_plane_holds_the_planes_bytes_and_is_counted() {
         eprintln!("{what} skipped: the device has no depth attachment with transfers for D32_SFLOAT");
         return;
     }
-    let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == PREDRAW_COPY).map(|(_, c)| c);
-    let mut store = NativeImages::new();
+    let row = |s: &NativeImages<ImageCensusOnly>| s.census_names().into_iter().find(|(n, _)| *n == PREDRAW_COPY).map(|(_, c)| c);
+    let mut store = NativeImages::<ImageCensusOnly>::with_diagnostics();
     let mut sink = Sink;
     let pat = pattern(4);
     let depth = store.target(&mut rig.io(&mut sink), depth_target(B, vk::Format::D32_SFLOAT), Made::Depth, None, None).unwrap_or_else(|e| panic!("{what}: depth target: {e}"));

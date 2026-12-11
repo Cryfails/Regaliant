@@ -28,7 +28,6 @@
 
 use super::regs::Regs;
 use super::targets::{ctx, ColorSelect, Targets};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const SIMPLE_FLOAT_0: &str = "target_simple_float:0";
 pub const SIMPLE_FLOAT_1: &str = "target_simple_float:1";
@@ -109,52 +108,22 @@ pub fn rows_of(regs: &Regs, t: &Targets, sel: ColorSelect) -> Rows {
     r
 }
 
-/// The census counts: one atomic a row, added only for a draw that has the row.
-pub struct Tally([AtomicU64; 6]);
+/// The recorded draws' target state rows for one frame of replay.
+#[derive(Default)]
+pub struct Tally([u64; 6]);
 
 impl Tally {
-    pub const fn new() -> Tally {
-        Tally([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
-    }
-
-    pub fn add(&self, r: Rows) {
-        for (cell, n) in self.0.iter().zip([r.simple_float[0], r.simple_float[1], r.bypass, r.db_inert, r.ps_off, r.ps_depth_only]) {
-            if n != 0 {
-                cell.fetch_add(n, Ordering::Relaxed);
-            }
+    pub fn add(&mut self, r: Rows) {
+        for (count, n) in self.0.iter_mut().zip([r.simple_float[0], r.simple_float[1], r.bypass, r.db_inert, r.ps_off, r.ps_depth_only]) {
+            *count += n;
         }
     }
 
-    /// Every row with its count since the last call (a row with none is listed with 0), and starts again.
-    pub fn take(&self) -> Vec<(&'static str, u64)> {
+    /// Every row, including those with zero occurrences, then reset for the next frame.
+    pub fn take(&mut self) -> impl Iterator<Item = (&'static str, u64)> {
         [SIMPLE_FLOAT_0, SIMPLE_FLOAT_1, BLEND_BYPASS_WRITES_SOURCE, ATTACHLESS_DB_CONTROL_INERT, PS_INVOKE_DISABLED, PS_INVOKE_DISABLED_DEPTH_ONLY]
-            .into_iter()
-            .zip(self.0.iter())
-            .map(|(name, cell)| (name, cell.swap(0, Ordering::Relaxed)))
-            .collect()
+            .into_iter().zip(std::mem::take(&mut self.0))
     }
-}
-
-static TALLY: Tally = Tally::new();
-static ON: AtomicBool = AtomicBool::new(false);
-
-/// The census tool asks for the rows (`images::census_counts_on`). The game never calls this: its draws then count nothing and pay one
-/// relaxed load a draw.
-pub fn ask_for_counts() {
-    ON.store(true, Ordering::Relaxed);
-}
-
-/// Counts a recorded draw's rows when the census asked.
-#[inline]
-pub fn note_draw(regs: &Regs, t: &Targets, sel: ColorSelect) {
-    if ON.load(Ordering::Relaxed) {
-        TALLY.add(rows_of(regs, t, sel));
-    }
-}
-
-/// The rows since the last call, for `NativeImages::census_names`.
-pub fn take_counts() -> Vec<(&'static str, u64)> {
-    TALLY.take()
 }
 
 #[cfg(test)]
@@ -357,14 +326,14 @@ mod tests {
 
     #[test]
     fn the_tally_adds_only_what_a_draw_has_and_starts_again() {
-        let t = Tally::new();
-        assert!(t.take().iter().all(|(_, n)| *n == 0));
+        let mut t = Tally::default();
+        assert!(t.take().all(|(_, n)| n == 0));
         t.add(Rows { simple_float: [2, 3], bypass: 1, db_inert: 0, ps_off: 0, ps_depth_only: 2 });
         t.add(Rows { simple_float: [0, 1], bypass: 0, db_inert: 1, ps_off: 1, ps_depth_only: 1 });
         assert_eq!(
-            t.take(),
+            t.take().collect::<Vec<_>>(),
             vec![(SIMPLE_FLOAT_0, 2), (SIMPLE_FLOAT_1, 4), (BLEND_BYPASS_WRITES_SOURCE, 1), (ATTACHLESS_DB_CONTROL_INERT, 1), (PS_INVOKE_DISABLED, 1), (PS_INVOKE_DISABLED_DEPTH_ONLY, 3)]
         );
-        assert!(t.take().iter().all(|(_, n)| *n == 0));
+        assert!(t.take().all(|(_, n)| n == 0));
     }
 }

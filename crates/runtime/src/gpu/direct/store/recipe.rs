@@ -37,18 +37,23 @@ pub enum RecipeOp {
     PointerHigh,
     Binding,
     Stores,
+    BufferPointer,
 }
 
 impl RecipeOp {
     fn read(tag: u16) -> Option<Self> {
         use RecipeOp::*;
         [Stage, Sgpr, UserPointer, PcPointer, MemoryPointer, Load, Resource, UserWord,
-            Constant, MemoryWord, PointerLow, PointerHigh, Binding, Stores]
+            Constant, MemoryWord, PointerLow, PointerHigh, Binding, Stores, BufferPointer]
             .get(usize::from(tag.checked_sub(1)?)).copied()
     }
 
     fn pointer(self) -> bool {
-        matches!(self, Self::UserPointer | Self::PcPointer | Self::MemoryPointer)
+        matches!(self, Self::UserPointer | Self::PcPointer | Self::MemoryPointer | Self::BufferPointer)
+    }
+
+    fn word(self) -> bool {
+        matches!(self, Self::UserWord | Self::Constant | Self::MemoryWord | Self::PointerLow | Self::PointerHigh)
     }
 }
 
@@ -58,6 +63,7 @@ impl RecipeOp {
 /// count << 16, b = user dependency mask, c = SGPR block dwords.
 /// Sgpr: a = binding slot, b = PC offset or u32::MAX, c = code address dword.
 /// Pointer: a = user index, PC low, or parent row, b = PC high or byte offset.
+/// BufferPointer: a = first of the four immediately preceding V# word sources (flags = 1), b = byte offset.
 /// Load: flags = data-only, a = pointer row, b = byte offset, c = destination |
 /// width << 16. Resource: flags = kind and access flags, a = original index,
 /// b = info destination, c = extent (bit 9 in flags means present).
@@ -201,6 +207,17 @@ impl Projection {
                 self.add(RecipeOp::UserPointer, 0, first, 0, 0)?
             }
             Ptr::Pc(offset) => self.add(RecipeOp::PcPointer, 0, offset as u32, (offset >> 32) as u32, 0)?,
+            Ptr::Buffer(ref vsharp, off) => {
+                let mut words = [(RecipeOp::Constant, 0, 0); 4];
+                for (word, prov) in words.iter_mut().zip(vsharp.iter()) {
+                    *word = self.word_source(prov)?;
+                }
+                let first = self.rows.len() as u32;
+                for (op, a, b) in words {
+                    self.add(op, 1, a, b, 0)?;
+                }
+                self.add(RecipeOp::BufferPointer, 0, first, off, 0)?
+            }
             Ptr::Mem(..) => unreachable!(),
         };
         for offset in offsets.into_iter().rev() {
@@ -209,8 +226,8 @@ impl Projection {
         Ok(index)
     }
 
-    fn word(&mut self, prov: &Prov) -> Result<(), &'static str> {
-        let (op, a, b) = match prov {
+    fn word_source(&mut self, prov: &Prov) -> Result<(RecipeOp, u32, u32), &'static str> {
+        Ok(match prov {
             Prov::User(index) => {
                 self.user(u32::from(*index), 1)?;
                 (RecipeOp::UserWord, u32::from(*index), 0)
@@ -220,7 +237,11 @@ impl Projection {
             Prov::PtrLo(ptr, bias) => (RecipeOp::PointerLow, self.pointer(ptr)?, *bias),
             Prov::PtrHi(ptr, bias) => (RecipeOp::PointerHigh, self.pointer(ptr)?, *bias),
             Prov::Unknown | Prov::Table(..) => return Err(PROVENANCE),
-        };
+        })
+    }
+
+    fn word(&mut self, prov: &Prov) -> Result<(), &'static str> {
+        let (op, a, b) = self.word_source(prov)?;
         self.add(op, 0, a, b, 0)?;
         Ok(())
     }
@@ -468,14 +489,18 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     let mut dst = tr::SGPR_DATA_USER;
     let mut bindings_started = false;
     let mut watchdog = false;
+    let mut buffer_words = 0;
     for (i, row) in rest.iter().enumerate() {
         let RecipeRow { op, flags, a, b, c } = *row;
         let pointer = |index| rows[..i + 2].get(index as usize).is_some_and(|row| row.op.pointer());
         if bindings_started && op != Binding { return Err(INVALID); }
+        if buffer_words != 0 && !(op.word() && flags == 1 || op == BufferPointer) { return Err(INVALID); }
         match op {
             UserPointer if flags == 0 && b == 0 && c == 0 => users |= user_mask(user_count, a, 2)?,
             PcPointer if flags == 0 && c == 0 => {}
             MemoryPointer if flags == 0 && c == 0 && pointer(a) => {}
+            BufferPointer if flags == 0 && c == 0 && b & 3 == 0 && buffer_words == 4
+                && (a as usize).checked_add(4) == Some(i + 2) => buffer_words = 0,
             Load if resources.is_empty() && flags <= 1 && pointer(a)
                 && c & 0xffff == dst && matches!(c >> 16, 1 | 2 | 4 | 8 | 16) => dst += c >> 16,
             Resource if remaining_words == 0 && flags & !0x3ff == 0 && (flags & EXTENT != 0 || c == 0)
@@ -500,14 +525,18 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
                 }
             }
             UserWord | Constant | MemoryWord | PointerLow | PointerHigh
-                if flags == 0 && c == 0 && remaining_words != 0 => {
+                if c == 0 && (flags == 0 && remaining_words != 0 || flags == 1 && buffer_words < 4) => {
                 match op {
                     UserWord if b == 0 => users |= user_mask(user_count, a, 1)?,
                     Constant if b == 0 => {}
                     MemoryWord | PointerLow | PointerHigh if pointer(a) => {}
                     _ => return Err(INVALID),
                 }
-                remaining_words -= 1;
+                if flags == 0 {
+                    remaining_words -= 1;
+                } else {
+                    buffer_words += 1;
+                }
             }
             Binding if remaining_words == 0 && flags == WATCHDOG => {
                 // One per graphics stage, never a compute program's; it names a slot and no resource.
@@ -544,7 +573,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     }
     if expected.next().is_some() { return Err(LAYOUT); }
     if resources.len() != writes.len() { return Err(WRITE_BITS); }
-    if remaining_words != 0 || users != head.b || dst != sgpr.c
+    if remaining_words != 0 || buffer_words != 0 || users != head.b || dst != sgpr.c
         || head.c != dst + 2 + tr::IMAGE_TABLE_LEN * tables + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
     {
         return Err(INVALID);

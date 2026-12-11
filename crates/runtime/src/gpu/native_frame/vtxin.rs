@@ -267,9 +267,13 @@ fn unit_resource(
                     // The same for the user word added to the id: the fetch of id `i` is the element `base + i`.
                     let first = if instance { i64::from(first_instance.ok_or(fmtbuf::refusal::VERTEX_FIRST_INSTANCE)?) } else { 0 };
                     let delta = first_element - first;
-                    let begin = i64::try_from(at.offset + u64::from(start)).ok().and_then(|b| b.checked_add(delta.checked_mul(i64::from(stride))?)).filter(|b| *b >= 0).ok_or(if instance { fmtbuf::refusal::VERTEX_FIRST_INSTANCE } else { fmtbuf::refusal::VERTEX_BASE_NEGATIVE })? as u64;
-                    // The binding ends where the V#'s range does (a fetch past it reads zero, as an index past NUM_RECORDS does).
-                    let end = at.offset + range.len;
+                    let outside = if instance { fmtbuf::refusal::VERTEX_FIRST_INSTANCE } else { fmtbuf::refusal::VERTEX_BASE_NEGATIVE };
+                    let first_byte = at.offset.checked_add(u64::from(start)).ok_or(outside)?;
+                    let shift = delta.checked_mul(i64::from(stride)).ok_or(outside)?;
+                    let begin = first_byte.checked_add_signed(shift).filter(|&b| b >= at.offset).ok_or(outside)?;
+                    // Vulkan vkCmdBindVertexBuffers2 pSizes carries the bounded
+                    // suffix after rebasing. A rebase below the view needs raw fetch.
+                    let end = at.offset.checked_add(range.len).ok_or(outside)?;
                     let (begin, size) = if begin < end { (begin, end - begin) } else { (at.offset, 0) };
                     let binding = out.bindings.len() as u32;
                     for a in group {

@@ -33,7 +33,7 @@ use ash::vk;
 use barrier::VkRecorder;
 use sched::{Consumers, QueueEnd, Shared, World, plan_queues, walk};
 use super::images::NoDiag;
-use allwhy::ReplayDiagnostics;
+use allwhy::{Census, ReplayDiagnostics};
 use seam::{Area, Ctx, DispatchConsumer, DrawConsumer, FrameStart, GraphicsKey, GraphicsProgram, Hole, ImageStore, Io, ShaderStore, Surface, hole};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -123,6 +123,8 @@ pub struct IssueRun {
     pub allreasons_txt: Option<String>,
     pub census_holes: String,
     pub census_only: String,
+    pub(super) cover_census: String,
+    pub(super) pixel_census: String,
     /// `native-<i>.png` (None: the save names no display for the frame).
     pub native_png: Option<Vec<u8>>,
     /// `holes-<i>.png`.
@@ -160,7 +162,8 @@ fn final_copy<D: ReplayDiagnostics>(w: &mut World<D>, d: Display) -> Result<(Vec
         h.area = Some(all);
         seam::HoleSink::hole(&mut w.holes, h);
     };
-    if let Some(s) = w.images.written(d.address) {
+    let source = w.images.display_source(d.address);
+    if let Ok(Some(s)) = source {
         // The same decision as the live present's (`offscreen::decide_noted`): the word decoded by field, the layout the image's own. The
         // final copy has no swapchain: the linear word's sRGB encode and a B-first float word's swizzle are done here on the CPU.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
@@ -179,7 +182,7 @@ fn final_copy<D: ReplayDiagnostics>(w: &mut World<D>, d: Display) -> Result<(Vec
         }
     } else {
         // Nothing in the frame wrote the display buffer: its contents are not known to native.
-        named(w, hole::READ_BEFORE_WRITE);
+        named(w, source.err().unwrap_or(hole::READ_BEFORE_WRITE));
     }
     let layout = DisplayLayout::A2B10G10R10;
     let raw = offscreen::pattern_picture(&mut w.rec, d.width, d.height, layout)?;
@@ -340,7 +343,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).
         let gpu_time = sh.world().rec.take_gpu_time(frame);
-        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at, noted) = {
+        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at, mut noted) = {
             let w = sh.world();
             (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone(), w.images.census_names())
         };
@@ -361,7 +364,24 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.
-        let (consumers, mut rec, arena, collected) = Shared::into_world(sh)?.into_parts();
+        let (mut consumers, mut rec, arena, collected) = Shared::into_world(sh)?.into_parts();
+        let mut rows = allwhy::CensusRows::default();
+        if <D::Census as Census>::ENABLED {
+            let draw_tables = consumers.draw.take_table_census();
+            let dispatch_tables = consumers.dispatch.take_table_census();
+            if let Some(mut tables) = draw_tables.or(dispatch_tables) {
+                if let (Some(_), Some(dispatch)) = (draw_tables, dispatch_tables) {
+                    tables.merge(dispatch);
+                }
+                noted.extend(tables.rows());
+            }
+            if draw_tables.is_some() {
+                rows = consumers.draw.take_census_rows();
+                noted.extend(rows.targets.take());
+            }
+        }
+        let cover_census = count_line(rows.cover);
+        let pixel_census = count_line(rows.pixel_words);
         let allreasons_txt = D::finish(collected, &mut self.allwhy);
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.
@@ -446,8 +466,12 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_holes, census_only, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
+        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_holes, census_only, cover_census, pixel_census, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
+}
+
+fn count_line<K: std::fmt::Display>(rows: impl IntoIterator<Item = (K, u64)>) -> String {
+    rows.into_iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(" ")
 }
 
 fn census_rows(noted: &[(&str, u64)]) -> String {
@@ -456,6 +480,22 @@ fn census_rows(noted: &[(&str, u64)]) -> String {
         let _ = writeln!(out, "census_only {name} {count}");
     }
     out
+}
+
+#[test]
+fn the_table_census_uses_typed_rows_including_zero_counts() {
+    let rows = super::compute::TableExtentCounts::default().rows().collect::<Vec<_>>();
+    assert_eq!(census_rows(&rows), concat!(
+        "census_only image_table_extent_descriptor 0
+",
+        "census_only image_table_extent_resource 0
+",
+        "census_only image_table_extent_shader 0
+",
+        "census_only image_table_extent_refused 0
+",
+    ));
+    assert_eq!(census_rows(&[]), "");
 }
 
 fn queue_order(ends: &[QueueEnd]) -> String {

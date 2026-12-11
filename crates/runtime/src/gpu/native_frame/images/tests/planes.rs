@@ -120,10 +120,8 @@ fn dcc_texture_fill(format: u32, extra: u32, span: impl Fn(u64, u64) -> (u64, u6
     let words = [0x0010_0000, (format << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
     let s = texture_spec(&words).unwrap();
     let (lo, size) = texture_dcc_meta(&s).unwrap();
-    if on_census {
-        census_counts_on();
-    }
-    let mut im = NativeImages::new();
+    let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+    im.counts.set_on(on_census);
     let (a, b) = span(lo, size);
     im.meta.add(a, b, u32::from_ne_bytes([code; 4]));
     let got = im.texture_dcc_clear(&s);
@@ -234,8 +232,7 @@ fn a_dcc_texture_with_a_reversed_swap_has_its_alpha_on_channel_zero() {
         let words = [0x0010_0000, (56u32 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
         let s = texture_spec(&words).unwrap();
         let (lo, size) = texture_dcc_meta(&s).unwrap();
-        census_counts_on();
-        let mut im = NativeImages::new();
+        let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
         im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
         assert!(im.texture_dcc_clear(&s).is_some());
         let row = |n: &str| im.census_names().into_iter().find(|(m, _)| *m == n).unwrap().1;
@@ -341,8 +338,7 @@ fn a_partial_fill_of_a_dcc_textures_metadata_is_counted_and_stays_pending() {
     assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR)), "{lines:?}");
     assert_eq!(partial, 0);
     // The count restarts with the frame.
-    census_counts_on();
-    let mut im = NativeImages::new();
+    let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
     im.dcc_partial.insert(0x1000);
     assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 1);
     im.dcc_partial.clear();
@@ -372,7 +368,7 @@ fn a_whole_image_metadata_clear_drops_the_carried_name() {
 // checked, the image is read back from the card, so the value a clear wrote is the value the fill word means (`metaclear.rs`:
 // PAL `Gfx9Htile::GetClearValue`, Mesa `si_clear.c` for the DCC codes).
 // ---------------------------------------------------------------------------------------------------------------------------
-mod fast_clear {
+pub(in crate::gpu::native_frame::images) mod fast_clear {
     use super::*;
     use crate::gpu::native_frame::compute::GuestRange;
     use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
@@ -710,8 +706,7 @@ mod fast_clear {
 
             let mut rec = Rec::new();
             let mut holes = HoleList::default();
-            let mut images = NativeImages::new();
-            images.counts.set_on(true);
+            let mut images = NativeImages::<ImageCensusOnly>::with_diagnostics();
             let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
             assert!(!images.surfaces.contains_key(&unconsumed));
             assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), false).is_empty());
@@ -820,6 +815,25 @@ mod fast_clear {
         }
     }
 
+    fn depthfix_tsharp(base: u64, side: u32, format: u32, swizzle: u32) -> [u32; 8] {
+        let components = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        [
+            (base >> 8) as u32, (base >> 40) as u32 | (format << 20) | (((side - 1) & 3) << 30),
+            ((side - 1) >> 2) | ((side - 1) << 14) | (1 << 31), components | (swizzle << 20) | (9 << 28),
+            0, 0, 0, 0,
+        ]
+    }
+
+    pub(in crate::gpu::native_frame) fn with_depthfix_clear(test: impl FnOnce(&mut NativeImages, [u32; 8], Surface)) {
+        let Some(_device) = device() else { return };
+        let t = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
+        let meta = htile_bind_of(&t, 0.25, 0, true);
+        let mut r = bind(t, Made::Depth, &[(meta.base, meta.size.unwrap(), metaclear::htile_word(0.25, false))], Some(meta));
+        let surface = r.surface.unwrap();
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.25));
+        test(&mut r.im, depthfix_tsharp(t.base, t.width, 22, t.sw_mode), surface);
+    }
+
     #[test]
     fn msaa_htile_needs_full_coverage_of_the_bound_slice_and_proves_each_aspect() {
         for samples in [2, 4, 8] {
@@ -836,7 +850,8 @@ mod fast_clear {
             let (_, layers, value) = depth_only.depth_clear(&pending, &t, t.layers).unwrap();
             assert_eq!(layers, (2, 1));
             assert_eq!(value, metaclear::DepthClear { depth: 0.375, stencil: None });
-            assert!(depth_only.depth_clear(&pending, &t, t.layers + 1).is_none());
+            assert_eq!(depth_only.depth_clear(&pending, &t, t.layers + 1).unwrap().1, layers);
+            assert!(depth_only.depth_clear(&pending, &t, t.layers - 1).is_none());
             assert!(both.depth_clear(&pending, &t, t.layers).is_none());
             let stencil_word = metaclear::htile_word(0.375, true);
             pending.add(start, start + bytes, stencil_word);

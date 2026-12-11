@@ -628,6 +628,91 @@ pub struct TableEntry {
     pub base: u64,
 }
 
+pub(super) const TABLE_FIXED: usize = tr::IMAGE_TABLE_LEN as usize;
+
+/// Run-all only. The null image slot still needs a comparing sampler for a Dref instruction.
+/// Vulkan Sampling lists "the sampler compareEnable is VK_FALSE" as an invalid Dref input.
+/// Use nearest, clamp-to-edge, and NEVER through the ordinary Vulkan sampler builder.
+pub(super) const EMPTY_TABLE_COMPARE_SAMPLER: [u32; 4] = [2 | (2 << 3) | (2 << 6), 0, 0, 0];
+
+/// The translated SGPR layout of one image table, including its sampler pair columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TableLayout {
+    pub bind: usize,
+    pub fixed: usize,
+    pub lod_info: usize,
+    columns: usize,
+}
+
+impl TableLayout {
+    pub fn of(plan: &rdna::analysis::Plan, pairs: &[(usize, usize)], res: usize) -> Self {
+        let slot = TABLE_FIXED * tr::table_slot(plan, res) as usize;
+        Self {
+            bind: (tr::bind_info_offset(plan) + tr::BIND_INFO_DWORDS * res as u32) as usize,
+            fixed: tr::table_block_offset(plan) as usize + slot,
+            lod_info: tr::lod_info_offset(plan) as usize + slot,
+            columns: tr::table_over_columns(pairs, res) as usize,
+        }
+    }
+
+    /// Append the overflow after all fixed data, including any stage control and LOD feedback words.
+    pub fn reserve(self, block: &mut Vec<u32>, len: usize) -> TableExtent {
+        let overflow = if len > TABLE_FIXED {
+            let at = block.len();
+            block.resize(at + (len - TABLE_FIXED) * self.columns, 0);
+            at
+        } else {
+            0
+        };
+        block[self.bind + tr::TABLE_ROW_OVERFLOW as usize] = overflow as u32;
+        block[self.bind + tr::TABLE_ROW_LEN as usize] = len as u32;
+        TableExtent { len, overflow }
+    }
+
+    pub fn entries(self, extent: TableExtent) -> TableRow {
+        extent.column(self.fixed, 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TableExtent {
+    pub len: usize,
+    overflow: usize,
+}
+
+impl TableExtent {
+    pub fn read(block: &[u32], bind: usize) -> Self {
+        Self { len: block[bind + tr::TABLE_ROW_LEN as usize] as usize, overflow: block[bind + tr::TABLE_ROW_OVERFLOW as usize] as usize }
+    }
+
+    pub fn column(self, fixed: usize, column: usize) -> TableRow {
+        TableRow { fixed, overflow: self.overflow + column * self.len.saturating_sub(TABLE_FIXED) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TableRow {
+    fixed: usize,
+    overflow: usize,
+}
+
+impl TableRow {
+    pub fn at(self, entry: usize) -> usize {
+        if entry < TABLE_FIXED { self.fixed + entry } else { self.overflow + (entry - TABLE_FIXED) }
+    }
+
+    pub fn write(self, block: &mut [u32], values: &[u32]) {
+        let (fixed, overflow) = values.split_at(values.len().min(TABLE_FIXED));
+        block[self.fixed..self.fixed + fixed.len()].copy_from_slice(fixed);
+        block[self.overflow..self.overflow + overflow.len()].copy_from_slice(overflow);
+    }
+
+    pub fn fill(self, block: &mut [u32], len: usize, value: u32) {
+        block[self.fixed..self.fixed + TABLE_FIXED].fill(value);
+        block[self.overflow..self.overflow + len.saturating_sub(TABLE_FIXED)].fill(value);
+    }
+}
+
 /// The table block of an image table the CPU knows the entries of: the slot index of each entry, in the sampled array `binding`
 /// (the stored translation's own array for the table), `rdna::translate::IMAGE_TABLE_LEN` dwords long, or as long as the entries
 /// past it need (up to `rdna::translate::IMAGE_TABLE_MAX`: the command's block holds the rest after its fixed part). An entry that has no
@@ -636,9 +721,13 @@ pub struct TableEntry {
 /// selects it. Err: the table itself is unavailable. Cost: one lock of the table, and for each entry one hash lookup of its
 /// view and, for a view the table has not seen, one descriptor write (update after bind); nothing is written per draw for a
 /// view already in the table. Draw and dispatch lanes both build their table blocks here.
-pub fn table_block(binding: u32, entries: &[TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+pub fn table_block(binding: u32, classed: Option<[u32; 3]>, entries: &[TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
     let mut table = table().map_err(|_| UNAVAILABLE)?;
-    Ok(table_block_with(binding, entries, &mut |view, layout, binding, key| table.sampled(view, layout, binding, Some(key))))
+    let slot = &mut |view, layout, binding, key| table.sampled(view, layout, binding, Some(key));
+    Ok(match classed {
+        Some(by_class) => table_block_classed(&by_class, entries, slot),
+        None => table_block_with(binding, entries, slot),
+    })
 }
 
 /// `table_block` with the table's slot call given (the compute lane asks its own device interface, which a test replaces).
@@ -1281,6 +1370,11 @@ impl Table {
     pub fn texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<Slot, &'static str> {
         if !is_texel_array(binding) {
             return Err(KIND_UNSUPPORTED);
+        }
+        // A zero-element view is represented by slot 0, and callers must
+        // already supply a finite element-sized range (VUID range-00928).
+        if range == 0 || range == vk::WHOLE_SIZE || offset.checked_add(range).is_none() {
+            return Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT);
         }
         let frame = self.frame;
         if let Some((_, s)) = self.texels.get(&(buffer, offset, range, format, binding)).copied() {

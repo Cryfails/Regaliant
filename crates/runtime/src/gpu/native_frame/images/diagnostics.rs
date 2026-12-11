@@ -3,16 +3,20 @@
 use super::ledger::{Observed, ObservedRows};
 
 #[derive(Default)]
-pub(crate) struct NoDiag;
+pub(crate) struct WithoutAllWhy<const CENSUS: bool>;
+
+pub(crate) type NoDiag = WithoutAllWhy<false>;
+pub(crate) type ImageCensusOnly = WithoutAllWhy<true>;
 
 mod sealed {
     pub trait Sealed {}
-    impl Sealed for super::NoDiag {}
+    impl<const CENSUS: bool> Sealed for super::WithoutAllWhy<CENSUS> {}
     impl Sealed for super::Observed {}
 }
 
 pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
+    const CENSUS: bool;
     type Parked: Default;
 
     /// The producer's diagnostic-only operands are evaluated inside this closure.
@@ -20,10 +24,12 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     fn state(&self) -> Option<&Observed>;
     fn park(&mut self, base: u64) -> Self::Parked;
     fn restore(&mut self, rows: Self::Parked);
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image);
 }
 
-impl Diagnostics for NoDiag {
+impl<const CENSUS: bool> Diagnostics for WithoutAllWhy<CENSUS> {
     const ENABLED: bool = false;
+    const CENSUS: bool = CENSUS;
     type Parked = ();
 
     #[inline(always)]
@@ -38,10 +44,14 @@ impl Diagnostics for NoDiag {
     #[inline(always)]
     fn restore(&mut self, _: Self::Parked) {}
 
+    #[inline(always)]
+    fn advance_parked(&self, _: &mut (), _: u64, _: ash::vk::Image) {}
+
 }
 
 impl Diagnostics for Observed {
     const ENABLED: bool = true;
+    const CENSUS: bool = true;
     type Parked = ObservedRows;
 
     #[inline(always)]
@@ -53,13 +63,17 @@ impl Diagnostics for Observed {
 
     fn restore(&mut self, rows: Self::Parked) { self.restore_rows(rows); }
 
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
+        rows.advance(self.frame, base, image);
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::native_frame::images::{Ledger, NativeImages, Rows};
-    use crate::gpu::native_frame::issue::allwhy::{Collect, ImageWork, ReplayDiagnostics};
+    use crate::gpu::native_frame::issue::allwhy::{Census, Collect, ImageWork, ReplayDiagnostics, StrictCensus};
     use std::mem::{size_of, size_of_val};
 
     #[test]
@@ -70,9 +84,12 @@ mod tests {
         assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::Totals>(), 0);
         assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::ReaderPacket>(), 0);
         let mut live = NativeImages::new();
-        let strict = NativeImages::<<NoDiag as ReplayDiagnostics>::Images>::with_diagnostics();
+        let strict = NativeImages::<<StrictCensus as ReplayDiagnostics>::Images>::with_diagnostics();
         assert_eq!(size_of_val(&live.ledger.diagnostics), 0);
         assert_eq!(size_of_val(&strict.ledger.diagnostics), 0);
+        assert_eq!(size_of::<<<NoDiag as ReplayDiagnostics>::Census as Census>::Tables>(), 0);
+        assert_eq!(size_of::<<<StrictCensus as ReplayDiagnostics>::Census as Census>::Tables>(), 4 * size_of::<u64>());
+        assert!(!live.census_on() && strict.census_on());
         assert!(size_of::<Ledger<Observed>>() > size_of::<Ledger<NoDiag>>());
         assert!(size_of::<Rows<Observed>>() > size_of::<Rows<NoDiag>>());
         live.note_bind(0, || panic!("checked a diagnostic bind result"), || panic!("copied a diagnostic bind key"));

@@ -91,6 +91,7 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE),
         CODE_IMAGE_TABLE_ENTRY => Some("image_table_entry"),
         CODE_DESC_GPU_UNMAPPED => Some("desc_gpu_unmapped"),
+        rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED => Some(super::draw::refusal::BUFFER_UNBOUNDED),
         CODE_DESC_GPU_IMAGE_UNREGISTERED => Some("desc_gpu_image_unregistered"),
         CODE_DESC_GPU_SAMPLER_UNREGISTERED => Some("desc_gpu_sampler_unregistered"),
         CODE_DESC_GPU_SPEC_DIFFERS => Some("desc_gpu_spec_differs"),

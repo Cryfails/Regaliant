@@ -1339,12 +1339,17 @@ fn cs_the_seven_readback_programs_hash_to_their_names_from_a_kept_code_file() {
 // -------------------------------------------------------------------------------------------
 
 mod seam_consumer {
+    use super::super::issue::allwhy;
+    use super::super::bindless::{TableExtent, TableLayout};
+    use super::super::guest::Guest;
     use super::super::issue::seam::fakes::{HoleList, OneRun};
     use super::super::issue::seam::{
         Arena, BufRef, Ctx, DispatchConsumer, GraphicsKey, GraphicsProgram, ImageStore, Io, Recorder, ShaderStore, Surface, Use, hole,
     };
     use super::*;
     use ash::vk::{self, Handle};
+    use crate::gpu::native_pass::rres_sampler::SampleUses;
+    use rdna::translate as tr;
     use rdna::translate::{ImageDim, NumClass, ResSpec};
     use crate::gpu::native_frame::lodfeed::name as refusal_name;
 
@@ -1455,6 +1460,12 @@ mod seam_consumer {
     impl ImageStore for Imgs {
         fn note_arena_runs(&mut self, n: u32) {
             self.arena_runs += n;
+        }
+        fn sampler_compare(&mut self, words: &[u32; 4], compare: bool, uses: SampleUses) -> Result<vk::Sampler, &'static str> {
+            if compare && *words != super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER {
+                return Err("compare_sampler_unsupported");
+            }
+            self.sampler_used(words, uses)
         }
         fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
             self.textures.push((*t, write));
@@ -1621,8 +1632,8 @@ mod seam_consumer {
         }
     }
 
-    struct Rig {
-        c: SeamCompute,
+    struct Rig<C: allwhy::Census = allwhy::ReplayCensus> {
+        c: SeamCompute<C>,
         gpu: Arc<Mutex<GpuLog>>,
         store: Store,
         arena: OneRun,
@@ -1646,6 +1657,10 @@ mod seam_consumer {
     }
 
     fn rig(holes: Vec<(GuestRange, String)>) -> Rig {
+        rig_with(holes)
+    }
+
+    fn rig_with<C: allwhy::Census>(holes: Vec<(GuestRange, String)>) -> Rig<C> {
         let gpu = Arc::new(Mutex::new(GpuLog::default()));
         let mut store = Store::default();
         let mut slots = Slots::default();
@@ -1653,11 +1668,11 @@ mod seam_consumer {
         slots.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
         store.0.insert(hash_of(&WRITER), program(vec![buffer(0, true)]));
         slots.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
-        let c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
+        let c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(gpu.clone())));
         Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false, ring: 0, notes: None }
     }
 
-    impl Rig {
+    impl<C: allwhy::Census> Rig<C> {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             self.dispatch_at(&at(), d, program, regs)
         }
@@ -1679,7 +1694,7 @@ mod seam_consumer {
         fn with_loops(&mut self) {
             let mut s = Slots::default();
             s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 3 });
-            self.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(self.gpu.clone())));
+            self.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(self.gpu.clone())));
         }
     }
 
@@ -1723,7 +1738,7 @@ mod seam_consumer {
         let p = hash_of(&READER);
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(7), bindings: 3 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         let g = t.gpu.lock();
         let descs = &g.runs[0].0;
@@ -1960,7 +1975,7 @@ mod seam_consumer {
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![ResSlot { res: 0, binding: 1, spec: raw_buffer(), unsupported: None, mips: false, address: true }], watchdog: None, bindings: 1 });
         s.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
     }
 
     #[test]
@@ -2353,6 +2368,52 @@ mod seam_consumer {
     }
 
     #[test]
+    fn depthfix_native_depth_clear_feeds_a_plain_read_and_indirect_dispatch() {
+        use crate::gpu::native_frame::images::{with_depthfix_clear, NativeImages};
+
+        with_depthfix_clear(|images, tsharp, held| {
+            let run = |t: &mut Rig, images: &mut NativeImages| {
+                let words = image_program();
+                let p = hash_of(&words);
+                put_program(&mut t.arena, 0x800, &words);
+                let (mut regs, _) = image_regs(&words);
+                for (i, w) in tsharp.into_iter().chain(vsharp(ARGS, 64)).enumerate() {
+                    regs.set(Space::Sh, REG_USER_DATA + i as u32, w);
+                }
+                let mut prog = program(vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)]);
+                prog.rsrc2 = (12 << 1) | (1 << 7);
+                t.store.0.insert(p, prog);
+                let mut slots = Slots::default();
+                slots.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
+                let reader = hash_of(&READER);
+                slots.0.insert(reader, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
+                t.c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+
+                let io = Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes };
+                let mut cx = Ctx::replay(io, images, &t.store, &mut t.unrun);
+                cx.ring = 0x9000;
+                let write = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), p, &regs, &mut cx);
+                let args = GuestRange { base: ARGS, len: 12 };
+                let indirect = DispatchPacket { groups: None, indirect: Some(args), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
+                let read = t.c.dispatch(&At { seq: at().seq + 1, ..at() }, &indirect, reader, &regs_for(READER_AT, TABLE), &mut cx);
+                (write, read)
+            };
+
+            let mut t = rig(vec![]);
+            assert_eq!(run(&mut t, images), (Verdict::Done, Verdict::Done), "{:?}", t.holes.0);
+            assert!(t.rec.log.iter().any(|s| *s == format!("image {} Read", held.image.as_raw())));
+            assert!(matches!(t.gpu.lock().runs.last().unwrap().1, Launch::Indirect { .. }));
+
+            images.refused_write_levels(held.base, 0, 0, (0, 1));
+            let mut t = rig(vec![]);
+            let (writer, consumer) = run(&mut t, images);
+            assert_ne!(writer, Verdict::Done);
+            assert_eq!(consumer, Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
+            assert!(t.gpu.lock().runs.is_empty());
+        });
+    }
+
+    #[test]
     fn a_storage_image_and_a_written_buffer_come_through_the_image_store_and_the_arena() {
         let words = image_program();
         let p = hash_of(&words);
@@ -2366,7 +2427,7 @@ mod seam_consumer {
         let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 };
         let mut s = Slots::default();
         s.0.insert(p, slots);
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         // T# in user dwords 0..8 (a 2D image), V# in 8..12.
         let mut r = regs_for(MEM + 0x800, 0);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
@@ -2387,19 +2448,19 @@ mod seam_consumer {
         // The lowering's dimension is not the descriptor's: refused, named.
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
         // A 2D-or-3D lowering is not one the descriptor's type gives: refused as a differing spec.
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D3OrD2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
         // A lowering with a second view is refused by the lowering's own name.
         let mut s = Slots::default();
         let mut sl = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 };
         sl.res[0].unsupported = Some("image_alt");
         s.0.insert(p, sl);
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::BINDING_UNSUPPORTED));
         assert_eq!(t.holes.0.last().unwrap().name, "image_alt");
     }
@@ -2418,7 +2479,11 @@ mod seam_consumer {
     }
 
     fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, _own_bindings: u32) -> Rig {
-        let mut t = rig(vec![]);
+        bindless_rig_with(words, p, rsrc2, bindings, res)
+    }
+
+    fn bindless_rig_with<C: allwhy::Census>(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>) -> Rig<C> {
+        let mut t = rig_with(vec![]);
         put_program(&mut t.arena, 0x800, words);
         let mut prog = program(bindings);
         prog.rsrc2 = rsrc2;
@@ -2428,7 +2493,7 @@ mod seam_consumer {
         t.store.0.insert(p, prog);
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: 0 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         t
     }
 
@@ -2475,7 +2540,7 @@ mod seam_consumer {
         t.c = {
             let mut s = Slots::default();
             s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 0 });
-            SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())))
+            SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())))
         };
         // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
@@ -2716,12 +2781,10 @@ mod seam_consumer {
     /// leave the entry unusable (None), as a T# with no Vulkan format always did.
     #[test]
     fn an_image_table_entry_in_a_format_the_native_map_offers_is_usable() {
-        use crate::gpu::native_frame::guest::Guest;
         use crate::gpu::native_frame::images::vkformat::made_up_device;
         let words = table_program();
         let insts = rdna::decode_program(&words).unwrap();
-        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
-        let res = &plan.resources[1];
+        let plan = rdna::analysis::analyze_native(&insts, 8, 0, &Default::default());
         let mut t = rig(vec![]);
         let entries = TABLE + 0x200;
         // Four 2D entries: RGBA8 (56, the old table), 10_10_10_2 UNORM (44), USCALED (46, no sampled Vulkan format), UINT (48).
@@ -2732,7 +2795,9 @@ mod seam_consumer {
         let stale = crate::gpu::native_frame::issue::arena::RangeSet::default();
         let usable = |t: &Rig| -> Vec<bool> {
             let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
-            match read_table(&guest, res, &user, 0, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
+            let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan);
+            let source = table_source(&guest, &plan, 1, &bindings, &user, 0, &mut ()).unwrap();
+            match read_table(&guest, source, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
                 TableRead::Cpu(entries, _) => entries.iter().map(Option::is_some).collect(),
                 TableRead::Device(_) => panic!("read on the device"),
             }
@@ -2844,25 +2909,27 @@ mod seam_consumer {
     /// a row with its count and nothing else.
     #[test]
     fn a_table_of_more_than_the_fixed_length_has_its_rest_after_the_fixed_part_of_the_block() {
+        use crate::gpu::native_frame::bindless::TableLayout;
         let words = table_program();
         let insts = rdna::decode_program(&words).unwrap();
         let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
         let fixed = rdna::translate::sgpr_data_dwords_bindless(&plan) as usize;
         let row = rdna::translate::bind_info_offset(&plan) as usize + rdna::translate::BIND_INFO_DWORDS as usize;
-        let n_fixed = rdna::translate::IMAGE_TABLE_LEN;
+        let n_fixed = rdna::translate::IMAGE_TABLE_LEN as usize;
         let mut block = vec![0u32; fixed.next_multiple_of(4)];
         let len = block.len();
-        assert_eq!(table_rows(&mut block, &plan, 1, 8), 0);
+        let layout = TableLayout::of(&plan, &[], 1);
+        layout.reserve(&mut block, 8);
         assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (0, 8));
         assert_eq!(block.len(), len, "a table of up to the fixed length adds nothing");
-        assert_eq!(table_rows(&mut block, &plan, 1, 100), len as u32);
+        let entries = layout.entries(layout.reserve(&mut block, 100));
         assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (len as u32, 100));
-        assert_eq!(block.len(), len + 100 - n_fixed as usize);
-        let at = rdna::translate::table_block_offset(&plan);
-        assert_eq!(table_entry_at(at, len as u32, 0), at);
-        assert_eq!(table_entry_at(at, len as u32, n_fixed - 1), at + n_fixed - 1);
-        assert_eq!(table_entry_at(at, len as u32, n_fixed), len as u32);
-        assert_eq!(table_entry_at(at, len as u32, 99), len as u32 + 99 - n_fixed);
+        assert_eq!(block.len(), len + 100 - n_fixed);
+        let at = rdna::translate::table_block_offset(&plan) as usize;
+        assert_eq!(entries.at(0), at);
+        assert_eq!(entries.at(n_fixed - 1), at + n_fixed - 1);
+        assert_eq!(entries.at(n_fixed), len);
+        assert_eq!(entries.at(99), len + 99 - n_fixed);
         // The most a table has is the most a block holds; more is refused by name.
         assert_eq!(table_entries(true, false, Some(32 * u64::from(rdna::translate::IMAGE_TABLE_MAX))), Ok(u64::from(rdna::translate::IMAGE_TABLE_MAX)));
         assert_eq!(table_entries(true, false, Some(32 * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1))), Err(refusal::IMAGE_TABLE_OVER));
@@ -2963,26 +3030,280 @@ mod seam_consumer {
         }
     }
 
-    /// The extent of a pointer table the analysis cannot bound is never guessed: the table is read over the translation's own table
-    /// length (`UNPROVEN_TABLE_ENTRIES`), an entry the CPU cannot prove is left at the null slot (a lane that takes it names itself to
-    /// the refusal ring, `image_table_entry`), and the dispatch runs. Without the refusal ring there is no way to name that lane, so
-    /// the dispatch is refused by the ring's name.
     #[test]
-    fn a_pointer_table_with_no_proven_extent_is_read_over_the_translations_length_and_needs_the_ring() {
+    fn a_dispatch_with_an_unknown_extent_refuses_before_recording_or_runs_tainted_with_an_empty_table() {
         let words = table_program()[2..].to_vec();
         let p = hash_of(&words);
         let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
         let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
         let rsrc2 = (8 << 1) | (1 << 7);
-        let mut t = bindless_rig(&words, p, rsrc2,
+        let make = || bindless_rig(&words, p, rsrc2,
             vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
             vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        t.ring = 0;
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::RING_UNAVAILABLE));
+        let d = direct_packet([2, 1, 1], 0);
+        let mut t = make();
+        t.ring = 0xA000_0000;
+        assert_eq!(t.dispatch(&d, p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        assert_eq!(t.holes.0[0].name, refusal::IMAGE_TABLE_EXTENT);
+        assert!(t.rec.log.is_empty() && t.rec.cp_writes.is_empty());
+        {
+            let gpu = t.gpu.lock();
+            assert!(gpu.blocks.is_empty() && gpu.runs.is_empty());
+        }
+        assert_eq!(t.c.take_table_census().unwrap().rows().last(), Some(("image_table_extent_refused", 1)));
+
+        let mut t = make();
+        t.ring = 0xA000_0000;
+        t.unrun.run_all = true;
+        assert_eq!(t.dispatch(&d, p, &r), Verdict::Done, "{:?}", t.holes.0);
+        assert!(t.images.textures.is_empty());
+        assert_eq!(t.c.take_table_census().unwrap().rows().last(), Some(("image_table_extent_refused", 1)));
+        let reasons = &t.unrun.taint.cmds[&at().cmd()];
+        assert!(reasons.iter().any(|r| r.kind == refusal::IMAGE_TABLE_EXTENT));
+        assert!(reasons.iter().any(|r| r.kind == "stand_in:image_table_empty"));
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let layout = TableLayout::of(&plan, &tr::sampler_pairs(&plan), 1);
+        let gpu = t.gpu.lock();
+        assert_eq!(gpu.runs.len(), 1);
+        assert_eq!(TableExtent::read(&gpu.blocks[0], layout.bind).len, 0);
+        assert!(gpu.resolved.is_empty());
+        assert_eq!(t.images.arena_runs, 0);
+        drop(gpu);
+
+        // The same dispatch on the non-census path has the same refusal and no census calls.
+        let mut live = bindless_rig_with::<crate::gpu::native_frame::images::NoDiag>(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())]);
+        live.ring = t.ring;
+        assert_eq!(live.dispatch(&d, p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        assert_eq!(live.c.take_table_census(), None);
+    }
+
+    #[test]
+    fn an_empty_dispatch_table_keeps_a_comparing_sampler_for_dref() {
+        let mut words = table_program()[2..].to_vec();
+        // RDNA2 MIMG image_sample_c_lz, with the S# in user SGPRs 0 to 3.
+        words[3] |= 0x2f << 18;
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert!(plan.inst_res.values().any(|&pair| pair == (1, Some(2))));
+        let array = tr::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let sampler = ResSlot { unsupported: Some("compare_sampler"), ..slot(2, tr::BINDLESS_SAMPLERS, ResSpec::Sampler) };
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false },
+                CsBinding { res: 2, kind: BindKind::Sampler, writes: false }, buffer(3, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), sampler, slot(3, 2, raw_buffer())], 3);
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        t.unrun.run_all = true;
         t.ring = 0xA000_0000;
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.images.samplers, [super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER]);
+        let gpu = t.gpu.lock();
+        let pairs = tr::sampler_pairs(&plan);
+        let plain = tr::pair_row_offset(&plan, &pairs, 0) as usize;
+        assert_eq!(gpu.blocks[0][plain], 0);
+        assert_ne!(gpu.blocks[0][plain + tr::IMAGE_TABLE_LEN as usize], 0);
+    }
+
+    fn table_pointer_through_vsharp_program(bounded: bool) -> Vec<u32> {
+        // S_BUFFER_LOAD_DWORDX2 s[16:17], s[0:3], 8; S_WAITCNT; the table T# load
+        // reads from s[16:17] with a 32-byte immediate before the dynamic offset.
+        let mut words = vec![(0x3d << 26) | (9 << 18) | (16 << 6), (u32::from(rdna::OP_NULL) << 25) | 8, 0xbf8c_c07f];
+        let mut table = table_program();
+        table[2] |= 8;
+        if bounded {
+            table[3] |= 32;
+        }
+        words.extend_from_slice(if bounded { &table } else { &table[1..] });
+        words
+    }
+
+    #[test]
+    fn a_dispatch_binds_the_independent_target_view_and_taints_a_source_only_pointer() {
+        let mut words = table_pointer_through_vsharp_program(false);
+        // The dispatch has its own second V# at s[8:11]. S_BUFFER_LOAD_DWORD uses it before s[8:15] is overwritten by the T#.
+        words.splice(3..3, [(0x3d << 26) | (8 << 18) | (18 << 6) | 4, u32::from(rdna::OP_NULL) << 25]);
+        let p = hash_of(&words);
+        let array = tr::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (12 << 1) | (1 << 7);
+        let code = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 12, 0, &Default::default());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let (table, raw, _) = plan.table_backings[0];
+        assert_eq!(plan.resources[table].proven_extent, None);
+        let layout = TableLayout::of(&plan, &tr::sampler_pairs(&plan), table);
+        let target = TABLE + 64;
+        for (target_view, run_all, expected) in [(true, false, Some(3)), (false, false, None), (false, true, Some(0))] {
+            let (bindings, slots) = plan.resources.iter().enumerate().map(|(i, res)| {
+                let index = i as u32;
+                if i == table {
+                    (CsBinding { res: index, kind: BindKind::ImageTable, writes: false }, slot(index, array, float2d))
+                } else {
+                    (buffer(index, res.written), slot(index, 2 + index, if i == raw { ResSpec::Global } else { raw_buffer() }))
+                }
+            }).unzip();
+            let mut t = bindless_rig(&words, p, rsrc2, bindings, slots, 5);
+            t.ring = 0xA000_0000;
+            t.unrun.run_all = run_all;
+            put(&mut t.arena.bytes, TABLE + 8, &[target as u32, (target >> 32) as u32]);
+            for k in 0..3 {
+                put(&mut t.arena.bytes, target + 32 * k, &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+            }
+            let mut regs = regs_for(MEM + 0x800, TABLE);
+            regs.set(Space::Sh, REG_RSRC2, rsrc2);
+            let independent = if target_view { TABLE + 32 } else { BUFFER + 0x200 };
+            for (i, word) in vsharp(TABLE, 10 * 32).into_iter().chain(vsharp(BUFFER, 256))
+                .chain(vsharp(independent, 4 * 32 + 31)).enumerate()
+            {
+                regs.set(Space::Sh, REG_USER_DATA + i as u32, word);
+            }
+            let verdict = t.dispatch(&direct_packet([2, 1, 1], 0), p, &regs);
+            let Some(entries) = expected else {
+                assert_eq!(verdict, Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+                assert!(t.gpu.lock().runs.is_empty());
+                continue;
+            };
+            assert_eq!(verdict, Verdict::Done, "{:?}", t.holes.0);
+            assert_eq!(t.images.arena_runs, 0);
+            let counts = t.c.take_table_census().unwrap().rows().map(|(_, count)| count).collect::<Vec<_>>();
+            assert_eq!(counts, [0, u64::from(target_view), 0, u64::from(!target_view)]);
+            if run_all {
+                assert!(t.unrun.taint.cmds[&at().cmd()].iter().any(|reason| reason.kind == refusal::IMAGE_TABLE_EXTENT));
+            }
+            let gpu = t.gpu.lock();
+            assert_eq!(TableExtent::read(&gpu.blocks[0], layout.bind).len, entries);
+            let backing = (tr::addr_info_offset(&plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * raw as u32) as usize;
+            assert_eq!(gpu.blocks[0][backing + 2], entries as u32 * 32);
+        }
+    }
+
+    #[test]
+    fn an_image_table_pointer_with_only_a_source_vsharp_needs_a_complete_shader_proof() {
+        use rdna::analysis::{Prov, Ptr, ResKind};
+        let plan = |bounded| {
+            let code = rdna::decode_program(&table_pointer_through_vsharp_program(bounded)).unwrap();
+            let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            plan
+        };
+        let unbounded = plan(false);
+        let bounded = plan(true);
+        let (table, _, bias) = unbounded.table_backings[0];
+        let r = &unbounded.resources[table];
+        assert_eq!(r.kind, ResKind::ImageTable);
+        assert!(matches!(&r.dwords[0], Prov::PtrLo(Ptr::Buffer(_, 8), 0)));
+        assert_eq!(r.proven_extent, None);
+        assert_eq!(bounded.resources[table].proven_extent, Some(4 * 32));
+        assert_eq!(bias, 0);
+        assert_eq!(unbounded.table_grids.get(&r.table.unwrap()), Some(&0));
+
+        let mut counts = TableExtentCounts::default();
+        let mut check = |target: u64, resource_bytes, plan: &rdna::analysis::Plan, bias, expected| {
+            let mut arena = memory(vec![]);
+            put(&mut arena.bytes, TABLE + 8, &[target as u32, (target >> 32) as u32]);
+            for k in 0..4 {
+                put(&mut arena.bytes, target + bias + 32 * k, &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+            }
+            let user = [TABLE as u32, (TABLE >> 32) as u32, resource_bytes, 3 << 28];
+            let stale = Default::default();
+            let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+            let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(plan);
+            let source = table_source(&guest, plan, table, &bindings, &user, 0, &mut counts);
+            let Some(n) = expected else {
+                assert_eq!(source.err().unwrap().verdict, refusal::IMAGE_TABLE_EXTENT);
+                return;
+            };
+            let source = source.unwrap();
+            assert_eq!((source.base, source.entries), (target + bias, n));
+            let TableRead::Cpu(entries, failed) = read_table(&guest, source, true).unwrap() else { panic!("CPU table expected") };
+            assert!(failed.is_empty());
+            assert_eq!(entries.into_iter().map(|e| e.unwrap().raw[0]).collect::<Vec<_>>(), (0x1000..0x1000 + n as u32).collect::<Vec<_>>());
+        };
+        check(TABLE + 64, 5 * 32 + 31, &unbounded, 0, None); // The source V# can prove reading the pointer slot only.
+        check(TABLE + 32, 8 * 32, &bounded, 32, Some(4)); // The shader proof is unchanged inside the source.
+        check(TABLE + 0x200, 8 * 32, &bounded, 32, Some(4)); // A pointer leaving the V# has only the shader bound.
+        check(TABLE + 0x200, 8 * 32, &unbounded, 0, None); // Mapped bytes behind the pointer provide no proof.
+        check(TABLE + 32, 15, &unbounded, 0, None); // Both pointer words must be inside their source V#.
+        assert_eq!(counts.rows().collect::<Vec<_>>(), [
+            ("image_table_extent_descriptor", 0), ("image_table_extent_resource", 0),
+            ("image_table_extent_shader", 2), ("image_table_extent_refused", 3),
+        ]);
+    }
+
+    #[test]
+    fn a_device_owned_table_pointer_uses_shader_reach_without_a_host_read() {
+        use super::super::resolve::{Chain, Op, Src};
+        let mut arena = memory(vec![(GuestRange { base: TABLE + 8, len: 8 }, "never_read".into())]);
+        // A CPU read would see a pointer with invalid high bits. The device route must keep the dereference.
+        put(&mut arena.bytes, TABLE + 8, &[0, 0xcafe_0000]);
+        let user = vsharp(TABLE, 256);
+        let mut stale = Default::default();
+        super::super::issue::arena::RangeSet::add(&mut stale, TABLE + 8, TABLE + 16);
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        for bounded in [false, true] {
+            let code = rdna::decode_program(&table_pointer_through_vsharp_program(bounded)).unwrap();
+            let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
+            let i = plan.table_backings[0].0;
+            let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan);
+            let source = table_source(&guest, &plan, i, &bindings, &user, 0, &mut ());
+            if bounded {
+                let TableRead::Device(entries) = read_table(&guest, source.unwrap(), true).unwrap() else { panic!("device table expected") };
+                assert_eq!(entries.len(), 4);
+                assert_eq!(entries[0][0], Src::Chain(Chain { base: TABLE, ops: vec![
+                    Op::Deref64(8), Op::AlignedDeref32(32),
+                ] }));
+            } else {
+                assert_eq!(source.err().unwrap().verdict, refusal::IMAGE_TABLE_EXTENT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_global_pointer_needs_an_independent_unambiguous_view_or_a_shader_bound() {
+        use crate::gpu::native_frame::ranges::RecordedBindings;
+        use rdna::analysis::{Plan, Prov, Ptr, ResKind, Resource};
+        let src = std::array::from_fn(|i| Prov::User(i as u16));
+        let ptr = Ptr::Buffer(Box::new(src.clone()), 8);
+        let buffer = |word: u16, scalar| Resource {
+            kind: ResKind::Buffer, dwords: (word..word + 4).map(Prov::User).collect(),
+            read: true, written: false, formatted: false, atomic: false, scalar, table: None,
+            extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0,
+        };
+        let global = Resource {
+            kind: ResKind::Global, dwords: vec![Prov::PtrLo(ptr.clone(), 0), Prov::PtrHi(ptr, 0)], ..buffer(0, false)
+        };
+        let mut plan = Plan { resources: vec![global, buffer(0, true), buffer(4, false), buffer(8, true)], ..Plan::default() };
+        let mut arena = memory(vec![]);
+        let addr = TABLE + 64;
+        put(&mut arena.bytes, TABLE + 8, &[addr as u32, (addr >> 32) as u32]);
+        let stale = Default::default();
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        let user = |oob: u32, alias, len| {
+            let mut target = vsharp(TABLE + 32, len);
+            target[3] = oob << 28;
+            vsharp(TABLE, 256).into_iter().chain(target).chain(vsharp(alias, 128)).collect::<Vec<_>>()
+        };
+        let resolve = |plan: &Plan, user: &[u32]| RecordedBindings::new(plan).global_range(&guest, &plan.resources[0], user, 0, None);
+        for oob in 0..4 {
+            let target = resolve(&plan, &user(oob, BUFFER, 128)).unwrap();
+            assert_eq!(target, (addr, matches!(oob, 0 | 3).then_some(96)));
+        }
+        for len in [0, 32] {
+            assert_eq!(resolve(&plan, &user(3, BUFFER, len)).unwrap(), (addr, None));
+        }
+        let aliased = user(3, TABLE + 32, 128);
+        assert_eq!(resolve(&plan, &aliased).unwrap(), (addr, None));
+        plan.resources[0].proven_extent = Some(128);
+        assert_eq!(resolve(&plan, &aliased).unwrap(), (addr, Some(128)));
+        assert_eq!(resolve(&plan, &user(3, BUFFER, 128)).unwrap_err().verdict, "buffer_access_outside_binding");
     }
 
     /// The count of a table: a V#'s bytes or the length the analysis proves, up to the entries a command's block holds (`IMAGE_TABLE_MAX`;
@@ -3000,16 +3321,43 @@ mod seam_consumer {
         assert_eq!(table_entries(false, false, None), Err(refusal::IMAGE_TABLE_UNCHECKED));
     }
 
-    /// An image table through a V# that does not check its range (OOB_SELECT 1 and 2) is read over the bytes the V# states; a checked
-    /// one over its checked bytes; one with no records holds no entry.
     #[test]
-    fn a_table_through_an_unchecked_v_sharp_is_read_over_the_bytes_it_states() {
-        let v = |oob: u32, stride: u32, records: u32| crate::gpu::desc::Vsharp::decode(&[0, stride << 16, records, oob << 28]);
-        assert_eq!(table_vsharp_bytes(&v(2, 0, 320)), Some(320));
-        assert_eq!(table_vsharp_bytes(&v(1, 32, 4)), Some(128));
-        assert_eq!(table_vsharp_bytes(&v(3, 0, 320)), Some(320));
-        assert_eq!(table_vsharp_bytes(&v(2, 0, 0)), Some(0));
-        assert_eq!(table_entries(false, false, table_vsharp_bytes(&v(2, 0, 320))), Ok(10));
+    fn a_table_through_a_v_sharp_uses_the_scalar_record_count_and_stride() {
+        // Direct S_BUFFER_LOAD_DWORDX8 through s[0:3]. s4 is dynamically
+        // aligned in s16 without changing either resource's words.
+        let code = table_program();
+        let mut words = vec![(code[1] & !((0x7f << 16) | 0xff)) | (16 << 16) | 4];
+        words.extend_from_slice(&code[2..]);
+        words[1] += (11 - 3) << 18;
+        words[2] = 16 << 25;
+        let code = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let table = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::ImageTable).unwrap();
+        let arena = memory(vec![]);
+        let stale = Default::default();
+        let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+        let mut counts = TableExtentCounts::default();
+        for oob in 0..4 {
+            for (stride, records) in [(0, 2048), (32, 64), (16, 128)] {
+                let user = [TABLE as u32, (TABLE >> 32) as u32 | (stride << 16), records, oob << 28];
+                let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan);
+                let source = table_source(&guest, &plan, table, &bindings, &user, 0, &mut counts).unwrap();
+                assert_eq!((source.base, source.entries), (TABLE, 64));
+            }
+        }
+        let vsharp = [TABLE as u32, (TABLE >> 32) as u32, 0, 2 << 28];
+        let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan);
+        assert_eq!(table_source(&guest, &plan, table, &bindings, &vsharp, 0, &mut counts).err().unwrap().verdict, refusal::IMAGE_TABLE_EMPTY);
+        assert_eq!(counts.rows().next(), Some(("image_table_extent_descriptor", 12)));
+        assert_eq!(counts.rows().last(), Some(("image_table_extent_refused", 0)));
+
+        let mut invalid = plan.clone();
+        invalid.table_grids.clear();
+        let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&invalid);
+        let proven = [TABLE as u32, (TABLE >> 32) as u32, 2048, 2 << 28];
+        assert_eq!(table_source(&guest, &invalid, table, &bindings, &proven, 0, &mut counts).err().unwrap().verdict, refusal::IMAGE_TABLE_GRID);
+        assert_eq!(counts.rows().last(), Some(("image_table_extent_refused", 1)));
     }
 
     /// A buffer whose V# leaves the byte offset unchecked (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as its program's
@@ -3019,7 +3367,7 @@ mod seam_consumer {
     /// its address entry carries the range kind word `ADDR_RANGE_UNCHECKED`, which the translation reads to name a lane past the run; a
     /// checked V# is bound by its bytes and has kind 0. Without the ring no lane can be named and the V# keeps its refusal.
     #[test]
-    fn an_unchecked_buffer_is_bound_by_its_arena_run_and_carries_the_range_kind_with_the_ring() {
+    fn an_unchecked_buffer_is_bound_by_shader_reach_and_carries_the_range_kind() {
         let words = image_program();
         let p = hash_of(&words);
         let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
@@ -3057,7 +3405,7 @@ mod seam_consumer {
     /// and the translation names a lane past the run to the refusal ring (`global_out_of_extent`), so the strict dispatch runs where
     /// it once refused. Without the ring (no address to append to) the old refusal stands: the extent is never guessed.
     #[test]
-    fn a_global_pointer_with_no_proven_extent_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_global_pointer_without_proof_refuses_with_or_without_a_ring() {
         // s_load_dwordx4 s[8:11], s[0:1], s2 (a run-time offset: no extent can be proven); s_waitcnt; s_endpgm.
         let words = vec![0xf408_0200, 0x0400_0000, 0xbf8c_c07f, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3069,23 +3417,19 @@ mod seam_consumer {
         let mk = || bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, ResSpec::Global)], 1);
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        let mut t = mk();
-        t.ring = 0xA000_0000;
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
-        assert_eq!(t.gpu.lock().pushes.last().map(|x| x.1), Some(0xA000_0000));
-        // (Counted once: the census row `buffer_unbounded_arena_run`.)
-        assert_eq!(t.images.arena_runs, 1);
-        let mut t = mk();
-        t.ring = 0;
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
-        assert_eq!(t.images.arena_runs, 0);
+        for ring in [0, 0xA000_0000] {
+            let mut t = mk();
+            t.ring = ring;
+            assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
+            assert_eq!(t.images.arena_runs, 0);
+        }
     }
 
     /// A buffer V# whose OOB_SELECT checks no offset (1, 2: RDNA 2 ISA, Table 35) is read by address in the bindless form: the dispatch
     /// binds the arena run behind its base and the translation names a lane past the run to the refusal ring (`buffer_out_of_extent`).
     /// Without the ring the old refusal stands; a V# that checks the offset (3, raw) needs neither.
     #[test]
-    fn a_buffer_v_sharp_that_checks_no_offset_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_buffer_v_sharp_without_an_offset_bound_refuses_with_or_without_a_ring() {
         // buffer_load_dword v0, v1, s[4:7], 0 offen ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
         let words = vec![(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3109,7 +3453,7 @@ mod seam_consumer {
             (verdict, pushed, t.images.arena_runs)
         };
         for oob in [1, 2] {
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000), 1), "oob {oob}");
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), None, 0), "oob {oob}");
             let refused = run(oob, 0);
             assert_eq!((refused.0, refused.2), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), 0), "oob {oob}");
         }
@@ -3185,11 +3529,9 @@ mod seam_consumer {
         }
     }
 
-    /// A scalar load through a buffer V# that checks no offset (`s_buffer_load_dword`: it uses only the V#'s base, stride and record count,
-    /// RDNA2 ISA 7.2.1) is read by address like the vector access: the dispatch binds the arena run behind the base and the ring is pushed;
-    /// the translation names a lane past the run (`buffer_unchecked_out_of_extent`). Without the ring the V# keeps its refusal.
+    /// RDNA2 ISA §7.2.1: the scalar load ignores the vector's OOB_SELECT bits.
     #[test]
-    fn a_scalar_load_through_an_unchecked_v_sharp_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_scalar_load_bounds_its_v_sharp_under_every_vector_select() {
         // s_buffer_load_dword s0, s[4:7], s2 ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
         let words = vec![0xF420_0002, 0x0400_0000, 0xBF8C_C07F, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3213,12 +3555,11 @@ mod seam_consumer {
             let entry = g.blocks.first().map(|b| (b[kind_at], b[kind_at - 2]));
             (verdict, entry)
         };
-        for oob in [1, 2] {
-            // The run behind the base (8192 bytes: the memory's end), not the 16 the V# states or 128 it counts.
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some((rdna::translate::ADDR_RANGE_UNCHECKED, 0x2000))), "oob {oob}");
-            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+        for oob in 0..4 {
+            for ring in [0, 0xA000_0000] {
+                assert_eq!(run(oob, ring), (Verdict::Done, Some((0, 16))), "oob {oob}, ring {ring:#x}");
+            }
         }
-        assert_eq!(run(3, 0xA000_0000), (Verdict::Done, Some((0, 16))));
     }
 
     #[test]
@@ -3250,7 +3591,7 @@ mod seam_consumer {
         v.store.0.insert(p, prog);
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Global), slot(1, 2, ResSpec::Global), slot(2, 3, raw_buffer())], watchdog: None, bindings: 4 });
-        v.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(v.gpu.clone())));
+        v.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(v.gpu.clone())));
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, (8 << 1) | (1 << 7));
         assert_eq!(v.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE));
@@ -3316,7 +3657,7 @@ mod seam_consumer {
         let mut s = Slots::default();
         // The layout has a third binding no resource of the plan, and no watchdog, fills.
         s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 3 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::BINDING_UNFILLED));
         assert_eq!(t.holes.0[0].name, refusal::BINDING_UNFILLED);
@@ -3326,7 +3667,7 @@ mod seam_consumer {
         {
             let mut s = Slots::default();
             s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: Some(2), bindings: 2 });
-            t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+            t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
             assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::BINDING_UNFILLED));
         }
     }
@@ -3371,7 +3712,7 @@ mod seam_consumer {
         let mut s = Slots::default();
         // The old default of a raw buffer carried a swizzle; the rule gives (0, 0).
         s.0.insert(hash_of(&READER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Buffer { format: 0, dst_sel: 0xFAC })], watchdog: None, bindings: 2 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::SPEC_DIFFERS));
     }
@@ -3422,7 +3763,7 @@ mod seam_consumer {
         let store = Arc::new(Candidates(specs.iter().enumerate().map(|(i, s)| {
             (vec![Some(*s)], program(vec![buffer(0, false)]), ComputeSlots { sgpr: 0, res: vec![slot(0, 10 + i as u32, *s)], watchdog: None, bindings: 2 })
         }).collect()));
-        t.c = SeamCompute::new(store.clone(), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(store.clone(), Box::new(FakeGpu(t.gpu.clone())));
         let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &*store, &mut t.unrun);
         let v = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx);
         (v, t)
@@ -3458,43 +3799,41 @@ mod seam_consumer {
     }
 
     #[test]
-    fn an_unbounded_pointer_is_bound_as_far_as_the_arena_goes() {
-        let a = memory(vec![]);
-        let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
-        // 0x4000 bytes from MEM: from BUFFER, 0x2000 are left, a power of two that fits exactly.
-        let p = c.place(&a, BUFFER, None).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
-        let p = c.place(&a, BUFFER + 0x10, None).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER + 0x10, len: 0x1000 });
-        assert!(c.place(&a, MEM + 0x4000, None).is_err());
-        let z = c.place(&a, 0, Some(0)).ok().unwrap();
-        assert!(z.buf.is_none());
-        assert_eq!(c.place(&a, BUFFER, Some(1 << 29)).err().unwrap().hole, "buffer_over_device_range");
-        let _ = a.save_hole(GuestRange { base: 0, len: 1 });
-    }
-
-    /// A pointer the program does not bound is bound where the memory stops being the arena's (a GPU image's base the save names): the
-    /// bytes before are the arena's and are bound whole, a pointer at the base is bound to nothing, a pointer above is not cut.
-    #[test]
-    fn an_unbounded_pointer_stops_where_a_gpu_images_memory_begins() {
-        let a = memory(vec![(GuestRange { base: BUFFER + 0x800, len: 0x10 }, "gpu_image_contents".into()), (GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
-        let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
-        let images = crate::gpu::native_frame::images::NativeImages::new();
-        assert_eq!(unbounded_cap(&a, &images, BUFFER), 0x800);
-        let p = c.place_capped(&a, BUFFER, None, unbounded_cap(&a, &images, BUFFER)).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x800 });
-        // A cut that is not a whole dword is rounded down.
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 3), 0x800 - 4);
-        // At the base: nothing before it.
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 0x800), 0);
-        // Above it: no cut (the run's end bounds it).
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 0x801), u64::MAX);
-        // A hole of a block kind is no image: no cut.
-        let b = memory(vec![(GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
-        assert_eq!(unbounded_cap(&b, &images, BUFFER), u64::MAX);
-        // The run's end still bounds a pointer the image does not cut.
-        let p = c.place_capped(&b, BUFFER, None, unbounded_cap(&b, &images, BUFFER)).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
+    fn placement_uses_one_proven_span_even_if_the_mapping_grows() {
+        use std::cell::Cell;
+        struct ExactArena {
+            tail: u64,
+            calls: Cell<usize>,
+        }
+        impl Arena for ExactArena {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                self.calls.set(self.calls.get() + 1);
+                assert_eq!(r, GuestRange { base: BUFFER, len: 20 });
+                if r.len > self.tail {
+                    return Err(hole::ARENA_GAP);
+                }
+                Ok(BufRef { buffer: vk::Buffer::null(), offset: 16, len: r.len })
+            }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+                panic!("placement must not read mapped memory")
+            }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        }
+        let c = SeamCompute::<crate::gpu::native_frame::images::NoDiag>::with_census(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
+        let range = GuestRange { base: BUFFER, len: 20 };
+        for tail in [20, 4096] {
+            let a = ExactArena { tail, calls: Cell::new(0) };
+            let p = c.place(&a, range, true).unwrap();
+            assert_eq!(p.range, range);
+            assert_eq!(p.vk_range, 20 + p.bias);
+            assert_eq!(a.calls.get(), 1);
+        }
+        let short = ExactArena { tail: 19, calls: Cell::new(0) };
+        assert!(c.place(&short, range, true).is_err());
+        assert_eq!(short.calls.get(), 1);
+        let zero = c.place(&short, GuestRange { base: BUFFER, len: 0 }, true).unwrap();
+        assert!(zero.buf.is_none());
+        assert_eq!(short.calls.get(), 1);
     }
 
     /// Atomic program: s_load_dwordx4 s[4:7], s[0:1], 0; buffer_atomic_<op> v1, v0, s[4:7] (OFFEN; GLC returns the old value).
@@ -3564,7 +3903,7 @@ mod seam_consumer {
         t.store.0.insert(p, program(vec![buffer(0, true)]));
         let mut s = Slots::default();
         s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
-        t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+        t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         (t, p)
     }
 

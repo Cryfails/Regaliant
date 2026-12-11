@@ -1,13 +1,17 @@
+#[cfg(test)]
 use rdna::{Enc, Inst};
 
-/// Component evidence for MRT exports reached by every live lane in the pixel program.
-/// Separate packed and unpacked masks let the cached proof serve every translated format of the code.
+/// Strict replay depth coverage has verified the pixel program control flow.
+/// The MRT export fixtures remain available to coverage tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pixel {
+    #[cfg(test)]
     packed: [u8; 8],
+    #[cfg(test)]
     unpacked: [u8; 8],
 }
 
+#[cfg(test)]
 impl Pixel {
     pub(super) fn export(&mut self, i: &Inst) {
         if i.enc != Enc::Exp || i.exp_target() >= 8 {

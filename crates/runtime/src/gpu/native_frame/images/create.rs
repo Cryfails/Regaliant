@@ -47,15 +47,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
-        let (entry, cleared, _) = self.build(io, &p, true)?;
+        let (entry, cleared, _, uploaded) = self.build(io, &p, true)?;
         // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
         if !entry.volume && entry.samples == 1 {
             io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
         }
         self.surf_insert(p.base, entry);
         if cleared {
-            // A clear of the whole surface wrote every level: the one per-level ledger records them all.
-            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
+            // Grow's old layers are initialized by its copy, outside this creation.
+            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (p.skip_layers, p.layers - p.skip_layers));
+        }
+        let recording = io.rec.recording();
+        for (level, layer) in uploaded {
+            self.ledger.initialize_cell((p.base, level, layer));
+            self.ledger.color_producer(p.base, (level, level), (layer, 1), ColorStore::Transfer { recording });
         }
         self.link_overlaps(p.base);
         Ok(())
@@ -64,7 +69,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// [`NativeImages::create`] without taking the surface into the store: the entry, whether a recorded fill made it by a
     /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
-    pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
+    pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>, Vec<(u32, u32)>), &'static str> {
         let stencil = if p.stencil_hole && p.depth_layout.and_then(|d| d.stencil).is_some()
             && matches!(io.arena.save_hole_at(p.stencil_plane.map_or(0, |s| s.0)), Some(GPU_IMAGE_HOLE | "target_stencil"))
         {
@@ -187,10 +192,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => None,
         } };
         let mut msaa_fills: Vec<msaaimg::Fill> = Vec::new();
+        let mut uploaded_cells = Vec::new();
         let names = match filled_with {
             Some(value) => {
                 io.rec.image_use(image, aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
+                if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+                    match &sparse_made {
+                        Some(m) => self.sparse_discard(m),
+                        None => {
+                            unsafe { c.device.destroy_image(image, None) };
+                            self.placer.release_on(c, image);
+                        }
+                    }
+                    return Err(why);
+                }
                 let mut range = full_range(aspect, p.levels, p.layers);
                 if p.dcc_clear.is_none() && p.skip_layers > 0 {
                     // The layers a copy overwrites after this are not cleared.
@@ -207,7 +223,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
-                    None => self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps),
+                    None => self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps, &mut uploaded_cells),
                 }
             }
         };
@@ -353,7 +369,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return Err(why);
             }
         }
-        Ok((entry, filled_with.is_some(), unnamed))
+        if let Some(why) = io.rec.failed() {
+            self.bury(entry);
+            return Err(why);
+        }
+        if !depth && !carry_dirty {
+            uploaded_cells.extend(msaa_fills.iter().map(|f| (0, f.layer)));
+            // This sparse route requires residencyNonResidentStrict. Vulkan
+            // guarantees that an entirely unbound subresource reads as zero.
+            if let Some(sparse) = &sparse_made {
+                for layer in p.skip_layers..p.layers {
+                    uploaded_cells.extend((0..p.levels).filter(|&level| !sparse.mask.resident(layer, level)).map(|level| (level, layer)));
+                }
+            }
+        }
+        if carry_dirty {
+            uploaded_cells.clear();
+        }
+        Ok((entry, filled_with.is_some(), unnamed, uploaded_cells))
     }
 
     /// Names the deferred frame-start holes of the texture at `image` (made by a store-only view, `defer_start_holes`) once, when
@@ -372,7 +405,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// reaches only what the ledger proves or the image has none.
     pub(super) fn take_deferred_holes(&mut self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(Vec<String>, u32, u32)> {
         let e = self.surfaces.get(&image)?;
-        if e.deferred.is_empty() || self.ledger.unproven_of(image, key, lo, hi, layers, e.holes(), e.incomplete).is_none() {
+        if e.deferred.is_empty() || self.unproven_view(image, key, lo, hi, layers).is_none() {
             return None;
         }
         let e = self.surfaces.get_mut(&image)?;
@@ -381,7 +414,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, dense_prt: bool, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
+    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, dense_prt: bool, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps, uploaded_cells: &mut Vec<(u32, u32)>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         // A refused map refill can retire the image. A bind that makes it again must
         // prove the same queue capability for its new PRT upload.
         let prt_queue = if depth && (mask.is_some() || dense_prt) {
@@ -476,10 +509,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             pattern
         };
+        // Only the real copy regions certify bytes. The diagnostic pattern can add
+        // regions below (for compressed formats), so collect evidence before it.
+        if !depth {
+            let full = |r: &Region| {
+                r.width == (p.width >> r.mip).max(1) && r.height == (p.height >> r.mip).max(1)
+                    && r.depth == (p.depth >> r.mip).max(1)
+                    && mask.is_none_or(|m| m.resident(r.layer, r.mip))
+            };
+            uploaded_cells.extend(regions.iter().filter(|r| full(r)).map(|r| (r.mip, r.layer)));
+            if let Some((_, rr)) = &device_stage {
+                uploaded_cells.extend(rr.iter().filter(|r| full(r)).map(|r| (r.mip, r.layer)));
+            }
+            for (_, copy) in &device_copies {
+                let cell = copy.image_subresource;
+                if copy.image_offset == vk::Offset3D::default()
+                    && copy.image_extent.width == (p.width >> cell.mip_level).max(1)
+                    && copy.image_extent.height == (p.height >> cell.mip_level).max(1)
+                    && copy.image_extent.depth == (p.depth >> cell.mip_level).max(1)
+                {
+                    uploaded_cells.extend((cell.base_array_layer..cell.base_array_layer + cell.layer_count).map(|layer| (cell.mip_level, layer)));
+                }
+            }
+        }
         let c = ctx();
         let range = full_range(aspect, p.levels, p.layers);
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+            return Err(why);
+        }
         let mut cleared = false;
         // The pattern under what is not proven (`start_pattern`): never a zero stand-in.
         match pattern {
@@ -543,7 +602,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-            if self.counts.on() {
+            if self.census_on() {
                 self.saved_layout_from_consumer += u64::from(uploaded.is_some() && !regions.is_empty() && saved_depth.is_some_and(|p| p.from_consumer))
                     + u64::from(!stencil_regions.is_empty() && stencil.is_some_and(|p| p.from_consumer));
             }

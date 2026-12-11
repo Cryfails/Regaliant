@@ -13,6 +13,14 @@ spec.loader.exec_module(census)
 TALLY = "draws ran clean 2, ran tainted 0, refused 1; dispatches ran clean 0, ran tainted 0, refused 0"
 
 
+TABLE_ROWS = (
+    ("image_table_extent_descriptor", 0, 11),
+    ("image_table_extent_resource", 2, 9),
+    ("image_table_extent_shader", 4, 7),
+    ("image_table_extent_refused", 6, 5),
+)
+
+
 class CensusTests(unittest.TestCase):
     def parse(self, text, frame):
         with patch("builtins.open", side_effect=lambda *args, **kwargs: io.StringIO(text)):
@@ -46,9 +54,20 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(self.parse(single, 4)['names'], {})
 
     def test_census_keeps_counters_and_allwhy_outside_the_merge_table(self):
+        strict, run_all = (
+            "".join(f"frame 3: census_only {row[0]} {row[column]}\n" for row in TABLE_ROWS)
+            for column in (1, 2)
+        )
         data = {
-            "out/tag/title-session/stdout.txt": f"frame 3: {TALLY}\nframe 3: census_holes {{}}\nframe 3: census_only arbitrary 7\n",
-            "out/tag-ra/title-session/stdout.txt": 'frame 3: census_holes {"ps_noop_no_fragment_stage":1}\n',
+            "out/tag/title-session/stdout.txt": (
+                f"frame 3: {TALLY}\n"
+                'frame 3: census_holes {"image_table_extent_unknown":1}\n'
+                + strict
+                + "frame 4: census_only image_table_extent_resource 93\n"
+            ),
+            "out/tag-ra/title-session/stdout.txt": (
+                'frame 3: census_holes {"image_table_extent_resource":1}\n' + run_all
+            ),
             "out/tag-ra/title-session/allwhy-3.txt": 'ALL REASONS (run-all)\nstrict "x" hits=5 sole=2 first=3 cascade=1\n',
         }
         written = ""
@@ -70,9 +89,13 @@ class CensusTests(unittest.TestCase):
         with patch("builtins.open", side_effect=open_fixture), patch.object(census.os.path, "isfile", return_value=True):
             census.census(args)
         merge_table = written.split("part | name |", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("ps_noop_no_fragment_stage | 0/1", merge_table)
-        self.assertNotIn("arbitrary", merge_table)
-        self.assertIn("arbitrary: 7/0", written)
+        self.assertIn("image_table_extent_unknown | 1/0", merge_table)
+        self.assertIn("image_table_extent_resource | 0/1", merge_table)
+        for name, count, count_all in TABLE_ROWS:
+            self.assertIn(f"{name}: {count}/{count_all}", written)
+            if name != "image_table_extent_resource":
+                self.assertNotIn(name, merge_table)
+        self.assertNotIn("93", written)
         self.assertIn("census_holes title strict", written)
         self.assertIn("strict \"x\" hits=5 sole=2 first=3 cascade=1", written)
 

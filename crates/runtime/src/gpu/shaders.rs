@@ -537,6 +537,7 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::User(i) => 0x9E37_79B9_7F4A_7C15 ^ *i as u64,
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        Ptr::Buffer(..) => unreachable!("the old core does not analyse V#-loaded pointers"),
     }
 }
 
@@ -1005,6 +1006,7 @@ impl<'a> Reader<'a> {
                 Some(v)
             }
             Ptr::Pc(o) => Some(self.code_base + *o),
+            Ptr::Buffer(..) => None,
         }
     }
 
@@ -3883,6 +3885,11 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
             Ptr::User(i) => *m |= 3 << (*i).min(30),
             Ptr::Mem(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
+            Ptr::Buffer(words, _) => {
+                for prov in words.iter() {
+                    walk(prov, m);
+                }
+            }
         }
     }
     fn walk(p: &Prov, m: &mut u32) {
@@ -4259,12 +4266,24 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 /// of which only the pipelines are kept (all translations of the game's
 /// files are ~566 million SPIR-V words).
 pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
+    translate_code_unkept_with_plan(code, code_hash, key_spec, false)
+}
+
+pub(crate) fn translate_native_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
+    translate_code_unkept_with_plan(code, code_hash, key_spec, true)
+}
+
+fn translate_code_unkept_with_plan(code: &[u32], code_hash: u64, key_spec: Spec, native: bool) -> Result<Translated, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
     let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false));
+    let plan = Arc::new(if native {
+        rdna::analysis::analyze_native(&insts, key_spec.user_sgprs, key_spec.user_base, &Default::default())
+    } else {
+        rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false)
+    });
     if !plan.errors.is_empty() {
         // Failure of descriptor analysis can itself be a symptom of a collision input
         // used as a descriptor. Let the native shader proof name that cause.

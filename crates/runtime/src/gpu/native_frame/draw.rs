@@ -7,13 +7,12 @@
 //! 2. decodes the targets (`targets.rs`) and the pipeline state from the registers, through the code the native part
 //!    uses (`emit::State::from_facts`, `RasterRegs::facts`, `DsRegs::facts`, `viewport_of`, `scissor_of`, the native
 //!    tables of `native_pass::tables`);
-//! 3. keeps one rendering instance open for consecutive draws with the same targets (a pass group) and ends it in
+//! 3. keeps one rendering instance open for consecutive draws whose targets and raster area fit the pass and ends it in
 //!    [`DrawConsumer::close`];
 //! 4. resolves vertex and constant buffers through the arena, textures and samplers through the image store, writes
 //!    the descriptors and the SGPR data block, and records the draw;
-//! 5. names a target's frame-start holes when the draw reads the target's old contents (`reads`: blending, a partial
-//!    write mask, a depth or stencil test) and refuses that draw, unless this frame's recorded draws already
-//!    overwrote the draw's scissor of that plane and view; a draw that only overwrites a target names nothing.
+//! 5. checks colour LOAD over the entire render area of every bound layer before opening a pass. The first draw can
+//!    preserve proved colour values. Depth and stencil reads use their scissor ledger.
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
 //! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2 and
@@ -50,12 +49,12 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, StrictReplay, Surface, Use, hole};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUse, ImageUses, RefillUse, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
 use super::issue::barrier::{ClearEvidence, Held as DepthPattern, Subresources};
-use super::targets::{self, ColorSelect, DepthForm, DepthLoad, PassViews, Targets};
+use super::targets::{self, ColorLoad, ColorSelect, DepthForm, DepthLoad, PassViews, Targets};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -136,10 +135,6 @@ pub mod refusal {
     pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
-    /// A stage the draw bound an arena run for (`StageIo::ring_bound`: its stored translation checks the run) runs in a
-    /// program that is not of the fixed layout (a second form, `forms`, is built without it): no shader in this draw checks the run, so
-    /// the extent would be a guess nothing tests.
-    pub const STAGE_RING_NOT_IN_PROGRAM: &str = "stage_ring_not_in_program";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
@@ -260,6 +255,7 @@ pub mod refusal {
     /// The draw reads the old contents of a target (blend, a partial write mask, a depth or stencil test) whose
     /// frame-start contents the save does not prove; the start holes themselves are named with it.
     pub const TARGET_READ: &str = crate::gpu::native_frame::issue::seam::hole::READ_BEFORE_WRITE;
+    pub const COLOR_LOAD_UNPROVEN: &str = "color_attachment_load_unproven";
 }
 
 /// A save hole kind (meta.txt) as a refusal name: the GPU-written contents are `read_before_write` (as the image
@@ -342,23 +338,10 @@ pub struct StageIo {
     pub pairs: Vec<PairRow>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
-    /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
-    /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
-    /// not be guessed, the run reports what the arena did not hold.
+    /// Whether an absent read can use the translated BDA refusal path in run-all.
     pub ring_global: bool,
-    /// The stage's translation carries the refusal ring for a buffer V# that does not check the byte offset (`rdna::translate::buffer_ring`):
-    /// such a V# (OOB_SELECT 1 or 2 with records, `Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound, in every access form (a vector or
-    /// scalar access by address, a texel view's range, a vertex binding's size), as far as the arena run behind its base (`unchecked_runs`),
-    /// and a lane past what was bound names itself (`buffer_unchecked_out_of_extent`: `ADDR_RANGE_UNCHECKED` in the address entry,
-    /// `FMT_UNCHECKED` in the bind word).
     pub ring_buffer: bool,
-    /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
-    /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
-    pub unchecked_runs: Vec<(usize, u64)>,
-    /// A resource of the stage is bound by an arena run only its stored translation's refusal ring checks (`global_extent_stand_in`: a
-    /// global pointer's run, or the run of an unchecked V# no proof bounds): a program without that translation refuses the draw
-    /// (`refusal::STAGE_RING_NOT_IN_PROGRAM`).
-    pub ring_bound: bool,
+    null_reads: Vec<usize>,
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
@@ -408,8 +391,8 @@ pub struct StageIo {
     lod_feed: Option<super::lodfeed::FeedSlot>,
     /// What the stage's sampling instructions do with each plan resource (`lodfeed::forms_by_resource`; empty: it has no image).
     pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
-    /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
-    pub lod_info_at: usize,
+    /// Translated layout by resource index, empty for stages without image tables.
+    pub(super) table_layouts: std::sync::Arc<[Option<super::bindless::TableLayout>]>,
     /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): the draw counts `mrtz_alpha_ignored`
     /// (no depth-block field of this hardware reads it, `gfx103.json` `DB_SHADER_CONTROL`).
     pub mrtz_alpha: bool,
@@ -512,8 +495,7 @@ impl StageIo {
             unbounded_store: None,
             ring_global: false,
             ring_buffer: false,
-            unchecked_runs: Vec::new(),
-            ring_bound: false,
+            null_reads: Vec::new(),
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
@@ -532,7 +514,7 @@ impl StageIo {
             writes_memory: None,
             lod_feed: None,
             lod_forms: std::sync::Arc::from([]),
-            lod_info_at: tr::lod_info_offset(plan) as usize,
+            table_layouts: Default::default(),
             mrtz_alpha: false,
         }
     }
@@ -540,9 +522,13 @@ impl StageIo {
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>, writes_memory: bool) -> StageIo {
         let d = tr.derived();
-        // The native range covers every access the shader analysis can prove.
+        // Stage decode has already proved the range of a raw SMEM binding that serves
+        // only a pointer table. Other globals use the analysis of all their accesses.
         let resources: Vec<Resolved> = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
-            (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
+            (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global
+                && !tr.plan.table_backings.iter().any(|&(_, backing, _)| backing == i) => {
+                    Resolved::Global(base, res.proven_extent.map(u64::from))
+                }
             (r, _) => r,
         }).collect();
         let mut compare_pairs = Vec::new();
@@ -567,6 +553,7 @@ impl StageIo {
             let at = *tr.lod_feed_at.get_or_init(|| tr::lod_feed_offset(&tr.plan));
             super::lodfeed::FeedSlot::at(at)
         });
+        let pairs = tr::sampler_pairs(&tr.plan);
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -595,15 +582,18 @@ impl StageIo {
             fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
-                let list = tr::sampler_pairs(&tr.plan);
                 let has = |kind: BindingKind| tr.out.bindings.iter().any(|b| b.kind == kind);
-                list.iter().enumerate().map(|(k, &(img, smp))| PairRow {
-                    img,
-                    smp,
-                    at: tr::pair_row_offset(&tr.plan, &list, k) as usize,
-                    table: tr.plan.resources.get(img).is_some_and(|r| r.kind == rdna::analysis::ResKind::ImageTable),
-                    plain: has(BindingKind::Sampler(smp)),
-                    compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                pairs.iter().enumerate().map(|(k, &(img, smp))| {
+                    let table = tr.plan.resources[img].kind == rdna::analysis::ResKind::ImageTable;
+                    PairRow {
+                        img,
+                        smp,
+                        at: tr::pair_row_offset(&tr.plan, &pairs, k) as usize,
+                        table,
+                        over_column: if table { tr::table_pair_over_column(&pairs, k, false) as usize } else { 0 },
+                        plain: has(BindingKind::Sampler(smp)),
+                        compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                    }
                 }).collect()
             },
             compare_pairs,
@@ -612,8 +602,7 @@ impl StageIo {
             // (`tr.spec.bindless` is never set by it): a draw that binds an arena run for a pointer the stored shader checks against it.
             ring_global: tr::global_ring_of_form(&tr.plan, &tr.spec, store_form),
             ring_buffer: tr::buffer_ring_of_form(&tr.plan, &tr.spec, store_form),
-            unchecked_runs: Vec::new(),
-            ring_bound: false,
+            null_reads: Vec::new(),
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
@@ -636,7 +625,7 @@ impl StageIo {
             } else {
                 std::sync::Arc::from([])
             },
-            lod_info_at: tr::lod_info_offset(&tr.plan) as usize,
+            table_layouts: Default::default(),
             mrtz_alpha: tr::mrtz_alpha(insts),
         }
     }
@@ -929,6 +918,7 @@ pub struct StageMem<'a> {
 pub struct CodeStore {
     pub kind: rdna::analysis::ResKind,
     pub proven_extent: Option<u32>,
+    pub proven_index: u32,
     pub dwords: Vec<rdna::analysis::Prov>,
     pub user: Vec<u32>,
     pub code_base: u64,
@@ -936,13 +926,16 @@ pub struct CodeStore {
 
 /// Where a draw's stages come from.
 pub trait Stages {
+    fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { None }
+    fn take_census_rows(&mut self) -> allwhy::CensusRows { Default::default() }
+
     fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
     fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
-    /// Prepare stages with the evidence used by strict attachment coverage checks.
-    fn prepare_strict(&mut self, regs: &Regs, mem: &StageMem<'_>, _replay: StrictReplay) -> Result<StagePair, &'static str> {
+    /// Prepare stages with cached evidence for strict replay depth and stencil.
+    fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
@@ -1001,6 +994,8 @@ pub trait DrawDevice {
     /// The device's maxFramebufferWidth and maxFramebufferHeight: the largest render area of a rendering instance.
     fn max_framebuffer(&self) -> (u32, u32);
     fn min_storage_alignment(&self) -> u64;
+    fn max_storage_range(&self) -> u64 { u64::MAX }
+    fn null_storage(&self) -> bool { true }
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
     fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str>;
@@ -1045,6 +1040,15 @@ pub trait DrawDevice {
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
+    fn begin_tracked_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews, _color_end: Option<&Arc<color_pass::End>>) {
+        self.begin_rendering(cb, views);
+    }
+    fn end_tracked_rendering(&mut self, cb: vk::CommandBuffer, color_end: Option<&Arc<color_pass::End>>) {
+        self.end_rendering(cb);
+        if let Some(end) = color_end {
+            end.finish();
+        }
+    }
     /// Whether the rendering instance this device began in `cb` is still open. A live engine ends an instance from outside the draw
     /// lane (a batch end, a CP operation, an image barrier: none can be recorded inside one), so the lane's own `rendering` flag can
     /// be stale; the replay's device never ends one but through the lane, and always answers true.
@@ -1100,7 +1104,8 @@ pub trait DrawDevice {
         self.draw(cb, vertices, instances);
     }
     /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
+    fn sized_index_binding(&self) -> bool;
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType);
     /// `count` indices from the bound index buffer's start, one instance (no first index, vertex offset or instance).
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32);
     /// `draw_indexed` with a first instance (`draw_first`).
@@ -1141,6 +1146,18 @@ pub trait DrawDevice {
     /// The device address of a buffer (0: none).
     fn buffer_address(&self, _buffer: vk::Buffer) -> u64 {
         0
+    }
+    /// Look up or bind a draw table's CPU-known entries in the native descriptor set.
+    fn image_table_slots(&mut self, binding: u32, classed: Option<[u32; 3]>, entries: &[super::bindless::TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+        super::bindless::table_block(binding, classed, entries)
+    }
+    /// The index of a sampler with the mapping a table's image needs.
+    fn table_sampler_slot(&mut self, binding: u32, sampler: vk::Sampler, key: super::bindless::Key) -> Result<u32, &'static str> {
+        let slot = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampler(sampler, Some(key))?;
+        if slot.binding != binding {
+            return Err(super::bindless::BINDING_DIFFERS);
+        }
+        Ok(slot.index)
     }
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
@@ -1289,6 +1306,14 @@ impl DrawDevice for VkDraw {
         crate::gpu::vk::ctx().limits.min_storage_buffer_offset_alignment.max(4)
     }
 
+    fn null_storage(&self) -> bool {
+        crate::gpu::vk::ctx().null_descriptor
+    }
+
+    fn max_storage_range(&self) -> u64 {
+        super::compute::device_max_range(&super::live::winhost::VkDevice)
+    }
+
     fn min_uniform_alignment(&self) -> u64 {
         crate::gpu::vk::ctx().limits.min_uniform_buffer_offset_alignment.max(4)
     }
@@ -1366,14 +1391,15 @@ impl DrawDevice for VkDraw {
             .colors
             .iter()
             .enumerate()
-            .map(|(i, v)| match views.resolves.get(i).copied().flatten() {
-                Some((r, mode)) => targets::attachment_resolve(*v, Some(r), mode, color_layout),
-                None => targets::attachment(*v, color_layout),
+            .map(|(i, slot)| match *slot {
+                Some((view, load)) => load.attachment(view, color_layout, views.resolves.get(i).copied().flatten()),
+                None => targets::attachment(None, color_layout),
             })
             .collect();
+        let (x0, y0, x1, y1) = views.area;
         let depth = views.depth.map(|(v, d, s)| (targets::depth_attachments(v, depth_layout, views.depth_load), d, s));
         let mut ri = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 } })
             // One layer, or the slice count every attachment view has when the vertex stage writes `Layer` (`Targets::layered`: Vulkan's layer
             // is an index from each view's first layer, so the views, made over exactly the slice range, take layers 0 to count - 1).
             .layer_count(views.layers.max(1))
@@ -1530,8 +1556,21 @@ impl DrawDevice for VkDraw {
         Ok(())
     }
 
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
-        unsafe { crate::gpu::vk::ctx().device.cmd_bind_index_buffer(cb, buffer, offset, ty) };
+    fn sized_index_binding(&self) -> bool {
+        crate::gpu::vk::ctx().maintenance5_index.is_some()
+    }
+
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
+        let c = crate::gpu::vk::ctx();
+        // Vulkan vkCmdBindIndexBuffer2KHR takes an explicit size;
+        // vkCmdBindIndexBuffer extends to the end of the VkBuffer.
+        unsafe {
+            if let Some(m5) = &c.maintenance5_index {
+                m5.cmd_bind_index_buffer2(cb, range.buffer, range.offset, range.len, ty);
+            } else {
+                c.device.cmd_bind_index_buffer(cb, range.buffer, range.offset, ty);
+            }
+        }
     }
 
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
@@ -1815,6 +1854,8 @@ pub struct PairRow {
     /// one's; an image table's row is that many dwords for each kind (the entries' indices of each).
     pub at: usize,
     pub table: bool,
+    /// The plain sampler's overflow column, followed by the comparing sampler's column.
+    over_column: usize,
     /// The translation samples the pair without depth comparison / with it.
     pub plain: bool,
     pub compare: bool,
@@ -1861,7 +1902,13 @@ impl StageIo {
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
                 BindingKind::Address(res) if self.addressing.on => Item::Address { res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
-                BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
+                BindingKind::ImageArray(res) => {
+                    // A class-agnostic translation declares the same table for each numeric class. It has one SGPR index row.
+                    if out.iter().any(|i| matches!(*i, Item::ImageTable { res: r, .. } if r == res)) {
+                        continue;
+                    }
+                    Item::ImageTable { binding: b.binding, res }
+                }
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(res) if self.compare_pairs.iter().any(|&(_, smp)| smp == res) =>
                     Item::CompareSampler { binding: b.binding, res },
@@ -1888,21 +1935,52 @@ impl StageIo {
     /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
     pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
         if !self.gpu_res.is_empty() {
-            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::ImageTable { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
         }
         items
     }
 
-    /// Whether a lane of this stage that leaves what was bound for resource `res`'s V# names itself to the refusal ring, so that a V# that
-    /// does not check the byte offset (`Vsharp::unchecked`) is bound as far as the arena run behind its base (`unchecked_runs`): a stage that
-    /// reads buffers by address with the ring (`ring_buffer`, `addressing`) names the lane of every access form (a vector or scalar access by
-    /// address, a texel view's element, a vertex attribute's element). One V# with both a texel view and vertex attributes is the exception:
-    /// the two forms read the info block's dwords for different things, so that V# keeps its refusal.
-    /// The bytes from the base of resource `res`'s V# `v` that the stage's accesses can reach, where the V# does not check the byte offset
-    /// and the analysis proves a bound from the code's own address math (RDNA2 ISA 8.1.5, Buffer Addressing: with OOB_SELECT 1 or 2 the
-    /// address is the base plus the SGPR and VGPR offsets and the instruction's offset, nothing else, and Table 35 checks no offset): the
-    /// device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout (`fmtbuf::swizzled`) has another address
-    /// formula and gets none.
+    fn table_layout(&self, res: usize) -> Result<super::bindless::TableLayout, &'static str> {
+        self.table_layouts.get(res).copied().flatten().ok_or(refusal::BINDING_MISMATCH)
+    }
+
+    fn table_extent(&self, block: &[u32], res: usize) -> Result<super::bindless::TableExtent, &'static str> {
+        Ok(super::bindless::TableExtent::read(block, self.table_layout(res)?.bind))
+    }
+
+    fn resolver_job_count(&self) -> Result<usize, &'static str> {
+        let mut count = self.gpu_loads.len();
+        for g in &self.gpu_res {
+            if g.table {
+                count += draw_table_entry_count(g)?;
+                continue;
+            }
+            count += 1;
+            if g.kind == resolve::Kind::Sampler {
+                for p in self.pairs.iter().filter(|p| p.smp == g.res && p.plain) {
+                    if p.table && self.empty_image_table(p.img) {
+                        continue;
+                    }
+                    count += if p.table {
+                        self.table_extent_len(p.img)?.max(super::bindless::TABLE_FIXED)
+                    } else {
+                        1
+                    };
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn table_extent_len(&self, res: usize) -> Result<usize, &'static str> {
+        if let Some(g) = self.gpu_res.iter().find(|g| g.table && g.res == res) {
+            draw_table_entry_count(g)
+        } else {
+            Ok(self.table(res)?.len())
+        }
+    }
+
+    /// Shader reach for a vector V# without a byte limit.
     pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
         if !v.unchecked() {
             return None;
@@ -1911,7 +1989,7 @@ impl StageIo {
         if super::fmtbuf::swizzled(v) {
             return super::fmtbuf::swizzled_bytes(v, self.swz_use.get(res).and_then(|u| u.reach), self.lanes()).ok().flatten();
         }
-        self.reach.get(res).copied().flatten().map(|(bytes, index)| u64::from(bytes) + u64::from(index) * u64::from(v.stride))
+        super::ranges::linear_bytes(v, self.reach.get(res).copied().flatten())
     }
 
     /// The lanes of one of the stage's waves.
@@ -1923,6 +2001,28 @@ impl StageIo {
         self.ring_buffer && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
     }
 
+
+    /// Only address-based reads with bounds checks can use a zero-length
+    /// substitute. Unknown writers go through the ordinary skip/taint path.
+    fn use_null_reads(&mut self, stood: &mut Vec<taint::StandIn>) {
+        if !self.addressing.on {
+            return;
+        }
+        for (i, resource) in self.resources.iter().enumerate() {
+            if self.is_written(i) {
+                continue;
+            }
+            let (addr, hole) = match resource {
+                Resolved::Global(base, None) if self.ring_global => (*base, refusal::BUFFER_UNBOUNDED_GLOBAL),
+                Resolved::Buffer(v) if self.names_unchecked(i) && !self.fmt.has_form(i, Form::Attribute)
+                    && !self.fmt.has_form(i, Form::Texel)
+                    && self.buffer(i) == Err(refusal::BUFFER_UNBOUNDED) => (v.base, refusal::BUFFER_UNBOUNDED),
+                _ => continue,
+            };
+            self.null_reads.push(i);
+            stood.push(taint::StandIn { name: "buffer_empty_unproven_range", hole, addr });
+        }
+    }
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
@@ -1949,23 +2049,24 @@ impl StageIo {
             }
             _ => None,
         };
-        let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
+        let (base, size, stride, limit, kind) = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) if self.swz_use.get(res).is_some_and(|u| u.scalar) => {
+                let range = super::ranges::scalar_span(v);
+                (range.base, Some(range.len), 0, u32::MAX, rdna::analysis::ResKind::Buffer)
+            }
             Some(Resolved::Buffer(v)) => (
                 v.base,
-                match swz_size {
-                    Some(Some(n)) => Some(n),
-                    Some(None) => self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1),
-                    None => v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)),
-                },
+                swz_size.unwrap_or_else(|| v.isa_bytes().or_else(|| self.proven_reach(res, v))),
                 v.stride,
                 v.index_limit(),
-                refusal::BUFFER_UNBOUNDED,
+                rdna::analysis::ResKind::Buffer,
             ),
-            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
+            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, rdna::analysis::ResKind::Global),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
-        let size = size.ok_or(unbounded)?;
-        Ok((GuestRange { base, len: size }, stride, limit))
+        let len = if self.null_reads.contains(&res) { 0 } else { super::ranges::require_bytes(size, kind)? };
+        u32::try_from(len).map_err(|_| "buffer_over_shader_range")?;
+        Ok((super::ranges::guest_range(base, len)?, stride, limit))
     }
 
     fn texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
@@ -1982,6 +2083,10 @@ impl StageIo {
             Some(Resolved::ImageTable(e)) => Ok(e),
             _ => Err(refusal::BINDING_MISMATCH),
         }
+    }
+
+    fn empty_image_table(&self, res: usize) -> bool {
+        self.table(res).is_ok_and(|entries| entries.is_empty()) && !self.gpu_res.iter().any(|g| g.table && g.res == res)
     }
 
     /// The T# a stage stores to: the resource must be one the stage's code writes.
@@ -2057,7 +2162,8 @@ impl StageIo {
     /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
     fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
         let mut any = false;
-        let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
+        let uses = || self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0));
+        let ok = uses().all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
@@ -2065,8 +2171,8 @@ impl StageIo {
         // instruction whose MIMG dim is not 3D (2) on a resolved T# whose type is not 10 (3D), one T# or every entry of an image table.
         // The tables' entries are what the stage resolved (`sampled_with`); an unplaced instruction (`u32::MAX`) or an unresolved
         // image is no proof. Cost: one pass over the stage's sample uses per sampler, once per stage build of the draw.
-        let non_volume = self.sample_uses.iter().any(|u| u.1 == smp)
-            && self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, _, dim)| {
+        let non_volume = uses().next().is_some()
+            && uses().all(|&(img, _, _, dim)| {
                 dim != u32::MAX && dim != 2 && match self.resources.get(img) {
                     Some(Resolved::Image(t)) => (t.raw[3] >> 28) != 10,
                     Some(Resolved::ImageTable(e)) => e.iter().flatten().next().is_some() && e.iter().flatten().all(|t| (t.raw[3] >> 28) != 10),
@@ -2104,7 +2210,7 @@ impl StageIo {
         // store's: `texture_force_degamma_no_srgb_pair`.) Cost: a bit test of the S#; for a force-degamma S#, one pass over its sample uses.
         let degamma_view = match self.resources.get(smp) {
             Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::force_degamma(*s) => {
-                let mut imgs = self.sample_uses.iter().filter(|u| u.1 == smp).map(|u| u.0).peekable();
+                let mut imgs = uses().map(|u| u.0).peekable();
                 if imgs.peek().is_none() || !imgs.all(|i| self.image_uses_of(i).srgb_view()) {
                     return Err(super::images::name::TEXTURE_DEGAMMA_MIXED);
                 }
@@ -2141,7 +2247,8 @@ impl StageIo {
         match self.resources.get(p.img) {
             Some(Resolved::Image(t)) => push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)))),
             Some(Resolved::ImageTable(e)) => {
-                push((None, self.null_perf(p.smp, e)));
+                let mapping = if self.gpu_res.iter().any(|g| g.table && g.res == p.img) { self.border_for(p.smp, None)? } else { None };
+                push((mapping, self.null_perf(p.smp, e)));
                 for t in e.iter().flatten() {
                     push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw))));
                 }
@@ -2286,6 +2393,28 @@ fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usi
     let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
     let first = named.clone().next();
     class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first)
+}
+
+/// The stored image table declares one array, or three arrays of the same view type in numeric-class order.
+fn draw_table_binding(program: &GraphicsProgram, stage: GfxStage, res: usize) -> Result<(u32, Option<[u32; 3]>), &'static str> {
+    use super::bindless::array_dim_class;
+    let mut rows = program.bindless_slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
+    let first = rows.next().ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let Some(second) = rows.next() else { return Ok((first, None)) };
+    let third = rows.next().ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let (dim, _) = array_dim_class(first).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let mut classes = [0; 3];
+    for binding in [first, second, third] {
+        let (d, c) = array_dim_class(binding).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+        if d != dim || classes[c as usize] != 0 {
+            return Err(refusal::STORE_BINDINGS_DIFFER);
+        }
+        classes[c as usize] = binding;
+    }
+    if rows.next().is_some() {
+        return Err(refusal::STORE_BINDINGS_DIFFER);
+    }
+    Ok((classes[0], Some(classes)))
 }
 
 fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
@@ -2692,8 +2821,12 @@ struct Group {
     /// handle alone does not say the group's commands are in the batch that is open now.
     rec: u64,
     rendering: bool,
+    area: super::images::CoverRect,
     targets: Targets,
     colors: Vec<Option<Surface>>,
+    color_clears: [Option<super::images::ColorClearJob>; 8],
+    color_end: Option<Arc<color_pass::End>>,
+    color_diagnostic: bool,
     depth: Option<Surface>,
     depth_draw: Option<DepthDraw>,
     depth_written: Option<vk::ImageAspectFlags>,
@@ -2719,7 +2852,7 @@ struct Group {
     /// The T#s of image table entries that could not be bound, and why: their entries hold the null slot.
     table_failed: Vec<([u32; 8], &'static str)>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
-    index: Option<(vk::Buffer, u64, vk::IndexType)>,
+    index: Option<(BufRef, vk::IndexType)>,
     /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
     locations: Option<Vec<u32>>,
     /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
@@ -2728,7 +2861,8 @@ struct Group {
 }
 
 /// The draw consumer.
-pub struct DrawLane {
+pub struct DrawLane<C: allwhy::Census = super::images::NoDiag> {
+    census: C::Rows,
     dev: Box<dyn DrawDevice>,
     stages: Box<dyn Stages>,
     group: Option<Group>,
@@ -2826,10 +2960,10 @@ enum Issue {
     Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
 }
 
-/// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
+/// The rectangle of its target a draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
-/// issue. `split`: a draw made once for each face has the state of one face only. `mem`: the strict replay's saved vertex bytes.
-fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: &dyn coverproof::FetchMem) -> Result<reads::Rect, &'static str> {
+/// issue. `split`: a draw made once for each face has the state of one face only. Only strict replay can use saved vertex bytes.
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: Option<&dyn coverproof::FetchMem>) -> Result<reads::Rect, &'static str> {
     let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
     if split {
         return Err(coverproof::name::STATE);
@@ -2849,36 +2983,37 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
     if pair.pixel.as_ref().is_some_and(|p| p.writes_sample_mask) {
         return Err(coverproof::name::STATE);
     }
+    if !overwrite_samples_interior(state) {
+        return Err(coverproof::name::SAMPLE_EDGE);
+    }
     let area = tgt.area().ok_or(coverproof::name::STATE)?;
     let raster = coverproof::Raster::of(state, area);
     let user = super::stagedecode::vertex_user(regs);
     // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
-    coverproof::must_rect(&coverproof::Draw { vs, user, vertices: *vertices, instances, raster: &raster, kill_enable, mem: Some(mem) })
+    coverproof::must_rect(&coverproof::Draw { vs, user, vertices: *vertices, instances, raster: &raster, kill_enable, mem })
+}
+
+/// Vulkan Basic Polygon Rasterization guarantees one covered sample on a shared edge,
+    /// but “special treatment is given to a sample whose sample location lies on a polygon edge.”
+    /// The closed-corner proof needs samples inside their pixel. Check the same decoded
+    /// locations the rasterizer is given, including every pixel in a custom sample grid.
+fn overwrite_samples_interior(state: &EmitState) -> bool {
+    let samples = state.samples.as_raw();
+    match state.sample_locations {
+        super::msaa::Locations::Standard => matches!(samples, 1 | 2 | 4 | 8),
+        super::msaa::Locations::Custom { grid2, packed } => {
+            if !matches!(samples, 2 | 4 | 8 | 16) || (grid2 && samples == 16) {
+                return false;
+            }
+            let (locations, count) = super::msaa::vulkan_locations(samples, grid2, &packed);
+            locations[..count].iter().all(|p| p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0)
+        }
+    }
 }
 
 fn color_enabled(mask: u8, surface: &Surface) -> bool {
     mask & reads::format_channels(surface.format) != 0
-}
-
-/// The blend and fixed-function gates already selected independent writes. Require evidence of
-/// every stored channel in the selected translation before asking for the geometry of those writes.
-fn cover_color_exports(pair: &StagePair, tgt: &Targets, sel: ColorSelect, over: &mut reads::Overwrites) {
-    let pixel = match pair.pixel.as_ref().map(|p| &p.cover) {
-        Some(StageCover::Pixel(Ok(pixel))) => Some(pixel),
-        Some(_) => return, // cover_of preserves the existing PS proof refusal.
-        None => None,
-    };
-    let mut rejected = false;
-    for (i, (slot, writes)) in tgt.colors.iter().zip(&mut over.color).enumerate() {
-        let Some(slot) = slot.filter(|_| *writes) else { continue };
-        let format = ((sel.col_format >> (4 * i)) & 0xF) as u8;
-        *writes = pixel.is_some_and(|p| p.covers_color(i, format, sel.mask(i), reads::format_channels(slot.format)));
-        rejected |= !*writes;
-    }
-    if rejected {
-        coverproof::note(coverproof::name::PS_EXPORT_MASK);
-    }
 }
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
@@ -2948,6 +3083,7 @@ const fn record_bytes(indexed: bool) -> u64 {
 
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
 fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
+    super::ranges::guest_range(range.base, range.len)?;
     let arena = cx.io.arena;
     let buf = arena.locate(range)?;
     if let Some(kind) = arena.save_hole(range) {
@@ -3197,6 +3333,10 @@ fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], is
     err.map_or(Ok(()), Err)
 }
 
+fn rect_contains(outer: super::images::CoverRect, inner: super::images::CoverRect) -> bool {
+    outer.0 <= inner.0 && outer.1 <= inner.1 && outer.2 >= inner.2 && outer.3 >= inner.3
+}
+
 /// A draw's scissor as the taint book's rectangle (pixels of the surface's first level).
 fn rect_to_taint(r: reads::Rect) -> taint::Rect {
     let c = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
@@ -3226,15 +3366,17 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             continue;
         }
         match io.resources.get(res) {
-            Some(Resolved::Buffer(v)) => match v.isa_bytes() {
-                Some(0) => {}
-                Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
-                None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
+            Some(Resolved::Buffer(_) | Resolved::Global(..)) => match io.buffer(res) {
+                Ok((range, _, _)) if range.len > 0 => cx.unrun.note(range),
+                Ok(_) => {}
+                Err(why) => {
+                    unknown.get_or_insert(match why {
+                        refusal::BUFFER_UNBOUNDED => "stage_store_buffer_unbounded",
+                        refusal::BUFFER_UNBOUNDED_GLOBAL => "stage_store_pointer",
+                        _ => why,
+                    });
+                }
             },
-            Some(Resolved::Global(base, Some(n))) if base.checked_add(*n).is_some() => {
-                cx.unrun.note(GuestRange { base: *base, len: *n });
-            }
-            Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
@@ -3253,7 +3395,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 /// A skipped draw's targets, from the registers alone: every colour slot the draw could write (whatever the pixel
 /// stage exports) and the depth surface when it writes depth. Each is named to the image store (`refused_write`) and its
 /// memory goes on the book; a surface whose extent is not modelled (or MSAA) raises `unknown`.
-fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>, rect: taint::Rect) {
+fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>, rect: taint::Rect, color_area: Option<taint::Rect>) {
     use targets::ctx;
     let msaa = ctx(regs, 0x28BE0) & 7 != 0;
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
@@ -3281,11 +3423,16 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                     {
                         #[cfg(feature = "live5-timing")]
                         let _t = super::live5time::part(super::live5time::Part::TImages);
-                        cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                        let layers = (spec.slice, spec.slice_count);
+                        if let Some(area) = color_area {
+                            cx.images.refuse_color_area(spec.base, layers, area);
+                        } else {
+                            cx.images.refused_write_layers(spec.base, layers);
+                        }
                     }
                     #[cfg(feature = "live5-timing")]
                     let _t = super::live5time::part(super::live5time::Part::TTaint);
-                    cx.unrun.taint_image(spec.base, rect);
+                    cx.unrun.taint_image(spec.base, color_area.unwrap_or(rect));
                     #[cfg(feature = "live5-timing")]
                     drop(_t);
                     match super::images::target_bytes(&spec, false) {
@@ -3368,18 +3515,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
-    }
-
-    /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
-    /// the replay's registry of the saved memory.
-    pub fn live(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(false, super::stagedecode::DeviceFacts::of_device(), registry))))
-    }
-
-    /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
-    pub fn live_shared(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(true, super::stagedecode::DeviceFacts::of_device(), registry))))
+        Self::with_census(dev, stages)
     }
 
     /// `live_shared` for the running game: the stage decode finds the shader objects through the process's mapped guest memory (no saved
@@ -3387,6 +3523,29 @@ impl DrawLane {
     /// capture makes keys with.
     pub fn live_shared_mapped() -> Result<DrawLane, String> {
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
+    }
+
+    /// The live lane: three frames in flight of the data ring, set pool and resolver (`live_draw::LiveDrawDev`), the leaf its device shares
+    /// with the gfx recorder, the gfx queue's timeline, and the stage decode over the process's mapped guest memory (as `live_shared_mapped`).
+    pub fn live_engine(leaf: Arc<super::live_draw::RenderLeaf>, clock: Box<dyn super::live_draw::Timeline>) -> Result<DrawLane, String> {
+        let segs = (0..super::live_draw::SEGMENTS).map(|_| VkDraw::new()).collect::<Result<Vec<_>, _>>()?;
+        let dev = super::live_draw::LiveDrawDev::new(segs, leaf, clock);
+        Ok(DrawLane::new(Box::new(dev), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
+    }
+
+}
+
+impl<C: allwhy::Census> DrawLane<C> {
+    fn with_census(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> Self {
+        Self { census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
+    }
+
+    /// The saved-frame consumer uses the session's census policy through stage preparation.
+    pub(super) fn on_replay(shared_keys: bool, registry: Arc<super::issue::sched::SavedRegistry>) -> Result<Self, String> {
+        let stages = super::stagedecode::NativeStages::<C>::on_saved(
+            shared_keys, super::stagedecode::DeviceFacts::of_device(), registry,
+        );
+        Ok(Self::with_census(Box::new(VkDraw::new()?), Box::new(stages)))
     }
 
     /// `--run-all` (the replay's test side): the stage preparation reads a word the save does not prove as the arena holds it, and
@@ -3425,14 +3584,6 @@ impl DrawLane {
         self.dev.leaf()
     }
 
-    /// The live lane: three frames in flight of the data ring, set pool and resolver (`live_draw::LiveDrawDev`), the leaf its device shares
-    /// with the gfx recorder, the gfx queue's timeline, and the stage decode over the process's mapped guest memory (as `live_shared_mapped`).
-    pub fn live_engine(leaf: Arc<super::live_draw::RenderLeaf>, clock: Box<dyn super::live_draw::Timeline>) -> Result<DrawLane, String> {
-        let segs = (0..super::live_draw::SEGMENTS).map(|_| VkDraw::new()).collect::<Result<Vec<_>, _>>()?;
-        let dev = super::live_draw::LiveDrawDev::new(segs, leaf, clock);
-        Ok(DrawLane::new(Box::new(dev), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
-    }
-
     /// A live engine's non-draw command on the gfx queue (a dispatch): the replay's `close`, without a context.
     pub fn live_close(&mut self) {
         self.end_group();
@@ -3454,11 +3605,13 @@ impl DrawLane {
 
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
     /// the instance again.
-    fn pause_group(&mut self) {
+    fn pause_group(&mut self) -> bool {
         if let Some(g) = self.group.as_mut().filter(|g| g.rendering) {
-            self.dev.end_rendering(g.cb);
+            self.dev.end_tracked_rendering(g.cb, g.color_end.take().as_ref());
             g.rendering = false;
+            return true;
         }
+        false
     }
 
     /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
@@ -3475,7 +3628,7 @@ impl DrawLane {
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             if g.rendering {
-                self.dev.end_rendering(g.cb);
+                self.dev.end_tracked_rendering(g.cb, g.color_end.as_ref());
             }
         }
     }
@@ -3531,7 +3684,7 @@ impl DrawLane {
         {
             #[cfg(feature = "live5-timing")]
             let _t = super::live5time::part(super::live5time::Part::TargetWrites);
-            note_target_writes(c.regs, cx, &mut unknown, rect);
+            note_target_writes(c.regs, cx, &mut unknown, rect, None);
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
         if let Some(why) = unknown {
@@ -3591,17 +3744,24 @@ impl DrawLane {
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
                         let v = crate::gpu::desc::Vsharp::decode(&w);
-                        match v.isa_bytes() {
-                            Some(0) => {}
-                            Some(n) => found.push(Store::Buffer(GuestRange { base: v.base, len: n })),
+                        let len = if super::fmtbuf::swizzled(&v) || v.unmapped_field().is_some() {
+                            None
+                        } else {
+                            super::ranges::linear_bytes(&v, s.proven_extent.map(|end| (end, s.proven_index)))
+                        };
+                        match len.and_then(|len| super::ranges::guest_range(v.base, len).ok()) {
+                            Some(r) if r.len == 0 => {}
+                            Some(r) => found.push(Store::Buffer(r)),
                             None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
                         }
                     }
                     rdna::analysis::ResKind::Image => found.push(Store::Image(w)),
                     rdna::analysis::ResKind::Global => {
-                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                        if let Some(len) = s.proven_extent.map(u64::from).filter(|len| base.checked_add(*len).is_some()) {
-                            found.push(Store::Buffer(GuestRange { base, len }));
+                        let range = super::guest::pointer_address(u64::from(w[0]) | (u64::from(w[1]) << 32)).ok()
+                            .zip(s.proven_extent.map(u64::from))
+                            .and_then(|(base, len)| super::ranges::guest_range(base, len).ok());
+                        if let Some(range) = range {
+                            found.push(Store::Buffer(range));
                         } else {
                             unknown.get_or_insert("stage_store_pointer");
                         }
@@ -3629,6 +3789,15 @@ impl DrawLane {
         }
     }
 
+    fn check_index_range(&self, arena: &dyn super::issue::seam::Arena, index: Place) -> Result<(), Skip> {
+        if self.dev.sized_index_binding() || arena.buffer_ends_at(index.range, index.buf) {
+            Ok(())
+        } else {
+            Err(Skip::of("index_buffer_exact_binding_unavailable"))
+        }
+    }
+
+
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
@@ -3650,6 +3819,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        self.check_index_range(cx.io.arena, index)?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -3676,6 +3846,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        self.check_index_range(cx.io.arena, index)?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -3786,7 +3957,9 @@ impl DrawLane {
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
             self.serve_images(cx, range)?;
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
+            let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?;
+            self.check_index_range(cx.io.arena, index)?;
+            Some((ty, index))
         } else {
             None
         };
@@ -3877,7 +4050,7 @@ impl DrawLane {
         // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
         if proof.is_resolve() {
             targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?;
-            let mut drawn = self.resolve_cb::<OBSERVE>(cx, c.regs, evidence.as_deref_mut())?;
+            let mut drawn = self.resolve_cb::<OBSERVE>(cx, c.regs, *at, evidence.as_deref_mut())?;
             if cx.unrun.records_uses() {
                 proof.note_defaults(c.regs, &mut drawn.notes);
             }
@@ -3903,9 +4076,10 @@ impl DrawLane {
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let stages = match cx.unrun.strict_replay() {
-            Some(replay) => self.stages.prepare_strict(regs, &mem, replay),
-            None => self.stages.prepare(regs, &mem),
+        let stages = if cx.unrun.strict_replay() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0 {
+            self.stages.prepare_depth_cover(regs, &mem)
+        } else {
+            self.stages.prepare(regs, &mem)
         };
         let made = match stages {
             Ok(p) => Ok(p),
@@ -3923,12 +4097,15 @@ impl DrawLane {
         self.stood.extend(self.stages.stand_ins());
         let mut made = made?;
         if run_all {
-            // Test-only stand-in: bind an unknown extent to the end of its arena run.
             let _ = cx.images.take_stand_ins();
         }
-        global_extent_stand_in(&mut made, cx, run_all);
         // PS_INVOKE_DISABLE with a plane bound: the pixel stage never runs, the draw is decided as one with no pixel stage (`targetstate`).
         made.drop_uninvoked_pixel(regs);
+        if run_all && cx.ring != 0 {
+            for io in std::iter::once(&mut made.vertex).chain(made.pixel.as_mut()) {
+                io.use_null_reads(&mut self.stood);
+            }
+        }
         let pair: &StagePair = prepared.insert(made);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
@@ -3971,18 +4148,19 @@ impl DrawLane {
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
     /// into the one-sample destination (slot 1, VK_RESOLVE_MODE_AVERAGE_BIT) when it ends, and no draw in it (`targets::decode_resolve`). The open instance
-    /// ends first (the uses are declared outside one); the destination counts as written, with no cover proved. Cost: one empty rendering instance.
-    fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
+    /// ends first (the uses are declared outside one). The resolve consumes the entire source extent, with no raster scissor.
+    fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, at: At, mut evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
         self.end_group();
         cx.images.refill_watch_begin();
-        let src = cx.images.color_target(&mut cx.io, regs, 0);
+        let area = (0, 0, pair.source.width, pair.source.height);
+        let src = cx.images.color_pass_target(&mut cx.io, regs, 0, Some((area, 1)));
         let dst = cx.images.color_target(&mut cx.io, regs, 1);
         let _ = cx.images.refill_watch_end();
         if OBSERVE {
-            let evidence = evidence.expect("run-all evidence");
-            for (role, result) in [("source", &src), ("destination", &dst)] {
-                if let Err(name) = result {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            for (role, result) in [("source", src.as_ref().err()), ("destination", dst.as_ref().err())] {
+                if let Some(name) = result {
                     evidence.failure(*name);
                     evidence.detail(name, role);
                 }
@@ -3992,12 +4170,17 @@ impl DrawLane {
                 evidence.unevaluated("resolve_recording:bound_views");
             }
         }
-        let (src, dst) = (src?, dst?);
+        let ((src, clear), dst) = (src?, dst?);
         if src.image == dst.image {
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
         }
-        cx.io.rec.image_use(src.image, src.image_aspect, Use::Color);
-        cx.io.rec.image_use(dst.image, dst.image_aspect, Use::Color);
+        let source_layers = (pair.source.slices.0, 1);
+        let reads = [Some(color_pass::Read { surface: src, layers: source_layers, samples: pair.samples })];
+        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area, evidence)?;
+        cx.io.rec.image_uses(&[
+            ImageUse::color(src.image, source_layers),
+            ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
+        ]);
         if let Some(n) = cx.io.rec.failed() {
             return Err(Skip::of(n));
         }
@@ -4008,19 +4191,52 @@ impl DrawLane {
         if cb == vk::CommandBuffer::null() {
             return Err(Skip::of(refusal::DRAW_NO_COMMAND_BUFFER));
         }
+        let clears = clear.as_slice();
+        let load = plan.colors[0].expect("fixed resolve source is bound").1;
+        let loads = [reads[0].filter(|_| load == ColorLoad::Load)];
         let views = PassViews {
-            area: (pair.source.width, pair.source.height),
+            area,
             layers: 1,
-            colors: vec![Some(src.view)],
+            colors: plan.colors,
             resolves: vec![Some((dst.view, pair.mode))],
             depth: None,
             depth_load: DepthLoad::default(),
             depth_form: DepthForm::Attachment,
         };
-        self.dev.begin_rendering(cb, &views);
+        cx.images.begin_color_pass(&loads, area, clears, None, &mut |_| self.dev.begin_rendering(cb, &views))?;
         self.dev.end_rendering(cb);
-        mark_cover(&mut *cx.images, dst.base, (0, 1), None, None);
+        if !clears.is_empty() {
+            cx.images.finish_color_clears(clears, None);
+        }
+        // Vulkan Render Pass, Multisample Resolve Operations: “A final resolve operation for
+        // all pixels in the render area”. This render area is the destination's full selected layer.
+        if load == ColorLoad::Diagnostic {
+            // The diagnostic clear changes the source, and resolving that value cannot prove the destination.
+            cx.images.unrun_target_write(regs, Some(0));
+            cx.images.refused_write_layers(src.base, source_layers);
+            cx.unrun.taint_image(src.base, area);
+            Self::note_unproven_resolve(cx, regs);
+        } else {
+            cx.images.record_color_resolve(dst, pair.dest.slices.0, at);
+        }
         Ok(Drawn::default())
+    }
+
+    fn note_unproven_resolve(cx: &mut Ctx<'_>, regs: &Regs) {
+        cx.images.unrun_target_write(regs, Some(1));
+        let dest = match super::images::color_target_spec(regs, 1) {
+            Ok(dest) => dest,
+            Err(why) => {
+                cx.unrun.raise(why);
+                return;
+            }
+        };
+        cx.images.refused_write_layers(dest.base, (dest.slice, dest.slice_count));
+        cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
+        match super::images::target_bytes(&dest, false) {
+            Ok(range) => cx.unrun.note_image(range),
+            Err(why) => cx.unrun.raise(why),
+        }
     }
 
     /// A private multi-instanced draw whose packet names an ids table (`CommandCtx::instance_ids`): a vertex program that names no
@@ -4122,7 +4338,7 @@ impl DrawLane {
         // lose their pixel parts for this draw. The census counts it. A draw with a consumer pays one word test and no copy.
         let stripped;
         let (pair, program) = if pair.pixel.is_some() && targets::ps_no_consumer(targets::ctx(regs, 0x2880C), targets::ctx(regs, 0x28B70), &facts, tgt.color_count() > 0) {
-            if cx.unrun.is_replay() {
+            if C::ENABLED && cx.unrun.is_replay() {
                 cx.images.note_ps_order(targets::ps_rows::NO_STAGE);
             }
             stripped = (pair.without_pixel(), Arc::new(program.without_pixel()));
@@ -4145,8 +4361,9 @@ impl DrawLane {
                 if cx.unrun.records_uses() {
                     proof.note_defaults(regs, &mut notes);
                 }
-                // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.
-                super::targetstate::note_draw(regs, &tgt, sel);
+                if C::ENABLED {
+                    C::record(&self.census, |out| out.targets.add(super::targetstate::rows_of(regs, &tgt, sel)));
+                }
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
@@ -4250,6 +4467,19 @@ impl DrawLane {
             }
             return Ok(Recorded::Nothing);
         }
+        let scissor = reads::rect_of(&state);
+        let (width, height) = tgt.area().ok_or(targets::refusal::TARGET_SIZE)?;
+        let area = if tgt.color_count() == 0 {
+            (0, 0, width, height)
+        } else {
+            // AMD gc_10_3_0: the SCREEN, WINDOW, GENERIC and selected VPORT_SCISSOR_n TL/BR
+            // fields, with PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE, are decoded by state_of_faces.
+            // Use the box of those active scissors clipped to the smallest attachment extent
+            // (CB_COLORn_ATTRIB2.MIP0_WIDTH/HEIGHT for colour). The viewport transform alone
+            // does not bound every primitive's coverage, e.g. a point expanded around its centre.
+            // VkRenderingInfo: renderArea is “the render area that is affected by the render pass instance.”
+            rect_to_taint(scissor)
+        };
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
         // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
         if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
@@ -4268,11 +4498,6 @@ impl DrawLane {
         if OBSERVE {
             let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
             self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops, evidence.as_mut().expect("run-all evidence"));
-        }
-        // A stage whose pointers are bound by the arena run its stored translation checks (the refusal ring) is run only by a program
-        // that has that translation: one bool test per stage.
-        if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
-            return Err(refusal::STAGE_RING_NOT_IN_PROGRAM);
         }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
@@ -4295,11 +4520,13 @@ impl DrawLane {
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
         // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
         // Where the device offers the modes no flag is set and this is two bool tests.
-        if program.denorm32_left[0] {
+        if C::ENABLED && program.denorm32_left[0] {
             cx.images.note_float_module(ash::vk::Handle::as_raw(program.vertex));
         }
-        if let (true, Some(px)) = (program.denorm32_left[1], pair.bound_pixel(program)) {
-            cx.images.note_float_module(ash::vk::Handle::as_raw(px));
+        if C::ENABLED {
+            if let (true, Some(px)) = (program.denorm32_left[1], pair.bound_pixel(program)) {
+                cx.images.note_float_module(ash::vk::Handle::as_raw(px));
+            }
         }
         state.validate(caps, shaders)?;
         if let Some(back) = &back {
@@ -4309,7 +4536,7 @@ impl DrawLane {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
-        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>()
+        let job_count = pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
             + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }));
         if job_count > resolve::MAX_JOBS {
             return Err(resolve::refusal::TOO_MANY);
@@ -4349,11 +4576,11 @@ impl DrawLane {
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
                     targets::pops_delivery(regs, program.pops_delivery_mask)?;
                 }
-                if interlock && cx.unrun.is_replay() && !ps.no_stage {
+                if C::ENABLED && interlock && cx.unrun.is_replay() && !ps.no_stage {
                     cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK);
                 }
                 // (The census counts a replay's draws only: a live draw takes no lock for it.)
-                if ps.order != targets::PsOrder::Unseen && cx.unrun.is_replay() {
+                if C::ENABLED && ps.order != targets::PsOrder::Unseen && cx.unrun.is_replay() {
                     cx.images.note_ps_order(targets::ps_split_row(shader));
                     match ps.order {
                         targets::PsOrder::EarlyAndLate | targets::PsOrder::EarlyOnly => cx.images.note_ps_order(targets::ps_rows::EARLY_LATE),
@@ -4366,7 +4593,7 @@ impl DrawLane {
                 }
                 // DEPTH_BEFORE_SHADER with a depth or stencil export: the early tests are kept and the export reaches no test
                 // (`targets::early_export_is_inert`). Counted, whether or not the program writes memory.
-                if targets::early_export_is_inert(shader) && cx.unrun.is_replay() {
+                if C::ENABLED && targets::early_export_is_inert(shader) && cx.unrun.is_replay() {
                     cx.images.note_ps_order(targets::ps_rows::EXPORT_INERT_EARLY);
                 }
                 ps.order
@@ -4521,6 +4748,7 @@ impl DrawLane {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
+                && rect_contains(g.area, area)
                 && depth_draw.is_none_or(|(d, _)| g.depth_draw.is_some_and(|p| p.range == d.range && p.view_layers == d.view_layers))
                 // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
                 // that plane opens its own.
@@ -4534,7 +4762,7 @@ impl DrawLane {
         // A write since the group began (a buffer write over the memory of an image it holds) left a cell of one of its views owed a
         // refill. A copy cannot be recorded inside a rendering instance (Vulkan, vkCmdCopyBufferToImage: "This command must only be
         // called outside of a render pass instance"), so a draw that would join ends the group; the next one resolves its resources
-        // again and serves the cell before it begins (`begin_group`). One emptiness test per joining draw while nothing is marked.
+        // again and serves the cell before it begins (`prepare_group`). One emptiness test per joining draw while nothing is marked.
         let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.group_refill_owed(&g.refill, g.depth));
         self.refill_breaks += u64::from(owed);
         let same = joins && !owed;
@@ -4555,12 +4783,12 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let begun = self.begin_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless, depth_draw.map(|(d, _)| d), evidence.as_deref_mut());
+            let begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut());
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
             }
-            // (The batch the group's uses were declared in is the open one when this returns: `begin_group` takes the command buffer after
+            // (The batch the group's uses were declared in is the open one when this returns: `prepare_group` takes the command buffer after
             // its image uses, which may close the batch.)
             cb = begun?;
         }
@@ -4581,37 +4809,35 @@ impl DrawLane {
                 self.at_rec = Some(key);
             }
         }
-        let reads = reads::reads_of(&state, tgt, sel);
-        let strict = cx.unrun.strict_replay().is_some();
+        let reads = reads::reads_of(&state, tgt);
+        let strict = cx.unrun.strict_replay();
         // A shader-selected layer or viewport does not prove an overwrite from register state.
-        let mut overwrites = cx.unrun.records_uses().then(|| {
+        let overwrites = (cx.unrun.records_uses() && tgt.depth.is_some()).then(|| {
             if tgt.layered.is_some() || !state.extra.is_empty() {
                 reads::Overwrites::default()
             } else {
-                reads::overwrites_of(&state, tgt, sel, &reads)
+                reads::overwrites_of(&state, tgt, &reads)
             }
         });
-        let rect = overwrites.as_ref().map(|_| reads::rect_of(&state));
+        let rect = cx.unrun.records_uses().then_some(scissor);
         let rasterizer_discard = state.rasterizer_discard;
-        let proved = overwrites.as_mut().filter(|_| strict).and_then(|over| {
-            cover_color_exports(pair, tgt, sel, over);
-            if !(over.color.iter().any(|&b| b) || over.depth || over.stencil) {
-                return None;
-            }
+        let proved = overwrites.as_ref().filter(|over| strict && (over.depth || over.stencil)).and_then(|_| {
             let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
             let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
             let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
-            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), &save);
-            coverproof::note(match &r {
-                Ok(_) => coverproof::name::PROVED,
-                Err(e) => *e,
-            });
+            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), Some(&save));
+            if C::ENABLED {
+                C::record(&self.census, |out| {
+                    let name = r.as_ref().map_or_else(|e| *e, |_| coverproof::name::PROVED);
+                    *out.cover.entry(name).or_default() += 1;
+                });
+            }
             r.ok()
         });
         if OBSERVE {
-            self.observe_attachment_load(cx, regs, &reads, rect, &state, evidence.as_mut().expect("run-all evidence"));
+            self.observe_depth_load(cx, regs, &reads, rect, evidence.as_mut().expect("run-all evidence"));
         }
-        self.refuse_old_reads(cx, regs, &reads, rect, strict.then_some(&state))?;
+        self.check_depth_reads(cx, regs, &reads, rect)?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if cx.unrun.run_all() {
             for (kind, addr) in cx.images.take_stand_ins() {
@@ -4620,15 +4846,6 @@ impl DrawLane {
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit))?;
-        {
-            let count = tgt.color_count();
-            let g = self.group.as_mut().expect("a group is open");
-            if locations.as_deref() != g.locations.as_deref() {
-                let map: Vec<u32> = locations.clone().unwrap_or_else(|| (0..count as u32).collect());
-                self.dev.set_attachment_locations(cb, &map);
-                g.locations = locations;
-            }
-        }
         let group = self.group.as_ref().expect("a group is open");
         // The vertex input: the vertex stage's attribute loads (`vtxin`), and which of its resources the vertex input unit does not serve
         // (read as raw buffers: their bind words and info blocks are written below).
@@ -4654,18 +4871,13 @@ impl DrawLane {
             let mut data = io.sgpr_data.clone();
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
-            // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Its resolved resources match the plan in order and kind,
-            // so the bind rows end at `tr::table_block_offset` and the fixed table rows end at `tr::mip_block_offset`.
-            // Draws refuse mip-selecting storage bindings; a stage's pair rows, if present, still follow the mip block.
+            // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Keep space through the translator's fixed layout
+            // before appending table overflow. Clip, presence and LOD feedback are reserved below before any overflow.
             let bind_at = data.len();
-            let table_at = bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len();
             if program.bindless {
-                let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
-                // The pair rows follow the mip block (`rdna::translate::pair_block_offset`).
-                if !io.pairs.is_empty() {
-                    data.resize(data.len().max(io.fixed_end), 0);
-                }
+                let bind_end = bind_at + tr::BIND_INFO_DWORDS as usize * io.resources.len();
+                let end = if io.table_layouts.is_empty() && io.pairs.is_empty() { bind_end } else { io.fixed_end.max(bind_end) };
+                data.resize(end, 0);
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
@@ -4687,6 +4899,14 @@ impl DrawLane {
             }
             // The LOD feedback of a stage translated with it (`lodfeed`): the buffer's address and the samplers' LOD values; what the images bound below add.
             let lod_stage = put_lod_stage(io, if si == 0 { tr::Stage::Vertex } else { tr::Stage::Fragment }, program.bindless, &mut data, super::lodfeed::feed_address);
+            let fixed_dwords = data.len();
+            if program.bindless {
+                for (res, layout) in io.table_layouts.iter().enumerate().filter_map(|(res, layout)| layout.map(|layout| (res, layout))) {
+                    let len = io.table_extent_len(res)?;
+                    super::bindless::table_gate(len as u64)?;
+                    layout.reserve(&mut data, len);
+                }
+            }
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {
                 let z = self.dev.zero_page()?;
@@ -4709,14 +4929,17 @@ impl DrawLane {
                             self.dev.zero_page()?
                         } else {
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                            self.dev.address_of(placed.buffer)? + placed.offset
+                            self.dev.address_of(placed.buffer)?.checked_add(placed.offset).ok_or("buffer_device_address_overflow")?
                         };
-                        let len = r.len.min(u64::from(u32::MAX)) as u32;
+                        let len = r.len as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
                         let kind = match io.resources.get(res) {
-                            Some(Resolved::Buffer(v)) => (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v),
+                            Some(Resolved::Buffer(v)) => {
+                                let scalar = io.swz_use.get(res).is_some_and(|uses| uses.scalar);
+                                (if !scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v)
+                            },
                             _ => 0,
                         };
                         data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
@@ -4741,8 +4964,10 @@ impl DrawLane {
                                 // (`texel_scaled_store_cvt_rule`); else this is a shift and a compare per raw resource.
                                 if super::fmtbuf::raw_is_scaled(layout) && io.fmt.texels.iter().any(|t| t.res == res && t.store) {
                                     let module = if si == 0 { Some(program.vertex) } else { program.pixel };
-                                    if let Some(m) = module {
-                                        cx.images.note_scaled_store_module(ash::vk::Handle::as_raw(m));
+                                    if C::ENABLED {
+                                        if let Some(m) = module {
+                                            cx.images.note_scaled_store_module(ash::vk::Handle::as_raw(m));
+                                        }
                                     }
                                 }
                             }
@@ -4811,7 +5036,7 @@ impl DrawLane {
                                 let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
                                 let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                                 // (Dword 0: the V#'s own index limit in records, `u32::MAX` where it checks none: a lane past it reads 0 and is no hole.)
-                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len as u32, bytes]);
                             }
                             if swizzle != 0 || class_word.is_some() || srgb != 0 || unchecked {
                                 if !program.bindless {
@@ -4835,7 +5060,10 @@ impl DrawLane {
                         let binding = if program.bindless { stored_buffer_slot(program, stage, res)? } else { binding };
                         let (r, stride, limit) = io.buffer(res)?;
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), stride, limit, &mut data)?;
+                        if r.len == 0 && !self.dev.null_storage() {
+                            return Err("buffer_null_descriptor_unavailable");
+                        }
+                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), self.dev.max_storage_range(), stride, limit, &mut data)?;
                         stage_writes.push(DescWrite::Buffer { binding, uniform: false, buffer, offset, range });
                     }
                     Item::Image { binding, res } => {
@@ -4900,39 +5128,28 @@ impl DrawLane {
                         }
                     }
                     Item::ImageTable { res, .. } => {
-                        // The table block: the bindless index of each of the 64 entries. An entry with no view, or one that
+                        // An entry with no view, or one that
                         // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
                         // shader's own refusal names it only when a lane selects it.
-                        // A table a shader wrote is filled by its jobs (below), over the count its words prove.
-                        // The table's row of the bind block: its entry count (a draw's table is the fixed part of the block alone).
-                        let row = bind_at + tr::BIND_INFO_DWORDS as usize * res;
-                        if let Some(g) = io.gpu_res.iter().find(|g| g.table && g.res == res) {
-                            if program.bindless {
-                                data[row + tr::TABLE_ROW_LEN as usize] = (g.words.len() / 8).min(tr::IMAGE_TABLE_LEN as usize) as u32;
-                            }
-                            continue;
-                        }
                         let entries = io.table(res)?;
-                        if program.bindless {
-                            data[row + tr::TABLE_ROW_LEN as usize] = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u32;
-                        }
-                        super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
-                        let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                        let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                        let layout = io.table_layout(res)?;
+                        let extent = io.table_extent(&data, res)?;
+                        let (binding, classed) = draw_table_binding(program, stage, res)?;
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
+                        let mut lod_overflow = false;
                         let array = io.image_uses_of(res).array_form;
-                        let lod_at = io.lod_info_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                        // (An entry past the table's first 64 has no info word of its own: a counted one is named.)
-                        if entries.iter().skip(tr::IMAGE_TABLE_LEN as usize).flatten().any(|t| (t.raw[5] >> 25) & 1 != 0) {
-                            super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
-                        }
-                        for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                        for (k, entry) in entries.iter().enumerate() {
                             let Some(t) = entry else {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
-                            put_lod_info(io, res, &t.raw, lod_at + k, &mut data, lod_stage)?;
+                            // LOD feedback keeps its separate fixed row. Its existing overflow diagnostic is independent of sampling.
+                            if k < super::bindless::TABLE_FIXED {
+                                put_lod_info(io, res, &t.raw, layout.lod_info + k, &mut data, lod_stage)?;
+                            } else {
+                                lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
+                            }
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
@@ -4945,8 +5162,11 @@ impl DrawLane {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
                             }
                         }
-                        let (indices, slot_failed) = super::bindless::table_block(binding, &known)?;
-                        data[at_table..at_table + indices.len()].copy_from_slice(&indices);
+                        if lod_overflow {
+                            super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
+                        }
+                        let (indices, slot_failed) = self.dev.image_table_slots(binding, classed, &known)?;
+                        layout.entries(extent).write(&mut data, &indices);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || entries.len() < tr::IMAGE_TABLE_LEN as usize {
                             if let Some(notes) = &cx.notes {
@@ -4968,6 +5188,16 @@ impl DrawLane {
             // an entry with no T# takes the unmapped sampler, its image being the null slot). One slot lookup per distinct mapping.
             if program.bindless {
                 for p in &io.pairs {
+                    if p.table && io.empty_image_table(p.img) {
+                        if p.compare {
+                            let words = super::bindless::EMPTY_TABLE_COMPARE_SAMPLER;
+                            let (_, sampler) = group.samplers.iter().find(|(k, _)| *k == ((words, Default::default()), true)).ok_or(refusal::BINDING_MISMATCH)?;
+                            let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                            data[p.at + super::bindless::TABLE_FIXED] =
+                                self.dev.table_sampler_slot(binding, *sampler, super::bindless::Key::ssharp_perf(&words, true, None, None))?;
+                        }
+                        continue;
+                    }
                     let Ok(words) = io.sampler(p.smp) else { continue };
                     let uses = io.pair_uses(p)?;
                     for compare in [false, true] {
@@ -4978,23 +5208,30 @@ impl DrawLane {
                         let mut slot_of = |key: PairKey| -> Result<u32, &'static str> {
                             let (_, u) = uses.iter().find(|(m, _)| *m == key).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod)), None)
+                            let key = super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod);
+                            if p.table {
+                                let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                                self.dev.table_sampler_slot(binding, *smp, key)
+                            } else {
+                                bindless_index(program, stage, p.smp, Bound::Sampler(*smp, key), None)
+                            }
                         };
                         // The sampler object of one image: its border mapping and the perf_mod of its own T# (`pair_uses`).
                         let key_of = |t: Option<&[u32; 8]>| -> Result<PairKey, &'static str> {
                             Ok((io.border_for(p.smp, t)?, crate::gpu::native_pass::rres_sampler::perf_mod_of_use(words, t)))
                         };
                         if p.table {
-                            let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;
+                            let extent = io.table_extent(&data, p.img)?;
+                            let row = extent.column(p.at + kind * super::bindless::TABLE_FIXED, p.over_column + kind);
                             let null = (None, match io.resources.get(p.img) {
                                 Some(Resolved::ImageTable(entries)) => io.null_perf(p.smp, entries),
                                 _ => None,
                             });
                             let none = slot_of(null)?;
-                            data.get_mut(at..at + tr::IMAGE_TABLE_LEN as usize).ok_or(refusal::BINDING_MISMATCH)?.fill(none);
+                            row.fill(&mut data, extent.len, none);
                             if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {
                                 let mut known: Vec<(PairKey, u32)> = vec![(null, none)];
-                                for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                                for (k, entry) in entries.iter().enumerate() {
                                     let Some(t) = entry else { continue };
                                     let key = key_of(Some(&t.raw))?;
                                     let slot = match known.iter().find(|(m, _)| *m == key) {
@@ -5005,7 +5242,7 @@ impl DrawLane {
                                             s
                                         }
                                     };
-                                    data[at + k] = slot;
+                                    data[row.at(k)] = slot;
                                 }
                             }
                         } else {
@@ -5026,10 +5263,9 @@ impl DrawLane {
                     return Err(resolve::refusal::NOT_BINDLESS);
                 }
                 if g.table {
-                    // The draw declared a fixed table row. Jobs write only the entries that row declares to the shader.
-                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
-                    let at_table = (table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..g.res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count()) as u32;
-                    stage_jobs.extend(draw_table_jobs(&g.words, at_table, expect));
+                    let (expect, classed) = draw_table_binding(program, stage, g.res)?;
+                    let row = io.table_layout(g.res)?.entries(io.table_extent(&data, g.res)?);
+                    stage_jobs.extend(draw_table_jobs(&g.words, row, expect, classed.is_some()));
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
@@ -5040,13 +5276,21 @@ impl DrawLane {
                 if g.kind == resolve::Kind::Sampler {
                     let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                     for p in io.pairs.iter().filter(|p| p.smp == g.res) {
+                        if p.table && io.empty_image_table(p.img) {
+                            continue;
+                        }
                         if p.compare {
                             return Err(refusal::BINDING_MISMATCH);
                         }
                         match io.resources.get(p.img) {
                             Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
                             Some(Resolved::ImageTable(entries)) if p.plain => {
-                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..tr::IMAGE_TABLE_LEN as usize).map(|k| ((p.at + k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
+                                if io.gpu_res.iter().any(|r| r.table && r.res == p.img) {
+                                    return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED);
+                                }
+                                let extent = io.table_extent(&data, p.img)?;
+                                let row = extent.column(p.at, p.over_column);
+                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..extent.len.max(super::bindless::TABLE_FIXED)).map(|k| (row.at(k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
                             }
                             Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
                             _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
@@ -5074,6 +5318,10 @@ impl DrawLane {
                         let info = (io.res_info + tr::RES_INFO_DWORDS as usize * g.res) as u32;
                         let entry = (io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * g.res as u32) as usize) as u32;
                         Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false))
+                            .with_buffer_proof(resolve::BufferProof {
+                                scalar: io.swz_use.get(g.res).is_some_and(|u| u.scalar),
+                                access: io.reach.get(g.res).copied().flatten(),
+                            })
                     }
                     resolve::Kind::Image | resolve::Kind::Sampler => {
                         let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
@@ -5087,8 +5335,9 @@ impl DrawLane {
                 });
             }
             if let Some((binding, uniform)) = sgpr_item {
-                // The stored translation declared a uniform block only where the block with its bind block fit one.
-                if program.bindless && uniform && data.len() as u32 > tr::SGPR_UBO_MAX_DWORDS {
+                // Keep the fixed-form check. Table overflow is read through the bindless stage's device address,
+                // so the plain translation's uniform limit does not constrain those extra dwords.
+                if program.bindless && uniform && fixed_dwords as u32 > tr::SGPR_UBO_MAX_DWORDS {
                     return Err(refusal::BINDLESS_SGPR_FORM);
                 }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
@@ -5198,8 +5447,21 @@ impl DrawLane {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
-                self.pause_group();
+            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) && self.pause_group() {
+                // This draw initially joined an open instance. Its attachments
+                // now have a STORE to order before the resumed instance's LOAD.
+                let group = self.group.as_ref().expect("a paused group");
+                let attachments: Vec<_> = color_pass::attachment_uses(&group.colors, &group.targets).collect();
+                if !attachments.is_empty() {
+                    cx.io.rec.image_uses(&attachments);
+                    let current = cx.io.rec.cmd();
+                    if let Some(why) = cx.io.rec.failed() {
+                        return Err(why);
+                    }
+                    if current != cb || cx.io.rec.recording() != group.rec {
+                        return Err(refusal::DRAW_BATCH_SPLIT);
+                    }
+                }
             }
             self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             if OBSERVE {
@@ -5208,9 +5470,6 @@ impl DrawLane {
             cx.io.rec.read_unbounded();
             if uses {
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
-            }
-            if self.group.as_ref().is_some_and(|g| !g.rendering) {
-                self.open_group(cx)?;
             }
         }
         // State, shaders, descriptors, the draw.
@@ -5262,6 +5521,18 @@ impl DrawLane {
                 self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
             }
         }
+        // The attachment plan is applied after the fallible draw bindings.
+        if self.group.as_ref().is_some_and(|g| !g.rendering) {
+            self.open_group::<OBSERVE>(cx, *at, area, evidence.as_deref_mut())?;
+        }
+        {
+            let g = self.group.as_mut().expect("a group is open");
+            if locations.as_deref() != g.locations.as_deref() {
+                let map: Vec<u32> = locations.clone().unwrap_or_else(|| (0..tgt.color_count() as u32).collect());
+                self.dev.set_attachment_locations(cb, &map);
+                g.locations = locations;
+            }
+        }
         // The index buffer, bound again only when it changes inside the instance.
         let index = match issue {
             Issue::Indexed { ty, index, .. } => Some((*ty, index)),
@@ -5269,11 +5540,11 @@ impl DrawLane {
             _ => None,
         };
         if let Some((ty, p)) = index {
-            let bind = (p.buf.buffer, p.buf.offset, ty);
+            let bind = (p.buf, ty);
             let g = self.group.as_mut().expect("a group is open");
             if g.index != Some(bind) {
                 g.index = Some(bind);
-                self.dev.bind_index(cb, bind.0, bind.1, ty);
+                self.dev.bind_index(cb, bind.0, ty);
             }
         }
         let first = first_instance_of(issue, pair);
@@ -5310,30 +5581,26 @@ impl DrawLane {
         let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
-        for (i, color) in group.colors.iter().enumerate() {
-            if let Some(s) = color.filter(|s| {
-                if strict { !rasterizer_discard && color_enabled(sel.mask(i), s) } else { sel.mask(i) != 0 }
-            }) {
-                let layers = if strict {
-                    let (first, last) = tgt.colors[i].expect("a bound colour slot has decoded target state").slices;
-                    (first, last - first + 1)
-                } else {
-                    super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count))
-                };
-                // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
-                // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
-                // layer (a draw with a layer or viewport index output overwrites nothing and proves none, above). Else it proves none of their texels.
-                let cover = proved.filter(|_| overwrites.as_ref().is_some_and(|over| over.color[i]));
-                mark_cover(&mut *cx.images, s.base, layers, cover, None);
-            }
+        if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
+            let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
+                let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), s))?;
+                let first = tgt.colors[i]?.slices.0;
+                Some(color_pass::Read { surface, layers: (first, tgt.layered.unwrap_or(1)), samples: tgt.raster.samples })
+            });
+            cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
             // The ledger's cover is per image, not per plane: every plane the image holds must be overwritten. A depth clear draw
             // (`cover_depth_clear`) proves nothing.
             let cover = proved.filter(|_| {
+                if !strict {
+                    return false;
+                }
                 if facts.clear_z || facts.clear_s {
-                    coverproof::note(coverproof::name::DEPTH_CLEAR);
+                    if C::ENABLED {
+                        C::record(&self.census, |out| *out.cover.entry(coverproof::name::DEPTH_CLEAR).or_default() += 1);
+                    }
                     return false;
                 }
                 let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
@@ -5361,13 +5628,16 @@ impl DrawLane {
                 }
             }
         }
+        let diagnostic_area = group.color_diagnostic.then_some(group.area);
         if ranged {
             cx.io.rec.write_unbounded(!cx.unrun.run_all());
             cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
             self.end_group();
         }
         if let (Some(over), Some(rect)) = (overwrites.as_ref(), rect) {
-            self.note_overwrites(regs, over, rect, !strict);
+            self.note_overwrites(regs, over, rect);
+        }
+        if let Some(rect) = rect {
             // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
             // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
             if cx.unrun.tainted_now() {
@@ -5376,10 +5646,13 @@ impl DrawLane {
                 if let Some(px) = &pair.pixel {
                     note_stage_writes(px, cx, &mut unknown);
                 }
-                note_target_writes(regs, cx, &mut unknown, rect_to_taint(rect));
+                let rect = rect_to_taint(rect);
+                note_target_writes(regs, cx, &mut unknown, rect, Some(diagnostic_area.unwrap_or(rect)));
                 if let Some(why) = unknown {
                     cx.unrun.raise(why);
                 }
+                // A later draw must establish its own LOAD after a diagnostic or tainted write.
+                self.end_group();
             }
         }
         Ok(if split { Recorded::Split } else { Recorded::Drawn })
@@ -5420,15 +5693,9 @@ impl DrawLane {
         }
     }
 
-    /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove
-    /// names those holes once per frame. Strict colour reads need proof of the scissored region of each rendering layer.
-    fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>, strict_color: Option<&EmitState>) -> Result<(), &'static str> {
-        // Live calls can have unresolved image hazards in the shared store, but have no replay proof to discharge them.
-        // Vulkan Fragment Operations, Logical Operations: these four operations are independent of d.
-        let logic_reads = strict_color.and_then(|state| state.logic_op).is_some_and(|op| {
-            !matches!(op, vk::LogicOp::CLEAR | vk::LogicOp::COPY | vk::LogicOp::COPY_INVERTED | vk::LogicOp::SET)
-        });
-        if !cx.unrun.is_replay() || !(reads.any() || logic_reads) {
+    /// A draw that reads the old contents of a depth or stencil plane names holes once per frame.
+    fn check_depth_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>) -> Result<(), &'static str> {
+        if !cx.unrun.is_replay() || (reads.depth.is_none() && reads.stencil.is_none()) {
             return Ok(());
         }
         let group = self.group.as_ref().expect("a group is open");
@@ -5442,40 +5709,14 @@ impl DrawLane {
                 }
             }
         };
-        for (i, why) in reads.color.iter().enumerate() {
-            let Some(Some(s)) = group.colors.get(i) else { continue };
-            if let Some(state) = strict_color {
-                if state.rasterizer_discard || !color_enabled(state.colors[i].write_mask.as_raw() as u8, s) || !(why.is_some() || logic_reads) {
-                    continue;
-                }
-                // VkRenderingInfo::layerCount bounds which layers a primitive may choose.
-                let first = group.targets.colors[i].expect("a bound colour slot has decoded target state").slices.0;
-                let rect = rect_to_taint(rect.expect("strict replay has a read bound"));
-                for layer in first..first + group.targets.layered.unwrap_or(1) {
-                    for h in cx.images.color_attachment_holes(s, layer, rect) {
-                        refused = true;
-                        if self.named.insert((s.base, h.name.clone())) {
-                            cx.io.holes.hole(h);
-                        }
-                    }
-                }
-            } else if why.is_some() {
-                let names: Vec<String> = cx.images.start_holes(s.base).into_iter().map(|h| h.name).collect();
-                if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), r)) {
-                    continue;
-                }
-                refused = true;
-                refused_bases.push(s.base);
-                name(&mut self.named, cx, s.base, &names);
-            }
-        }
+        let depth_clear = group.depth_clear.as_ref().map(|clear| clear.load());
         if let Some(d) = &group.depth {
             let layers = group.targets.depth.map_or((0, 1), |t| (t.slices.0, t.slices.1 - t.slices.0 + 1));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
-                if why.is_none() {
+                let stencil = plane == reads::Plane::Stencil;
+                if why.is_none() || depth_clear.is_some_and(|load| if stencil { load.stencil.is_some() } else { load.depth.is_some() }) {
                     continue;
                 }
-                let stencil = plane == reads::Plane::Stencil;
                 let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
                 let names = reads::plane_names(all, stencil);
                 if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
@@ -5500,16 +5741,9 @@ impl DrawLane {
         Err(refusal::TARGET_READ)
     }
 
-    /// The legacy scissor ledger for depth/stencil and non-strict colour bookkeeping.
-    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect, color_scissors: bool) {
+    /// The scissor ledger for depth and stencil.
+    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect) {
         let Some(group) = self.group.as_ref() else { return };
-        if color_scissors {
-            for (i, s) in group.colors.iter().enumerate() {
-                if let (Some(s), true) = (s, over.color[i]) {
-                    self.wrote.add(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect);
-                }
-            }
-        }
         if let Some(d) = &group.depth {
             for (on, plane) in [(over.depth, reads::Plane::Depth), (over.stencil, reads::Plane::Stencil)] {
                 if on {
@@ -5519,29 +5753,35 @@ impl DrawLane {
         }
     }
 
-    /// Opens a rendering instance: resolves the targets and every resource the draw needs, declares their uses to
-    /// the recorder, then begins.
+    /// Resolves the targets and every resource the draw needs, then declares their uses to the recorder.
     #[allow(clippy::too_many_arguments)]
-    fn begin_group<const OBSERVE: bool>(
+    fn prepare_group<const OBSERVE: bool>(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool, depth_draw: Option<DepthDraw>,
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, bindless: bool, depth_draw: Option<DepthDraw>, area: super::images::CoverRect,
         evidence: Option<&mut allwhy::Evidence>,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // The image uses this resolve asks for are kept with the group (`Group::refill`).
         cx.images.refill_watch_begin();
-        let mut colors: Vec<Option<Surface>> = Vec::new();
-        for slot in 0..tgt.color_count() {
-            colors.push(match tgt.colors[slot] {
-                Some(_) => Some(cx.images.color_target(&mut cx.io, regs, slot as u32)?),
-                None => None,
-            });
+        let mut colors = Vec::with_capacity(tgt.color_count());
+        let mut color_clears = [None; 8];
+        // A clear needed by a descriptor or alias read has to be recorded before that use.
+        let defer_color = no_jobs && !bindless && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
+        let begin = defer_color.then_some((area, tgt.layered.unwrap_or(1)));
+        for (slot, decoded) in tgt.colors[..tgt.color_count()].iter().enumerate() {
+            if decoded.is_some() {
+                let (surface, clear) = cx.images.color_pass_target(&mut cx.io, regs, slot as u32, begin)?;
+                color_clears[slot] = clear;
+                colors.push(Some(surface));
+            } else {
+                colors.push(None);
+            }
         }
         let (depth, depth_clear) = if let Some(d) = tgt.depth {
             // Shader/resolve reads must see a preceding transfer clear. With no such reads and
             // a full render area a load clear can perform the same operation as the group opens.
             // The deferred HTILE load clear proves exactly one slice. A layered pass uses the transfer clear.
-            let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && tgt.area() == Some((d.width, d.height))
+            let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && area == (0, 0, d.width, d.height)
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
             let (surface, clear) = cx.images.depth_target_draw(&mut cx.io, regs, depth_draw.map(|d| (d.pattern, d.custom)), defer)?;
             (Some(surface), clear)
@@ -5549,7 +5789,7 @@ impl DrawLane {
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -5654,6 +5894,14 @@ impl DrawLane {
             // The sampler objects of the stage's pair rows: one per (S#, border mapping) its images need, made once and shared.
             // A sampler the device reads gets no object here (the resolver writes its rows, below).
             for p in io.pairs.iter().filter(|_| bindless) {
+                if p.table && io.empty_image_table(p.img) {
+                    let key = ((super::bindless::EMPTY_TABLE_COMPARE_SAMPLER, Default::default()), true);
+                    if p.compare && !g.samplers.iter().any(|(k, _)| *k == key) {
+                        let sampler = cx.images.sampler_compare(&key.0.0, true, key.0.1)?;
+                        g.samplers.push((key, sampler));
+                    }
+                    continue;
+                }
                 let Ok(words) = io.sampler(p.smp) else { continue };
                 for (_, uses) in io.pair_uses(p)? {
                     for compare in [false, true] {
@@ -5675,6 +5923,9 @@ impl DrawLane {
         // VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT".
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for &(img, smp) in &io.compare_pairs {
+                if io.empty_image_table(img) {
+                    continue;
+                }
                 if !io.bindings.iter().any(|b| b.kind == BindingKind::CompareSampler(smp)) {
                     continue;
                 }
@@ -5720,6 +5971,7 @@ impl DrawLane {
         }
         {
             g.declared.clear();
+            let mut image_uses = Vec::new();
             for n in needs {
                 match *n {
                     UseKey::Buffer { base, len, write } => {
@@ -5734,14 +5986,14 @@ impl DrawLane {
                         // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                         // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
                         for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
-                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
+                            image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Read));
                         }
                     }
                     // The draw's own ranges are in `uses`.
                     UseKey::Index { .. } | UseKey::Args { .. } => {}
                     UseKey::StorageTexture(t) => {
                         for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
-                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
+                            image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Write));
                         }
                     }
                     #[cfg(feature = "loop-watchdog")]
@@ -5757,9 +6009,8 @@ impl DrawLane {
                 cx.io.rec.buffer_use(*b, *u);
                 g.declared.push(*k);
             }
-            for s in g.colors.iter().flatten() {
-                cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
-            }
+            image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
+            cx.io.rec.image_uses(&image_uses);
             g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
             if let Some(d) = &g.depth {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
@@ -5790,39 +6041,63 @@ impl DrawLane {
         if cx.io.rec.recording() != seen_rec {
             return Err(refusal::DRAW_BATCH_SPLIT);
         }
-        let moved = cb_now != cb || seen_rec != rec0;
         g.cb = cb_now;
         g.rec = seen_rec;
         self.group = Some(g);
-        // (A draw whose resolve jobs did not join the open batch opens its instance after them: the batch it joined is not this one.)
-        if open && (!moved || no_jobs) {
-            self.open_group(cx)?;
-        }
         Ok(cb_now)
     }
 
-    fn open_group(&mut self, cx: &mut Ctx<'_>) -> Result<(), &'static str> {
+    fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect,
+        evidence: Option<&mut allwhy::Evidence>) -> Result<(), &'static str> {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
-        let area = tgt.area().ok_or(targets::refusal::TARGET_SIZE)?;
-        let clear = g.depth_clear.take();
-        let depth_load = match &clear {
-            Some(clear) => cx.images.claim_depth_clear(clear)?,
-            None => DepthLoad::default(),
+        let layers = tgt.layered.unwrap_or(1);
+        let reads: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
+            let surface = g.colors.get(i).copied().flatten()?;
+            let first = tgt.colors[i]?.slices.0;
+            Some(color_pass::Read { surface, layers: (first, layers), samples: tgt.raster.samples })
+        });
+        let preferred = if g.depth.is_none() && g.colors.iter().any(Option::is_some) {
+            tgt.area().map_or(area, |(w, h)| (0, 0, w, h))
+        } else {
+            area
         };
-        let views = PassViews {
+        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads[..g.colors.len()], &g.color_clears.map(|c| c.map(|c| c.bits())), area, preferred, evidence)?;
+        let (area, colors) = (plan.area, plan.colors);
+        let clears: Vec<_> = g.color_clears.iter().flatten().copied().collect();
+        let loads = std::array::from_fn::<_, 8, _>(|i| {
+            reads[i].filter(|_| colors.get(i).is_some_and(|entry| entry.is_some_and(|(_, op)| op == ColorLoad::Load)))
+        });
+        let mut views = PassViews {
             area,
-            layers: tgt.layered.unwrap_or(1),
-            colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
+            layers,
+            colors,
             resolves: Vec::new(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,
             },
-            depth_load,
+            depth_load: DepthLoad::default(),
             depth_form: g.form,
         };
-        self.dev.begin_rendering(g.cb, &views);
+        let end = reads.iter().any(Option::is_some).then(|| Arc::new(color_pass::End::new(at, g.rec)));
+        let depth_load = cx.images.begin_color_pass(&loads[..g.colors.len()], area, &clears, g.depth_clear.as_ref(), &mut |depth_load| {
+            views.depth_load = depth_load;
+            self.dev.begin_tracked_rendering(g.cb, &views, end.as_ref());
+        })?;
+        let clear = g.depth_clear.take();
+        g.color_clears.fill(None);
+        g.color_end = end;
+        if !clears.is_empty() {
+            cx.images.finish_color_clears(&clears, g.color_end.as_ref());
+        }
+        g.color_diagnostic = views.colors.iter().flatten().any(|(_, load)| *load == ColorLoad::Diagnostic);
+        for (read, color) in reads.iter().zip(&views.colors) {
+            if let (Some(read), Some((_, ColorLoad::Diagnostic))) = (read, color) {
+                cx.images.refuse_color_area(read.surface.base, read.layers, area);
+                cx.unrun.taint_image(read.surface.base, area);
+            }
+        }
         if let (Some(draw), Some(surface), Some(clear)) = (g.depth_draw, g.depth, clear) {
             let mut written = vk::ImageAspectFlags::DEPTH;
             if depth_load.stencil.is_some() {
@@ -5832,7 +6107,9 @@ impl DrawLane {
             g.depth_written = Some(written);
             cx.images.finish_depth_clear(clear);
         }
+        g.area = area;
         g.rendering = true;
+        g.locations = None;
         Ok(())
     }
 }
@@ -5875,98 +6152,7 @@ fn rendering_layouts(form: DepthForm) -> (vk::ImageLayout, vk::ImageLayout) {
     )
 }
 
-/// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is
-/// at least 2^27).
-const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 
-/// A buffer whose extent the code does not bound (`Resolved::Global` with no extent) is bound from its base to the end of the arena
-/// run that holds it (at most `STAND_IN_EXTENT_MAX`). A stage translated to read and write by address with the refusal ring
-/// (`StageIo::ring_global`) takes that run as its extent in strict and in `--run-all` alike: a lane past the run appends
-/// `global_out_of_extent` to the ring, so the bound is a fact the device checks and not a guess. Any other stage keeps the
-/// strict path's `buffer_unbounded:global_extent_unknown`, and in `--run-all` the stand-in `global_extent_to_run_end` taints
-/// the draw by it.
-fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
-    let mut found: Vec<u64> = Vec::new();
-    // The buffers of the draw bound by an arena run (the census row `buffer_unbounded_arena_run`).
-    let mut arena_runs = 0u32;
-    // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-    // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
-    let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
-        let (mut lo, mut hi) = (0u64, (STAND_IN_EXTENT_MAX / 4).min(cap / 4));
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if cx.io.arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    };
-    for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
-        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records; RDNA2 ISA 8.1, Table 35: the hardware reads
-        // the memory behind it past the bytes it states) of a stage translated with the ring (`ring_buffer`) takes the arena run behind its
-        // base as its extent, whatever its access form, as a global pointer with none does: a lane past the run names
-        // `buffer_unchecked_out_of_extent`. With no memory behind the base the run is empty (every lane named, as for a pointer). A stage
-        // without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
-        // (One whose accesses the stage's own address math bounds takes that bound instead (`StageIo::proven_reach`), with no ring: the device
-        // cannot reach a byte outside it.)
-        {
-            let ring = io.ring_buffer && cx.ring != 0;
-            let mut runs = Vec::new();
-            let mut ring_bound = false;
-            for (i, r) in io.resources.iter().enumerate() {
-                if let Resolved::Buffer(v) = r {
-                    if v.isa_bytes().is_none() {
-                        if let Some(n) = io.proven_reach(i, v) {
-                            runs.push((i, n));
-                        } else if ring && io.names_unchecked(i) {
-                            // The run stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`), as a dispatch's does for a
-                            // V# and a pointer alike (`compute.rs`, the arena run of a buffer no proof bounds): one binary search for each such V#.
-                            let cap = super::compute::unbounded_cap(cx.io.arena, &*cx.images, v.base);
-                            runs.push((i, run_at(cx, v.base, cap) * 4));
-                            ring_bound = true;
-                            arena_runs += 1;
-                        }
-                    }
-                }
-            }
-            io.unchecked_runs = runs;
-            io.ring_bound = ring_bound;
-        }
-        let by_address = io.ring_global && cx.ring != 0;
-        if !run_all && !by_address {
-            continue;
-        }
-        for r in io.resources.iter_mut() {
-            let Resolved::Global(base, extent @ None) = r else { continue };
-            // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
-            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
-            let lo = run_at(cx, *base, cap);
-            if by_address {
-                io.ring_bound = true;
-                arena_runs += 1;
-            }
-            if lo > 0 {
-                *extent = Some(lo * 4);
-                if !by_address {
-                    found.push(*base);
-                }
-            } else if by_address {
-                // No memory behind the pointer in the arena: no byte to bind. The extent is zero, every lane that reaches through it names
-                // itself to the ring (`global_out_of_extent`) and reads 0, and the range is the zero page's (as an empty V#'s is).
-                *extent = Some(0);
-            }
-        }
-    }
-    if arena_runs > 0 {
-        cx.images.note_arena_runs(arena_runs);
-    }
-    for base in found {
-        cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
-        cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
-    }
-}
 
 /// The class of a bound T# for a class-agnostic image: its format's number class (`compute::image_num_class`), as the info block
 /// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
@@ -5994,9 +6180,19 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     Ok(())
 }
 
-/// Jobs for the fixed table row counted by `TABLE_ROW_LEN`. Excess entries belong to no row of this draw.
-fn draw_table_jobs(words: &[resolve::Src], at: u32, binding: u32) -> impl Iterator<Item = Job> + '_ {
-    words.chunks_exact(8).zip(at..at + tr::IMAGE_TABLE_LEN).map(move |(entry, out)| Job::table_entry(entry.to_vec(), out, binding))
+fn draw_table_entry_count(g: &GpuRes) -> Result<usize, &'static str> {
+    if g.words.len() % 8 != 0 {
+        return Err(refusal::BINDING_MISMATCH);
+    }
+    Ok(g.words.len() / 8)
+}
+
+/// Each T# has a resolver destination in the same row the shader reads.
+fn draw_table_jobs(words: &[resolve::Src], row: super::bindless::TableRow, binding: u32, classed: bool) -> impl Iterator<Item = Job> + '_ {
+    words.chunks_exact(8).enumerate().map(move |(k, entry)| {
+        let out = row.at(k) as u32;
+        if classed { Job::table_entry_classed(entry.to_vec(), out, binding) } else { Job::table_entry(entry.to_vec(), out, binding) }
+    })
 }
 
 /// A stage translated with the LOD feedback (`Spec::lod_stats`), as a draw gives it its data (`lodfeed`): the feedback buffer's address, the LOD
@@ -6061,7 +6257,7 @@ fn is_null_buffer(b: &BufRef) -> bool {
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
 #[allow(clippy::too_many_arguments)]
 fn place_buffer(
-    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
+    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
     // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
     if is_null_buffer(&placed) {
@@ -6069,24 +6265,17 @@ fn place_buffer(
         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
     }
-    let off = placed.offset & !(align - 1);
-    let bias = placed.offset - off;
-    let mut range = (bias + size).next_multiple_of(4);
-    // `Spec::hw_bounds`: loads past the range read 0 on the device; a buffer whose scalar loads go unchecked ends
-    // where their checks did (dword (bias + o) / 4 is in range exactly when o < size, whatever the bias).
-    if io.hw_bounds && res < 64 && io.unchecked_res & (1u64 << res) != 0 {
-        let exact = (bias & !3) + size.next_multiple_of(4);
-        range = range.min(exact);
-    }
+    let (off, range, bias) = super::ranges::storage_window(placed.offset, size, align, max)?;
+    let bytes = u32::try_from(size).map_err(|_| "buffer_over_shader_range")?;
     let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
     let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
-    block.copy_from_slice(&[bias as u32, stride, size.min(u32::MAX as u64) as u32, limit]);
+    block.copy_from_slice(&[bias, stride, bytes, limit]);
     Ok((placed.buffer, off, range))
 }
 
 use super::issue::allwhy;
 
-impl DrawLane {
+impl<C: allwhy::Census> DrawLane<C> {
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"));
         if applicable {
@@ -6121,9 +6310,8 @@ impl DrawLane {
                 Verdict::Done
             }
             Err(s) => {
-                if self.group.as_ref().is_some_and(|g| !g.rendering) {
-                    self.end_group();
-                }
+                // A refused writer can invalidate the colour proof the open pass started with.
+                self.end_group();
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
                 if OBSERVE && applicable && prepared.is_none() && super::regs::regvalid::is_proof_refusal(s.name) {
@@ -6140,6 +6328,18 @@ impl DrawLane {
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
                     cx.io.holes.hole(hole);
+                    return Verdict::Skip(s.name);
+                }
+                // Fixed CB resolve does not prepare stages, including after an early failure.
+                if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
+                    let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
+                    Self::note_unproven_resolve(cx, c.regs);
+                    let mut hole = Hole::new(s.name, c.at);
+                    hole.at = Some(*at);
+                    cx.io.holes.hole(hole);
+                    if let Some(reasons) = reasons {
+                        cx.io.holes.also(reasons);
+                    }
                     return Verdict::Skip(s.name);
                 }
                 // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
@@ -6209,10 +6409,18 @@ impl DrawLane {
     }
 }
 
-impl DrawConsumer for DrawLane {
+impl<C: allwhy::Census> DrawConsumer for DrawLane<C> {
+    fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { self.stages.take_table_census() }
+
+    fn take_census_rows(&mut self) -> allwhy::CensusRows {
+        let mut rows = C::take(&mut self.census);
+        rows.pixel_words = self.stages.take_census_rows().pixel_words;
+        rows
+    }
+
     #[cfg(feature = "live5-timing")]
     fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        DrawLane::not_run(self, at, c, cx, name_live_not_run())
+        Self::not_run(self, at, c, cx, name_live_not_run())
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
@@ -6256,7 +6464,7 @@ impl DrawConsumer for DrawLane {
 }
 
 #[cfg(feature = "loop-watchdog")]
-impl DrawLane {
+impl<C: allwhy::Census> DrawLane<C> {
     fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
         let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];
@@ -6276,6 +6484,7 @@ impl DrawLane {
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
 mod survey;
+pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 mod tests;
 

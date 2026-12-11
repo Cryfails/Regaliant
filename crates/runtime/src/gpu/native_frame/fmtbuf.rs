@@ -552,7 +552,7 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
     } else {
         view_lead(l, storage, m.bytes, offset).ok_or(refusal::TEXEL_OFFSET_ALIGNMENT)?
     };
-    if !raw && (range + lead * u64::from(m.bytes)) / u64::from(m.bytes) > u64::from(l.max_texel_elements) {
+    if !raw && (range / u64::from(m.bytes)).checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements)) {
         return Err(refusal::TEXEL_RANGE_OVER_LIMIT);
     }
     // The ISA gives a store with fewer data components than the format has no meaning for the rest: not guessed.
@@ -657,11 +657,9 @@ pub fn texel_view(
     let class_mismatch = class != NumClass::Any && m.class != class;
     let unsupported = !supports(m.format, want);
     let view_len_elements = len / u64::from(m.bytes).max(1);
-    let over_limit = if v.unchecked() {
-        view_len_elements > u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes))
-    } else {
-        view_lead(l, storage, m.bytes, offset).is_some_and(|lead| view_len_elements + lead > u64::from(l.max_texel_elements))
-    };
+    let over_limit = view_lead(l, storage, m.bytes, offset).is_some_and(|lead| {
+        view_len_elements.checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements))
+    });
     let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
     // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
     // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
@@ -712,12 +710,6 @@ pub fn texel_view(
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
     let bytes = u64::from(m.bytes);
-    // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as the bytes the program's own
-    // address math reaches, or the arena run behind its base where that is not proven (`len`, the caller's one rule for every access form).
-    // A view holds at most the device's most texel elements (less the elements a view's offset alignment may start early, `view_lead`), and
-    // a lane past what is held names itself (`rdna::translate::FMT_UNCHECKED`); the raw route has no element limit. Any other V# whose
-    // range is over the limit is the named refusal `texel_binding` gives.
-    let len = if v.unchecked() && raw.is_none() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
     // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut. So
     // is an element that a stride or a constant offset puts at a byte that is not a dword boundary: its last dword is the range's last, cut.)
     let dword_aligned = m.bytes % 4 == 0 && (stride == 0 || stride % 4 == 0) && mine.iter().all(|t| t.offset % 4 == 0 && !t.dynamic);
@@ -766,10 +758,8 @@ pub fn texel_view(
         return Ok((TexelBind::Raw { layout, view_refusal }, m.class, info));
     }
     let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle, lead: lead as u32, back };
-    let bind = match raw {
-        Some((layout, view_refusal)) => TexelBind::Raw { layout, view_refusal },
-        None => TexelBind::View { format: m.format, range: range + back },
-    };
+    let bytes = range.checked_add(back).ok_or(refusal::TEXEL_RANGE_OVER_LIMIT)?;
+    let bind = TexelBind::View { format: m.format, range: bytes };
     Ok((bind, m.class, info))
 }
 
@@ -1730,7 +1720,7 @@ mod unchecked_tests {
     /// base (`len`: more than the bytes the V# states), cut to the device's most elements; `bound` says so to the shader and `count` stays
     /// the V#'s own index check (select 1: its records; select 2 checks no index: the run). A checked V# is as it was (`bound` 0).
     #[test]
-    fn an_unchecked_v_sharps_texel_view_holds_the_run_and_counts_its_own_records() {
+    fn an_unchecked_v_sharps_texel_view_holds_the_proven_bytes_and_counts_its_own_records() {
         use rdna::translate::fmtplan::TexelAccess;
         let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
         let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
@@ -1760,7 +1750,6 @@ mod unchecked_tests {
         assert_eq!(view(&l, 0, 16), Ok((16, 4, 0)));
         // A run over the device's most texel elements is cut, not refused (a lane past the cut names itself); a checked V# over it is refused.
         let small = Limits { max_texel_elements: 100, ..Limits::GUARANTEED };
-        let align = view_alignment(&small, false, 4);
         // (A format with a raw layout reads the whole run by device address instead: `what_a_view_cannot_serve_is_the_raw_route_by_rule`. The
         // sRGB formats have none: their run is cut, and a checked V# over the limit is the named refusal.)
         let srgb = |oob: u8, len: u64| {
@@ -1768,7 +1757,8 @@ mod unchecked_tests {
             v.format = 130;
             texel_view(&small, &supports, &v, &[&access], NumClass::Any, false, 4, len, 0).map(|(b, _, i)| (if let TexelBind::View { range, .. } = b { range } else { u64::MAX }, i.bound))
         };
-        assert_eq!(srgb(2, 4096), Ok(((100 - align) * 4, (100 - align) as u32)));
+        assert_eq!(srgb(2, 400), Ok((400, 100)));
+        assert_eq!(srgb(2, 404), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
         assert_eq!(srgb(0, 4096), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
     }
 

@@ -143,6 +143,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
+        Ptr::Buffer(..) => None,
         Ptr::Mem(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
                 return Some(Root::Node(i as u16));

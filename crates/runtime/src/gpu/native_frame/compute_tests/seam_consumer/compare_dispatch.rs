@@ -385,7 +385,7 @@ fn rig_for(prog: &Prog, bindless: bool) -> Rig {
     t.store.0.insert(prog.p, cs);
     let mut s = Slots::default();
     s.0.insert(prog.p, ComputeSlots { sgpr: 0, res: r.res, watchdog: None, bindings: if bindless { 0 } else { r.count } });
-    t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
+    t.c = SeamCompute::with_census(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
     if prog.table {
         t.ring = 0xA000_0000;
         t.notes = Some(Notes::default());

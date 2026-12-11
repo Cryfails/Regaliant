@@ -503,6 +503,7 @@ mod tests {
         if !crate::mem::test_state::isolated(concat!(module_path!(), "::batch_op4_sets_type_and_protection_of_its_range_only")) {
             return;
         }
+        super::super::time::init_fixture_once(4_000_000_000);
         let (a, p) = setup(0x7F12_0000_0000, 8);
         unsafe {
             assert_eq!(run(&[entry(a + 2 * PAGE, 2 * PAGE, PROT_CPU_READ as u8, 5, 4)]), (0, 1));

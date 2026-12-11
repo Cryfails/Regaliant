@@ -97,6 +97,7 @@ pub enum Op {
     Deref64(u32),
     /// The accumulator becomes the 32-bit word at guest address `acc + off`.
     Deref32(u32),
+    AlignedDeref32(u32),
     /// The accumulator becomes the low dword of `acc + bias` (`Prov::PtrLo`).
     Lo(u32),
     /// The accumulator becomes the high dword of `acc + bias` (`Prov::PtrHi`).
@@ -183,11 +184,20 @@ pub struct Job {
     pub flags: u32,
     /// Load: the byte offset added to the pointer.
     pub load_off: u32,
+    pub buffer_proof: BufferProof,
     /// The command's SGPR block (buffer, byte offset), once it has a place. An args job: where its records go (the engine's
     /// indirect ring).
     pub block: (vk::Buffer, u64),
     /// An args job's parameters.
     pub args: Option<ArgsJob>,
+}
+
+/// Static facts about a V# whose words are resolved by the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferProof {
+    pub scalar: bool,
+    /// End of the byte terms, and the highest index scaled by the resolved stride.
+    pub access: Option<(u32, u32)>,
 }
 
 /// What an args job copies and checks (the kernel is `rdna::kernels::desc_resolve`, `JOB_ARGS`): `count` records of `form` from
@@ -216,7 +226,7 @@ pub struct ArgsJob {
 
 impl Job {
     fn with(kind: Kind, words: Vec<Src>) -> Job {
-        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, block: (vk::Buffer::null(), 0), args: None }
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (vk::Buffer::null(), 0), args: None }
     }
 
     /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
@@ -229,6 +239,11 @@ impl Job {
     /// the program reads the V#'s format.
     pub fn buffer(words: Vec<Src>, out: u32, out2: u32, expect: (u8, u16), formatted: bool) -> Job {
         Job { out, out2, expect: u32::from(expect.0) | u32::from(expect.1) << 8, flags: u32::from(formatted), ..Job::with(Kind::Buffer, words) }
+    }
+
+    pub fn with_buffer_proof(mut self, proof: BufferProof) -> Job {
+        self.buffer_proof = proof;
+        self
     }
 
     /// A T# (8 words); the slot goes to dword `out` of the block; `binding` is the bindless array of the stored program's view.
@@ -341,6 +356,16 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
     r[9] = job.load_off;
     r[10] = seq;
     r[11] = queue;
+    if job.kind == Kind::Buffer {
+        if job.buffer_proof.scalar {
+            r[8] |= rdna::kernels::JOB_BUFFER_SCALAR;
+        }
+        if let Some((end, index)) = job.buffer_proof.access {
+            r[8] |= rdna::kernels::JOB_BUFFER_ACCESS;
+            r[12] = end;
+            r[13] = index;
+        }
+    }
     if let Some(a) = &job.args {
         let k = |name: u32| name as usize;
         r[k(rdna::kernels::ARGS_SRC)] = a.src as u32;
@@ -381,6 +406,10 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
                     let (code, v) = match *op {
                         Op::Deref64(v) => (rdna::kernels::OP_DEREF64, v),
                         Op::Deref32(v) => (rdna::kernels::OP_DEREF32, v),
+                        Op::AlignedDeref32(v) => {
+                            r[at] |= 1 << (16 + i);
+                            (rdna::kernels::OP_DEREF32, v)
+                        },
                         Op::Lo(v) => (rdna::kernels::OP_LO, v),
                         Op::Hi(v) => (rdna::kernels::OP_HI, v),
                     };
@@ -410,7 +439,8 @@ pub fn find_run(runs: &[DevRun], g: u64, len: u64) -> Option<(u64, u64)> {
     let after = runs.partition_point(|r| r.start <= g);
     let r = runs.get(after.checked_sub(1)?)?;
     let end = g.checked_add(len)?;
-    (end <= r.end).then(|| (r.dev + (g - r.start), r.end))
+    let dev = r.dev.checked_add(g - r.start)?;
+    (end <= r.end && end <= super::ranges::GUEST_END && dev.checked_add(len).is_some()).then_some((dev, r.end))
 }
 
 /// What the kernel writes for a V#: the resource info block's dwords 1 to 3 (dword 0, the bias, is 0: a range is addressed
@@ -424,26 +454,16 @@ pub struct BufRec {
     pub limit: u32,
 }
 
-/// The V# rule of the resolver kernel on the CPU, over the words and the device run table: the CPU's own arm for a program
-/// that takes its buffers by address uses it for a V# it knows, and the device test checks the kernel against it. Err: the
-/// ring code the kernel names the failure by.
-///
-/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, SWIZZLE_ENABLE (word 1
-/// bit 31), a range of more than 32 bits. CACHE_SWIZZLE (word 1 bit 30) is read and not used: ISA 8.1.8 Table 37 "Optionally, swizzle
-/// texture cache TC L0 cache banks", a cache-bank choice that changes no address and no data. A raw buffer (OOB_SELECT 3) with a stride
-/// that is not swizzled is checked in bytes (ISA Table 35: swizzle_en decides; Table 33: NumRecords is in bytes when not swizzled). The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
-/// `num_records * stride` (`num_records` when the stride is 0); 1 and 2 do not bound the byte offset, so the range is the rest of
-/// the run (cut to a 32-bit field), but a V# with no records (`num_records` 0) is out of range for every access (index 0 >= 0
-/// for 1, the check itself for 2): an empty range; 3 (stride 0) is `num_records`. `Vsharp::byte_size` is the same rule. A
-/// destination select of SEL_1 reads 1 out of range (note 1) where the translator reads 0: refused (`desc_gpu_dst_sel_one`), but
-/// only for a program that reads the V#'s format (`formatted`): every other buffer instruction takes the identity select (ISA
-/// 8.1.4, Table 31).
+/// CPU reference for the device V# resolver.
 pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[DevRun]) -> Result<BufRec, u32> {
+    buffer_record_with(w, formatted, expect, runs, BufferProof::default())
+}
+
+fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[DevRun], proof: BufferProof) -> Result<BufRec, u32> {
     let base = u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32;
     let stride = (w[1] >> 16) & 0x3fff;
     let dsel = (w[3] & 0xfff) as u16;
     let fmt = ((w[3] >> 12) & 0x7f) as u8;
-    let oob = (w[3] >> 28) & 3;
     // TYPE (word 3 bits 31:30) not 0 is no buffer, and a bit among word 3 bits 20:19 and 25 has no meaning in any source (RDNA2 ISA 8.1.8, Table 37;
     // Mesa `gfx10-rsrc.json`): the kernel's own first tests, `Vsharp::unmapped_field` (the CPU's rule). Cost: two mask tests per V# the resolver reads.
     if w[3] >> 30 != 0 {
@@ -462,15 +482,15 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
     if formatted && (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
         return Err(rc::CODE_DESC_GPU_DST_SEL_ONE);
     }
-    let limit = if oob <= 1 && stride != 0 { w[2] } else { u32::MAX };
-    // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33; a swizzled one is refused above), so under
-    // OOB_SELECT 3 (raw: `offset + payload > NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`).
-    let extent = if stride == 0 || oob == 3 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
-    if (oob == 1 || oob == 2) && w[2] != 0 {
-        let (dev, end) = find_run(runs, base, 1).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
-        let size = (end - base).min(u64::from(rdna::kernels::RESOLVE_UNBOUNDED_CAP)) as u32;
-        return Ok(BufRec { addr: dev, size, stride, limit });
-    }
+    let v = crate::gpu::desc::Vsharp::decode(w);
+    let (base, stride, extent, limit) = if proof.scalar {
+        let span = super::ranges::scalar_span(&v);
+        (span.base, 0, span.len, u32::MAX)
+    } else {
+        // RDNA2 ISA §8.1.5 Table 35: selects 1 and 2 have no byte limit.
+        let extent = super::ranges::linear_bytes(&v, proof.access).ok_or(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED)?;
+        (base, stride, extent, v.index_limit())
+    };
     if extent > u64::from(u32::MAX) {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
@@ -1123,10 +1143,24 @@ mod tests {
         // Raw with no stride (3): num_records bytes, no index limit.
         assert_eq!(buffer_record(&v(0, 0x40, 3, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0x40, stride: 0, limit: u32::MAX });
         // No bounds (2): the rest of the run.
-        assert_eq!(buffer_record(&v(4, 1, 2, 0), false, (0, 0), &r).unwrap().size, 0xF00);
-        // OOB_SELECT 1 does not bound the offset: the rest of the run, and the index limit stays.
-        assert_eq!(buffer_record(&v(4, 3, 1, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0xF00, stride: 4, limit: 3 });
-        // Zero records: nothing is read, whatever the select (1: index 0 >= 0 is out of range; 2: NumRecords == 0 is the check).
+        let proof = BufferProof { scalar: false, access: Some((4, 3)) };
+        for select in [1, 2] {
+            let w = v(4, 3, select, 0);
+            assert_eq!(buffer_record(&w, false, (0, 0), &r), Err(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED));
+            let got = buffer_record_with(&w, false, (0, 0), &r, proof).unwrap();
+            assert_eq!(got, BufRec { addr: 0xA100, size: 16, stride: 4, limit: if select == 1 { 3 } else { u32::MAX } });
+            let extended = [DevRun { end: 0x18000, ..r[0] }];
+            assert_eq!(buffer_record_with(&w, false, (0, 0), &extended, proof), Ok(got));
+            let truncated = [DevRun { end: 0x110F, ..r[0] }];
+            assert_eq!(buffer_record_with(&w, false, (0, 0), &truncated, proof), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        }
+        for select in 0..4 {
+            let mut w = v(4, 3, select, 0);
+            w[0] |= 3;
+            let scalar = BufferProof { scalar: true, access: None };
+            assert_eq!(buffer_record_with(&w, false, (0, 0), &r, scalar).unwrap(),
+                BufRec { addr: 0xA100, size: 12, stride: 0, limit: u32::MAX });
+        }
         assert_eq!(buffer_record(&v(0, 0, 3, 0), false, (0, 0), &r).unwrap().size, 0);
         for oob in 0..4 {
             let b = buffer_record(&v(0, 0, oob, 0), false, (0, 0), &r).unwrap();
@@ -1187,7 +1221,7 @@ mod tests {
                 let mut cached = plain;
                 cached[1] |= 1 << 30;
                 assert_eq!(buffer_record(&cached, false, (0, 0), &r), buffer_record(&plain, false, (0, 0), &r), "OOB_SELECT {oob} stride {stride}");
-                assert!(buffer_record(&cached, false, (0, 0), &r).is_ok(), "OOB_SELECT {oob} stride {stride}");
+                assert_eq!(buffer_record(&cached, false, (0, 0), &r).is_ok(), oob == 0 || oob == 3, "OOB_SELECT {oob} stride {stride}");
             }
         }
         // Cache swizzle with swizzle enable is still the swizzle's refusal.
@@ -1217,6 +1251,7 @@ mod tests {
             purposes: IMAGE_PURPOSES,
             flags: 0,
             load_off: 0,
+            buffer_proof: BufferProof::default(),
             block: (vk::Buffer::null(), 0),
             args: None,
         };
@@ -1330,7 +1365,7 @@ mod tests {
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
-        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, block: (block, 0), args: None };
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (block, 0), args: None };
         let jobs = vec![
             job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
             // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
@@ -1340,7 +1375,7 @@ mod tests {
             job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
-            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0), args: None },
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, buffer_proof: BufferProof::default(), block: (block, 0), args: None },
             // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
             // null slot with no hole (the table has entries no lane picks).
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
@@ -1524,6 +1559,7 @@ mod tests {
             purposes: [0; 3],
             flags: 0,
             load_off: 0x300,
+            buffer_proof: BufferProof::default(),
             block: (block, 0),
             args: None,
         };
@@ -1711,18 +1747,24 @@ mod tests {
                 checked += 1;
             }
         };
+        let case_proof = |n| match n % 3 {
+            0 => BufferProof::default(),
+            1 => BufferProof { scalar: false, access: Some((16, 3)) },
+            _ => BufferProof { scalar: true, access: None },
+        };
         for (b0, chunk) in cases.chunks(64).enumerate() {
             let mut jobs = Vec::new();
             for (k, (w, formatted, expect)) in chunk.iter().enumerate() {
                 put(0x800 + 4 * k, w);
                 let at = gb + 0x2000 + 16 * k as u64;
                 let words = (0..4).map(|j| Src::Chain(Chain { base: at, ops: vec![Op::Deref32(4 * j)] })).collect();
-                jobs.push(Job { block: (block, 0), ..Job::buffer(words, 16 * k as u32, 16 * k as u32 + 8, *expect, *formatted) });
+                let proof = case_proof(b0 * 64 + k);
+                jobs.push(Job { block: (block, 0), ..Job::buffer(words, 16 * k as u32, 16 * k as u32 + 8, *expect, *formatted).with_buffer_proof(proof) });
             }
             let cases = chunk.to_vec();
             run(jobs, &|k, d, name| {
                 let (w, formatted, expect) = &cases[k];
-                match buffer_record(w, *formatted, *expect, &runs) {
+                match buffer_record_with(w, *formatted, *expect, &runs, case_proof(b0 * 64 + k)) {
                     Ok(r) => {
                         assert_eq!(name, None, "batch {b0} case {k} {w:x?} must succeed");
                         assert_eq!(&d[16 * k..16 * k + 4], &[0, r.stride, r.size, r.limit], "batch {b0} case {k} {w:x?}");

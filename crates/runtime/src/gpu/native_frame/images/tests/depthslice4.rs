@@ -584,6 +584,69 @@ fn depthslice4_predraw_snapshot_requires_the_whole_proved_source() {
 }
 
 #[test]
+fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer() {
+    let uses = ImageUses { fetch: true, ..ImageUses::default() };
+    let arena = empty();
+    for (z, stencil, format) in [(1, false, 7), (3, false, 22), (3, true, 22)] {
+        for log in 0..4 {
+            let mut regs = db(z, stencil, true, false);
+            set(&mut regs, 0x28040, z | (24 << 4) | (log << 2) | (1 << 29));
+            set(&mut regs, 0x28008, 1 << 13);
+            let (t, proof) = attachment(&regs).unwrap();
+            let mut images = store_for(t, proof);
+            images.unprove_shared(t.base);
+            images.mark_depth_cover(t.base, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
+
+            let mut whole = words(DEPTH, format, 24);
+            let dim = if log == 0 { 13 } else { 15 };
+            whole[3] = (whole[3] & 0xfff) | (dim << 28) | (24 << 20) | (log << 16);
+            whole[4] = 1;
+            whole[5] = log << 4;
+            let mut last = whole;
+            last[4] |= 1 << 16;
+            let spec = texture_spec(&last).unwrap();
+            let whole_ok = images.survey_texture(&whole, false, uses);
+
+            // The existing guest storage check still applies when a shader
+            // stores, and a compressed T# must name the actual metadata.
+            let mut wrong_meta = whole;
+            wrong_meta[6] |= DCC_ENABLE | (1 << 19);
+            let storage = images.survey_texture(&whole, true, uses);
+            let wrong_meta = images.survey_texture(&wrong_meta, false, uses);
+
+            let range = proof.depth.htile_layers((0, 1)).unwrap();
+            images.skipped_wrote(range, false, &[]);
+            let skipped_full = images.survey_texture(&whole, false, uses);
+            let skipped_outside_view = images.survey_texture(&last, false, uses);
+            let copied = images.preflight_side_plane(&arena, &spec).err();
+
+            images.mark_depth_cover(t.base, (0, 1), vk::ImageAspectFlags::DEPTH, Must::Whole);
+            let repaired = images.survey_texture(&whole, false, uses);
+            let copied_after_repair = images.preflight_side_plane(&arena, &spec).err();
+            images.refused_write_levels(t.base, 0, 0, (1, 1));
+            let skipped_layer = images.survey_texture(&last, false, uses);
+            images.surfaces.clear();
+
+            assert!(whole_ok.is_empty(), "{whole_ok:?}, z={z}, samples={}", t.samples);
+            if log == 0 {
+                assert_eq!(storage, vec![name::TARGET_DEPTH_STORAGE_CHANGED]);
+                assert_eq!(copied, Some(hole::READ_BEFORE_WRITE));
+                assert_eq!(copied_after_repair, None);
+            } else {
+                assert_eq!(storage, vec![name::TEXTURE_MSAA_STORE]);
+                assert_eq!(copied, Some(name::IMAGE_MSAA_COPY));
+                assert_eq!(copied_after_repair, Some(name::IMAGE_MSAA_COPY));
+            }
+            assert_eq!(wrong_meta, vec![name::TARGET_DEPTH_STORAGE_CHANGED]);
+            assert_eq!(skipped_full, vec![hole::READ_BEFORE_WRITE]);
+            assert!(skipped_outside_view.is_empty());
+            assert!(repaired.is_empty());
+            assert_eq!(skipped_layer, vec![hole::READ_BEFORE_WRITE]);
+        }
+    }
+}
+
+#[test]
 fn depthslice4_stencil_clear_checks_only_its_own_plain_proved_plane() {
     let (t, p) = attachment(&db(3, true, true, true)).unwrap();
     let e = retained(t, p);

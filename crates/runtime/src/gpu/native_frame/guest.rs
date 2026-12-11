@@ -6,7 +6,20 @@ use super::compute::{GuestRange, Verdict, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
+use crate::gpu::desc::Vsharp;
 use rdna::analysis::{Prov, Ptr};
+
+/// RDNA2 ISA §7.2.1 uses the V# base, stride, and record count for scalar buffer loads. Table 37
+/// defines Num_records in units of stride, or bytes at stride zero. Scalar loads ignore the low two
+/// address bits and do not support a swizzled layout. This is the resource's declared span.
+pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
+    super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
+    if super::fmtbuf::swizzled(v) {
+        return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
+    }
+    let range = super::ranges::scalar_span(v);
+    super::ranges::guest_range(range.base, range.len).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, range.base))
+}
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
 #[derive(Clone, Debug)]
@@ -358,6 +371,11 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
                 let at = self.ptr_addr(inner, user, code_base)? + *off as u64;
                 Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
             }
+            Ptr::Buffer(vsharp, off) => {
+                let range = self.scalar_binding(vsharp, user, code_base)?;
+                let at = Self::pointer_slot(range, *off)?;
+                Ok(u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32)
+            }
             Ptr::Pc(o) => Ok(code_base + *o),
         }
     }
@@ -401,6 +419,49 @@ impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
                     Ok(Addr::Gpu(c))
                 }
             },
+            Ptr::Buffer(vsharp, off) => {
+                let source = self.scalar_binding(vsharp, user, code_base)?;
+                self.pointer_in_binding(source, *off)
+            }
+        }
+    }
+
+    /// Decode the actual SH resource used by the scalar instruction.
+    pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
+        scalar_vsharp_range(&self.binding_vsharp(words, user, code_base)?)
+    }
+
+    pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
+        let before = self.lax.map(|l| l.borrow().len());
+        let mut raw = [0; 4];
+        for (word, prov) in raw.iter_mut().zip(words) {
+            match self.chain_prov(prov, user, code_base)? {
+                Val::Known(value) => *word = value,
+                Val::Gpu(chain) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
+            }
+        }
+        let v = Vsharp::decode(&raw);
+        if before != self.lax.map(|l| l.borrow().len()) {
+            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
+        }
+        Ok(v)
+    }
+
+    fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
+        let at = range.base + u64::from(off);
+        if off & 3 != 0 || u64::from(off) + 8 > range.len {
+            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
+        }
+        Ok(at)
+    }
+
+    pub(super) fn pointer_in_binding(&self, range: GuestRange, off: u32) -> Result<Addr, Why> {
+        let at = Self::pointer_slot(range, off)?;
+        if self.gpu_written(at, 8) {
+            Ok(Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] }))
+        } else {
+            let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
+            Ok(Addr::Known(pointer_address(raw)?))
         }
     }
 

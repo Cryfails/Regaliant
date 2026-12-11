@@ -1143,7 +1143,6 @@ fn state_text(st: &StateScan, out: &mut String) {
 
 /// Scans frame `frame` of the save in `dir`; the raw text of the run.
 pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
-    super::images::census_counts_on();
     let save = Arc::new(Save::open(dir)?);
     if frame >= save.meta.frames {
         return Err(format!("frame {frame} is not in this save ({} frames)", save.meta.frames));

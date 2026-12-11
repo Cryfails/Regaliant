@@ -248,7 +248,7 @@ impl Rig {
     fn try_make(&mut self) -> Result<(), &'static str> {
         let p = self.plan();
         let mut holes = Holes::default();
-        let (e, _cleared, _) = self.s.build(&mut Io { arena: &*self.arena, rec: &mut self.rec, holes: &mut holes }, &p, true)?;
+        let (e, _cleared, _, _) = self.s.build(&mut Io { arena: &*self.arena, rec: &mut self.rec, holes: &mut holes }, &p, true)?;
         assert!(holes.0.is_empty(), "no hole: {:?}", holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>());
         self.s.surf_insert(BASE, e);
         Ok(())
@@ -500,7 +500,7 @@ fn depth_map_copy(sparse: bool) {
     p.made = Made::Depth;
     p.depth_layout = Some(DepthLayout::for_target(&t, None, None).unwrap());
     let mut holes = Holes::default();
-    let (e, _, _) = r.s.build(&mut Io { arena: &*r.arena, rec: &mut r.rec, holes: &mut holes }, &p, true).unwrap();
+    let (e, _, _, _) = r.s.build(&mut Io { arena: &*r.arena, rec: &mut r.rec, holes: &mut holes }, &p, true).unwrap();
     let image = e.image;
     let aspect = e.aspect;
     let sparse_made = e.sparse.is_some();

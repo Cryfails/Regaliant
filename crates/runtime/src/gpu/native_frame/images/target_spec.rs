@@ -298,14 +298,14 @@ impl MetaBind {
     }
 
     pub(super) fn depth_clear(&self, pending: &metaclear::Pending, target: &TargetSpec, layers: u32) -> Option<(metaclear::MetaFill, (u32, u32), metaclear::DepthClear)> {
-        if layers != target.layers {
+        if layers < target.layers {
             return None;
         }
         let size = self.size.ok()?;
-        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, layers, target.slice, target.slice_count) else { return None };
+        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, target.layers, target.slice, target.slice_count) else { return None };
         let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
         let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
-        Some((fill, slices.unwrap_or((0, layers)), value))
+        Some((fill, slices.unwrap_or((0, target.layers)), value))
     }
 
     /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
@@ -404,6 +404,190 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+}
+
+impl DepthClearJob {
+    pub(in crate::gpu::native_frame) fn load(&self) -> super::super::targets::DepthLoad {
+        super::super::targets::DepthLoad { depth: Some(self.value.depth.to_bits()), stencil: self.value.stencil }
+    }
+}
+
+/// A single DCC fill that can initialize a colour attachment at rendering begin.
+#[derive(Clone, Copy)]
+pub struct ColorClearJob {
+    image: vk::Image,
+    target: TargetSpec,
+    range: (u64, u64),
+    fill: metaclear::MetaFill,
+    layers: (u32, u32),
+    bits: [u32; 4],
+}
+
+impl ColorClearJob {
+    pub(super) fn overlaps(&self, lo: u64, hi: u64) -> bool {
+        self.range.0 < hi && lo < self.range.1
+    }
+
+    pub(in crate::gpu::native_frame) fn bits(&self) -> [u32; 4] {
+        self.bits
+    }
+}
+
+const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
+        let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
+        let target = color_target_spec(regs, slot)?;
+        let surface = self.target(io, target, Made::Color, None, None)?;
+        let layers = (target.slice, target.slice_count.max(1));
+        self.note_compression(surface.base, target.compressed);
+        let mut deferred = None;
+        if target.compressed {
+            let meta = dcc_bind(regs, slot, &target);
+            if let Some(watch) = &mut self.refill.watch {
+                let (lo, hi) = meta.void_range();
+                watch.push(RefillUse::ColorMeta { lo, hi });
+            }
+            match self.color_clear_job(regs, slot, target, surface.image, meta) {
+                Ok(Some(clear)) => {
+                    // The fill is a recorded guest buffer producer. On live queues the
+                    // recorder attaches its submission dependency before the native clear.
+                    let bytes = GuestRange { base: clear.range.0, len: clear.range.1 - clear.range.0 };
+                    let source = io.arena.locate(bytes)?;
+                    io.rec.buffer_use(source, Use::Read);
+                    if let Some(why) = io.rec.failed() {
+                        return Err(why);
+                    }
+                    let full = (0, 0, target.width, target.height);
+                    if begin.is_some_and(|(area, count)| area == full && clear.layers == (target.slice, count))
+                        && !self.refill_view_owed(target.base, (0, 0), clear.layers)
+                    {
+                        deferred = Some(clear);
+                    } else {
+                        let e = &self.surfaces[&target.base];
+                        let range = vk::ImageSubresourceRange { aspect_mask: e.aspect, base_mip_level: 0, level_count: e.levels,
+                            base_array_layer: clear.layers.0, layer_count: clear.layers.1 };
+                        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+                        let cmd = io.rec.cmd();
+                        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+                            return Err(why);
+                        }
+                        // Vulkan Clear Commands: “the same value is written to all samples”.
+                        let value = vk::ClearColorValue { uint32: clear.bits };
+                        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                        self.take_color_clear(&clear);
+                        self.complete_color_clear(clear, None);
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    let (lo, hi) = meta.void_range();
+                    self.meta.take(lo, hi);
+                    let e = self.surfaces.get_mut(&target.base).expect("bound colour target");
+                    e.created_holes = true;
+                    if !e.pending.iter().any(|n| n == why) {
+                        e.pending.push(why.to_string());
+                    }
+                    self.ledger.discard_cover(target.base);
+                }
+            }
+        }
+        self.refill_for_target(io, surface.base, layers)?;
+        if D::ENABLED {
+            self.note_bind(stand_before, || true, || super::super::issue::allwhy::ImageWork::Target(Some(slot)));
+        }
+        Ok((surface, deferred))
+    }
+
+    pub(super) fn color_clear_job(&self, regs: &Regs, slot: u32, target: TargetSpec, image: vk::Image, meta: MetaBind) -> Result<Option<ColorClearJob>, &'static str> {
+        let (lo, hi) = meta.void_range();
+        if self.meta.find(lo, hi) == metaclear::Found::None {
+            return Ok(None);
+        }
+        let size = meta.size?;
+        if lo.checked_add(size) != Some(hi) || self.surfaces[&target.base].layers != target.layers {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        }
+        let (found, slices) = super::planes::find_fill(&self.meta, lo, size, target.layers, target.slice, target.slice_count);
+        let fill = match found {
+            metaclear::Found::Whole(fill) => fill,
+            metaclear::Found::Partial(_) => return Err(metaclear::name::FILL_PARTIAL),
+            metaclear::Found::None => return Ok(None),
+        };
+        let MetaKind::Dcc { comp_swap, words, shared } = meta.kind else {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        };
+        if shared {
+            return Err(metaclear::name::DCC_SHARED_UNRESOLVED);
+        }
+        // The format table and AMD's DCC byte table are applied by dcc_clear.
+        let code = metaclear::dcc_code(fill.word)?;
+        let word0 = 0x28C8C + 0x3C * slot;
+        let words = metaclear::register_clear_words(target.format).and_then(|count| {
+            (regs.proven_addr(word0) && (count == 1 || regs.proven_addr(word0 + 4))).then_some(words)
+        });
+        let value = metaclear::dcc_clear(code, target.format, comp_swap, words)?;
+        let layers = slices.unwrap_or((0, target.layers));
+        let range = if slices.is_none() {
+            (lo, hi)
+        } else {
+            slice_run(lo, size, target.layers, layers.0, layers.1).ok_or(metaclear::name::EXTENT_UNPROVEN)?
+        };
+        Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 } }))
+    }
+
+    pub(super) fn survey_color_load(&self, regs: &Regs, slot: u32, layers: u32, area: CoverRect) -> Option<Vec<Hole>> {
+        let t = color_target_spec(regs, slot).ok()?;
+        let e = self.surfaces.get(&t.base)?;
+        if (e.format, e.width, e.height, e.samples) != (t.format, t.width, t.height, t.samples) {
+            return None;
+        }
+        let surface = e.last?;
+        if t.compressed && !self.meta.is_empty() {
+            match self.color_clear_job(regs, slot, t, e.image, dcc_bind(regs, slot, &t)) {
+                Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
+                    return Some(Vec::new());
+                }
+                Ok(_) => {}
+                Err(why) => return Some(vec![Hole::new(why, t.base)]),
+            }
+        }
+        Some(super::attachment::holes(self, &surface, (t.slice, layers), area))
+    }
+
+    pub(super) fn validate_color_clears(&self, clears: &[ColorClearJob]) -> Result<(), &'static str> {
+        for (i, clear) in clears.iter().enumerate() {
+            if !self.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image)
+                || self.meta.find(clear.range.0, clear.range.1) != metaclear::Found::Whole(clear.fill)
+                || self.refill_view_owed(clear.target.base, (0, 0), clear.layers)
+                || clears[..i].iter().any(|other| clear.range.0 < other.range.1 && other.range.0 < clear.range.1)
+            {
+                return Err(COLOR_CLEAR_CHANGED);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_color_clear(&mut self, clear: &ColorClearJob) {
+        self.meta.take(clear.range.0, clear.range.1);
+    }
+
+    pub(super) fn complete_color_clear(&mut self, clear: ColorClearJob, end: Option<&Arc<super::super::draw::color_pass::End>>) {
+        let base = clear.target.base;
+        let Some(e) = self.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };
+        let all = clear.layers == (0, e.layers);
+        if all {
+            e.pending = super::planes::pending_after_meta_clear(&e.pending, &[name::TARGET_DCC, name::TEXTURE_DCC], true);
+        }
+        self.alias_write_extent(base, Some((0, 0, clear.layers)));
+        self.after_meta_clear(base, Some(if all { (0, 0) } else { clear.layers }));
+        self.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
+        self.refill_cleared(base, 0, 0, clear.layers);
+    }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs)?;
         let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose()?;
@@ -787,7 +971,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                 if let Some((fill, slices, value)) = m.depth_clear(&self.meta, &t, e.layers).filter(|(_, slices, value)| {
                     *slices == (t.slice, 1)
-                        && e.check_htile_clear(m, *slices, *value).is_ok()
+                        && e.check_htile_clear(m, &t, *slices, *value).is_ok()
                         && !self.refill_view_owed(t.base, (0, 0), *slices)
                 }) {
                     return Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });

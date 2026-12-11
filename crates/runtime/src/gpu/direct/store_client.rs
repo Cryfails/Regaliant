@@ -1193,11 +1193,19 @@ mod tests {
         #[test]
         fn an_unset_store_gives_no_pair_writes_and_makes_no_lookup() {
             assert!(!super::super::super::store::startup::enabled());
-            let before = super::super::super::counts::store_lookups();
+            use super::super::super::counts;
+            let global_before = counts::store_lookups();
+            let before = counts::test_thread_store_lookups();
+            // This worker must advance the real counter between the snapshots.
+            // An equality on the process-wide count fails even with no other test running.
+            std::thread::spawn(counts::note_store_lookup).join().unwrap();
+            assert!(counts::store_lookups() > global_before);
             for handle in [0, 1, u16::MAX] {
                 assert!(plan::pair_writes(handle).is_none());
             }
-            assert_eq!(super::super::super::counts::store_lookups(), before, "no lookup counted");
+            assert_eq!(counts::test_thread_store_lookups(), before);
+            counts::note_store_lookup();
+            assert_eq!(counts::test_thread_store_lookups() - before, 1);
         }
 
         #[test]

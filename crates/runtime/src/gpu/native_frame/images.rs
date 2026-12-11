@@ -47,7 +47,7 @@ pub use evict::evict_counts;
 mod guestsync;
 mod diagnostics;
 mod ledger;
-pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, NoDiag};
+pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag};
 pub(super) use ledger::Observed as ImageDiagnosticsOn;
 mod memplace;
 mod msaaimg;
@@ -425,13 +425,6 @@ pub mod name {
     pub const DISPATCH_TUNNEL_NOOP: &str = "dispatch_tunnel_noop";
     /// The launch rows, in the order `launch_counts` keeps them.
     pub const LAUNCH_ROWS: [&str; 5] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP];
-}
-
-/// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
-/// and then its queries count nothing.
-pub fn census_counts_on() {
-    guestsync::ask_for_counts();
-    super::targetstate::ask_for_counts();
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -1143,7 +1136,12 @@ impl NativeImages {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn with_diagnostics() -> Self {
-        Self { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: Ledger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
+        Self { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: Ledger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: guestsync::Counts::new(D::CENSUS), saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
+    }
+
+    #[inline(always)]
+    fn census_on(&self) -> bool {
+        D::CENSUS && self.counts.on()
     }
 
     #[inline(always)]
@@ -1443,7 +1441,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
-        if !OBSERVE && self.counts.on() {
+        if !OBSERVE && self.census_on() {
             // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
             self.rl_uses[1].set(self.rl_uses[1].get() + 1);
             if tsharp[2] >> 31 == 0 {
@@ -1472,7 +1470,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 reasons.push(name::TEXTURE_DEGAMMA_NO_PAIR);
             }
         }
-        if !OBSERVE && self.counts.on() && linear_bc_custom_pitch(t) {
+        if !OBSERVE && self.census_on() && linear_bc_custom_pitch(t) {
             self.bc_pitch_texels.borrow_mut().insert(t.base);
         }
         if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
@@ -1488,13 +1486,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.touched != self.frame_no {
             return reasons;
         }
-        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            reasons.extend(e.check_texture_plane(DsPlane::Depth, &s, write).err());
-            return reasons;
-        }
         let plane_of_held = reads_depth_plane(&f, &s);
         if plane_of_held {
-            if write || matches!(s.dim, Dim::Cube | Dim::CubeArray) { reasons.push(name::SURFACE_ALIAS); }
+            let proof = if write {
+                e.check_texture_plane(DsPlane::Depth, &s, true)
+            } else if matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+                Err(name::SURFACE_ALIAS)
+            } else {
+                self.check_sampled_depth(e, &s)
+            };
+            reasons.extend(proof.err());
             return reasons;
         }
         if family_of(e) != family_of_spec(&s) {
@@ -1515,6 +1516,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let layers = (s.base_layer, s.view_layers);
         if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
             reasons.push(refusal);
+            if !OBSERVE { return reasons; }
+        }
+        if reads {
+            let hi = if write { t.base_level } else { t.last_level };
+            if let Some((why, _, _)) = self.unproven_view(t.base, t.base, t.base_level, hi, layers) {
+                reasons.push(why);
+            }
         }
         reasons
     }
@@ -1559,7 +1567,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
         let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)?;
-        self.note_texture_compression(tsharp)?;
+        // A distinct colour shape's compression state belongs to the image
+        // selected by reshape, not the depth image that may be parked there.
+        if checked.is_some() || tsharp[6] & DCC_ENABLE == 0
+            || !self.surfaces.get(&Tsharp::decode(tsharp).base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH))
+        {
+            self.note_texture_compression(tsharp)?;
+        }
         self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())?;
         let s = self.texture_surface(io, tsharp, write, uses, checked)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
@@ -1585,6 +1599,17 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let (lo, hi) = if write { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
             self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
         }
+        // Replay inspects the shader's actual reach and preserves its reason roots.
+        // Live resolved views must also fail closed before a shader can read them.
+        if self.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
+            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
+        {
+            let v = Tsharp::decode(tsharp);
+            let hi = if write { v.base_level } else { v.last_level };
+            if let Some((why, _, _)) = self.unproven_view(image, s.base, v.base_level, hi, texture_layers(tsharp)) {
+                return Err(why);
+            }
+        }
         if !write && self.ledger.read_needs_name_of(image, s.base) {
             let (w, h) = self.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
             let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
@@ -1603,18 +1628,64 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
-        let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
-        let t = color_target_spec(regs, slot)?;
-        let meta = if t.compressed && !self.meta.is_empty() { Some(dcc_bind(regs, slot, &t)) } else { None };
-        let (slice, count) = (t.slice, t.slice_count.max(1));
-        let s = self.target(io, t, Made::Color, meta, None)?;
-        self.note_compression(s.base, t.compressed);
-        // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
-        self.refill_for_target(io, s.base, (slice, count))?;
-        if D::ENABLED {
-            self.note_bind(stand_before, || true, || issue::allwhy::ImageWork::Target(Some(slot)));
+        self.bind_color(io, regs, slot, None).map(|(surface, _)| surface)
+    }
+
+    fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>)
+        -> Result<(Surface, Option<ColorClearJob>), &'static str>
+    {
+        self.bind_color(io, regs, slot, begin)
+    }
+
+    fn claim_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) -> Result<super::targets::DepthLoad, &'static str> {
+        self.validate_color_clears(colors)?;
+        if let Some(clear) = depth {
+            let (lo, hi) = clear.meta.void_range();
+            if colors.iter().any(|color| color.overlaps(lo, hi)) {
+                return Err("color_attachment_clear_changed_before_recording");
+            }
         }
-        Ok(s)
+        let depth = depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))?;
+        for clear in colors {
+            self.take_color_clear(clear);
+        }
+        Ok(depth)
+    }
+
+    fn finish_color_clears(&mut self, clears: &[ColorClearJob], end: Option<&Arc<super::draw::color_pass::End>>) {
+        for &clear in clears {
+            self.complete_color_clear(clear, end);
+        }
+    }
+
+    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), area: CoverRect) {
+        let base = self.canon(base);
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let extent = (e.width, e.height);
+        let Some(area) = cover::clip(area, extent) else { return };
+        self.alias_write_extent(base, Some((0, 0, layers)));
+        self.ledger.refuse_color_area(base, layers, area, extent);
+        if D::ENABLED {
+            let image = self.surfaces[&base].image;
+            self.ledger.diagnostics.record(|out| out.refuse_color(base, layers, area, extent, self.ledger.cmd, image));
+        }
+    }
+
+    fn record_color_resolve(&mut self, surface: Surface, layer: u32, at: compute::At) {
+        if self.surfaces.get(&surface.base).is_some_and(|e| e.image == surface.image) {
+            self.mark_written_cover(surface.base, 0, 0, (layer, 1), Must::Whole);
+            self.ledger.color_producer(surface.base, (0, 0), (layer, 1), ColorStore::Resolve(at));
+        }
+    }
+
+    fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: compute::At) {
+        for write in writes.iter().flatten() {
+            let base = write.surface.base;
+            if self.surfaces.get(&base).is_some_and(|e| e.image == write.surface.image) {
+                self.mark_written_cover(base, 0, 0, write.layers, Must::Nothing);
+                self.ledger.color_store(base, write.layers, end, at);
+            }
+        }
     }
 
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
@@ -1634,8 +1705,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                 let layout = DepthLayout::for_target(&t, Some(&meta), stencil)?;
                 let held = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
                 held.check_rebind(layout)?;
-                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some_and(|(_, (base, count), _)| {
+                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some_and(|(_, (base, count), value)| {
                     base <= range.layer && range.layer + range.layers <= base + count
+                        && (e.layers < t.layers || e.check_htile_clear(meta, &t, (base, count), value).is_ok())
                 }) {
                     ClearEvidence::PendingFull
                 } else {
@@ -1751,14 +1823,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if clear.meta.depth_clear(&self.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
             return Err("msaa_depth_clear_changed_before_recording");
         }
-        e.check_htile_clear(clear.meta, clear.slices, clear.value)?;
+        e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)?;
         let (lo, hi) = clear.meta.void_range();
         self.meta.take(lo, hi);
-        Ok(super::targets::DepthLoad { depth: Some(clear.value.depth.to_bits()), stencil: clear.value.stencil })
+        Ok(clear.load())
     }
 
     fn finish_depth_clear(&mut self, clear: DepthClearJob) {
-        let all = clear.slices == (0, clear.target.layers);
+        let Some(e) = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else { return };
+        let all = clear.slices == (0, e.layers);
         let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
         self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
     }
@@ -1797,6 +1870,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.fills.clear();
         self.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
+        self.invalidate_unknown_color_writes();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -1840,6 +1914,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                 Ok(value) => {
                     io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                     let cmd = io.rec.cmd();
+                    if cmd == vk::CommandBuffer::null() || io.rec.failed().is_some() {
+                        continue;
+                    }
                     unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
@@ -1849,6 +1926,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                     e.incomplete = false;
                     let (levels, layers) = (e.levels, e.layers);
                     self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
+                    if e.aspect == vk::ImageAspectFlags::COLOR {
+                        self.ledger.color_producer(base, (0, levels.saturating_sub(1)), (0, layers),
+                            ColorStore::Transfer { recording: io.rec.recording() });
+                    }
                     // The clear is the image's own newest write of every cell: the arena's fill is not owed it.
                     self.refill_dropped(base);
                     cleared += 1;
@@ -1875,12 +1956,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        let rl = self.counts.on().then(|| format!("t_resource_level_0 commands (desc-0158; sequence numbers as `set_command`): {}", self.rl_cmds.borrow().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")));
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.counts.on().then(|| self.sync_line())).chain(self.counts.on().then(|| self.refill.line())).chain(rl).collect()
+        let rl = self.census_on().then(|| format!("t_resource_level_0 commands (desc-0158; sequence numbers as `set_command`): {}", self.rl_cmds.borrow().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")));
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.census_on().then(|| self.sync_line())).chain(self.census_on().then(|| self.refill.line())).chain(rl).collect()
     }
 
     fn census_names(&self) -> Vec<(&'static str, u64)> {
-        if !self.counts.on() {
+        if !self.census_on() {
             return Vec::new();
         }
         let mut rows = vec![
@@ -1906,8 +1987,6 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::LAUNCH_ROWS[3], self.launch_counts[3]),
             (name::LAUNCH_ROWS[4], self.launch_counts[4]),
         ];
-        // The target state rules' rows (`targetstate`): the draws recorded since the last frame's census.
-        rows.extend(super::targetstate::take_counts());
         // The first three rows are printed even when their count is zero.
         rows.extend(targets::ps_rows::NAMES.iter().zip(&self.ps_order_rows).enumerate()
             .filter(|&(i, (_, &n))| i <= targets::ps_rows::NO_STAGE || n != 0)
@@ -1916,17 +1995,19 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn note_arena_runs(&mut self, n: u32) {
-        if self.counts.on() {
+        if self.census_on() {
             self.arena_runs += u64::from(n);
         }
     }
 
     fn note_scaled_store_module(&mut self, handle: u64) {
-        self.counts.note_scaled_module(handle);
+        if self.census_on() {
+            self.counts.note_scaled_module(handle);
+        }
     }
 
     fn note_compute_launch(&mut self, row: &'static str) {
-        if self.counts.on() {
+        if self.census_on() {
             if let Some(i) = name::LAUNCH_ROWS.iter().position(|r| *r == row) {
                 self.launch_counts[i] += 1;
             }
@@ -1934,7 +2015,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn note_ps_order(&mut self, row: usize) {
-        if self.counts.on() {
+        if self.census_on() {
             if let Some(n) = self.ps_order_rows.get_mut(row) {
                 *n += 1;
             }
@@ -1942,7 +2023,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn note_float_module(&mut self, handle: u64) {
-        if self.counts.on() {
+        if self.census_on() {
             self.float_left.insert(handle);
         }
     }
@@ -2048,7 +2129,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             levels: e.levels,
             layers: e.layers,
             volume_depth: if e.volume { e.depth } else { 0 },
-            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.holes(), e.incomplete).map(|(n, _, refused)| (n, refused)),
+            unproven: self.unproven_view(base, base, level, level, (layer, 1)).map(|(n, _, refused)| (n, refused)),
             writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
             refused_writer: self.ledger.refused.contains(&key),
             first_refused: self.ledger.first_refused.get(&key).copied(),
@@ -2087,25 +2168,33 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
-        let plane_holes = e.holes_for_plane(which, layers);
-        if self.ledger.log_on {
-            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
-            self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
-        }
-        self.ledger.unproven_of(image, base, lo, hi, layers, plane_holes, e.incomplete)
+        let r = self.unproven_view(image, base, lo, hi, layers);
+        self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
+        r.map(|(name, level, _)| (name, level))
     }
 
-    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
-        attachment::holes(self, surface, layer, rect)
+    fn survey_color_target(&self, regs: &Regs, slot: u32, layers: u32, area: CoverRect) -> Option<Vec<Hole>> {
+        self.survey_color_load(regs, slot, layers, area)
+    }
+
+    fn color_pass_holes(&self, requests: &[Option<super::draw::color_pass::Read>], area: CoverRect) -> Vec<Vec<Hole>> {
+        requests.iter().map(|request| request.map_or_else(Vec::new, |r| {
+            if self.surfaces.get(&self.canon(r.surface.base)).is_some_and(|e| e.samples == r.samples) {
+                self.color_load_holes(&r.surface, r.layers, area)
+            } else {
+                vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, r.surface.base)]
+            }
+        })).collect()
+    }
+
+    fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect) -> Vec<Hole> {
+        attachment::holes(self, surface, layers, rect)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
-        let plane_holes = e.holes_for_plane(which, layers);
-        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
+        let r = self.unproven_view(image, base, lo, hi, layers);
         self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         r
     }
@@ -2186,14 +2275,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
         let Some(observed) = self.ledger.diagnostics.state() else { return };
         if let Some(cell) = observed.cells.get(&(base, 0, layer)) {
-            if cell.clean.as_ref().is_none_or(|c| !c.covers(rect, extent)) {
-                evidence.dependency(hole::READ_BEFORE_WRITE, cell.writers.iter().copied());
+            let mut writers = cell.writers.iter().filter(|cmd| {
+                cell.clean_by_writer.get(cmd).and_then(Option::as_ref).is_none_or(|c| !c.covers(rect, extent))
+            }).copied().peekable();
+            if writers.peek().is_some() {
+                evidence.dependency(hole::READ_BEFORE_WRITE, writers);
                 evidence.detail(hole::READ_BEFORE_WRITE, format!("attachment_layer:{layer}"));
             }
         }
         if let Some(cell) = observed.carry.get(&(base, surface.image.as_raw(), 0, layer)) {
-            if cell.clean.as_ref().is_none_or(|c| !c.covers(rect, extent)) {
-                evidence.carried(name::CARRY_INCOMPLETE, cell.writers.iter().copied());
+            let mut writers = cell.writers.iter().filter(|writer| {
+                cell.clean_by_writer.get(writer).and_then(Option::as_ref).is_none_or(|c| !c.covers(rect, extent))
+            }).copied().peekable();
+            if writers.peek().is_some() {
+                evidence.carried(name::CARRY_INCOMPLETE, writers);
             }
         }
     }
@@ -2254,6 +2349,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn written(&self, base: u64) -> Option<Surface> {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
+    }
+
+    fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
+        let Some(surface) = self.written(base) else { return Ok(None) };
+        if surface.aspect == vk::ImageAspectFlags::COLOR {
+            let area = (0, 0, surface.extent.width, surface.extent.height);
+            if let Some(hole) = self.color_load_holes(&surface, (0, 1), area).first() {
+                let reason = match hole.name.as_str() {
+                    hole::READ_BEFORE_WRITE => hole::READ_BEFORE_WRITE,
+                    _ => super::draw::refusal::COLOR_LOAD_UNPROVEN,
+                };
+                return Err(reason);
+            }
+        }
+        Ok(Some(surface))
     }
 
     fn held(&self, base: u64) -> Option<Surface> {
@@ -2341,74 +2451,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         self.stand_begin_frame();
-        for (base, e) in self.surfaces.iter_mut() {
-            // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
-            e.stencil_fill = None;
-            e.stencil_absorbed = false;
-            if self.ledger.is_recorded(*base) {
-                e.native_made = true;
-            }
-            // What native holds of a surface is complete only where every command that may have written it ran.
-            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
-                e.incomplete = true;
-            }
-            // A surface made from the save's GPU texels that no command recorded a write to: the device holds those texels, unless
-            // a command of the frame that did not run (or one that was fetched for writing and not recorded) may have written it.
-            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l))) || any_level(&self.ledger.attempted, *base)) {
-                e.incomplete = true;
-            }
-            // Memory something other than a recorded image write changed since the session started (a shader, copy or DMA write to a
-            // buffer over it, a CPU write, a block whose bytes changed, another surface's write over the same memory): the save's
-            // texels are not what it holds.
-            if e.saved_gpu && !e.native_made && !e.incomplete {
-                let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.session_written_ranges.overlaps(start, start.saturating_add(len));
-                if e.range.is_none() && f.memory.len() > 0 || e.backing_ranges().any(meets) {
-                    e.incomplete = true;
-                }
-            }
-            e.stale |= e.range.is_none() || e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
-        }
-        // The rows of an image parked this frame are of this frame too.
-        for (base, list) in self.parked.iter_mut() {
-            for p in list.iter_mut() {
-                if !p.rows.recorded.is_empty() {
-                    p.e.native_made = true;
-                    if carried_incomplete(&f.prev, *base, p.e.range, p.e.stencil, !p.rows.refused.is_empty() || p.e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
-                        p.e.incomplete = true;
-                    }
-                }
-                p.rows = Rows::default();
-                // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
-                p.shadowed = false;
-                p.e.stale |= p.e.range.is_none() || p.e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
-            }
-        }
-        // The surfaces this frame's commands wrote or tried to write: the save's texels are no longer theirs.
-        let l = &self.ledger;
-        let mut now: BTreeSet<u64> = l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)).collect();
-        for (b, list) in &self.parked {
-            if list.iter().any(|p| !p.rows.attempted.is_empty() || !p.rows.recorded.is_empty() || !p.rows.refused.is_empty()) {
-                now.insert(*b);
-            }
-        }
-        for b in &now {
-            let shapes = self.surfaces.get(b).into_iter().chain(self.parked.get(b).into_iter().flatten().map(|p| &p.e));
-            for (start, len) in shapes.flat_map(Entry::backing_ranges) {
-                self.session_written_ranges.add(start, start.saturating_add(len));
-            }
-        }
-        self.session_written.extend(now);
-        // `written()` and the final copy mean the frame's own writes: the record starts empty.
-        let mut next = Ledger {
-            log_on: self.ledger.log_on,
-            cmd: Unrun::NO_CMD,
-            ..Ledger::default()
-        };
-        if D::ENABLED {
-            next.diagnostics = std::mem::take(&mut self.ledger.diagnostics);
-            next.diagnostics.record(|out| out.next_frame(&self.surfaces));
-        }
-        self.ledger = next;
+        self.begin_write_frame(f);
         self.fills.clear();
         self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();
@@ -2416,20 +2459,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.target_lines.clear();
         self.syncs = [0; 3];
         self.readers.get_mut().clear();
-        self.counts.new_frame();
-        self.saved_layout_from_consumer = 0;
-        self.rl_uses = Default::default();
-        self.dcc_view_clears = 0;
-        self.dcc_reversed_clears = 0;
-        self.dcc_partial.clear();
-        self.rl_cmds.get_mut().clear();
-        self.float_left.clear();
-        self.pipes_wide.clear();
-        self.arena_runs = 0;
-        self.bc_pitch_texels.get_mut().clear();
-        self.stand.predraw = 0;
-        self.launch_counts = [0; 5];
-        self.ps_order_rows = [0; targets::ps_rows::COUNT];
+        if D::CENSUS {
+            self.counts.new_frame();
+            self.saved_layout_from_consumer = 0;
+            self.rl_uses = Default::default();
+            self.dcc_view_clears = 0;
+            self.dcc_reversed_clears = 0;
+            self.dcc_partial.clear();
+            self.rl_cmds.get_mut().clear();
+            self.float_left.clear();
+            self.pipes_wide.clear();
+            self.arena_runs = 0;
+            self.bc_pitch_texels.get_mut().clear();
+            self.stand.predraw = 0;
+            self.launch_counts = [0; 5];
+            self.ps_order_rows = [0; targets::ps_rows::COUNT];
+        }
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {
@@ -2496,6 +2541,9 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::planes::fast_clear::with_depthfix_clear;
 
 #[cfg(test)]
 mod extent_memo_tests {

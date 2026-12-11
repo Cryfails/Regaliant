@@ -1,4 +1,4 @@
-//! Source audit of the original reader and taint producers, independent of the report visitor.
+//! Test-only inventory of native refusal channels, discovered from the producers.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -135,93 +135,150 @@ fn rust_sources(root: &Path, at: &Path, out: &mut BTreeMap<String, String>) {
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Producer {
     file: String,
+    function: String,
     line: usize,
-    kind: String,
-    name_or_family: String,
+    route: &'static str,
+    expression: String,
 }
 
-fn label<'a>(arg: &[Token<'a>], constants: &BTreeMap<&str, &[Token<'a>]>, depth: usize) -> Option<&'a str> {
-    if depth == 0 {
-        return None;
+impl Producer {
+    fn key(&self) -> String {
+        format!("{}\t{}\t{}\t{}", self.file, self.function, self.route, self.expression)
     }
-    let first = arg.first()?.text;
-    if arg.len() == 1 && first.starts_with('"') {
-        return Some(first);
-    }
-    if arg.len() == 1 {
-        return label(constants.get(first)?, constants, depth - 1);
-    }
-    let tail: Vec<_> = arg[1..].iter().map(|token| token.text).collect();
-    if let ["[", index, "]"] = tail.as_slice() {
-        let mut body = *constants.get(first)?;
-        for _ in 0..depth {
-            let key = body.first()?.text;
-            if key == "[" {
-                let mut i = 1;
-                for _ in 0..index.parse::<usize>().ok()? {
-                    i = until(body, i, &[",", "]"]);
-                    if body.get(i)?.text == "]" { return None; }
-                    i += 1;
-                }
-                return label(&body[i..until(body, i, &[",", "]"])], constants, depth - 1);
-            }
-            if body.len() != 1 { return None; }
-            body = constants.get(key)?;
-        }
-    }
-    None
 }
 
-fn scan(root: &Path) -> Vec<Producer> {
-    let mut sources = BTreeMap::new();
-    rust_sources(root, root, &mut sources);
+// The names of the receiving operations are independent of any AllWhy visitor.
+fn channel(tokens: &[Token<'_>], i: usize) -> Option<&'static str> {
+    let prev = |n| i.checked_sub(n).map(|p| tokens[p].text);
+    let method = prev(1) == Some(".");
+    let namespace = |name| prev(1) == Some("::") && prev(2) == Some(name);
+    match tokens[i].text {
+        "note_skip" | "note_skip_detail" if method => Some("reader"),
+        "taint_note" | "taint_stand_in" | "stand_note" | "push_stand_note" if method => Some("taint"),
+        "hole" if method => Some("hole"),
+        "new" if namespace("Hole") => Some("hole"),
+        "raise" | "device_ranged" if method => Some("write"),
+        "own" | "with" | "unknown" if namespace("Reason") => Some("survey"),
+        "Err" | "failed" | "refused" | "ok_or" | "ok_or_else" => Some("return"),
+        "of" if namespace("Skip") => Some("return"),
+        "new" | "at" | "named" if namespace("Why") => Some("return"),
+        _ => None,
+    }
+}
+
+fn discover(file: &str, source: &str) -> Vec<Producer> {
+    let stream = production(source);
     let mut sites = Vec::new();
-    for (file, source) in sources {
-        let stream = production(&source);
-        let mut constants = BTreeMap::new();
-        for (i, _) in stream.iter().enumerate().filter(|(_, t)| t.text == "const") {
-            if stream.get(i + 2).is_some_and(|t| t.text == ":") {
-                let init = until(&stream, i + 3, &["=", ";", "{"]);
-                if stream.get(init).is_some_and(|t| t.text == "=") {
-                    let end = until(&stream, init + 1, &[";"]);
-                    constants.insert(stream[i + 1].text, &stream[init + 1..end]);
-                }
+    let mut functions = Vec::new();
+    let mut beginnings = BTreeMap::new();
+    for (i, token) in stream.iter().enumerate() {
+        while functions.last().is_some_and(|&(end, _)| i >= end) {
+            functions.pop();
+        }
+        if let Some(name) = beginnings.remove(&i) {
+            functions.push((until(&stream, i + 1, &["}"]), name));
+        }
+        if token.text == "fn" && stream.get(i + 2).is_some_and(|t| matches!(t.text, "<" | "(")) {
+            let body = until(&stream, i + 2, &["{", ";"]);
+            if stream.get(body).is_some_and(|t| t.text == "{") {
+                beginnings.insert(body, stream[i + 1].text);
             }
         }
-        for (i, token) in stream.iter().enumerate() {
-            let Some(receiver) = i.checked_sub(1).map(|i| stream[i].text) else { continue };
-            if !matches!(token.text, "note_skip" | "note_skip_detail" | "taint_note" | "taint_stand_in" | "stand_note" | "push_stand_note")
-                || receiver != "." || !stream.get(i + 1).is_some_and(|t| t.text == "(")
-            {
-                continue;
+        let scope = functions.last().map_or("<module>", |&(_, name)| name);
+        let argument = |start, delim: &[&str]| {
+            stream[start..until(&stream, start, delim)].iter().map(|t| t.text).collect::<String>()
+        };
+        let route_and_expression = if token.text == "const" && stream.get(i + 2).is_some_and(|t| t.text == ":") {
+            let eq = until(&stream, i + 3, &["=", ";", "{"]);
+            if stream.get(eq).is_some_and(|t| t.text == "=") {
+                let signature = argument(i + 3, &["="]);
+                let symbol = stream[i + 1].text;
+                if signature.contains("&str") || (file.starts_with("rdna/") && symbol.starts_with("CODE_")) {
+                    Some(("name", format!("{symbol}={}", argument(eq + 1, &[";"]))))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            let stop = until(&stream, i + 2, &[",", ")"]);
-            let arg = &stream[i + 2..stop];
-            let name_or_family = label(arg, &constants, 8).map_or_else(|| arg.iter().map(|t| t.text).collect(), str::to_owned);
-            sites.push(Producer { file: file.clone(), line: token.line, kind: token.text.to_owned(), name_or_family });
+        } else if stream.get(i + 1).is_some_and(|t| t.text == "(") {
+            let end = until(&stream, i + 2, &[")"]);
+            let pattern = token.text == "Err" && stream.get(end + 1)
+                .is_some_and(|t| matches!(t.text, "if" | "="));
+            let optional_name = token.text == "Some" && stream.get(i + 2)
+                .is_some_and(|t| t.text.starts_with('"') || matches!(t.text, "refusal" | "name" | "hole"));
+            let route = if pattern { None } else if optional_name { Some("optional") } else { channel(&stream, i) };
+            route.map(|route| (route, format!("{}({})", token.text, argument(i + 2, &[")"]))))
+        } else if token.text == "?" {
+            let prefix = stream[i.saturating_sub(10)..i].iter().map(|t| t.text).collect::<String>();
+            Some(("propagation", format!("{prefix}?")))
+        } else if token.text == "Hole" && stream.get(i + 1).is_some_and(|t| t.text == "{")
+            && stream.get(i + 2).is_some_and(|t| t.text == "name")
+        {
+            Some(("hole", format!("Hole{{{}}}", argument(i + 2, &["}"]))))
+        } else {
+            None
+        };
+        if let Some((route, expression)) = route_and_expression {
+            let expression = expression.replace('\t', "\t").replace('\r', "\r").replace('\n', "\n");
+            sites.push(Producer { file: file.into(), function: scope.into(), line: token.line, route, expression });
         }
     }
     sites
 }
 
-#[test]
-fn reader_and_taint_producers_use_the_audited_event_routes() {
+fn scan() -> Vec<Producer> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let sites = scan(&src);
-    let native = "gpu/native_frame/";
-    // The method receiving each family carries the original name or complete formatted label. Dynamic families
-    // include the saved-data labels, taint roots, and the image fallback name set; the call site supplies these.
-    let audit = |site: &Producer| match (site.file.strip_prefix(native).unwrap_or(&site.file), site.kind.as_str()) {
-        ("reader.rs" | "effects.rs" | "effects_dma.rs" | "gamestamp.rs", "note_skip" | "note_skip_detail") => true,
-        ("draw.rs" | "compute.rs" | "issue/seam.rs", "taint_note" | "taint_stand_in") => true,
-        ("images/tsharp.rs" | "images/standin.rs", "stand_note" | "push_stand_note") => true,
-        _ => false,
-    };
-    assert!(sites.len() > 90, "source scan found only {} producers", sites.len());
-    let unrouted: Vec<_> = sites.iter().filter(|p| !audit(p)).collect();
-    assert!(unrouted.is_empty(), "new reader or taint route: {unrouted:#?}");
+    let mut sources = BTreeMap::new();
+    let gpu = src.join("gpu");
+    rust_sources(&gpu, &gpu.join("native_frame"), &mut sources);
+    rust_sources(&gpu, &gpu.join("direct/store"), &mut sources);
+    let rdna = src.join("../../rdna/src");
+    for file in ["kernels.rs", "translate/mod.rs", "translate/mem.rs", "translate/lodfeed.rs"] {
+        sources.insert(format!("rdna/{file}"), std::fs::read_to_string(rdna.join(file)).unwrap());
+    }
+    sources.into_iter().flat_map(|(file, source)| discover(&file, &source)).collect()
+}
 
-    // These accepted labels are legacy reader counts and must not become strict failures in AllWhy.
+fn inventory(sites: &[Producer], expected: &str) -> Vec<String> {
+    let mut actual: BTreeMap<String, Vec<&Producer>> = BTreeMap::new();
+    for site in sites {
+        actual.entry(site.key()).or_default().push(site);
+    }
+    let mut errors = Vec::new();
+    let mut keys = BTreeSet::new();
+    for row in expected.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+        let Some((expected_count, key)) = row.split_once('\t') else {
+            errors.push(format!("invalid inventory row {row}"));
+            continue;
+        };
+        if !keys.insert(key) {
+            errors.push(format!("multiply classified {key}"));
+        }
+        match actual.remove(key) {
+            None => errors.push(format!("stale classification {key}")),
+            Some(sites) if expected_count.parse() != Ok(sites.len()) => {
+                errors.push(format!("changed sites {key}: {sites:?}"));
+            }
+            _ => {}
+        }
+    }
+    for sites in actual.into_values() {
+        for site in sites {
+            errors.push(format!("unclassified {}:{} {} {}", site.file, site.line, site.function, site.expression));
+        }
+    }
+    errors
+}
+
+#[test]
+fn native_refusal_producer_changes_require_review() {
+    let errors = inventory(&scan(), include_str!("producers.tsv"));
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn reader_counts_and_named_details_are_distinct() {
     use crate::gpu::native_frame::{effects, name as cp, NO_DETAIL};
     let counted = [cp::BRANCH_MODE_CHAIN, cp::DMA_DATA_INDIRECT_FROM_BASE5, cp::WAIT_OP_COND_AS_WAIT,
         cp::WAIT_OP_WRITE_REG_AS_WRITE_WAIT, effects::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2];
@@ -271,31 +328,34 @@ fn each_fixed_ring_code_reaches_the_original_command_or_the_frame_event() {
 }
 
 #[test]
-fn finds_a_new_directory_and_ignores_test_and_comment_decoys() {
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let root = std::env::temp_dir().join(format!("allwhy-audit-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let dir = root.join("new_area/deeper");
-    std::fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("rules.rs");
-    std::fs::write(&source, r###"
-        const NAMES: [&str; 1] = ["one_reason"];
-        const TABLE: [&str; 1] = NAMES;
+fn audit_finds_new_and_stale_sites_while_ignoring_comments_and_tests() {
+    let file = "native_frame/reader.rs";
+    let baseline = discover(file, r#"
+        const TABLE: &[&str] = &["one_reason"];
+        fn real() { reader.note_skip(TABLE[0]); }
+    "#);
+    let expected = baseline.iter().map(|site| format!("1\t{}\n", site.key())).collect::<String>();
+    let amended = discover(file, r###"
+        const NAMES: &[&str] = &["one_reason", "second_reason"];
+        const TABLE: &[&str] = NAMES;
         fn real() {
             reader.note_skip(TABLE[0]);
-            cx.unrun.taint_note(&format!("stand_in:{form}"), 0, &[]);
             // reader.note_skip("decoy");
             let _ = r##"reader.note_skip("decoy");"##;
         }
+        fn second() {
+            cx.unrun.taint_note(&format!("stand_in:{form}"), 0, &[]);
+            return Err("unseen");
+        }
         #[cfg(test)] mod tests { fn decoy() { reader.note_skip("decoy"); } }
-    "###).unwrap();
-    let sites = scan(&root);
-    std::fs::remove_file(source).unwrap();
-    std::fs::remove_dir(dir).unwrap();
-    std::fs::remove_dir(root.join("new_area")).unwrap();
-    std::fs::remove_dir(root).unwrap();
-    assert_eq!(sites.len(), 2, "{sites:?}");
-    assert_eq!(sites[0].file, "new_area/deeper/rules.rs");
-    assert_eq!(sites[0].name_or_family, "\"one_reason\"");
-    assert_eq!(sites[1].name_or_family, "&format!(\"stand_in:{form}\")");
+    "###);
+    let errors = inventory(&amended, &expected);
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("stale classification")));
+    assert!(errors.iter().any(|e| e.contains("unseen")));
+    assert!(errors.iter().any(|e| e.contains("stand_in:{form}")));
+    assert!(errors.iter().any(|e| e.contains("TABLE=NAMES")));
+    assert!(errors.iter().all(|e| !e.contains("decoy")));
+    let duplicate = inventory(&baseline, &expected.repeat(2));
+    assert!(duplicate.iter().any(|e| e.contains("multiply classified")));
 }

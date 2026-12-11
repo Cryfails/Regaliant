@@ -474,7 +474,7 @@ pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {
     if !program.vs.key_spec()?.bindless {
         return Ok(());
     }
-    let translate = |p: &super::StageRecord| crate::gpu::shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
+    let translate = |p: &super::StageRecord| crate::gpu::shaders::translate_native_code_unkept(&p.code, p.code_hash, p.key_spec()?);
     let vs = translate(&program.vs)?;
     let ps = program.ps.as_ref().map(translate).transpose()?;
     (program.flags, program.sgpr_pc, program.bindings) = super::layout::layout(&vs, ps.as_ref(), program.push);

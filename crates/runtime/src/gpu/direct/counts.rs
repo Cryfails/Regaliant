@@ -9,8 +9,18 @@ use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
 
 static STORE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STORE_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn test_thread_store_lookups() -> u64 { TEST_STORE_LOOKUPS.get() }
+
 pub(super) fn note_store_lookup() {
     STORE_LOOKUPS.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    TEST_STORE_LOOKUPS.set(TEST_STORE_LOOKUPS.get() + 1);
 }
 
 pub(super) fn store_lookups() -> u64 { STORE_LOOKUPS.load(Relaxed) }

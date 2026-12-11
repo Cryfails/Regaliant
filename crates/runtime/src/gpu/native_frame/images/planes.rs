@@ -149,7 +149,8 @@ pub(super) fn fill_pick(meta: &mut metaclear::Pending, lo: u64, size: u64, layer
 }
 
 pub(super) fn find_fill(meta: &metaclear::Pending, lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> (metaclear::Found, Option<(u32, u32)>) {
-    let found = meta.find(lo, lo + size);
+    let Some(end) = lo.checked_add(size) else { return (metaclear::Found::None, None) };
+    let found = meta.find(lo, end);
     let mut slices = None;
     let found = match found {
         metaclear::Found::Partial(_) => match slice_run(lo, size, layers, slice, count) {
@@ -755,17 +756,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         };
         let lo = m.base;
-        if matches!(m.kind, MetaKind::Htile { .. }) {
-            let proved = self.surfaces.get(&t.base).and_then(|e| e.depth_layout)
-                .is_some_and(|d| d.htile_range() == Some(GuestRange { base: lo, len: size }));
-            if !proved {
-                self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
-                return;
-            }
-        }
         // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
-        // metadata of those slices cleared (`fill_pick`): the choice between the run of the bound slices and the whole image.
-        let (found, slices) = fill_pick(&mut self.meta, lo, size, t.layers, t.slice, t.slice_count);
+        // metadata of those slices cleared: choose between the bound run and the described prefix. HTILE can belong to a
+        // larger held image, so search for a fill first and leave it pending until the overlapping layers are proved.
+        let htile = matches!(m.kind, MetaKind::Htile { .. });
+        let (found, slices) = if htile {
+            find_fill(&self.meta, lo, size, t.layers, t.slice, t.slice_count)
+        } else {
+            fill_pick(&mut self.meta, lo, size, t.layers, t.slice, t.slice_count)
+        };
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
@@ -777,15 +776,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
         let Some(e) = self.surfaces.get_mut(&t.base) else { return };
-        // Addrlib reports metadata bytes for the described slices only. A smaller bind cannot clear a larger held image.
-        let aspect = if matches!(m.kind, MetaKind::Htile { .. }) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        if e.layers != t.layers || !e.aspect.contains(aspect) {
-            self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
-            self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
-            return;
-        }
         match m.kind {
             MetaKind::Dcc { comp_swap, words, shared } => {
+                if e.layers != t.layers || !e.aspect.contains(vk::ImageAspectFlags::COLOR) {
+                    self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
+                    self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
+                    return;
+                }
                 let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
                 let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, Some(words))) };
                 let value = match value {
@@ -817,11 +814,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         return;
                     }
                 };
-                let clear_layers = slices.unwrap_or((0, e.layers));
-                if let Err(why) = e.check_htile_clear(m, clear_layers, c2) {
+                let clear_layers = slices.unwrap_or((0, t.layers));
+                if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
                     self.meta_unresolved(t.base, why);
                     return;
                 }
+                let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
                 // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
                 let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
@@ -836,6 +834,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if !Self::record_depth_clear(io, e, range, value) {
                     return;
                 }
+                let (lo, hi) = m.void_range();
+                self.meta.take(lo, hi);
                 self.after_htile_clear(t.base, c2, slices, &head);
             }
         }
@@ -863,6 +863,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if slices.is_none() {
             e.pending = pending_after_meta_clear(&e.pending, dropped, whole);
         }
+        self.stand.epoch += 1;
+        self.alias_depth_dependencies(base, clear_layers, aspects);
+        self.alias_write_extent(base, Some((0, 0, clear_layers)));
+        self.fills_subtract_written(base, Some((0, 0, clear_layers)));
         self.refill_cleared(base, 0, 0, clear_layers);
         let line = format!("{head} cleared to depth {} stencil {:?}{}", clear.depth, clear.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
         self.after_meta_clear(base, if whole { slices.or(Some((0, 0))) } else { None });
@@ -936,7 +940,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// count)), it wrote every byte of those layers (the other layers keep what they held and their names).
     pub(super) fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
-        let range = e.range;
+        let range = e.range.filter(|_| e.made != Made::Depth);
         match cleared {
             Some((0, 0)) => {
                 e.filled = (0, e.levels.saturating_sub(1));
@@ -1007,7 +1011,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
             metaclear::Found::Partial(f) => {
                 // A fill that covers the range in part only: refused by its own name, pending for a target that binds the image, counted.
-                if self.counts.on() {
+                if self.census_on() {
                     self.dcc_partial.insert(lo);
                 }
                 self.fill_line(format!("meta fill #{} dcc {:#x}..{:#x} in part of {lo:#x}+{size:#x}: texture {:#x} {:?} not cleared ({})", f.index, f.lo, f.hi, t.base, s.format, name::TEXTURE_DCC_FILL_PARTIAL));
@@ -1029,7 +1033,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only. A mixed code
                         // whose swap bit is clear took its alpha from stored channel 0 (`metaclear::mixed_alpha_channel`): counted apart.
                         let reversed = t.raw[6] & DCC_ALPHA_ON_MSB == 0 && !matches!(code, metaclear::DccCode::C1111);
-                        if self.counts.on() {
+                        if self.census_on() {
                             self.dcc_view_clears += 1;
                             self.dcc_reversed_clears += u64::from(reversed);
                         }
@@ -1053,9 +1057,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl Entry {
-    pub(super) fn check_htile_clear(&self, meta: MetaBind, layers: (u32, u32), value: metaclear::DepthClear) -> Result<(), &'static str> {
-        let range = GuestRange { base: meta.base, len: meta.size? };
-        if self.depth_layout.and_then(DepthLayout::htile_range) != Some(range) {
+    pub(super) fn check_htile_clear(&self, meta: MetaBind, target: &TargetSpec, layers: (u32, u32), value: metaclear::DepthClear) -> Result<(), &'static str> {
+        let proof = self.depth_layout.ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let prefix = GuestRange { base: meta.base, len: meta.size? };
+        // AddrLib's slice stride belongs to the held layout. The shorter bind
+        // can name its prefix, and Vulkan clears only the selected subresources.
+        if self.format != target.format || !proof.matches_target(target, meta.htile_layout())
+            || proof.depth.htile_layers((0, target.layers)) != Some(prefix)
+            || layers.0.checked_add(layers.1).is_none_or(|end| end > target.layers)
+            || proof.depth.htile_layers(layers).is_none()
+        {
             return Err(metaclear::name::EXTENT_UNPROVEN);
         }
         self.checked_plane(DsPlane::Depth, self.image, (0, 1), layers)?;

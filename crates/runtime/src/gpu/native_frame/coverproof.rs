@@ -2,8 +2,8 @@
 //!
 //! The write ledger and `reads::Wrote` hold only what a recorded draw is proven to have overwritten. A draw overwrites a
 //! rectangle of its target when every pixel of it is covered by the draw's primitives and no later stage can drop the pixel.
-//! Strict replay makes the shader proofs once per program and the rectangle per candidate draw.
-//! Geometry can use saved bytes. Live draws leave rasterization and blending to Vulkan.
+//! Shader proofs are cached per program and geometry is checked per candidate draw. Strict replay
+//! can use saved vertex bytes. Rasterization and blending run on the Vulkan device.
 //!
 //! * [`prove_vertex`] (once per vertex program): a walk over the decoded program in address order, like `storeproof::prove`,
 //!   that follows what each register holds as a node of a small expression DAG over the vertex id (VGPR 5 of the NGG vertex
@@ -46,8 +46,7 @@ use super::storeproof::{smem_width, vgprs_written};
 use crate::gpu::native_pass::direct::part::EmitState;
 use ash::vk;
 use rdna::{Enc, Ext, Inst};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside), as `reads::Rect`.
 pub type Rect = (i64, i64, i64, i64);
@@ -79,11 +78,11 @@ pub mod name {
     pub const PS_EXEC: &str = "cover_ps_exec";
     pub const PS_BRANCH: &str = "cover_ps_branch";
     pub const PS_KILL: &str = "cover_ps_kill_enable";
-    pub const PS_EXPORT_MASK: &str = "cover_ps_export_mask";
     pub const DRAW_KIND: &str = "cover_draw_kind";
     pub const DEFERRED: &str = "cover_stage_deferred";
     pub const DEPTH_CLEAR: &str = "cover_depth_clear";
     pub const STATE: &str = "cover_state";
+    pub const SAMPLE_EDGE: &str = "cover_sample_on_pixel_edge";
     pub const W: &str = "cover_w";
     pub const CLIP_Z: &str = "cover_clip_z";
     pub const CULL: &str = "cover_cull";
@@ -91,27 +90,6 @@ pub mod name {
     pub const SHAPE: &str = "cover_shape";
     pub const QUAD_INEXACT: &str = "cover_quad_inexact";
     pub const INEXACT: &str = "cover_inexact";
-}
-
-// ---------------------------------------------------------------------------------------------
-// Counters (the census of these rows)
-// ---------------------------------------------------------------------------------------------
-
-static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
-
-/// Counts one draw's outcome (replay only: a live draw never asks for a proof).
-pub fn note(outcome: &'static str) {
-    if let Ok(mut m) = COUNTS.lock() {
-        *m.entry(outcome).or_insert(0) += 1;
-    }
-}
-
-/// The counts since the last call, one `name=count` each, and clears them.
-pub fn take_counts() -> String {
-    let Ok(mut m) = COUNTS.lock() else { return String::new() };
-    let line = m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
-    m.clear();
-    line
 }
 
 /// What a prepared stage carries of the cover proof (`StageIo::cover`).
@@ -1373,7 +1351,10 @@ enum ExecIs {
 /// Whether the pixel program's exports run on every live lane: see the module documentation.
 pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
     let mut exec = ExecIs::Live;
+    #[cfg(test)]
     let mut pixel = Pixel::default();
+    #[cfg(not(test))]
+    let pixel = Pixel::default();
     // The pairs that hold a copy of EXEC, and what it was then.
     let mut saved: [Option<ExecIs>; 128] = [None; 128];
     let mut ended = false;
@@ -1417,6 +1398,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
             }
             continue;
         }
+        #[cfg(test)]
         pixel.export(i);
         // A copy of EXEC into a scalar pair.
         if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {

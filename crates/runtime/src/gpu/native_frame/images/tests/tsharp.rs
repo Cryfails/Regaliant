@@ -734,12 +734,11 @@ fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
     if !crate::mem::test_state::isolated(concat!(module_path!(), "::r5_resource_level_zero_is_counted_by_name_and_refuses_nothing")) {
         return;
     }
-    census_counts_on();
-    let mut s = NativeImages::new();
+    let mut s = NativeImages::<ImageCensusOnly>::with_diagnostics();
     let (one, zero) = (good(), with_level(good(), 0));
     assert_eq!(one[2] >> 31, 1);
     assert_eq!(zero[2] >> 31, 0);
-    let named = |s: &NativeImages| s.census_names().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let named = |s: &NativeImages<ImageCensusOnly>| s.census_names().into_iter().collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(named(&s)[name::NOTED_T_RESOURCE_LEVEL_0], 0);
     for w in [one, zero, zero, one, zero] {
         assert!(s.survey_texture(&w, false, ImageUses::default()).is_empty(), "no refusal for either value of the bit");

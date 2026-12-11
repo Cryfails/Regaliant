@@ -95,6 +95,31 @@ impl Cover {
         }
     }
 
+    /// Proof held by two independent histories of the same level.
+    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Full, proof) | (proof, Self::Full) => Some(proof),
+            (Self::Rects { extent, rects }, Self::Rects { extent: other_extent, rects: other }) if extent == other_extent => {
+                let rects = rects.into_iter().flat_map(|a| other.iter().map(move |b| {
+                    (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))
+                })).filter(|&rect| area(rect) != 0).take(CAP).collect::<Vec<_>>();
+                (!rects.is_empty()).then_some(Self::Rects { extent, rects })
+            }
+            _ => None,
+        }
+    }
+
+    /// Remove texels overwritten by an unproved operation, leaving disjoint proof.
+    pub(super) fn subtract(self, cut: Rect, extent: (u32, u32)) -> Option<Self> {
+        let source = match self {
+            Self::Full => vec![(0, 0, extent.0, extent.1)],
+            Self::Rects { extent: held, rects } if held == extent => rects,
+            Self::Rects { .. } => return None,
+        };
+        let rects: Vec<_> = source.into_iter().flat_map(|r| minus(r, cut)).take(CAP).collect();
+        (!rects.is_empty()).then_some(Self::Rects { extent, rects })
+    }
+
     /// The covered texels' count (the whole level's `extent` when full).
     pub fn texels(&self, extent: (u32, u32)) -> u64 {
         match self {

@@ -310,15 +310,14 @@ pub fn replay_main(args: &[String]) -> i32 {
 fn replay(a: &ReplayArgs) -> Result<(), String> {
     if a.run_all {
         replay_with::<issue::allwhy::Collect, true>(a)
-    } else {
+    } else if a.census || a.store_input.is_some() {
         replay_with::<super::images::NoDiag, false>(a)
+    } else {
+        replay_with::<issue::allwhy::StrictCensus, false>(a)
     }
 }
 
 fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool>(a: &ReplayArgs) -> Result<(), String> {
-    // The census tool: the image stores count the frame's guest-sync queries for its text (the game never asks, and then they count nothing).
-    super::images::census_counts_on();
-    super::stagedecode::census_ps_word_counts_on();
     // The save load's phases (one line after the first frame's map, `save_load_line`).
     let mut laps = Laps::new();
     let save = Arc::new(Save::open(&a.save)?);
@@ -330,9 +329,9 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool>(a: &Rep
         None if a.census || a.store_input.is_some() => vec![0],
         None => (0..save.meta.frames).collect(),
     };
-    if frames.is_empty() && RUN_ALL {
+    if frames.is_empty() {
         std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
-        return write_allwhy(a, &issue::allwhy::Totals::default().text());
+        return if RUN_ALL { write_allwhy(a, &issue::allwhy::Totals::default().text()) } else { Ok(()) };
     }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
@@ -383,12 +382,13 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool>(a: &Rep
             images.log_writers();
         }
         consumers.images = Box::new(images);
-        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared(registry.clone()) } else { super::draw::DrawLane::live(registry.clone()) }.map_err(|e| format!("draw lane: {e}"))?;
+        let mut lane = super::draw::DrawLane::<D::Census>::on_replay(shared.is_some(), registry.clone())
+            .map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(RUN_ALL);
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
             consumers.shaders = Box::new(s.clone());
-            consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
+            consumers.dispatch = Box::new(super::compute::SeamCompute::<D::Census>::on_device(s.clone()));
         }
     }
     // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory
@@ -460,8 +460,8 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool>(a: &Rep
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         println!("frame {i}: pointer_canonical_high: {}", super::guest::take_pointer_canonical_high());
-        println!("frame {i}: draw cover outcomes: {}", super::coverproof::take_counts());
-        println!("frame {i}: pixel input words (draw decodes): {}", super::stagedecode::take_ps_word_counts());
+        println!("frame {i}: draw cover outcomes: {}", native.cover_census);
+        println!("frame {i}: pixel input words (draw decodes): {}", native.pixel_census);
         println!("frame {i}: sampler fields the card's own filter decides, by value over the distinct S# decoded: {}", crate::gpu::native_pass::rres_sampler::take_census_line());
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);

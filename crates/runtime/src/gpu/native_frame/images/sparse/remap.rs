@@ -44,6 +44,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let Some(base) = self.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
             let Some(rec) = self.sparse.records.get(&ch.id) else { continue };
             let e = &self.surfaces[&base];
+            let color = e.aspect == vk::ImageAspectFlags::COLOR;
+            if color && e.image != ch.image {
+                continue;
+            }
+            let mapped = mapped_layers(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
+            // Rebinding backing does not transfer texels into newly resident
+            // units. Revoke the affected cells before a fallible upload.
+            if color {
+                for (&layer, &(first, last)) in &mapped {
+                    for level in first..=last {
+                        self.ledger.unprove_cell(&(base, level, layer));
+                    }
+                }
+            }
             let aspect = copy_aspect(e.format, e.aspect);
             let layout = match &e.layout {
                 Ok(l) => l.clone(),
@@ -94,7 +108,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The layers that hold the device's value for a non-resident region follow the arena (a read of one is counted `prt_nonresident_device_value`).
             let all: BTreeSet<u32> = (0..layers).collect();
             let dv = device_value_layers(0, base, layers, &layout, view.as_ref(), &all, io.arena);
-            let per_layer = mapped_layers(&fs, levels, layers, ch.mapped.iter().copied());
+            if color {
+                for (layer, (first, last)) in mapped_layers(&fs, levels, layers, ch.unmapped.iter().copied()) {
+                    for level in (first..=last).filter(|&level| !mask.resident(layer, level)) {
+                        self.ledger.initialize_cell((base, level, layer));
+                    }
+                }
+            }
+            let per_layer = mapped;
             let mut upload = RemapUpload::default();
             // A multisampled image whose bytes the kernels cannot write: nothing is read for it.
             let refused = if layout.msaa.is_some() { msaaimg::store_refusal(&self.surfaces[&base]) } else { None };
@@ -130,6 +151,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if layout.msaa.is_some() {
                 let addr = self.msaa_stage(&upload.bytes)?;
                 self.msaa_store_layers(io, base, &msaaimg::fills_of(&upload.primary, addr))?;
+                if let Some(why) = io.rec.failed() {
+                    return Err(why);
+                }
+                if color {
+                    self.record_remapped_color_cells(base, &upload.primary, io.rec.recording());
+                }
                 continue;
             }
             let copies = match upload.copies(aspect, io.rec.graphics_queue()) {
@@ -150,9 +177,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             unsafe { std::ptr::copy_nonoverlapping(upload.bytes.as_ptr(), ptr, size) };
             self.hold(super::super::memstat::Kind::Upload, buffer, memory, size as u64);
             io.rec.image_use(image, image_aspects, Use::TransferDst);
-            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+                return Err(why);
+            }
+            unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            if color {
+                self.record_remapped_color_cells(base, &upload.primary, io.rec.recording());
+            }
         }
         Ok(())
+    }
+
+    fn record_remapped_color_cells(&mut self, base: u64, regions: &[Region], recording: u64) {
+        let Some(e) = self.surfaces.get(&base) else { return };
+        for r in regions {
+            if r.width == (e.width >> r.mip).max(1) && r.height == (e.height >> r.mip).max(1) && r.depth == (e.depth >> r.mip).max(1) {
+                self.ledger.initialize_cell((base, r.mip, r.layer));
+                self.ledger.color_producer(base, (r.mip, r.mip), (r.layer, 1), ColorStore::Transfer { recording });
+            }
+        }
     }
 }
 

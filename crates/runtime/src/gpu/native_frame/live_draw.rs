@@ -52,11 +52,12 @@ pub struct RenderLeaf {
     open: AtomicU64,
     end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>,
     ended: AtomicU64,
+    color: parking_lot::Mutex<Option<Arc<super::draw::color_pass::End>>>,
 }
 
 impl RenderLeaf {
     pub fn new(end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>) -> RenderLeaf {
-        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0) }
+        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0), color: parking_lot::Mutex::new(None) }
     }
 
     /// The leaf of the process's device (`vkCmdEndRendering`).
@@ -78,6 +79,9 @@ impl RenderLeaf {
     pub fn close_if(&self, cb: vk::CommandBuffer) -> bool {
         if cb != vk::CommandBuffer::null() && self.open.compare_exchange(cb.as_raw(), 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             (self.end)(cb);
+            if let Some(end) = self.color.lock().take() {
+                end.finish();
+            }
             self.ended.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -231,6 +235,12 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn min_storage_alignment(&self) -> u64 {
         self.segr().min_storage_alignment()
     }
+    fn null_storage(&self) -> bool {
+        self.segr().null_storage()
+    }
+    fn max_storage_range(&self) -> u64 {
+        self.segr().max_storage_range()
+    }
     fn min_uniform_alignment(&self) -> u64 {
         self.segr().min_uniform_alignment()
     }
@@ -272,6 +282,15 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         // (The leaf ends it, once: the instance may have been ended already by a batch end, a CP operation or a barrier.)
         self.leaf.close_if(cb);
+    }
+    fn begin_tracked_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews, end: Option<&Arc<super::draw::color_pass::End>>) {
+        if let Some(end) = end {
+            *self.leaf.color.lock() = Some(end.clone());
+        }
+        self.begin_rendering(cb, views);
+    }
+    fn end_tracked_rendering(&mut self, cb: vk::CommandBuffer, _end: Option<&Arc<super::draw::color_pass::End>>) {
+        self.end_rendering(cb);
     }
     fn rendering_open(&self, cb: vk::CommandBuffer) -> bool {
         self.leaf.is_open(cb)
@@ -328,8 +347,11 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         self.touch();
         self.seg().draw_first(cb, vertices, instances, first_instance)
     }
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
-        self.seg().bind_index(cb, buffer, offset, ty)
+    fn sized_index_binding(&self) -> bool {
+        self.segr().sized_index_binding()
+    }
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
+        self.seg().bind_index(cb, range, ty)
     }
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
         self.touch();
@@ -432,7 +454,8 @@ mod tests {
         fn draw(&mut self, _cb: vk::CommandBuffer, _v: u32, _i: u32) {
             self.log.lock().push((self.id, "draw".into()));
         }
-        fn bind_index(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _t: vk::IndexType) {}
+        fn sized_index_binding(&self) -> bool { true }
+        fn bind_index(&mut self, _cb: vk::CommandBuffer, _range: BufRef, _t: vk::IndexType) {}
         fn draw_indexed(&mut self, _cb: vk::CommandBuffer, _c: u32, _i: u32) {}
         fn draw_indexed_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}
         fn draw_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}
@@ -579,12 +602,16 @@ mod tests {
     fn the_leaf_ends_an_instance_once_whoever_asks() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
-        let views = PassViews { area: (4, 4), layers: 1, colors: vec![], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
-        r.dev.begin_rendering(cb, &views);
+        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
+        let first = At { queue: 0, submit: 2, packet: 0, seq: 3 };
+        let store = Arc::new(super::super::draw::color_pass::End::new(first, 7));
+        r.dev.begin_tracked_rendering(cb, &views, Some(&store));
+        assert!(!store.finished());
         assert!(r.dev.rendering_open(cb));
         assert!(!r.dev.rendering_open(vk::CommandBuffer::from_raw(6)), "another command buffer's instance is not this one");
         // A batch end ends it from outside the lane; the lane's own end afterwards is nothing.
         assert!(r.leaf.close_if(cb));
+        assert!(store.finished());
         assert!(!r.dev.rendering_open(cb));
         r.dev.end_rendering(cb);
         assert_eq!(r.ended.load(Ordering::SeqCst), 1, "one vkCmdEndRendering");

@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub(crate) trait ReplayDiagnostics: 'static {
     const ENABLED: bool;
     type Images: ImageDiagnostics;
+    type Census: Census;
     type Frame;
     type Totals: Default;
     type ReaderPacket: Default;
@@ -29,6 +30,7 @@ pub(crate) trait ReplayDiagnostics: 'static {
 impl ReplayDiagnostics for NoDiag {
     const ENABLED: bool = false;
     type Images = NoDiag;
+    type Census = NoDiag;
     type Frame = ();
     type Totals = ();
     type ReaderPacket = ();
@@ -52,6 +54,7 @@ pub(in crate::gpu::native_frame) struct Collect;
 impl ReplayDiagnostics for Collect {
     const ENABLED: bool = true;
     type Images = ImageDiagnosticsOn;
+    type Census = ReplayCensus;
     type Frame = Frame;
     type Totals = Totals;
     type ReaderPacket = Option<(At, u32, bool)>;
@@ -67,6 +70,66 @@ impl ReplayDiagnostics for Collect {
     fn text(totals: &Totals) -> Option<String> { Some(totals.text()) }
 
     fn packet(slot: &mut Self::ReaderPacket) -> &mut Self::ReaderPacket { slot }
+}
+
+/// Strict issue replay uses the census with AllWhy disabled.
+pub(in crate::gpu::native_frame) struct StrictCensus;
+
+impl ReplayDiagnostics for StrictCensus {
+    const ENABLED: bool = false;
+    type Images = super::super::images::ImageCensusOnly;
+    type Census = ReplayCensus;
+    type Frame = ();
+    type Totals = ();
+    type ReaderPacket = ();
+
+    fn start(_: &(), _: usize) {}
+    fn collecting(_: &mut ()) -> &mut Frame { unreachable!("AllWhy disabled") }
+    fn finish(_: (), _: &mut ()) -> Option<String> { None }
+    fn text(_: &()) -> Option<String> { None }
+    fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("AllWhy disabled") }
+}
+
+pub(crate) trait Census: 'static {
+    const ENABLED: bool;
+    type Tables: super::super::compute::TableCounter;
+    type Rows: Default;
+
+    fn record(rows: &Self::Rows, row: impl FnOnce(&mut CensusRows));
+    fn take(rows: &mut Self::Rows) -> CensusRows;
+}
+
+#[derive(Default)]
+pub(crate) struct CensusRows {
+    pub pixel_words: BTreeMap<String, u64>,
+    pub cover: BTreeMap<&'static str, u64>,
+    pub targets: super::super::targetstate::Tally,
+}
+
+impl Census for NoDiag {
+    const ENABLED: bool = false;
+    type Tables = ();
+    type Rows = ();
+
+    #[inline(always)]
+    fn record(_: &(), _: impl FnOnce(&mut CensusRows)) {}
+
+    fn take(_: &mut ()) -> CensusRows { CensusRows::default() }
+}
+
+pub(in crate::gpu::native_frame) struct ReplayCensus;
+
+impl Census for ReplayCensus {
+    const ENABLED: bool = true;
+    type Tables = super::super::compute::TableExtentCounts;
+    type Rows = std::cell::RefCell<CensusRows>;
+
+    #[inline(always)]
+    fn record(rows: &Self::Rows, row: impl FnOnce(&mut CensusRows)) {
+        row(&mut rows.borrow_mut());
+    }
+
+    fn take(rows: &mut Self::Rows) -> CensusRows { std::mem::take(rows.get_mut()) }
 }
 
 type Name = Arc<str>;
@@ -119,6 +182,7 @@ pub(crate) struct Evidence {
     taint: BTreeSet<Name>,
     unknown: BTreeSet<Name>,
     pending_images: BTreeMap<ImageWork, BTreeSet<&'static str>>,
+    emitted_attachments: BTreeSet<Hole>,
     names: Option<Names>,
     writes: Option<Writes>,
 }
@@ -167,6 +231,37 @@ impl Evidence {
 
     pub(crate) fn detail(&mut self, name: &str, detail: impl Into<String>) {
         self.strict_entry(name).details.insert(detail.into());
+    }
+
+    /// The command remains the consumer. The attachment hole's At describes its producer.
+    pub(crate) fn attachment_hole(&mut self, hole: &Hole) {
+        self.actual_failure(&hole.name);
+        self.strict_entry(&hole.name).observed_cause = true;
+        if let Some(span) = hole.span {
+            self.detail(&hole.name, format!("color={:#x} mips={}..={} layers={}+{}",
+                span.base, span.lo, span.hi, span.first, span.count));
+        }
+        if let Some(area) = hole.area {
+            self.detail(&hole.name, format!("area={},{},{}x{}", area.x, area.y, area.w, area.h));
+        }
+        if let Some(writer) = hole.at {
+            self.detail(&hole.name, format!("producer=q{} submit={} packet={:#x} seq={}",
+                writer.queue, writer.submit, writer.packet, writer.seq));
+        }
+    }
+
+    pub(crate) fn emitted_attachment(&mut self, hole: &Hole) {
+        self.emitted_attachments.insert(hole.clone());
+    }
+
+    /// Retain a planner refusal's constituent cause without manufacturing a root from its address.
+    pub(crate) fn caused_by(&mut self, verdict: &str, cause: &str) {
+        let Some(source) = self.strict.get(cause).cloned() else { return };
+        let target = self.strict_entry(verdict);
+        target.independent |= source.independent;
+        target.cascade |= source.cascade;
+        target.missing_writer |= source.missing_writer;
+        target.writers.extend(source.writers);
     }
 
     pub(crate) fn unevaluated(&mut self, check: impl AsRef<str>) {
@@ -262,6 +357,9 @@ impl Evidence {
 
     pub(in crate::gpu::native_frame) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
         for hole in holes.iter().filter(|hole| hole.at == Some(at)) {
+            if self.emitted_attachments.contains(hole) {
+                continue;
+            }
             self.actual_failure(&hole.name);
             self.strict_entry(&hole.name).observed_cause = true;
             if let Some(detail) = hole.detail {
@@ -431,7 +529,14 @@ impl Frame {
     }
 
     pub(in crate::gpu::native_frame) fn include_actual_holes(&mut self, holes: &[Hole]) {
+        // Attachment records were owned by the consuming command when emitted.
+        // In the legacy book an attachment's At can still describe its producer.
+        let attachments: BTreeSet<_> = self.rows.iter_mut()
+            .flat_map(|row| std::mem::take(&mut row.evidence.emitted_attachments)).collect();
         for hole in holes {
+            if attachments.contains(hole) {
+                continue;
+            }
             if hole.name == super::super::lodfeed::name::DEVICE_TAINT {
                 self.events.insert(hole.name.clone());
                 continue;
@@ -927,6 +1032,31 @@ mod tests {
         Frame::new(4).report(&mut totals);
         assert!(totals.text().contains("frames=2 commands=3"));
         assert!(Totals::default().text().contains("frames=0 commands=0"));
+    }
+
+    #[test]
+    fn color_holes_keep_producer_details_without_refusing_the_producer_command() {
+        use super::super::seam::{Area, Span};
+        let producer = At { queue: 1, submit: 2, packet: 0x100, seq: 3 };
+        let consumer = At { queue: 2, submit: 4, packet: 0x200, seq: 3 };
+        let opcode = crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
+        let mut frame = Frame::new(4);
+        frame.finish(producer, opcode, Verdict::Done, None, false, false);
+        let mut hole = Hole::new("color_attachment_store_pending", 0x300);
+        hole.at = Some(producer);
+        hole.detail = Some(1);
+        hole.area = Some(Area { surface: 0x300, x: 2, y: 3, w: 4, h: 5 });
+        hole.span = Some(Span { base: 0x300, lo: 0, hi: 0, first: 1, count: 1 });
+        let evidence = frame.start(consumer, opcode);
+        evidence.attachment_hole(&hole);
+        evidence.emitted_attachment(&hole);
+        frame.finish(consumer, opcode, Verdict::Done, None, true, false);
+        frame.include_actual_holes(&[hole]);
+        assert!(frame.rows[0].evidence.strict.is_empty());
+        let details = &frame.rows[1].evidence.strict["color_attachment_store_pending"].details;
+        assert!(details.contains("producer=q1 submit=2 packet=0x100 seq=3"));
+        assert!(details.contains("area=2,3,4x5"));
+        assert!(details.contains("color=0x300 mips=0..=0 layers=1+1"));
     }
 
     #[test]

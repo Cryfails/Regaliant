@@ -80,7 +80,7 @@ fn ordered_rig(events: &Events) -> Rig {
     let mut s = Slots::default();
     s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![ResSlot { res: 0, binding: 1, spec: raw_buffer(), unsupported: None, mips: false, address: true }], watchdog: None, bindings: 1 });
     s.0.insert(hash_of(&WRITER), ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
-    t.c = SeamCompute::new(Arc::new(s), Box::new(OrderGpu { inner: FakeGpu(t.gpu.clone()), events: events.clone() }));
+    t.c = SeamCompute::with_census(Arc::new(s), Box::new(OrderGpu { inner: FakeGpu(t.gpu.clone()), events: events.clone() }));
     t.ring = 0x9000;
     t
 }

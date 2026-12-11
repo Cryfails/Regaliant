@@ -16,7 +16,7 @@ LEGACY_SUMMARY = re.compile(r'^native issue: \d+ holes \((.*)\), \d+ draws and \
 LEGACY_COUNTER = re.compile(
     r'^(noted_t_|buffer_unbounded_arena_run$|float_denorm32_device_choice$|'
     r'ps_noop_no_fragment_stage$|ps_mem_depth_before_shader$|target_simple_float:[01]$|'
-    r'image_table_extent_(arena|descriptor|shader|refused)$|saved_layout_from_consumer$)'
+    r'image_table_extent_(arena|descriptor|resource|shader|refused)$|saved_layout_from_consumer$)'
 )
 NAME_COUNT = re.compile(r'^(.+) (\d+)$')
 

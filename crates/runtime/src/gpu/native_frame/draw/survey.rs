@@ -9,7 +9,7 @@
 use super::*;
 use crate::gpu::native_frame::issue::seam::{Reason, Reasons};
 
-impl DrawLane {
+impl<C: allwhy::Census> DrawLane<C> {
     /// Every reason the draw at `c` fails for on its own. `pair`: its stages when they prepared, else `prepare_err`: why not.
     /// `first`: the refusal the walk named.
     #[allow(clippy::too_many_arguments)]
@@ -47,6 +47,13 @@ impl DrawLane {
         if let Err(name) = pops {
             // Reasons::of also collapses this name when target decode reports it independently.
             out.push(Reason::own(name));
+        }
+        if fixed_resolve {
+            match targets::decode_resolve(regs) {
+                Ok(pair) => Self::survey_color(cx, regs, 0, 1, (0, 0, pair.source.width, pair.source.height), out),
+                Err(why) => out.push(Reason::own(why)),
+            }
+            return;
         }
         // The packet: what the draw issues, with its ranges placed. A packet that does not plan leaves the ranges unknown.
         let mut issue: Option<Issue> = None;
@@ -376,6 +383,16 @@ impl DrawLane {
             }
         }
 
+        if let (Some(state), Some((tgt, _))) = (&state, &decoded) {
+            let area = rect_to_taint(reads::rect_of(state));
+            let joined = self.group.as_ref().is_some_and(|g| g.rendering && g.targets == *tgt
+                && self.dev.rendering_open(g.cb) && rect_contains(g.area, area));
+            if !state.scissors_empty() && !joined {
+                for (slot, _) in tgt.colors.iter().enumerate().filter(|(_, t)| t.is_some()) {
+                    Self::survey_color(cx, regs, slot as u32, tgt.layered.unwrap_or(1), area, out);
+                }
+            }
+        }
         // What it reads that a command which did not run (or the save) leaves unproven.
         if replay {
             match (&v_items, &p_items) {
@@ -393,16 +410,10 @@ impl DrawLane {
             }
             // The old contents of its targets.
             if let (Some(state), Some((tgt, _))) = (&state, &decoded) {
-                let reads = reads::reads_of(state, tgt, sel);
-                if reads.any() {
+                let reads = reads::reads_of(state, tgt);
+                if reads.depth.is_some() || reads.stencil.is_some() {
                     let rect = reads::rect_of(state);
                     let mut refused = false;
-                    for (i, why) in reads.color.iter().enumerate() {
-                        let (Some(_), Some(t)) = (why, tgt.colors[i]) else { continue };
-                        if !cx.images.start_holes(t.base).is_empty() && !self.wrote.covers(t.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect) {
-                            refused = true;
-                        }
-                    }
                     if let Some(d) = tgt.depth {
                         let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
                         for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
@@ -419,11 +430,24 @@ impl DrawLane {
             }
         }
     }
+    fn survey_color(cx: &Ctx<'_>, regs: &Regs, slot: u32, layers: u32, area: super::super::images::CoverRect, out: &mut Vec<Reason>) {
+        match cx.images.survey_color_target(regs, slot, layers, area) {
+            None => out.push(Reason::unknown("color_attachment_view")),
+            Some(holes) if !holes.is_empty() => {
+                out.push(Reason::own(refusal::COLOR_LOAD_UNPROVEN));
+                for hole in holes {
+                    let roots = image_roots(cx, hole.addr, None);
+                    out.push(Reason::with(hole.name, !roots.is_empty(), roots));
+                }
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 // The run-all visitors use the command's original inputs and the stages actually prepared by the lane.
 // They do not use the legacy survey's mutable planning calls or its counter and log sinks.
-impl DrawLane {
+impl<C: allwhy::Census> DrawLane<C> {
     pub(super) fn observe_prefix(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, evidence: &mut allwhy::Evidence) -> bool {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         if !matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT
@@ -817,9 +841,6 @@ impl DrawLane {
         if let Some(back) = back {
             back.observe_validation(self.dev.caps(), shaders, |name| evidence.failure(name));
         }
-        if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
-            evidence.failure(refusal::STAGE_RING_NOT_IN_PROGRAM);
-        }
         if program.pixel.is_some() != (pair.pixel.is_some() || pair.pixel_off.is_some()) {
             evidence.failure(refusal::STORE_BINDINGS_DIFFER);
         }
@@ -920,45 +941,14 @@ impl DrawLane {
         }
     }
 
-    pub(super) fn observe_attachment_load(&self, cx: &Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>, state: &EmitState, evidence: &mut allwhy::Evidence) {
+    pub(super) fn observe_depth_load(&self, cx: &Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>, evidence: &mut allwhy::Evidence) {
         let group = self.group.as_ref().expect("a group is open");
-        let logic_reads = state.logic_op.is_some_and(|op| !matches!(op, vk::LogicOp::CLEAR | vk::LogicOp::COPY | vk::LogicOp::COPY_INVERTED | vk::LogicOp::SET));
         let Some(rect) = rect else {
-            if reads.any() || logic_reads {
-                evidence.unevaluated("draw_attachment_load:read_rectangle");
+            if reads.depth.is_some() || reads.stencil.is_some() {
+                evidence.unevaluated("draw_attachment_load:depth_read_rectangle");
             }
             return;
         };
-        for (i, why) in reads.color.iter().enumerate() {
-            let Some(Some(s)) = group.colors.get(i) else { continue };
-            if state.rasterizer_discard || !color_enabled(state.colors[i].write_mask.as_raw() as u8, s) || !(why.is_some() || logic_reads) {
-                continue;
-            }
-            let first = group.targets.colors[i].expect("bound colour slot").slices.0;
-            for layer in first..first + group.targets.layered.unwrap_or(1) {
-                cx.images.observe_attachment_history(s, layer, rect_to_taint(rect), evidence);
-                for h in cx.images.color_attachment_holes(s, layer, rect_to_taint(rect)) {
-                    if h.name == hole::READ_BEFORE_WRITE {
-                        let writers = cx.images.observed_refused_writers(s.base, 0, 0, (layer, 1));
-                        if writers.is_empty() && !cx.images.observed_attachment_refused(s.base, layer) {
-                            // The book also uses READ_BEFORE_WRITE for a named frame-start hole.
-                            evidence.failure(h.name);
-                        } else {
-                            evidence.dependency(h.name, writers);
-                        }
-                    } else if h.name == super::super::images::name::CARRY_INCOMPLETE {
-                        let writers = cx.images.observed_carried_writers(s.base, 0, 0, (layer, 1));
-                        if writers.is_empty() {
-                            evidence.failure(h.name);
-                        } else {
-                            evidence.carried(h.name, writers);
-                        }
-                    } else {
-                        evidence.failure(h.name);
-                    }
-                }
-            }
-        }
         if let Some(surface) = &group.depth {
             let layers = group.targets.depth.map_or((0, 1), |target| (target.slices.0, target.slices.1 - target.slices.0 + 1));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {

@@ -44,18 +44,7 @@ pub(super) struct Homes {
     aux_reach: Vec<u64>,
 }
 
-/// Whether the census tool asked for the frame's counts (`--native-replay`: `images::census_counts_on`). The game never sets it. Read once a
-/// frame, at its start (`Counts::new_frame`), never per query.
-static CENSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The census tool asks for the counts of every frame from now on (the sync line of `ImageStore::fill_notes`).
-pub(super) fn ask_for_counts() {
-    CENSUS.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The frame's census counts of the buffer readers' queries, for the census tool only (`sync_line`). A native engine does not count its
-/// own queries: when the tool has not asked (`on` false, fixed for the frame), a query reads this one plain field and writes nothing. When
-/// it has, each count is one plain add: the store is used by one queue thread at a time (the walk's baton), so nothing is shared.
+/// Guest synchronization counters owned by an issue replay image store.
 #[derive(Default)]
 pub(super) struct Counts {
     /// The tool asked for this frame's counts.
@@ -76,6 +65,8 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    pub(super) fn new(on: bool) -> Self { Self { on, ..Self::default() } }
+
     fn bump(c: &[std::cell::Cell<u64>; 3], i: usize) {
         c[i].set(c[i].get() + 1);
     }
@@ -84,9 +75,8 @@ impl Counts {
         [0, 1, 2].map(|i| c[i].get())
     }
 
-    /// A new frame: the counts start again, and whether they are kept is read once (one relaxed load a frame).
+    /// The selected recorder starts counting a new frame.
     pub(super) fn new_frame(&mut self) {
-        self.on = CENSUS.load(std::sync::atomic::Ordering::Relaxed);
         for c in self.queries.iter().chain(self.verdicts.iter()) {
             c.set(0);
         }
@@ -199,7 +189,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
         // The census row `detile_pipes_chip_wide`: one flag test a surface when the census tool did not ask.
-        if self.counts.on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
+        if self.census_on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
             self.pipes_wide.insert(base);
         }
         if self.ledger.log_on {
@@ -282,7 +272,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
     fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
         let v = self.layer_verdict_of(arena, base, e, layer);
-        if self.counts.on {
+        if self.census_on() {
             Counts::bump(&self.counts.verdicts, match v {
                 Verdict::Arena => 0,
                 Verdict::Image => 1,
@@ -350,8 +340,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes_for_plane(DsPlane::Depth, (layer, 1)), e.incomplete) {
-            return Verdict::Refuse(n);
+        if let Some((n, level, _)) = self.unproven_view(base, base, 0, e.levels.saturating_sub(1), (layer, 1)) {
+            let unfilled = !(e.filled.0..=e.filled.1).contains(&level)
+                && !e.holes_for_plane(DsPlane::Depth, (layer, 1)).at(level, layer);
+            return Verdict::Refuse(if n == hole::IMAGE_CONTENTS_UNPROVEN && unfilled { name::TEXTURE_VIEW_UNFILLED } else { n });
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
         let mips = layout.mips.len();
@@ -459,7 +451,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
-        if self.counts.on {
+        if self.census_on() {
             Counts::bump(&self.counts.queries, 0);
             if met {
                 Counts::bump(&self.counts.queries, 1);
@@ -745,7 +737,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// compressed surface's are counted `image_guest_bytes_compressed_as_plain` and its merged ones `image_guest_bytes_compressed_merged`, a depth
     /// surface's `image_guest_depth_plane_served`; only when the census tool asked (one flag test, and one lookup and up to three adds then).
     fn note_synced_rows(&self, base: u64, layers: u64, merged: u64) {
-        if !self.counts.on {
+        if !self.census_on() {
             return;
         }
         let Some(e) = self.surfaces.get(&base) else { return };
@@ -771,6 +763,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 #[cfg(test)]
 mod tests {
+    type CensusImages = super::super::NativeImages<super::super::ImageCensusOnly>;
     use super::*;
     use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
     use crate::gpu::native_frame::issue::arena::Written;
@@ -889,38 +882,38 @@ mod tests {
     const BASE: u64 = 0x10_0000;
 
     /// A store holding a 2-layer RGBA8 surface at `BASE` (the entry with `edit` applied) and an arena over it.
-    fn store(edit: impl FnOnce(&mut Entry)) -> (NativeImages, Stamped, u64) {
+    fn store(edit: impl FnOnce(&mut Entry)) -> (CensusImages, Stamped, u64) {
         let layout = layout_of(27, 56, 64, 64, 3, 2);
         let ss = layout.slice_size;
         let mut e = entry(BASE, layout, 3, 2);
         edit(&mut e);
-        let mut s = NativeImages::new();
+        let mut s = CensusImages::with_diagnostics();
         s.surf_insert(BASE, e);
         (s, Stamped::new(BASE, 4 * ss as usize, Vec::new()), ss)
     }
 
-    fn verdicts(s: &NativeImages, a: &Stamped, _ss: u64) -> Vec<Verdict> {
+    fn verdicts(s: &CensusImages, a: &Stamped, _ss: u64) -> Vec<Verdict> {
         let e = &s.surfaces[&BASE];
         (0..2).map(|l| s.layer_verdict(a, BASE, e, l)).collect()
     }
 
     /// Without any device (the surfaces are made of null handles), a store drops without freeing.
-    fn done(mut s: NativeImages) {
+    fn done(mut s: CensusImages) {
         s.surfaces.clear();
     }
 
     // These fixtures own guest bookkeeping only. They must dispose of their
     // null image entries even when an assertion unwinds.
-    struct GuestDepthFixture(NativeImages);
+    struct GuestDepthFixture(CensusImages);
 
     impl std::ops::Deref for GuestDepthFixture {
-        type Target = NativeImages;
+        type Target = CensusImages;
 
-        fn deref(&self) -> &NativeImages { &self.0 }
+        fn deref(&self) -> &CensusImages { &self.0 }
     }
 
     impl std::ops::DerefMut for GuestDepthFixture {
-        fn deref_mut(&mut self) -> &mut NativeImages { &mut self.0 }
+        fn deref_mut(&mut self) -> &mut CensusImages { &mut self.0 }
     }
 
     impl Drop for GuestDepthFixture {
@@ -955,7 +948,7 @@ mod tests {
             }
             e.metadata = htile;
             e.depth_layout = Some(proof);
-            let mut s = Self(NativeImages::new());
+            let mut s = Self(CensusImages::with_diagnostics());
             s.surf_insert(BASE, e);
             (s, Stamped::new(BASE, 2 * ss as usize, Vec::new()), ss)
         }
@@ -967,7 +960,7 @@ mod tests {
     fn a_read_of_memory_no_image_wrote_records_nothing() {
         let arena = Stamped::new(BASE, 0x10000, Vec::new());
         let r = GuestRange { base: BASE, len: 0x1000 };
-        let mut empty = NativeImages::new();
+        let mut empty = CensusImages::with_diagnostics();
         assert!(!empty.guest_sync_owed_of(&arena, r) && empty.guest_cut_of(&arena, BASE).is_none() && empty.guest_sync_refusal_of(&arena, r).is_none());
         let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
         assert_eq!(empty.sync_to_arena_of(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, r), Ok(0));
@@ -1014,7 +1007,7 @@ mod tests {
     /// each by handle, only when the census tool asked, from zero each frame.
     #[test]
     fn the_float_denorm32_row_counts_each_module_once_a_frame_and_only_when_asked() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::FLOAT_DENORM32_DEVICE_CHOICE).map(|(_, c)| c);
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::FLOAT_DENORM32_DEVICE_CHOICE).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
         s.counts.on = false;
         s.note_float_module(7);
@@ -1036,10 +1029,10 @@ mod tests {
     /// cover (modes 24 at 1 to 8 bytes and 27), a mode that is not XOR, and a linear surface.
     #[test]
     fn the_pipes_chip_wide_row_counts_surfaces_without_a_game_record_only_when_asked() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::DETILE_PIPES_CHIP_WIDE).map(|(_, c)| c);
-        let mut s = NativeImages::new();
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::DETILE_PIPES_CHIP_WIDE).map(|(_, c)| c);
+        let mut s = CensusImages::with_diagnostics();
         s.counts.on = false;
-        let put = |s: &mut NativeImages, i: u64, sw: u32, fmt: u16| {
+        let put = |s: &mut CensusImages, i: u64, sw: u32, fmt: u16| {
             let base = 0x10_0000 * (i + 1);
             s.surf_insert(base, entry(base, layout_of(sw, fmt, 64, 64, 1, 1), 1, 1));
         };
@@ -1069,7 +1062,7 @@ mod tests {
     /// frame, only when the census tool asked, from zero each frame; 0 in a frame that binds none.
     #[test]
     fn the_arena_run_row_sums_the_buffers_of_a_frame_and_only_when_asked() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::BUFFER_UNBOUNDED_ARENA_RUN).map(|(_, c)| c);
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::BUFFER_UNBOUNDED_ARENA_RUN).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
         s.counts.on = false;
         s.note_arena_runs(3);
@@ -1090,7 +1083,7 @@ mod tests {
     /// once each, only when the census tool asked, from zero each frame; a natural-pitch BC T# and a plain linear one are not counted.
     #[test]
     fn the_bc_pitch_row_counts_each_surface_once_and_only_when_asked() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_LINEAR_BC_PITCH_TEXELS).map(|(_, c)| c);
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_LINEAR_BC_PITCH_TEXELS).map(|(_, c)| c);
         // BC7_UNORM (181), 200x40, linear 2D; w4 = DEPTH 255 (a pitch of 256 texels), or 0 (the natural pitch).
         let words = |base: u32, fmt: u32, w4: u32| [base, (fmt << 20) | (200 - 1 & 3) << 30, ((200 - 1) >> 2) | (39 << 14) | (1 << 31), (4 | (5 << 3) | (6 << 6) | (7 << 9)) | (9 << 28), w4, 0, 0, 0];
         let (custom, natural, plain, other) = (words(0x0010_0000, 181, 255), words(0x0010_0000, 181, 0), words(0x0010_0000, 22, 255), words(0x0020_0000, 181, 255));
@@ -1114,7 +1107,7 @@ mod tests {
     /// handle, only when the census tool asked, from zero each frame.
     #[test]
     fn the_scaled_store_row_counts_each_module_once_a_frame_and_only_when_asked() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXEL_SCALED_STORE_CVT_RULE).map(|(_, c)| c);
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXEL_SCALED_STORE_CVT_RULE).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
         s.counts.on = false;
         s.note_scaled_store_module(7);
@@ -1136,7 +1129,7 @@ mod tests {
     /// dispatch, only when the census tool asked, always printed with their count then, from zero each frame.
     #[test]
     fn the_compute_launch_rows_count_each_dispatch_and_only_when_asked() {
-        let row = |s: &NativeImages, n: &str| s.census_names().into_iter().find(|(r, _)| *r == n).map(|(_, c)| c);
+        let row = |s: &CensusImages, n: &str| s.census_names().into_iter().find(|(r, _)| *r == n).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
         s.counts.on = false;
         s.note_compute_launch(name::DISPATCH_ORDER_ANY_VALID);
@@ -1170,7 +1163,7 @@ mod tests {
         s.ledger.record_levels(BASE, 0, 2, (0, 2));
         // Half the queries over the surface (owing), half over nothing (kept).
         let qs: Vec<GuestRange> = (0..N).map(|i| if i % 2 == 0 { GuestRange { base: BASE + (i % 64) * 16, len: 16 } } else { GuestRange { base: 0x4000_0000 + i * 64, len: 64 } }).collect();
-        let run = |s: &mut NativeImages, on: bool| {
+        let run = |s: &mut CensusImages, on: bool| {
             let mut best = f64::MAX;
             for _ in 0..ROUNDS {
                 s.counts.on = on;
@@ -1251,7 +1244,12 @@ mod tests {
         done(s);
         // The contents the save holds of the image (stamp 0): the arena's bytes at the base are the save's older ones, so the image's are
         // newest until a buffer write covers the layer.
-        let (s, a, ss) = store(|e| e.saved_gpu = true);
+        let (mut s, a, ss) = store(|e| e.saved_gpu = true);
+        for level in 0..s.surfaces[&BASE].levels {
+            for layer in 0..2 {
+                s.ledger.initialize_cell((BASE, level, layer));
+            }
+        }
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         a.w.add(BASE, BASE + 2 * ss);
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
@@ -1404,7 +1402,7 @@ mod tests {
         }
         // No image covers the save's DCC or HTILE memory: there are no plain contents to give.
         let holes = vec![(GuestRange { base: BASE, len: 1 }, "target_dcc".to_string()), (GuestRange { base: BASE + 0x40000, len: 1 }, "target_htile".to_string())];
-        let s = NativeImages::new();
+        let s = CensusImages::with_diagnostics();
         let a = Stamped::new(BASE, 0x80000, holes);
         assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 0x1000 }), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
         assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE + 0x40000, len: 0x1000 }), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
@@ -1420,7 +1418,7 @@ mod tests {
     /// tool asked, from zero each frame, and never for a plain surface.
     #[test]
     fn the_plain_count_is_kept_only_when_asked_and_only_for_compressed_surfaces() {
-        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN).map(|(_, c)| c);
+        let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN).map(|(_, c)| c);
         assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, "image_guest_bytes_compressed_as_plain");
         let (mut s, _a, _ss) = store(|e| e.dcc = true);
         s.counts.on = false;
@@ -1448,7 +1446,7 @@ mod tests {
     /// each frame; merged layers only for compressed surfaces, depth layers only for depth surfaces; a plain colour surface adds nothing.
     #[test]
     fn the_merged_and_depth_counts_are_kept_only_when_asked_and_for_their_own_surfaces() {
-        let row = |s: &NativeImages, n: &str| s.census_names().into_iter().find(|(m, _)| *m == n).map(|(_, c)| c);
+        let row = |s: &CensusImages, n: &str| s.census_names().into_iter().find(|(m, _)| *m == n).map(|(_, c)| c);
         assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, "image_guest_bytes_compressed_merged");
         assert_eq!(name::IMAGE_GUEST_DEPTH_PLANE_SERVED, "image_guest_depth_plane_served");
         let (mut s, _a, _ss) = store(|e| e.dcc = true);
@@ -1603,7 +1601,7 @@ mod tests {
         let holes = vec![(GuestRange { base: stencil, len: 1 }, "target_stencil".to_string()), (GuestRange { base: BASE + 0x80000, len: 1 }, "gpu_image_contents".to_string())];
         let a = Stamped::new(BASE, 0x100000, holes);
         let r = |at: u64| GuestRange { base: at, len: 0x1000 };
-        let mut s = NativeImages::new();
+        let mut s = CensusImages::with_diagnostics();
         assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN), "no depth image holds a plane there: as before");
         s.stencil_of.insert(stencil, BASE);
         assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
@@ -1637,7 +1635,7 @@ mod tests {
     #[test]
     fn a_hole_no_surface_covers_has_no_layout() {
         let holes = vec![(GuestRange { base: BASE + 0x8000, len: 1 }, "gpu_image_contents".to_string()), (GuestRange { base: BASE + 0x20000, len: 1 }, "target_dcc".to_string())];
-        let s = NativeImages::new();
+        let s = CensusImages::with_diagnostics();
         let a = Stamped::new(BASE, 0x40000, holes.clone());
         let r = |at: u64, len: u64| GuestRange { base: at, len };
         assert!(s.guest_sync_owed_of(&a, r(BASE, 0x10000)));
@@ -1648,7 +1646,7 @@ mod tests {
         assert_eq!(s.guest_cut_of(&a, BASE), Some(BASE + 0x8000));
         // A surface of the store that covers the base, never written, leaves the save's hole standing (not synced, refused by its kind).
         let layout = layout_of(27, 56, 64, 64, 3, 2);
-        let mut s = NativeImages::new();
+        let mut s = CensusImages::with_diagnostics();
         s.surf_insert(BASE + 0x8000, entry(BASE + 0x8000, layout, 3, 2));
         assert!(!s.guest_sync_owed_of(&a, r(BASE, 0x10000)), "the surface is the arena's bytes");
         done(s);
@@ -1729,7 +1727,7 @@ mod tests {
         let ss = layout.slice_size;
         let holes = vec![(GuestRange { base: BASE, len: 1 }, "gpu_image_contents".to_string())];
         let a = Stamped::new(BASE - 0x1000, 0x40000 + 4 * ss as usize, holes);
-        let mut s = NativeImages::new();
+        let mut s = CensusImages::with_diagnostics();
         let r = |at: u64, len: u64| GuestRange { base: at, len };
         // Before the image: above the base (kept), covered by a recorded write (not kept), below the base and past the image (kept, outside).
         assert!(!s.guest_sync_owed_of(&a, r(BASE + 0x100, 0x40)));
@@ -1911,7 +1909,7 @@ mod tests {
                     })
                     .collect();
                 unsafe { c.device.cmd_copy_buffer_to_image(rec.cmd(), sbuf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-                let mut s = NativeImages::new();
+                let mut s = CensusImages::with_diagnostics();
                 let mut e = entry(BASE, layout.clone(), mips, layers);
                 e.image = image;
                 e.memory = memory;

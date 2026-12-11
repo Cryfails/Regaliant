@@ -7689,3 +7689,98 @@ fn what_if_draw_tainted_depth_does_not_publish_overwrite_coverage() {
         assert_eq!(matches!(cover[0].1, Must::Rect { .. }), !tainted);
     }
 }
+
+pub(in crate::gpu::native_frame) fn seal_exact_draw_guards_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    let words = [0; 10];
+    for (opcode, required) in [
+        (op::DRAW_INDEX_AUTO, 2),
+        (op::DRAW_INDEX_2, 5),
+        (op::DRAW_INDEX_OFFSET_2, 4),
+        (op::DRAW_INDEX_INDIRECT, 4),
+        (op::DRAW_INDIRECT, 4),
+        (op::DRAW_INDEX_INDIRECT_MULTI, 9),
+        (op::DRAW_INDIRECT_MULTI, 9),
+    ] {
+        for size in 0..=words.len() {
+            let mut evaluation = visit.exact_guard_evaluation("draw.packet.required_words", 0, packet_form(opcode)).unwrap();
+            assert_eq!(admit_draw_packet_payload(&mut evaluation, opcode, &words[..size]), words[..size].get(..required));
+        }
+    }
+
+    for offered in [false, true] {
+        {
+            let mut evaluation = visit.exact_guard_evaluation("draw.indirect.count_feature", u64::from(offered), None).unwrap();
+            assert_eq!(admit_indirect_count_feature(&mut evaluation, offered), offered);
+        }
+        {
+            let mut evaluation = visit.exact_guard_evaluation("draw.indirect.first_instance_offer", u64::from(offered), None).unwrap();
+            assert_eq!(admit_indirect_instance_feature(&mut evaluation, offered), offered);
+        }
+        for per_sample in [false, true] {
+            let caps = Capabilities { sample_rate_shading: offered, ..Default::default() };
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_shading_offer", u64::from(offered), None).unwrap();
+            assert_eq!(super::super::msaa::admit_sample_shading(&mut evaluation, per_sample, caps).is_ok(), !per_sample || offered);
+        }
+    }
+
+    let limits = (37, 53);
+    for (extent, fits) in [((37, 53), true), ((38, 53), false), ((37, 54), false), ((38, 54), false)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.attachless_extent", 37_u64 << 32 | 53, None).unwrap();
+        assert_eq!(admit_attachless_extent(&mut evaluation, extent, limits), fits);
+    }
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let mut emit = state(&regs, 1).unwrap();
+    for (area, empty) in [(vk::Extent2D { width: 1, height: 1 }, false),
+                          (vk::Extent2D { width: 0, height: 1 }, true),
+                          (vk::Extent2D { width: 1, height: 0 }, true)] {
+        emit.scissor.extent = area;
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.scissors", 0, None).unwrap();
+        assert_eq!(admit_scissor_route(&mut evaluation, &emit), empty);
+    }
+    scope.take_sealed()
+}
+
+pub(in crate::gpu::native_frame) fn seal_draw_recording_guards_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for (jobs, fit) in [(0, true), (resolve::MAX_JOBS, true), (resolve::MAX_JOBS + 1, false)] {
+        let mut eval = visit.exact_guard_evaluation("draw.program.resolver_capacity", 0, None).unwrap();
+        assert_eq!(admit_resolver_jobs(&mut eval, jobs), fit);
+    }
+    for ring in [0, 4096] {
+        let mut eval = visit.exact_guard_evaluation("draw.program.resolver_available", 0, None).unwrap();
+        assert_eq!(admit_resolver_ring(&mut eval, ring), ring != 0);
+    }
+    let mut program = program(Vec::new(), true);
+    for interlock in [false, true] {
+        Arc::get_mut(&mut program).unwrap().ps_pops_interlock = interlock;
+        for form in [targets::PopsForm::Off, targets::PopsForm::Interlock] {
+            let mut eval = visit.exact_guard_evaluation("draw.program.pixel_interlock_declaration", 0, None).unwrap();
+            assert_eq!(admit_pops_declaration(&mut eval, &program, form), interlock == (form == targets::PopsForm::Interlock));
+        }
+    }
+    for range_free in [false, true] {
+        for (range, expected) in [(None, true), (Some([0.0, 1.0]), true), (Some([-0.5, 0.5]), false),
+            (Some([0.5, 1.5]), false), (Some([0.0, f32::NAN]), false), (Some([f32::NEG_INFINITY, f32::INFINITY]), false)] {
+            let mut eval = visit.exact_guard_evaluation("draw.state.clamp_range", 0, None).unwrap();
+            assert_eq!(admit_clamp_range(&mut eval, range_free, range.map(|r| r.map(f32::to_bits))), range_free || expected);
+        }
+    }
+    for enabled in [false, true] {
+        for disabled in [false, true] {
+            let mut eval = visit.exact_guard_evaluation("draw.state.logic_mixed_slots", 0, None).unwrap();
+            assert_eq!(admit_logic_slots(&mut eval, enabled, disabled), !(enabled && disabled));
+        }
+        for slot in LOGIC_BLEND_SLOTS {
+            let mut eval = visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(slot)).unwrap();
+            assert_eq!(admit_logic_blend(&mut eval, enabled), !enabled);
+        }
+    }
+    scope.take_sealed()
+}

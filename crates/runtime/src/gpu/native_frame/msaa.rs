@@ -466,10 +466,26 @@ pub(super) fn pixel_mode_fields(aa_log2: u32, iter: impl FnOnce() -> u32, ps_inp
 /// Whether the device runs a pixel stage for every sample of a pixel, from its own report (`Capabilities::sample_rate_shading`, the core feature
 /// `sampleRateShading`; never a card name). A draw that is not per-sample asks nothing of the device. Cost per draw: one bool test.
 pub fn sample_shading_offered(per_sample: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
-    if per_sample && !caps.sample_rate_shading {
-        return Err(refusal::PER_SAMPLE_SHADING_UNAVAILABLE);
+    admit_sample_shading(&mut rdna::seal::Evaluation::off(), per_sample, caps)
+}
+
+#[inline]
+fn sample_shading_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, per_sample: bool, caps: crate::gpu::native_pass::direct::device::Capabilities,
+) -> Result<(), &'static str> {
+    if !per_sample || caps.sample_rate_shading {
+        rdna::decide!(P, evaluation, "draw.state.sample_shading_offer.admitted", Ok(()))
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.sample_shading_offer.unavailable", Err(refusal::PER_SAMPLE_SHADING_UNAVAILABLE))
     }
-    Ok(())
+}
+
+#[inline]
+pub(super) fn admit_sample_shading<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, per_sample: bool, caps: crate::gpu::native_pass::direct::device::Capabilities,
+) -> Result<(), &'static str> {
+    let result = sample_shading_predicate(evaluation, per_sample, caps);
+    rdna::consume_decision!(P, evaluation, "draw.state.sample_shading_offer.consume", result)
 }
 
 /// The registers RADV writes for a multisample state of `1 << l` samples at the standard locations (`radv_emit_rasterization_samples` and

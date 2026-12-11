@@ -458,6 +458,37 @@ pub(in crate::gpu::native_frame) fn seal_attachment_cell_fixture() -> rdna::seal
     batch
 }
 
+pub(in crate::gpu::native_frame) fn seal_texture_view_fixture() -> rdna::seal::WitnessBatch {
+    let mut rig = Rig::new();
+    let color = color_target_spec(&color_regs(), 0).unwrap();
+    let regs = depth_regs(true, false);
+    let depth = depth_target_spec(&regs).unwrap();
+    rig.0.surf_insert(COLOR, color_entry(color));
+    rig.0.surf_insert(DEPTH, depth_entry(depth, &regs));
+    rig.0.depth_bindings.stencil_of.insert(STENCIL, DEPTH);
+    let mut scope = Scope::seal_fixture();
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    for reader in 0..3 {
+        for base in [COLOR, DEPTH, STENCIL] {
+            let canonical = rig.0.canon(base);
+            let cell = (canonical, 0, 0);
+            rig.0.contents.ledger.initialize_cell(cell);
+            let proved = rig.0.unproven_draw_view(base, 0, 0, (0, 1), reader, &mut visit);
+            assert!(proved.is_none());
+            rig.0.contents.ledger.unprove_cell(&cell);
+            rig.0.contents.ledger.refused.insert(cell);
+            let blocked = rig.0.unproven_draw_view(base, 0, 0, (0, 1), reader, &mut visit);
+            assert_eq!(blocked, Some((hole::READ_BEFORE_WRITE, 0, true)));
+        }
+        for (lo, hi, layers) in [(0, 0, (0, 0)), (0, 1, (0, 1)), (1, 0, (0, 1))] {
+            assert_eq!(rig.0.unproven_draw_view(COLOR, lo, hi, layers, reader, &mut visit),
+                Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false)));
+        }
+    }
+    assert!(rig.0.unproven_draw_view(0, 0, 0, (0, 1), 0, &mut visit).is_none());
+    scope.take_sealed()
+}
+
 fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     use vk::Handle as _;
 

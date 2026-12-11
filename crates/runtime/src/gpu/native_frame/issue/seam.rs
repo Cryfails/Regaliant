@@ -2025,6 +2025,18 @@ pub trait ImageStore {
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         self.unproven_contents(base, lo, hi, layers).map(|(n, l)| (n, l, false))
     }
+    /// Only the native image store seals a draw's read decision. Other stores
+    /// can still supply the same report and refusal as their ordinary lookup.
+    fn unproven_draw_view(
+        &self, base: u64, lo: u32, hi: u32, layers: (u32, u32), reader: u8,
+        _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Option<(&'static str, u32, bool)> {
+        if reader == 2 {
+            self.unproven_contents(base, lo, hi, layers).map(|(name, level)| (name, level, false))
+        } else {
+            self.unproven_contents_why(base, lo, hi, layers)
+        }
+    }
     /// Replay test tool (`--dump-image`): notes the T# and S# fields of a read of `base` and the levels it asked, `line` made only when the dump
     /// is on. Nothing by default.
     fn log_read(&self, base: u64, line: &dyn Fn() -> String) {

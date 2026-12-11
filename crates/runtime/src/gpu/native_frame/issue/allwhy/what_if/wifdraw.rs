@@ -490,6 +490,8 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
     batches.extend(writer_seal_fixtures());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_exact_draw_guards_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
     batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
@@ -500,6 +502,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_plane_base_fixtures());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_completed_depth_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_attachment_cell_fixture());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_texture_view_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_reserved_bit_fixtures());
     batches.push(crate::gpu::native_frame::targets::seal_pops_fixtures());
     batches.push(crate::gpu::native_frame::draw::vgt::seal_fixtures());
@@ -771,6 +774,73 @@ impl Visit<'_> {
         }, 0, "native_target_selection")
     }
 
+    pub(crate) fn exact_guard_evaluation(&mut self, rule: &str, offer: u64, input_class: Option<&'static str>) -> Option<Evaluation<'_, On>> {
+        let (row, class, facts) = match rule {
+            "draw.packet.required_words" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_packet_body", check: "draw.packet.required_words", part: "predicate part",
+                    prerequisite: "selected geometry opcode and original payload span" },
+                input_class?, "selected AMD PAL packet opcode and payload span",
+            ),
+            "draw.indirect.count_feature" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_indirect => draw.rs::indirect_count_offer", check: "draw.indirect.count_feature", part: "predicate part",
+                    prerequisite: "COUNT_INDIRECT_ENABLE and actual offer" },
+                "indirect_count_offer", "drawIndirectCount feature from the device report",
+            ),
+            "draw.indirect.first_instance_offer" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_indirect => draw.rs::indirect_first_instance_offered_check", check: "draw.indirect.first_instance_offer", part: "predicate part",
+                    prerequisite: "nonzero indirect work and actual offer" },
+                "indirect_instance_offer", "drawIndirectFirstInstance feature from the device report",
+            ),
+            "draw.state.attachless_extent" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stages => draw.rs::framebuffer_fits_check", check: "draw.state.attachless_extent", part: "occurrence",
+                    prerequisite: "decoded draw targets" },
+                "framebuffer_extent", "decoded attachless extent and framebuffer limits from the device report",
+            ),
+            "draw.state.sample_shading_offer" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stages => draw.rs::sample_shading_check", check: "draw.state.sample_shading_offer", part: "occurrence",
+                    prerequisite: "decoded draw targets" },
+                "sample_shading_offer", "pixel sample rate and sampleRateShading feature from the device report",
+            ),
+            "draw.state.scissors" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stages => draw.rs::scissors_empty_check", check: "draw.state.scissors", part: "occurrence",
+                    prerequisite: "decoded draw targets" },
+                "scissors", "decoded clip rectangles for all active viewports",
+            ),
+            "draw.program.resolver_capacity" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::resolver_jobs_fit_check", check: "draw.program.resolver_capacity", part: "predicate part",
+                    prerequisite: "stage bindings and draw form" },
+                "resolver_jobs", "native job count and resolver capacity",
+            ),
+            "draw.program.resolver_available" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::resolver_ring_present_check", check: "draw.program.resolver_available", part: "predicate part",
+                    prerequisite: "nonzero resolver jobs" },
+                "resolver_ring", "native resolver ring address after nonzero job count",
+            ),
+            "draw.program.pixel_interlock_declaration" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::stored_pops_match_check", check: "draw.program.pixel_interlock_declaration", part: "predicate part",
+                    prerequisite: "bound pixel and interlock form" },
+                "pops_declaration", "actual stored shader and native pixel ordering form",
+            ),
+            "draw.state.clamp_range" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::clamp_range_fits_check", check: "draw.state.clamp_range", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "clamp_range", "actual depth representation and decoded clamp range",
+            ),
+            "draw.state.logic_mixed_slots" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::logic_slots_compatible_check", check: "draw.state.logic_mixed_slots", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "logic_slots", "actual selected blend slots and which consume the logic operation",
+            ),
+            "draw.state.logic_blend" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::blend_disabled_check", check: "draw.state.logic_blend", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual blend enable in a selected logic-operation slot",
+            ),
+            _ => return None,
+        };
+        self.evaluation(row, "native_guard", class, Provenance::Exact { facts }, offer, "native_draw_guard")
+    }
+
     pub(crate) fn draw_opcode_evaluation(&mut self) -> Option<Evaluation<'_, On>> {
         let row = RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_opcode_supported_check",
             check: "draw.packet.opcode", part: "predicate part", prerequisite: "identified draw command" };
@@ -787,6 +857,15 @@ impl Visit<'_> {
             domain: "the full restart register word, equal to or different from the fixed sentinel",
             representative: class, preserved: "index width and admitted indexed restart route",
         }, 0, "fixed_restart_index")
+    }
+
+    pub(crate) fn texture_view_evaluation(&mut self, reader: u8) -> Option<Evaluation<'_, On>> {
+        let row = RowKey { family: "wifdraw", owner: "draw.rs::texture_writer_contents",
+            check: "draw.writer.texture_view", part: "reader", prerequisite: "sampled, storage and table-entry view contents" };
+        let class = ["sampled", "storage", "table_entry"].get(reader as usize)?;
+        self.evaluation(row, "held_view", class, Provenance::Exact {
+            facts: "actual held view, reachable levels and layers, and ordered native image contents",
+        }, 0, "draw_texture_view")
     }
 
     pub(crate) fn ordered_writer_state_evaluation(&mut self, rule: DrawRule, part: u8) -> Option<Evaluation<'_, On>> {

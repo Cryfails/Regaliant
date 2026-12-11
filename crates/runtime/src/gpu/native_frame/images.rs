@@ -2130,6 +2130,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         r
     }
 
+    fn unproven_draw_view(
+        &self, base: u64, lo: u32, hi: u32, layers: (u32, u32), reader: u8,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Option<(&'static str, u32, bool)> {
+        let image = self.canon(base);
+        let entry = self.active.surfaces.get(&image)?;
+        let status = if let Some(mut evaluation) = visit.texture_view_evaluation(reader) {
+            self.admit_view_contents(&mut evaluation, entry, image, base, (lo, hi), layers)
+        } else {
+            self.unproven_view(image, base, lo, hi, layers)
+        };
+        self.contents.ledger.log_check(image, base, lo, hi, layers, entry.created_holes, entry.alias_holes.len(), entry.incomplete, status);
+        status
+    }
+
     fn held_srgb_image(&self, base: u64, visit: &mut HeldSrgbVisitor<'_>) -> bool {
         let Some((held, offers)) = self.held_srgb_image_at(base) else { return false };
         visit(held, offers);

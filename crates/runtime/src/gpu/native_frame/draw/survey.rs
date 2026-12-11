@@ -162,7 +162,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Some(&count) if zero_draw_count(count) => return,
                 Some(&v) => issue = Some(Issue::Auto(v)),
             },
-            op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2(c, cx) } else { self.plan_offset(c, cx) } {
+            op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => match if c.opcode == op::DRAW_INDEX_2 { self.plan_index2::<false>(c, cx, None) } else { self.plan_offset::<false>(c, cx, None) } {
                 Ok(Some(i)) => issue = Some(i),
                 Ok(None) => return,
                 Err(s) => {
@@ -170,7 +170,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     ranges_unknown = true;
                 }
             },
-            _ => match self.plan_indirect(c, cx) {
+            _ => match self.plan_indirect::<false>(c, cx, None) {
                 Ok(Some(i)) => issue = Some(i),
                 Ok(None) => return,
                 Err(s) => {

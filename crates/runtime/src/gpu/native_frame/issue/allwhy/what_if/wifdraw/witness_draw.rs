@@ -457,7 +457,7 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
         expect_report(&scope, AT, "draw.writer.unknown_read", 0, !missing);
         for part in 0..=1 {
             expect_report(&scope, AT, "draw.writer.texture_memory", part, !(memory || missing));
-            expect(&scope, AT, "draw.writer.texture_view", part, !image);
+            expect_report(&scope, AT, "draw.writer.texture_view", part, !image);
             expect_report(&scope, AT, "draw.writer.texture_taint", part, !image);
         }
         if memory || missing {
@@ -465,7 +465,7 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
             let continuations = test_checks(&scope, AT, "draw.writer.texture_view").into_iter().filter(|(part, ..)| *part == 2);
             assert_eq!(continuations.count(), if missing { 3 } else { 0 });
         } else {
-            expect(&scope, AT, "draw.writer.texture_view", 2, !image);
+            expect_report(&scope, AT, "draw.writer.texture_view", 2, !image);
         }
         record(&scope);
     }

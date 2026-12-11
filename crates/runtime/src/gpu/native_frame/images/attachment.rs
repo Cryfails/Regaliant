@@ -248,27 +248,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     fn read_view_contents(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
-        let e = self.active.surfaces.get(&image)?;
-        if e.aspect != vk::ImageAspectFlags::COLOR {
-            let plane = if image == key { crate::gpu::native_frame::images::DsPlane::Depth } else { crate::gpu::native_frame::images::DsPlane::Stencil };
-            return self.contents.ledger.unproven_of_why(image, key, lo, hi, layers, e.holes_for_plane(plane, layers), e.incomplete);
+        let entry = self.active.surfaces.get(&image)?;
+        self.admit_view_contents(&mut rdna::seal::Evaluation::off(), entry, image, key, (lo, hi), layers)
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame::images) fn admit_view_contents<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, entry: &Entry,
+        image: u64, key: u64, levels: (u32, u32), layers: (u32, u32),
+    ) -> Option<(&'static str, u32, bool)> {
+        let result = self.view_contents_predicate(evaluation, entry, image, key, levels, layers);
+        rdna::consume_decision!(P, evaluation, "draw.writer.texture_view.consume", result)
+    }
+
+    #[inline]
+    fn view_contents_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, entry: &Entry,
+        image: u64, key: u64, (lo, hi): (u32, u32), layers: (u32, u32),
+    ) -> Option<(&'static str, u32, bool)> {
+        if entry.aspect != vk::ImageAspectFlags::COLOR {
+            let plane = if image == key { super::DsPlane::Depth } else { super::DsPlane::Stencil };
+            if let Some(blocked) = self.contents.ledger.unproven_of_why(image, key, lo, hi, layers, entry.holes_for_plane(plane, layers), entry.incomplete) {
+                return rdna::decide!(P, evaluation, "draw.writer.texture_view.plane_unproven", Some(blocked));
+            }
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.plane_proven", None);
         }
         let (first, count) = layers;
-        let Some(end) = inside_layers(first, count, e.layers) else {
-            return Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false));
+        let Some(end) = inside_layers(first, count, entry.layers) else {
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.invalid_layers", Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false)));
         };
-        if hi >= e.levels || hi < lo {
-            return Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false));
+        if hi >= entry.levels || hi < lo {
+            return rdna::decide!(P, evaluation, "draw.writer.texture_view.invalid_levels", Some((hole::IMAGE_CONTENTS_UNPROVEN, lo, false)));
         }
-        (lo..=hi).find_map(|mip| {
-            let extent = ((e.width >> mip).max(1), (e.height >> mip).max(1));
+        for mip in lo..=hi {
+            let extent = ((entry.width >> mip).max(1), (entry.height >> mip).max(1));
             let rect = (0, 0, extent.0, extent.1);
-            (first..end).find_map(|layer| {
-                let k = (image, mip, layer);
-                let created = e.holes().at(mip, layer);
-                self.contents.ledger.unproven_attachment(k, rect, extent, created, e.incomplete)
-                    .map(|why| (why, mip, self.contents.ledger.refused.contains(&k)))
-            })
-        })
+            for layer in first..end {
+                let cell = (image, mip, layer);
+                let created = entry.holes().at(mip, layer);
+                if let Some(why) = self.contents.ledger.unproven_attachment(cell, rect, extent, created, entry.incomplete) {
+                    let refused = self.contents.ledger.refused.contains(&cell);
+                    return rdna::decide!(P, evaluation, "draw.writer.texture_view.color_unproven", Some((why, mip, refused)));
+                }
+            }
+        }
+        rdna::decide!(P, evaluation, "draw.writer.texture_view.color_proven", None)
     }
 }

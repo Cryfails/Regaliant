@@ -240,7 +240,7 @@ pub(super) fn observe_initiator(v: u32, source: u32, evidence: &mut super::allwh
 }
 
 pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Option<u32>, shadow: &mut super::allwhy::what_if::Scope) {
-    use super::allwhy::what_if::{Outcome, Rule};
+    use super::allwhy::what_if::{Outcome, Rule, wifdraw::{DrawRule, REGISTERS, Visit, field}};
     let mut check = |rule, part, word: Option<u32>, mask, expected, name| {
         let outcome = word.map_or(Outcome::MaskEqual { mask, expected }, |value| Outcome::Exact(value & mask == expected));
         shadow.named(at, rule, part, outcome, word.map(u64::from), Some(name));
@@ -266,9 +266,28 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
     let known = word(0x28a94);
     if indexed || known.is_some() {
         check(Rule::DrawVgtState, part, known, if indexed { !1 } else { 2 }, 0, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    } else {
+        shadow.named(at, Rule::DrawVgtState, part, Outcome::NotApplicable("nonindexed_without_restart_word"), None,
+            Some("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
     }
-    if let Some(class) = word(0x30908).and_then(|prim| out_prim_class(prim & 0x3f)) {
-        check(Rule::DrawVgtState, part + 1, word(0x28a6c), 0x3f, class, OUT_PRIM_DIFFERS);
+    let rule = DrawRule::new("draw.vgt.output_primitive", OUT_PRIM_DIFFERS, REGISTERS);
+    let output = word(0x28a6c).map(|word| word & 0x3f);
+    let record = |shadow: &mut super::allwhy::what_if::Scope, class| {
+        Visit { at, scope: shadow }.check(rule, 0, field(output, 64, |n| n == class), output.map(u64::from));
+    };
+    match word(0x30908).map(|word| word & 0x3f) {
+        Some(primitive) => match out_prim_class(primitive) {
+            Some(class) => record(shadow, class),
+            None => Visit { at, scope: shadow }.check(rule, 0, Outcome::NotApplicable("primitive_has_no_vgt_output_class"), None),
+        },
+        None => {
+            for (guard, class) in [("PRIM_TYPE=1", 0), ("PRIM_TYPE=2..=3", 1), ("PRIM_TYPE=4..=6", 2)] {
+                shadow.guarded(at, guard, |shadow| record(shadow, class));
+            }
+            shadow.guarded(at, "PRIM_TYPE=0 or 7..=63", |shadow| {
+                Visit { at, scope: shadow }.check(rule, 0, Outcome::NotApplicable("primitive_has_no_vgt_output_class"), None);
+            });
+        }
     }
 }
 

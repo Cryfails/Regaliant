@@ -27,6 +27,12 @@ struct Row {
     listed: u32,
 }
 
+impl Row {
+    fn allows(&self, word: u32) -> bool {
+        word & !self.listed == 0
+    }
+}
+
 const fn row(refusal: &'static str, addr: u32, stride: u32, listed: u32) -> Row {
     Row { refusal, addr, stride, listed }
 }
@@ -77,7 +83,7 @@ const HTILE: &[Row] = &[
 
 /// The first row of `rows` (slot `n`) whose register has a bit set outside its listed fields.
 fn first(regs: &Regs, rows: &[Row], n: u32) -> Option<&'static str> {
-    rows.iter().find(|r| ctx(regs, r.addr + r.stride * n) & !r.listed != 0).map(|r| r.refusal)
+    rows.iter().find(|r| !r.allows(ctx(regs, r.addr + r.stride * n))).map(|r| r.refusal)
 }
 
 /// Refuses the draw by the name of the first register of its targets that has a reserved bit set: `Ok` when every register the
@@ -108,11 +114,51 @@ fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evid
         let addr = row.addr + row.stride * slot;
         if !regs.proven_addr(addr) {
             evidence.unevaluated(row.refusal);
-        } else if ctx(regs, addr) & !row.listed != 0 {
+        } else if !row.allows(ctx(regs, addr)) {
             evidence.failure(row.refusal);
             evidence.detail(row.refusal, format!("{addr:#x}"));
         }
     }
+}
+
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS, Visit}};
+
+fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, guard: &'static str, visit: &mut Visit<'_>) {
+    let evaluate = |visit: &mut Visit<'_>| {
+        for row in rows {
+            let id = DrawRule::new(row.refusal, row.refusal, REGISTERS);
+            let addr = row.addr + row.stride * slot;
+            let word = regs.proven_addr(addr).then(|| ctx(regs, addr));
+            let outcome = if selected == Some(false) { Outcome::NotApplicable(guard) } else {
+                word.map_or(Outcome::MaskEqual { mask: !row.listed, expected: 0 }, |word| Outcome::Exact(row.allows(word)))
+            };
+            visit.check(id, slot as u8, outcome, word.map(u64::from));
+        }
+    };
+    if selected.is_none() { visit.guarded(guard, evaluate); } else { evaluate(visit); }
+}
+
+pub(super) fn what_if_slot(regs: &Regs, slot: u32, selected: Option<bool>, visit: &mut Visit<'_>) {
+    let addr = 0x28c70 + 0x3c * slot;
+    let dcc = regs.proven_addr(addr).then(|| ctx(regs, addr) & (1 << 28) != 0);
+    let slot_dcc = if selected == Some(false) || dcc == Some(false) { Some(false) } else {
+        selected.zip(dcc).map(|(slot, dcc)| slot && dcc)
+    };
+    what_if_rows(regs, SLOT, slot, selected, "color_slot_bound", visit);
+    what_if_rows(regs, SLOT_DCC, slot, slot_dcc, "color_slot_bound&&DCC_ENABLE=1", visit);
+}
+
+pub(super) fn what_if_depth(regs: &Regs, visit: &mut Visit<'_>) {
+    let zinfo = regs.proven_addr(0x28040).then(|| ctx(regs, 0x28040));
+    let sinfo = regs.proven_addr(0x28044).then(|| ctx(regs, 0x28044));
+    let z = zinfo.map(|word| word & 3 != 0);
+    let stencil = sinfo.map(|word| word & 1 != 0);
+    let bound = if z == Some(true) || stencil == Some(true) { Some(true) } else { z.zip(stencil).map(|(z, s)| z || s) };
+    let htile = if bound == Some(false) { Some(false) } else { bound.zip(zinfo).map(|(bound, word)| bound && word & (1 << 29) != 0) };
+    what_if_rows(regs, DEPTH, 0, bound, "depth_target_bound", visit);
+    what_if_rows(regs, Z_PLANE, 0, z, "DB_Z_INFO.FORMAT!=0", visit);
+    what_if_rows(regs, S_PLANE, 0, stencil, "DB_STENCIL_INFO.FORMAT=1", visit);
+    what_if_rows(regs, HTILE, 0, htile, "depth_target_bound&&TILE_SURFACE_ENABLE=1", visit);
 }
 
 pub(super) fn observe_slot(regs: &Regs, slot: u32, evidence: &mut super::Evidence) {

@@ -98,13 +98,63 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
         (base, spec.and_then(|t| dcc_bind(regs, slot, t).size.ok()).map(|size| base.saturating_add(size)))
     });
     let aux = |base| (base != 0).then_some((base, None));
-    for name in overlaps(&[colour, aux(cmask), aux(fmask), dcc]) {
+    let spans = [colour, aux(cmask), aux(fmask), dcc];
+    if OBSERVE && let Some((_, at, scope)) = &mut checks.shadow {
+        let mut visit = Visit { at: *at, scope };
+        let [lo, hi, view, attrib3] = color_view_inputs(slot);
+        let [dcc_lo, dcc_hi] = color_dcc_inputs(slot);
+        let proved = |addr| regs.proven_addr(addr);
+        // A size also depends on the same-base view scan of every colour slot.
+        let views = (0..8).all(|slot| {
+            let addr = color_info_addr(slot);
+            proved(addr) && ((ctx_reg(regs, addr) >> 2) & 31 == 0 || color_view_inputs(slot).into_iter().all(proved))
+        });
+        let operands = [
+            [lo, hi, view, attrib3, 0x28ec0 + 4 * slot, 0x28c74 + 0x3c * slot].into_iter().all(proved) && views && spec.is_some(),
+            [0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot].into_iter().all(proved),
+            [0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot].into_iter().all(proved),
+            !compressed || ([dcc_lo, dcc_hi, attrib3].into_iter().all(proved) && views && spec.is_some()),
+        ];
+        for i in 0..spans.len() {
+            for j in i + 1..spans.len() {
+                let name = overlap_name(PLANES[i], PLANES[j]);
+                let outcome = if !operands[i] || !operands[j] {
+                    Outcome::Unresolved("color_plane_span_operand_absent")
+                } else {
+                    match (spans[i], spans[j]) {
+                        (Some(a), Some(b)) => Outcome::Exact(!meet(a, b)),
+                        _ if (i == 0 && !base_valid) || (j == 3 && compressed) => Outcome::Unresolved("color_plane_base_unproved"),
+                        _ => Outcome::NotApplicable("color_plane_unbound"),
+                    }
+                };
+                visit.check(DrawRule::new(name, name, ADDRLIB), slot as u8, outcome, None);
+            }
+        }
+    }
+    for name in overlaps(&spans) {
         checks.require(false, name, "overlapping color target planes")?;
     }
     if !base_valid || (compressed && dcc.is_none()) {
         checks.blocked("color_plane_overlap", "valid base for each compared plane");
     }
     Ok(())
+}
+
+pub(super) fn what_if_planes(regs: &Regs, slot: u32, visit: &mut Visit<'_>) {
+    const BASE: DrawRule = DrawRule::new("draw.color.base", TARGET_BASE_UNPROVEN_COLOUR, ADDRLIB);
+    const DCC: DrawRule = DrawRule::new("draw.color.dcc_base", TARGET_BASE_UNPROVEN_DCC, REGISTERS);
+    let word = |addr| target_word(regs, addr);
+    let [lo, hi, _, attrib3] = color_view_inputs(slot);
+    depthproof::what_if_base(BASE, slot as u8, word(lo), word(hi), word(attrib3).map(|word| (word >> 14) & 31), visit);
+    let dcc = |visit: &mut Visit<'_>| {
+        let [lo, hi] = color_dcc_inputs(slot);
+        depthproof::what_if_base(DCC, slot as u8, word(lo), word(hi), Some(0), visit);
+    };
+    match word(color_info_addr(slot)) {
+        Some(info) if info & (1 << 28) != 0 => dcc(visit),
+        Some(_) => visit.check(DCC, slot as u8, Outcome::NotApplicable("DCC_ENABLE=0"), None),
+        None => visit.guarded("DCC_ENABLE=1", dcc),
+    }
 }
 
 /// The base a CMASK or FMASK pair of registers names (the register << 8, the extension in bits 47:40).

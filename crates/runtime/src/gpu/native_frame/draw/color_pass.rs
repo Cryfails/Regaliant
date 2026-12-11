@@ -1,9 +1,17 @@
 //! Colour load policy shared by raster and fixed-function resolve.
 
 use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, refusal};
+use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
 use crate::gpu::native_frame::images::CoverRect;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const ATTACHMENT: &str = "Vulkan VkAttachmentLoadOp and VkRenderingInfo; ordered attachment contents ledger";
+const AREA: DrawRule = DrawRule::new("draw.color_pass.preferred_area", "-", ATTACHMENT);
+const LOAD: DrawRule = DrawRule::new("draw.color_pass.load_contents", refusal::COLOR_LOAD_UNPROVEN, ATTACHMENT);
+const UNKNOWN_WRITER: DrawRule = DrawRule::new("draw.color_pass.unknown_writer", refusal::UNRUN_WRITER_READ, "command-entry Unrun book");
+const HOLE_NAME: DrawRule = DrawRule::new("draw.color_pass.hole_dedup", "-", "draw lane named attachment hole set");
+const DIAGNOSTIC: DrawRule = DrawRule::new("draw.color_pass.diagnostic_load", "-", ATTACHMENT);
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_frame) struct Read {
@@ -14,9 +22,20 @@ pub(in crate::gpu::native_frame) struct Read {
 
 pub(super) fn attachment_uses<'a>(colors: &'a [Option<Surface>], targets: &'a Targets) -> impl Iterator<Item = ImageUse> + 'a {
     let layers = targets.layered.unwrap_or(1);
-    colors.iter().zip(&targets.colors).filter_map(move |(surface, target)| {
-        Some(ImageUse::color(surface.as_ref()?.image, (target.as_ref()?.slices.0, layers)))
-    })
+    colors.iter().zip(&targets.colors).filter_map(move |(surface, target)| attachment_use(surface.as_ref(), target.as_ref(), layers))
+}
+
+fn attachment_use(surface: Option<&Surface>, target: Option<&super::targets::ColorTarget>, layers: u32) -> Option<ImageUse> {
+    Some(ImageUse::color(surface?.image, (target?.slices.0, layers)))
+}
+
+pub(super) fn what_if_attachment_uses(colors: &[Option<Surface>], targets: &Targets, visit: &mut DrawVisit<'_>) {
+    const USE: DrawRule = DrawRule::new("draw.color_pass.attachment_use", "-", ATTACHMENT);
+    let layers = targets.layered.unwrap_or(1);
+    for (slot, (surface, target)) in colors.iter().zip(&targets.colors).enumerate() {
+        let taken = attachment_use(surface.as_ref(), target.as_ref(), layers).is_some();
+        visit.check(USE, slot as u8, Outcome::Selector { taken, route: "declare_color_attachment_use" }, None);
+    }
 }
 
 /// Signaled by the recorder that ends rendering, including an external live close.
@@ -52,12 +71,16 @@ impl Plan {
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
         mut evidence: Option<&mut super::allwhy::Evidence>,
+        mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Self, &'static str> {
         let loads: [Option<Read>; 8] = std::array::from_fn(|i| {
             reads.get(i).copied().flatten().filter(|_| clears[i].is_none())
         });
         let loads = &loads[..reads.len()];
         if reads.is_empty() {
+            if OBSERVE && let Some(visit) = &mut shadow {
+                visit.check(AREA, 0, Outcome::NotApplicable("no_color_attachments"), None);
+            }
             return Ok(Self { area: needed, colors: Vec::new() });
         }
         let (area, holes) = if needed == preferred {
@@ -65,16 +88,29 @@ impl Plan {
         } else {
             let full = cx.images.color_pass_holes(loads, preferred);
             if full.iter().all(Vec::is_empty) {
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    let narrow = cx.images.color_pass_holes(loads, needed);
+                    visit.guarded("preferred_area_not_selected", |visit| what_if_loads(cx, loads, needed, &narrow, false, visit));
+                }
                 (preferred, full)
             } else {
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    what_if_loads(cx, loads, preferred, &full, true, visit);
+                }
                 (needed, cx.images.color_pass_holes(loads, needed))
             }
         };
         let mut refused = false;
         let unknown = loads.iter().any(Option::is_some) && cx.unrun.unknown() != 0;
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.check(AREA, 0, Outcome::Selector { taken: area == preferred, route: "preferred_color_area" }, None);
+            let writer = if loads.iter().any(Option::is_some) { Outcome::Exact(!unknown) } else { Outcome::NotApplicable("no_color_load") };
+            visit.check(UNKNOWN_WRITER, 0, writer, Some(cx.unrun.unknown()));
+            what_if_loads(cx, loads, area, &holes, area == preferred, visit);
+        }
         let unknown_roots = if unknown && cx.unrun.run_all() { cx.unrun.unknown_roots() } else { Vec::new() };
         let mut colors = Vec::with_capacity(reads.len());
-        for ((read, clear), holes) in reads.iter().zip(clears).zip(holes) {
+        for (slot, ((read, clear), holes)) in reads.iter().zip(clears).zip(holes).enumerate() {
             let Some(read) = read else {
                 colors.push(None);
                 continue;
@@ -112,13 +148,16 @@ impl Plan {
                     }
                 }
                 if !holes.is_empty() {
-                    name_holes::<OBSERVE>(cx, named, *read, holes, evidence.as_deref_mut());
+                    name_holes::<OBSERVE>(cx, named, *read, holes, evidence.as_deref_mut(), shadow.as_deref_mut().map(|visit| (visit, slot as u8)));
                 }
                 refused = true;
                 ColorLoad::Diagnostic
             } else {
                 ColorLoad::Load
             };
+            if OBSERVE && let Some(visit) = &mut shadow {
+                visit.check(DIAGNOSTIC, slot as u8, Outcome::Selector { taken: load == ColorLoad::Diagnostic, route: "color_load_diagnostic" }, Some(read.surface.base));
+            }
             colors.push(Some((read.surface.view, load)));
         }
         if refused && !cx.unrun.run_all() {
@@ -128,13 +167,35 @@ impl Plan {
     }
 }
 
-fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, read: Read, holes: Vec<Hole>, mut evidence: Option<&mut super::allwhy::Evidence>) {
+fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &[Vec<Hole>], preferred: bool, visit: &mut DrawVisit<'_>) {
+    // VkAttachmentLoadOp: "the previous contents of the image within the render area will be preserved".
+    for (slot, (read, holes)) in loads.iter().zip(holes).enumerate() {
+        let part = slot as u8 | (u8::from(preferred) << 3);
+        let Some(read) = read else {
+            visit.check(LOAD, part, Outcome::NotApplicable("attachment_clear_or_unbound"), None);
+            continue;
+        };
+        cx.images.what_if_color_attachment(&read.surface, read.layers, area, part, visit);
+        visit.check(LOAD, part, Outcome::Exact(holes.is_empty()), Some(read.surface.base));
+        if !holes.is_empty() && holes.iter().all(|hole| matches!(hole.name.as_str(), super::hole::READ_BEFORE_WRITE | "color_attachment_store_pending")) {
+            // The layer, rectangle and incarnation were supplied by the real load. The
+            // temporary proposition changes only its ordered producer proof.
+            visit.check(LOAD, part, Outcome::Assumed { pass: true, proof: "ordered_store_covers_same_attachment_cells" }, Some(read.surface.base));
+        }
+    }
+}
+
+fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, read: Read, holes: Vec<Hole>, mut evidence: Option<&mut super::allwhy::Evidence>, mut shadow: Option<(&mut DrawVisit<'_>, u8)>) {
     if cx.unrun.run_all() {
         let roots = super::image_roots(cx, read.surface.base, None);
         cx.unrun.taint_note(refusal::COLOR_LOAD_UNPROVEN, read.surface.base, &roots);
     }
     for h in holes {
-        if named.insert((h.addr, h.name.clone())) {
+        let new = named.insert((h.addr, h.name.clone()));
+        if OBSERVE && let Some((visit, slot)) = &mut shadow {
+            visit.check(HOLE_NAME, *slot, Outcome::Selector { taken: new, route: "emit_attachment_hole" }, Some(h.addr));
+        }
+        if new {
             if OBSERVE {
                 evidence.as_deref_mut().expect("run-all evidence").emitted_attachment(&h);
             }

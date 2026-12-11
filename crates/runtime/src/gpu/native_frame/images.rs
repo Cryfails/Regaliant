@@ -2134,7 +2134,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn observe_target(&self, io: &Io<'_>, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::issue::allwhy::Evidence) {
-        self.observe_target_bind(io.arena, &*io.rec, regs, slot, locations, evidence);
+        self.observe_target_bind(io.arena, &*io.rec, regs, slot, locations, evidence, None);
+    }
+
+    fn observe_target_what_if(&self, io: &Io<'_>, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::issue::allwhy::Evidence, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.observe_target_bind(io.arena, &*io.rec, regs, slot, locations, evidence, Some(visit));
     }
 
     fn observe_refill_slots(&self, arena: &dyn Arena, evidence: &mut super::issue::allwhy::Evidence) {
@@ -2218,6 +2222,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                 evidence.carried(name::CARRY_INCOMPLETE, writers);
             }
         }
+    }
+
+    fn what_if_color_attachment(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect, part: u8, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.what_if_color_load(surface, layers, rect, part, visit);
+    }
+
+    fn what_if_clear_claims(&self, color: &[ColorClearJob], depth: Option<&DepthClearJob>, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.what_if_target_clear_claims(color, depth, visit);
     }
 
     fn observed_carried_writers(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Vec<super::issue::allwhy::WriterRef> {

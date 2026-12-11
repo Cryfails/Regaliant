@@ -4,6 +4,7 @@
 use super::*;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
+use crate::gpu::native_frame::images::Must;
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
@@ -5159,7 +5160,7 @@ fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
         let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
         let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
         let mut evidence = allwhy::Evidence::default();
-        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &clear, area, area, Some(&mut evidence));
+        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &clear, area, area, Some(&mut evidence), None);
         assert!(evidence.contains(refusal::COLOR_LOAD_UNPROVEN));
         assert!(evidence.contains(hole::IMAGE_CONTENTS_UNPROVEN));
         assert!(!evidence.contains(refusal::UNRUN_WRITER_READ));
@@ -5176,6 +5177,35 @@ fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
             assert_eq!(result.err(), Some(refusal::COLOR_LOAD_UNPROVEN));
         }
     }
+}
+
+#[test]
+fn what_if_color_load_assumption_matches_the_same_cells_after_a_real_producer() {
+    use allwhy::{CollectWithWhatIf as D, ReplayDiagnostics};
+    let at = At { queue: 0, submit: 0, seq: 2, packet: 0x2000 };
+    let area = (0, 0, 4, 4);
+    let base = 0x10_0000;
+    let requests = [Some(color_pass::Read {
+        surface: surface(base, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR), layers: (0, 1), samples: 1,
+    })];
+    let run = |produced: Option<super::super::images::CoverRect>, shadow: bool| {
+        let mut r = rig();
+        r.imgs.start.push((base, hole::READ_BEFORE_WRITE));
+        if let Some(rect) = produced { r.imgs.initialize_color(base, 0, Some(rect)); }
+        r.unrun.run_all = shadow;
+        let mut totals = <D as ReplayDiagnostics>::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let mut visit = DrawVisit { at, scope: D::what_if(&mut frame) };
+        let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
+        let mut evidence = allwhy::Evidence::default();
+        let result = color_pass::Plan::open::<true>(&mut cx, &mut BTreeSet::new(), &requests, &[None], area, area, Some(&mut evidence), shadow.then_some(&mut visit));
+        (result.map(|plan| plan.colors[0].unwrap().1), D::finish(frame, &mut totals).unwrap())
+    };
+    let (canonical, report) = run(None, true);
+    assert_eq!(canonical, Ok(ColorLoad::Diagnostic));
+    assert!(report.contains("ASSUMED(ordered_store_covers_same_attachment_cells) outcome=PASS"));
+    assert_eq!(run(Some(area), false).0, Ok(ColorLoad::Load));
+    assert_eq!(run(Some((0, 0, 3, 4)), false).0, Err(refusal::COLOR_LOAD_UNPROVEN));
 }
 
 #[test]
@@ -7293,7 +7323,7 @@ impl allwhy::ParityFixture for DrawParity {
 
     fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
-        let regs = if self.depth { regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false) } else { regs_with(0x10d0980000) };
+        let regs = if self.depth { regs_with_depth(0x10d0980000, zctl(7), false) } else { regs_with(0x10d0980000) };
         let mut r = rig_with::<D::Census, P>();
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.lane.set_run_all(run_all);
@@ -7313,11 +7343,17 @@ impl allwhy::ParityFixture for DrawParity {
             let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
             let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
             let verdict = if D::ENABLED {
-                let frame = D::collecting(&mut frame);
-                let evidence = frame.start(at, c.opcode);
-                let verdict = r.lane.draw_observed(&at, &c, &mut cx, evidence);
+                use allwhy::what_if::Policy;
+                let mut evidence = std::mem::take(D::collecting(&mut frame).start(at, c.opcode));
+                let verdict = if D::WhatIf::ENABLED {
+                    r.lane.draw_what_if(&at, &c, &mut cx, &mut evidence, D::what_if(&mut frame))
+                } else {
+                    r.lane.draw_observed(&at, &c, &mut cx, &mut evidence)
+                };
                 let holes = &r.holes.0[start..];
                 evidence.actual_holes(at, holes);
+                let frame = D::collecting(&mut frame);
+                *frame.start(at, c.opcode) = evidence;
                 frame.finish(at, c.opcode, verdict, allwhy::first_hole(holes, at, verdict), r.unrun.taint.is_tainted(at.cmd()), false);
                 verdict
             } else {
@@ -7328,10 +7364,21 @@ impl allwhy::ParityFixture for DrawParity {
         assert_eq!(verdicts, [Verdict::Done, Verdict::Skip(refusal::DRAW_PREDICATED)]);
         let report = D::finish(frame, &mut totals);
         assert_eq!(report.is_some(), D::ENABLED);
-        if let Some(report) = report { assert!(report.contains(refusal::NUM_INSTANCES_UNSET)); }
+        if let Some(report) = report {
+            use allwhy::what_if::Policy;
+            assert!(report.contains(refusal::NUM_INSTANCES_UNSET));
+            if D::WhatIf::ENABLED {
+                assert!(report.contains("check=draw.packet.required_words"));
+                assert!(report.contains("check=draw.color_pass.load_contents"));
+                assert!(report.contains("check=draw.depth.load_contents"));
+            }
+        }
         r.close();
         let census = r.lane.take_census_rows();
         if !<D::Census as allwhy::Census>::ENABLED { assert!(census.cover.is_empty()); }
+        if self.depth {
+            assert!(r.imgs.covers.iter().any(|(base, _, must)| *base == DEPTH_BASE && matches!(must, Must::Rect { .. })), "depth overwrite coverage: {:?}", r.imgs.covers);
+        }
         let operations = r.take();
         let reasons = r.holes.1.iter().map(|reason| (reason.first_text(), reason.text())).collect();
         let passes = r.passes.borrow().clone();
@@ -7344,4 +7391,23 @@ impl allwhy::ParityFixture for DrawParity {
 fn allwhy_draw_and_depth_preserve_recorded_work_across_replay_policies() {
     allwhy::check_parity(DrawParity { depth: false });
     allwhy::check_parity(DrawParity { depth: true });
+}
+
+#[test]
+fn what_if_draw_tainted_depth_does_not_publish_overwrite_coverage() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with_depth(0x10d0980000, zctl(7), false);
+    for tainted in [false, true] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.unrun.run_all = true;
+        r.unrun.cmd = 1;
+        if tainted { r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 }); }
+        r.seq = 3;
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(r.unrun.taint.is_tainted(3), tainted);
+        let cover = proved_covers(&r, DEPTH_BASE);
+        assert_eq!(cover.len(), 1);
+        assert_eq!(matches!(cover[0].1, Must::Rect { .. }), !tainted);
+    }
 }

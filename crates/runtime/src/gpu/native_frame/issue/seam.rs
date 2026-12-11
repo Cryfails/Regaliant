@@ -1069,11 +1069,6 @@ impl<'a> UnrunBook<'a> {
         matches!(self.0, Kind::Replay(_))
     }
 
-    /// Only strict saved-frame replay can use captured bytes as overwrite evidence.
-    pub fn strict_replay(&self) -> bool {
-        matches!(&self.0, Kind::Replay(u) if !u.run_all)
-    }
-
     /// Skipped commands that may have written anywhere (0 without a book).
     pub fn unknown(&self) -> u64 {
         self.book().map_or(0, |b| b.unknown())
@@ -1917,6 +1912,9 @@ pub trait ImageStore {
     fn observe_texture(&self, _arena: &dyn Arena, _tsharp: &[u32; 8], _write: bool, _uses: ImageUses, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observe_target(&self, _io: &Io<'_>, _regs: &Regs, _slot: Option<u32>, _locations: Option<bool>, _evidence: &mut super::allwhy::Evidence) {}
+    fn observe_target_what_if(&self, io: &Io<'_>, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::allwhy::Evidence, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.observe_target(io, regs, slot, locations, evidence);
+    }
 
     fn observe_refill_slots(&self, _arena: &dyn Arena, _evidence: &mut super::allwhy::Evidence) {}
 
@@ -1937,6 +1935,8 @@ pub trait ImageStore {
     }
 
     fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
+    fn what_if_color_attachment(&self, _surface: &Surface, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
+    fn what_if_clear_claims(&self, _color: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
 
     fn observed_carried_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<super::allwhy::WriterRef> {
         Vec::new()
@@ -2378,6 +2378,9 @@ pub trait DrawConsumer {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
+    }
+    fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence, _scope: &mut super::allwhy::what_if::Scope) -> Verdict {
+        self.draw_observed(at, c, cx, evidence)
     }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]

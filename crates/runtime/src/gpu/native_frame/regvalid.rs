@@ -809,33 +809,41 @@ pub(crate) fn observe_draw(regs: &Regs, opcode: u32, evidence: &mut Evidence) {
         return;
     }
     if targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
-        let table = resolve_table();
-        for e in &table.always {
-            observe_entry(regs, Space::Ctx, e, Some(true), evidence);
-        }
-        let compressed = |i| regs.proven_addr(images::color_info_addr(i)).then(|| {
-            let info = ctx_word(regs, images::color_info_addr(i));
-            info & (1 << 28) != 0 && (info >> 2) & 31 != 0
-        });
-        let dcc = either(compressed(0), compressed(1));
-        for i in 0..8 {
-            let info = images::color_info_addr(i);
-            let valid = regs.proven_addr(info).then(|| (ctx_word(regs, info) >> 2) & 31 != 0);
-            for e in &table.view[i as usize] {
-                observe_entry(regs, Space::Ctx, e, valid, evidence);
-            }
-            for e in &table.dcc[i as usize] {
-                let applies = match (dcc, compressed(i)) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
-                };
-                observe_entry(regs, Space::Ctx, e, applies, evidence);
-            }
-        }
-        return;
+        visit_resolve_entries(regs, |e, applies| observe_entry(regs, Space::Ctx, e, applies, evidence));
+    } else {
+        visit_geometry_entries(regs, opcode, |space, e, applies| observe_entry(regs, space, e, applies, evidence));
     }
+}
 
+fn visit_resolve_entries(regs: &Regs, mut visit: impl FnMut(&Ent, Option<bool>)) {
+    use crate::gpu::native_frame::images;
+    let table = resolve_table();
+    for e in &table.always {
+        visit(e, Some(true));
+    }
+    let compressed = |i| regs.proven_addr(images::color_info_addr(i)).then(|| {
+        let info = ctx_word(regs, images::color_info_addr(i));
+        info & (1 << 28) != 0 && (info >> 2) & 31 != 0
+    });
+    let dcc = either(compressed(0), compressed(1));
+    for i in 0..8 {
+        let info = images::color_info_addr(i);
+        let valid = regs.proven_addr(info).then(|| (ctx_word(regs, info) >> 2) & 31 != 0);
+        for e in &table.view[i as usize] {
+            visit(e, valid);
+        }
+        for e in &table.dcc[i as usize] {
+            let applies = match (dcc, compressed(i)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            visit(e, applies);
+        }
+    }
+}
+
+fn visit_geometry_entries(regs: &Regs, opcode: u32, mut visit: impl FnMut(Space, &Ent, Option<bool>)) {
     let g = Gates::of_draw(regs, opcode);
     let ps_on = either(
         regs.proven_addr(PS_PGM_LO).then(|| sh_word(regs, PS_PGM_LO) != 0),
@@ -878,8 +886,28 @@ pub(crate) fn observe_draw(regs: &Regs, opcode: u32, evidence: &mut Evidence) {
                 Gate::PsUser(i) => (ps_on == Some(true) && regs.proven_addr(PS_RSRC2)).then(|| u32::from(i) < stage_user_count(sh_word(regs, PS_RSRC2))),
                 Gate::CsUser(_) => unreachable!("compute field in draw table"),
             };
-            observe_entry(regs, space, e, applies, evidence);
+            visit(space, e, applies);
         }
+    }
+}
+
+pub(crate) fn what_if_draw(regs: &Regs, opcode: u32, resolve: bool, visit: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS}};
+    let mut entry = |space, e: &Ent, applies| {
+        let rule = DrawRule::new(e.name, e.name, REGISTERS);
+        let proved = regs.proof.test(space, index_of(space, e.addr));
+        let value = proved.then(|| u64::from(regs.by_addr(e.addr)));
+        let reason = if proved { e.name } else { missing_name(space, e, &regs.proof) };
+        match applies {
+            Some(false) => visit.check(rule, u8::from(resolve), Outcome::NotApplicable("register_consumer_inactive"), None),
+            Some(true) => visit.named(rule, u8::from(resolve), Outcome::Exact(proved), value, reason),
+            None => visit.guarded("register_consumer_active", |visit| visit.named(rule, u8::from(resolve), Outcome::Exact(proved), value, reason)),
+        }
+    };
+    if resolve {
+        visit_resolve_entries(regs, |e, applies| entry(Space::Ctx, e, applies));
+    } else {
+        visit_geometry_entries(regs, opcode, entry);
     }
 }
 

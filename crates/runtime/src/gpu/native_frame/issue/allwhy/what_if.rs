@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod wifdraw;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -78,6 +79,7 @@ pub(crate) enum Rule {
     DrawRestartIndex,
     DrawInitiator,
     DrawVgtState,
+    DrawCoverage(wifdraw::RuleId),
     TextureSelect,
     CopySource,
     CopyTarget,
@@ -93,7 +95,7 @@ pub(crate) enum Rule {
 }
 
 impl Rule {
-    fn metadata(self) -> (&'static str, &'static str, &'static str) {
+    fn metadata(self, draw_rules: &wifdraw::RuleTable) -> (&'static str, &'static str, &'static str) {
         use crate::gpu::native_frame::{compute::refusal as cs, issue::barrier::CP_UNALIGNED};
         match self {
             Self::PacketLength => ("packet.payload", "packet_payload_short", "AMD PAL ME/MEC/PFP packet SIZEDW; reader.pm4_min"),
@@ -115,6 +117,10 @@ impl Rule {
             Self::DrawRestartIndex => ("draw.index.restart", "restart_index_unsupported", "Vulkan Fixed-Function Vertex Processing / Primitive Restart"),
             Self::DrawInitiator => ("draw.initiator.field", "-", "Mesa gfx103 VGT_DRAW_INITIATOR and AMD PAL draw packet forms"),
             Self::DrawVgtState => ("draw.vgt.field", "-", "Mesa gfx103 VGT registers and AMD gc_10_3_0_sh_mask"),
+            Self::DrawCoverage(id) => {
+                let rule = draw_rules.get(id);
+                (rule.id, rule.reason, rule.source)
+            }
             Self::TextureSelect => ("texture.component_select", "texture_dst_sel_unmapped", "AMD RDNA2 ISA table 45; images::tsharp::component"),
             Self::CopySource => ("cp.copy.source", "-", "issue.Arena::locate"),
             Self::CopyTarget => ("cp.copy.destination", "-", "issue.FrameSpace::place_write"),
@@ -144,6 +150,8 @@ pub(crate) enum Outcome {
     Finite { encodings: u8, pass_bits: u64 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
+    DrawDomain(wifdraw::Domain),
+    DrawTainted { pass: bool, evidence: &'static str },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     NotApplicable(&'static str),
@@ -166,7 +174,7 @@ struct Check {
     outcome: Outcome,
     value: Option<u64>,
     reason: Option<&'static str>,
-    guard: Option<&'static str>,
+    guard: wifdraw::GuardId,
     blockers: Vec<Blocker>,
 }
 
@@ -192,6 +200,8 @@ pub(crate) struct Indirect {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    draw_rules: wifdraw::RuleTable,
+    guards: wifdraw::GuardTable,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, &'static str)>,
@@ -249,7 +259,7 @@ impl Scope {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
                         rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass },
-                        value: Some(u64::from(word)), reason: None, guard: None,
+                        value: Some(u64::from(word)), reason: None, guard: Default::default(),
                         blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
@@ -299,7 +309,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: None, blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: Default::default(), blockers: Vec::new() });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -307,7 +317,7 @@ impl Scope {
         visit(self);
         if let Some(checks) = self.checks.get_mut(&at) {
             for check in &mut checks[start..] {
-                check.guard = Some(guard);
+                check.guard = self.guards.conjoin(guard, check.guard);
             }
         }
     }
@@ -352,12 +362,12 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: None, blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: Default::default(), blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: None, blockers: Vec::new(),
+                value: start.map(u64::from), reason: None, guard: Default::default(), blockers: Vec::new(),
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -369,7 +379,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: None, blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -396,7 +406,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: None, blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: Default::default(), blockers: sources });
         }
     }
 
@@ -455,9 +465,9 @@ impl Scope {
             for check in self.checks.get(at).into_iter().flatten() {
                 used.insert(check.rule);
                 let occurrence = occurrences.entry((check.rule, check.part)).or_insert(0usize);
-                let (id, default_reason, _) = check.rule.metadata();
+                let (id, default_reason, _) = check.rule.metadata(&self.draw_rules);
                 let reason = check.reason.unwrap_or(default_reason);
-                if reason != "-" && let Some(category) = category(check.outcome, check.guard.is_some()) {
+                if reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
@@ -467,8 +477,12 @@ impl Scope {
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
                 }
-                if let Some(guard) = check.guard {
-                    let _ = write!(text, " applicability={guard}");
+                if check.guard != Default::default() {
+                    text.push_str(" applicability=");
+                    for (i, guard) in self.guards.terms(check.guard).enumerate() {
+                        if i != 0 { text.push_str("&&"); }
+                        let _ = write!(text, "({guard})");
+                    }
                 }
                 if !check.blockers.is_empty() {
                     text.push_str(" blockers=[");
@@ -496,7 +510,7 @@ impl Scope {
             open += 1;
         }
         for rule in used {
-            let (id, _, source) = rule.metadata();
+            let (id, _, source) = rule.metadata(&self.draw_rules);
             let _ = writeln!(text, "rule={id} source={source:?}");
         }
         let mut choices = templates.into_iter().collect::<Vec<_>>();
@@ -507,7 +521,7 @@ impl Scope {
         for (blocker, waiters) in reverse {
             let _ = write!(text, "blocker={} waiters=[", DescribeBlocker(blocker));
             for (at, rule, part, occurrence) in waiters {
-                let _ = write!(text, "{}/{}/{part}/{occurrence};", Command(at), rule.metadata().0);
+                let _ = write!(text, "{}/{}/{part}/{occurrence};", Command(at), rule.metadata(&self.draw_rules).0);
             }
             text.push_str("]\n");
         }
@@ -598,6 +612,8 @@ fn template_for(result: Outcome, reason: &str) -> String {
         }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
+        Outcome::DrawDomain(domain) => domain.report(reason),
+        Outcome::DrawTainted { pass, evidence } => format!("mode=ASSUMED({evidence}) outcome={} sample_only=true reason={reason}", label(pass)),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
@@ -620,6 +636,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
+        Outcome::DrawDomain(domain) => domain.category(conditional),
+        Outcome::DrawTainted { .. } => Some(8),
         Outcome::Tainted { pass: false } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,

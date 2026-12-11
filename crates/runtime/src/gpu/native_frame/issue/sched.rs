@@ -949,10 +949,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let start = w.holes.0.len();
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
             w.images.observe_image_command(at);
-            if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                super::super::draw::what_if_packet(at, c, D::what_if(&mut w.allwhy));
-            }
-            let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
+            let verdict = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.with_ctx_and_diagnostics(|cx, draw, _, allwhy| draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(allwhy)))
+            } else {
+                w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence))
+            };
             let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);

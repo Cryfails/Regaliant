@@ -1963,11 +1963,9 @@ fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool
         if res.scalar {
             watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
         } else {
-            let extent = super::ranges::vector_access(res);
-            watch.route(R::VectorReach, extent.is_some(), "finite_shader_access");
-            let len = super::ranges::linear_bytes(v, extent);
+            let extent = super::ranges::vector_access_with(res, watch);
             if !swizzled() {
-                watch.exact(R::LinearReach, len.is_some(), len);
+                super::ranges::linear_bytes_with(v, extent, watch);
             }
         }
         if swizzled() {

@@ -565,6 +565,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
+        self.binding_vsharp_with(words, user, code_base, |_| {})
+    }
+
+    pub(super) fn binding_vsharp_with(&self, words: &[Prov; 4], user: &[u32], code_base: u64, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         let mut known = [None; 4];
@@ -597,6 +601,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         if let Some(why) = first {
             if W::ENABLED {
                 super::ranges::observe_scalar_span(known, self.watch);
+                missing(known);
             }
             return Err(why);
         }

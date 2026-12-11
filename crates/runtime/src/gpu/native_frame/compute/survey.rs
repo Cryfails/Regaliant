@@ -462,6 +462,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
                         } else {
                             super::super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
+                            if !readable {
+                                super::super::ranges::observe_partial_vector_range(res, [known[0], known[1], known[2], known[3]], watch);
+                            }
                         }
                         if res.formatted { super::super::fmtbuf::observe_vsharp_format(known[3], watch); }
                     }

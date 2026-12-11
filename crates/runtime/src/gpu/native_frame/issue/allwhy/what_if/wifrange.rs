@@ -1,13 +1,16 @@
 //! Command-time observations of guest ranges and resource descriptors.
 
 use super::{At, Blocker, GuestRange, Outcome, Rule, Scope, Unrun};
-use crate::gpu::native_frame::issue::seam::BookRef;
+use crate::gpu::native_frame::{issue::seam::BookRef, ranges::NativeRangeVisit};
 use std::cell::{Cell, RefCell};
 
 pub(in crate::gpu::native_frame) mod selection;
 
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod witnesses;
+#[cfg(test)]
+#[path = "wifrange/witness_ranges.rs"]
+mod witness_ranges;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
@@ -482,6 +485,12 @@ pub(crate) trait Watch: Copy {
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>);
 
     #[inline(always)]
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let (rule, part, result, value, reason) = visit.into_parts();
+        self.record(rule, part, result, value, reason);
+    }
+
+    #[inline(always)]
     fn enabled(self) -> bool { Self::ENABLED }
 
     fn texture_components(self, _: Option<u16>) {}
@@ -582,6 +591,13 @@ impl<'a> Capture<'a> {
             }
         }
     }
+
+    fn record_check(&self, rule: RangeRule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>, native_predicate: bool) {
+        self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
+            rule: Rule::Range(rule), native_predicate, part, outcome, value, reason,
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers: Vec::new(),
+        });
+    }
 }
 
 impl Watch for &Capture<'_> {
@@ -605,10 +621,12 @@ impl Watch for &Capture<'_> {
     }
 
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
-            rule: Rule::Range(rule), part, outcome: result, value, reason,
-            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers: Vec::new(),
-        });
+        self.record_check(rule, part, result, value, reason, false);
+    }
+
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let (rule, part, result, value, reason) = visit.into_parts();
+        self.record_check(rule, part, result, value, reason, true);
     }
 
     fn writer(self, blocked: bool, range: GuestRange, book: Option<BookRef<'_>>, blanket: bool) {
@@ -647,7 +665,7 @@ impl Watch for &Capture<'_> {
         let checks = scope.checks.entry(self.at).or_default();
         let blockers = checks.last().filter(|c| c.rule == Rule::Range(RangeRule::GuestWriter)).map(|c| c.blockers.clone()).unwrap_or_default();
         checks.push(super::Check {
-            rule: Rule::Range(RangeRule::GuestContents), part: 0, value: Some(address), reason: None,
+            rule: Rule::Range(RangeRule::GuestContents), native_predicate: false, part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
             guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers,
         });

@@ -2711,13 +2711,13 @@ impl<C: Census> NativeStages<C> {
                                 if res.scalar {
                                     let _ = super::guest::scalar_vsharp_range_with(&v, watch);
                                 } else if !super::fmtbuf::swizzled(&v) {
-                                    let extent = super::ranges::vector_access(res);
-                                    let size = super::ranges::linear_bytes(&v, extent);
-                                    watch.route(R::VectorReach, extent.is_some(), "finite_shader_access");
-                                    watch.exact(R::LinearReach, size.is_some(), size);
+                                    let extent = super::ranges::vector_access_with(res, watch);
+                                    let size = super::ranges::linear_bytes_with(&v, extent, watch);
                                     super::ranges::observe_required_bytes(size, res.kind, watch);
                                     super::ranges::observe_guest_range(Some(v.base), size, watch);
                                 }
+                            } else if !res.scalar {
+                                super::ranges::observe_partial_vector_range(res, [known[0], known[1], known[2], known[3]], watch);
                             }
                         }
                         ResKind::Image => super::images::observe_texture_fields(known, None, res.written, watch),

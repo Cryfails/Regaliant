@@ -10,11 +10,10 @@ use crate::gpu::native_frame::{
         arena::RangeSet,
         seam::{Arena, BufRef, ImageUses, hole},
     },
-    ranges,
 };
 use crate::gpu::native_pass::rres_sampler;
 use ash::vk;
-use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::analysis::{Prov, Ptr};
 use std::{cell::RefCell, collections::BTreeMap};
 
 const AT: At = At {
@@ -185,36 +184,6 @@ fn guest_checks(watch: impl Watch) {
     assert!(guest.scalar_binding(&words, &[0], 0).is_err());
 }
 
-fn range_checks(watch: impl Watch) {
-    for (base, len) in [
-        (0, 0),
-        (ranges::GUEST_END - 1, 1),
-        (ranges::GUEST_END - 1, 2),
-        (ranges::GUEST_END, 0),
-    ] {
-        ranges::observe_guest_range(Some(base), Some(len), watch);
-    }
-    for kind in [ResKind::Global, ResKind::Buffer] {
-        for size in [None, Some(0), Some(17)] {
-            ranges::observe_required_bytes(size, kind, watch);
-        }
-    }
-    ranges::observe_guest_range(None, None, watch);
-    for (offset, len, align, cap) in [
-        (0, 0, 16, 16),
-        (9, 7, 16, 16),
-        (9, 8, 16, 16),
-        (u64::MAX - 1, 3, 16, u64::MAX),
-        (1 << 32, 5, 1 << 33, u64::MAX),
-        (3, u64::MAX, 16, u64::MAX),
-    ] {
-        assert_eq!(
-            ranges::storage_window_with(offset, len, align, cap, watch),
-            ranges::storage_window(offset, len, align, cap)
-        );
-    }
-}
-
 fn descriptor_checks(watch: impl Watch) {
     for w3 in [0, 1 << 31, 1 << 25, 3 << 28, 127 << 12] {
         fmtbuf::observe_vsharp_fields(Some(w3), watch);
@@ -377,15 +346,24 @@ fn coverage() -> BTreeMap<&'static str, Witness> {
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 11);
     guest_checks(&capture);
-    range_checks(&capture);
     descriptor_checks(&capture);
     table_checks(&capture);
-    ranges::witness_checks(&capture);
+    super::witness_ranges::run(&capture);
     compute::witness_checks(&capture);
+    registered(&scope)
+}
+
+fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
+        let id = check.rule.metadata().0;
+        // These owners attach a marker through their production predicates.
+        // The join enrolls the other owners as their predicates are converted.
+        if id.starts_with("range.") && !check.native_predicate {
+            continue;
+        }
         registered
-            .entry(check.rule.metadata().0)
+            .entry(id)
             .or_default()
             .mark(check.outcome, check.assumption.is_some());
     }
@@ -394,7 +372,7 @@ fn coverage() -> BTreeMap<&'static str, Witness> {
 
 const CATALOGUE: &str = include_str!("../../catalogue/wifrange.tsv");
 
-fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String> {
+fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: Option<&str>) -> Vec<String> {
     let mut missing = Vec::new();
     for (line, row) in catalogue.lines().enumerate().skip(1) {
         let fields: Vec<_> = row.split('\t').collect();
@@ -402,6 +380,9 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String>
             missing.push(format!("{} malformed catalogue row", line + 1));
             continue;
         };
+        if owner_prefix.is_some_and(|prefix| !owner.starts_with(prefix)) {
+            continue;
+        }
         if !matches!(*mode, "P" | "T" | "V" | "G" | "E") || source.is_empty() {
             missing.push(format!("{} {id} {owner}: evaluation mode/source", line + 1));
         }
@@ -446,20 +427,28 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     let known = registered.get(R::GuestAddress.metadata().0).unwrap();
     assert!(known.pass && known.fail);
     let test = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA\nplace\tunknown\tp\tobserved\tISA";
-    let issues = missing(test, &registered);
+    let issues = missing(test, &registered, None);
     assert_eq!(issues.len(), 2, "{issues:?}");
     assert!(issues.iter().all(|issue| issue.contains("unknown")));
     assert_eq!(CATALOGUE.lines().count(), 151);
     eprintln!(
         "catalogue coverage: {} of 150 rows satisfy the registered mode and both witness requirements",
-        150 - missing(CATALOGUE, &registered).len()
+        150 - missing(CATALOGUE, &registered, None).len()
     );
+
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    for outcome in [Outcome::Exact(true), Outcome::Exact(false), Outcome::Finite { encodings: 2, pass_bits: 1 }] {
+        capture.record(R::GuestAddress, 0, outcome, None, None);
+    }
+    assert!(!self::registered(&scope).contains_key(R::GuestAddress.metadata().0));
 }
 
 #[test]
-#[ignore = "full catalogue witness gate is pending; run explicitly to print the remaining rule IDs"]
 fn wifrange_every_catalogue_row_has_registered_witnesses() {
-    let missing = missing(CATALOGUE, &coverage());
+    const OWNER: &str = "ranges.rs::";
+    assert_eq!(CATALOGUE.lines().filter(|row| row.starts_with(OWNER)).count(), 42);
+    let missing = missing(CATALOGUE, &coverage(), Some(OWNER));
     assert!(
         missing.is_empty(),
         "missing {} catalogue obligations:\n{}",

@@ -628,6 +628,10 @@ impl Scope {
         for row in self.checks.values().flatten() {
             if let super::Rule::Image(rule) = row.rule { visit(rule, row.part); }
         }
+        // fixm4mem4: the folded commands' (image rule, part) pairs.
+        for (rule, part) in self.check_fold.iter().flat_map(|fold| fold.image_parts()) {
+            if let super::Rule::Image(rule) = rule { visit(rule, part); }
+        }
         for (ordinal, visit) in self.image_visits.iter().enumerate() {
             let scope = match visit.origin {
                 Origin::Ring { .. } => {

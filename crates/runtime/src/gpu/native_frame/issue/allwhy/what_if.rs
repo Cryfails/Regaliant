@@ -32,6 +32,7 @@ pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
 pub(crate) mod translation_seal;
 mod seal_fold;
+mod check_fold;
 
 pub(crate) use rdna::seal::{Off, On};
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
@@ -580,6 +581,13 @@ pub(crate) struct Scope {
     command_ends: usize,
     /// The CP queue readers' handed-over batches, taken at each command end.
     pub(in crate::gpu::native_frame) cp_seal_source: Option<fixcompa_capture::Source>,
+    /// The check records folded at each fence (fixm4mem4); built at the first fold.
+    check_fold: Option<Box<check_fold::CheckFold>>,
+    /// A CP fence has completed since the last check fold.
+    fence_since_fold: bool,
+    /// Test reference: the held path writes the check lines from the records (no fold at all).
+    #[cfg(test)]
+    held_reference: bool,
 }
 
 struct Snapshot {
@@ -907,6 +915,8 @@ impl Scope {
     }
 
     fn finish_cp_fence(&mut self, result: Result<(), &'static str>, _: Option<wifcomp::NativePredicate>) {
+        // fixm4mem4: the next command end folds every ended command's checks.
+        self.fence_since_fold = true;
         for (at, index) in self.cp_completion.drain(..) {
             let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
             visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
@@ -962,6 +972,10 @@ impl Scope {
     }
 
     fn table_probe_complete(&mut self, at: At, resource: usize) {
+        // A table probe's command stays unfolded until its job runs; a fold before the job was queued is named.
+        if self.check_fold.as_ref().is_some_and(|fold| fold.has_chunks(at)) {
+            self.events.insert(format!("check_fold_late_removal q{} #{} table_probe_complete", at.queue, at.seq));
+        }
         if let Some(checks) = self.checks.get_mut(&at) {
             checks.retain(|check| !(check.rule == Rule::Range(wifrange::RangeRule::TableNullSelected)
                 && check.part == 2 && check.site.is_some_and(|site| site.stage == "compute" && site.resource == Some(resource))));
@@ -970,9 +984,13 @@ impl Scope {
 
     fn table_slot_fallbacks(&mut self) {
         use wifrange::{RangeRule, selection::Domain};
-        for (&at, checks) in &mut self.checks {
-            let mut unresolved = BTreeMap::new();
-            for check in checks.iter() {
+        // fixm4mem4: a folded command's TableSelection lines are its fold summary (after every withdrawal).
+        let folded = self.check_fold.as_ref().map(|fold| fold.table_site_commands().copied().collect::<BTreeSet<_>>()).unwrap_or_default();
+        let commands = self.checks.keys().copied().chain(folded).collect::<BTreeSet<_>>();
+        for at in commands {
+            let mut unresolved = self.check_fold.as_ref().map(|fold| fold.table_domains(at)).unwrap_or_default();
+            unresolved.retain(|&(stage, resource), _| !(stage == "compute" && self.table_slots_observed.contains(&(at, resource))));
+            for check in self.checks.get(&at).into_iter().flatten() {
                 let Some(site) = check.site else { continue };
                 if check.rule != Rule::Range(RangeRule::TableSelection) || check.part != 0 {
                     continue;
@@ -987,6 +1005,10 @@ impl Scope {
                     _ => domain.unproved(),
                 }
             }
+            if unresolved.is_empty() {
+                continue;
+            }
+            let checks = self.checks.entry(at).or_default();
             for ((stage, resource), domain) in unresolved {
                 checks.push(Check {
                     rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
@@ -1338,7 +1360,8 @@ impl Scope {
             let blocked = self.residual.entry(row.at).or_default();
             for name in &row.evidence.unknown {
                 if &**name != "indirect_args_words"
-                    || !self.checks.get(&row.at).is_some_and(|checks| checks.iter().any(|check| check.rule == Rule::IndirectGroups)) {
+                    || !(self.checks.get(&row.at).is_some_and(|checks| checks.iter().any(|check| check.rule == Rule::IndirectGroups))
+                        || self.check_fold.as_ref().is_some_and(|fold| fold.has_indirect_groups(row.at))) {
                     blocked.insert(name.to_string());
                 }
             }
@@ -1354,12 +1377,20 @@ impl Scope {
     /// check records, cost O(held) per 1,000 commands.
     pub(crate) fn command_end(&mut self) {
         self.fold_command();
+        // fixm4mem4: after a fence every ended command's checks are folded and freed.
+        #[cfg(test)]
+        let fold = !self.held_reference;
+        #[cfg(not(test))]
+        let fold = true;
+        if fold && std::mem::take(&mut self.fence_since_fold) {
+            self.fold_checks(true);
+        }
         self.command_ends += 1;
         if self.command_ends % seal_fold::HELD_LINE_EVERY == 0 {
             let held = self.held();
             let (folds, folded) = self.fold_counts();
-            eprintln!("whatif_held commands={} events={} bytes={} folds={folds} folded_events={folded}",
-                self.command_ends, held.events, held.bytes);
+            eprintln!("whatif_held commands={} events={} bytes={} folds={folds} folded_events={folded} checks={} check_bytes={}",
+                self.command_ends, held.events, held.bytes, held.checks, held.check_bytes);
         }
     }
 
@@ -1390,11 +1421,18 @@ impl Scope {
         // wiftrans::report_sealed's place is after the shader checks below; its folded lines are taken now.
         let mut shader_seals = String::new();
         self.report_folded_shader_seals(&mut shader_seals);
-        let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
-        let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
-        let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
-        let mut used = BTreeSet::new();
-        let mut shader_visits = BTreeSet::new();
+        // fixm4mem4: whatever no fence folded goes through the same fold; the check lines below are read
+        // back from it in command order (the held reference writes them from the records).
+        #[cfg(test)]
+        let held_reference = self.held_reference;
+        #[cfg(not(test))]
+        let held_reference = false;
+        if !held_reference {
+            self.fold_checks(false);
+        }
+        let mut section = check_fold::CheckSection::default();
+        #[cfg(test)]
+        let mut per_reason = BTreeMap::<&'static str, BTreeMap<At, u8>>::new();
         let (mut classified, mut unresolved, image_open) = self.report_image_visits(text);
         if !self.draw_carry.is_empty() {
             self.draw_carry.sort_unstable_by_key(|c| (c.key, c.incarnation));
@@ -1409,7 +1447,8 @@ impl Scope {
             }
         }
         let mut open = self.tails.len() + self.events.len() + image_open;
-        let commands = self.packets.keys().chain(self.checks.keys()).chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
+        let commands = self.packets.keys().chain(self.checks.keys()).chain(self.check_fold.iter().flat_map(|fold| fold.commands()))
+            .chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
         for at in &commands {
             let _ = write!(text, "command={} frame={frame} submit={} packet={:#x} id={}", Command(*at), at.submit, at.packet, at.cmd());
             if let Some(packet) = self.packets.get(at) {
@@ -1422,98 +1461,12 @@ impl Scope {
                 let _ = write!(text, " verdict={verdict:?} first={first:?}");
             }
             text.push('\n');
-            let mut occurrences = BTreeMap::new();
-            for check in self.checks.get(at).into_iter().flatten() {
-                used.insert(check.rule);
-                let occurrence = occurrences.entry((check.rule, check.part, check.records)).or_insert(0usize);
-                let (id, default_reason, _) = check.rule.metadata_with_draw(&self.draw_rules);
-                let reason = check.reason.unwrap_or(default_reason);
-                if let Rule::WifTrans(_) = check.rule {
-                    shader_visits.insert((id, reason));
-                }
-                let executable = !check.records.is_some_and(wifdraw::RecordSet::not_selected);
-                let category = category(check.outcome, check.guard != Default::default() || check.range_guard.is_some() || check.assumption.is_some());
-                if executable && reason != "-" && let Some(category) = category {
-                    *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
-                }
-                if matches!(check.outcome, Outcome::Residual(_) | Outcome::Unresolved(_) | Outcome::ProbeOverflow { .. }) { unresolved += 1; } else { classified += 1; }
-                let size = templates.len();
-                let template = *templates.entry((check.outcome, reason)).or_insert(size);
-                let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
-                if let (true, Some(class)) = (executable, category) {
-                    let status = match class {
-                        1 => "failing_now",
-                        2 => "failing_after_assumptions",
-                        4 => "value_dependent",
-                        _ => "unresolved_or_tainted",
-                    };
-                    let _ = write!(text, " finding={status} reason={reason:?}");
-                }
-                if let Some(records) = check.records {
-                    records.write_to(text);
-                }
-                if let Some(native) = check.native {
-                    text.push_str(" survey_predicate=yes");
-                    native.write_branch(text);
-                }
-                if let Some(native) = check.image_native {
-                    let _ = write!(text, " native_predicate=1{}", native.branch_suffix());
-                }
-                match check.predicate {
-                    Some(wifrange::PredicateVisit::Branch { id, edge }) => {
-                        let _ = write!(text, " predicate={id} branch={}", edge.name());
-                    }
-                    Some(wifrange::PredicateVisit::StorageBinding { id, edge }) => {
-                        let _ = write!(text, " predicate={id} branch={} binding=storage_buffer", edge.name());
-                    }
-                    Some(wifrange::PredicateVisit::Probe { id, edge }) => {
-                        let _ = write!(text, " predicate={id} probe={}", edge.name());
-                    }
-                    Some(wifrange::PredicateVisit::Partition { id, proof }) => {
-                        let _ = write!(text, " predicate={id} partition={proof}");
-                    }
-                    None => {}
-                }
-                if check.has_native_predicate() {
-                    text.push_str(" native_predicate=true");
-                    if let Some((predicate, branch, pass)) = check.decisive_branch() {
-                        let _ = write!(text, " predicate={predicate} branch={branch} branch_pass={pass}");
-                    }
-                }
-                if let Some(value) = check.value {
-                    let _ = write!(text, " operand={value}");
-                }
-                if check.guard != Default::default() {
-                    text.push_str(" applicability=");
-                    for (i, guard) in self.guards.terms(check.guard).enumerate() {
-                        if i != 0 { text.push_str("&&"); }
-                        let _ = write!(text, "({guard})");
-                    }
-                }
-                if let Some(site) = check.site {
-                    if !site.stage.is_empty() { let _ = write!(text, " stage={}", site.stage); }
-                    if let Some(resource) = site.resource { let _ = write!(text, " slot={resource}"); }
-                    if let Some(row) = site.row { let _ = write!(text, " row={row}"); }
-                }
-                if let Some(predicate) = check.range_native {
-                    let _ = write!(text, " predicate={} predicate_line={}", predicate.name, predicate.source.line());
-                }
-                if let Some(guard) = check.range_guard {
-                    let _ = write!(text, " applicability={guard}");
-                }
-                if let Some(assumption) = check.assumption {
-                    let _ = write!(text, " assumption={assumption}");
-                }
-                if !check.blockers.is_empty() {
-                    text.push_str(" blockers=[");
-                    for blocker in &check.blockers {
-                        let _ = write!(text, "{};", DescribeBlocker(*blocker));
-                        reverse.entry(*blocker).or_default().push((*at, check.rule, check.part, *occurrence));
-                    }
-                    text.push(']');
-                }
-                text.push('\n');
-                *occurrence += 1;
+            #[cfg(test)]
+            if held_reference {
+                self.held_check_lines(at, frame, &mut section, &mut per_reason, text);
+            }
+            if !held_reference && let Some(fold) = self.check_fold.as_mut() {
+                fold.emit(*at, &mut section, text);
             }
             for check in self.residual.get(at).into_iter().flatten() {
                 let _ = writeln!(text, "check={check:?} mode=unvisited outcome=UNRESOLVED coverage=operands_or_evaluator_unavailable");
@@ -1532,6 +1485,13 @@ impl Scope {
                 spill.drain_if_full(text);
             }
         }
+        #[cfg(test)]
+        for (reason, commands) in per_reason {
+            section.reasons.insert(reason, CategoryCounts::of(commands.into_values()));
+        }
+        let check_fold::CheckSection { used, templates, reverse, reasons: per_reason, shader_visits, classified: checked, unresolved: unchecked } = section;
+        classified += checked;
+        unresolved += unchecked;
         let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
         let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
         let count = wifrange::RangeRule::ALL.len() + 1;
@@ -1574,8 +1534,7 @@ impl Scope {
         for cause in self.events {
             let _ = writeln!(text, "frame_event={cause:?} coverage=unattributed");
         }
-        for (reason, commands) in per_reason {
-            let counts = CategoryCounts::of(commands.into_values());
+        for (reason, counts) in per_reason {
             counts.text(text, reason);
             totals.reasons.entry(reason.to_owned()).or_default().add(counts);
         }
@@ -1889,17 +1848,23 @@ struct CategoryCounts {
 }
 
 impl CategoryCounts {
+    #[cfg(test)]
     fn of(masks: impl Iterator<Item = u8>) -> Self {
         let mut result = Self::default();
         for mask in masks {
-            result.now += usize::from(mask & 1 != 0);
-            result.assumed += usize::from(mask & 2 != 0);
-            result.dependent += usize::from(mask & 4 != 0);
-            result.unresolved += usize::from(mask & 8 != 0);
-            result.overlap += usize::from(mask.count_ones() > 1);
-            result.union += 1;
+            result.add_mask(mask);
         }
         result
+    }
+
+    /// One command's mask for the reason.
+    fn add_mask(&mut self, mask: u8) {
+        self.now += usize::from(mask & 1 != 0);
+        self.assumed += usize::from(mask & 2 != 0);
+        self.dependent += usize::from(mask & 4 != 0);
+        self.unresolved += usize::from(mask & 8 != 0);
+        self.overlap += usize::from(mask.count_ones() > 1);
+        self.union += 1;
     }
 
     fn add(&mut self, other: Self) {

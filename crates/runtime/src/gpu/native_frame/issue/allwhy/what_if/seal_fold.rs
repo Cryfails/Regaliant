@@ -94,6 +94,10 @@ type ImageSealCap = replay::LineCap<(&'static str, &'static str, &'static str, O
 pub(crate) struct Held {
     pub(crate) events: usize,
     pub(crate) bytes: usize,
+    /// The check records still held (fixm4mem4: the commands since the last fence and pinned ones).
+    pub(crate) checks: usize,
+    /// Their bytes with the check fold's in-memory summary.
+    pub(crate) check_bytes: usize,
 }
 
 impl Held {
@@ -123,9 +127,8 @@ impl Scope {
         }
         held.bytes += self.range_expected.capacity() * size_of::<rdna::seal::Input>()
             + self.replay_findings.capacity() * size_of::<super::ReplayFinding>();
-        held.bytes += self.checks.values().map(|checks| checks.capacity() * size_of::<super::Check>()
-            + checks.iter().map(|check| check.blockers.capacity() * size_of::<super::Blocker>()).sum::<usize>()
-            + size_of::<(super::At, Vec<super::Check>)>()).sum::<usize>();
+        (held.checks, held.check_bytes) = self.held_checks();
+        held.bytes += held.check_bytes;
         held.bytes += self.fold.as_ref().map_or(0, |fold| fold.held_bytes());
         held
     }

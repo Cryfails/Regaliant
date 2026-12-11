@@ -864,11 +864,14 @@ fn target_preflights(record: &mut dyn FnMut(&Scope)) {
         len: 1,
     });
     let legal = emit(&rig.0, &regs, Some(0), None);
-    assert_verdict(&legal, "draw.target.refill_plan", true);
+    // The refill plan is sealed where the recording path adopts it; the survey only names that it needs the recording.
+    let unresolved = |scope: &Scope| test_checks(scope, AT, "draw.target.refill_plan").iter().all(|(_, outcome, _)|
+        matches!(outcome, Outcome::Unresolved("target_refill_requires_recording")));
+    assert!(unresolved(&legal));
     record(&legal);
     rig.0.active.surfaces.get_mut(&COLOR).unwrap().samples = 2;
     let msaa = emit(&rig.0, &regs, Some(0), None);
-    assert_verdict(&msaa, "draw.target.refill_plan", false);
+    assert!(unresolved(&msaa));
     record(&msaa);
     write(&mut regs, 0x28c6c, 7 << 26);
     record(&emit(&rig.0, &regs, Some(0), None));

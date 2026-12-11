@@ -1445,3 +1445,140 @@ pub(crate) fn cube_extent_domains() -> WitnessBatch {
     assert!(!plain.cube_ok);
     images.contents.ledger.diagnostics.what_if_visits().unwrap().take_sealed()
 }
+
+use super::super::fixm2a2_writers::{audit_rows, writer_case, writer_recorder, writer_recorder_for};
+
+/// Every fixm2a2 writer batch with the exact inputs its decisions were made on.
+pub(crate) fn fixm2a2_writer_batches() -> (Vec<WitnessBatch>, Vec<Input>) {
+    use super::super::fixm2a2_writers::{creation_batch, depth_batch, sparse_batch};
+    let (mut batches, mut inputs) = (Vec::new(), Vec::new());
+    for (batch, expected) in [refill_writer_batch(), creation_batch(), depth_batch(), sparse_batch()] {
+        batches.push(batch);
+        inputs.extend(expected);
+    }
+    (batches, inputs)
+}
+
+fn refill_writer_batch() -> (WitnessBatch, Vec<Input>) {
+    use super::super::issue::allwhy::writer_log::{Home, ImageVersion, Resource, Strength};
+    use super::super::refill::{REFILL_HOME_ROW, REFILL_NEWER_ROW, REFILL_SYNC_ROW, Route};
+    use super::super::tests::refill::Arn;
+
+    let mut images = fixture();
+    let base = REFILL_BASE;
+    let levels = (1, 1);
+    let layers = (0, 1);
+    let held = refill_surface(vk::Format::R8G8B8A8_UNORM, 56);
+    let (start, end) = held.cell_span(levels.0, layers.0).unwrap();
+    let range = GuestRange { base: start, len: end - start };
+    let len = held.slice.unwrap() as usize;
+    let image = ImageVersion { incarnation: held.image.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(), mip: 0, layer: 0, home: Home::Resident };
+    hold_refill_surface(&mut images, held, levels.0);
+    let caps = TransferCaps::default();
+    let read = |images: &NativeImages<Diagnostics>, arena: &dyn Arena, rec: &dyn Recorder| {
+        images.refill_plan_at(arena, base, levels, layers, caps, &|| true, false, Some(rec))
+    };
+    let mut cases = 0;
+
+    let recorder = writer_recorder(range, None);
+    let arena = Arn::new(base, len);
+    arena.record_device_write(range);
+    writer_case(&images.contents.ledger.diagnostics, REFILL_NEWER_ROW, "arena_covers_after_image");
+    assert_eq!(read(&images, &arena, &recorder).unwrap().unwrap().cells[0].route, Route::Device);
+    cases += 1;
+
+    let stamp = super::super::issue::arena::write_stamp();
+    images.contents.ledger.latest_layer.insert((base, 0), stamp);
+    writer_case(&images.contents.ledger.diagnostics, REFILL_NEWER_ROW, "arena_not_newer");
+    assert_eq!(read(&images, &arena, &recorder).unwrap().unwrap().cells[0].route, Route::Device);
+    writer_case(&images.contents.ledger.diagnostics, REFILL_HOME_ROW, "arena_device_written");
+    assert_eq!(read(&images, &arena, &recorder).unwrap().unwrap().cells[0].route, Route::Device);
+    cases += 2;
+
+    // A host-visible arena placement can supply a native buffer with no
+    // device-written interval. The CPU route still needs readable host bytes.
+    let cpu = OneRun { base, bytes: vec![0; len], save_holes: Vec::new() };
+    writer_case(&images.contents.ledger.diagnostics, REFILL_HOME_ROW, "arena_host_visible");
+    assert_eq!(read(&images, &cpu, &recorder).unwrap().unwrap().cells[0].route, Route::Cpu);
+    cases += 1;
+
+    // An ambiguous or unrecorded writer is a named refusal of the attribution, never a witness.
+    let ambiguous = writer_recorder(range, Some(Strength::May));
+    writer_case(&images.contents.ledger.diagnostics, REFILL_HOME_ROW, "arena_device_written");
+    assert_eq!(read(&images, &arena, &ambiguous).unwrap().unwrap().cells[0].route, Route::Device);
+    let unknown = writer_recorder(GuestRange { base: end, len: range.len }, None);
+    assert_eq!(read(&images, &arena, &unknown).unwrap().unwrap().cells[0].route, Route::Device);
+
+    // The sync a layer owes: nothing when the arena holds the newest bytes, the layer when the image does, a refusal
+    // when the order of the two homes cannot be proven. The writer is the held image's own recorded write.
+    // A one-level image: its resident version is named by one (incarnation, aspect, mip, layer).
+    let one_level = || {
+        let layout = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 512, height: 512, levels: 1, slices: 2, linear_pitch: None,
+        }).unwrap();
+        super::super::tests::refill::entry(REFILL_BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 2)
+    };
+    let len = one_level().slice.unwrap() as usize;
+    let layer_range = GuestRange { base: REFILL_BASE, len: len as u64 };
+    let held_again = |filled: (u32, u32), recorded: bool, proven: bool| {
+        let mut entry = one_level();
+        entry.filled = filled;
+        let mut images = fixture();
+        hold_refill_surface(&mut images, entry, 0);
+        if recorded {
+            images.contents.ledger.latest_layer.insert((base, 0), super::super::issue::arena::write_stamp());
+            images.contents.ledger.recorded.insert((base, 0, 0));
+        }
+        if proven {
+            // A command wrote every texel of the layer.
+            images.contents.ledger.cover.insert((base, 0, 0),
+                super::super::cover::Cover::of_rect((0, 0, 512, 512), (512, 512)).unwrap());
+        }
+        images
+    };
+    let recorder = writer_recorder_for(layer_range, Resource::Image(image), None);
+    // An arena that keeps write stamps and holds no device write: the order of the two homes is provable.
+    let cpu = Arn::new(base, len);
+    let sync = |images: &NativeImages<Diagnostics>, class: &'static str| {
+        writer_case(&images.contents.ledger.diagnostics, REFILL_SYNC_ROW, class);
+        images.refill_plan_at(&cpu, base, (0, 0), layers, caps, &|| true, false, Some(&recorder))
+    };
+    let mut current = held_again((0, 0), false, false);
+    assert_eq!(current.guest_sync_refusal_of(&cpu, layer_range), None);
+    assert!(!current.guest_sync_owed_of(&cpu, layer_range));
+    assert!(sync(&current, "sync_current").unwrap().unwrap().sync.is_empty());
+    let mut owed = held_again((0, 0), true, true);
+    assert_eq!(owed.guest_sync_refusal_of(&cpu, layer_range), None);
+    assert!(owed.guest_sync_owed_of(&cpu, layer_range));
+    assert_eq!(sync(&owed, "sync_owed").unwrap().unwrap().sync, [layer_range]);
+    let mut refused = held_again((5, 4), true, false);
+    assert!(refused.guest_sync_refusal_of(&cpu, layer_range).is_some());
+    assert!(sync(&refused, "sync_refused").is_err());
+    cases += 3;
+    // The syncing stores' own diagnostics hold the witnesses of the three cases.
+    let mut batch = WitnessBatch::default();
+    let mut inputs = Vec::new();
+    for store in [&current, &owed, &refused] {
+        store.contents.ledger.diagnostics.what_if(|visits| {
+            inputs.extend(std::mem::take(&mut visits.writer_fixture_inputs));
+            batch.append(visits.take_sealed());
+        });
+    }
+    images.contents.ledger.diagnostics.what_if(|visits| {
+        inputs.extend(std::mem::take(&mut visits.writer_fixture_inputs));
+        batch.append(visits.take_sealed());
+    });
+    assert_eq!(inputs.len(), cases);
+    // The held surfaces own no device image: let the stores go without a device.
+    for store in [&mut current, &mut owed, &mut refused, &mut images] {
+        store.active.surfaces.clear();
+    }
+    (batch, inputs)
+}
+
+#[test]
+fn fixm2a2_refill_writer_batch() {
+    use super::super::refill::{REFILL_HOME_ROW, REFILL_NEWER_ROW, REFILL_SYNC_ROW};
+    let (batch, expected) = refill_writer_batch();
+    audit_rows(batch, expected, &[REFILL_NEWER_ROW, REFILL_HOME_ROW, REFILL_SYNC_ROW]);
+}

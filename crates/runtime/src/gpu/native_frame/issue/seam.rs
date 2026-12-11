@@ -2791,6 +2791,21 @@ pub(crate) mod fakes {
         }
     }
 
+    /// Unit fixture for a normal recorder consumer with the replay writer index attached.
+    #[derive(Default)]
+    pub(crate) struct WriterRecorder(pub(crate) super::super::allwhy::writer_log::WriterFences);
+
+    impl Recorder for WriterRecorder {
+        fn writer_log(&self) -> Option<&super::super::allwhy::writer_log::WriterFences> { Some(&self.0) }
+        fn cmd(&mut self) -> vk::CommandBuffer { panic!("writer fixture must stop before Vulkan commands") }
+        fn buffer_use(&mut self, _: BufRef, _: Use) { panic!("unexpected buffer recording") }
+        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) { panic!("unexpected image recording") }
+        fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { unreachable!() }
+        fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { unreachable!() }
+        fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { unreachable!() }
+        fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { unreachable!() }
+    }
+
     /// Every lookup misses.
     pub struct NoShaders;
 

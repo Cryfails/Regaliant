@@ -526,7 +526,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
     /// semaphore value, `Spine::queue_bind`, so the frame's uses run after it).
-    pub(in crate::gpu::native_frame::images) fn sparse_try(&mut self, io: &mut Io<'_>, p: &Plan, ci: &vk::ImageCreateInfo<'_>, aspect: vk::ImageAspectFlags) -> Made {
+    pub(in crate::gpu::native_frame::images) fn sparse_try<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>,
+        io: &mut Io<'_>, p: &Plan, ci: &vk::ImageCreateInfo<'_>, aspect: vk::ImageAspectFlags,
+    ) -> Made {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         let slice = p.layout.as_ref().ok().map(|l| l.slice_size);
         // The bytes the image's span covers: the layout's, else the extent a layout refusal still names, else its first byte.
@@ -581,7 +584,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 |evaluation| take_depth_registration(evaluation, p.depth_layout, which, layout, p.base, p.levels, p.layers, &stencil),
                 || take_depth_registration(&mut Evaluation::<Off>::off(), p.depth_layout, which, layout, p.base, p.levels, p.layers, &stencil));
             if let Err(why) = checked {
-                return Made::Refused(why);
+                return rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_layout_refused", Made::Refused(why));
             }
         }
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.
@@ -780,7 +783,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
         }
         self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, stencil: guest.map(Box::new), units, mask: mask.clone(), view: p.view });
-        Made::Sparse(SparseMade { image, id, mask })
+        rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_allocated", Made::Sparse(SparseMade { image, id, mask }))
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn admit_sparse_target<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>,
+        io: &mut Io<'_>, p: &Plan, ci: &vk::ImageCreateInfo<'_>, aspect: vk::ImageAspectFlags,
+    ) -> Made {
+        let sparse = self.sparse_try(evaluation, io, p, ci, aspect);
+        rdna::consume_decision!(P, evaluation, "draw.target.create_attempt.sparse_consume", sparse)
     }
 
     #[inline(always)]

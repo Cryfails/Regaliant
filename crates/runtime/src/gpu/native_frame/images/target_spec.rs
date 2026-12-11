@@ -2462,12 +2462,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let result = visit.with_target_evaluation(REFILL_RESULT_ROW, "target_refill", target_slot(part),
                 Provenance::Exact { facts: "actual target image, selected subresources, refill plan and recording" },
                 generation, 0, (self, io),
-                |evaluation, _, (images, io)| images.refill_for_draw_target(evaluation, io, base, layers),
-                |_, (images, io)| images.refill_for_draw_target(&mut Evaluation::off(), io, base, layers));
+                |evaluation, visit, (images, io)| images.refill_for_draw_target(evaluation, io, base, layers, Some((part, visit))),
+                |_, (images, io)| images.refill_for_draw_target(&mut Evaluation::off(), io, base, layers, None));
             visit.named(REFILL, part, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
             return result;
         }
-        self.refill_for_draw_target(&mut Evaluation::off(), io, base, layers)
+        self.refill_for_draw_target(&mut Evaluation::off(), io, base, layers, None)
     }
 
     #[inline(always)]

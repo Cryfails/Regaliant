@@ -1,5 +1,6 @@
 //! Restore distinct saved DB samples through ordinary Vulkan attachment operations.
 
+use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
@@ -125,10 +126,20 @@ const SEAL_SCRATCH: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     ..SEAL_PATTERN
 };
 
-const SEAL_RAW_SOURCE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+pub(in crate::gpu::native_frame::images) const SEAL_RAW_SOURCE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     check: "image.depth.restore.raw_source_check",
     prerequisite: "plane byte range",
     ..SEAL_PATTERN
+};
+
+pub(in crate::gpu::native_frame::images) const METADATA_RECT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.depth.restore.metadata_rect_source",
+    prerequisite: "each clear, expanded or unproven HTILE rect", ..SEAL_RAW_SOURCE
+};
+
+pub(in crate::gpu::native_frame::images) const RESTORE_SOURCE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.depth.restore.source", part: "0|1",
+    prerequisite: "aspect, layout and saved/current source", ..SEAL_RAW_SOURCE
 };
 
 const SEAL_PATTERN: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -748,14 +759,79 @@ fn metadata_route(v: &mut w::Visits, plane: depth_layout::PlaneLayout, layer: u3
     has_htile
 }
 
+#[cfg(test)]
 fn metadata_source(v: &mut w::Visits, source: TileSource) {
-    // Include the 32-bit clear payload. Expanded raw bytes use the command-time range check separately.
     let (value, reason) = match source {
         TileSource::Expanded => (0, None),
         TileSource::Clear(value) => ((1u64 << 32) | u64::from(value), None),
         TileSource::Unproven(why) => (2u64 << 32, Some(why)),
     };
-    wi::tainted(v, RestoreProof(()), wi::METADATA_RECT_SOURCE, 0, "version_matched_htile_tile_source", reason.is_none(), value, reason);
+    v.image_shadow(wi::METADATA_RECT_SOURCE, 0, Outcome::Exact(reason.is_none()), Some(value), reason);
+}
+
+#[inline(always)]
+fn decide_metadata_rect<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, source: TileSource,
+) -> Result<Option<u32>, &'static str> {
+    match source {
+        TileSource::Expanded => rdna::decide!(P, evaluation, "image.depth.metadata_rect.expanded", Ok(None)),
+        TileSource::Clear(value) => rdna::decide!(P, evaluation, "image.depth.metadata_rect.clear", Ok(Some(value))),
+        TileSource::Unproven(why) => rdna::decide!(P, evaluation, "image.depth.metadata_rect.unproven", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_metadata_rect<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, source: TileSource,
+) -> Result<Option<u32>, &'static str> {
+    let source = decide_metadata_rect(evaluation, source);
+    rdna::consume_decision!(P, evaluation, "image.depth.metadata_rect.consume", source)
+}
+
+#[inline(always)]
+fn decide_restore_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, range: GuestRange,
+) -> bool {
+    if arena.gpu_written(range) {
+        rdna::decide!(P, evaluation, "image.depth.restore.buffer_source.device", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.depth.restore.buffer_source.raw", false)
+    }
+}
+
+#[inline(always)]
+fn take_restore_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, range: GuestRange,
+) -> bool {
+    let source = decide_restore_buffer(evaluation, arena, range);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.buffer_source.consume", source)
+}
+
+/// The metadata rect's source, taken where the executed-write index names the writer of the HTILE bytes it was read from.
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn select_metadata_rect<D: ImageDiagnostics>(
+    diag: &D, rec: &dyn Recorder, htile_bytes: Option<GuestRange>, source: TileSource,
+) -> Result<Option<u32>, &'static str> {
+    match htile_bytes {
+        Some(range) if D::WHAT_IF => w::with_image_writer(diag, Some(rec), METADATA_RECT_ROW, range,
+            ReadVersion::Ordered(Resource::Buffer), |evaluation| match evaluation {
+                Some(evaluation) => take_metadata_rect(evaluation, source),
+                None => take_metadata_rect(&mut Evaluation::<SealOff>::off(), source),
+            }),
+        _ => take_metadata_rect(&mut Evaluation::<SealOff>::off(), source),
+    }
+}
+
+/// Whether the plane bytes are a device-written buffer, taken where the executed-write index names their writer.
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn select_restore_buffer<D: ImageDiagnostics>(
+    diag: &D, rec: &dyn Recorder, arena: &dyn Arena, range: GuestRange,
+) -> bool {
+    w::with_image_writer(diag, Some(rec), RESTORE_SOURCE_ROW, range, ReadVersion::Ordered(Resource::Buffer),
+        |evaluation| match evaluation {
+            Some(evaluation) => take_restore_buffer(evaluation, arena, range),
+            None => take_restore_buffer(&mut Evaluation::<SealOff>::off(), arena, range),
+        })
 }
 
 fn stage_geometry<D: ImageDiagnostics>(diag: &D, ms: &detile::MsaaLayout, samples: u32, plane: DsPlane, layer: u32)
@@ -1437,23 +1513,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         });
-        if D::WHAT_IF && setup.is_err() {
-            // Each metadata read can itself record a raw-source check. Keep it outside the visit sink's borrow.
-            let mut shadow_tiles = MetadataCache::default();
-            for which in [DsPlane::Depth, DsPlane::Stencil].into_iter().filter(|&which| e.aspect.contains(aspect(which))) {
-                let Ok(plane) = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which)) else { continue };
-                if plane.is_plain() { continue }
-                for layer in p.skip_layers..p.layers {
-                    let regions = self.htile_regions(io.arena, &mut shadow_tiles, plane, e.format, which,
-                        (p.width, p.height), p.samples, layer, rect(p.width, p.height));
-                    self.contents.ledger.diagnostics.what_if(|v| match regions {
-                        Ok(regions) => for (_, source) in regions { metadata_source(v, source); },
-                        Err(why) => v.check(wi::METADATA_RECT_SOURCE, 0,
-                            Outcome::Unresolved("unavailable_versioned_htile_rectangles"), Some(u64::from(layer)), Some(why)),
-                    });
-                }
-            }
-        }
         match setup {
             Ok((cache, pattern)) => {
                 for which in [DsPlane::Depth, DsPlane::Stencil] {
@@ -1499,23 +1558,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 let full = rect(p.width, p.height);
                                 let regions = self.htile_regions(io.arena, &mut htile_cache, plane, e.format, which,
                                     (p.width, p.height), p.samples, layer, full);
-                                self.contents.ledger.diagnostics.what_if(|v| match &regions {
-                                    Ok(regions) => for (_, source) in regions {
-                                        metadata_source(v, *source);
-                                    },
-                                    Err(why) => v.check(wi::METADATA_RECT_SOURCE, 0,
-                                        Outcome::Unresolved("unavailable_versioned_htile_rectangles"), Some(u64::from(layer)), Some(*why)),
-                                });
                                 let regions = regions?;
                                 if regions.as_slice() != [(full, TileSource::Expanded)] {
                                     let mut complete = true;
                                     let mut raw = None;
+                                    let htile_bytes = if D::WHAT_IF { plane.raw_metadata(layer).ok().flatten().map(|(range, _)| range) } else { None };
                                     for (clip, source) in regions {
                                         let region = Rectangle { plane: which, layer, level: 0, rect: clip };
+                                        let source = select_metadata_rect(&self.contents.ledger.diagnostics, &*io.rec, htile_bytes, source);
                                         let next = match source {
-                                            TileSource::Expanded => {
+                                            Ok(None) => {
                                                 let raw = raw.get_or_insert_with(|| {
-                                                    self.raw_restore_source_check(io.arena, range)?;
+                                                    self.raw_restore_source_check(io, range)?;
                                                     let mut bytes = raw_bytes(&self.contents.ledger.diagnostics, range.len, which)?;
                                                     let read = io.arena.read(range, &mut bytes);
                                                     if let Err(why) = read {
@@ -1538,11 +1592,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                                     Ok(())
                                                 })
                                             }
-                                            TileSource::Clear(value) => {
+                                            Ok(Some(value)) => {
                                                 clears.push(ClearRegion { region, value });
                                                 Ok(())
                                             }
-                                            TileSource::Unproven(why) => Err(why),
+                                            Err(why) => Err(why),
                                         };
                                         if let Err(why) = next {
                                             self.observe_image_result(ImageStage::DepthRestoreSource, &next, || Some(depth_region(p, e, region)));
@@ -1557,7 +1611,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 }
                             }
                             let (stride, size) = stage_geometry(&self.contents.ledger.diagnostics, ms, p.samples, which, layer)?;
-                            if io.arena.gpu_written(range) {
+                            let device = select_restore_buffer(&self.contents.ledger.diagnostics, &*io.rec, io.arena, range);
+                            if device {
                                 // Unknown depth codes need an exact source and route.
                                 // All possible raw stencil bytes are exact in the stencil pipeline.
                                 let job = Samples {
@@ -1573,7 +1628,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 device_bytes = end;
                                 return Ok(None);
                             }
-                            let source = self.raw_restore_source_check(io.arena, range);
+                            let source = self.raw_restore_source_check(io, range);
                             if let Err(why) = source {
                                 record_values(&self.contents.ledger.diagnostics, e, &Err(why), false);
                                 self.contents.ledger.diagnostics.what_if(|v| {
@@ -1694,12 +1749,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         result
     }
 
-    fn raw_restore_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
-        let result = w::with_image_evaluation(&self.contents.ledger.diagnostics, SEAL_RAW_SOURCE, SEAL_RAW_SOURCE.prerequisite,
-            |eval| self.take_raw_source(eval, arena, range),
-            || self.raw_source(arena, range));
-        self.contents.ledger.diagnostics.what_if(|v| observe_raw_source(v, range, &result));
-        result
+    pub(in crate::gpu::native_frame::images) fn raw_restore_source_check(&self, io: &Io<'_>, range: GuestRange) -> Result<(), &'static str> {
+        w::with_image_writer(&self.contents.ledger.diagnostics, Some(&*io.rec), SEAL_RAW_SOURCE,
+            range, ReadVersion::Ordered(Resource::Buffer), |evaluation| match evaluation {
+                Some(evaluation) => self.take_raw_source(evaluation, io.arena, range),
+                None => self.raw_source(io.arena, range),
+            })
     }
 
     fn raw_source(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {

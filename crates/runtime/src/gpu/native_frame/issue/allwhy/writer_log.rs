@@ -795,6 +795,44 @@ pub(crate) struct RecordedWrites<'a> {
 }
 
 impl WriterFences {
+    /// Hold the command-time prefix before touching the read operand. The
+    /// existing index excludes cancelled writes and checks the recorder fence.
+    pub(crate) fn image_source(
+        &self, range: GuestRange, read: ReadVersion,
+    ) -> Result<(WriterOwner, WriteVersion, u64), &'static str> {
+        let end = range.base.checked_add(range.len).ok_or("writer_unrecorded")?;
+        if range.base == end {
+            return Err("writer_unrecorded");
+        }
+        let mut index = self.index.as_ref().ok_or("writer_unrecorded")?.write();
+        let prefix = index.take_prefix().ok_or("writer_unrecorded")?;
+        let mut result = None;
+        let mut unrecorded = false;
+        let mut ambiguous = false;
+        let mut fragmented = false;
+        index.visit_attribution(prefix, range.base..end, read, |piece| match piece.result {
+            Attribution::Known(owner, version) => {
+                if let Some(previous) = result.replace((owner, version)) {
+                    fragmented |= previous != (owner, version);
+                }
+            }
+            Attribution::Candidates { .. } => ambiguous = true,
+            Attribution::Unrecorded(_) => unrecorded = true,
+        }).map_err(Unrecorded::reason)?;
+        if ambiguous {
+            return Err("writer_ambiguous");
+        }
+        if unrecorded {
+            return Err("writer_unrecorded");
+        }
+        // This operand is registered as one version over the full range.
+        if fragmented {
+            return Err("writer_multiple_versions");
+        }
+        let (owner, version) = result.ok_or("writer_unrecorded")?;
+        Ok((owner, version, prefix.cutoff))
+    }
+
     pub(crate) fn recorded(&self, unrun: Option<&Unrun>) -> Option<RecordedWrites<'_>> {
         let mut index = self.index.as_ref()?.write();
         let (owner, predication) = self.command.map_or((None, Predication::Unknown), |(at, p)| (Some(at), p));

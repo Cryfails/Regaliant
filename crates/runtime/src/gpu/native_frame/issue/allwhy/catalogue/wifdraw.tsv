@@ -650,7 +650,7 @@ images/target_spec.rs::observe_target_bind	draw.depth.import_layout_resize	depth
 images/target_spec.rs::observe_target_bind	draw.target.create_attempt	target requires allocation and binding	G	VkImageCreateInfo, real offer and native creation outcome	slot or 8	visit
 draw.rs::run	draw.inert_registers	stage preparation refused	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
 draw.rs::resolve_cb	draw.resolve.source_load_plan	distinct bound source and destination	P/T/E	Vulkan VkAttachmentLoadOp; native color pass load plan	occurrence	visit
-images/refill.rs::observe_refill_view_with	draw.target.refill_plan	applicable target bind descendant	P	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/refill.rs::observe_refill_view_with	draw.target.refill_plan	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
 images/target_spec.rs::observe_target_bind	draw.depth.rebind_preflight	applicable target bind descendant	P	AMD DB fields and AddrLib	color slot or depth plane	visit
 images/planes.rs::observe_preflight_imports	draw.depth.import_plane_preflight	applicable target bind descendant	P/E	AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy	color slot or depth plane	visit
 images/target_spec.rs::observe_target_bind	draw.target.creation_extent_offer	applicable target bind descendant	E	Vulkan VkPhysicalDeviceLimits with reported image limits	color slot or depth plane	visit

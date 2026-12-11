@@ -98,16 +98,16 @@ impl HoleSink for Sink {
 }
 
 /// An arena of one run of guest memory whose buffer writes carry stamps (as the real arena's).
-pub(super) struct Arn {
+pub(in crate::gpu::native_frame::images) struct Arn {
     w: Arc<Written>,
     run: OneRun,
 }
 
 impl Arn {
-    pub(super) fn new(base: u64, len: usize) -> Arn {
+    pub(in crate::gpu::native_frame::images) fn new(base: u64, len: usize) -> Arn {
         Arn { w: Arc::new(Written::default()), run: OneRun { base, bytes: vec![0; len], save_holes: Vec::new() } }
     }
-    pub(super) fn record_device_write(&self, range: GuestRange) {
+    pub(in crate::gpu::native_frame::images) fn record_device_write(&self, range: GuestRange) {
         self.w.add(range.base, range.base + range.len);
     }
 }
@@ -285,14 +285,6 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
         let newer = device_len == u64::MAX;
         assert_eq!(p.cells[0].route, if device { owed::Route::Device } else { owed::Route::Cpu });
         assert_eq!(p.sync.is_empty(), newer);
-        let visits = s.picture_what_if_visits().unwrap();
-        assert_eq!(visits.fence_outcomes(wf::REFILL_NEWER), [wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"); 2]);
-        assert_eq!(visits.fence_outcomes(wf::REFILL_ROUTE), [wf::tainted(device, "arena_source_equals_command_time_writer")]);
-        assert_eq!(visits.fence_outcomes(wf::REFILL_SYNC), if newer { vec![] }
-            else { vec![wf::tainted(true, "held_image_and_arena_writer_versions"), wf::tainted(true, "held_image_bytes_owed_at_read")] });
-        for rule in [wf::REFILL_NEWER, wf::REFILL_ROUTE, wf::REFILL_SYNC] {
-            witnesses.record(rule, visits);
-        }
         assert!(s.refill_plan(&arena, BASE, (0, 0), (1, 1), TransferCaps::default(), &|| true).unwrap().is_none());
         if !newer {
             s.active.surfaces.get_mut(&BASE).unwrap().filled = (1, 1);
@@ -300,9 +292,6 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
             let r = GuestRange { base: BASE, len: hi - lo };
             let mut e = crate::gpu::native_frame::issue::allwhy::Evidence::default();
             s.observe_guest_sync_with::<true>(&arena, r, &mut e);
-            let outcomes = s.picture_what_if_visits().unwrap().fence_outcomes(wf::REFILL_SYNC);
-            assert!(outcomes.contains(&wf::tainted(false, "held_image_and_arena_writer_versions")));
-            witnesses.record(wf::REFILL_SYNC, s.picture_what_if_visits().unwrap());
         }
         s.active.surfaces.clear();
     }

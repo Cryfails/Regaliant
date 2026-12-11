@@ -90,6 +90,57 @@ pub(crate) fn with_image_evaluation_in<D: crate::gpu::native_frame::images::Imag
     observed.unwrap_or_else(off)
 }
 
+/// Associate a reached native decision with bytes from the recorder's one
+/// executed-write index. A diagnostic attribution refusal cannot supply a
+/// writer operand or mint a branch witness.
+#[inline(always)]
+pub(crate) fn with_image_writer<D: crate::gpu::native_frame::images::ImageDiagnostics, T>(
+    diagnostics: &D,
+    recorder: Option<&dyn super::super::super::seam::Recorder>,
+    row: rdna::seal::RowKey<'static>,
+    range: super::super::super::super::compute::GuestRange,
+    read: super::super::writer_log::ReadVersion,
+    decide: impl FnOnce(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T,
+) -> T {
+    use rdna::seal::{Evaluation, Occurrence, Provenance, Run};
+
+    if !D::WHAT_IF {
+        return decide(None);
+    }
+    let mut decision = Some(decide);
+    let mut result = None;
+    diagnostics.what_if(|visits| {
+        let Some(mut input) = visits.image_input(row, row.prerequisite) else { return };
+        let writer = recorder.and_then(|rec| rec.writer_log())
+            .ok_or("writer_unrecorded").and_then(|log| log.image_source(range, read));
+        let (owner, version, read_position) = match writer {
+            Ok(source) => source,
+            Err(reason) => {
+                visits.check(Rule { id: row.check, reason, source: "executed image writer index" },
+                    0, Outcome::Unresolved(reason), Some(range.base), Some(reason));
+                return;
+            }
+        };
+        if input.run != Run::Fixture {
+            input.scenario = "ordered_image_writer";
+            input.class = "command_time_range";
+        }
+        input.occurrence.generation = version.frame;
+        input.provenance = Provenance::OrderedImageWriter {
+            writer: Occurrence { command: owner.at.cmd(), version: version.position, generation: version.frame },
+            bytes: range.base..range.base + range.len,
+            read_position,
+        };
+        #[cfg(test)]
+        if input.run == Run::Fixture {
+            visits.writer_fixture_inputs.push(input.clone());
+        }
+        let mut evaluation = Evaluation::begin(&mut visits.sealed, || input);
+        result = Some(decision.take().unwrap()(Some(&mut evaluation)));
+    });
+    result.unwrap_or_else(|| decision.take().unwrap()(None))
+}
+
 #[derive(Default)]
 struct Catalogue {
     parts: BTreeMap<&'static str, BTreeSet<u8>>,
@@ -259,6 +310,8 @@ pub(crate) struct Visits {
     staging_fixture: Option<&'static [rdna::seal::RowKey<'static>]>,
     #[cfg(test)]
     fiximga_fixture: Option<rdna::seal::Input>,
+    #[cfg(test)]
+    pub(crate) writer_fixture_inputs: Vec<rdna::seal::Input>,
     offers: wifimg_create::ImageOffers,
     pub(in crate::gpu::native_frame) sparse_host_offer: crate::gpu::native_frame::images::sparse::make::ProbeMemo,
     pub(in crate::gpu::native_frame) replay_planes: crate::gpu::native_frame::images::sparse::feed::ReplayPlanes,

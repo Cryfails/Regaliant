@@ -34,6 +34,7 @@ pub(super) fn dma_ranges_max() -> usize {
 }
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -799,7 +800,23 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
     /// The memory readers here are COPY_DATA (rd32/rd64), DMA_DATA (rd32 or copy), WAIT_REG_MEM
     /// (rd32/rd64 via the wait path), and REWIND (rd32). This file has no Host::view caller.
     pub(super) fn before_cpu_read(&mut self, addr: u64, len: u64) -> bool {
-        self.before_live_cpu_read(addr, len) && self.host.check_read(addr, len, name::CPU_READ_SHADER_WRITTEN)
+        self.before_cpu_read_with::<Off>(&mut Evaluation::off(), addr, len)
+    }
+
+    #[inline(always)]
+    pub(super) fn before_cpu_read_with<P: EvaluationPolicy>(
+        &mut self,
+        evaluation: &mut Evaluation<'_, P>,
+        addr: u64,
+        len: u64,
+    ) -> bool {
+        if self.before_live_cpu_read(addr, len)
+            && self.host.check_read(addr, len, name::CPU_READ_SHADER_WRITTEN)
+        {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.readable", true)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.unproved", false)
+        }
     }
 
     fn before_live_cpu_write(&mut self, addr: u64, len: u64) -> bool {
@@ -1927,36 +1944,46 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
     }
 
     /// The REWIND packet's valid bit: the parser stalls until the CPU marks the packet valid.
-    pub(super) fn wait_rewind_valid(&mut self, at: u64) -> Option<bool> {
-        if !self.before_cpu_read(at + 4, 4) {
-            return None;
-        }
-        let host = self.host.clone();
-        if host.rd32(at + 4) & (1 << 31) != 0 {
-            return Some(true);
-        }
-        if !self.spine_before_block() {
-            return None;
-        }
-        let start = Instant::now();
-        let budget = host.wait_budget();
-        let mut spins = 0u32;
-        let mut valid = false;
-        while !budget.is_zero() && start.elapsed() < budget && !host.shutting_down() {
-            host.pause(spins);
-            spins = spins.wrapping_add(1);
+    pub(super) fn wait_rewind_valid<P: EvaluationPolicy>(
+        &mut self,
+        evaluation: &mut Evaluation<'_, P>,
+        at: u64,
+    ) -> Option<bool> {
+        'wait: {
             if !self.before_cpu_read(at + 4, 4) {
-                return None;
+                break 'wait;
             }
+            let host = self.host.clone();
             if host.rd32(at + 4) & (1 << 31) != 0 {
-                valid = true;
-                break;
+                return rdna::decide!(P, evaluation, "translation.reader.packet.rewind_wait.ready", Some(true));
             }
+            if !self.spine_before_block() {
+                break 'wait;
+            }
+            let start = Instant::now();
+            let budget = host.wait_budget();
+            let mut spins = 0u32;
+            let mut valid = false;
+            while !budget.is_zero() && start.elapsed() < budget && !host.shutting_down() {
+                host.pause(spins);
+                spins = spins.wrapping_add(1);
+                if !self.before_cpu_read(at + 4, 4) {
+                    break 'wait;
+                }
+                if host.rd32(at + 4) & (1 << 31) != 0 {
+                    valid = true;
+                    break;
+                }
+            }
+            let waited = start.elapsed().as_nanos() as u64;
+            self.counts.wait_ns += waited;
+            self.in_wait_ns += waited;
+            if valid {
+                return rdna::decide!(P, evaluation, "translation.reader.packet.rewind_wait.ready_after_poll", Some(true));
+            }
+            return rdna::decide!(P, evaluation, "translation.reader.packet.rewind_wait.budget", Some(false));
         }
-        let waited = start.elapsed().as_nanos() as u64;
-        self.counts.wait_ns += waited;
-        self.in_wait_ns += waited;
-        Some(valid)
+        rdna::decide!(P, evaluation, "translation.reader.packet.rewind_wait.interrupted", None)
     }
 }
 

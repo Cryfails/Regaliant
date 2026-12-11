@@ -628,7 +628,7 @@ impl<'a> Decision for ReleaseMem<'a> {
 pub(super) struct WaitRegMem;
 impl Decision for WaitRegMem {
     type Operand = u32;
-    type Output = Selected<(u32, bool), Self>;
+    type Output = Selected<Self::Operand, Self>;
     const ROW: RowKey<'static> = ROW;
     const FACTS: &'static str = "native type-3 opcode match and selected handler";
 
@@ -641,7 +641,7 @@ impl Decision for WaitRegMem {
             P,
             evaluation,
             "translation.reader.packet.opcode.wait_reg_mem",
-            Selected((operand, false), PhantomData)
+            Selected(operand, PhantomData)
         )
     }
 }
@@ -649,7 +649,7 @@ impl Decision for WaitRegMem {
 pub(super) struct WaitRegMem64;
 impl Decision for WaitRegMem64 {
     type Operand = u32;
-    type Output = Selected<(u32, bool), Self>;
+    type Output = Selected<Self::Operand, Self>;
     const ROW: RowKey<'static> = ROW;
     const FACTS: &'static str = "native type-3 opcode match and selected handler";
 
@@ -662,7 +662,7 @@ impl Decision for WaitRegMem64 {
             P,
             evaluation,
             "translation.reader.packet.opcode.wait_reg_mem64",
-            Selected((operand, true), PhantomData)
+            Selected(operand, PhantomData)
         )
     }
 }

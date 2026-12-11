@@ -15,7 +15,7 @@ mod extent;
 mod packet_opcode;
 mod packet_seal;
 use packet_seal::{PacketPolicy, evaluate};
-use rdna::seal::{Off as SealOff, On as SealOn, Run as SealRun};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, On as SealOn, Run as SealRun};
 #[cfg(test)]
 pub(crate) mod fixtrreada;
 use extent::{PacketExtent, packet_extent};
@@ -74,8 +74,12 @@ pub struct CpuPages {
 /// statistics, which the replay does not model: a GPU occlusion query (`VK_QUERY_TYPE_OCCLUSION`) copied into the game's layout is what a
 /// native engine does for them, and it is not built. PAL `VGT_EVENT_TYPE` (`gfx9_plus_merged_enum.h`): `ZPASS_DONE__GFX10` 0x15 (this
 /// console's GPU is gfx10), `PIXEL_PIPE_STAT_CONTROL` 0x38, `PIXEL_PIPE_STAT_DUMP` 0x39, `PIXEL_PIPE_STAT_RESET` 0x3a.
-pub(crate) fn occlusion_event(event_type: u32) -> bool {
-    matches!(event_type, 0x15 | 0x38 | 0x39 | 0x3a)
+#[inline(always)]
+fn occlusion_event<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, event_type: u32) -> bool {
+    match event_type {
+        0x15 | 0x38 | 0x39 | 0x3a => rdna::decide!(P, evaluation, "translation.reader.packet.event_occlusion.yes", true),
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.event_occlusion.no", false),
+    }
 }
 
 /// PAL `VGT_EVENT_TYPE` `SAMPLE_PIPELINESTAT` (0x1e): it writes the pipeline statistics counters (the input assembler's vertex and
@@ -84,8 +88,12 @@ const EVENT_SAMPLE_PIPELINESTAT: u32 = 0x1e;
 
 /// PAL `VGT_EVENT_TYPE` `SAMPLE_STREAMOUTSTATS1`, `2`, `3` (0x01 to 0x03) and `SAMPLE_STREAMOUTSTATS` (0x20): each writes the streamout
 /// counters to memory; the streamout stage is not modelled, so the event is named, not counted silently.
-fn streamout_stat_event(event_type: u32) -> bool {
-    matches!(event_type, 0x01..=0x03 | 0x20)
+#[inline(always)]
+fn streamout_stat_event<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, event_type: u32) -> bool {
+    match event_type {
+        0x01..=0x03 | 0x20 => rdna::decide!(P, evaluation, "translation.reader.packet.event_streamout.yes", true),
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.event_streamout.no", false),
+    }
 }
 
 /// The event index (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`, bits 11:8) with which an event type's packet carries an address
@@ -103,7 +111,7 @@ fn event_address_index(event_type: u32) -> Option<u32> {
     match event_type {
         0x15 | 0x39 => Some(1),
         EVENT_SAMPLE_PIPELINESTAT => Some(2),
-        e if streamout_stat_event(e) => Some(3),
+        e if streamout_stat_event::<SealOff>(&mut Evaluation::off(), e) => Some(3),
         _ => None,
     }
 }
@@ -113,7 +121,16 @@ fn event_address_index(event_type: u32) -> Option<u32> {
 /// bits 47:0, the 48-bit PC) are the width the engine already holds every guest pointer to (`guest::pointer_address`), so a wider value
 /// is named and never read as an address or masked. Cost: one shift and compare per SET_PREDICATION or address-carrying event packet.
 fn address_beyond_48_bits(hi: u32) -> bool {
-    hi >> 16 != 0
+    !event_address_high_fits::<SealOff>(&mut Evaluation::off(), hi)
+}
+
+#[inline(always)]
+fn event_address_high_fits<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, hi: u32) -> bool {
+    if hi >> 16 == 0 {
+        rdna::decide!(P, evaluation, "translation.reader.packet.event_address_high.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.event_address_high.no", false)
+    }
 }
 
 /// The details of `predication_field_unmodelled`: the SET_PREDICATION field whose value has no rule.
@@ -125,8 +142,12 @@ const PRED_FIELD_ADDRESS_HIGH_BITS: u32 = 5;
 
 /// The packets whose predicate bit the reader tests (`draw`, `dispatch`).
 pub(super) fn draw_or_dispatch(opcode: u32) -> bool {
-    matches!(
-        opcode,
+    draw_or_dispatch_with::<SealOff>(&mut Evaluation::off(), opcode)
+}
+
+#[inline(always)]
+fn draw_or_dispatch_with<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, opcode: u32) -> bool {
+    match opcode {
         op::DRAW_INDEX_2
             | op::DRAW_INDEX_AUTO
             | op::DRAW_INDEX_OFFSET_2
@@ -136,14 +157,57 @@ pub(super) fn draw_or_dispatch(opcode: u32) -> bool {
             | op::DRAW_INDEX_INDIRECT_MULTI
             | op::DRAW_INDEX_MULTI_AUTO
             | op::DISPATCH_DIRECT
-            | op::DISPATCH_INDIRECT
-    )
+            | op::DISPATCH_INDIRECT => true,
+        // The only registered caller has already failed PAYLOAD_MIN, which
+        // is zero for all the draw and dispatch opcodes above.
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.short_draw.non_draw", false),
+    }
 }
 
 /// The private multi-instanced draw (`[NOP, DS_MAGIC, DRAW_INDEX_MULTI_INSTANCED, ...]`): a draw, so its predicate bit is the draw's
 /// (`draw_multi_instanced`), not a packet the walk applies as if it had none.
 fn private_draw(opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
     opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC && p(1) == pop::DRAW_INDEX_MULTI_INSTANCED
+}
+
+#[inline(always)]
+fn private_marker<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    if n >= 2 && p(0) == DS_MAGIC {
+        rdna::decide!(P, evaluation, "translation.reader.packet.private_marker.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.private_marker.no", false)
+    }
+}
+
+#[inline(always)]
+fn context_shadow_supported<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, selected: u32, n: u64, p: &dyn Fn(u64) -> u32,
+) -> bool {
+    if selected != 0 || (n > 1 && p(1) != 0) {
+        rdna::decide!(P, evaluation, "translation.reader.packet.context_shadow.no", false)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.context_shadow.yes", true)
+    }
+}
+
+#[inline(always)]
+fn data_base<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, p: &dyn Fn(u64) -> u32) -> bool {
+    if p(1) & 7 == 0 && p(0) == 5 {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_data.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_data.no", false)
+    }
+}
+
+#[inline(always)]
+fn argument_base<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, p: &dyn Fn(u64) -> u32, compute: bool,
+) -> bool {
+    if p(1) & 7 == 0 && (p(0) == 1 || (p(0) == 2 && compute)) {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_args.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_args.no", false)
+    }
 }
 
 /// The arguments of a private DRAW_INDEX_MULTI_INSTANCED packet: count, index address low and high, ids address low and high, instances,
@@ -1289,10 +1353,11 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // The replay queue installs its ledger hook during setup. Its
             // presence is a separate decision from the static WhatIf policy.
             let command = self.reader_at(at);
-            let hook_present = self.hook.is_some();
             if {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::PacketEntryHook>(batch, run, || self.reader_at(at), hook_present);
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || command, packet_seal::PacketEntryHook::ROW, packet_seal::PacketEntryHook::FACTS,
+                );
+                let result = self.packet_entry_hook(&mut evaluation);
                 rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_entry_hook.consume", result)
             } {
                 self.reader_source(command, sites::PACKET_WHAT_IF, WhatIfOutcome::Policy { pass: true },
@@ -1324,25 +1389,24 @@ impl<D: ReplayDiagnostics> Reader<D> {
             D::packet(&mut self.diagnostic_packet).replace(current)
         };
         let flow = self.packet_body::<P>(batch, run, opcode, h, at, n, p);
-        let finish = if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            let (command, _, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
-            {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::PacketFinishPolicy>(batch, run, || command, true);
-                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_finish_policy.consume", result)
-            }
-        } else {
-            false
+        let finish = {
+            let mut evaluation = packet_seal::begin::<P>(
+                batch, run, || D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry").0,
+                packet_seal::PacketFinishPolicy::ROW, packet_seal::PacketFinishPolicy::FACTS,
+            );
+            let result = Self::packet_finish_enabled(&mut evaluation);
+            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_finish_policy.consume", result)
         };
         if finish {
             let (command, selected_opcode, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
             let operand = u64::from(selected_opcode);
             self.reader_source(command, sites::PACKET_FINISH_POLICY, WhatIfOutcome::Policy { pass: finish },
                 Some(operand), "what_if_replay_only");
-            let taken = self.hook.is_some();
             if {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::PacketFinishHook>(batch, run, || command, taken);
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || command, packet_seal::PacketFinishHook::ROW, packet_seal::PacketFinishHook::FACTS,
+                );
+                let result = self.packet_finish_hook(&mut evaluation);
                 let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_finish_hook.consume", result);
                 self.reader_source(command, sites::PACKET_FINISH_HOOK,
                     WhatIfOutcome::Selector { taken, route: "packet_end_hook" }, Some(operand), "-");
@@ -1371,6 +1435,76 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
         self.regs.unproven_writes = false;
         flow
+    }
+
+    #[inline(always)]
+    fn packet_entry_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_entry_hook.yes", true)
+        } else {
+            // Run-all acquires its packet evaluation from the installed hook.
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_finish_enabled<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>) -> bool {
+        if const { <D::WhatIf as WhatIfPolicy>::ENABLED } {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_finish_policy.yes", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_finish_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_finish_hook.yes", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn short_packet_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.short_packet_hook.installed", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_predicate_modelled<P: EvaluationPolicy>(
+        &self,
+        evaluation: &mut Evaluation<'_, P>,
+        opcode: u32,
+        header: u32,
+        words: u64,
+        p: &dyn Fn(u64) -> u32,
+    ) -> bool {
+        if header & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, words, p) {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_pred_unmodelled.no", false)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_pred_unmodelled.yes", true)
+        }
+    }
+
+    #[inline(always)]
+    fn cond_exec_mapped<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, address: u64) -> bool {
+        if self.host.mapped(address, 4) {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_mapped.yes", true)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.cond_mapped.no", false)
+        }
+    }
+
+    #[inline(always)]
+    fn adopt_rewind_wait<P: EvaluationPolicy>(
+        evaluation: &mut Evaluation<'_, P>,
+        result: Option<bool>,
+    ) -> Option<bool> {
+        rdna::consume_decision!(P, evaluation, "translation.reader.packet.rewind_wait.consume", result)
     }
 
     fn packet_body<P: PacketPolicy>(
@@ -1417,17 +1551,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 } {
                     self.replay_reader_skip(at, opcode, Some((name::PACKET_PAYLOAD_SHORT, opcode)));
                 } else {
-                    let installed = self.hook.is_some();
-                    let supplied = <D::WhatIf as WhatIfPolicy>::ENABLED
-                        && self.hook.as_ref().is_some_and(|hook| hook.supplies_short_packet_finding());
-                    let finding = if supplied {
-                        packet_seal::ShortFinding::Supplied
-                    } else {
-                        packet_seal::ShortFinding::Observed(installed)
-                    };
                     if {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::ShortPacketHook>(batch, run, || self.reader_at(at), finding);
+                        let mut evaluation = packet_seal::ShortPacketHook::begin::<P>(
+                            batch, run, || self.reader_at(at),
+                            P::SEALED_EVALUATION && self.hook.as_ref().is_some_and(|hook| hook.supplies_short_packet_finding()),
+                        );
+                        let result = self.short_packet_hook(&mut evaluation);
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.short_packet_hook.consume", result)
                     } {
                         self.reader_source(self.reader_at(at), sites::PACKET_SHORT_OTHER,
@@ -1441,10 +1570,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
-        let unmodelled = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, n, p);
         if !{
-            let (mut evaluation, pass) =
-                evaluate::<P, packet_seal::PacketPredicate>(batch, run, || self.reader_at(at), unmodelled);
+            let mut evaluation =
+                packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::PacketPredicate::ROW, packet_seal::PacketPredicate::FACTS);
+            let pass = self.packet_predicate_modelled(&mut evaluation, opcode, h, n, p);
             let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_pred_unmodelled.consume", pass);
             self.reader_source(self.reader_at(at), sites::PACKET_PRED_UNMODELLED,
                 WhatIfOutcome::Exact(pass), Some(u64::from(h)), name::PREDICATED_PACKET_UNMODELLED);
@@ -1460,10 +1589,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.nop.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "nop", encodings: None }, Some(u64::from(opcode)), "-");
-                let magic = n >= 2 && p(0) == DS_MAGIC;
                 if {
-                    let (mut evaluation, taken) =
-                        evaluate::<P, packet_seal::PrivateMarker>(batch, run, || self.reader_at(at), magic);
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::PrivateMarker::ROW, packet_seal::PrivateMarker::FACTS);
+                    let taken = private_marker(&mut evaluation, n, p);
                     let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.private_marker.consume", taken);
                     self.reader_source(self.reader_at(at), sites::PRIVATE_MARKER,
                         WhatIfOutcome::Selector { taken, route: "agc_private_packet" }, Some(n), "-");
@@ -1551,10 +1680,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     // The registers it would write take values this walk does not compute: they are not proven.
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
-                    let fits = self.regs.run_fits(Space::Sh, first, count);
                     if {
-                        let (mut evaluation, pass) =
-                            evaluate::<P, packet_seal::ShaderRun>(batch, run, || self.reader_at(at), fits);
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ShaderRun::ROW, packet_seal::ShaderRun::FACTS);
+                        let pass = self.regs.run_fits_with(&mut evaluation, Space::Sh, first, count);
                         let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.sh_run.consume", pass);
                         self.reader_source(self.reader_at(at), sites::SH_RUN,
                             WhatIfOutcome::Exact(pass), Some(u64::from(first)), name::REG_BEYOND_FILE);
@@ -1639,10 +1768,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
                 }
                 packet_seal::IndexedWrite::Instances => {
-                    let written = self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
                     if {
-                        let (mut evaluation, taken) =
-                            evaluate::<P, packet_seal::WriteInstances>(batch, run, || self.reader_at(at), (written, n));
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::WriteInstances::ROW, packet_seal::WriteInstances::FACTS);
+                        let taken = self.set_instance_range(&mut evaluation, p(0) & 0xFFFF, n, p);
                         let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_uc_instances.consume", taken);
                         self.reader_source(self.reader_at(at), sites::PACKET_UC_INSTANCES,
                             WhatIfOutcome::Selector { taken, route: "write_instance_count" }, Some(n), "-");
@@ -1656,10 +1785,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, other);
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
-                    let fits = self.regs.run_fits(Space::Uc, first, count);
                     if {
-                        let (mut evaluation, pass) =
-                            evaluate::<P, packet_seal::UconfigIndexRun>(batch, run, || self.reader_at(at), fits);
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::UconfigIndexRun::ROW, packet_seal::UconfigIndexRun::FACTS);
+                        let pass = self.regs.run_fits_with(&mut evaluation, Space::Uc, first, count);
                         let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_index_run.consume", pass);
                         self.reader_source(self.reader_at(at), sites::UCONFIG_INDEX_RUN,
                             WhatIfOutcome::Exact(pass), Some(u64::from(first)), name::REG_BEYOND_FILE);
@@ -1752,13 +1881,13 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.context_control.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "context_control", encodings: None }, Some(u64::from(opcode)), "-");
-                let uses_shadow = selected != 0 || (n > 1 && p(1) != 0);
                 if !{
-                    let (mut evaluation, pass) =
-                        evaluate::<P, packet_seal::ContextShadow>(batch, run, || self.reader_at(at), uses_shadow);
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ContextShadow::ROW, packet_seal::ContextShadow::FACTS);
+                    let pass = context_shadow_supported(&mut evaluation, selected, n, p);
                     let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_shadow.consume", pass);
                     self.reader_source(self.reader_at(at), sites::CONTEXT_SHADOW,
-                        WhatIfOutcome::Exact(pass), Some(u64::from(uses_shadow)), name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                        WhatIfOutcome::Exact(pass), Some(u64::from(!pass)), name::CONTEXT_CONTROL_BITS_UNMODELLED);
                     pass
                 } {
                     self.note_skip(name::CONTEXT_CONTROL_BITS_UNMODELLED);
@@ -1977,27 +2106,25 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_base.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_base", encodings: None }, Some(u64::from(opcode)), "-");
-                let data = p(1) & 7 == 0 && p(0) == 5;
                 if {
-                    let (mut evaluation, taken) =
-                        evaluate::<P, packet_seal::DataBase>(batch, run, || self.reader_at(at), data);
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::DataBase::ROW, packet_seal::DataBase::FACTS);
+                    let taken = data_base(&mut evaluation, p);
                     let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_data.consume", taken);
                     self.reader_source(self.reader_at(at), sites::BASE_DATA,
-                        WhatIfOutcome::Selector { taken, route: "set_base_dma_data" }, Some(u64::from(data)), "-");
+                        WhatIfOutcome::Selector { taken, route: "set_base_dma_data" }, Some(u64::from(taken)), "-");
                     taken
                 } {
                     // base_index 5, `indirect_data_base`: the base of DMA_DATA's indirect addresses, one per shader type; neither indirect-draw base changes.
                     self.indirect_data_base[compute as usize] = DataBase::Set(addr64(p(1), p(2)));
                 } else if {
-                    let args = p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute));
-                    {
-                        let (mut evaluation, pass) =
-                            evaluate::<P, packet_seal::ArgumentBase>(batch, run, || self.reader_at(at), args);
-                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_args.consume", pass);
-                        self.reader_source(self.reader_at(at), sites::BASE_ARGS,
-                            WhatIfOutcome::Exact(pass), Some(u64::from(args)), name::SET_BASE_UNKNOWN);
-                        pass
-                    }
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ArgumentBase::ROW, packet_seal::ArgumentBase::FACTS);
+                    let pass = argument_base(&mut evaluation, p, compute);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_args.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::BASE_ARGS,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(pass)), name::SET_BASE_UNKNOWN);
+                    pass
                 } {
                     let base = addr64(p(1), p(2));
                     if {
@@ -2118,7 +2245,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.release_mem(selected)
             }
             op::WAIT_REG_MEM => {
-                let (control, wide) = {
+                let control = {
                     let (mut evaluation, result) =
                         evaluate::<P, packet_opcode::WaitRegMem>(batch, run, || self.reader_at(at), p(0));
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.wait_reg_mem.consume", result)
@@ -2127,13 +2254,13 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 let address = addr64(p(1), p(2));
                 let wide = {
                     let (mut evaluation, result) =
-                        evaluate::<P, packet_seal::WaitWord>(batch, run, || self.reader_at(at), wide);
+                        evaluate::<P, packet_seal::WaitWord>(batch, run, || self.reader_at(at), ());
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_word.consume", result)
                 };
                 return self.wait_reg_mem(control, address, wide, p(3) as u64, p(4) as u64);
             }
             op::WAIT_REG_MEM64 => {
-                let (control, wide) = {
+                let control = {
                     let (mut evaluation, result) =
                         evaluate::<P, packet_opcode::WaitRegMem64>(batch, run, || self.reader_at(at), p(0));
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.wait_reg_mem64.consume", result)
@@ -2142,7 +2269,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 let address = addr64(p(1), p(2));
                 let wide = {
                     let (mut evaluation, result) =
-                        evaluate::<P, packet_seal::WaitDoubleword>(batch, run, || self.reader_at(at), wide);
+                        evaluate::<P, packet_seal::WaitDoubleword>(batch, run, || self.reader_at(at), ());
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_doubleword.consume", result)
                 };
                 return self.wait_reg_mem(control, address, wide, addr64(p(3), p(4)), addr64(p(5), p(6)));
@@ -2157,21 +2284,25 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "cond_exec", encodings: None }, Some(u64::from(opcode)), "-");
                 let a = addr64(address_low, p(1));
                 let skip = p(3) & 0x3FFF;
-                let mapped = self.host.mapped(a, 4);
                 let read_proof =
                     if {
-                        let (mut evaluation, pass) =
-                            evaluate::<P, packet_seal::CondMapped>(batch, run, || self.reader_at(at), mapped);
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::CondMapped::ROW, packet_seal::CondMapped::FACTS);
+                        let pass = self.cond_exec_mapped(&mut evaluation, a);
                         let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped.consume", pass);
                         self.reader_source(self.reader_at(at), sites::COND_MAPPED,
                             WhatIfOutcome::Exact(pass), Some(a), name::COND_EXEC_UNREADABLE);
                         pass
                     } {
-                        Some(self.before_cpu_read({
+                        let address = {
                             let (mut evaluation, result) =
                                 evaluate::<P, packet_seal::CondMappedRead>(batch, run, || self.reader_at(at), a);
                             rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped_read.consume", result)
-                        }, 4))
+                        };
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::CondVisible::ROW, packet_seal::CondVisible::FACTS);
+                        let visible = self.before_cpu_read_with(&mut evaluation, address, 4);
+                        Some(rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_visible.consume", visible))
                     } else {
                         None
                     };
@@ -2189,12 +2320,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                             WhatIfOutcome::MaskEqual { mask: u32::MAX, expected: 0 }, None, "-");
                     }
                     read @ (packet_seal::CondReadiness::Unproved | packet_seal::CondReadiness::Readable) => {
-                        let proof = matches!(read, packet_seal::CondReadiness::Readable);
-                        let visible = {
-                            let (mut evaluation, visible) =
-                                evaluate::<P, packet_seal::CondVisible>(batch, run, || self.reader_at(at), proof);
-                            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_visible.consume", visible)
-                        };
+                        let visible = matches!(read, packet_seal::CondReadiness::Readable);
                         self.what_if_reader(at, TranslationCheck::ReaderControl, WhatIfOutcome::Exact(visible), Some(a), "cond_exec_read_unproved");
                         self.reader_source(self.reader_at(at), sites::COND_VISIBLE, WhatIfOutcome::Exact(visible), Some(a), "cond_exec_read_unproved");
                         if let Some(stop) = {
@@ -2303,11 +2429,11 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         WhatIfOutcome::Selector { taken, route: "rewind_already_valid" }, Some(u64::from(taken)), "-");
                     taken
                 } {
-                    let result = self.wait_rewind_valid(at);
                     let result = {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::RewindWait>(batch, run, || self.reader_at(at), result);
-                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.rewind_wait.consume", result)
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::RewindWait::ROW, packet_seal::RewindWait::FACTS);
+                        let result = self.wait_rewind_valid(&mut evaluation, at);
+                        Self::adopt_rewind_wait(&mut evaluation, result)
                     };
                     if let Some(valid) = result {
                         self.reader_source(self.reader_at(at), sites::REWIND_WAIT,
@@ -2611,6 +2737,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
             crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
         }
         true
+    }
+
+    #[inline(always)]
+    fn set_instance_range<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, first: u32, n: u64, p: &dyn Fn(u64) -> u32,
+    ) -> bool {
+        if self.set_range(Space::Uc, first, n, p) && n >= 2 {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_uc_instances.yes", true)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_uc_instances.no", false)
+        }
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.

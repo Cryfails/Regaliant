@@ -81,11 +81,35 @@ pub(super) fn evaluate<P: EvaluationPolicy, G: Decision>(
     at: impl FnOnce() -> At,
     operand: G::Operand,
 ) -> (Evaluation<'_, P>, G::Output) {
-    let mut evaluation = Evaluation::<P>::begin(batch, || {
+    let mut evaluation = begin_with(batch, run, at, G::ROW, || G::input_shape(&operand));
+    let result = G::decide(&mut evaluation, operand);
+    (evaluation, result)
+}
+
+#[inline(always)]
+pub(super) fn begin<'a, P: EvaluationPolicy>(
+    batch: &'a mut P::Batch,
+    run: Option<Run>,
+    at: impl FnOnce() -> At,
+    row: RowKey<'static>,
+    facts: &'static str,
+) -> Evaluation<'a, P> {
+    begin_with(batch, run, at, row, || ("recorded_packet", "command_inputs", Provenance::Exact { facts }))
+}
+
+#[inline(always)]
+fn begin_with<'a, P: EvaluationPolicy>(
+    batch: &'a mut P::Batch,
+    run: Option<Run>,
+    at: impl FnOnce() -> At,
+    row: RowKey<'static>,
+    input_shape: impl FnOnce() -> (&'static str, &'static str, Provenance),
+) -> Evaluation<'a, P> {
+    Evaluation::<P>::begin(batch, || {
         let at = at();
-        let (scenario, class, provenance) = G::input_shape(&operand);
+        let (scenario, class, provenance) = input_shape();
         Input {
-            row: G::ROW,
+            row,
             scenario,
             class,
             occurrence: Occurrence {
@@ -98,9 +122,7 @@ pub(super) fn evaluate<P: EvaluationPolicy, G: Decision>(
             device_offer: 0,
             specialization: "native PM4 packet reader",
         }
-    });
-    let result = G::decide(&mut evaluation, operand);
-    (evaluation, result)
+    })
 }
 
 impl<D: ReplayDiagnostics> Reader<D> {
@@ -137,7 +159,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
     #[inline(never)]
     fn report_cond_read_premise(&mut self, at: u64, address: u64) {
         let mut off = Evaluation::off();
-        let visible = CondVisible::decide(&mut off, true);
+        let visible = true;
         let visibility = Estimate {
             row: CondVisible::ROW,
             outcome: if visible { Outcome::Pass } else { Outcome::Fail },
@@ -296,81 +318,21 @@ impl Decision for PayloadFits {
         evaluation: &mut Evaluation<'_, P>,
         (opcode, words): Self::Operand,
     ) -> bool {
-        if super::pm4_min::payload_fits(opcode, words) {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_size.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_size.no",
-                false
-            )
-        }
+        super::pm4_min::payload_fits_with(evaluation, opcode, words)
     }
 }
 
 pub(super) struct PacketPredicate;
-impl Decision for PacketPredicate {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.cdab0e8e5b9b.1", REACHED);
-    const FACTS: &'static str =
+impl PacketPredicate {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.cdab0e8e5b9b.1", REACHED);
+    pub(super) const FACTS: &'static str =
         "type-3 predicate bit, active SET_PREDICATION, and native draw admission";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        unmodelled: Self::Operand,
-    ) -> bool {
-        if !unmodelled {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_pred_unmodelled.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_pred_unmodelled.no",
-                false
-            )
-        }
-    }
 }
 
 pub(super) struct PrivateMarker;
-impl Decision for PrivateMarker {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.61be1094fbdf.1", OPERANDS);
-    const FACTS: &'static str = "readable AGC NOP wrapper length and DS_MAGIC";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        magic: Self::Operand,
-    ) -> bool {
-        if magic {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.private_marker.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.private_marker.no",
-                false
-            )
-        }
-    }
+impl PrivateMarker {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.61be1094fbdf.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "readable AGC NOP wrapper length and DS_MAGIC";
 }
 
 pub(super) struct PrivateContext;
@@ -461,23 +423,10 @@ impl Decision for ShaderReserved {
 }
 
 pub(super) struct ShaderRun;
-impl Decision for ShaderRun {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.a52e9cd4fe94.1", OPERANDS);
-    const FACTS: &'static str =
+impl ShaderRun {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.a52e9cd4fe94.1", OPERANDS);
+    pub(super) const FACTS: &'static str =
         "SH register range result, from Regs::run_fits over decoded first and count";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        fits: Self::Operand,
-    ) -> bool {
-        if fits {
-            rdna::decide!(P, evaluation, "translation.reader.packet.sh_run.yes", true)
-        } else {
-            rdna::decide!(P, evaluation, "translation.reader.packet.sh_run.no", false)
-        }
-    }
 }
 
 pub(super) struct UconfigReserved;
@@ -539,90 +488,21 @@ impl Decision for UconfigIndexReserved {
 }
 
 pub(super) struct WriteInstances;
-impl Decision for WriteInstances {
-    type Operand = (bool, u64);
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.aeaa07d80e73.1", REACHED);
-    const FACTS: &'static str = "UCONFIG register-write result and decoded packet extent";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (written, payload_words): Self::Operand,
-    ) -> bool {
-        if written && payload_words >= 2 {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_uc_instances.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_uc_instances.no",
-                false
-            )
-        }
-    }
+impl WriteInstances {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.aeaa07d80e73.1", REACHED);
+    pub(super) const FACTS: &'static str = "UCONFIG register-write result and decoded packet extent";
 }
 
 pub(super) struct UconfigIndexRun;
-impl Decision for UconfigIndexRun {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.25d3ef227cc7.1", OPERANDS);
-    const FACTS: &'static str = "UCONFIG register range result from Regs::run_fits";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        fits: Self::Operand,
-    ) -> bool {
-        if fits {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.uconfig_index_run.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.uconfig_index_run.no",
-                false
-            )
-        }
-    }
+impl UconfigIndexRun {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.25d3ef227cc7.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "UCONFIG register range result from Regs::run_fits";
 }
 
 pub(super) struct ContextShadow;
-impl Decision for ContextShadow {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.9abc4e081579.1", OPERANDS);
-    const FACTS: &'static str = "CONTEXT_CONTROL load and shadow enable words";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        uses_shadow: Self::Operand,
-    ) -> bool {
-        if !uses_shadow {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.context_shadow.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.context_shadow.no",
-                false
-            )
-        }
-    }
+impl ContextShadow {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.9abc4e081579.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "CONTEXT_CONTROL load and shadow enable words";
 }
 
 pub(super) struct LoadContext;
@@ -723,21 +603,7 @@ impl Decision for OcclusionEvent {
         evaluation: &mut Evaluation<'_, P>,
         event: Self::Operand,
     ) -> bool {
-        if super::occlusion_event(event) {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_occlusion.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_occlusion.no",
-                false
-            )
-        }
+        super::occlusion_event(evaluation, event)
     }
 }
 
@@ -781,21 +647,7 @@ impl Decision for StreamoutEvent {
         evaluation: &mut Evaluation<'_, P>,
         event: Self::Operand,
     ) -> bool {
-        if super::streamout_stat_event(event) {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_streamout.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_streamout.no",
-                false
-            )
-        }
+        super::streamout_stat_event(evaluation, event)
     }
 }
 
@@ -897,21 +749,7 @@ impl Decision for EventAddressHigh {
         evaluation: &mut Evaluation<'_, P>,
         high: Self::Operand,
     ) -> bool {
-        if !super::address_beyond_48_bits(high) {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_address_high.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.event_address_high.no",
-                false
-            )
-        }
+        super::event_address_high_fits(evaluation, high)
     }
 }
 
@@ -942,61 +780,15 @@ impl Decision for EventAddressLow {
 }
 
 pub(super) struct DataBase;
-impl Decision for DataBase {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.26bd4dc21842.1", OPERANDS);
-    const FACTS: &'static str = "SET_BASE index and address low word";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        data: Self::Operand,
-    ) -> bool {
-        if data {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.base_data.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.base_data.no",
-                false
-            )
-        }
-    }
+impl DataBase {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.26bd4dc21842.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "SET_BASE index and address low word";
 }
 
 pub(super) struct ArgumentBase;
-impl Decision for ArgumentBase {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.726abdcce954.1", OPERANDS);
-    const FACTS: &'static str = "SET_BASE index, address low word and shader type";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        args: Self::Operand,
-    ) -> bool {
-        if args {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.base_args.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.base_args.no",
-                false
-            )
-        }
-    }
+impl ArgumentBase {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.726abdcce954.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "SET_BASE index, address low word and shader type";
 }
 
 pub(super) struct ComputeBase;
@@ -1062,32 +854,9 @@ impl Decision for DmaSource {
 }
 
 pub(super) struct CondMapped;
-impl Decision for CondMapped {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.8b85e8a3176d.1", OPERANDS);
-    const FACTS: &'static str = "COND_EXEC predicate-address lookup against the host mapping";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        mapped: Self::Operand,
-    ) -> bool {
-        if mapped {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_mapped.yes",
-                true
-            )
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.cond_mapped.no",
-                false
-            )
-        }
-    }
+impl CondMapped {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.8b85e8a3176d.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "COND_EXEC predicate-address lookup against the host mapping";
 }
 
 pub(super) struct IndirectVmid;
@@ -1318,75 +1087,21 @@ impl Decision for RestoreContext {
 }
 
 pub(super) struct PacketEntryHook;
-impl Decision for PacketEntryHook {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET, "site.06d87241bf88.1", REACHED);
-    const FACTS: &'static str = "run-all replay ledger hook installed by queue setup";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        enabled: Self::Operand,
-    ) -> Self::Output {
-        if enabled {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_entry_hook.yes",
-                true
-            )
-        } else {
-            false
-        }
-    }
+impl PacketEntryHook {
+    pub(super) const ROW: RowKey<'static> = row(PACKET, "site.06d87241bf88.1", REACHED);
+    pub(super) const FACTS: &'static str = "run-all replay ledger hook installed by queue setup";
 }
 
 pub(super) struct PacketFinishPolicy;
-impl Decision for PacketFinishPolicy {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET, "site.6944bd7d2689.1", REACHED);
-    const FACTS: &'static str = "run-all replay diagnostics policy selected at setup";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        enabled: Self::Operand,
-    ) -> Self::Output {
-        if enabled {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_finish_policy.yes",
-                true
-            )
-        } else {
-            false
-        }
-    }
+impl PacketFinishPolicy {
+    pub(super) const ROW: RowKey<'static> = row(PACKET, "site.6944bd7d2689.1", REACHED);
+    pub(super) const FACTS: &'static str = "run-all replay diagnostics policy selected at setup";
 }
 
 pub(super) struct PacketFinishHook;
-impl Decision for PacketFinishHook {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET, "site.6fa7259966bd.1", REACHED);
-    const FACTS: &'static str = "run-all replay ledger hook installed by queue setup";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        enabled: Self::Operand,
-    ) -> Self::Output {
-        if enabled {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.packet_finish_hook.yes",
-                true
-            )
-        } else {
-            false
-        }
-    }
+impl PacketFinishHook {
+    pub(super) const ROW: RowKey<'static> = row(PACKET, "site.6fa7259966bd.1", REACHED);
+    pub(super) const FACTS: &'static str = "run-all replay ledger hook installed by queue setup";
 }
 
 pub(super) struct ShortPacketReturn;
@@ -1530,37 +1245,9 @@ impl Decision for RewindInterruptedReturn {
 }
 
 pub(super) struct RewindWait;
-impl Decision for RewindWait {
-    type Operand = Option<bool>;
-    type Output = Option<bool>;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.bfda43e2761e.1", REACHED);
-    const FACTS: &'static str = "native REWIND wait result, including interruption";
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        result: Self::Operand,
-    ) -> Self::Output {
-        match result {
-            Some(true) => rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.rewind_wait.ready",
-                Some(true)
-            ),
-            Some(false) => rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.rewind_wait.budget",
-                Some(false)
-            ),
-            None => rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.rewind_wait.unreadable",
-                None
-            ),
-        }
-    }
+impl RewindWait {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.bfda43e2761e.1", REACHED);
+    pub(super) const FACTS: &'static str = "native REWIND wait result, including interruption";
 }
 
 pub(super) enum IndexedWrite {
@@ -1726,16 +1413,7 @@ impl Decision for ShortDraw {
 
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, opcode: u32) -> bool {
-        if super::draw_or_dispatch(opcode) {
-            true
-        } else {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.short_draw.non_draw",
-                false
-            )
-        }
+        super::draw_or_dispatch_with(evaluation, opcode)
     }
 }
 pub(super) struct NestedEmptyReturn;
@@ -1930,7 +1608,7 @@ impl Decision for UnknownBases {
 
 pub(super) struct WaitWord;
 impl Decision for WaitWord {
-    type Operand = bool;
+    type Operand = ();
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.b7c76f876af5.1", REACHED);
     const FACTS: &'static str = "WAIT_REG_MEM opcode, selection of dword wait";
@@ -1938,20 +1616,20 @@ impl Decision for WaitWord {
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        wide: Self::Operand,
+        (): Self::Operand,
     ) -> Self::Output {
         rdna::decide!(
             P,
             evaluation,
             "translation.reader.packet.wait_word.taken",
-            wide
+            false
         )
     }
 }
 
 pub(super) struct WaitDoubleword;
 impl Decision for WaitDoubleword {
-    type Operand = bool;
+    type Operand = ();
     type Output = bool;
     const ROW: RowKey<'static> = row(PACKET_BODY, "site.12a361a299e5.1", REACHED);
     const FACTS: &'static str = "WAIT_REG_MEM64 opcode, selection of doubleword wait";
@@ -1959,13 +1637,13 @@ impl Decision for WaitDoubleword {
     #[inline(always)]
     fn decide<P: EvaluationPolicy>(
         evaluation: &mut Evaluation<'_, P>,
-        wide: Self::Operand,
+        (): Self::Operand,
     ) -> Self::Output {
         rdna::decide!(
             P,
             evaluation,
             "translation.reader.packet.wait_doubleword.taken",
-            wide
+            true
         )
     }
 }
@@ -1995,20 +1673,9 @@ const COND_READ_PROOF: &str = "cond_exec_word_cpu_read_proved";
 const SHORT_HOOK_PROOF: &str = "replay_queue_installs_reader_hook";
 
 pub(super) struct CondVisible;
-impl Decision for CondVisible {
-    type Operand = bool;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.9e0703000fcb.1", OPERANDS);
-    const FACTS: &'static str = "native host result for the mapped COND_EXEC word";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, visible: bool) -> bool {
-        if visible {
-            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.readable", true)
-        } else {
-            rdna::decide!(P, evaluation, "translation.reader.packet.cond_visible.unproved", false)
-        }
-    }
+impl CondVisible {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.9e0703000fcb.1", OPERANDS);
+    pub(super) const FACTS: &'static str = "native host result for the mapped COND_EXEC word";
 }
 
 pub(super) struct CondProofStop;
@@ -2031,50 +1698,34 @@ impl Decision for CondProofStop {
     }
 }
 
-pub(super) enum ShortFinding {
-    Observed(bool),
-    Supplied,
-}
-
 pub(super) struct ShortPacketHook;
-impl Decision for ShortPacketHook {
-    type Operand = ShortFinding;
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ef902f56511f.1", REACHED);
-    const FACTS: &'static str = "run-all replay queue's actual reader hook";
-
-    fn input_shape(input: &ShortFinding) -> (&'static str, &'static str, Provenance) {
-        match input {
-            ShortFinding::Observed(_) => (
-                "recorded_packet",
-                "command_inputs",
-                Provenance::Exact { facts: Self::FACTS },
-            ),
-            ShortFinding::Supplied => (
-                "short_packet_hook_supplied",
-                "replay_queue_hook",
-                Provenance::Premise {
-                    missing: SHORT_HOOK_PROOF,
-                    preserved: "short CP opcode and its original refusal",
-                },
-            ),
-        }
-    }
+impl ShortPacketHook {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ef902f56511f.1", REACHED);
 
     #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        input: ShortFinding,
-    ) -> bool {
-        if matches!(input, ShortFinding::Observed(true) | ShortFinding::Supplied) {
-            rdna::decide!(
-                P,
-                evaluation,
-                "translation.reader.packet.short_packet_hook.installed",
-                true
-            )
-        } else {
-            false
-        }
+    pub(super) fn begin<P: EvaluationPolicy>(
+        batch: &mut P::Batch,
+        run: Option<Run>,
+        at: impl FnOnce() -> At,
+        supplied: bool,
+    ) -> Evaluation<'_, P> {
+        begin_with(batch, run, at, Self::ROW, || {
+            if supplied {
+                (
+                    "short_packet_hook_supplied",
+                    "replay_queue_hook",
+                    Provenance::Premise {
+                        missing: SHORT_HOOK_PROOF,
+                        preserved: "short CP opcode and its original refusal",
+                    },
+                )
+            } else {
+                (
+                    "recorded_packet",
+                    "command_inputs",
+                    Provenance::Exact { facts: "actual short packet hook" },
+                )
+            }
+        })
     }
 }

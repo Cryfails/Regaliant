@@ -6,6 +6,7 @@ use crate::gpu::native_frame::{
 use crate::seal_audit::{Direction, DomainProof};
 use packet_seal::Decision;
 use rdna::seal::{Run, WitnessBatch};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Mutex, time::Duration};
 
 const COMMAND: u64 = 0x1000;
@@ -81,6 +82,14 @@ impl CommandHook for Capture {
 struct PacketHost {
     memory: SparseHost,
     unreadable: Option<u64>,
+    rewind_poll: Option<RewindPoll>,
+    rewind_paused: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum RewindPoll {
+    Ready,
+    Unreadable,
 }
 
 impl Host for PacketHost {
@@ -92,6 +101,9 @@ impl Host for PacketHost {
     }
     fn check_read(&self, addr: u64, _: u64, _: &'static str) -> bool {
         self.unreadable != Some(addr)
+            && !(addr == COMMAND + 4
+                && matches!(self.rewind_poll, Some(RewindPoll::Unreadable))
+                && self.rewind_paused.load(Ordering::Relaxed))
     }
 
     fn rd32(&self, addr: u64) -> u32 {
@@ -99,6 +111,12 @@ impl Host for PacketHost {
             self.unreadable,
             Some(addr),
             "read after the command-time proof refused"
+        );
+        assert!(
+            addr != COMMAND + 4
+                || !matches!(self.rewind_poll, Some(RewindPoll::Unreadable))
+                || !self.rewind_paused.load(Ordering::Relaxed),
+            "REWIND read the word after losing its polling read proof",
         );
         self.memory.rd32(addr)
     }
@@ -133,9 +151,19 @@ impl Host for PacketHost {
     fn note_flip(&self) -> u64 {
         self.memory.note_flip()
     }
-    fn pause(&self, _: u32) {}
+    fn pause(&self, _: u32) {
+        if matches!(self.rewind_poll, Some(RewindPoll::Ready)) {
+            self.memory.wr32(COMMAND + 4, 1 << 31);
+        }
+        self.rewind_paused.store(true, Ordering::Relaxed);
+    }
+
     fn wait_budget(&self) -> Duration {
-        Duration::ZERO
+        if self.rewind_poll.is_some() {
+            Duration::from_secs(5)
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
@@ -146,7 +174,15 @@ fn host(data: u32, command_word: u32, mapped: bool, unreadable: Option<u64>) -> 
     if !mapped {
         memory.set_limits(u64::MAX, u64::from(DATA));
     }
-    Arc::new(PacketHost { memory, unreadable })
+    Arc::new(PacketHost {
+        memory, unreadable, rewind_poll: None, rewind_paused: AtomicBool::new(false),
+    })
+}
+
+fn rewind_host(word: u32, unreadable: Option<u64>, poll: Option<RewindPoll>) -> Arc<PacketHost> {
+    let mut host = host(0, word, true, unreadable);
+    Arc::get_mut(&mut host).unwrap().rewind_poll = poll;
+    host
 }
 
 fn read_packet<D: ReplayDiagnostics>(
@@ -342,17 +378,36 @@ pub(crate) fn fixture_batch() -> WitnessBatch {
         readers.assert_same_state();
     }
 
-    for (loaded, live_word, unreadable, expected) in [
-        (1 << 31, 1 << 31, None, Flow::Next),
-        (0, 1 << 31, None, Flow::Next),
-        (0, 0, None, Flow::Stop),
-        (0, 0, Some(COMMAND + 4), Flow::Stop),
+    rewind_routes(&batch);
+    Arc::try_unwrap(batch).ok().unwrap().into_inner().unwrap()
+}
+
+fn rewind_routes(batch: &Arc<Mutex<WitnessBatch>>) {
+    use rdna::seal::Outcome;
+    for (loaded, word, unreadable, poll, expected, expected_branch) in [
+        (1 << 31, 1 << 31, None, None, Flow::Next, None),
+        (0, 1 << 31, None, None, Flow::Next, Some(("ready", Outcome::Pass))),
+        (0, 0, None, Some(RewindPoll::Ready), Flow::Next, Some(("ready_after_poll", Outcome::Pass))),
+        (0, 0, None, None, Flow::Stop, Some(("budget", Outcome::Fail))),
+        (0, 0, Some(COMMAND + 4), None, Flow::Stop, Some(("interrupted", Outcome::Route("interrupted")))),
+        (0, 0, None, Some(RewindPoll::Unreadable), Flow::Stop, Some(("interrupted", Outcome::Route("interrupted")))),
     ] {
-        let mut readers = Readers::new(&batch, || host(0, live_word, true, unreadable));
+        let first = batch.lock().unwrap().events().count();
+        let mut readers = Readers::new(batch, || rewind_host(word, unreadable, poll));
         assert_eq!(readers.packet(op::REWIND, 0, &[loaded]), expected);
         readers.assert_same_state();
+
+        let batch = batch.lock().unwrap();
+        let mut evidence = batch.events().skip(first).filter(|(_, _, input)| input.row == packet_seal::RewindWait::ROW);
+        assert_eq!(
+            evidence.next().map(|(witness, _, _)| (
+                witness.branch().strip_prefix("translation.reader.packet.rewind_wait.").unwrap(),
+                witness.outcome(),
+            )),
+            expected_branch,
+        );
+        assert!(evidence.next().is_none());
     }
-    Arc::try_unwrap(batch).ok().unwrap().into_inner().unwrap()
 }
 
 const CLASSES: &[(&str, &str)] = &[("recorded_packet", "command_inputs")];
@@ -562,7 +617,8 @@ fn prove_exit_domain(classes: &[(&str, &str)], premises: &str) -> bool {
 
 pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
     use packet_seal::*;
-    fn proof<G: Decision>(
+    fn proof(
+        row: rdna::seal::RowKey<'static>,
         predicate: &'static str,
         branch: &'static str,
         source: &'static str,
@@ -571,7 +627,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
         direction: Direction,
     ) -> DomainProof<'static> {
         DomainProof {
-            row: G::ROW,
+            row,
             direction,
             predicate,
             branch,
@@ -593,7 +649,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
     vec![
         DomainProof {
             classes: &[("short_packet_hook_supplied", "replay_queue_hook")],
-            ..proof::<ShortPacketHook>(
+            ..proof(ShortPacketHook::ROW,
                 "translation.reader.packet.short_packet_hook",
                 "translation.reader.packet.short_packet_hook.installed",
                 "Reader::packet_body and the CommandHook replay interface",
@@ -604,7 +660,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
         },
         DomainProof {
             classes: &[("short_packet_opcode", "failed_shared_minimum")],
-            ..proof::<ShortDraw>(
+            ..proof(ShortDraw::ROW,
                 "translation.reader.packet.short_draw",
                 "translation.reader.packet.short_draw.non_draw",
                 "Reader::draw_or_dispatch and pm4_min::PAYLOAD_MIN exclude all draw and dispatch opcodes from this gate",
@@ -613,7 +669,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
                 fail,
             )
         },
-        proof::<NestedEmptyReturn>(
+        proof(NestedEmptyReturn::ROW,
             "translation.reader.packet.nested_empty_return",
             "translation.reader.packet.nested_empty_return.taken",
             "AMD PAL PM4 packet fields and captured command extent",
@@ -621,7 +677,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "A 20-bit INDIRECT_BUFFER size of zero leaves no dwords. AGC BRANCH calls nested only for a present target, so its zero size cannot reach this exit. Address and depth cannot resume a zero-size walk.",
             pass,
         ),
-        proof::<NestedDepthReturn>(
+        proof(NestedDepthReturn::ROW,
             "translation.reader.packet.nested_depth_return",
             "translation.reader.packet.nested_depth_return.taken",
             "Saved command range; allwhy6-plan.md unreadable suffix",
@@ -629,7 +685,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "For each nonzero target size, the depth guard alone decides admission. Depth above MAX_DEPTH leaves the nested call after the stop, regardless of address or size.",
             pass,
         ),
-        proof::<PrivateInvocation>(
+        proof(PrivateInvocation::ROW,
             "translation.reader.packet.private_invocation",
             "translation.reader.packet.private_invocation.taken",
             "AGC private packet layout and the native reader return value",
@@ -637,7 +693,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "Every admitted NOP has a marker and operation word. All operation dwords and remaining counts enter the private decoder with two dwords removed; any private refusal occurs in that decoder.",
             pass,
         ),
-        proof::<ContextWrite>(
+        proof(ContextWrite::ROW,
             "translation.reader.packet.context_write",
             "translation.reader.packet.context_write.taken",
             "AMD PAL PM4 packet fields and captured command extent",
@@ -645,7 +701,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "PAL ordinal2 is a 16-bit offset plus reserved high bits. With the high bits clear, every offset reaches set_range; its separate register-file bounds check may refuse the write.",
             pass,
         ),
-        proof::<ShaderWrite>(
+        proof(ShaderWrite::ROW,
             "translation.reader.packet.shader_write",
             "translation.reader.packet.shader_write.taken",
             "AMD PAL PM4 packet fields and captured command extent",
@@ -653,7 +709,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "All offsets in bits 15:0 take this arm when ordinal2 bits 31:23 are clear. The intervening bits do not select another arm. set_range independently bounds the write.",
             pass,
         ),
-        proof::<UconfigWrite>(
+        proof(UconfigWrite::ROW,
             "translation.reader.packet.uconfig_write",
             "translation.reader.packet.uconfig_write.taken",
             "AMD PAL PM4 packet fields and captured command extent",
@@ -661,7 +717,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "PAL ordinal2 is a 16-bit offset plus reserved high bits. With the high bits clear, all offsets enter set_range; indexed UCONFIG has a separate opcode and cannot select this arm.",
             pass,
         ),
-        proof::<OtherEvent>(
+        proof(OtherEvent::ROW,
             "translation.reader.packet.other_event",
             "translation.reader.packet.other_event.taken",
             "AMD PAL PM4_ME_EVENT_WRITE event_type",
@@ -669,7 +725,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The three earlier event comparisons partition the complete six-bit event_type. Every remaining type enters the unnamed-event check; the four-bit index is read by the following decision.",
             pass,
         ),
-        proof::<GraphicsBase>(
+        proof(GraphicsBase::ROW,
             "translation.reader.packet.graphics_base",
             "translation.reader.packet.graphics_base.taken",
             "AMD PAL PM4_PFP_SET_BASE shader type",
@@ -677,7 +733,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The argument-base guard has admitted the aligned address and base_index, and shaderType is zero. All remaining address bits are taken verbatim by the graphics assignment.",
             pass,
         ),
-        proof::<UnknownBases>(
+        proof(UnknownBases::ROW,
             "translation.reader.packet.unknown_bases",
             "translation.reader.packet.unknown_bases.taken",
             "AMD PAL PM4_PFP_SET_BASE and AGC sceAgcDcbSetBaseIndirectArgs",
@@ -685,7 +741,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "All 16 base_index encodings and both shaderType values take either the DMA-data arm, the argument-base arm, or this final arm. Every operand entering the final arm sets both bits.",
             pass,
         ),
-        proof::<WaitWord>(
+        proof(WaitWord::ROW,
             "translation.reader.packet.wait_word",
             "translation.reader.packet.wait_word.taken",
             "AMD PAL PM4_ME_WAIT_REG_MEM",
@@ -693,7 +749,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "PM4_ME_WAIT_REG_MEM and PM4_ME_WAIT_REG_MEM64 use distinct opcodes. Every admissible WAIT_REG_MEM header selects the dword operand width, independent of wait flags and operands.",
             pass,
         ),
-        proof::<WaitDoubleword>(
+        proof(WaitDoubleword::ROW,
             "translation.reader.packet.wait_doubleword",
             "translation.reader.packet.wait_doubleword.taken",
             "AMD PAL PM4_ME_WAIT_REG_MEM64",
@@ -701,7 +757,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The WAIT_REG_MEM64 opcode uses two dwords for each compare operand for all legal wait controls. Only the separate WAIT_REG_MEM opcode can select the dword form.",
             pass,
         ),
-        proof::<CondMappedRead>(
+        proof(CondMappedRead::ROW,
             "translation.reader.packet.cond_mapped_read",
             "translation.reader.packet.cond_mapped_read.taken",
             "AMD PAL PM4_PFP_COND_EXEC",
@@ -709,7 +765,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The successful host mapping for the four-byte COND_EXEC interval is the only prerequisite. Every decoded address that passes mapping reaches before_cpu_read. An unproved read is handled by the next predicate.",
             pass,
         ),
-        proof::<NoContext>(
+        proof(NoContext::ROW,
             "translation.reader.packet.no_context",
             "translation.reader.packet.no_context.no",
             REPLAY,
@@ -717,7 +773,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The on specialization is reached through the replay collector, whose diagnostics policy is fixed at queue setup. No type-3 header or payload changes D::ENABLED.",
             fail,
         ),
-        proof::<SaveContext>(
+        proof(SaveContext::ROW,
             "translation.reader.packet.packet_save_context",
             "translation.reader.packet.packet_save_context.yes",
             REPLAY,
@@ -725,7 +781,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "D::ENABLED is fixed for CollectWithWhatIf, so every admitted packet supplies its queue, submit, address, opcode and CP route to the context store.",
             pass,
         ),
-        proof::<ShortPacketPolicy>(
+        proof(ShortPacketPolicy::ROW,
             "translation.reader.packet.packet_short_policy",
             "translation.reader.packet.packet_short_policy.yes",
             REPLAY,
@@ -733,7 +789,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The packet count and opcode choose the short-payload refusal. The diagnostics policy inside that refusal is a compile-time constant across all PM4 payload lengths.",
             pass,
         ),
-        proof::<RestoreContext>(
+        proof(RestoreContext::ROW,
             "translation.reader.packet.packet_restore_context",
             "translation.reader.packet.packet_restore_context.yes",
             REPLAY,
@@ -741,7 +797,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The same compile-time policy applies after every returned Flow. None of Next, Skip, Chain or Stop changes whether the prior context is restored.",
             pass,
         ),
-        proof::<PacketEntryHook>(
+        proof(PacketEntryHook::ROW,
             "translation.reader.packet.packet_entry_hook",
             "translation.reader.packet.packet_entry_hook.yes",
             REPLAY,
@@ -749,7 +805,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "Starting an On packet evaluation requires the hook to lend the replay batch. No header or payload field can remove that hook before the entry callback.",
             pass,
         ),
-        proof::<PacketFinishHook>(
+        proof(PacketFinishHook::ROW,
             "translation.reader.packet.packet_finish_hook",
             "translation.reader.packet.packet_finish_hook.yes",
             REPLAY,
@@ -757,7 +813,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The replay queue installs the hook before lending the batch and neither packet-body handler nor nested return can take it from this reader.",
             pass,
         ),
-        proof::<PacketFinishPolicy>(
+        proof(PacketFinishPolicy::ROW,
             "translation.reader.packet.packet_finish_policy",
             "translation.reader.packet.packet_finish_policy.yes",
             REPLAY,
@@ -765,7 +821,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "Only the compile-time WhatIf On path can reach this finish decision, including after early returns. Packet fields do not change the specialization.",
             pass,
         ),
-        proof::<ShortPacketReturn>(
+        proof(ShortPacketReturn::ROW,
             "translation.reader.packet.short_packet_return",
             "translation.reader.packet.short_packet_return.skip",
             "AMD PAL PM4 packet fields and captured command extent",
@@ -773,7 +829,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "The type-3 count supplies an unsigned payload length, and the opcode indexes the minimum table. For every length below that minimum this exit returns Next before the opcode match.",
             pass,
         ),
-        proof::<IndirectVmidReturn>(
+        proof(IndirectVmidReturn::ROW,
             "translation.reader.packet.indirect_vmid_return",
             "translation.reader.packet.indirect_vmid_return.skip",
             concat!("AMD PAL PM4_PFP_INDIRECT_BUFFER ordinal4", " vmid"),
@@ -781,7 +837,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "For all 15 nonzero VMID encodings, the return is Next before pre_resume or chain is checked. Neither later flag nor the 20-bit ib_size can produce a chain.",
             pass,
         ),
-        proof::<IndirectResumeReturn>(
+        proof(IndirectResumeReturn::ROW,
             "translation.reader.packet.indirect_resume_return",
             "translation.reader.packet.indirect_resume_return.skip",
             concat!("AMD PAL PM4_PFP_INDIRECT_BUFFER ordinal4", " pre_resume"),
@@ -789,7 +845,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "With VMID zero and pre_resume set, both values of the chain bit and all 20-bit sizes return Next before following the target.",
             pass,
         ),
-        proof::<IndirectChainReturn>(
+        proof(IndirectChainReturn::ROW,
             "translation.reader.packet.indirect_chain_return",
             "translation.reader.packet.indirect_chain_return.chain",
             concat!("AMD PAL PM4_PFP_INDIRECT_BUFFER ordinal4", " chain"),
@@ -797,7 +853,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "With VMID and pre_resume clear, chain is a single bit. When set, all target addresses and all 20-bit sizes, including zero, select Flow::Chain.",
             pass,
         ),
-        proof::<CondSkipReturn>(
+        proof(CondSkipReturn::ROW,
             "translation.reader.packet.cond_skip_return",
             "translation.reader.packet.cond_skip_return.skip",
             "AMD PAL PM4_PFP_COND_EXEC exec_count",
@@ -805,7 +861,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "A proved zero predicate returns Flow::Skip for each of the 16384 encodings of exec_count, including zero. Every nonzero word falls through before this return.",
             pass,
         ),
-        proof::<RewindTimeoutReturn>(
+        proof(RewindTimeoutReturn::ROW,
             "translation.reader.packet.rewind_timeout_return",
             "translation.reader.packet.rewind_timeout_return.stop",
             REWIND,
@@ -813,7 +869,7 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "All legal REWIND encodings entering the wait have bit 31 clear; the wait result Some(false) is the only input to this exit and always records the timeout and stops.",
             fail,
         ),
-        proof::<RewindInterruptedReturn>(
+        proof(RewindInterruptedReturn::ROW,
             "translation.reader.packet.rewind_interrupted_return",
             "translation.reader.packet.rewind_interrupted_return.stop",
             REWIND,
@@ -1027,6 +1083,28 @@ fn dma_reports_and_discarded_source_decisions_do_not_earn_credit() {
         );
         assert_eq!(result, expected);
         drop(pending);
+    }
+    assert_eq!(batch.events().count(), 0);
+}
+
+#[test]
+fn rewind_result_returned_without_a_native_seal_earns_no_witness() {
+    let capture = Arc::new(Mutex::new(WitnessBatch::default()));
+    let mut batch = WitnessBatch::default();
+    for (word, unreadable, expected) in [
+        (1 << 31, None, Some(true)),
+        (0, None, Some(false)),
+        (0, Some(COMMAND + 4), None),
+    ] {
+        let mut readers = Readers::new(&capture, || rewind_host(word, unreadable, None));
+        let result = readers.off.wait_rewind_valid(&mut Evaluation::off(), COMMAND);
+        let mut late = packet_seal::begin::<SealOn>(
+            &mut batch, Some(Run::Fixture), || readers.off.reader_at(COMMAND),
+            packet_seal::RewindWait::ROW, packet_seal::RewindWait::FACTS,
+        );
+        // Adoption with a handle opened after the wait has returned cannot
+        // publish a ready, timeout or interruption on its own.
+        assert_eq!(Reader::<StrictCensus>::adopt_rewind_wait(&mut late, result), expected);
     }
     assert_eq!(batch.events().count(), 0);
 }

@@ -46,6 +46,8 @@ macro_rules! rules {
     };
 }
 
+#[path = "wifimg_create.rs"] pub(crate) mod wifimg_create;
+
 rules! {
     CREATE_FORMAT: "image.create.format", "image_format_usage_not_offered", "Vulkan VkImageCreateInfo-format and native images.format_table";
     CREATE_USAGE: "image.create.usage", "-", "Vulkan VkFormatProperties.optimalTilingFeatures and Offer::image_usage_refusal";

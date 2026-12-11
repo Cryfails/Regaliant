@@ -509,3 +509,56 @@ fn a_site_that_drops_its_images_leaves_another_sites_block_alone() {
     // An image the placer never placed is not its to release.
     assert!(!worker.release(&mut f, img(9999)));
 }
+
+#[test]
+fn wifimg_memory_budget_and_allocation_receipts_match_device_calls() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::wifimg_create as wi};
+
+    let place = |dev: &mut Fake, placer: &mut Placer, id, req, diag: &WithImageWhatIf<NoDiag>| {
+        placer.place_with(dev, img(id), 0, req, diag)
+    };
+    for dedicated in [false, true] {
+        for small_allowed in [false, true] {
+            let mut reference = Fake::new(4096, GIB);
+            let mut actual = Fake::new(4096, GIB);
+            let max = if small_allowed { 2 * MIB } else { MIB / 2 };
+            reference.biggest = max;
+            actual.biggest = max;
+            let mut plain = Placer::default();
+            let mut observed = Placer::default();
+            let diag = WithImageWhatIf::<NoDiag>::default();
+            let request = Req { requires_dedicated: dedicated, ..req(MIB, 4096) };
+            assert_eq!(place(&mut actual, &mut observed, 7, request, &diag),
+                plain.place(&mut reference, img(7), 0, request));
+            assert_eq!(actual.calls, reference.calls);
+            assert_eq!(actual.live, reference.live);
+            if dedicated {
+                assert_eq!(wi::outcomes(&diag, wi::DEDICATED_BUDGET), [Outcome::Exact(true)]);
+                assert_eq!(wi::outcomes(&diag, wi::DEDICATED_ALLOCATION), [Outcome::Exact(small_allowed)]);
+            } else {
+                assert_eq!(wi::outcomes(&diag, wi::POOL_BUDGET), [Outcome::Exact(true)]);
+                assert_eq!(wi::outcomes(&diag, wi::ALLOCATE_BLOCK), [Outcome::Exact(false)]);
+                assert_eq!(wi::outcomes(&diag, wi::TRY_MINIMUM_BLOCK), [Outcome::Exact(small_allowed)]);
+            }
+        }
+    }
+
+    // A limit of two gives images one allocation. Exhaust it on the other
+    // memory type, then prove that the driver was never tried on this type.
+    for dedicated in [false, true] {
+        let mut device = Fake::new(2, GIB);
+        let mut placer = Placer::default();
+        placer.place(&mut device, img(8), 1, Req { requires_dedicated: true, ..req(MIB, 4096) }).unwrap();
+        let diag = WithImageWhatIf::<NoDiag>::default();
+        let request = Req { requires_dedicated: dedicated, ..req(MIB, 4096) };
+        assert_eq!(place(&mut device, &mut placer, 7, request, &diag), Err(Refusal::CountSpent));
+        assert_eq!(device.calls, 1);
+        let (budget, allocation, residual) = if dedicated {
+            (wi::DEDICATED_BUDGET, wi::DEDICATED_ALLOCATION, "unattempted_dedicated_allocation")
+        } else {
+            (wi::POOL_BUDGET, wi::ALLOCATE_BLOCK, "unattempted_pool_allocation")
+        };
+        assert_eq!(wi::outcomes(&diag, budget), [Outcome::Exact(false)]);
+        assert_eq!(wi::outcomes(&diag, allocation), [Outcome::Unresolved(residual)]);
+    }
+}

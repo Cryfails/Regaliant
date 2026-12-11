@@ -1,5 +1,6 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
+use w::wifimg_create as wi;
 use super::*;
 
 #[path = "createinfo.rs"]
@@ -60,8 +61,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
         let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) };
         self.contents.ledger.diagnostics.what_if(|v| {
+            // VkImageFormatListCreateInfo: "viewFormatCount is the number of entries in the pViewFormats array."
+            wi::route(v, wi::MUTABLE_FORMAT_LIST, srgb_pair.is_some(), "srgb_view_format_list", srgb_pair.map(|f| f.as_raw() as u64));
+            // VUID-VkImageCreateInfo-sharingMode-00942: "queueFamilyIndexCount must be greater than 1".
+            wi::route(v, wi::SHARING_FAMILIES, sharing.is_some(), "concurrent", sharing.as_ref().map(|f| f.len() as u64));
             v.check(w::CREATE_CALL, 0, Outcome::Exact(image.is_ok()), None, None);
             if image.is_err() {
+                wi::blocked(v, wi::PLACEMENT_RULES, "vkCreateImage_success");
                 for rule in [w::CREATE_MEMORY, w::CREATE_BIND] {
                     v.check(rule, 0, Outcome::Unresolved("vkCreateImage_success"), None, None);
                 }
@@ -73,7 +79,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             failure_name(CreateStage::Image)
         })?;
         let diagnostics = &mut self.contents.ledger.diagnostics;
-        match self.active.placer.bind_on_with(c, image, |stage, pass| {
+        match self.active.placer.bind_on_with(c, image, diagnostics, |diagnostics, stage, pass| {
             diagnostics.what_if(|v| {
                 let rule = if stage == CreateStage::Memory { w::CREATE_MEMORY } else { w::CREATE_BIND };
                 v.check(rule, 0, Outcome::Exact(pass), None, None);
@@ -600,19 +606,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
-                if take_pending_write_name(&mut names) {
-                    if depth && depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted {
+                let device_written = take_pending_write_name(&mut names);
+                if device_written {
+                    let range_ok = !depth || depth_aspect_texel(p.format) != Some(4) || caps.depth_range_unrestricted;
+                    self.contents.ledger.diagnostics.what_if(|v| {
+                        if depth && depth_aspect_texel(p.format) == Some(4) {
+                            wi::exact(v, wi::D32_DEVICE_RANGE, range_ok, Some(p.base));
+                        }
+                        if !range_ok {
+                            wi::blocked(v, &[wi::DEVICE_SOURCE_ROUTE, wi::DEVICE_STAGING_COPY], "depth_range_unrestricted");
+                        } else if prt_queue.is_err() {
+                            wi::blocked(v, &[wi::DEVICE_SOURCE_ROUTE, wi::DEVICE_STAGING_COPY], "depth_copy_queue");
+                        }
+                    });
+                    if !range_ok {
                         return Err(IMAGE_REFILL_DEPTH_RANGE);
                     }
                     prt_queue?;
-                    match linear_device_copies(io.arena, p, layout, &done) {
+                    let linear = linear_device_copies(io.arena, p, layout, &done);
+                    self.contents.ledger.diagnostics.what_if(|v| wi::route(v, wi::DEVICE_SOURCE_ROUTE,
+                        linear.is_some(), "linear_device_copy", Some(p.base)));
+                    match linear {
                         Some(copies) => {
                             for (layer, b, copy) in copies {
                                 done.insert(layer);
                                 device_copies.push((b, copy));
                             }
                         }
-                        None => device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?,
+                        None => {
+                            let staged = self.device_layers(io, p, layout, &mut done, &mut names);
+                            self.contents.ledger.diagnostics.what_if(|v| match &staged {
+                                Ok(Some(_)) => {}
+                                Ok(None) => wi::blocked(v, &[wi::DEVICE_STAGING_COPY], "device_detiled_regions"),
+                                Err(why) => v.check(wi::DEVICE_STAGING_COPY, 0, Outcome::Exact(false), Some(p.base), Some(*why)),
+                            });
+                            device_stage = staged?;
+                        }
                     }
                 }
             }
@@ -623,6 +652,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (Some(v), Ok(_)) if start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).filter(|m| uploaded.is_none_or(|(a, b)| *m < a || *m > b)).collect(),
             _ => Vec::new(),
         };
+        self.contents.ledger.diagnostics.what_if(|v| {
+            for mip in 0..p.levels {
+                wi::route(v, wi::OUTSIDE_MIPS, outside.contains(&mip), "outside_upload_and_view", Some(u64::from(mip)));
+            }
+        });
         // A sparse image's non-resident layers count as done: nothing is written under them (the device drops it).
         let whole = done.len() as u32 == p.layers;
         // The stencil plane the old core's image held (`saved_stencil`): its bytes are the plane's contents, uploaded into the
@@ -652,7 +686,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Decline the depth hole-pattern clear on a compute-only family. Proven uploads
         // still run if present, but the cells the pattern would cover stay unproven.
         let pattern = start_pattern(p.format, whole, !outside.is_empty(), stencil_open);
-        let pattern = if matches!(pattern, Some(HolePattern::Depth { .. })) && !io.rec.graphics_queue() {
+        let depth_clear = matches!(pattern, Some(HolePattern::Depth { .. }));
+        let queue_ok = !depth_clear || io.rec.graphics_queue();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            wi::route(v, wi::START_PATTERN, pattern.is_some(), "hole_pattern", Some(p.base));
+            if depth_clear {
+                wi::exact(v, wi::CLEAR_QUEUE, queue_ok, Some(p.base));
+            }
+        });
+        let pattern = if !queue_ok {
             names.insert(name::IMAGE_DEPTH_CLEAR_QUEUE.to_string());
             if regions.is_empty() && stencil_regions.is_empty() && device_copies.is_empty() && device_stage.is_none() {
                 return Ok((names.into_iter().collect(), uploaded, device_value));
@@ -665,9 +707,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // regions below (for compressed formats), so collect evidence before it.
         if !depth {
             let full = |r: &Region| {
-                r.width == (p.width >> r.mip).max(1) && r.height == (p.height >> r.mip).max(1)
+                let complete = r.width == (p.width >> r.mip).max(1) && r.height == (p.height >> r.mip).max(1)
                     && r.depth == (p.depth >> r.mip).max(1)
-                    && mask.is_none_or(|m| m.resident(r.layer, r.mip))
+                    && mask.is_none_or(|m| m.resident(r.layer, r.mip));
+                self.contents.ledger.diagnostics.what_if(|v| wi::route(v, wi::PARTIAL_VALUE_EXCLUSIONS, complete, "whole_resident_cell",
+                    Some((u64::from(r.layer) << 32) | u64::from(r.mip))));
+                complete
             };
             uploaded_cells.extend(regions.iter().filter(|r| full(r)).map(|r| (r.mip, r.layer)));
             if let Some((_, rr)) = &device_stage {
@@ -701,7 +746,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 cleared = true;
             }
             Some(pattern @ (HolePattern::ColorFloat | HolePattern::ColorInt)) => {
-                if let Some(value) = pattern.color_value() {
+                let value = pattern.color_value();
+                self.contents.ledger.diagnostics.what_if(|v| wi::route(v, wi::COLOR_PATTERN_VALUE,
+                    matches!(pattern, HolePattern::ColorInt), "integer_clear_value", Some(p.base)));
+                if let Some(value) = value {
                     unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                 }
                 cleared = true;
@@ -709,7 +757,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some(HolePattern::CompressedBytes) => {
                 // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
                 // for the layers that did, for the levels outside the view.
-                let bb = format_table::color(p.format).filter(|f| f.compressed()).ok_or(name::IMAGE_GUEST_FORMAT)?.block.bytes;
+                let block = format_table::color(p.format).filter(|f| f.compressed()).ok_or(name::IMAGE_GUEST_FORMAT);
+                self.contents.ledger.diagnostics.what_if(|v| v.result(wi::COMPRESSED_PATTERN, 0, &block,
+                    block.as_ref().ok().map(|f| u64::from(f.block.bytes))));
+                let bb = block?.block.bytes;
                 for layer in 0..p.layers {
                     if mask.is_some_and(|m| !m.layer_any(layer, 0, p.levels.saturating_sub(1))) {
                         // A sparse image's layer that holds no memory: no pattern is written under it.
@@ -737,10 +788,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), b.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(copy)) };
         }
         if !regions.is_empty() || !stencil_regions.is_empty() {
-            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
                 crate::warn!("native images: staging {} bytes: {e}", staging.len());
                 name::IMAGE_UPLOAD
-            })?;
+            });
+            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::STAGE_ALLOCATION, 0, &staged, Some(staging.len() as u64)));
+            let (buffer, memory, ptr) = staged?;
             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
             self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
             let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
@@ -774,6 +827,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            self.contents.ledger.diagnostics.what_if(|v| wi::exact(v, wi::DEVICE_STAGING_COPY, !copies.is_empty(), Some(copies.len() as u64)));
         }
         Ok((names.into_iter().collect(), uploaded, device_value))
     }
@@ -799,6 +853,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let layout = p.layout.as_ref().map_err(|r| r.name());
             v.result(w::FILL_MSAA, 1, &layout, Some(p.base));
         });
+        self.contents.ledger.diagnostics.what_if(|v| {
+            if let Some(why) = p.start_hole {
+                v.check(wi::MSAA_START_HOLE, 0, Outcome::Exact(false), Some(p.base), Some(why));
+                wi::blocked(v, &[wi::MSAA_VOIDED_SOURCE, wi::MSAA_DEVICE_SOURCE, wi::MSAA_HOST_STAGING],
+                    "multisample_image_start_bytes");
+            } else {
+                wi::exact(v, wi::MSAA_START_HOLE, true, Some(p.base));
+            }
+        });
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -807,37 +870,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 names.insert(r.name().to_string());
             }
             (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(wi::MSAA_VOIDED_SOURCE, 0, Outcome::Exact(false), Some(p.base), Some(hole::READ_BEFORE_WRITE)));
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
-            (None, Ok(layout)) => match (m.offer.contents, layout.msaa.as_deref()) {
-                (Err(why), _) => {
-                    names.insert(why.to_string());
-                }
-                (Ok(()), Some(ms)) if msaaimg::available() => {
-                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(true), Some(p.base), None));
-                    done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
-                    // The zero bytes read under a span the save names non-resident are the device's value for a non-resident region (as `fill`'s).
-                    device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
-                    // Memory the GPU wrote as a buffer: put in the fragment planes on the device (`gpudetile`, one dispatch per sample plane).
-                    let device = if take_pending_write_name(&mut names) { self.device_layers_msaa(io, p, layout, ms, &mut done, &mut names)? } else { None };
-                    if !regions.is_empty() {
-                        let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
-                            crate::warn!("native images: staging {} bytes: {e}", staging.len());
-                            name::IMAGE_UPLOAD
-                        })?;
-                        unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
-                        self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
-                        let addr = c.buffer_address(buffer);
-                        fills.extend(regions.iter().map(|r| msaaimg::Fill { layer: r.layer, addr: addr + r.buffer_offset }));
+            (None, Ok(layout)) => {
+                self.contents.ledger.diagnostics.what_if(|v| wi::exact(v, wi::MSAA_VOIDED_SOURCE, true, Some(p.base)));
+                match (m.offer.contents, layout.msaa.as_deref()) {
+                    (Err(why), _) => {
+                        names.insert(why.to_string());
                     }
-                    fills.extend(device.into_iter().flatten());
+                    (Ok(()), Some(ms)) if msaaimg::available() => {
+                        self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(true), Some(p.base), None));
+                        done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
+                        // The zero bytes read under a span the save names non-resident are the device's value for a non-resident region (as `fill`'s).
+                        device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
+                        // Memory the GPU wrote as a buffer: put in the fragment planes on the device (`gpudetile`, one dispatch per sample plane).
+                        let device = if take_pending_write_name(&mut names) {
+                            let device = self.device_layers_msaa(io, p, layout, ms, &mut done, &mut names);
+                            self.contents.ledger.diagnostics.what_if(|v| match &device {
+                                Ok(fills) => wi::exact(v, wi::MSAA_DEVICE_SOURCE, fills.is_some(), fills.as_ref().map(|f| f.len() as u64)),
+                                Err(why) => v.check(wi::MSAA_DEVICE_SOURCE, 0, Outcome::Exact(false), Some(p.base), Some(*why)),
+                            });
+                            device?
+                        } else { None };
+                        if !regions.is_empty() {
+                            let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
+                                crate::warn!("native images: staging {} bytes: {e}", staging.len());
+                                name::IMAGE_UPLOAD
+                            });
+                            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::MSAA_HOST_STAGING, 0, &staged, Some(staging.len() as u64)));
+                            let (buffer, memory, ptr) = staged?;
+                            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
+                            self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
+                            let addr = c.buffer_address(buffer);
+                            fills.extend(regions.iter().map(|r| msaaimg::Fill { layer: r.layer, addr: addr + r.buffer_offset }));
+                        }
+                        fills.extend(device.into_iter().flatten());
+                    }
+                    // No layout of fragment planes, or no kernel: the contents are not moved, and the image says so.
+                    (Ok(()), _) => {
+                        self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(false), Some(p.base), Some(name::IMAGE_MSAA_STORAGE)));
+                        names.insert(name::IMAGE_MSAA_STORAGE.to_string());
+                    }
                 }
-                // No layout of fragment planes, or no kernel: the contents are not moved, and the image says so.
-                (Ok(()), _) => {
-                    self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_MSAA, 2, Outcome::Exact(false), Some(p.base), Some(name::IMAGE_MSAA_STORAGE)));
-                    names.insert(name::IMAGE_MSAA_STORAGE.to_string());
-                }
-            },
+            }
         }
         self.contents.ledger.diagnostics.what_if(|v| {
             for layer in p.skip_layers..p.layers {
@@ -849,7 +925,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let whole = done.len() as u32 == p.layers;
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);
-        if !whole && !is_compressed(p.format) {
+        let pattern = !whole && !is_compressed(p.format);
+        self.contents.ledger.diagnostics.what_if(|v| wi::route(v, wi::MSAA_PATTERN, pattern, "msaa_color_pattern", Some(p.base)));
+        if pattern {
             let cmd = io.rec.cmd();
             let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
             unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
@@ -995,15 +1073,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         evidence: &mut super::super::issue::allwhy::Evidence) {
         let visit = |rule, outcome, reason| self.contents.ledger.diagnostics.what_if(|v| v.check(rule, 0, outcome, None, reason));
         let extent_fits = |cube| crate::gpu::offer::current().map(|offer| req.extent_fits(offer, cube));
-        let Some(features) = self.contents.ledger.diagnostics.state().and_then(|out| out.format_features.get(&req.format.as_raw())).copied() else {
+        let observe_extent_selector = |plain, cube, effective| {
+            self.contents.ledger.diagnostics.what_if(|v| {
+                let outcome = cube_extent_outcome(plain, cube, effective);
+                v.check(wi::CUBE_EXTENT_SELECTOR, 0, outcome, effective.map(u64::from), None);
+            });
+        };
+        let features = self.contents.ledger.diagnostics.state().and_then(|out| out.format_features.get(&req.format.as_raw())).copied();
+        let Some(features) = features else {
+            self.contents.ledger.diagnostics.what_if(|v| {
+                wi::blocked(v, &[wi::FORMAT_OFFER], "actual_format_features");
+                if samples > 1 {
+                    wi::blocked(v, &[wi::MSAA_OFFER_CACHE], "sample_count_create_usage_and_flags");
+                } else if createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
+                    wi::blocked(v, &[wi::CUBE_OFFER_CACHE], "cube_create_usage");
+                }
+            });
             let plain = extent_fits(false);
             let cube = extent_fits(true);
-            let extent = if req.cube { cube } else if samples > 1 || !createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) || plain == cube { plain } else { None };
+            let effective = if req.cube { Some(true) } else if samples > 1 || !createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) { Some(false) } else { None };
+            observe_extent_selector(plain, cube, effective);
+            let extent = match effective {
+                Some(true) => cube,
+                Some(false) => plain,
+                None if plain == cube => plain,
+                None => None,
+            };
             createinfo::observe_extent(extent, evidence, visit);
             visit(w::CREATE_USAGE, Outcome::Unresolved("actual_format_features"), None);
             evidence.unevaluated("image_create:actual_format_features");
             return;
         };
+        self.contents.ledger.diagnostics.what_if(|v| wi::exact(v, wi::FORMAT_OFFER, true, Some(u64::from(features.as_raw()))));
         let c = ctx();
         let missing_sample_offer = std::cell::Cell::new(false);
         let ms = (samples > 1).then(|| {
@@ -1011,7 +1112,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(req.format);
             let uint = format_table::color(req.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
             msaaimg::shape(samples, depth, locations, attach, c.storage_image_multisample, uint, |u, flags| {
-                msaaimg::observed_sample_counts(req.format, u, flags).unwrap_or_else(|| {
+                let counts = msaaimg::observed_sample_counts(req.format, u, flags);
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    let key = (u64::from(u.as_raw()) << 32) | u64::from(flags.as_raw());
+                    let outcome = counts.map_or(Outcome::Unresolved("observed_sample_count_offer"), |_| Outcome::Exact(true));
+                    v.check(wi::MSAA_OFFER_CACHE, 0, outcome, Some(key), None);
+                });
+                counts.unwrap_or_else(|| {
                     missing_sample_offer.set(true);
                     vk::SampleCountFlags::empty()
                 })
@@ -1020,23 +1127,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if missing_sample_offer.get() {
             visit(w::CREATE_MSAA, Outcome::Unresolved("observed_sample_count_offer"), None);
             evidence.image_pending(work, super::super::issue::allwhy::ImageCheck::SampleCountOffer);
-            createinfo::observe_usage_and_extent(None, features, extent_fits(false), evidence, visit);
+            let plain = extent_fits(false);
+            observe_extent_selector(plain, None, Some(false));
+            createinfo::observe_usage_and_extent(None, features, plain, evidence, visit);
             return;
         }
         let mut cube_limits = None;
         if ms.is_none() && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
             let usage = createinfo::usage_by_features(features, req.format, req.volume);
-            let Some(limits) = self.active.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied() else {
+            let limits = self.active.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied();
+            self.contents.ledger.diagnostics.what_if(|v| {
+                let outcome = limits.map_or(Outcome::Unresolved("observed_cube_limits"), |_| Outcome::Exact(true));
+                v.check(wi::CUBE_OFFER_CACHE, 0, outcome, Some(u64::from(usage.as_raw())), None);
+            });
+            let Some(limits) = limits else {
                 visit(w::CREATE_CUBE, Outcome::Unresolved("observed_cube_limits"), None);
                 evidence.image_pending(work, super::super::issue::allwhy::ImageCheck::CubeOffer);
                 let (plain, cube) = (extent_fits(false), extent_fits(true));
+                observe_extent_selector(plain, cube, req.cube.then_some(true));
                 let known = if req.cube || plain == cube { cube } else { None };
                 createinfo::observe_usage_and_extent(Some(usage), features, known, evidence, visit);
                 return;
             };
             cube_limits = limits.map(|(extent, layers, mips)| createinfo::CubeLimits { extent, layers, mips });
         }
-        createinfo::observe_request_with(req, features, |_| cube_limits, extent_fits, ms, evidence, visit);
+        createinfo::observe_request_with(req, features, |_| cube_limits, |cube| {
+            let fit = extent_fits(cube);
+            if cube { observe_extent_selector(None, fit, Some(true)); }
+            else { observe_extent_selector(fit, None, Some(false)); }
+            fit
+        }, ms, evidence, visit);
+    }
+}
+
+fn cube_extent_outcome(plain: Option<bool>, cube: Option<bool>, effective: Option<bool>) -> Outcome {
+    match (effective, plain, cube) {
+        (Some(false), Some(fits), _) | (Some(true), _, Some(fits)) => Outcome::Exact(fits),
+        (None, Some(a), Some(b)) => wi::boolean_domain(a, b),
+        _ => Outcome::Unresolved("effective_create_flags_or_reported_image_limits"),
     }
 }
 
@@ -1055,6 +1183,25 @@ fn take_pending_write_name(names: &mut BTreeSet<String>) -> bool {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    #[test]
+    fn wifimg_cube_extent_domain_matches_supplied_effective_flags() {
+        for plain in [false, true] {
+            for cube in [false, true] {
+                let Outcome::Finite { encodings, pass_bits } = cube_extent_outcome(Some(plain), Some(cube), None) else {
+                    panic!("both effective flags have an observed extent result");
+                };
+                assert_eq!(encodings, 2);
+                for flag in [false, true] {
+                    let exact = cube_extent_outcome(Some(plain), Some(cube), Some(flag));
+                    assert_eq!(Outcome::Exact(pass_bits & (1 << u8::from(flag)) != 0), exact);
+                }
+            }
+        }
+        assert_eq!(cube_extent_outcome(Some(true), None, None),
+            Outcome::Unresolved("effective_create_flags_or_reported_image_limits"));
+        assert_eq!(cube_extent_outcome(Some(false), None, Some(false)), Outcome::Exact(false));
+    }
     use crate::gpu::native_frame::compute::refusal::DESC_GPU_WRITTEN_LOAD;
     use crate::gpu::native_frame::detile::{NativeLayout, Pipes, SurfaceDesc};
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;

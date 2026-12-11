@@ -1,6 +1,7 @@
 //! Logical guest ranges. Arena mappings validate placement after a range is proven.
 
 use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule as R, Watch}};
+use super::issue::seam::Arena;
 use super::compute::GuestRange;
 use super::draw::refusal;
 use super::guest::{Addr, GuestReader, Why};
@@ -949,26 +950,15 @@ fn storage_end(offset: u64, len: u64) -> bool { offset.checked_add(len).is_some(
 /// aligned offset, b the bias and s = b + len, offset + len is q + s.
 /// Every q (0, align, ..., last_aligned) admits the same interval of s:
 /// fixed positive len leaves b in 0..=min(align-1, u32::MAX, max-len).
-/// With unknown positive len, b=0 realizes every s in 1..=max.
-fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOutcome> {
+fn guarded_storage_end(len: u64, align: u64, max: u64) -> Option<RangeOutcome> {
     let (last_aligned, largest_bias) = storage_prefix(u64::MAX, align);
-    let smallest_sum = len.unwrap_or(1);
-    let largest_sum = match len {
-        Some(len) => len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?),
-        None => max,
-    };
-    if smallest_sum > largest_sum {
-        return None;
-    }
-    let passes = |aligned, sum| match len {
-        Some(len) => storage_end(aligned + (sum - len), len),
-        None => storage_end(aligned, sum),
-    };
+    let largest_sum = len + largest_bias.min(u32::MAX.into()).min(max.checked_sub(len)?);
+    let passes = |aligned, sum| storage_end(aligned + (sum - len), len);
     // For each q, the surviving sums are contiguous. Intersect the sum
     // threshold with that interval and test both endpoints of each class.
     let cuts = [0, last_aligned].map(|aligned| {
-        prefix(largest_sum - smallest_sum, (u64::MAX - aligned).checked_sub(smallest_sum),
-            |delta| passes(aligned, smallest_sum + delta))
+        prefix(largest_sum - len, (u64::MAX - aligned).checked_sub(len),
+            |delta| passes(aligned, len + delta))
     });
     Some(if cuts.iter().any(|cut| matches!(cut, RangeOutcome::Unresolved(_))) {
         RangeOutcome::Unresolved("storage_end_partition_disagrees_with_native_predicate")
@@ -978,44 +968,37 @@ fn guarded_storage_end(len: Option<u64>, align: u64, max: u64) -> Option<RangeOu
         // q=0 passes for every surviving sum. The final block contains a
         // failing class if its largest sum exceeds MAX - last_aligned.
         RangeOutcome::Relation {
-            domain: "q any aligned offset; s in len..=len+min(align-1,u32::MAX,max-len) for fixed positive len<=max, or 1..=max for unknown positive len",
+            domain: "q any aligned offset; s in len..=len+min(align-1,u32::MAX,max-len) for fixed positive len<=max",
             passes_if: "s <= u64::MAX - q, with q = offset - bias and s = bias + len",
         }
     })
 }
 
-/// No placed buffer was available. Work in the numeric predicate's input
-/// domain only, conditional on placement. Draw's null placement and
-/// compute's empty placement both bypass the window, so an unknown length
-/// reaching it is positive. Vulkan's minStorageBufferOffsetAlignment is a
-/// power of two, so its low bits give every bias once per alignment block.
+/// A known positive length with no placed buffer. Vulkan's
+/// minStorageBufferOffsetAlignment is a power of two, so its low bits give
+/// every bias once per alignment block. A missing length needs a separate
+/// proof of its reachable input domain.
 pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, watch: impl Watch) {
-    if !watch.enabled() || len == Some(0) { return; }
+    let Some(len) = len.filter(|&len| len > 0 && watch.enabled()) else { return };
     let largest_bias = storage_prefix(u64::MAX, align).1;
-    let sums = match len {
-        Some(len) => prefix(largest_bias, Some(u64::MAX - len), |bias| storage_sum_fits(bias, len)),
-        None => positive_length_sum_partition(largest_bias),
-    };
+    let sums = prefix(largest_bias, Some(u64::MAX - len), |bias| storage_sum_fits(bias, len));
     partition(watch, R::StorageSum, STORAGE_SUM, sums, "checked_add_is_defined_exactly_through_max_minus_the_other_addend");
 
-    let lo = len.unwrap_or(1);
-    let bias_after_sum = largest_bias.min(u64::MAX - lo);
+    let bias_after_sum = largest_bias.min(u64::MAX - len);
     watch.under_proof("prefix_sum_exists", || {
         let widths = prefix(bias_after_sum, Some(u32::MAX.into()), |bias| storage_bias(bias).is_ok());
         partition(watch, R::StorageBias, STORAGE_BIAS, widths,
             "power_of_two_alignment_yields_every_residue_and_fitting_sum_clips_the_prefix");
     });
     watch.under_proof("prefix_sum_exists_and_prefix_fits_shader_width", || {
-        // All surviving sums are positive. For a fixed length, surviving
-        // biases start at zero and increment by one. For an unknown positive
-        // length, bias zero reaches every positive sum.
+        // Surviving biases start at zero and increment by one.
         let largest_bias = bias_after_sum.min(u64::from(u32::MAX));
-        let hi = len.map_or(u64::MAX, |len| len + largest_bias);
-        let positive = storage_positive(lo) && storage_positive(hi);
+        let hi = len + largest_bias;
+        let positive = storage_positive(len) && storage_positive(hi);
         finite_partition(watch, R::StoragePositive, STORAGE_POSITIVE, [positive], STORAGE_POSITIVE_DOMAIN);
         if positive {
             watch.under_proof("prefix_sum_is_positive", || {
-                let ranges = prefix(hi - lo, max.checked_sub(lo), |delta| storage_limit(lo + delta, max));
+                let ranges = prefix(hi - len, max.checked_sub(len), |delta| storage_limit(len + delta, max));
                 partition(watch, R::StorageLimit, STORAGE_LIMIT, ranges,
                     "positive_prefix_sums_are_contiguous_and_bounded_by_the_offered_limit_after_rebasing_to_the_minimum");
             });
@@ -1029,20 +1012,72 @@ pub(super) fn observe_unplaced_storage(len: Option<u64>, align: u64, max: u64, w
     }
 }
 
-fn positive_length_sum_partition(bound: u64) -> RangeOutcome {
-    if bound == 0 {
-        return RangeOutcome::Finite { encodings: 1, pass_bits: u64::from(storage_sum_fits(0, u64::MAX)) };
-    }
-    // Addition is monotone in length for every bias. Rebase the tested cuts
-    // at length one so the shadow never calls the predicate with zero.
-    let extremes = [0, bound].map(|bias| {
-        prefix(u64::MAX - 1, (u64::MAX - bias).checked_sub(1), |delta| storage_sum_fits(bias, delta + 1))
-    });
-    if extremes.iter().all(|end| matches!(end, RangeOutcome::UnsignedWindow { .. })) {
-        RangeOutcome::Relation { domain: "alignment bias and positive u64 length", passes_if: "len <= u64::MAX minus bias" }
+/// `SeamCompute::place_with` checks the guest span, takes the empty binding
+/// exit, then checks the device limit and the shader's u32 length before
+/// calling `Arena::locate`. VkPhysicalDeviceLimits defines maxStorageBufferRange
+/// as the "maximum value that can be specified in the range member" of a
+/// storage descriptor. Compute checks the logical length here and the biased
+/// range at StorageLimit.
+pub(super) fn observe_missing_compute_storage(
+    arena: &dyn Arena, base: u64, align: u64, max: u64, watch: impl Watch,
+) {
+    if !watch.enabled() || !guest_base_fits(base) { return; }
+    let cap = (GUEST_END - base).min(max).min(u64::from(u32::MAX));
+    if cap == 0 { return; }
+    let locate = |len| arena.locate(GuestRange { base, len });
+    // Replay's GpuArena::locate uses FrameSpace::place_read. At a fixed
+    // base, LiveTable::find requires containment in one run and in the
+    // current frame's live bytes. Frame space instead requires one block
+    // with written coverage and is allocated only outside the live blocks.
+    // Both tests accept prefixes, with one buffer and offset for all lengths.
+    let (len, offset) = if let Ok(placed) = locate(cap) {
+        (cap, placed.offset)
     } else {
-        RangeOutcome::Unresolved("storage_sum_partition_disagrees_with_native_predicate")
-    }
+        if cap == 1 { return; }
+        let Ok(first) = locate(1) else { return };
+        let mut accepted = 1;
+        let mut refused = cap;
+        while refused - accepted > 1 {
+            let candidate = accepted + (refused - accepted) / 2;
+            if locate(candidate).is_ok() {
+                accepted = candidate;
+            } else {
+                refused = candidate;
+            }
+        }
+        (accepted, first.offset)
+    };
+
+    // Lengths 1..=len reach the window at this one offset. Each
+    // varying predicate cuts a prefix of the preceding domain, rebased at
+    // length one. Test the real predicate at the ends of its nonempty classes.
+    watch.under_proof("compute_storage_descriptor_with_positive_length_passing_guest_device_shader_and_arena_guards", || {
+        let (_, bias) = storage_prefix(offset, align);
+        let lengths = len - 1;
+        let sum_cap = u64::MAX - bias;
+        partition(watch, R::StorageSum, STORAGE_SUM,
+            prefix(lengths, sum_cap.checked_sub(1), |delta| storage_sum_fits(bias, delta + 1)),
+            "fixed_offset_checked_add_accepts_lengths_through_u64_max_minus_bias");
+
+        let sum_len = len.min(sum_cap);
+        if sum_len == 0 { return; }
+        let fits = storage_bias(bias).is_ok();
+        finite_partition(watch, R::StorageBias, STORAGE_BIAS, [fits], "one_placed_offset_has_one_alignment_bias");
+        if !fits { return; }
+        let positive = storage_positive(bias + 1) && storage_positive(bias + sum_len);
+        finite_partition(watch, R::StoragePositive, STORAGE_POSITIVE, [positive], STORAGE_POSITIVE_DOMAIN);
+        if !positive { return; }
+
+        let limit = max.checked_sub(bias);
+        partition(watch, R::StorageLimit, STORAGE_LIMIT,
+            prefix(sum_len - 1, limit.and_then(|limit| limit.checked_sub(1)), |delta| storage_limit(bias + delta + 1, max)),
+            "biased_range_is_monotone_in_length_at_the_placed_offset");
+        let end_len = sum_len.min(limit.unwrap_or(0));
+        if end_len == 0 { return; }
+        partition(watch, R::StorageEnd, STORAGE_END,
+            prefix(end_len - 1, (u64::MAX - offset).checked_sub(1), |delta| storage_end(offset, delta + 1)),
+            "fixed_offset_checked_add_accepts_lengths_through_u64_max_minus_offset");
+    });
 }
 
 fn storage_sum_fits(bias: u64, len: u64) -> bool { storage_sum(bias, len).is_some() }

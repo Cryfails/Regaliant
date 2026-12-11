@@ -224,3 +224,36 @@ fn device_digest_differs_by_each_new_feature_value() {
         }
     }
 }
+
+/// The digest of a made-up device created with the shader-object extension and, where `m8`, VK_KHR_maintenance8 with its feature.
+fn digest_with_maintenance8(m8: bool) -> Vec<u8> {
+    let exts: Vec<*const std::ffi::c_char> = if m8 {
+        vec![ash::ext::shader_object::NAME.as_ptr(), maintenance8::NAME.as_ptr()]
+    } else {
+        vec![ash::ext::shader_object::NAME.as_ptr()]
+    };
+    let mut feature = maintenance8::Features::new(m8);
+    let core = vk::PhysicalDeviceFeatures::default();
+    let dci = vk::DeviceCreateInfo::default().enabled_extension_names(&exts).enabled_features(&core).push_next(&mut feature);
+    digest_of(&dci).expect("sized")
+}
+
+/// The process kinds that make a device (the store tool: none of the three; the live frame; the saved-frame replay; a test build)
+/// on a made-up report: the digest each gets.
+fn digest_by_process(report: &crate::gpu::offer::Report) -> Vec<Vec<u8>> {
+    [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+        .into_iter()
+        .map(|(live, replay, test)| digest_with_maintenance8(maintenance8_enabled(report, live, replay, test)))
+        .collect()
+}
+
+#[test]
+fn the_store_tool_and_the_replay_share_one_device_digest() {
+    let mut offers = crate::gpu::offer::Report::everything();
+    offers.features.maintenance8 = true;
+    offers.extensions.insert("VK_KHR_maintenance8".into());
+    assert!(offers.depth_color_copy());
+    let digests = digest_by_process(&offers);
+    // BASE (the cause): the tool (first) enables nothing the replay (third) does, so the two derive different store identity folders.
+    assert_ne!(digests[0], digests[2], "tool and replay digests differ at the base");
+}

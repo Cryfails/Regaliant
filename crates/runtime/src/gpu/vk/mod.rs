@@ -611,6 +611,11 @@ mod vs_out_offer_tests {
     }
 }
 
+/// Whether device creation enables VK_KHR_maintenance8 (base form: the process kind decides, which is the cause of the store identity split).
+fn maintenance8_enabled(report: &crate::gpu::offer::Report, live_frame: bool, native_replay: bool, test_build: bool) -> bool {
+    (live_frame || native_replay || test_build) && report.depth_color_copy()
+}
+
 /// The native store uses only the logical device's enabled extensions and features here.
 /// Vulkan's "Binary Shader Compatibility" allows binaries to be used on a "different logical
 /// and/or physical device". Queue allocation, application info and instance layers are outside this key.
@@ -1480,8 +1485,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
         // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
-        let native_restore = live_frame || maintenance8::native_replay() || cfg!(test);
-        let has_m8 = native_restore && offer.report.depth_color_copy();
+        let has_m8 = maintenance8_enabled(&offer.report, live_frame, maintenance8::native_replay(), cfg!(test));
         let mut m8 = maintenance8::Features::new(has_m8);
         if has_m8 {
             dexts.push(maintenance8::NAME.as_ptr());

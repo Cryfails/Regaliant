@@ -38,6 +38,16 @@ pub(crate) enum Check {
     FillProgIndex,
     FillProgData,
     FillProgDesc,
+    CopyAddressInput,
+    CopyAddressLane,
+    CopyAddressDivisor,
+    CopyAddressArithmetic,
+    CopyAddressFlags,
+    CopyAddressExtent,
+    CopyAddressStride,
+    CopyAddressRead,
+    CopyIntervalWrap,
+    CopyIntervalShift,
     CopyStoreNonempty,
     CopyStoreCoeff,
     CopyStoreHoles,
@@ -114,6 +124,11 @@ pub(crate) enum Check {
     StorageNull,
     StorageExtent,
     StorageWindow,
+    TexelFeature,
+    TexelAlignment,
+    TexelExtent,
+    SgprWindow,
+
     CpHeap,
     CpQueue,
     WriteAlignment,
@@ -143,6 +158,8 @@ pub(crate) enum Check {
     CpNewRun,
     CpWritten,
     CpCompletion,
+    PictureFence,
+    WatchdogFence,
     OverwriteEligible,
     OverwriteWriteOnly,
     OverwriteShape,
@@ -208,6 +225,16 @@ impl Check {
             Self::FillShape => ("dispatch.proof.fill_shape", "-", "AMD RDNA2 ISA typed buffer stores and fillproof::prove"),
             Self::FillLaunch => ("dispatch.proof.fill_launch", "-", "AMD RDNA2 ISA section 8.1.5 and fillproof::dispatch_fill"),
             Self::CopyShape => ("dispatch.proof.copy_shape", "-", "AMD RDNA2 ISA section 8.1.5 and copyproof::prove"),
+            Self::CopyAddressInput => ("dispatch.proof.copy.address.input", "-", "AMD RDNA2 ISA 3.12.2 and 8.1.5"),
+            Self::CopyAddressLane => ("dispatch.proof.copy.address.lane", "-", "AMD RDNA2 ISA 3.12.2"),
+            Self::CopyAddressDivisor => ("dispatch.proof.copy.address.divisor", "-", "LLVM AMDGPUCodeGenPrepare expandDivRem32 and copyproof"),
+            Self::CopyAddressArithmetic => ("dispatch.proof.copy.address.arithmetic", "-", "AMD RDNA2 ISA 8.1.5 and native checked address expression"),
+            Self::CopyAddressFlags => ("dispatch.proof.copy.address.read_flags", "-", "AMD RDNA2 ISA 8.1.5 and 8.1.8"),
+            Self::CopyAddressExtent => ("dispatch.proof.copy.address.read_extent", "-", "AMD RDNA2 ISA Table 35"),
+            Self::CopyAddressStride => ("dispatch.proof.copy.address.read_stride", "-", "AMD RDNA2 ISA Table 35"),
+            Self::CopyAddressRead => ("dispatch.proof.copy.address.read_word", "-", "Replay versioned word source and AMD RDNA2 ISA scalar loads"),
+            Self::CopyIntervalWrap => ("dispatch.proof.copy.interval.wrap", "-", "AMD RDNA2 ISA VOP arithmetic and native exact interval proof"),
+            Self::CopyIntervalShift => ("dispatch.proof.copy.interval.shift", "-", "AMD RDNA2 ISA V_LSHLREV_B32 and V_LSHRREV_B32"),
             Self::CopyStoreNonempty => ("dispatch.proof.copy.store_nonempty", "-", "Native CopyShape stores"),
             Self::CopyStoreCoeff => ("dispatch.proof.copy.store_coefficient", "-", "Native dense mixed-radix dword layout"),
             Self::CopyStoreHoles => ("dispatch.proof.copy.store_tile_complete", "-", "Native exact dword tiling"),
@@ -299,6 +326,10 @@ impl Check {
             Self::StorageNull => ("dispatch.device.storage_null", "-", "Vulkan nullDescriptor and VkDescriptorBufferInfo buffer"),
             Self::StorageExtent => ("dispatch.device.storage_extent", "-", "Vulkan VkPhysicalDeviceLimits.maxStorageBufferRange"),
             Self::StorageWindow => ("dispatch.device.storage_window", "-", "Vulkan minStorageBufferOffsetAlignment and VUID-VkWriteDescriptorSet-descriptorType-00333"),
+            Self::TexelFeature => ("dispatch.device.texel_feature", "-", "VkFormatProperties bufferFeatures"),
+            Self::TexelAlignment => ("dispatch.device.texel_alignment", "-", "Vulkan VUID-VkBufferViewCreateInfo-buffer-02750/02751 and texelBufferAlignment"),
+            Self::TexelExtent => ("dispatch.device.texel_extent", "-", "Vulkan VUID-VkBufferViewCreateInfo-range-00930"),
+            Self::SgprWindow => ("dispatch.device.sgpr_window", "-", "Vulkan VUID-VkWriteDescriptorSet-descriptorType-00332 and Offer::sgpr_window_refusal"),
             Self::CpHeap => ("cp.device.heap", "-", "Vulkan VkPhysicalDeviceMemoryProperties heap size and device-local memory type"),
             Self::CpQueue => ("cp.device.queue", "-", "Vulkan VUID-vkCmdCopyBuffer-commandBuffer-cmdpool"),
             Self::HeldCopyPresent => ("cp.held_copy.present", "-", "Native Freshness copy registration"),
@@ -341,6 +372,8 @@ impl Check {
             Self::CpNewRun => ("cp.record.new_run", "-", "Replay GpuArena::cp_target frame-space placement"),
             Self::CpWritten => ("cp.record.written", "-", "Replay GpuArena::note_cp_written follows cp_op success"),
             Self::CpCompletion => ("cp.record.completion", "-", "Vulkan vkQueueSubmit2 and vkWaitForFences"),
+            Self::PictureFence => ("cp.record.picture_fence", "-", "prtpics::gpu::Decoder::read_with_fence and Vulkan vkWaitForFences"),
+            Self::WatchdogFence => ("cp.record.watchdog_fence", "-", "compute::read_watchdog and Vulkan vkWaitForFences"),
             Self::DmaRangeInsert => ("cp.dma.range.insert", "-", "Native bounded half-open byte interval ledger"),
             Self::DmaRegIncrement => ("cp.dma.form.register_increment", "-", "AMD PAL PM4_ME_DMA_DATA SAS/SAIC"),
         }
@@ -405,22 +438,24 @@ pub(crate) struct Trace<'a, const ENABLED: bool> {
     scope: Option<&'a mut Scope>,
     at: At,
     reached: u8,
+    taint_source: Option<&'static str>,
+    assumption: Option<&'static str>,
 }
 
 impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
-        Self { scope, at, reached: 0 }
+        Self { scope, at, reached: 0, taint_source: None, assumption: None }
     }
 
     pub(crate) fn program_shapes(
-        &mut self, program: u64, user_sgprs: u16,
+        &mut self, program: u64, address: u64, user_sgprs: u16,
         decode: impl FnOnce() -> Result<Vec<rdna::Inst>, &'static str>,
     ) {
         if !ENABLED {
             return;
         }
         let Some(scope) = &mut self.scope else { return };
-        let key = (program, user_sgprs);
+        let key = (program, address, user_sgprs);
         let visits = match scope.proof_shapes.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -435,8 +470,10 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
                 let mut visits = Vec::new();
                 let mut trace = ProofTrace::<true>(Some(&mut visits));
                 use crate::gpu::native_frame::{copyproof, fillproof};
-                let _ = copyproof::prove_with(&insts, user_sgprs, &mut trace);
-                let _ = fillproof::prove_with(&insts, user_sgprs, &mut trace);
+                let copy = copyproof::prove_with(&insts, user_sgprs, &mut trace);
+                let fill = fillproof::prove_with(&insts, user_sgprs, &mut trace);
+                let _ = trace.capture(Check::CopyShape, 0, 0, copy);
+                let _ = trace.capture(Check::FillShape, 0, 0, fill);
                 entry.insert(visits)
             }
         };
@@ -457,26 +494,63 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED { self.scope.as_deref_mut() } else { None }
     }
 
+    /// Mark exactly the private checks that read a tainted specimen.
+    pub(crate) fn with_taint(&mut self, source: Option<&'static str>, observe: impl FnOnce(&mut Self)) {
+        if ENABLED {
+            let previous = self.taint_source;
+            self.taint_source = source.or(previous);
+            observe(self);
+            self.taint_source = previous;
+        }
+    }
+
+    pub(crate) fn assuming(&mut self, proof: &'static str, observe: impl FnOnce(&mut Self)) {
+        if ENABLED {
+            let previous = self.assumption.replace(proof);
+            observe(self);
+            self.assumption = previous;
+        }
+    }
+
+    fn classify(&self, outcome: Outcome) -> Outcome {
+        match (outcome, self.taint_source, self.assumption) {
+            (Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. }, Some(source), _) =>
+                Outcome::Tainted { pass, source },
+            (Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. }, None, Some(proof)) =>
+                Outcome::Assumed { pass, proof },
+            _ => outcome,
+        }
+    }
+
     pub(crate) fn note(&mut self, check: Check, outcome: Outcome) {
+        let outcome = self.classify(outcome);
         if ENABLED && let Some(scope) = &mut self.scope {
             note(scope, self.at, check, 0, outcome, None);
         }
     }
 
     pub(crate) fn result<T>(&mut self, check: Check, result: &Result<T, &'static str>) {
+        let outcome = self.classify(Outcome::Exact(result.is_ok()));
         if ENABLED && let Some(scope) = &mut self.scope {
-            scope.result(self.at, check.rule(), 0, result.as_ref().map(|_| ()).map_err(|&name| name));
+            scope.named(self.at, check.rule(), 0, outcome, None, result.as_ref().err().copied());
         }
     }
 
     pub(crate) fn indexed(&mut self, check: Check, index: u64, part: u8, outcome: Outcome, reason: Option<&'static str>) {
+        let outcome = self.classify(outcome);
         if ENABLED && let Some(scope) = &mut self.scope {
             scope.named(self.at, check.rule(), part, outcome, Some(index), reason);
         }
     }
 
     pub(crate) fn indexed_result<T>(&mut self, check: Check, index: u64, part: u8, result: &Result<T, &'static str>) {
-        self.indexed(check, index, part, Outcome::Exact(result.is_ok()), result.as_ref().err().copied());
+        let reason = result.as_ref().err().copied();
+        let outcome = match reason {
+            Some(missing @ ("copy_observation_budget" | crate::gpu::native_frame::copyproof::why::CONSTANT_UNREAD
+                | crate::gpu::native_frame::copyproof::why::USER_ABSENT)) if ENABLED => Outcome::Unresolved(missing),
+            _ => Outcome::Exact(result.is_ok()),
+        };
+        self.indexed(check, index, part, outcome, reason);
     }
 
     #[inline(always)]
@@ -485,6 +559,82 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
             self.indexed_result(check, index, part, &result);
         }
         result
+    }
+
+    pub(in crate::gpu::native_frame) fn copy_proof(
+        &mut self, shape: &crate::gpu::native_frame::copyproof::CopyShape, user: &[Option<u32>], rsrc2: u32,
+        groups: [u32; 3], local: [u32; 3], whole: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>,
+    ) {
+        if ENABLED {
+            use crate::gpu::native_frame::copyproof;
+            self.assuming("recorded_launch_with_command_entry_words", |trace| {
+                let result = copyproof::dispatch_copy_known(shape, user, rsrc2, groups, local, whole, word, trace);
+                match &result {
+                    Err(reason @ ("copy_observation_budget" | copyproof::why::CONSTANT_UNREAD | copyproof::why::USER_ABSENT)) =>
+                        trace.note(Check::CopyLaunch, Outcome::Unresolved(reason)),
+                    _ => trace.result(Check::CopyLaunch, &result),
+                }
+            });
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn partial_fill_proof(
+        &mut self, shape: &crate::gpu::native_frame::fillproof::FillShape, user: &[Option<u32>], rsrc2: u32,
+        groups: [u32; 3], local: [u32; 3], whole: bool,
+    ) {
+        if ENABLED {
+            self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
+                crate::gpu::native_frame::fillproof::observe_partial_fill(
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name| {
+                        trace.indexed(rule, 0, 0, outcome, Some(name));
+                    });
+                trace.note(Check::FillLaunch, Outcome::Unresolved("fill_register_values_unproved"));
+            });
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn fill_proof(
+        &mut self, shape: &crate::gpu::native_frame::fillproof::FillShape, user: &[u32], rsrc2: u32,
+        groups: [u32; 3], local: [u32; 3], whole: bool,
+    ) {
+        if ENABLED {
+            self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
+                let result = crate::gpu::native_frame::fillproof::dispatch_fill_observed(
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name| {
+                        trace.indexed(rule, 0, 0, outcome, Some(name));
+                    });
+                trace.result(Check::FillLaunch, &result);
+            });
+        }
+    }
+
+    pub(crate) fn texel_view(
+        &mut self, resource: u64, checks: crate::gpu::native_frame::fmtbuf::TexelViewChecks, tainted: bool,
+    ) {
+        use crate::gpu::native_frame::fmtbuf::refusal;
+        self.with_taint(tainted.then_some("run_all_texel_binding"), |trace| {
+            trace.indexed(Check::TexelFeature, resource, 0, Outcome::Exact(checks.has_format_feature),
+                Some(refusal::FORMAT_UNSUPPORTED));
+            trace.indexed(Check::TexelAlignment, resource, 0, Outcome::Exact(checks.aligned),
+                Some(refusal::TEXEL_OFFSET_ALIGNMENT));
+            let extent = checks.fits.map_or(Outcome::NotApplicable("aligned_view_offset_absent"), Outcome::Exact);
+            trace.indexed(Check::TexelExtent, resource, 0, extent, Some(refusal::TEXEL_RANGE_OVER_LIMIT));
+        });
+    }
+
+    pub(crate) fn sgpr_window(&mut self, offer: Option<&crate::gpu::offer::Offer>) {
+        if !ENABLED {
+            return;
+        }
+        // VUID-VkWriteDescriptorSet-descriptorType-00332: a uniform descriptor range
+        // is "less than or equal to VkPhysicalDeviceLimits::maxUniformBufferRange".
+        use crate::gpu::offer::UNIFORM_RANGE_BELOW_SGPR_WINDOW;
+        let Some(offer) = offer else {
+            self.note(Check::SgprWindow, Outcome::Unresolved("sgpr_device_offer_unavailable"));
+            return;
+        };
+        self.indexed(Check::SgprWindow, u64::from(offer.report.limits.max_uniform_buffer_range), 0,
+            Outcome::Exact(offer.sgpr_window_refusal().is_none()), Some(UNIFORM_RANGE_BELOW_SGPR_WINDOW));
     }
 
     const RECORD_STAGES: [Check; 3] = [Check::RecordCmd, Check::RecordSgpr, Check::RecordLaunch];
@@ -521,24 +671,33 @@ pub(crate) enum Domain {
     DwordOffsetAndLength(u64),
     TrapOrZero { trap: u32, field: u32 },
     UniformByte,
+    FillFormats(u128),
+    NonzeroFillCount,
+    EqualFillWords { missing: u32, fixed: Option<u32> },
+    /// Equal-length CP copy with an unknown physical placement. The guard
+    /// fixes valid dword-aligned placements and representable endpoints.
+    CopyPlacement { len: u64, held: Option<u64> },
 }
 
 impl Domain {
     fn varies(self) -> bool {
         match self {
+            Self::FillFormats(allowed) => allowed != 0 && allowed != u128::MAX,
+            Self::NonzeroFillCount | Self::EqualFillWords { .. } => true,
             Self::StartMultiple(local) => local > 1,
             Self::StartAtMost(dim) => dim != u32::MAX,
             Self::LocalDivides(value) => value != 0,
             Self::StartAndLocal => true,
             Self::DirectEmpty { can_be_empty, .. } => can_be_empty,
             Self::EndFits { dim, limit } => limit != 0 && dim > limit && dim.div_ceil(limit) <= u16::MAX as u32,
-            Self::DwordOffset | Self::TrapOrZero { .. } | Self::UniformByte => true,
+            Self::DwordOffset | Self::TrapOrZero { .. } | Self::UniformByte | Self::CopyPlacement { .. } => true,
             Self::DwordOffsetAndLength(len) => len % 4 == 0,
         }
     }
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         match self {
+            Self::FillFormats(0) => Some(if conditional { 2 } else { 1 }),
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
             Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) =>
                 Some(if conditional { 2 } else { 1 }),
@@ -550,6 +709,29 @@ impl Domain {
     pub(super) fn template(self, reason: &str) -> String {
         let (domain, pass, fail) = match self {
             Self::TrapOrZero { trap, field } => ("COMPUTE_PGM_RSRC2:u32", format!("word&{trap:#x}==0||word&{field:#x}==0"), format!("word&{trap:#x}!=0&&word&{field:#x}!=0")),
+            Self::FillFormats(allowed) => return format!(
+                "mode=OVER-VALUES outcome={} domain=Vsharp_FORMAT:0..127 pass_bits={allowed:#034x} fail_bits={:#034x} coverage=exhaustive reason={reason}",
+                if allowed == 0 { "FAILS-FOR-ALL" } else if allowed == u128::MAX { "PASSES-FOR-ALL" } else { "DEPENDS" }, !allowed),
+            Self::NonzeroFillCount => ("Vsharp_NUM_RECORDS:u32", "1..=4294967295".to_owned(), "0".to_owned()),
+            Self::EqualFillWords { missing, fixed } => {
+                let equal = fixed.map_or_else(|| "all_missing_user_words_equal".to_owned(), |word| format!("all_missing_user_words_equal_{word:#x}"));
+                return format!("mode=OVER-VALUES outcome=DEPENDS domain=user_sgpr:u32(mask={missing:#x}) pass_if={equal} fail_if=!({equal}) coverage=exact_partition reason={reason}");
+            }
+            Self::CopyPlacement { len, held } => {
+                let allocation_limit = u64::MAX - len;
+                let fixed = held.map_or_else(|| "src_and_dst_offsets".to_owned(), |offset| format!("one_offset={offset}"));
+                let domain = format!("valid_dword_placements({fixed},max_offset={allocation_limit},same_buffer:bool)");
+                let intersects = if let Some(offset) = held {
+                    // Equal-length half-open overlap is symmetric. Saturate
+                    // the lower bound before rounding to the valid offsets.
+                    let lo = offset.saturating_sub(len - 1).next_multiple_of(4);
+                    let hi = ((offset + len - 1).min(allocation_limit) / 4) * 4;
+                    format!("missing_offset_in_{lo}..={hi}")
+                } else {
+                    format!("abs_diff(src,dst)<{len}")
+                };
+                return format!("mode=OVER-VALUES outcome=DEPENDS domain={domain} pass_if=!same_buffer||!({intersects}) fail_if=same_buffer&&({intersects}) coverage=exact_partition reason={reason}");
+            }
             Self::UniformByte => ("fill_word:u32", "word==(word&255)*0x01010101".to_owned(), "word!=(word&255)*0x01010101".to_owned()),
             Self::DwordOffset => ("device_offset:u64", "offset%4==0".to_owned(), "offset%4!=0".to_owned()),
             Self::DwordOffsetAndLength(len) => ("device_offset:u64", format!("{len}%4==0&&offset%4==0"), format!("{len}%4!=0||offset%4!=0")),
@@ -574,36 +756,72 @@ impl Domain {
 
 
 /// Report visit coverage independently of the command verdict and domain closure.
+const CATALOGUE: &str = include_str!("../catalogue/wifcomp.tsv");
+
+struct CatalogueRow<'a> {
+    owner: &'a str,
+    id: &'a str,
+    prerequisite: &'a str,
+    mode: &'a str,
+    source: &'a str,
+    status: &'a str,
+    detail: &'a str,
+}
+
+impl<'a> CatalogueRow<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut columns = line.split('\t');
+        let row = Self {
+            owner: columns.next()?,
+            id: columns.next()?,
+            prerequisite: columns.next()?,
+            mode: columns.next()?,
+            source: columns.next()?,
+            status: columns.next()?,
+            detail: columns.next()?,
+        };
+        columns.next().is_none().then_some(row)
+    }
+}
+
 pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
     use std::{collections::BTreeMap, fmt::Write};
-    const CATALOGUE: &str = include_str!("../catalogue/wifcomp.tsv");
     let mut observed = BTreeMap::new();
     for visit in scope.checks.values().flatten() {
-        let entry = observed.entry(visit.rule.metadata().0).or_insert(None);
+        let (applicable, unresolved) = observed.entry(visit.rule.metadata().0).or_insert((false, None));
+        *applicable |= !matches!(visit.outcome, Outcome::NotApplicable(_));
         if let Outcome::Unresolved(reason) = visit.outcome {
-            *entry = Some(reason);
+            *unresolved = Some(reason);
         }
     }
 
     let (mut rows, mut visits, mut open, mut excluded) = (0, 0, 0, 0);
-    for line in CATALOGUE.lines().skip(1) {
-        let mut columns = line.split('\t').skip(1);
-        let (Some(id), Some(guard)) = (columns.next(), columns.next()) else { continue };
+    for row in CATALOGUE.lines().skip(1).filter_map(CatalogueRow::parse) {
         rows += 1;
-        let state = observed.get(id);
+        let state = observed.get(row.id);
         visits += usize::from(state.is_some());
+        if row.status == "live-only" && state.is_none_or(|(applicable, _)| !applicable) {
+            excluded += 1;
+            let _ = writeln!(text, "wifcomp_rule={} coverage=inapplicable reason={:?}", row.id, row.detail);
+            continue;
+        }
+        if row.status == "live-only" {
+            open += 1;
+            let _ = writeln!(text, "wifcomp_rule={} coverage=open reason=live_only_route_visited", row.id);
+            continue;
+        }
+        if row.status == "residual" {
+            open += 1;
+            let _ = writeln!(text, "wifcomp_rule={} coverage=open mode={} reason={:?}", row.id, row.mode, row.detail);
+            continue;
+        }
         let reason = match state {
-            Some(None) => continue,
-            Some(Some(reason)) => *reason,
-            None if guard.starts_with("live-only") => {
-                excluded += 1;
-                let _ = writeln!(text, "wifcomp_rule={id} coverage=inapplicable reason=live_only_route");
-                continue;
-            }
+            Some((_, None)) => continue,
+            Some((_, Some(reason))) => *reason,
             None => "check_not_reached",
         };
         open += 1;
-        let _ = writeln!(text, "wifcomp_rule={id} coverage=open reason={reason}");
+        let _ = writeln!(text, "wifcomp_rule={} coverage=open reason={reason}", row.id);
     }
     let _ = writeln!(text, "wifcomp_coverage catalogue={rows} visited={visits} open={open} inapplicable={excluded}");
 }
@@ -653,6 +871,17 @@ pub(crate) struct CpDeviceReport {
 }
 
 impl CpDeviceReport {
+    pub(in crate::gpu::native_frame::issue) fn observe(
+        self, scope: &mut Scope, at: At, queue_used: bool, allocation: Option<u64>,
+    ) {
+        if queue_used {
+            scope.check(at, Check::CpQueue.rule(), 0, Outcome::Exact(self.transfer), None);
+        }
+        if let Some(bytes) = allocation {
+            scope.check(at, Check::CpHeap.rule(), 0, Outcome::Exact(self.heap_fits), Some(bytes));
+        }
+    }
+
     pub(crate) fn from_properties(
         queues: &[ash::vk::QueueFamilyProperties], family: u32,
         memory: &ash::vk::PhysicalDeviceMemoryProperties, bytes: u64,
@@ -669,6 +898,10 @@ impl CpDeviceReport {
         Self { transfer, heap_fits }
     }
 }
+
+#[cfg(test)]
+#[path = "wifcomp_witnesses.rs"]
+mod witnesses;
 
 #[cfg(test)]
 mod tests {
@@ -718,6 +951,10 @@ mod tests {
 
     #[test]
     fn dma_source_variants_keep_the_checks_after_the_first_refusal() {
+        dma_source_variants_keep_the_checks_after_the_first_refusal_fixture(|_| {});
+    }
+
+    pub(super) fn dma_source_variants_keep_the_checks_after_the_first_refusal_fixture(mut record: impl FnMut(&Scope)) {
         use crate::gpu::native_frame::{effects::{Host, SparseHost, what_if_dma_form}, issue::allwhy::CollectWithWhatIf, reader::Reader};
         use crate::hle::libs::agc_cmd::op;
         use std::sync::Arc;
@@ -764,6 +1001,7 @@ mod tests {
                         assert_eq!(dwords.outcome, Outcome::Exact(true));
                         assert_eq!(host.rd32(target), source as u32);
                     }
+                    record(&scope);
                 }
             }
         }
@@ -795,6 +1033,10 @@ mod tests {
 
     #[test]
     fn storage_limits_alignments_and_null_offer_follow_fabricated_reports() {
+        storage_limits_alignments_and_null_offer_follow_fabricated_reports_fixture(|_| {});
+    }
+
+    pub(super) fn storage_limits_alignments_and_null_offer_follow_fabricated_reports_fixture(mut record: impl FnMut(&Scope)) {
         for (max_range, alignment, null_descriptor) in [(64, 4, false), (63, 4, true), (64, 16, true), (70, 16, false)] {
             let report = StorageReport { max_range, alignment, null_descriptor };
             let mut scope = Scope::default();
@@ -805,16 +1047,22 @@ mod tests {
             let needed = 64 + 6 % alignment;
             assert_eq!(check(Check::StorageWindow), Outcome::Exact(needed <= max_range));
             assert_eq!(check(Check::StorageNull), Outcome::NotApplicable("storage_binding_has_bytes"));
+            record(&scope);
 
             let mut scope = Scope::default();
             report.observe(&mut Trace::<true>::new(Some(&mut scope), AT), 2, 0, None);
             let null = scope.checks[&AT].iter().find(|v| v.rule == Check::StorageNull.rule()).unwrap();
             assert_eq!(null.outcome, Outcome::Exact(null_descriptor));
+            record(&scope);
         }
     }
 
     #[test]
     fn cp_queue_and_heap_each_require_their_reported_support() {
+        cp_queue_and_heap_each_require_their_reported_support_fixture(|_| {});
+    }
+
+    pub(super) fn cp_queue_and_heap_each_require_their_reported_support_fixture(mut record: impl FnMut(&Scope)) {
         use ash::vk;
         let mut properties = vk::PhysicalDeviceMemoryProperties::default();
         properties.memory_type_count = 1;
@@ -834,6 +1082,9 @@ mod tests {
                         assert_eq!(report.heap_fits, device_local && size >= 4096);
                         assert_eq!(report.transfer, count != 0 && !flags.is_empty() && flags != vk::QueueFlags::SPARSE_BINDING);
                         assert!(!CpDeviceReport::from_properties(&queues, 1, &properties, 4096).transfer);
+                        let mut scope = Scope::default();
+                        report.observe(&mut scope, AT, true, Some(4096));
+                        record(&scope);
                     }
                 }
             }
@@ -860,7 +1111,27 @@ mod tests {
     }
 
     #[test]
+    fn picture_and_watchdog_receipts_close_only_their_pending_batch() {
+        let mut scope = Scope::default();
+        let first = AT;
+        let second = At { seq: AT.seq + 1, ..AT };
+        let pending = Outcome::Unresolved("cp_completion_pending");
+        scope.cp_completion(first, pending);
+        scope.cp_readback_fence(first, Check::PictureFence, Err("vk_wait_failed"));
+        scope.cp_completion(second, pending);
+        scope.cp_readback_fence(second, Check::WatchdogFence, Ok(()));
+        assert_eq!(scope.checks[&first][0].outcome, Outcome::Unresolved("vk_wait_failed"));
+        assert_eq!(scope.checks[&first][1].rule, Check::PictureFence.rule());
+        assert_eq!(scope.checks[&second][0].outcome, Outcome::Exact(true));
+        assert_eq!(scope.checks[&second][1].rule, Check::WatchdogFence.rule());
+    }
+
+    #[test]
     fn wait_timeout_reports_dma_range_coverage_without_proving_completion() {
+        wait_timeout_reports_dma_range_coverage_without_proving_completion_fixture(|_| {});
+    }
+
+    pub(super) fn wait_timeout_reports_dma_range_coverage_without_proving_completion_fixture(mut record: impl FnMut(&Scope)) {
         use crate::gpu::native_frame::{effects::{LabelBook, SparseHost}, issue::allwhy::CollectWithWhatIf,
             name, reader::{CommandCtx, CommandHook, Reader}};
         use crate::hle::libs::agc_cmd::op;
@@ -911,6 +1182,7 @@ mod tests {
             let expected_cmp = if which == 4 { Outcome::Unresolved("wait_current_word_unproved") } else { Outcome::Exact(which == 5) };
             assert_eq!(cmp.outcome, expected_cmp);
             assert_eq!(host.get(addr), u32::from(which == 5));
+            record(&scope);
         }
     }
 

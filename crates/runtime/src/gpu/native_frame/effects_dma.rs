@@ -253,20 +253,10 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return name::WAIT_TIMEOUT;
         }
         let may_cover = if <D::WhatIf as Policy>::ENABLED {
-            let coverage = self.book.block_written.lock().coverage(a, bytes);
+            let (coverage, end, nonempty) = self.book.block_written.lock().timeout_checks(a, bytes);
             self.observe_dma_check(Check::DmaRangeOverflow, 0, Outcome::Exact(coverage != Coverage::Overflowed), Some(a));
-            let end = match coverage {
-                Coverage::Overflowed => Outcome::NotApplicable("dma_history_overflowed"),
-                Coverage::Wrapped => Outcome::Exact(false),
-                _ => Outcome::Exact(true),
-            };
-            self.observe_dma_check(Check::DmaRangeEnd, 0, end, Some(bytes));
-            let nonempty = if end == Outcome::Exact(true) {
-                Outcome::Exact(coverage != Coverage::Empty)
-            } else {
-                Outcome::NotApplicable("dma_range_end_unproved")
-            };
-            self.observe_dma_check(Check::DmaRangeNonempty, 0, nonempty, Some(bytes));
+            self.observe_dma_check(Check::DmaRangeEnd, 0, Outcome::Exact(end), Some(bytes));
+            self.observe_dma_check(Check::DmaRangeNonempty, 0, Outcome::Exact(nonempty), Some(bytes));
             let outcome = match coverage {
                 Coverage::Overflowed => Outcome::Unresolved("dma_history_overflowed"),
                 Coverage::Wrapped => Outcome::Unresolved("dma_range_wraps"),

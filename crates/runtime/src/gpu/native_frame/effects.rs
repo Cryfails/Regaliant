@@ -1242,6 +1242,12 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let dst_mapped = self.host.mapped(dst, dst_len);
         self.observe_dma_check(Check::DmaDstMap, 0, Outcome::Exact(dst_mapped), Some(dst));
         if !dst_mapped {
+            if <D::WhatIf as Policy>::ENABLED && matches!(src_sel, 0 | 3) && !sas {
+                let src_len = if saic { 4 } else { bytes };
+                let pass = self.host.mapped(src, src_len);
+                self.observe_dma_check(Check::DmaSrcMap, 0,
+                    Outcome::Assumed { pass, proof: "dma_destination_mapped_with_same_range" }, Some(src));
+            }
             self.note_skip(name::DMA_DATA_DST_OUTSIDE_MEMORY);
             return;
         }

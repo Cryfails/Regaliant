@@ -345,9 +345,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
                 picture = Some(rgba);
                 display_written = real;
             }
-            #[cfg(feature = "loop-watchdog")]
-            w.cp_readback_fence(Err("cp_watchdog_readback_fence_unobserved"));
-            w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
+            w.finish_dispatches();
             // Everything recorded is on the card before the arena goes.
             w.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             w.holes_after_fence();

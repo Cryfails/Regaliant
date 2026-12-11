@@ -153,6 +153,7 @@ impl From<String> for ReadError {
 impl Decoder {
     /// A pair of texel regions, ready for host access after one fence. A view
     /// of a 3D image keeps all its slices. Array views begin at the first layer.
+    #[cfg(test)]
     pub fn read<P: super::policy::Policy>(
         &mut self,
         rec: &mut VkRecorder<P>,
@@ -163,6 +164,21 @@ impl Decoder {
         first_sample: u32,
         reference: Option<&[u8]>,
         max_allocation: u64,
+    ) -> Result<Decoded, ReadError> {
+        self.read_with_fence(rec, source, format, rect, planes, first_sample, reference, max_allocation, |_| {})
+    }
+
+    pub(super) fn read_with_fence<P: super::policy::Policy>(
+        &mut self,
+        rec: &mut VkRecorder<P>,
+        source: Source,
+        format: Format,
+        rect: Rect,
+        planes: u32,
+        first_sample: u32,
+        reference: Option<&[u8]>,
+        max_allocation: u64,
+        observe: impl FnOnce(Result<(), &'static str>),
     ) -> Result<Decoded, ReadError> {
         let [w, h] = rect.size;
         let [x, y] = rect.origin;
@@ -251,7 +267,9 @@ impl Decoder {
             device
                 .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&host));
         }
-        if let Err(reason) = rec.submit_wait() {
+        let fence = rec.submit_wait();
+        observe(fence);
+        if let Err(reason) = fence {
             // A fence timeout does not grant permission to destroy the objects in
             // the submission. Use the same idle path as the replay recorder's drop.
             ctx().wait_idle();
@@ -1154,8 +1172,9 @@ mod tests {
                 &copy,
             );
         }
+        let mut fences = Vec::new();
         let decoded = Decoder::default()
-            .read(
+            .read_with_fence(
                 &mut rec,
                 source.source(),
                 format,
@@ -1167,8 +1186,10 @@ mod tests {
                 0,
                 Some(&old),
                 max_allocation,
+                |result| fences.push(result),
             )
             .unwrap();
+        assert_eq!(fences, [Ok(())]);
         assert_eq!(decoded.reference_issue, None);
         let a = decoded.native;
         let b = decoded.reference.unwrap();

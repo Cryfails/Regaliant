@@ -1,191 +1,207 @@
-owner	check_id	prerequisite	kind	domain_authority
-compute.rs::observe_packet	dispatch.packet_decode	dispatch packet identified	P	AMD PAL PM4 DISPATCH_DIRECT/DISPATCH_INDIRECT
-compute.rs::observe_local	dispatch.partial_enable	dispatch selected	V	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN and RADV dispatch parameters
-compute.rs::observe_packet	dispatch.user_sgpr_count	dispatch selected	V	Mesa gfx103 COMPUTE_PGM_RSRC2.USER_SGPR
-compute.rs::direct_launch	dispatch.direct.past_end	direct launch per axis	V	RADV radv_get_dispatch_params
-compute.rs::direct_launch	dispatch.direct.whole_threads	thread dimensions per axis	V	RADV radv_get_dispatch_params
-compute.rs::what_if_arguments	dispatch.indirect.extent	indirect launch	E	Vulkan VkDispatchIndirectCommand
-compute.rs::run_observation	dispatch.record.command_buffer	launch and resources prepared	G	Vulkan command buffer owner and Recorder::cmd
-compute.rs::run_observation	dispatch.record.sgpr_upload	command buffer acquired	G	Compute CsGpu::upload
-compute.rs::run_observation	dispatch.record.launch	resources and SGPR upload ready	G	Compute CsGpu::dispatch
-compute.rs::run_observation	dispatch.proof.fill_shape	recorded launch	E	AMD RDNA2 ISA typed buffer stores and fillproof::prove
-compute.rs::run_observation	dispatch.proof.fill_launch	fill shape and whole clean dispatch	P	AMD RDNA2 ISA section 8.1.5 and fillproof::dispatch_fill
-compute.rs::run_observation	dispatch.proof.copy_shape	recorded launch	E	AMD RDNA2 ISA section 8.1.5 and copyproof::prove
-compute.rs::run_observation	dispatch.proof.copy_launch	copy shape	P	AMD RDNA2 ISA section 8.1.5 and copyproof::dispatch_copy
-fillproof.rs::uniform_byte	dispatch.proof.fill_byte	identified clean fill proof or fixed word under fill premises	V	Native ImageStore memory_filled uniform-byte proof
-compute/survey.rs::survey_into	dispatch.store.id	registered compute program	P	Strict shader store ComputeId
-compute/survey.rs::survey_into	dispatch.store.header_decode	store id has multiple headers	V	Mesa gfx103 COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z
-compute/survey.rs::survey_into	dispatch.store.header	store header decoded	P	Strict shader store DispatchHeader
-compute/survey.rs::survey_into	dispatch.store.specs	store id has multiple specs	P	Strict shader store ComputeLookup::Specs
-compute/survey.rs::survey_into	dispatch.store.spec_lookup	resource specs known	P	Strict shader store ComputeLookup::Specs
-compute/survey.rs::survey_into	dispatch.store.plan	code and input registers known	P	AMD RDNA2 ISA and runtime observed_plan
-compute/survey.rs::survey_into	dispatch.store.slots	strict store program identified	P	ComputeSlotSource and shader store manifest
-compute/survey.rs::survey_into	dispatch.store.header_match	store program and register operands	V	Mesa gfx103 COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z
-compute/survey.rs::survey_into	dispatch.store.gfx_order	analysed program on graphics queue	E	AMD RDNA2 ISA section 2.1 and compute wave_order
-compute/survey.rs::survey_into	dispatch.store.append_order	analysed program and ordered append set	E	AMD RDNA2 ISA ordered-count instructions and compute wave_order
-compute/survey.rs::survey_into	dispatch.store.binding_count	analysed plan and strict stored bindings	E	RDNA translation Plan and compute shader store bindings
-compute/survey.rs::survey_into	dispatch.store.sgpr_block	plain program and analysed plan	E	Native compute SGPR_BLOCK_MAX
-compute/survey.rs::observe_register_fields	dispatch.register.field	strict compute register field	V	Mesa gfx103 register field table and compute FIELDS
-compute/survey.rs::observe_register_fields	dispatch.register.vgpr	stored program extent and wave size	V	AMD RDNA2 ISA 3.6.1 and 3.6.4 and LLVM gfx1030 granules
-issue/sched.rs::check_read	cp.cpu_read.current	CP reads CPU source bytes	P	Replay Written ledger
-issue/sched.rs::fill32	cp.fill.word	CP fill value and extent	E	Vulkan vkCmdFillBuffer data parameter
-issue/sched.rs::copy	cp.copy.cpu_stale	copy reaches CPU mirror	P	Replay Written ledger
-issue/sched.rs::cp_op	cp.record.placement	CP write/copy/fill reached	P	Replay FrameSpace::place_write and cp_target
-issue/sched.rs::flush_pending	cp.write.alignment	queued write range with nonempty payload	V	Vulkan VUID-vkCmdUpdateBuffer-dstOffset-00036
-effects_dma.rs::refuse_form	cp.dma.form.encoding	DMA_DATA fields decode	V	AMD PAL PM4_ME_DMA_DATA ordinal2 and ordinal7
-effects_dma.rs::refuse_form	cp.dma.form.source_space	DMA_DATA source GDS or immediate	V	AMD PAL PM4_ME_DMA_DATA src_sel/SAS
-effects_dma.rs::refuse_form	cp.dma.form.gds	DMA_DATA source selector	V	AMD PAL PM4_ME_DMA_DATA src_sel
-effects_dma.rs::refuse_form	cp.dma.form.dwords	DMA_DATA immediate register or no-increment form	V	AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC
-effects_dma.rs::refuse_form	cp.dma.form.register_increment	DMA_DATA register source	V	AMD PAL PM4_ME_DMA_DATA SAS/SAIC
-compute.rs::observe_packet	dispatch.predication	packet decoded	E	AGC PM4 predicate header and SET_PREDICATION
-compute.rs::observe_packet	dispatch.shader_enable	packet decoded	E	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.COMPUTE_SHADER_EN
-compute.rs::observe_packet	dispatch.initiator	dispatch selected	E	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR
-compute.rs::observe_local	dispatch.partial	dispatch selected per axis	V	Mesa gfx103 COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL_FULL
-compute.rs::direct_launch	dispatch.direct.alignment	direct thread dimensions per axis	V	RADV dispatch parameters and Mesa gfx103 COMPUTE_START
-compute.rs::direct_launch	dispatch.zero_work	dispatch dimensions	V	Vulkan vkCmdDispatch and VkDispatchIndirectCommand
-compute.rs::direct_launch	dispatch.direct.base	aligned nonempty direct dispatch with a base per axis	V	Vulkan VUID-vkCmdDispatchBase-baseGroupX-00421 through groupCountZ-00426
-compute.rs::what_if_arguments	dispatch.indirect.placement	indirect launch	P	Replay Arena::locate
-compute.rs::run_observation	dispatch.indirect.start	indirect launch per axis	V	Vulkan VkDispatchIndirectCommand
-compute.rs::run_observation	dispatch.indirect.writer	indirect launch	P	Replay Unrun ledger at consumer
-compute.rs::run_observation	dispatch.indirect.groups	indirect launch per axis	T/V	Vulkan VUID-VkDispatchIndirectCommand-x-00417/y-00418/z-00419
-compute.rs::what_if_arguments	dispatch.indirect.snapshot	tainted device-owned arguments	T	Vulkan Synchronization2 and vkCmdCopyBuffer
-issue/sched.rs::fill32	cp.fill.destination	CP fill reaches Host::fill32	P	Replay FrameSpace::place_write
-issue/sched.rs::fill32	cp.fill.zero	fill extent	E	Vulkan VUID-vkCmdFillBuffer-size-00026
-issue/sched.rs::fill32	cp.fill.alignment	nonempty fill and device placement	V	Vulkan VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028
-issue/sched.rs::copy	cp.copy.source	CP copy reaches Host::copy	P	Replay Arena::locate
-issue/sched.rs::copy	cp.copy.destination	CP copy reaches Host::copy	P	Replay FrameSpace::place_write
-issue/sched.rs::copy	cp.copy.length	copy extent	E	Vulkan VUID-VkBufferCopy-size-01988
-issue/sched.rs::copy	cp.copy.source_alignment	nonzero extent and source device offset	V	Native cp_dword_aligned
-issue/sched.rs::copy	cp.copy.destination_alignment	nonzero extent and destination device offset	V	Native cp_dword_aligned
-issue/sched.rs::copy	cp.copy.length_alignment	nonzero copy extent	V	Native cp_dword_aligned
-issue/sched.rs::copy	cp.copy.overlap	nonzero copy extent and both physical placements	P	Vulkan VUID-vkCmdCopyBuffer-pRegions-00117
-issue/sched.rs::cp_op	cp.record	CP placement succeeded	G	Actual VkRecorder recording result
-compute/survey.rs::survey_resources	dispatch.resource.scalar_pointer	scalar load uses a pointer	P	AMD RDNA2 ISA scalar memory instructions
-compute/survey.rs::survey_resources	dispatch.resource.scalar_word	scalar load pointer known	P	Replay GuestReader and AMD RDNA2 ISA scalar memory instructions
-compute/survey.rs::survey_resources	dispatch.resource.slot	analysed resource and store entries	P	ComputeSlots manifest
-compute/survey.rs::survey_resources	dispatch.resource.backing	analysed resource	P	Native ranges::TableBackings
-compute/survey.rs::survey_resources	dispatch.resource.descriptor_word	V# T# or S# operand word	P	AMD RDNA2 ISA tables 33 45 46
-compute/survey.rs::survey_resources	dispatch.resource.descriptor_bind	descriptor word sources known	P	AMD RDNA2 ISA tables 33 45 46
-compute/survey.rs::survey_resources	dispatch.resource.buffer_spec	decoded V# and stored slot	V	AMD RDNA2 ISA sections 8.1.5 and 8.1.8
-compute/survey.rs::survey_resources	dispatch.resource.buffer_range	decoded V# or known global access	V	AMD RDNA2 ISA sections 8.1.5 and 8.1.8
-compute/survey.rs::survey_resources	dispatch.resource.buffer_size	access range proved	P	Native ranges::require_bytes
-compute/survey.rs::survey_resources	dispatch.resource.buffer_place	known range and size	P	Replay Arena::locate and SeamCompute::place
-compute/survey.rs::survey_resources	dispatch.resource.buffer_writer	buffer range read	P	Replay Unrun writer ledger
-compute/survey.rs::survey_resources	dispatch.resource.storage_mip_read	storage image uses per-level views	E	Native store mips rule and Vulkan storage image view
-compute/survey.rs::survey_resources	dispatch.resource.storage_mip_span	storage image uses per-level views	V	AMD RDNA2 ISA T# table 45 and native MIP_VIEWS
-compute/survey.rs::survey_resources	dispatch.resource.sampler_view	sampler rules read view use	P	AMD RDNA2 ISA sampler table 46 and Vulkan sampler compare
-compute/survey.rs::survey_resources	dispatch.resource.sampler_binding	sampler rows known	P	AMD RDNA2 ISA sampler table 46 and store comparison binding
-compute/survey.rs::observe_table_rows	dispatch.resource.table_extent	image table source has known extent	P	AMD RDNA2 ISA T# table 45 and native table_gate
-compute/survey.rs::observe_table_rows	dispatch.resource.table_address	image table source with proved extent	P	Native Addr and GuestReader
-compute/survey.rs::observe_table_rows	dispatch.resource.table_words	image table entries available to CPU survey	T	Replay GuestReader ordered version
-compute/survey.rs::observe_table_rows	dispatch.resource.table_word	CPU-visible table entry	P	AMD RDNA2 ISA T# table 45
-compute/survey.rs::observe_table_rows	dispatch.resource.table_selection	table entry is null or unproved	G	Vulkan VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
-fillproof.rs::dispatch_fill	dispatch.proof.fill.user_descriptor	known operands of fill shape	P	AMD RDNA2 ISA Table 33
-fillproof.rs::dispatch_fill	dispatch.proof.fill.user_values	known operands of fill shape	P	AMD RDNA2 ISA 3.12.2 compute shader SGPR order
-fillproof.rs::dispatch_fill	dispatch.proof.fill.format	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores
-fillproof.rs::dispatch_fill	dispatch.proof.fill.swizzle	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 destination selects
-fillproof.rs::dispatch_fill	dispatch.proof.fill.addressing	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 buffer addressing
-fillproof.rs::dispatch_fill	dispatch.proof.fill.oob	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 Tables 33 and 35
-fillproof.rs::dispatch_fill	dispatch.proof.fill.stride	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 V# stride
-fillproof.rs::dispatch_fill	dispatch.proof.fill.topology	known operands of fill shape	E	AMD RDNA2 ISA 3.12.2 initial wave state
-fillproof.rs::dispatch_fill	dispatch.proof.fill.group_size	known operands of fill shape	V	AMD RDNA2 ISA 3.12.2 initial wave state
-fillproof.rs::dispatch_fill	dispatch.proof.fill.group_id	known operands of fill shape	V	Mesa gfx103 COMPUTE_PGM_RSRC2.TGID_X_EN and USER_SGPR
-fillproof.rs::dispatch_fill	dispatch.proof.fill.components	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores
-fillproof.rs::dispatch_fill	dispatch.proof.fill.float	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores
-fillproof.rs::dispatch_fill	dispatch.proof.fill.empty	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 V# NUM_RECORDS
-copyproof.rs::dispatch_copy	dispatch.proof.copy.whole_groups	known operand of proved copy shape	E	AMD RDNA2 ISA 3.12.2 initial wave state
-copyproof.rs::dispatch_copy	dispatch.proof.copy.lanes	known operand of proved copy shape	V	Vulkan VkDispatchIndirectCommand and native launch shape
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_address	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_affine	known operand of proved copy shape	P	Native dense mixed-radix copy proof
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_agree	known operand of proved copy shape	V	Native dense mixed-radix copy proof
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_step	known operand of proved copy shape	V	Native dense mixed-radix copy proof
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_tile	known operand of proved copy shape	V	Native dense mixed-radix copy proof
-copyproof.rs::dispatch_copy	dispatch.proof.copy.elements	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5 descriptor bounds
-copyproof.rs::dispatch_copy	dispatch.proof.copy.limit	known operand of proved copy shape	V	Native copyproof::FORWARD_BYTES_MAX
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions
-copyproof.rs::dispatch_copy	dispatch.proof.copy.overlap	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5; native forwarding cannot alias
-dma_ranges.rs::DmaRanges::insert	cp.dma.range.insert	booked DMA_DATA or COPY_DATA range	E	Native bounded half-open byte interval ledger
-compute/overwrite.rs::stores_only	dispatch.overwrite.eligible	analysed image resource	E	AMD RDNA2 ISA MIMG and translated store/read/atomic flags
-compute/overwrite.rs::rects_at	dispatch.overwrite.rectangles	store shape and launch geometry	V	Native StoreShape::dispatch_rects and requested relative mip
-compute/overwrite.rs::arm	dispatch.overwrite.arm	write-only image before binding	E	Native ImageStore::refill_overwrite
-compute/overwrite.rs::done	dispatch.overwrite.done	write-only image after recording	E	Native ImageStore::refill_overwritten
-dma_ranges.rs::DmaRanges::covers	cp.dma.range.overflow	timeout range query	E	Native bounded half-open interval ledger and overflow fallback
-dma_ranges.rs::DmaRanges::covers	cp.dma.range.end	timeout with retained DMA range history	E	Native checked half-open byte interval endpoint
-dma_ranges.rs::DmaRanges::covers	cp.dma.range.nonempty	timeout with a representable range	E	Native half-open byte interval has no bytes when empty
-dma_ranges.rs::DmaRanges::covers	cp.dma.range.covers	timeout range query	E	Native half-open overlap and overflow fallback
-effects.rs::wait_reg_mem	cp.dma.wait.read	memory wait polling	E	Replay Host::check_read and ordered CPU view
-effects.rs::wait_reg_mem	cp.dma.wait.stale	memory wait read succeeded	E	Replay frame-start CPU-writer ledger
-effects.rs::wait_reg_mem	cp.dma.wait.compare	current CPU value supplied	E	AMD PAL ME_WAIT_REG_MEM function and mask
-effects.rs::wait_reg_mem	cp.dma.wait.stop	poll loop finished	E	Replay QueueHost baton shutdown and host budget
-effects.rs::wait_reg_mem	cp.dma.wait.label	memory wait exhausted	E	Native LabelBook written-word history
-issue/sched.rs::cp_op	cp.record.new_run	destination placed	E	Replay GpuArena::cp_target frame-space placement
-issue/sched.rs::cp_op	cp.record.written	destination recording resolved	E	Replay GpuArena::note_cp_written follows cp_op success
-issue/sched.rs::World::submit_wait	cp.record.completion	nonempty CP operation recorded	G	Vulkan vkQueueSubmit2 and vkWaitForFences
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_nonempty	a program copy shape supplied	E	Native CopyShape stores
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_coefficient	each varying lane axis	E	Native dense mixed-radix dword layout
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_tile_complete	each store dword assigned to a slot	E	Native exact dword tiling
-copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_form	each proved guard	E	AMD RDNA2 ISA V_CMP and V_CMPX
-copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_lane	comparison decoded	P	AMD RDNA2 ISA initial wave state and native rank expression
-copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_rank	guard lane expression lowered	E	Native rank must be affine without wrap
-copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_bound	guard comparison is a lane prefix	P	AMD RDNA2 ISA unsigned V_CMP and V_CMPX
-copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_bound_end	uniform comparison bound known	E	Native checked inclusive range endpoint
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor	each MUBUF store	P	AMD RDNA2 ISA Table 33
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_flags	store descriptor supplied	E	AMD RDNA2 ISA sections 8.1.5 and 8.1.8
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_base	store descriptor accepted	E	AMD RDNA2 ISA section 8.1.5
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_extent	store starts within its address space	E	AMD RDNA2 ISA Table 35 out-of-bounds stores
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_record_stride	strided store with record-offset check	E	AMD RDNA2 ISA Table 35
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_slot	each dword of the copied element	E	Native exact dword tiling
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_load	a store owns the dword	E	Native CopyShape and AMD RDNA2 ISA load/store dataflow
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_address	the dword is supplied by a load	P	AMD RDNA2 ISA section 8.1.5
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor	scalar or vector buffer load	P	AMD RDNA2 ISA Table 33
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_flags	source descriptor supplied	E	AMD RDNA2 ISA sections 8.1.5 and 8.1.8
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_size	plain scalar buffer descriptor	E	AMD RDNA2 ISA Table 35 and native Vsharp::isa_bytes
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_offset	plain vector buffer descriptor	P	AMD RDNA2 ISA section 8.1.5 byte and record offsets
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_extent	buffer read extent known	E	AMD RDNA2 ISA Table 35 out-of-bounds loads
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_record_stride	strided load with record-offset check	E	AMD RDNA2 ISA Table 35
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_endpoint	source address span proved	E	Native representable source address interval
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_nonempty	source spans collected	E	Native nonempty half-open byte interval
-copyproof.rs::prove	dispatch.proof.copy.program.end	identified decoded copy program	E	AMD RDNA2 ISA S_ENDPGM
-copyproof.rs::prove	dispatch.proof.copy.program.opcode	each decoded instruction	E	AMD RDNA2 ISA opcode formats
-copyproof.rs::prove	dispatch.proof.copy.program.branch	branch target or execution after the guard	E	AMD RDNA2 ISA S_CBRANCH_EXECZ and S_OR_B32/B64
-copyproof.rs::prove	dispatch.proof.copy.program.scalar	scalar operation in the copy analysis	E	AMD RDNA2 ISA SOP instructions and initial wave state
-copyproof.rs::prove	dispatch.proof.copy.program.guard	VCC or EXEC update parsed	E	AMD RDNA2 ISA V_CMP/V_CMPX and S_AND_SAVEEXEC
-copyproof.rs::prove	dispatch.proof.copy.program.modifiers	vector operation supports the plain form	E	AMD RDNA2 ISA VOP modifiers and encodings
-copyproof.rs::prove	dispatch.proof.copy.program.vector	vector operation in the copy analysis	E	AMD RDNA2 ISA VOP instructions
-copyproof.rs::prove	dispatch.proof.copy.program.scalar_load	each scalar memory load	E	AMD RDNA2 ISA scalar memory instructions
-copyproof.rs::prove	dispatch.proof.copy.program.memory	MUBUF or GLOBAL operand form	E	AMD RDNA2 ISA MUBUF and GLOBAL instructions
-copyproof.rs::memory_op	dispatch.proof.copy.program.memory_flow	each proved load or store	E	AMD RDNA2 ISA MUBUF and GLOBAL operand registers
-copyproof.rs::prove	dispatch.proof.copy.program.stores	copy program reached S_ENDPGM	E	Native copy proof requires at least one store
-fillproof.rs::prove	dispatch.proof.fill.program.end	identified decoded fill program	E	AMD RDNA2 ISA S_ENDPGM
-fillproof.rs::prove	dispatch.proof.fill.program.opcode	each decoded instruction	E	AMD RDNA2 ISA opcode formats
-fillproof.rs::prove	dispatch.proof.fill.program.modifiers	V_MOV_B32 or V_LSHL_ADD_U32	E	AMD RDNA2 ISA VOP modifiers and encodings
-fillproof.rs::prove	dispatch.proof.fill.program.linear	V_LSHL_ADD_U32	E	AMD RDNA2 ISA V_LSHL_ADD_U32
-fillproof.rs::prove	dispatch.proof.fill.program.stores	each store or program terminator	E	Native fill proof requires exactly one store
-fillproof.rs::prove	dispatch.proof.fill.program.form	one typed store	E	AMD RDNA2 ISA typed MUBUF operands
-fillproof.rs::prove	dispatch.proof.fill.program.index	store with a supported MUBUF form	E	AMD RDNA2 ISA MUBUF index and initial wave state
-fillproof.rs::prove	dispatch.proof.fill.program.data	each stored component	E	AMD RDNA2 ISA typed MUBUF and initial SGPR state
-fillproof.rs::prove	dispatch.proof.fill.program.descriptor	store descriptor operand	E	AMD RDNA2 ISA Table 33 and initial SGPR state
-compute.rs::SeamCompute::place	dispatch.device.storage_null	zero-byte storage binding	E	Vulkan nullDescriptor and VkDescriptorBufferInfo buffer
-compute.rs::SeamCompute::place	dispatch.device.storage_extent	positive storage binding length	E	Vulkan VkPhysicalDeviceLimits.maxStorageBufferRange
-compute.rs::SeamCompute::place	dispatch.device.storage_window	storage buffer placement	E	Vulkan minStorageBufferOffsetAlignment and VUID-VkWriteDescriptorSet-descriptorType-00333
-issue/sched.rs::cp_op	cp.device.heap	frame-space block allocation attempted	E	Vulkan VkPhysicalDeviceMemoryProperties heap size and device-local memory type
-issue/sched.rs::cp_op	cp.device.queue	nonempty CP operation after placement	E	Vulkan VUID-vkCmdCopyBuffer-commandBuffer-cmdpool
-effects.rs::dma_data	cp.dma.form.empty	DMA_DATA effective packet	E	AMD PAL PM4_ME_DMA_DATA ORDINAL7 byte_count
-effects.rs::dma_data	cp.dma.form.nowhere	nonempty memory DMA_DATA	E	AMD PAL PM4_ME_DMA_DATA DST_SEL dst_nowhere
-effects.rs::dma_data	cp.dma.form.destination_space	nonempty DMA_DATA	E	AMD PAL PM4_ME_DMA_DATA DST_SEL and DAS
-effects.rs::dma_data	cp.dma.source_mapped	memory source DMA_DATA	P	Native Host::mapped and PAL DMA_DATA SAIC
-effects.rs::dma_data	cp.dma.destination_mapped	memory destination DMA_DATA	P	Native Host::mapped and PAL DMA_DATA DAIC
-effects_dma.rs::plan_copy	cp.dma.stream.plan	live-only recording with increment control	E	AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC and Vulkan VUID-vkCmdCopyBuffer-pRegions-00117
-effects_dma.rs::dma_copy_in_stream	cp.dma.stream.copy_record	live-only recording with increment control	G	Actual LiveCp::copy result
-effects_dma.rs::dma_fill_in_stream	cp.dma.stream.fill_record	live-only recording for register source	G	Actual LiveCp::fill result
-copyfresh.rs::Freshness::reuse	cp.held_copy.present	live-only held copy lookup	E	Native Freshness copy registration
-copyfresh.rs::Freshness::reuse	cp.held_copy.label_gap	live-only held copy registration found	E	Native Freshness::hold_copy skipped label intervals
-copyfresh.rs::Inner::verdict	cp.held_copy.sources	live-only held-copy lookup; QueueHost replay uses GpuArena	P	Freshness::sources_of and wired event mask
-copyfresh.rs::Inner::verdict	cp.held_copy.history	live-only held-copy lookup after source proof	P	Freshness floor and prune boundary
-copyfresh.rs::Inner::verdict	cp.held_copy.changed	live-only held-copy lookup after history proof	P	Freshness overlapping ordered event intervals
-copyfresh.rs::Inner::verdict	cp.held_copy.protection	live-only held-copy lookup of read-only memory	P	Freshness read-only page contract
-compute/overwrite.rs::stores_only	dispatch.overwrite.write_only	analysed resource per kind/write/read/atomic	E	AMD RDNA2 ISA MIMG and translated storage resource flags
-compute/overwrite.rs::stores_only	dispatch.overwrite.shape	storage-only image resource	E	Native StoreShape analysis and lookup
-compute/overwrite.rs::arm_with/done_with	dispatch.overwrite.whole	proved storage-only image and launch	E	Native StoreShape whole-group dispatch contract
-compute/overwrite.rs::arm_with/done_with	dispatch.overwrite.request	store notified	E	Native ImageStore lazy rectangle request
+owner	check_id	prerequisite	mode	domain_authority	status	witness_or_residual
+compute.rs::observe_packet	dispatch.packet_decode	dispatch packet identified	P	AMD PAL PM4 DISPATCH_DIRECT/DISPATCH_INDIRECT	residual	missing_packet_payload_partition: need the legal private opcode and missing packet body, or proof of the reachable decode routes
+compute.rs::observe_local	dispatch.partial_enable	dispatch selected	V	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN and RADV dispatch parameters	residual	partial_enable_has_no_accepted_nonzero_partial_form: the clear bit is inapplicable and nonzero count independently refuses
+compute.rs::observe_packet	dispatch.user_sgpr_count	dispatch selected	V	Mesa gfx103 COMPUTE_PGM_RSRC2.USER_SGPR	paired	packet_operands
+compute.rs::direct_launch	dispatch.direct.past_end	direct launch per axis	V	RADV radv_get_dispatch_params	paired	packet_operands
+compute.rs::direct_launch	dispatch.direct.whole_threads	thread dimensions per axis	V	RADV radv_get_dispatch_params	paired	packet_operands
+compute.rs::what_if_arguments	dispatch.indirect.extent	indirect launch	E	Vulkan VkDispatchIndirectCommand	residual	captured_indirect_extent_is_fixed: decoded indirect packet always requests the three u32 words; malformed pointer endpoint fixture missing
+compute.rs::run_observation	dispatch.record.command_buffer	launch and resources prepared	G	Vulkan command buffer owner and Recorder::cmd	residual	recorder_result_pair_missing: need a legal recording attempt and an actual error from command-buffer acquisition
+compute.rs::run_observation	dispatch.record.sgpr_upload	command buffer acquired	G	Compute CsGpu::upload	residual	sgpr_upload_result_pair_missing: need the real allocation/recording result and an upload failure witness
+compute.rs::run_observation	dispatch.record.launch	resources and SGPR upload ready	G	Compute CsGpu::dispatch	residual	launch_record_result_pair_missing: need successful recording and an actual native recording refusal
+compute.rs::run_observation	dispatch.proof.fill_shape	recorded launch	E	AMD RDNA2 ISA typed buffer stores and fillproof::prove	paired	fill_operand_witnesses
+compute.rs::run_observation	dispatch.proof.fill_launch	fill shape and whole clean dispatch	P	AMD RDNA2 ISA section 8.1.5 and fillproof::dispatch_fill	paired	fill_operand_witnesses
+compute.rs::run_observation	dispatch.proof.copy_shape	recorded launch	E	AMD RDNA2 ISA section 8.1.5 and copyproof::prove	paired	copy_operand_witnesses
+compute.rs::run_observation	dispatch.proof.copy_launch	copy shape	P	AMD RDNA2 ISA section 8.1.5 and copyproof::dispatch_copy	paired	copy_operand_witnesses
+fillproof.rs::uniform_byte	dispatch.proof.fill_byte	identified clean fill proof or fixed word under fill premises	V	Native ImageStore memory_filled uniform-byte proof	paired	fill_operand_witnesses
+compute/survey.rs::survey_into	dispatch.store.id	registered compute program	P	Strict shader store ComputeId	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving registered compute program under the same shader key
+compute/survey.rs::survey_into	dispatch.store.header_decode	store id has multiple headers	V	Mesa gfx103 COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving store id has multiple headers under the same shader key
+compute/survey.rs::survey_into	dispatch.store.header	store header decoded	P	Strict shader store DispatchHeader	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving store header decoded under the same shader key
+compute/survey.rs::survey_into	dispatch.store.specs	store id has multiple specs	P	Strict shader store ComputeLookup::Specs	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving store id has multiple specs under the same shader key
+compute/survey.rs::survey_into	dispatch.store.spec_lookup	resource specs known	P	Strict shader store ComputeLookup::Specs	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving resource specs known under the same shader key
+compute/survey.rs::survey_into	dispatch.store.plan	code and input registers known	P	AMD RDNA2 ISA and runtime observed_plan	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving code and input registers known under the same shader key
+compute/survey.rs::survey_into	dispatch.store.slots	strict store program identified	P	ComputeSlotSource and shader store manifest	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving strict store program identified under the same shader key
+compute/survey.rs::survey_into	dispatch.store.header_match	store program and register operands	V	Mesa gfx103 COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving store program and register operands under the same shader key
+compute/survey.rs::survey_into	dispatch.store.gfx_order	analysed program on graphics queue	E	AMD RDNA2 ISA section 2.1 and compute wave_order	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving analysed program on graphics queue under the same shader key
+compute/survey.rs::survey_into	dispatch.store.append_order	analysed program and ordered append set	E	AMD RDNA2 ISA ordered-count instructions and compute wave_order	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving analysed program and ordered append set under the same shader key
+compute/survey.rs::survey_into	dispatch.store.binding_count	analysed plan and strict stored bindings	E	RDNA translation Plan and compute shader store bindings	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving analysed plan and strict stored bindings under the same shader key
+compute/survey.rs::survey_into	dispatch.store.sgpr_block	plain program and analysed plan	E	Native compute SGPR_BLOCK_MAX	residual	store_probe_pair_missing: need a strict manifest and program fixture preserving plain program and analysed plan under the same shader key
+compute/survey.rs::observe_register_fields	dispatch.register.field	strict compute register field	V	Mesa gfx103 register field table and compute FIELDS	residual	register_variant_pair_missing: need header/program facts that bound strict compute register field over the remaining encoded values
+compute/survey.rs::observe_register_fields	dispatch.register.vgpr	stored program extent and wave size	V	AMD RDNA2 ISA 3.6.1 and 3.6.4 and LLVM gfx1030 granules	residual	register_variant_pair_missing: need header/program facts that bound stored program extent and wave size over the remaining encoded values
+issue/sched.rs::check_read	cp.cpu_read.current	CP reads CPU source bytes	P	Replay Written ledger	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for CP reads CPU source bytes, including the refused route
+issue/sched.rs::fill32	cp.fill.word	CP fill value and extent	E	Vulkan vkCmdFillBuffer data parameter	residual	arbitrary_fill_word_is_valid: vkCmdFillBuffer takes a u32 data word and the check has no failing value
+issue/sched.rs::copy	cp.copy.cpu_stale	copy reaches CPU mirror	P	Replay Written ledger	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for copy reaches CPU mirror, including the refused route
+issue/sched.rs::cp_op	cp.record.placement	CP write/copy/fill reached	P	Replay FrameSpace::place_write and cp_target	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for CP write/copy/fill reached, including the refused route
+issue/sched.rs::flush_pending	cp.write.alignment	queued write range with nonempty payload	V	Vulkan VUID-vkCmdUpdateBuffer-dstOffset-00036	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for queued write range with nonempty payload, including the refused route
+effects_dma.rs::refuse_form	cp.dma.form.encoding	DMA_DATA fields decode	V	AMD PAL PM4_ME_DMA_DATA ordinal2 and ordinal7	residual	unknown_selector_infeasible: AMD PAL src_sel is two bits and all four encodings are named; undefined selector is an out-of-contract caller
+effects_dma.rs::refuse_form	cp.dma.form.source_space	DMA_DATA source GDS or immediate	V	AMD PAL PM4_ME_DMA_DATA src_sel/SAS	residual	dma_predicate_partition_unproved: need a complete source-form partition and paired execution for DMA_DATA source GDS or immediate
+effects_dma.rs::refuse_form	cp.dma.form.gds	DMA_DATA source selector	V	AMD PAL PM4_ME_DMA_DATA src_sel	residual	dma_predicate_partition_unproved: need a complete source-form partition and paired execution for DMA_DATA source selector
+effects_dma.rs::refuse_form	cp.dma.form.dwords	DMA_DATA immediate register or no-increment form	V	AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC	residual	dma_predicate_partition_unproved: need a complete source-form partition and paired execution for DMA_DATA immediate register or no-increment form
+effects_dma.rs::refuse_form	cp.dma.form.register_increment	DMA_DATA register source	V	AMD PAL PM4_ME_DMA_DATA SAS/SAIC	residual	dma_predicate_partition_unproved: need a complete source-form partition and paired execution for DMA_DATA register source
+compute.rs::observe_packet	dispatch.predication	packet decoded	E	AGC PM4 predicate header and SET_PREDICATION	paired	packet_operands
+compute.rs::observe_packet	dispatch.shader_enable	packet decoded	E	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.COMPUTE_SHADER_EN	paired	packet_operands
+compute.rs::observe_packet	dispatch.initiator	dispatch selected	E	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR	paired	packet_operands
+compute.rs::observe_local	dispatch.partial	dispatch selected per axis	V	Mesa gfx103 COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL_FULL	paired	packet_operands
+compute.rs::direct_launch	dispatch.direct.alignment	direct thread dimensions per axis	V	RADV dispatch parameters and Mesa gfx103 COMPUTE_START	paired	packet_operands
+compute.rs::direct_launch	dispatch.zero_work	dispatch dimensions	V	Vulkan vkCmdDispatch and VkDispatchIndirectCommand	paired	packet_operands
+compute.rs::direct_launch	dispatch.direct.base	aligned nonempty direct dispatch with a base per axis	V	Vulkan VUID-vkCmdDispatchBase-baseGroupX-00421 through groupCountZ-00426	residual	coupled_base_local_partition_unproved: need the feasible joint domain when both a START and local size are absent
+compute.rs::what_if_arguments	dispatch.indirect.placement	indirect launch	P	Replay Arena::locate	residual	indirect_placement_proof_pair_missing: need the same backing proof and independent downstream predicates
+compute.rs::run_observation	dispatch.indirect.start	indirect launch per axis	V	Vulkan VkDispatchIndirectCommand	residual	indirect_start_pair_missing: need zero and nonzero command-entry START fixtures through the same indirect predicate
+compute.rs::run_observation	dispatch.indirect.writer	indirect launch	P	Replay Unrun ledger at consumer	residual	indirect_writer_proof_pair_missing: need the same argument version with and without its matched writer proof
+compute.rs::run_observation	dispatch.indirect.groups	indirect launch per axis	T/V	Vulkan VUID-VkDispatchIndirectCommand-x-00417/y-00418/z-00419	residual	tainted_indirect_word_provenance_incomplete: need both captured outcomes with the original writer version and repair-domain comparison
+compute.rs::what_if_arguments	dispatch.indirect.snapshot	tainted device-owned arguments	T	Vulkan Synchronization2 and vkCmdCopyBuffer	residual	snapshot_capture_pair_missing: need ordered tainted argument capture with both a valid and a refused capture
+issue/sched.rs::fill32	cp.fill.destination	CP fill reaches Host::fill32	P	Replay FrameSpace::place_write	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for CP fill reaches Host::fill32, including the refused route
+issue/sched.rs::fill32	cp.fill.zero	fill extent	E	Vulkan VUID-vkCmdFillBuffer-size-00026	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for fill extent, including the refused route
+issue/sched.rs::fill32	cp.fill.alignment	nonempty fill and device placement	V	Vulkan VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for nonempty fill and device placement, including the refused route
+issue/sched.rs::copy	cp.copy.source	CP copy reaches Host::copy	P	Replay Arena::locate	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for CP copy reaches Host::copy, including the refused route
+issue/sched.rs::copy	cp.copy.destination	CP copy reaches Host::copy	P	Replay FrameSpace::place_write	residual	cp_fixture_pair_missing: need native arena or recorder fixtures for CP copy reaches Host::copy, including the refused route
+issue/sched.rs::copy	cp.copy.length	copy extent	E	Vulkan VUID-VkBufferCopy-size-01988	paired	cp_copy_placements
+issue/sched.rs::copy	cp.copy.source_alignment	nonzero extent and source device offset	V	Native cp_dword_aligned	paired	cp_copy_placements
+issue/sched.rs::copy	cp.copy.destination_alignment	nonzero extent and destination device offset	V	Native cp_dword_aligned	paired	cp_copy_placements
+issue/sched.rs::copy	cp.copy.length_alignment	nonzero copy extent	V	Native cp_dword_aligned	residual	copy_length_residue_pair_missing: need unequal packet lengths and actual non-dword recorder refusal witnesses
+issue/sched.rs::copy	cp.copy.overlap	nonzero copy extent and known placements or feasible dword placement domain	V	Vulkan VUID-vkCmdCopyBuffer-pRegions-00117	paired	cp_copy_placements
+issue/sched.rs::cp_op	cp.record	CP placement succeeded	G	Actual VkRecorder recording result	residual	cp_record_result_pair_missing: need the recorder error and successful recording from legal isolated placements
+compute/survey.rs::survey_resources	dispatch.resource.scalar_pointer	scalar load uses a pointer	P	AMD RDNA2 ISA scalar memory instructions	residual	resource_probe_pair_missing: need versioned resource operands for scalar load uses a pointer and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.scalar_word	scalar load pointer known	P	Replay GuestReader and AMD RDNA2 ISA scalar memory instructions	residual	resource_probe_pair_missing: need versioned resource operands for scalar load pointer known and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.slot	analysed resource and store entries	P	ComputeSlots manifest	residual	resource_probe_pair_missing: need versioned resource operands for analysed resource and store entries and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.backing	analysed resource	P	Native ranges::TableBackings	residual	resource_probe_pair_missing: need versioned resource operands for analysed resource and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.descriptor_word	V# T# or S# operand word	P	AMD RDNA2 ISA tables 33 45 46	residual	resource_probe_pair_missing: need versioned resource operands for V# T# or S# operand word and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.descriptor_bind	descriptor word sources known	P	AMD RDNA2 ISA tables 33 45 46	residual	resource_probe_pair_missing: need versioned resource operands for descriptor word sources known and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.buffer_spec	decoded V# and stored slot	V	AMD RDNA2 ISA sections 8.1.5 and 8.1.8	residual	resource_probe_pair_missing: need versioned resource operands for decoded V# and stored slot and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.buffer_range	decoded V# or known global access	V	AMD RDNA2 ISA sections 8.1.5 and 8.1.8	residual	resource_probe_pair_missing: need versioned resource operands for decoded V# or known global access and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.buffer_size	access range proved	P	Native ranges::require_bytes	residual	resource_probe_pair_missing: need versioned resource operands for access range proved and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.buffer_place	known range and size	P	Replay Arena::locate and SeamCompute::place	residual	resource_probe_pair_missing: need versioned resource operands for known range and size and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.buffer_writer	buffer range read	P	Replay Unrun writer ledger	residual	buffer_writer_proof_pair_missing: need matching command-entry backing versions before and after an exact writer proof
+compute/survey.rs::survey_resources	dispatch.resource.storage_mip_read	storage image uses per-level views	E	Native store mips rule and Vulkan storage image view	residual	resource_probe_pair_missing: need versioned resource operands for storage image uses per-level views and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.storage_mip_span	storage image uses per-level views	V	AMD RDNA2 ISA T# table 45 and native MIP_VIEWS	residual	resource_probe_pair_missing: need versioned resource operands for storage image uses per-level views and a paired strict consumer fixture
+compute/survey.rs::survey_resources	dispatch.resource.sampler_view	sampler rules read view use	P	AMD RDNA2 ISA sampler table 46 and Vulkan sampler compare	residual	sampler_view_pair_missing: need the actual consumed image view under the assumed sampler binding proof
+compute/survey.rs::survey_resources	dispatch.resource.sampler_binding	sampler rows known	P	AMD RDNA2 ISA sampler table 46 and store comparison binding	residual	resource_probe_pair_missing: need versioned resource operands for sampler rows known and a paired strict consumer fixture
+compute/survey.rs::observe_table_rows	dispatch.resource.table_extent	image table source has known extent	P	AMD RDNA2 ISA T# table 45 and native table_gate	residual	resource_probe_pair_missing: need versioned resource operands for image table source has known extent and a paired strict consumer fixture
+compute/survey.rs::observe_table_rows	dispatch.resource.table_address	image table source with proved extent	P	Native Addr and GuestReader	residual	device_table_address_version_missing: need the ordered resolved table address to test the independent in-bounds predicate
+compute/survey.rs::observe_table_rows	dispatch.resource.table_words	image table entries available to CPU survey	T	Replay GuestReader ordered version	residual	device_table_word_version_missing: need command-time tainted words, writer generation and repaired comparison
+compute/survey.rs::observe_table_rows	dispatch.resource.table_word	CPU-visible table entry	P	AMD RDNA2 ISA T# table 45	residual	resource_probe_pair_missing: need versioned resource operands for CPU-visible table entry and a paired strict consumer fixture
+compute/survey.rs::observe_table_rows	dispatch.resource.table_selection	table entry is null or unproved	G	Vulkan VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT	residual	table_selector_witness_missing: need the original bounded shader, private bindings, and completion with selected-slot coverage
+fillproof.rs::dispatch_fill	dispatch.proof.fill.user_descriptor	known operands of fill shape	P	AMD RDNA2 ISA Table 33	residual	fill_operand_pair_missing: need both command-entry register proof states for user_descriptor
+fillproof.rs::dispatch_fill	dispatch.proof.fill.user_values	known operands of fill shape	P	AMD RDNA2 ISA 3.12.2 compute shader SGPR order	residual	fill_operand_pair_missing: need both command-entry register proof states for user_values
+fillproof.rs::dispatch_fill	dispatch.proof.fill.format	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores	paired	fill_operand_witnesses
+fillproof.rs::dispatch_fill	dispatch.proof.fill.swizzle	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 destination selects	paired	fill_operand_witnesses
+fillproof.rs::dispatch_fill	dispatch.proof.fill.addressing	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 buffer addressing	paired	fill_operand_witnesses
+fillproof.rs::dispatch_fill	dispatch.proof.fill.oob	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 Tables 33 and 35	paired	fill_operand_witnesses
+fillproof.rs::dispatch_fill	dispatch.proof.fill.stride	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 V# stride	residual	fill_joint_domain_unproved: need a complete missing-field partition for stride and its interacting data inputs
+fillproof.rs::dispatch_fill	dispatch.proof.fill.topology	known operands of fill shape	E	AMD RDNA2 ISA 3.12.2 initial wave state	paired	fill_operand_witnesses
+fillproof.rs::dispatch_fill	dispatch.proof.fill.group_size	known operands of fill shape	V	AMD RDNA2 ISA 3.12.2 initial wave state	residual	fill_joint_domain_unproved: need a complete missing-field partition for group_size and its interacting data inputs
+fillproof.rs::dispatch_fill	dispatch.proof.fill.group_id	known operands of fill shape	V	Mesa gfx103 COMPUTE_PGM_RSRC2.TGID_X_EN and USER_SGPR	residual	fill_joint_domain_unproved: need a complete missing-field partition for group_id and its interacting data inputs
+fillproof.rs::dispatch_fill	dispatch.proof.fill.components	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores	residual	fill_joint_domain_unproved: need a complete missing-field partition for components and its interacting data inputs
+fillproof.rs::dispatch_fill	dispatch.proof.fill.float	known operands of fill shape	V	AMD RDNA2 ISA 8.1.8 typed stores	residual	fill_joint_domain_unproved: need a complete missing-field partition for float and its interacting data inputs
+fillproof.rs::dispatch_fill	dispatch.proof.fill.empty	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 V# NUM_RECORDS	paired	fill_operand_witnesses
+copyproof.rs::dispatch_copy	dispatch.proof.copy.whole_groups	known operand of proved copy shape	E	AMD RDNA2 ISA 3.12.2 initial wave state	paired	copy_operand_witnesses
+copyproof.rs::dispatch_copy	dispatch.proof.copy.lanes	known operand of proved copy shape	V	Vulkan VkDispatchIndirectCommand and native launch shape	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_address	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	residual	copy_operand_pair_missing: need shape and command-entry data reaching known operand of proved copy shape with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	residual	copy_operand_pair_missing: need shape and command-entry data reaching known operand of proved copy shape with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_affine	known operand of proved copy shape	P	Native dense mixed-radix copy proof	residual	copy_operand_pair_missing: need shape and command-entry data reaching known operand of proved copy shape with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_agree	known operand of proved copy shape	V	Native dense mixed-radix copy proof	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_step	known operand of proved copy shape	V	Native dense mixed-radix copy proof	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_tile	known operand of proved copy shape	V	Native dense mixed-radix copy proof	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.elements	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5 descriptor bounds	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.limit	known operand of proved copy shape	V	Native copyproof::FORWARD_BYTES_MAX	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	residual	copy_operand_pair_missing: need shape and command-entry data reaching known operand of proved copy shape with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.overlap	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5; native forwarding cannot alias	residual	copy_joint_domain_unproved: need the operand and failure partition for known operand of proved copy shape across the entire copy shape
+dma_ranges.rs::DmaRanges::insert	cp.dma.range.insert	booked DMA_DATA or COPY_DATA range	E	Native bounded half-open byte interval ledger	residual	dma_insert_state_pair_missing: need the Reader booking result, including capacity overflow and later fallback
+compute/overwrite.rs::stores_only	dispatch.overwrite.eligible	analysed image resource	E	AMD RDNA2 ISA MIMG and translated store/read/atomic flags	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of analysed image resource
+compute/overwrite.rs::rects_at	dispatch.overwrite.rectangles	store shape and launch geometry	V	Native StoreShape::dispatch_rects and requested relative mip	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of store shape and launch geometry
+compute/overwrite.rs::arm	dispatch.overwrite.arm	write-only image before binding	E	Native ImageStore::refill_overwrite	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of write-only image before binding
+compute/overwrite.rs::done	dispatch.overwrite.done	write-only image after recording	E	Native ImageStore::refill_overwritten	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of write-only image after recording
+dma_ranges.rs::DmaRanges::covers	cp.dma.range.overflow	timeout range query	E	Native bounded half-open interval ledger and overflow fallback	paired	dma_wait_range
+dma_ranges.rs::DmaRanges::covers	cp.dma.range.end	timeout with a decoded address and fixed access width	E	Native checked half-open byte interval endpoint	residual	wrapped_wait_interval_infeasible: WAIT_REG_MEM presents a decoded address and a fixed 4- or 8-byte access
+dma_ranges.rs::DmaRanges::covers	cp.dma.range.nonempty	timeout with known access width	E	Native half-open byte interval has no bytes when empty	residual	empty_wait_interval_infeasible: WAIT_REG_MEM always reads one or two dwords
+dma_ranges.rs::DmaRanges::covers	cp.dma.range.covers	timeout range query	E	Native half-open overlap and overflow fallback	paired	dma_wait_range
+effects.rs::wait_reg_mem	cp.dma.wait.read	memory wait polling	E	Replay Host::check_read and ordered CPU view	residual	wait_read_refusal_pair_missing: need initial and later refused Host::rd32/rd64 alongside the successful read
+effects.rs::wait_reg_mem	cp.dma.wait.stale	memory wait read succeeded	E	Replay frame-start CPU-writer ledger	paired	dma_wait_range
+effects.rs::wait_reg_mem	cp.dma.wait.compare	current CPU value supplied	E	AMD PAL ME_WAIT_REG_MEM function and mask	paired	dma_wait_range
+effects.rs::wait_reg_mem	cp.dma.wait.stop	poll loop finished	E	Replay QueueHost baton shutdown and host budget	residual	wait_baton_stop_witness_missing: need a native replay baton stopping an active poll and an otherwise identical poll continuing
+effects.rs::wait_reg_mem	cp.dma.wait.label	memory wait exhausted	E	Native LabelBook written-word history	paired	dma_wait_range
+issue/sched.rs::cp_op	cp.record.new_run	destination placed	E	Replay GpuArena::cp_target frame-space placement	residual	cp_new_run_pair_missing: need replay frame-space first placement and reuse of that placement
+issue/sched.rs::cp_op	cp.record.written	destination recording resolved	E	Replay GpuArena::note_cp_written follows cp_op success	residual	cp_publication_pair_missing: need placed and recorded dispatch plus a recorder refusal proving no publication
+issue/sched.rs::World::submit_wait	cp.record.completion	nonempty CP operation recorded	G	Vulkan vkQueueSubmit2 and vkWaitForFences	residual	native_failed_fence_witness_missing: a failed wait does not attest CP completion and cannot be replaced by a later successful batch
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_nonempty	a program copy shape supplied	E	Native CopyShape stores	residual	empty_store_shape_infeasible: copyproof::prove refuses a shape with no stores before dispatch
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_coefficient	each varying lane axis	E	Native dense mixed-radix dword layout	residual	copy_operand_pair_missing: need shape and command-entry data reaching each varying lane axis with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_tile_complete	each store dword assigned to a slot	E	Native exact dword tiling	residual	copy_operand_pair_missing: need shape and command-entry data reaching each store dword assigned to a slot with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_form	each proved guard	E	AMD RDNA2 ISA V_CMP and V_CMPX	residual	noncomparison_guard_infeasible: copyproof::prove constructs guards from a decoded comparison
+copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_lane	comparison decoded	P	AMD RDNA2 ISA initial wave state and native rank expression	residual	copy_operand_pair_missing: need shape and command-entry data reaching comparison decoded with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_rank	guard lane expression lowered	E	Native rank must be affine without wrap	residual	copy_operand_pair_missing: need shape and command-entry data reaching guard lane expression lowered with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_bound	guard comparison is a lane prefix	P	AMD RDNA2 ISA unsigned V_CMP and V_CMPX	residual	copy_operand_pair_missing: need shape and command-entry data reaching guard comparison is a lane prefix with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.guard_bound_end	uniform comparison bound known	E	Native checked inclusive range endpoint	residual	copy_operand_pair_missing: need shape and command-entry data reaching uniform comparison bound known with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor	each MUBUF store	P	AMD RDNA2 ISA Table 33	residual	copy_operand_pair_missing: need shape and command-entry data reaching each MUBUF store with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_flags	store descriptor supplied	E	AMD RDNA2 ISA sections 8.1.5 and 8.1.8	residual	copy_operand_pair_missing: need shape and command-entry data reaching store descriptor supplied with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_base	store descriptor accepted	E	AMD RDNA2 ISA section 8.1.5	residual	copy_operand_pair_missing: need shape and command-entry data reaching store descriptor accepted with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_extent	store starts within its address space	E	AMD RDNA2 ISA Table 35 out-of-bounds stores	residual	copy_operand_pair_missing: need shape and command-entry data reaching store starts within its address space with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_record_stride	strided store with record-offset check	E	AMD RDNA2 ISA Table 35	residual	copy_operand_pair_missing: need shape and command-entry data reaching strided store with record-offset check with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_slot	each dword of the copied element	E	Native exact dword tiling	residual	missing_source_slot_infeasible: CopyStoreHoles refuses before the source slot walk
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_load	a store owns the dword	E	Native CopyShape and AMD RDNA2 ISA load/store dataflow	residual	nonload_source_infeasible: the memory-flow proof refuses a store dword without a proved load
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_address	the dword is supplied by a load	P	AMD RDNA2 ISA section 8.1.5	residual	copy_operand_pair_missing: need shape and command-entry data reaching the dword is supplied by a load with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor	scalar or vector buffer load	P	AMD RDNA2 ISA Table 33	residual	copy_operand_pair_missing: need shape and command-entry data reaching scalar or vector buffer load with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_flags	source descriptor supplied	E	AMD RDNA2 ISA sections 8.1.5 and 8.1.8	residual	copy_operand_pair_missing: need shape and command-entry data reaching source descriptor supplied with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_size	plain scalar buffer descriptor	E	AMD RDNA2 ISA Table 35 and native Vsharp::isa_bytes	residual	copy_operand_pair_missing: need shape and command-entry data reaching plain scalar buffer descriptor with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_offset	plain vector buffer descriptor	P	AMD RDNA2 ISA section 8.1.5 byte and record offsets	residual	copy_operand_pair_missing: need shape and command-entry data reaching plain vector buffer descriptor with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_extent	buffer read extent known	E	AMD RDNA2 ISA Table 35 out-of-bounds loads	residual	copy_operand_pair_missing: need shape and command-entry data reaching buffer read extent known with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_record_stride	strided load with record-offset check	E	AMD RDNA2 ISA Table 35	residual	copy_operand_pair_missing: need shape and command-entry data reaching strided load with record-offset check with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_endpoint	source address span proved	E	Native representable source address interval	residual	copy_operand_pair_missing: need shape and command-entry data reaching source address span proved with the original proof and refusal
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_nonempty	source spans collected	E	Native nonempty half-open byte interval	residual	empty_copy_source_after_valid_layout_infeasible: nonempty tiled elements each supply a dword
+copyproof.rs::prove	dispatch.proof.copy.program.end	identified decoded copy program	E	AMD RDNA2 ISA S_ENDPGM	residual	instruction_proof_pair_missing: need decoded ISA reaching identified decoded copy program with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.opcode	each decoded instruction	E	AMD RDNA2 ISA opcode formats	residual	instruction_proof_pair_missing: need decoded ISA reaching each decoded instruction with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.branch	branch target or execution after the guard	E	AMD RDNA2 ISA S_CBRANCH_EXECZ and S_OR_B32/B64	residual	instruction_proof_pair_missing: need decoded ISA reaching branch target or execution after the guard with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.scalar	scalar operation in the copy analysis	E	AMD RDNA2 ISA SOP instructions and initial wave state	residual	instruction_proof_pair_missing: need decoded ISA reaching scalar operation in the copy analysis with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.guard	VCC or EXEC update parsed	E	AMD RDNA2 ISA V_CMP/V_CMPX and S_AND_SAVEEXEC	residual	instruction_proof_pair_missing: need decoded ISA reaching VCC or EXEC update parsed with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.modifiers	vector operation supports the plain form	E	AMD RDNA2 ISA VOP modifiers and encodings	residual	instruction_proof_pair_missing: need decoded ISA reaching vector operation supports the plain form with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.vector	vector operation in the copy analysis	E	AMD RDNA2 ISA VOP instructions	residual	instruction_proof_pair_missing: need decoded ISA reaching vector operation in the copy analysis with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.scalar_load	each scalar memory load	E	AMD RDNA2 ISA scalar memory instructions	residual	instruction_proof_pair_missing: need decoded ISA reaching each scalar memory load with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.memory	MUBUF or GLOBAL operand form	E	AMD RDNA2 ISA MUBUF and GLOBAL instructions	residual	instruction_proof_pair_missing: need decoded ISA reaching MUBUF or GLOBAL operand form with a legal and a refused operand
+copyproof.rs::memory_op	dispatch.proof.copy.program.memory_flow	each proved load or store	E	AMD RDNA2 ISA MUBUF and GLOBAL operand registers	residual	instruction_proof_pair_missing: need decoded ISA reaching each proved load or store with a legal and a refused operand
+copyproof.rs::prove	dispatch.proof.copy.program.stores	copy program reached S_ENDPGM	E	Native copy proof requires at least one store	paired	copy_operand_witnesses
+fillproof.rs::prove	dispatch.proof.fill.program.end	identified decoded fill program	E	AMD RDNA2 ISA S_ENDPGM	paired	fill_operand_witnesses
+fillproof.rs::prove	dispatch.proof.fill.program.opcode	each decoded instruction	E	AMD RDNA2 ISA opcode formats	residual	instruction_proof_pair_missing: need decoded ISA reaching each decoded instruction with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.modifiers	V_MOV_B32 or V_LSHL_ADD_U32	E	AMD RDNA2 ISA VOP modifiers and encodings	residual	instruction_proof_pair_missing: need decoded ISA reaching V_MOV_B32 or V_LSHL_ADD_U32 with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.linear	V_LSHL_ADD_U32	E	AMD RDNA2 ISA V_LSHL_ADD_U32	residual	instruction_proof_pair_missing: need decoded ISA reaching V_LSHL_ADD_U32 with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.stores	each store or program terminator	E	Native fill proof requires exactly one store	residual	instruction_proof_pair_missing: need decoded ISA reaching each store or program terminator with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.form	one typed store	E	AMD RDNA2 ISA typed MUBUF operands	residual	instruction_proof_pair_missing: need decoded ISA reaching one typed store with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.index	store with a supported MUBUF form	E	AMD RDNA2 ISA MUBUF index and initial wave state	residual	instruction_proof_pair_missing: need decoded ISA reaching store with a supported MUBUF form with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.data	each stored component	E	AMD RDNA2 ISA typed MUBUF and initial SGPR state	residual	instruction_proof_pair_missing: need decoded ISA reaching each stored component with a legal and a refused operand
+fillproof.rs::prove	dispatch.proof.fill.program.descriptor	store descriptor operand	E	AMD RDNA2 ISA Table 33 and initial SGPR state	residual	instruction_proof_pair_missing: need decoded ISA reaching store descriptor operand with a legal and a refused operand
+compute.rs::SeamCompute::place	dispatch.device.storage_null	zero-byte storage binding	E	Vulkan nullDescriptor and VkDescriptorBufferInfo buffer	paired	storage_reports
+compute.rs::SeamCompute::place	dispatch.device.storage_extent	positive storage binding length	E	Vulkan VkPhysicalDeviceLimits.maxStorageBufferRange	paired	storage_reports
+compute.rs::SeamCompute::place	dispatch.device.storage_window	storage buffer placement	E	Vulkan minStorageBufferOffsetAlignment and VUID-VkWriteDescriptorSet-descriptorType-00333	paired	storage_reports
+issue/sched.rs::cp_op	cp.device.heap	frame-space block allocation attempted	E	Vulkan VkPhysicalDeviceMemoryProperties heap size and device-local memory type	paired	cp_reports
+issue/sched.rs::cp_op	cp.device.queue	nonempty CP operation after placement	E	Vulkan VUID-vkCmdCopyBuffer-commandBuffer-cmdpool	paired	cp_reports
+effects.rs::dma_data	cp.dma.form.empty	DMA_DATA effective packet	E	AMD PAL PM4_ME_DMA_DATA ORDINAL7 byte_count	paired	dma_mapping
+effects.rs::dma_data	cp.dma.form.nowhere	nonempty memory DMA_DATA	E	AMD PAL PM4_ME_DMA_DATA DST_SEL dst_nowhere	paired	dma_mapping
+effects.rs::dma_data	cp.dma.form.destination_space	nonempty DMA_DATA	E	AMD PAL PM4_ME_DMA_DATA DST_SEL and DAS	paired	dma_mapping
+effects.rs::dma_data	cp.dma.source_mapped	memory source DMA_DATA	P	Native Host::mapped and PAL DMA_DATA SAIC	paired	dma_mapping
+effects.rs::dma_data	cp.dma.destination_mapped	memory destination DMA_DATA	P	Native Host::mapped and PAL DMA_DATA DAIC	residual	dma_predicate_partition_unproved: need a complete source-form partition and paired execution for memory destination DMA_DATA
+effects_dma.rs::plan_copy	cp.dma.stream.plan	live-only recording with increment control	E	AMD PAL PM4_ME_DMA_DATA byte_count/SAIC/DAIC and Vulkan VUID-vkCmdCopyBuffer-pRegions-00117	live-only	replay=QueueHost has no LiveCp; live=plan_copy checks the increment flags, ranges and ordered copy steps
+effects_dma.rs::dma_copy_in_stream	cp.dma.stream.copy_record	live-only recording with increment control	G	Actual LiveCp::copy result	live-only	replay=QueueHost has no LiveCp; live=dma_copy_in_stream checks each LiveCp::copy result in order
+effects_dma.rs::dma_fill_in_stream	cp.dma.stream.fill_record	live-only recording for register source	G	Actual LiveCp::fill result	live-only	replay=QueueHost has no LiveCp; live=dma_fill_in_stream checks LiveCp::fill for the register source
+copyfresh.rs::Freshness::reuse	cp.held_copy.present	live-only held copy lookup	E	Native Freshness copy registration	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Freshness::reuse checks the registered copy key
+copyfresh.rs::Freshness::reuse	cp.held_copy.label_gap	live-only held copy registration found	E	Native Freshness::hold_copy skipped label intervals	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Freshness::reuse checks the skipped-label intervals
+copyfresh.rs::Inner::verdict	cp.held_copy.sources	live-only held-copy lookup; QueueHost replay uses GpuArena	P	Freshness::sources_of and wired event mask	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Inner::verdict checks the event source mask against wired hooks
+copyfresh.rs::Inner::verdict	cp.held_copy.history	live-only held-copy lookup after source proof	P	Freshness floor and prune boundary	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Inner::verdict checks copy generation against the retained history floor
+copyfresh.rs::Inner::verdict	cp.held_copy.changed	live-only held-copy lookup after history proof	P	Freshness overlapping ordered event intervals	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Inner::verdict checks ordered event overlap with the held interval
+copyfresh.rs::Inner::verdict	cp.held_copy.protection	live-only held-copy lookup of read-only memory	P	Freshness read-only page contract	live-only	replay=QueueHost uses GpuArena without a held-copy Freshness table; live=Inner::verdict checks that read-only protection still holds
+compute/overwrite.rs::stores_only	dispatch.overwrite.write_only	analysed resource per kind/write/read/atomic	E	AMD RDNA2 ISA MIMG and translated storage resource flags	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of analysed resource per kind/write/read/atomic
+compute/overwrite.rs::stores_only	dispatch.overwrite.shape	storage-only image resource	E	Native StoreShape analysis and lookup	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of storage-only image resource
+compute/overwrite.rs::arm_with/done_with	dispatch.overwrite.whole	proved storage-only image and launch	E	Native StoreShape whole-group dispatch contract	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of proved storage-only image and launch
+compute/overwrite.rs::arm_with/done_with	dispatch.overwrite.request	store notified	E	Native ImageStore lazy rectangle request	residual	overwrite_pair_missing: need the same analysed image, launch and coverage ledger on both sides of store notified
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.input	address node reads a user operand or descriptor	E	AMD RDNA2 ISA 3.12.2 and 8.1.5	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.lane	address node reads a system SGPR or thread ID	E	AMD RDNA2 ISA 3.12.2	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.divisor	address node uses the proved quotient or remainder	E	LLVM AMDGPUCodeGenPrepare expandDivRem32 and copyproof	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.arithmetic	lane-uniform address uses 64-bit addition or multiplication	E	AMD RDNA2 ISA 8.1.5 and native checked address expression	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.read_flags	lane-uniform address reads a buffer descriptor	E	AMD RDNA2 ISA 8.1.5 and 8.1.8	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.read_extent	lane-uniform descriptor or offset available	E	AMD RDNA2 ISA Table 35	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.read_stride	lane-uniform strided access with record-offset check	E	AMD RDNA2 ISA Table 35	paired	copy_operand_witnesses
+copyproof.rs::Env::lower/uni	dispatch.proof.copy.address.read_word	address and lane-uniform access are proved	E	Replay versioned word source and AMD RDNA2 ISA scalar loads	residual	copy_uniform_word_version_unavailable: need a command-entry version; absence cannot witness a failed value predicate
+copyproof.rs::Spans::iv	dispatch.proof.copy.interval.wrap	lowered address has a representable child interval	E	AMD RDNA2 ISA VOP arithmetic and native exact interval proof	paired	copy_operand_witnesses
+copyproof.rs::Spans::iv	dispatch.proof.copy.interval.shift	lowered shift has a representable count interval	E	AMD RDNA2 ISA V_LSHLREV_B32 and V_LSHRREV_B32	paired	copy_operand_witnesses
+fmtbuf.rs::texel_view_with	dispatch.device.texel_feature	texel view format is mapped	E	VkFormatProperties bufferFeatures	paired	fabricated_device_reports
+fmtbuf.rs::texel_view_with	dispatch.device.texel_alignment	texel view format and buffer offset known	E	Vulkan VUID-VkBufferViewCreateInfo-buffer-02750/02751 and texelBufferAlignment	paired	fabricated_device_reports
+fmtbuf.rs::texel_view_with	dispatch.device.texel_extent	aligned texel view interval and format known	E	Vulkan VUID-VkBufferViewCreateInfo-range-00930	paired	fabricated_device_reports
+compute/survey.rs::survey_into	dispatch.device.sgpr_window	replay dispatch candidate for a compute SGPR ring	E	Vulkan VUID-VkWriteDescriptorSet-descriptorType-00332 and Offer::sgpr_window_refusal	paired	fabricated_device_reports
+prtpics/gpu.rs::Decoder::read_with_fence	cp.record.picture_fence	picture batch attempted native submit and wait	G	Vulkan vkWaitForFences and Decoder::read_with_fence	residual	picture_failed_fence_witness_missing: no legal fixture supplies a failed native picture wait
+compute.rs::read_watchdog	cp.record.watchdog_fence	loop-watchdog build with a nonempty readback	G	Vulkan vkWaitForFences and Recorder::read_back	residual	watchdog_native_fence_witness_missing: default tests omit loop-watchdog and no fixture supplies the feature-enabled native wait result

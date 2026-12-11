@@ -139,7 +139,7 @@ pub(crate) enum Outcome {
     Exact(bool),
     Selector { taken: bool, route: &'static str },
     Assumed { pass: bool, proof: &'static str },
-    Tainted { pass: bool },
+    Tainted { pass: bool, source: &'static str },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -209,7 +209,7 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     cp_completion: Vec<(At, usize)>,
     pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
-    proof_shapes: BTreeMap<(u64, u16), Vec<wifcomp::ProofVisit>>,
+    proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
 }
 
@@ -259,6 +259,13 @@ impl Scope {
         }
     }
 
+    pub(in crate::gpu::native_frame::issue) fn cp_readback_fence(
+        &mut self, at: At, route: wifcomp::Check, result: Result<(), &'static str>,
+    ) {
+        self.cp_fence(result);
+        self.check(at, route.rule(), 0, result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true)), None);
+    }
+
     pub(crate) fn fence(&mut self) {
         self.fenced = true;
         for snap in std::mem::take(&mut self.snapshots) {
@@ -274,7 +281,7 @@ impl Scope {
             for (axis, word) in words.into_iter().enumerate() {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
-                        rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass },
+                        rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass, source: "versioned_indirect_argument" },
                         value: Some(u64::from(word)), reason: None, guard: Vec::new(),
                         blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
@@ -609,7 +616,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Exact(pass) => format!("mode=EXACT outcome={} reason={reason}", label(pass)),
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
-        Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::Tainted { pass, source } => format!("mode=TAINTED source={source} outcome={} sample_only=true coverage=observed_sample reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -649,7 +656,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
-        Outcome::Tainted { pass: false } => Some(8),
+        Outcome::Tainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

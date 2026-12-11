@@ -902,6 +902,7 @@ fn memory_op<const WHAT_IF: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, stor
 /// The dispatch's refusal names, one each.
 pub mod why {
     pub const USER_SHORT: &str = "copy_user_data_short";
+    pub(in crate::gpu::native_frame) const USER_ABSENT: &str = "copy_user_register_value_unavailable";
     pub const FORMAT: &str = "copy_format_not_32_bit_integer_components";
     pub const SWIZZLE: &str = "copy_descriptor_swizzled_components";
     pub const ADDRESSING: &str = "copy_descriptor_thread_id_or_swizzled_addressing";
@@ -1021,6 +1022,7 @@ impl Copied {
 struct Env<'a> {
     shape: &'a CopyShape,
     user: &'a [u32],
+    known_user: Option<&'a [Option<u32>]>,
     word: &'a dyn Fn(u64) -> Result<u32, &'static str>,
     /// System SGPR number -> workgroup id axis; thread id components initialised.
     sys: [Option<u16>; 3],
@@ -1030,13 +1032,37 @@ struct Env<'a> {
     lowered: HashMap<Id, u32>,
 }
 
+/// Evaluate both independent children for WhatIf, retaining the native first-error order.
+#[inline(always)]
+fn operands<const WHAT_IF: bool, T>(
+    left: u32, right: u32, mut evaluate: impl FnMut(u32) -> Result<T, &'static str>,
+) -> Result<(T, T), &'static str> {
+    let left = evaluate(left);
+    if !WHAT_IF {
+        return Ok((left?, evaluate(right)?));
+    }
+    let right = evaluate(right);
+    Ok((left?, right?))
+}
+
 impl<'a> Env<'a> {
-    fn user_v(&self, vs: u16) -> Result<Vsharp, &'static str> {
-        let at = vs as usize;
-        if self.user.len() < at + 4 {
-            return Err(why::USER_SHORT);
+    fn user_word<const WHAT_IF: bool>(&self, slot: u16) -> Result<u32, &'static str> {
+        let at = usize::from(slot);
+        if WHAT_IF && let Some(words) = self.known_user {
+            return words.get(at).ok_or(why::USER_SHORT)?.ok_or(why::USER_ABSENT);
         }
-        Ok(Vsharp::decode(&self.user[at..at + 4]))
+        self.user.get(at).copied().ok_or(why::USER_SHORT)
+    }
+
+    fn user_v<const WHAT_IF: bool>(&self, vs: u16) -> Result<Vsharp, &'static str> {
+        if WHAT_IF && self.known_user.is_some() {
+            let words = [self.user_word::<WHAT_IF>(vs)?, self.user_word::<WHAT_IF>(vs + 1)?,
+                self.user_word::<WHAT_IF>(vs + 2)?, self.user_word::<WHAT_IF>(vs + 3)?];
+            return Ok(Vsharp::decode(&words));
+        }
+        let at = usize::from(vs);
+        let words = self.user.get(at..at + 4).ok_or(why::USER_SHORT)?;
+        Ok(Vsharp::decode(words))
     }
 
     fn dep(&self, id: Id) -> bool {
@@ -1044,72 +1070,138 @@ impl<'a> Env<'a> {
     }
 
     /// A value the same in every lane.
-    fn uni(&mut self, id: Id) -> Result<u64, &'static str> {
+    fn uni<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u64, &'static str> {
         if let Some(&v) = self.vals.get(&id) {
             return Ok(v);
         }
         let v = match self.shape.nodes[id as usize] {
             Nd::Const(c) => c,
-            Nd::User(n) => u64::from(*self.user.get(n as usize).ok_or(why::USER_SHORT)?),
+            Nd::User(n) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0,
+                self.user_word::<WHAT_IF>(n))?),
             Nd::User64(n) => {
-                let (lo, hi) = (self.user.get(n as usize), self.user.get(n as usize + 1));
-                match (lo, hi) {
-                    (Some(&lo), Some(&hi)) => u64::from(lo) | u64::from(hi) << 32,
-                    _ => return Err(why::USER_SHORT),
-                }
+                let (lo, hi) = operands::<WHAT_IF, _>(u32::from(n), u32::from(n) + 1, |slot| {
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(n)) as u8,
+                        self.user_word::<WHAT_IF>(slot as u16))
+                })?;
+                u64::from(lo) | u64::from(hi) << 32
             }
-            Nd::VBase(vs) => self.user_v(vs)?.base,
-            Nd::VStride(vs) => u64::from(self.user_v(vs)?.stride),
+            Nd::VBase(vs) if WHAT_IF && self.known_user.is_some() => {
+                // RDNA2 ISA Table 37: BASE_ADDRESS occupies only words 0 and 1.
+                let (lo, hi) = operands::<WHAT_IF, _>(u32::from(vs), u32::from(vs) + 1, |slot| {
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(vs)) as u8,
+                        self.user_word::<WHAT_IF>(slot as u16))
+                })?;
+                crate::gpu::desc::buffer_address(lo, hi)
+            }
+            Nd::VStride(vs) if WHAT_IF && self.known_user.is_some() => {
+                // RDNA2 ISA Table 37: STRIDE is word 1 bits 29:16.
+                let hi = trace.capture(Check::CopyAddressInput, u64::from(id), 1, self.user_word::<WHAT_IF>(vs + 1))?;
+                u64::from((hi >> 16) & 0x3fff)
+            }
+            Nd::VBase(vs) => trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.base,
+            Nd::VStride(vs) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.stride),
             Nd::Bin(op, a, c) => {
-                let (a, c) = (self.uni(a)?, self.uni(c)?);
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
                 u64::from(alu(op, a as u32, c as u32))
             }
-            Nd::Mod(x, d) => {
-                let (x, d) = (self.uni(x)?, self.uni(d)?);
-                if d == 0 {
-                    return Err(why::MODULUS_ZERO);
+            node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                let x = self.uni(x, trace);
+                if !WHAT_IF && x.is_err() {
+                    return x;
                 }
-                x % d
+                let divisor = self.uni(d, trace).and_then(|d| {
+                    trace.capture(Check::CopyAddressDivisor, u64::from(id), 0,
+                        (d != 0).then_some(d).ok_or(why::MODULUS_ZERO))
+                });
+                let (x, d) = (x?, divisor?);
+                if matches!(node, Nd::Mod(..)) { x % d } else { x / d }
             }
-            Nd::Div(x, d) => {
-                let (x, d) = (self.uni(x)?, self.uni(d)?);
-                if d == 0 {
-                    return Err(why::MODULUS_ZERO);
-                }
-                x / d
-            }
-            Nd::Add64(a, c) => self.uni(a)?.checked_add(self.uni(c)?).ok_or(why::WRAP)?,
-            Nd::Mul64(a, c) => self.uni(a)?.checked_mul(self.uni(c)?).ok_or(why::WRAP)?,
+            Nd::Add64(a, c) => {
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_add(c).ok_or(why::WRAP))?
+            },
+            Nd::Mul64(a, c) => {
+                let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_mul(c).ok_or(why::WRAP))?
+            },
             Nd::Rd(a, r) => {
-                let at = self.uni(a)?;
-                if let Req::SBuf { vs, off, dwords } = self.shape.reqs[r as usize] {
-                    let v = self.user_v(vs)?;
-                    if v.add_tid || v.raw[1] >> 30 != 0 {
-                        return Err(why::ADDRESSING);
-                    }
-                    // A scalar buffer load reads inside the descriptor's range (RDNA2 ISA 8.1, Table 35); outside it the load returns 0,
-                    // which no copy is built on.
-                    let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
-                    if u64::from(off) + 4 * u64::from(dwords) > bytes {
-                        return Err(why::CONSTANT_BUFFER);
-                    }
+                let address = self.uni(a, trace);
+                if !WHAT_IF && address.is_err() {
+                    return address;
                 }
-                if let Req::Buf { vs, off, inner, dwords, idx, typed } = self.shape.reqs[r as usize] {
-                    // A vector load every lane makes at one address: the same range rule as any lane's.
-                    let v = self.user_v(vs)?;
-                    buffer_flags(&v, typed, dwords)?;
-                    let (off, inner) = (self.uni(off)?, self.uni(inner)?);
-                    if u128::from(off) + 4 * u128::from(dwords) > u128::from(v.extent()) || (v.stride != 0 && (idx || v.oob_select == 0) && u128::from(inner) + 4 * u128::from(dwords) > u128::from(v.stride)) {
-                        return Err(why::SOURCE_RANGE);
-                    }
+                let bounds = self.uniform_read_bounds(id, self.shape.reqs[r as usize], trace);
+                let at = address?;
+                bounds?;
+                // A failed address or access proof must never cause a read.
+                let word = (self.word)(at).map_err(|_| why::CONSTANT_UNREAD);
+                if WHAT_IF {
+                    let outcome = if word.is_ok() { super::issue::allwhy::what_if::Outcome::Exact(true) }
+                        else { super::issue::allwhy::what_if::Outcome::Unresolved("copy_uniform_word_version_unavailable") };
+                    trace.indexed(Check::CopyAddressRead, u64::from(id), 0, outcome, Some(why::CONSTANT_UNREAD));
                 }
-                u64::from((self.word)(at).map_err(|_| why::CONSTANT_UNREAD)?)
+                u64::from(word?)
             }
             Nd::Tid(_) | Nd::Sys(_) => return Err(why::NOT_UNIFORM),
             Nd::Ld(..) | Nd::Unknown | Nd::St(..) | Nd::Cmp(..) => return Err(why::EXPANSION),
         };
         self.vals.insert(id, v);
         Ok(v)
+    }
+
+    fn uniform_read_bounds<const WHAT_IF: bool>(
+        &mut self, id: Id, req: Req, trace: &mut Trace<'_, WHAT_IF>,
+    ) -> Result<(), &'static str> {
+        let node = u64::from(id);
+        match req {
+            Req::None => Ok(()),
+            Req::SBuf { vs, off, dwords } => {
+                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
+                let flags = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
+                if !WHAT_IF {
+                    flags?;
+                }
+                trace.indexed_result(Check::CopyAddressFlags, node, 0, &flags);
+                // RDNA2 ISA 8.1, Table 35: out-of-range scalar buffer reads
+                // get zero, which cannot prove the uniform address.
+                let bytes = trace.capture(Check::CopyAddressExtent, node, 0,
+                    v.isa_bytes().ok_or(why::CONSTANT_BUFFER));
+                let bytes = match (flags, bytes) {
+                    (_, Ok(bytes)) => bytes,
+                    (Err(err), _) | (_, Err(err)) => return Err(err),
+                };
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
+                    (u64::from(off) + 4 * u64::from(dwords) <= bytes)
+                        .then_some(()).ok_or(why::CONSTANT_BUFFER));
+                flags.and(extent)
+            }
+            Req::Buf { vs, off, inner, dwords, idx, typed } => {
+                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
+                let flags = trace.capture(Check::CopyAddressFlags, node, 0, buffer_flags(&v, typed, dwords));
+                if !WHAT_IF {
+                    flags?;
+                }
+                let offsets = operands::<WHAT_IF, _>(off, inner, |child| self.uni(child, trace));
+                let (off, inner) = match (flags, offsets) {
+                    (_, Ok(offsets)) => offsets,
+                    (Err(err), _) | (_, Err(err)) => return Err(err),
+                };
+                let size = 4 * u128::from(dwords);
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
+                    (u128::from(off) + size <= u128::from(v.extent()))
+                        .then_some(()).ok_or(why::SOURCE_RANGE));
+                if !WHAT_IF {
+                    extent?;
+                }
+                let stride = if v.stride != 0 && (idx || v.oob_select == 0) {
+                    trace.capture(Check::CopyAddressStride, node, 0,
+                        (u128::from(inner) + size <= u128::from(v.stride))
+                            .then_some(()).ok_or(why::SOURCE_RANGE))
+                } else {
+                    Ok(())
+                };
+                flags.and(extent).and(stride)
+            }
+        }
     }
 
     fn add_low(&mut self, f: Fnd) -> u32 {
@@ -1121,53 +1213,52 @@ impl<'a> Env<'a> {
     }
 
     /// The expression of `id` with every value the dispatch fixes a constant.
-    fn lower(&mut self, id: Id) -> Result<u32, &'static str> {
+    fn lower<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u32, &'static str> {
         if let Some(&l) = self.lowered.get(&id) {
             return Ok(l);
         }
         let l = if !self.dep(id) {
-            let v = self.uni(id)?;
+            let v = self.uni(id, trace)?;
             self.add_low(Fnd::Const(v))
         } else {
             match self.shape.nodes[id as usize] {
                 Nd::Tid(a) => {
-                    if a >= self.tid_comps {
-                        return Err(why::THREAD_ID);
-                    }
+                    trace.capture(Check::CopyAddressLane, u64::from(id), 0,
+                        (a < self.tid_comps).then_some(()).ok_or(why::THREAD_ID))?;
                     self.add_low(Fnd::Leaf(a))
                 }
-                Nd::Sys(n) => match self.sys.iter().position(|&s| s == Some(n)) {
-                    Some(axis) => self.add_low(Fnd::Leaf(3 + axis as u8)),
-                    None => return Err(why::THREAD_ID),
+                Nd::Sys(n) => {
+                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0,
+                        self.sys.iter().position(|&s| s == Some(n)).ok_or(why::THREAD_ID))?;
+                    self.add_low(Fnd::Leaf(3 + axis as u8))
                 },
                 Nd::Bin(op, a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Bin(op, a, c))
                 }
-                Nd::Mod(x, d) => {
-                    let (x, d) = (self.lower(x)?, self.lower(d)?);
-                    match self.low[d as usize] {
-                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
-                        Fnd::Const(_) => {}
-                        _ => return Err(why::NOT_UNIFORM),
+                node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                    let x = self.lower(x, trace);
+                    if !WHAT_IF && x.is_err() {
+                        return x;
                     }
-                    self.add_low(Fnd::Mod(x, d))
-                }
-                Nd::Div(x, d) => {
-                    let (x, d) = (self.lower(x)?, self.lower(d)?);
-                    match self.low[d as usize] {
-                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
-                        Fnd::Const(_) => {}
-                        _ => return Err(why::NOT_UNIFORM),
-                    }
-                    self.add_low(Fnd::Div(x, d))
+                    let divisor = self.lower(d, trace).and_then(|d| {
+                        let fixed = match self.low[d as usize] {
+                            Fnd::Const(0) => Err(why::MODULUS_ZERO),
+                            Fnd::Const(_) => Ok(d),
+                            _ => Err(why::NOT_UNIFORM),
+                        };
+                        trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
+                    });
+                    let (x, d) = (x?, divisor?);
+                    let expression = if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) };
+                    self.add_low(expression)
                 }
                 Nd::Add64(a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Add64(a, c))
                 }
                 Nd::Mul64(a, c) => {
-                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
                     self.add_low(Fnd::Mul64(a, c))
                 }
                 _ => return Err(why::EXPANSION),
@@ -1190,7 +1281,7 @@ struct Spans<'a> {
 const U32: u128 = u32::MAX as u128;
 
 impl Spans<'_> {
-    fn iv(&mut self, id: u32) -> Result<(u128, u128), &'static str> {
+    fn iv<const WHAT_IF: bool>(&mut self, id: u32, trace: &mut Trace<'_, WHAT_IF>) -> Result<(u128, u128), &'static str> {
         if let Some(&r) = self.memo.get(&id) {
             return Ok(r);
         }
@@ -1198,27 +1289,31 @@ impl Spans<'_> {
             Fnd::Const(c) => (u128::from(c), u128::from(c)),
             Fnd::Leaf(l) => (0, u128::from(self.ext[l as usize]) - 1),
             Fnd::Bin(op, a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                match op {
-                    Op::Add => wrap32((la + lb, ha + hb))?,
-                    Op::Sub => {
-                        if la < hb {
-                            return Err(why::WRAP);
-                        }
-                        (la - hb, ha - lb)
+                let left = self.iv(a, trace);
+                if !WHAT_IF && left.is_err() {
+                    return left;
+                }
+                let right = self.iv(b, trace).and_then(|(lo, hi)| {
+                    if matches!(op, Op::Shl | Op::Shr) {
+                        trace.capture(Check::CopyIntervalShift, u64::from(id), 0,
+                            (lo == hi).then_some((lo, hi)).ok_or(why::SHIFT))
+                    } else {
+                        Ok((lo, hi))
                     }
-                    Op::Mul => wrap32((la * lb, ha * hb))?,
+                });
+                let ((la, ha), (lb, hb)) = (left?, right?);
+                match op {
+                    Op::Add => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la + lb, ha + hb)))?,
+                    Op::Sub => {
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0,
+                            (la >= hb).then(|| (la - hb, ha - lb)).ok_or(why::WRAP))?
+                    }
+                    Op::Mul => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la * lb, ha * hb)))?,
                     Op::MulHi => ((la * lb) >> 32, (ha * hb) >> 32),
                     Op::Shl => {
-                        if lb != hb {
-                            return Err(why::SHIFT);
-                        }
-                        wrap32((la << (lb & 31), ha << (lb & 31)))?
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la << (lb & 31), ha << (lb & 31))))?
                     }
                     Op::Shr => {
-                        if lb != hb {
-                            return Err(why::SHIFT);
-                        }
                         (la >> (lb & 31), ha >> (lb & 31))
                     }
                     Op::And => (0, ha.min(hb)),
@@ -1228,20 +1323,20 @@ impl Spans<'_> {
                 }
             }
             Fnd::Mod(x, d) => {
-                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                let ((lx, hx), (dv, _)) = operands::<WHAT_IF, _>(x, d, |child| self.iv(child, trace))?;
                 if hx < dv { (lx, hx) } else { (0, dv - 1) }
             }
             Fnd::Div(x, d) => {
-                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                let ((lx, hx), (dv, _)) = operands::<WHAT_IF, _>(x, d, |child| self.iv(child, trace))?;
                 (lx / dv, hx / dv)
             }
             Fnd::Add64(a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                wrap64((la + lb, ha + hb))?
+                let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la + lb, ha + hb)))?
             }
             Fnd::Mul64(a, b) => {
-                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
-                wrap64((la * lb, ha * hb))?
+                let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la * lb, ha * hb)))?
             }
         };
         for &(n, hi) in &self.clip {
@@ -1264,7 +1359,30 @@ fn wrap64(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
 }
 
 /// The exact linear form of a lowered expression over the six leaves: `terms[leaf] * leaf + konst`, or None (not affine).
-fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
+type Linear = ([i128; 6], i128);
+
+fn affine<const WHAT_IF: bool>(nodes: &[Fnd], id: u32) -> Option<Linear> {
+    let mut memo = WHAT_IF.then(HashMap::new);
+    affine_node::<WHAT_IF>(nodes, id, &mut memo)
+}
+
+#[inline]
+fn affine_node<const WHAT_IF: bool>(
+    nodes: &[Fnd], id: u32, memo: &mut Option<HashMap<u32, Option<Linear>>>,
+) -> Option<Linear> {
+    if let Some(&result) = memo.as_ref().and_then(|memo| memo.get(&id)) {
+        return result;
+    }
+    let result = affine_form::<WHAT_IF>(nodes, id, memo);
+    if let Some(memo) = memo {
+        memo.insert(id, result);
+    }
+    result
+}
+
+fn affine_form<const WHAT_IF: bool>(
+    nodes: &[Fnd], id: u32, memo: &mut Option<HashMap<u32, Option<Linear>>>,
+) -> Option<Linear> {
     let mut t = [0i128; 6];
     match nodes[id as usize] {
         Fnd::Const(c) => return Some((t, i128::from(c))),
@@ -1273,37 +1391,37 @@ fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
             return Some((t, 0));
         }
         Fnd::Bin(Op::Add, a, b) | Fnd::Add64(a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             for k in 0..6 {
-                t[k] = ta[k] + tb[k];
+                t[k] = if WHAT_IF { ta[k].checked_add(tb[k])? } else { ta[k] + tb[k] };
             }
-            return Some((t, ca + cb));
+            return Some((t, if WHAT_IF { ca.checked_add(cb)? } else { ca + cb }));
         }
         Fnd::Bin(Op::Sub, a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             for k in 0..6 {
-                t[k] = ta[k] - tb[k];
+                t[k] = if WHAT_IF { ta[k].checked_sub(tb[k])? } else { ta[k] - tb[k] };
             }
-            return Some((t, ca - cb));
+            return Some((t, if WHAT_IF { ca.checked_sub(cb)? } else { ca - cb }));
         }
         Fnd::Bin(Op::Mul, a, b) | Fnd::Mul64(a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             let (scale, (tt, cc)) = if ta.iter().all(|&x| x == 0) { (ca, (tb, cb)) } else if tb.iter().all(|&x| x == 0) { (cb, (ta, ca)) } else { return None };
             for k in 0..6 {
-                t[k] = tt[k] * scale;
+                t[k] = if WHAT_IF { tt[k].checked_mul(scale)? } else { tt[k] * scale };
             }
-            return Some((t, cc * scale));
+            return Some((t, if WHAT_IF { cc.checked_mul(scale)? } else { cc * scale }));
         }
         Fnd::Bin(Op::Shl, a, b) => {
-            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let ((ta, ca), (tb, cb)) = (affine_node::<WHAT_IF>(nodes, a, memo)?, affine_node::<WHAT_IF>(nodes, b, memo)?);
             if !tb.iter().all(|&x| x == 0) {
                 return None;
             }
             let s = 1i128 << (cb & 31);
             for k in 0..6 {
-                t[k] = ta[k] * s;
+                t[k] = if WHAT_IF { ta[k].checked_mul(s)? } else { ta[k] * s };
             }
-            return Some((t, ca * s));
+            return Some((t, if WHAT_IF { ca.checked_mul(s)? } else { ca * s }));
         }
         _ => {}
     }
@@ -1324,6 +1442,24 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
     shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
     word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
 ) -> Result<Copied, &'static str> {
+    dispatch_copy_inputs(shape, user, None, rsrc2, groups, local, whole_groups, word, trace)
+}
+
+pub(super) fn dispatch_copy_known<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[Option<u32>], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    dispatch_copy_inputs(shape, &[], Some(user), rsrc2, groups, local, whole_groups, word, trace)
+}
+
+fn dispatch_copy_inputs<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[u32], known_user: Option<&[Option<u32>]>, rsrc2: u32,
+    groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>,
+    trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    if WHAT_IF && shape.nodes.len() > 512 {
+        return Err("copy_observation_budget");
+    }
     let whole = if whole_groups { Ok(()) } else { Err(why::LAUNCH) };
     if WHAT_IF {
         trace.result(Check::CopyWhole, &whole);
@@ -1344,7 +1480,7 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
         }
     }
     let tid_comps = (((rsrc2 >> 11) & 3) as u8 + 1).min(3);
-    let mut env = Env { shape, user, word, sys, tid_comps, vals: HashMap::new(), low: Vec::new(), lowered: HashMap::new() };
+    let mut env = Env { shape, user, known_user, word, sys, tid_comps, vals: HashMap::new(), low: Vec::new(), lowered: HashMap::new() };
     let ext = [u64::from(l[0]), u64::from(l[1]), u64::from(l[2]), u64::from(groups[0]), u64::from(groups[1]), u64::from(groups[2])];
     if ext.iter().any(|&e| e == 0) {
         return Err(why::EMPTY);
@@ -1359,18 +1495,26 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
         data: Vec<Id>,
     }
     let mut shaped: Vec<Shaped> = Vec::new();
+    let mut store_error = None;
     for (index, s) in shape.stores.iter().enumerate() {
-        let lowered = env.lower(s.addr);
-        trace.indexed_result(Check::CopyStoreAddress, index as u64, 0, &lowered);
-        let a = lowered?;
-        let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-        let span = sp.iv(a);
-        trace.indexed_result(Check::CopyStoreSpan, index as u64, 0, &span);
-        span?;
-        let address = affine(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
-        trace.indexed_result(Check::CopyStoreAffine, index as u64, 0, &address);
-        let (terms, konst) = address?;
-        shaped.push(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() });
+        let mut probe = || -> Result<Shaped, &'static str> {
+            let lowered = env.lower(s.addr, trace);
+            let a = trace.capture(Check::CopyStoreAddress, index as u64, 0, lowered)?;
+            let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
+            let span = sp.iv(a, trace);
+            trace.capture(Check::CopyStoreSpan, index as u64, 0, span)?;
+            let address = affine::<WHAT_IF>(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
+            let (terms, konst) = trace.capture(Check::CopyStoreAffine, index as u64, 0, address)?;
+            Ok(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() })
+        };
+        match probe() {
+            Ok(store) => shaped.push(store),
+            Err(error) if WHAT_IF => { store_error.get_or_insert(error); }
+            Err(error) => return Err(error),
+        }
+    }
+    if WHAT_IF && let Some(error) = store_error {
+        return Err(error);
     }
     // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
     let first = trace.capture(Check::CopyStoreNonempty, 0, 0, shaped.first().ok_or(why::STORE_LAYOUT))?;
@@ -1387,7 +1531,11 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
         }
     }
     digits.sort_by_key(|d| d.coeff);
-    let lanes: u64 = ext.iter().product();
+    let lanes = if WHAT_IF {
+        ext.iter().try_fold(1u64, |total, &count| total.checked_mul(count)).ok_or("copy_observation_budget")?
+    } else {
+        ext.iter().product()
+    };
     let elem = match digits.first() {
         Some(d) => d.coeff,
         // One lane: the element is what its stores write.
@@ -1404,6 +1552,11 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
     }
     // The dwords of one element are tiled exactly by the stores' dwords.
     let dmin = shaped.iter().map(|s| s.base).min().unwrap_or(0);
+    // This diagnostic may reach valid operands from a dispatch whose native
+    // proof never ran. Cap its temporary tiling table before allocation.
+    if WHAT_IF && elem > 4 * shape.stores.iter().map(|s| s.data.len() as u64).sum::<u64>() {
+        return Err("copy_observation_budget");
+    }
     let mut owner: Vec<Option<(usize, usize)>> = vec![None; (elem / 4) as usize];
     for (si, s) in shaped.iter().enumerate() {
         for k in 0..s.data.len() {
@@ -1420,9 +1573,15 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
     // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
     // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
-    let is_rank = |nodes: &[Fnd], id: u32| {
+    let is_rank = |nodes: &[Fnd], id: u32, trace: &mut Trace<'_, WHAT_IF>| {
         // A leaf that counts one value (a launch of one group, say) is 0 whatever its step: only the leaves that count more matter.
-        affine(nodes, id).is_some_and(|(t, c)| c == 0 && (0..6).all(|k| ext[k] <= 1 || t[k] == rank_terms[k])) && Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }.iv(id).is_ok()
+        // A refused interval leaves no safe affine arithmetic for the replay
+        // visitor. Keep the native order for the strict copy proof.
+        if WHAT_IF && (Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }).iv(id, trace).is_err() {
+            return false;
+        }
+        affine::<WHAT_IF>(nodes, id).is_some_and(|(t, c)| c == 0 && (0..6).all(|k| ext[k] <= 1 || t[k] == rank_terms[k]))
+            && (WHAT_IF || (Spans { nodes, ext, clip: Vec::new(), memo: HashMap::new() }).iv(id, trace).is_ok())
     };
 
     // The lanes that store: every guard keeps a prefix (`rank < n`), and a buffer store drops what is out of its descriptor's range.
@@ -1440,17 +1599,19 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
             CmpOp::Gt => (y, x, false),
             CmpOp::Ge => (y, x, true),
         };
-        let lane = trace.capture(Check::CopyGuardLane, index, 0, env.lower(lane))?;
-        let rank = if is_rank(&env.low, lane) { Ok(()) } else { Err(why::GUARD_RANK) };
+        let lane = env.lower(lane, trace);
+        let lane = trace.capture(Check::CopyGuardLane, index, 0, lane)?;
+        let rank = if is_rank(&env.low, lane, trace) { Ok(()) } else { Err(why::GUARD_RANK) };
         trace.capture(Check::CopyGuardRank, index, 0, rank)?;
-        let bound = trace.capture(Check::CopyGuardBound, index, 0, env.uni(bound))?;
+        let bound = env.uni(bound, trace);
+        let bound = trace.capture(Check::CopyGuardBound, index, 0, bound)?;
         let bound = trace.capture(Check::CopyGuardBoundEnd, index, 0, bound.checked_add(u64::from(inclusive)).ok_or(why::WRAP))?;
         elements = elements.min(bound);
     }
     for (index, s) in shaped.iter().enumerate() {
         let index = index as u64;
         if let Req::Buf { vs, dwords, typed, inner, idx, .. } = s.req {
-            let v = trace.capture(Check::CopyStoreDesc, index, 0, env.user_v(vs))?;
+            let v = trace.capture(Check::CopyStoreDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
             trace.capture(Check::CopyStoreDescFlags, index, 0, buffer_flags(&v, typed, dwords))?;
             // The store of rank `r` writes in range when its last byte is inside the descriptor's extent, and (a record-strided access)
             // its offset in the record fits the stride.
@@ -1471,9 +1632,11 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
                 elements = elements.min((ext_bytes - reach - last_dw) / elem + 1);
             }
             if v.stride != 0 && (idx || v.oob_select == 0) {
-                let inner = trace.capture(Check::CopyStoreStride, index, 0, env.lower(inner))?;
+                let inner = env.lower(inner, trace);
+                let inner = trace.capture(Check::CopyStoreStride, index, 0, inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-                let (_, hi) = trace.capture(Check::CopyStoreStride, index, 1, sp.iv(inner))?;
+                let span = sp.iv(inner, trace);
+                let (_, hi) = trace.capture(Check::CopyStoreStride, index, 1, span)?;
                 let inside = if hi + u128::from(last_dw) <= u128::from(v.stride) { Ok(()) } else { Err(why::STORE_RANGE) };
                 trace.capture(Check::CopyStoreStride, index, 2, inside)?;
             } else if WHAT_IF {
@@ -1485,7 +1648,15 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
     let populated = if elements == 0 { Err(why::EMPTY) } else { Ok(()) };
     trace.result(Check::CopyElements, &populated);
     populated?;
-    let dst = GuestRange { base: dmin, len: elements * elem };
+    let len = if WHAT_IF {
+        elements.checked_mul(elem).ok_or("copy_observation_budget")?
+    } else {
+        elements * elem
+    };
+    if WHAT_IF && dmin.checked_add(len).is_none() {
+        return Err("copy_observation_budget");
+    }
+    let dst = GuestRange { base: dmin, len };
     let within_budget = if dst.len > FORWARD_BYTES_MAX { Err(why::TOO_LARGE) } else { Ok(()) };
     trace.result(Check::CopyLimit, &within_budget);
     within_budget?;
@@ -1503,25 +1674,26 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
             _ => Err(why::EXPANSION),
         };
         let (addr, r) = trace.capture(Check::CopySourceLoad, index, 0, load)?;
-        let a = trace.capture(Check::CopySourceAddress, index, 0, env.lower(addr))?;
+        let a = env.lower(addr, trace);
+        let a = trace.capture(Check::CopySourceAddress, index, 0, a)?;
         // Every expression the dispatch lowered that is the lane's rank is cut to the lanes that run.
         clips.clear();
         for id in 0..env.low.len() as u32 {
             if matches!(env.low[id as usize], Fnd::Const(_)) {
                 continue;
             }
-            if is_rank(&env.low, id) {
+            if is_rank(&env.low, id, trace) {
                 clips.push((id, u128::from(elements) - 1));
             }
         }
         let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-        let range = sp.iv(a);
+        let range = sp.iv(a, trace);
         trace.indexed_result(Check::CopySourceSpan, index, 0, &range);
         let (alo, ahi) = range?;
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
-                let v = trace.capture(Check::CopySourceDesc, index, 0, env.user_v(vs))?;
+                let v = trace.capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
                 let addressing = if !v.add_tid && v.raw[1] >> 30 == 0 { Ok(()) } else { Err(why::ADDRESSING) };
                 trace.capture(Check::CopySourceDescFlags, index, 0, addressing)?;
                 let bytes = trace.capture(Check::CopySourceBufferSize, index, 0, v.isa_bytes().ok_or(why::CONSTANT_BUFFER))?;
@@ -1529,13 +1701,17 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
                 trace.capture(Check::CopySourceExtent, index, 0, inside)?;
             }
             Req::Buf { vs, off, inner, dwords, idx, typed } => {
-                let v = trace.capture(Check::CopySourceDesc, index, 0, env.user_v(vs))?;
+                let v = trace.capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
                 trace.capture(Check::CopySourceDescFlags, index, 0, buffer_flags(&v, typed, dwords))?;
-                let off = trace.capture(Check::CopySourceBufferOffset, index, 0, env.lower(off))?;
-                let inner = trace.capture(Check::CopySourceBufferOffset, index, 1, env.lower(inner))?;
+                let off = env.lower(off, trace);
+                let off = trace.capture(Check::CopySourceBufferOffset, index, 0, off)?;
+                let inner = env.lower(inner, trace);
+                let inner = trace.capture(Check::CopySourceBufferOffset, index, 1, inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-                let (_, off_hi) = trace.capture(Check::CopySourceBufferOffset, index, 2, sp.iv(off))?;
-                let (_, inner_hi) = trace.capture(Check::CopySourceBufferOffset, index, 3, sp.iv(inner))?;
+                let span = sp.iv(off, trace);
+                let (_, off_hi) = trace.capture(Check::CopySourceBufferOffset, index, 2, span)?;
+                let span = sp.iv(inner, trace);
+                let (_, inner_hi) = trace.capture(Check::CopySourceBufferOffset, index, 3, span)?;
                 // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
                 // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
                 let inside = if off_hi + 4 * u128::from(dwords) <= u128::from(v.extent()) { Ok(()) } else { Err(why::SOURCE_RANGE) };
@@ -1552,6 +1728,9 @@ pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
         let alo = trace.capture(Check::CopySourceEnd, index, 0, u64::try_from(alo).map_err(|_| why::WRAP))?;
         let ahi = trace.capture(Check::CopySourceEnd, index, 1, u64::try_from(ahi).map_err(|_| why::WRAP))?;
         lo = lo.min(alo);
+        if WHAT_IF && ahi.checked_add(4).is_none() {
+            return Err("copy_observation_budget");
+        }
         hi = hi.max(ahi + 4);
         words.push(a);
     }
@@ -1593,6 +1772,9 @@ fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str>
 /// The most destination bytes one forwarded copy may name: a descriptor heap or a table, not a buffer of data. The forward is
 /// evaluated where a word is read, so the size costs nothing per dispatch; the bound only keeps the interval map small.
 pub const FORWARD_BYTES_MAX: u64 = 64 << 20;
+
+#[cfg(test)]
+pub(super) use tests::copy_operand_witnesses;
 
 #[cfg(test)]
 mod tests {
@@ -1763,6 +1945,124 @@ mod tests {
             }
             assert!(trace.has_outcome(Check::CopyOverlap, Outcome::Exact(expected)));
             assert!(trace.has_outcome(Check::CopyGuardRank, Outcome::Exact(true)));
+        }
+    }
+
+    /// Give the catalogue audit both outcomes from the same expression
+    /// evaluator the production proof uses.
+    pub(in crate::gpu::native_frame) fn copy_operand_witnesses(mut record: impl FnMut(crate::gpu::native_frame::issue::allwhy::what_if::Scope)) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope};
+
+        let at = At { queue: 1, submit: 2, seq: 3, packet: 4 };
+        fn span(nodes: &[Fnd], id: u32, extent: u64, trace: &mut Trace<'_, true>) -> Result<(u128, u128), &'static str> {
+            Spans { nodes, ext: [extent, 1, 1, 1, 1, 1], clip: Vec::new(), memo: HashMap::new() }.iv(id, trace)
+        }
+        for (extent, valid) in [(1, true), (2, false)] {
+            let nodes = [Fnd::Leaf(0), Fnd::Const(u64::from(u32::MAX)), Fnd::Bin(Op::Add, 0, 1),
+                Fnd::Bin(Op::Shl, 1, 0), Fnd::Add64(2, 3)];
+            let mut scope = Scope::default();
+            let mut trace = Trace::new(Some(&mut scope), at);
+            assert_eq!(span(&nodes, 4, extent, &mut trace).is_ok(), valid);
+            assert!(trace.has_outcome(Check::CopyIntervalWrap, Outcome::Exact(valid)));
+            assert!(trace.has_outcome(Check::CopyIntervalShift, Outcome::Exact(valid)));
+            if !valid {
+                // Both independent failures are observable. The strict
+                // first failure remains the left child's wrapping sum.
+                assert_eq!(span(&nodes, 4, extent, &mut trace), Err(why::WRAP));
+            }
+            record(scope);
+        }
+
+        let shape = CopyShape {
+            nodes: vec![Nd::User(0), Nd::Const(1), Nd::Const(u64::MAX), Nd::Div(1, 0),
+                Nd::Add64(0, 2), Nd::Tid(1), Nd::Add64(3, 4)].into(),
+            dep: vec![false, false, false, false, false, true, false].into(),
+            reqs: Vec::new().into(),
+            guards: Vec::new(),
+            stores: Vec::new(),
+        };
+        for (user, comps, fail) in [(vec![0], 2, why::MODULUS_ZERO), (vec![1], 1, why::WRAP), (vec![], 1, why::USER_SHORT)] {
+            let mut env = Env {
+                shape: &shape, user: &user, known_user: None, word: &|_| panic!("no loads in this expression"),
+                sys: [None; 3], tid_comps: comps, vals: Default::default(), low: Vec::new(), lowered: Default::default(),
+            };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            assert_eq!(env.uni(6, &mut trace), Err(fail));
+            assert_eq!(env.lower(5, &mut trace).is_ok(), comps == 2);
+            if user == [0] {
+                assert!(trace.has_outcome(Check::CopyAddressDivisor, Outcome::Exact(false)));
+                assert!(trace.has_outcome(Check::CopyAddressArithmetic, Outcome::Exact(true)));
+            }
+            record(scope);
+        }
+
+        let mut scope = Scope::default();
+        let mut trace = Trace::<true>::new(Some(&mut scope), at);
+        trace.program_shapes(1, 0x1000, 12, || Ok(insts(&KERNEL)));
+        trace.program_shapes(2, 0x2000, 12, || Ok(insts(&[sopp("s_endpgm", 0)])));
+        assert!(trace.has_outcome(Check::CopyShape, Outcome::Exact(true)));
+        assert!(trace.has_outcome(Check::CopyShape, Outcome::Exact(false)));
+        record(scope);
+
+        let shape = CopyShape {
+            nodes: vec![Nd::Const(4), Nd::Const(13)].into(),
+            dep: vec![false, false].into(),
+            reqs: Vec::new().into(),
+            guards: Vec::new(),
+            stores: Vec::new(),
+        };
+        let req = Req::Buf { vs: 0, off: 0, inner: 1, dwords: 1, idx: true, typed: false };
+        for (stride, len, flags, expected) in [(32, 16, 0, Ok(())), (16, 16, 0, Err(why::SOURCE_RANGE)),
+            (32, 7, 0, Err(why::SOURCE_RANGE)), (16, 7, 1 << 31, Err(why::ADDRESSING))] {
+            let mut user = raw_vs(0x1000, stride, len);
+            user[1] |= flags;
+            let mut env = Env {
+                shape: &shape, user: &user, known_user: None, word: &|_| panic!("bounds check must not load"),
+                sys: [None; 3], tid_comps: 1, vals: Default::default(), low: Vec::new(), lowered: Default::default(),
+            };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            let mut native = Trace::<false>::new(None, at);
+            assert_eq!(env.uniform_read_bounds(0, req, &mut native), expected);
+            assert_eq!(env.uniform_read_bounds(0, req, &mut trace), expected);
+            assert!(trace.has_outcome(Check::CopyAddressFlags, Outcome::Exact(flags == 0)));
+            if flags == 0 {
+                assert!(trace.has_outcome(Check::CopyAddressExtent, Outcome::Exact(len >= 8)));
+                assert!(trace.has_outcome(Check::CopyAddressStride, Outcome::Exact(stride >= 17)));
+            }
+            record(scope);
+        }
+
+        let shape = prove(&insts(&KERNEL), 12).unwrap();
+        for (records, control, bound, divisor, dst, expected) in [
+            (1, 16 << 16, 180, 72, 0x20_0000, true),
+            (1, 16 << 16, 180, 72, 0x10_0100, false),
+            (1, 16 << 16, 180, 0, 0x20_0000, false),
+            (1, 16 << 16, 0, 72, 0x20_0000, false),
+            (0, 16 << 16, 180, 72, 0x20_0000, false),
+            (1, (16 << 16) | (1 << 30), 180, 72, 0x20_0000, false),
+        ] {
+            let cb = [0x1000, control, records, 0x4dfac];
+            let user = user(&[&vs(dst, 100), &vs(0x10_0000, 180), &cb]);
+            let word = |address| match address { 0x1000 => Ok(bound), 0x1004 => Ok(divisor), _ => Err("missing") };
+            let mut scope = Scope::default();
+            let mut trace = Trace::<true>::new(Some(&mut scope), at);
+            for (groups, whole) in [([3, 1, 1], true), ([0, 1, 1], true), ([3, 1, 1], false)] {
+                let direct = dispatch_copy(&shape, &user, RSRC2, groups, [64, 1, 1], whole, &word).map(|_| ());
+                if whole && groups[0] != 0 {
+                    assert_eq!(direct.is_ok(), expected);
+                }
+                let observed = dispatch_copy_with(&shape, &user, RSRC2, groups, [64, 1, 1], whole, &word, &mut trace).map(|_| ());
+                assert_eq!(observed, direct);
+                trace.result(Check::CopyLaunch, &direct);
+                let known: Vec<_> = user.iter().copied().map(Some).collect();
+                trace.copy_proof(&shape, &known, RSRC2, groups, [64, 1, 1], whole, &word);
+                assert!(trace.has_outcome(Check::CopyLaunch, Outcome::Assumed {
+                    pass: direct.is_ok(), proof: "recorded_launch_with_command_entry_words",
+                }));
+            }
+            record(scope);
         }
     }
 

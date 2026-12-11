@@ -322,6 +322,18 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         self.with_ctx_and_diagnostics(|cx, draw, dispatch, _| f(cx, draw, dispatch))
     }
 
+    pub(super) fn finish_dispatches(&mut self) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            self.with_ctx_and_diagnostics(|cx, _, dispatch, collected| {
+                if let Some((at, fence)) = dispatch.frame_end_with_fence(cx) {
+                    D::what_if(collected).cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::WatchdogFence, fence);
+                }
+            });
+        } else {
+            self.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
+        }
+    }
+
     fn with_ctx_and_diagnostics<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, allwhy, .. } = self;
         let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
@@ -387,13 +399,15 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                         let timing = facts.backing_ranges.iter()
                             .map(|&(base, bytes)| self.rec.picture_range_timing(base, bytes))
                             .chain([image_timing]).max().unwrap_or(image_timing);
+                        let pictures = P::collecting(&mut self.prt_pictures);
                         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                            // The picture helper may submit internally and owns
-                            // delivery of its outcome. A later frame fence
-                            // cannot prove that batch was accepted.
-                            self.cp_readback_fence(Err("cp_picture_capture_fence_unobserved"));
+                            let shadow = D::what_if(&mut self.allwhy);
+                            pictures.capture(key, facts, timing, &mut self.rec, |fence| {
+                                shadow.cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::PictureFence, fence);
+                            });
+                        } else {
+                            pictures.capture(key, facts, timing, &mut self.rec, |_| {});
                         }
-                        P::collecting(&mut self.prt_pictures).capture(key, facts, timing, &mut self.rec);
                     }
                 }
             }
@@ -875,13 +889,7 @@ fn what_if_cp_record(
             let queues = unsafe { ctx.instance.get_physical_device_queue_family_properties(ctx.pdev) };
             CpDeviceReport::from_properties(&queues, ctx.queue_family, &ctx.mem_props, super::super::file_host::BLOCK_BYTES)
         });
-        if queue_used {
-            shadow.check(at, Check::CpQueue.rule(), 0, ShadowOutcome::Exact(offer.transfer), None);
-        }
-        if allocation {
-            shadow.check(at, Check::CpHeap.rule(), 0, ShadowOutcome::Exact(offer.heap_fits),
-                Some(super::super::file_host::BLOCK_BYTES));
-        }
+        offer.observe(shadow, at, queue_used, allocation.then_some(super::super::file_host::BLOCK_BYTES));
     }
     let outcome = match result {
         Ok(_) if !nonempty => ShadowOutcome::NotApplicable("empty_cp_operation"),
@@ -906,7 +914,7 @@ fn what_if_cp_record(
     }
 }
 
-fn what_if_copy(
+pub(super) fn what_if_copy(
     shadow: &mut super::allwhy::what_if::Scope, at: At, len: u64,
     src: Result<BufRef, &'static str>, dst: Result<(u64, Option<ash::vk::Buffer>), &'static str>,
 ) {
@@ -947,7 +955,14 @@ fn what_if_copy(
             ShadowOutcome::Exact(!cp_copy_overlaps(src, BufRef { buffer, offset, len })),
         (Ok(_), Ok((_, None))) =>
             ShadowOutcome::Assumed { pass: true, proof: "private_frame_space_buffer_allocated" },
-        _ => ShadowOutcome::Unresolved("physical_placements_unproved"),
+        _ => {
+            let held = src_offset.or(dst_offset);
+            if !cp_dword_aligned(len) || held.is_some_and(|offset| !cp_dword_aligned(offset) || offset.checked_add(len).is_none()) {
+                ShadowOutcome::NotApplicable("valid_dword_placement_impossible")
+            } else {
+                ShadowOutcome::WifComp(super::allwhy::what_if::wifcomp::Domain::CopyPlacement { len, held })
+            }
+        }
     };
     shadow.check(at, ShadowRule::CopyOverlap, 0, overlap, None);
 }

@@ -89,13 +89,19 @@ impl DmaRanges {
         if len == 0 {
             return Coverage::Empty;
         }
-        // The first interval that ends after `at`: it overlaps when it starts before `end`.
+        if self.intersects(at, end) { Coverage::Overlap } else { Coverage::Disjoint }
+    }
+
+    fn intersects(&self, at: u64, end: u64) -> bool {
         let i = self.ranges.partition_point(|r| r.1 <= at);
-        if self.ranges.get(i).is_some_and(|r| r.0 < end) {
-            Coverage::Overlap
-        } else {
-            Coverage::Disjoint
-        }
+        self.ranges.get(i).is_some_and(|r| r.0 < end)
+    }
+
+    /// Endpoint and emptiness do not read the range history. A lost history
+    /// only blocks the overlap check, even when the native fallback says yes.
+    pub(super) fn timeout_checks(&self, at: u64, len: u64) -> (Coverage, bool, bool) {
+        let end = at.checked_add(len);
+        (self.coverage(at, len), end.is_some(), len != 0)
     }
 
     #[cfg(test)]

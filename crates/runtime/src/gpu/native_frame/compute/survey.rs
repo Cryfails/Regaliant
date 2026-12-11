@@ -33,6 +33,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         if d.predicated {
             out.push(Reason::own(refusal::PREDICATION_UNPROVEN));
         }
+        if WHAT_IF {
+            trace.sgpr_window(self.gpu.sgpr_offer());
+        }
         let cs = NonZeroU64::new(program);
         let Some(cs) = cs else {
             trace.result(ShadowCheck::StoreId, &Err::<(), _>(refusal::PGM_EMPTY));
@@ -199,6 +202,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
 
         // The launch.
         let start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)] };
+        let mut proof_launch = None;
         match (d.groups, d.indirect) {
             (Some(g), None) => {
                 match direct_launch(g, start, d.initiator, local, self.gpu.max_group_count()) {
@@ -209,6 +213,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         }
                     }
                     Ok(launch) if OBSERVE && (launch.past_end || launch.count.contains(&0)) => return,
+                    Ok(launch) if WHAT_IF => proof_launch = Some(launch),
                     Ok(_) => {}
                 }
             }
@@ -253,6 +258,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 scope.check(*at, ShadowCheck::StorePlan.rule(), 0, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"), None);
             }
         }
+        let proof_operands_known = WHAT_IF && regs.proven_addr(sh_address(REG_RSRC2))
+            && ptr_registers_proved(&rdna::analysis::Ptr::Pc(0), regs);
+        if WHAT_IF {
+            if proof_operands_known {
+                trace.program_shapes(program, code_base, user_sgprs as u16, || Self::decode_program(cx.io.arena, program, code_base));
+            } else {
+                trace.note(ShadowCheck::CopyShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
+                trace.note(ShadowCheck::FillShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
+            }
+        }
         let analysed = match analysis {
             Ok(a) => a,
             Err(w) => {
@@ -261,15 +276,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 return;
             }
         };
-        if WHAT_IF {
-            if regs.proven_addr(sh_address(REG_RSRC2))
-                && ptr_registers_proved(&rdna::analysis::Ptr::Pc(0), regs)
-            {
-                trace.program_shapes(program, user_sgprs as u16, || Self::decode_program(cx.io.arena, program, code_base));
-            } else {
-                trace.note(ShadowCheck::CopyShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
-                trace.note(ShadowCheck::FillShape, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
-            }
+        if WHAT_IF && proof_operands_known {
+            self.observe_copy_and_fill(at, d, regs, cx, &analysed, proof_launch, trace);
         }
         let plan = &analysed.plan;
         for (rule, applies, na, name) in [
@@ -358,6 +366,55 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             out.push(Reason::unknown("store_slots"));
         }
         self.survey_resources::<OBSERVE, WHAT_IF>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, prog.object.addresses, d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), trace);
+    }
+
+    /// Reuse the same pure proof on the command-entry version. Recording or
+    /// publishing hypothetical writes would change the answers for later reads.
+    fn observe_copy_and_fill<const WHAT_IF: bool>(
+        &self, at: &At, packet: &DispatchPacket, regs: &Regs, cx: &Ctx<'_>,
+        analysed: &Analysed, launch: Option<DirectLaunch>, trace: &mut ShadowTrace<'_, WHAT_IF>,
+    ) {
+        let (start, local) = what_if_launch_regs(packet, regs);
+        let [Some(lx), Some(ly), Some(lz)] = local else {
+            trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("launch_local_size_unproved"));
+            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("launch_local_size_unproved"));
+            return;
+        };
+        if packet.indirect.is_some() {
+            trace.note(ShadowCheck::FillLaunch, ShadowOutcome::NotApplicable("fill_requires_direct_launch"));
+            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::NotApplicable("copy_requires_direct_launch"));
+            return;
+        }
+        let Some(launch) = launch.filter(|_| !start.contains(&None)) else {
+            trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("validated_direct_launch_unavailable"));
+            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("validated_direct_launch_unavailable"));
+            return;
+        };
+        let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+        let user_sgprs = user_sgpr_count(rsrc2);
+        let known: Vec<_> = (0..user_sgprs).map(|i| {
+            let index = REG_USER_DATA + i;
+            regs.proven_addr(sh_address(index)).then(|| regs.get(Space::Sh, index))
+        }).collect();
+        let user = known.iter().copied().collect::<Option<Vec<_>>>();
+        let groups = launch.end;
+        let local = [lx, ly, lz];
+        let whole = launch.base == [0; 3] && launch.whole_threads;
+        if let Ok(shape) = &analysed.fill {
+            match &user {
+                Some(user) => trace.fill_proof(shape, user, rsrc2, groups, local, whole),
+                None => trace.partial_fill_proof(shape, &known, rsrc2, groups, local, whole),
+            }
+        } else {
+            trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("fill_shape_unproved"));
+        }
+        if let Ok(shape) = &analysed.copy {
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let word = |address| guest.word(address).map_err(|why| why.verdict);
+            trace.copy_proof(shape, &known, rsrc2, groups, local, whole, &word);
+        } else {
+            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("copy_shape_unproved"));
+        }
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped

@@ -2243,6 +2243,10 @@ pub trait CsGpu {
         let _ = (buffer, offset, range, format, binding);
         Err(super::bindless::UNAVAILABLE)
     }
+    /// Report for replay diagnostics. Test devices can provide their own.
+    fn sgpr_offer(&self) -> Option<&crate::gpu::offer::Offer> {
+        None
+    }
     /// The device limits the texel buffer view checks read (`fmtbuf`), and the buffer features of a format.
     fn fmt_limits(&self) -> super::fmtbuf::Limits {
         super::fmtbuf::Limits::GUARANTEED
@@ -3734,7 +3738,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
+                            let supports = |fm, ft| gpu.buffer_format_supports(fm, ft);
+                            let view = if WHAT_IF {
+                                let tainted = stand_in.is_some() || cx.unrun.tainted_now();
+                                super::fmtbuf::texel_view_with(&limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset, |checks| {
+                                    trace.texel_view(i as u64, checks, tainted);
+                                })
+                            } else {
+                                super::fmtbuf::texel_view(&limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset)
+                            };
+                            let (bind, view_class, info) = view.map_err(|n| {
                                 // (A texel buffer refusal names its V# and accesses once per key, the first time it is refused: the repeats are
                                 // counted and reported at the end of the frame, `frame_end`; the census gives the name only.)
                                 let accesses = mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",");
@@ -4562,31 +4575,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
         // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
-        if WHAT_IF {
-            trace.result(ShadowCheck::FillShape, &analysed.fill);
-            trace.result(ShadowCheck::CopyShape, &analysed.copy);
-        }
         let filled = match &analysed.fill {
-            Ok(shape) if whole_groups && clean => {
-                let proof = if WHAT_IF {
-                    super::fillproof::dispatch_fill_observed(shape, &user, prog.rsrc2, groups, local, whole_groups,
-                        |rule, outcome, name| trace.indexed(rule, 0, 0, outcome, Some(name)))
-                } else {
-                    super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
-                };
-                Some(proof)
-            }
-            Ok(_) => None,
-            Err(_) => None,
+            Ok(shape) if whole_groups && clean =>
+                Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+            _ => None,
         };
-        if WHAT_IF {
-            match &filled {
-                Some(proof) => trace.result(ShadowCheck::FillLaunch, proof),
-                None if analysed.fill.is_err() => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("fill_shape_unproved")),
-                None if !whole_groups => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::NotApplicable("launch_not_whole_groups")),
-                None => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("clean_inputs_unproved")),
-            }
-        }
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
@@ -4615,12 +4608,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     e.verdict
                 })
             };
-            let proof = if WHAT_IF {
-                super::copyproof::dispatch_copy_with(shape, &user, prog.rsrc2, groups, local, whole_groups, &word, trace)
-            } else {
-                super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word)
-            };
-            if WHAT_IF { trace.result(ShadowCheck::CopyLaunch, &proof); }
+            let proof = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word);
             match proof {
                 Ok(c) => {
                     cx.io.arena.set_forward(&c);
@@ -4628,9 +4616,6 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 }
                 Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
             }
-        }
-        if WHAT_IF && analysed.copy.is_err() {
-            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("copy_shape_unproved"));
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
@@ -4875,25 +4860,35 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
     /// Also reports, once, how many more times each texel buffer refusal already logged this frame was refused (`fmtbuf::RefusalLog`).
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
+        self.log_texel_repeats();
+        #[cfg(feature = "loop-watchdog")]
+        let _ = self.read_watchdog(cx);
+    }
+
+    #[cfg(feature = "loop-watchdog")]
+    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+        self.log_texel_repeats();
+        self.read_watchdog(cx)
+    }
+}
+
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
+    fn log_texel_repeats(&self) {
         for (detail, n) in self.texel_log.borrow_mut().repeats() {
             crate::info!("DISPATCH texel buffer refused again {n} times this frame {detail}");
         }
-        #[cfg(feature = "loop-watchdog")]
-        self.read_watchdog(cx);
     }
 }
 
 #[cfg(feature = "loop-watchdog")]
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
-    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
-        if self.watchdog.is_empty() {
-            return;
-        }
+    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+        let first = *self.watchdog.first()?;
         let mut bytes = vec![0u8; self.watchdog.len() * WATCHDOG_SLOT_BYTES as usize];
         let read = self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes));
         if read.is_err() {
             cx.io.holes.hole(Hole::new(LOOP_WATCHDOG_UNREAD, 0));
-            return;
+            return Some((first, read));
         }
         for (at, slot) in self.watchdog.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
@@ -4901,6 +4896,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None, span: None });
             }
         }
+        Some((first, read))
     }
 }
 
@@ -5271,6 +5267,10 @@ impl CsGpu for VkGpu {
 
     fn slot_texel(&mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32) -> Result<super::bindless::Slot, &'static str> {
         super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.texel(buffer, offset, range, format, binding)
+    }
+
+    fn sgpr_offer(&self) -> Option<&crate::gpu::offer::Offer> {
+        crate::gpu::offer::current()
     }
 
     fn fmt_limits(&self) -> super::fmtbuf::Limits {

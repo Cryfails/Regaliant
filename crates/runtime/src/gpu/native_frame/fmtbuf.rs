@@ -613,6 +613,21 @@ pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+    texel_view_with(l, supports, v, mine, class, storage, stride, len, offset, |_| {})
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TexelViewChecks {
+    pub(super) has_format_feature: bool,
+    pub(super) aligned: bool,
+    pub(super) fits: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn texel_view_with(
+    l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
+    class: NumClass, storage: bool, stride: u32, len: u64, offset: u64, observe: impl FnOnce(TexelViewChecks),
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
     // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
     v_sharp_fields(v)?;
@@ -657,10 +672,22 @@ pub fn texel_view(
     let class_mismatch = class != NumClass::Any && m.class != class;
     let unsupported = !supports(m.format, want);
     let view_len_elements = len / u64::from(m.bytes).max(1);
-    let over_limit = view_lead(l, storage, m.bytes, offset).is_some_and(|lead| {
-        view_len_elements.checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements))
+    // VUID-VkBufferViewCreateInfo-buffer-02750 and 02751: "offset must be a
+    // multiple of the effective alignment requirement" for storage or uniform
+    // texel use. view_lead applies the corresponding reported alignment.
+    let lead = view_lead(l, storage, m.bytes, offset);
+    // VUID-VkBufferViewCreateInfo-range-00930: the number of texel buffer
+    // elements "must be less than or equal to ... maxTexelBufferElements".
+    let fits = lead.map(|lead| {
+        view_len_elements.checked_add(lead).is_some_and(|n| n <= u64::from(l.max_texel_elements))
     });
-    let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
+    observe(TexelViewChecks {
+        has_format_feature: !unsupported,
+        aligned: lead.is_some(),
+        fits,
+    });
+    let over_limit = fits == Some(false);
+    let unaligned = lead.is_none();
     // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
     // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
     // layout "else linear (stride * index + offset)") between two of the view's.

@@ -4619,7 +4619,7 @@ pub fn translate_table_probe(
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
 // The resolver appends its actual texture guard result, slot and layout
 // fact after the lookup shader's original selected-slot word.
-pub const TABLE_PROBE_ENTRY_BYTES: u64 = 84;
+pub const TABLE_PROBE_ENTRY_BYTES: u64 = 88;
 pub const TABLE_PROBE_HEADER_BYTES: u64 = 8;
 pub const TABLE_PROBE_LOOKUP_BYTES: u64 = 8;
 pub const TABLE_PROBE_SUCCESS: u32 = 1;

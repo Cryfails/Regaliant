@@ -497,6 +497,7 @@ use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{
 use allwhy::what_if::table_readback as shader_probe;
 
 mod dispatch_seal;
+pub(super) mod indirect_seal;
 
 pub(super) const COMPUTE_SHAPE_ROWS: [rdna::seal::RowKey<'static>; 2] =
     [dispatch_seal::COPY_SHAPE, dispatch_seal::FILL_SHAPE];
@@ -818,7 +819,8 @@ pub(super) fn what_if_arguments(
             }
             Ok(src)
         });
-        shadow.snapshot(at, range, facts, source, &*io.rec);
+        let writers = io.rec.writer_log().and_then(|log| log.read_view(unrun));
+        shadow.snapshot(at, range, facts, source, &*io.rec, writers);
     }
     Some(facts)
 }
@@ -2527,7 +2529,7 @@ pub trait CsGpu {
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
-    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)], _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
         Err("table_probe_resolver_unavailable")
     }
 
@@ -5360,9 +5362,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else {
             analyse_without_comp(self)
         };
-        if WHAT_IF && let Some((_, batch)) = copy_recording && let Some(scope) = trace.scope() {
-            scope.sealed.append(batch);
-        }
         let analysed = analysed?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
@@ -6481,6 +6480,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             cx.io.rec.buffer_use(slot, Use::Write);
         }
         let mut launch_args: Option<(vk::Buffer, u64)> = None;
+        let mut indirect_probe = None;
         if let Some(a) = args {
             cx.io.rec.buffer_use(a, Use::Indirect);
             // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
@@ -6501,6 +6501,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 limits: self.gpu.max_group_count(),
                 local,
             };
+            if WHAT_IF && let (Some(range), Some(writers)) = (d.indirect,
+                cx.io.rec.writer_log().and_then(|log| log.read_view(cx.unrun.what_if_replay_book())))
+            {
+                indirect_probe = Some(shader_probe::ArgsRequest {
+                    job: jobs.len(), range, limits: job.limits, local: thread_dims.then_some(local), writers,
+                });
+            }
             jobs.push(Job::args(job, (rb, ro)));
             launch_args = Some((rb, ro));
         }
@@ -6546,22 +6553,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
-        let (mut probe_ticket, probe_shader) = if WHAT_IF && run_all && bindless
-            && (has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
+        let (mut probe_ticket, probe_shader) = if WHAT_IF && run_all
+            && (indirect_probe.is_some() || bindless && (has_table || !device_probe_requests.is_empty()))
+            && let Some(scope) = trace.scope()
         {
             // Table ordinals in this directory are the translator's order.
             // Every native table entry has an addressed branch record,
             // independent of the bounded resolver-word capture requests.
             let lookups: Vec<_> = plan.resources.iter().enumerate()
-                .filter(|(_, resource)| resource.kind == ResKind::ImageTable)
+                .filter(|(_, resource)| bindless && resource.kind == ResKind::ImageTable)
                 .map(|(table, _)| {
                     let layout = TableLayout::of(plan, &pairs, table);
                     let entries = TableExtent::read(&block, layout.bind).len;
                     shader_probe::Lookup { table, entries }
                 }).collect();
-            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups, device_probe_requests) {
+            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups, device_probe_requests, indirect_probe) {
                 Ok(mut ticket) => {
-                    let shader = has_table.then(|| {
+                    let shader = (bindless && has_table).then(|| {
                         let shader = scope.shader_probe.shader(prog.object.shader, || {
                             let insts = Self::decode_program(cx.io.arena, program, code_base)?;
                             cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
@@ -6598,9 +6606,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
                             .map(|&(i, addr)| (i - first, addr)).collect();
                         first = end;
-                        if !outputs.is_empty() && let Ok((recorded, publication)) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
-                            at.queue, ring, runs, uses, Some(picture_ring), &outputs)
-                        {
+                        if !outputs.is_empty() {
+                            let (recorded, publication) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
+                                at.queue, ring, runs, uses, Some(picture_ring), &outputs, evidence)?;
                             if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
                                 ticket.publish_texture_views(&outputs, publication);
                             }
@@ -6612,20 +6620,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-                let probed = if WHAT_IF && !probe_outputs.is_empty() {
-                    match self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs) {
-                        Ok((_, publication)) => {
-                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
-                                ticket.publish_texture_views(&probe_outputs, publication);
-                            }
-                            true
-                        }
-                        Err(_) => false,
+                if WHAT_IF && !probe_outputs.is_empty() {
+                    let (_, publication) = self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32,
+                        at.queue, cx.ring, runs, uses, None, &probe_outputs, None).map_err(Why::new)?;
+                    if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
+                        ticket.publish_texture_views(&probe_outputs, publication);
                     }
                 } else {
-                    false
-                };
-                if !probed {
                     self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
                 }
             }
@@ -6881,6 +6882,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Ok(c) => {
                     if WHAT_IF { writer_copy = Some((c.dst, c.src)); }
                     cx.io.arena.set_forward(&c);
+                    if WHAT_IF && let Some((_, batch)) = copy_recording && let Some(scope) = trace.scope() {
+                        scope.sealed.append(batch);
+                    }
                     cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
                 Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
@@ -7744,8 +7748,8 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
-    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)]) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
-        let (recorded, publication) = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs)?;
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)], evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
+        let (recorded, publication) = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs, evidence)?;
         if recorded {
             self.table_in = None;
         }

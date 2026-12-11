@@ -981,18 +981,29 @@ impl Resolver {
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
         ring: u64, runs: &DeviceRuns, picture_ring: u64, evidence: Option<PictureJobEvidence<'_>>,
     ) -> Result<bool, &'static str> {
-        let Some(mut evidence) = evidence else {
-            return self.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring);
-        };
-        let Some(mut input) = evidence.visits.image_input(PICTURE_RECORD_ROW, PICTURE_RECORD_ROW.prerequisite) else {
-            return self.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring);
+        self.record_picture_variant::<false>(cb, jobs, stamp, seq, queue, ring, runs,
+            picture_ring, &[], None, evidence)
+    }
+
+    fn record_picture_variant<const PROBE: bool>(
+        &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
+        ring: u64, runs: &DeviceRuns, picture_ring: u64, probe: &[(usize, u64)],
+        publication: Option<&mut Option<TexturePublication>>, evidence: Option<PictureJobEvidence<'_>>,
+    ) -> Result<bool, &'static str> {
+        let Some((mut evidence, mut input)) = evidence.and_then(|evidence| {
+            let input = evidence.visits.image_input(PICTURE_RECORD_ROW, PICTURE_RECORD_ROW.prerequisite)?;
+            Some((evidence, input))
+        }) else {
+            return self.record_variant::<true, PROBE, false>(cb, jobs, stamp, seq, queue, ring,
+                runs, true, picture_ring, probe, None, publication);
         };
         input.class = "native_record";
         let run = input.run;
         let mut batch = rdna::seal::WitnessBatch::default();
         let recorded = self.take_picture_record(
             &mut Evaluation::<rdna::seal::On>::begin(&mut batch, || input),
-            cb, jobs, stamp, seq, queue, ring, runs, picture_ring, &mut evidence,
+            |resolver| resolver.record_variant::<true, PROBE, true>(cb, jobs, stamp, seq, queue, ring,
+                runs, true, picture_ring, probe, Some(&mut evidence), publication),
         );
         evidence.visits.push_image_batch(batch);
         if recorded == Ok(true) {
@@ -1004,11 +1015,10 @@ impl Resolver {
     }
 
     fn decide_picture_record<P: EvaluationPolicy>(
-        &mut self, evaluation: &mut Evaluation<'_, P>, cb: vk::CommandBuffer,
-        jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64,
-        evidence: &mut PictureJobEvidence<'_>,
+        &mut self, evaluation: &mut Evaluation<'_, P>,
+        record: impl FnOnce(&mut Self) -> Result<bool, &'static str>,
     ) -> Result<bool, &'static str> {
-        match self.record_variant::<true, false, true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], Some(evidence), None) {
+        match record(self) {
             // The picture loop never passes an empty chunk and picture
             // dispatches never take Resolver::joins.
             Ok(true) => rdna::decide!(P, evaluation, "image.picture.record.dispatched", Ok(true)),
@@ -1018,25 +1028,32 @@ impl Resolver {
     }
 
     fn take_picture_record<P: EvaluationPolicy>(
-        &mut self, evaluation: &mut Evaluation<'_, P>, cb: vk::CommandBuffer,
-        jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64,
-        evidence: &mut PictureJobEvidence<'_>,
+        &mut self, evaluation: &mut Evaluation<'_, P>,
+        record: impl FnOnce(&mut Self) -> Result<bool, &'static str>,
     ) -> Result<bool, &'static str> {
-        let result = self.decide_picture_record(evaluation, cb, jobs, stamp, seq, queue, ring, runs, picture_ring, evidence);
+        let result = self.decide_picture_record(evaluation, record);
         rdna::consume_decision!(P, evaluation, "image.picture.record.consume", result)
     }
 
     pub(super) fn record_table_probe(
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
         ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],
+        evidence: Option<PictureJobEvidence<'_>>,
     ) -> Result<(bool, Option<TexturePublication>), &'static str> {
         let mut publication = None;
         let recorded = if let Some(pictures) = picture_ring {
-            self.record_variant::<true, true, false>(cb, jobs, stamp, seq, queue, ring, runs, true,
-                pictures, probe, None, Some(&mut publication))
-        } else {
+            if pipe::<true, true>().is_ok() {
+                self.record_picture_variant::<true>(cb, jobs, stamp, seq, queue, ring, runs,
+                    pictures, probe, Some(&mut publication), evidence)
+            } else {
+                // An unavailable diagnostic shader leaves the native picture route.
+                self.record_pictures_with(cb, jobs, stamp, seq, queue, ring, runs, pictures, evidence)
+            }
+        } else if pipe::<false, true>().is_ok() {
             self.record_variant::<false, true, false>(cb, jobs, stamp, seq, queue, ring, runs, uses,
                 0, probe, None, Some(&mut publication))
+        } else {
+            self.record(cb, jobs, stamp, seq, queue, ring, runs, uses)
         }?;
         Ok((recorded, publication))
     }
@@ -1068,7 +1085,9 @@ impl Resolver {
         if TABLE_PROBE {
             for &(index, address) in probe {
                 let job = jobs.get(index).ok_or(refusal::REFUSED)?;
-                if job.kind != Kind::Image {
+                if job.kind != Kind::Image && !job.args.as_ref().is_some_and(|args| {
+                    args.form == rdna::kernels::ARGS_FORM_DISPATCH && args.count == 1
+                }) {
                     return Err(refusal::REFUSED);
                 }
                 let offset = index * rdna::kernels::RESOLVE_JOB_DWORDS as usize;
@@ -1130,7 +1149,12 @@ impl Resolver {
                 // this resolver dispatch reads. Rebinds later in the
                 // command stream cannot replace these view identities.
                 *publication = Some(TexturePublication {
-                    seal, version: t.key_version(), views: t.published_views(),
+                    seal, version: t.key_version(),
+                    views: if probe.iter().any(|&(index, _)| jobs[index].kind == Kind::Image) {
+                        t.published_views()
+                    } else {
+                        Default::default()
+                    },
                 });
             }
             (k, cap, t.key_version())

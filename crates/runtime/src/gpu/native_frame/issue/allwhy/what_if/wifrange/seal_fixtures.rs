@@ -698,7 +698,10 @@ pub(crate) fn collect() -> (WitnessBatch, Vec<Input>) {
 
 #[test]
 fn wifrange_seal_audit_native_decisions() {
-    let entries = rdna::seal::registry::parse("wifrange", CROSSWALK).unwrap();
+    let mut entries = rdna::seal::registry::parse("wifrange", CROSSWALK).unwrap();
+    // The shared GPU table capture also visits the compute family's table rows.
+    let comp = seal_audit::catalogues::Catalogue::in_tree(seal_audit::catalogues::runtime_path(), "wifcomp").unwrap();
+    entries.extend(comp.entries().unwrap());
     let (batch, mut expected) = collect();
     let (range_b, range_b_expected) = fixrangeb::collect();
     expected.extend(range_b_expected);
@@ -709,9 +712,10 @@ fn wifrange_seal_audit_native_decisions() {
     expected.extend_from_slice(gpu_inputs);
     let batches = [&batch, &range_a, &range_b, gpu];
     let mode = AuditMode::Unit { expected: &expected };
-    let audit = seal_audit::verify(catalogue().iter().copied(), &entries, batches, mode,
+    let rows: Vec<_> = catalogue().iter().copied().chain(comp.catalogue_rows().unwrap()).collect();
+    let audit = seal_audit::verify(rows.iter().copied(), &entries, batches, mode,
         &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     use std::io::Write;
     std::io::stdout().lock().write_all(audit.report().as_bytes()).unwrap();
-    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    assert_eq!(audit.family_gap_rows("wifrange"), 0, "{}", audit.report());
 }

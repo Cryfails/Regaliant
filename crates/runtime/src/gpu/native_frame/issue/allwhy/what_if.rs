@@ -549,6 +549,7 @@ pub(crate) struct Scope {
     table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
     table_probes: wifrange::table_probe::Queue,
     table_slots_observed: BTreeSet<(At, usize)>,
+    pub(crate) pending_stage_writers: Vec<crate::gpu::native_frame::stagedecode::writer_seal::Pending>,
     pub(in crate::gpu::native_frame) stage_writers: Option<super::StageWriterView>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
     rdna_programs: wiftrans_rdna::Programs,
@@ -561,6 +562,7 @@ struct Snapshot {
     range: GuestRange,
     facts: Indirect,
     slot: usize,
+    writers: Option<super::WriterView>,
 }
 
 struct ReplayFinding {
@@ -984,6 +986,7 @@ impl Scope {
     pub(crate) fn fence(&mut self) {
         use crate::gpu::native_frame::ring::TableRefusal;
         self.fenced = true;
+        crate::gpu::native_frame::stagedecode::writer_seal::finish(self, self.shader_checks.seal_run());
         let mut shader_probe = std::mem::take(&mut self.shader_probe);
         shader_probe.after_fence(self);
         self.shader_probe = shader_probe;
@@ -1025,6 +1028,27 @@ impl Scope {
                 self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("snapshot_completion_missing"), None);
                 continue;
             };
+            let words = if let Some(view) = &snap.writers {
+                match crate::gpu::native_frame::compute::indirect_seal::snapshot(
+                    self, snap.at, snap.range, snap.facts.epoch, view, words,
+                ) {
+                    Ok((words, writers)) => {
+                        self.events.insert(format!("argument_snapshot at={:?} writers={writers:?}", snap.at));
+                        words
+                    }
+                    Err(reason) => {
+                        self.native(snap.at, Rule::ArgumentSnapshot, 0,
+                            Outcome::Tainted { pass: false, source: "ordered_argument_snapshot" },
+                            Some(snap.facts.epoch), Some(reason));
+                        continue;
+                    }
+                }
+            } else if self.native_seal_capture.is_some() {
+                self.check(snap.at, Rule::ArgumentSnapshot, 0, Outcome::Unresolved("writer_unrecorded"), None);
+                continue;
+            } else {
+                words
+            };
             self.native(snap.at, Rule::ArgumentSnapshot, 0,
                 Outcome::Tainted { pass: true, source: "ordered_argument_snapshot" }, Some(snap.facts.epoch), None);
             if snap.facts.start.iter().flatten().any(|&start| !crate::gpu::native_frame::compute::indirect_axis_at_origin(start)) {
@@ -1054,8 +1078,9 @@ impl Scope {
 
     pub(crate) fn snapshot(
         &mut self, at: At, range: GuestRange, facts: Indirect, source: Result<BufRef, &'static str>, recorder: &dyn Recorder,
+        writers: Option<super::WriterView>,
     ) {
-        let recorded = self.record_snapshot(at, range, facts, source, recorder);
+        let recorded = self.record_snapshot(at, range, facts, source, recorder, writers);
         if let Err(reason) = recorded {
             self.native(at, Rule::ArgumentSnapshot, 0,
                 Outcome::Tainted { pass: false, source: "ordered_argument_snapshot" }, Some(facts.epoch), Some(reason));
@@ -1064,6 +1089,7 @@ impl Scope {
 
     fn record_snapshot(
         &mut self, at: At, range: GuestRange, facts: Indirect, source: Result<BufRef, &'static str>, recorder: &dyn Recorder,
+        writers: Option<super::WriterView>,
     ) -> Result<(), &'static str> {
         let src = source?;
         let cmd = recorder.what_if_transfer_cmd().ok_or("snapshot_recorder_unavailable")?;
@@ -1083,7 +1109,7 @@ impl Scope {
         }
         self.transfer.as_ref().expect("allocated snapshot buffer").record(cmd, src, slot);
         self.transfer_budget.recorded();
-        self.snapshots.push(Snapshot { at, range, facts, slot });
+        self.snapshots.push(Snapshot { at, range, facts, slot, writers });
         Ok(())
     }
 

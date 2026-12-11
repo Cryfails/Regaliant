@@ -3413,11 +3413,7 @@ impl Visit<'_, '_> {
     /// from the replay's real resolver and proved user data. This sample
     /// neither classifies other specs nor changes the ordinary translation.
     fn stage_writer_refusal(&mut self, stage: Stage, check: Check, ranges: &[GuestRange]) {
-        if ranges.is_empty() { return; }
-        let Some(detail) = writer_seal::report(self.scope, self.at, check, ranges) else { return; };
-        self.scope.shader_checks.detail(self.at, stage.part, &[format!(
-            "{} {detail} requested={ranges:?}", check.metadata().0,
-        ).into()]);
+        writer_seal::capture(self.scope, self.at, stage.part, check, ranges);
     }
 
     fn missing_stage_bytes(&mut self, stage: Stage, check: Check, range: GuestRange, why: &'static str) {

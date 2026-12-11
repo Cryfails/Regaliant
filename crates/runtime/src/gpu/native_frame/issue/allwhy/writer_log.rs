@@ -23,6 +23,12 @@ pub(crate) struct WriterPrefix {
     cutoff: u64,
 }
 
+impl From<WriterPrefix> for rdna::seal::WriterRead {
+    fn from(prefix: WriterPrefix) -> Self {
+        Self { frame: prefix.frame, position: prefix.cutoff }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WriteVersion {
     pub frame: u64,
@@ -785,6 +791,61 @@ impl WriterFence for WriterFences {
     }
 }
 
+/// Summarize the versions of a consumer's actual byte reads. Keep exact pieces
+/// separate so mixed ownership never turns into a fabricated single writer.
+#[derive(Debug, Default)]
+pub(crate) struct ReadWriters {
+    pub known: Vec<rdna::seal::WriterInput>,
+    pub refusal: Option<&'static str>,
+    pub tainted: Option<rdna::seal::WriterInput>,
+}
+
+impl ReadWriters {
+    pub(crate) fn query(view: &super::WriterView, ranges: &[GuestRange], run: rdna::seal::Run) -> Self {
+        let mut result = Self::default();
+        for range in ranges {
+            let Some(end) = range.base.checked_add(range.len).filter(|end| *end > range.base) else {
+                result.refusal.get_or_insert("writer_unrecorded");
+                continue;
+            };
+            let queried = view.visit_attribution(range.base..end, ReadVersion::Ordered(Resource::Buffer), |piece| {
+                let input = |owner: WriterOwner, version: WriteVersion| rdna::seal::WriterInput {
+                    writer: rdna::seal::Occurrence {
+                        command: owner.at.cmd(), version: version.position, generation: version.frame,
+                    },
+                    bytes: piece.bytes.clone(),
+                    fence_epoch: version.frame,
+                    run,
+                };
+                if result.tainted.is_none() {
+                    result.tainted = piece.refused.iter().rev()
+                        .find_map(|note| note.owner.map(|owner| input(owner, note.version)));
+                }
+                match piece.result {
+                    Attribution::Known(owner, version) => result.known.push(input(owner, version)),
+                    Attribution::Candidates { base, later } => {
+                        result.refusal = Some("writer_ambiguous");
+                        if result.tainted.is_none() {
+                            result.tainted = later.iter().rev().chain(base.iter())
+                                .find_map(|producer| producer.owner.map(|owner| input(owner, producer.version)));
+                        }
+                    }
+                    Attribution::Unrecorded(_) => {
+                        result.refusal.get_or_insert("writer_unrecorded");
+                    }
+                }
+            });
+            if queried.is_err() {
+                result.refusal.get_or_insert("writer_unrecorded");
+            }
+        }
+        if result.known.is_empty() && result.refusal.is_none() {
+            result.refusal = Some("writer_unrecorded");
+        }
+        result
+    }
+}
+
 /// One post-record publication batch under the replay scheduler's world borrow.
 /// It uses the same reservations, clock, budget and recorder generation as CP writes.
 pub(crate) struct RecordedWrites<'a> {
@@ -795,6 +856,10 @@ pub(crate) struct RecordedWrites<'a> {
 }
 
 impl WriterFences {
+    pub(crate) fn read_view(&self, unrun: &Unrun) -> Option<super::WriterView> {
+        super::WriterView::capture(self.index.as_ref()?, &unrun.log, self.command.map(|(owner, _)| owner))
+    }
+
     pub(crate) fn recorded(&self, unrun: Option<&Unrun>) -> Option<RecordedWrites<'_>> {
         let mut index = self.index.as_ref()?.write();
         let (owner, predication) = self.command.map_or((None, Predication::Unknown), |(at, p)| (Some(at), p));

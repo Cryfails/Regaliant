@@ -153,6 +153,11 @@ struct Evidence<'a> {
     input: &'a Input,
 }
 
+fn ordered_writer_valid(writer: &rdna::seal::WriterInput, read: rdna::seal::WriterRead, run: Run) -> bool {
+    writer.run == run && writer.bytes.start < writer.bytes.end
+        && writer.writer.generation == read.frame && writer.writer.version < read.position
+}
+
 fn provenance_valid(input: &Input) -> bool {
     match &input.provenance {
         Provenance::Exact { facts } | Provenance::CommandOperand { facts, .. } => !facts.is_empty(),
@@ -169,6 +174,24 @@ fn provenance_valid(input: &Input) -> bool {
                     Some(TablePartition::IndexExtent) | None => input.class == if index < entries { "inside" } else { "outside" },
                 }
         }
+        Provenance::DeviceTableLookup { index, entries, slot, .. } => {
+            *index <= u32::MAX >> 5 && *entries <= rdna::translate::IMAGE_TABLE_MAX
+                && match input.class {
+                    "inside" => *index < *entries && slot.is_some(),
+                    "outside" => *index >= *entries && slot.is_none(),
+                    "bound" => *index < *entries && slot.is_some_and(|slot| slot != 0),
+                    "null" => *index < *entries && *slot == Some(0),
+                    _ => false,
+                }
+        }
+        Provenance::DispatchIndirect { axis, raw, groups, limit, local_threads, writer } => {
+            let names = [["x-within", "x-over"], ["y-within", "y-over"], ["z-within", "z-over"]];
+            names.get(usize::from(*axis)).is_some_and(|classes| classes[usize::from(*groups > *limit)] == input.class)
+                && local_threads.map_or(*raw == *groups, |local| local != 0 && raw.div_ceil(local) == *groups)
+                && writer.as_ref().is_none_or(|(writer, read)| ordered_writer_valid(writer, *read, input.run)
+                    && writer.bytes.end.checked_sub(writer.bytes.start) == Some(4))
+        }
+        Provenance::OrderedWriter { writer, read } => ordered_writer_valid(writer, *read, input.run),
         Provenance::TextureBinding { address, slot, view, image, publication, writer, .. } => {
             *slot != 0 && *view != 0 && *image != 0 && *publication != 0 && writer.as_ref().is_none_or(|writer| {
                 *address == Some(writer.bytes.start) && writer.bytes.end.checked_sub(writer.bytes.start) == Some(32)

@@ -597,6 +597,39 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     batches
 }
 
+/// fixm3b2: one present resolve, then each refused resolve view through the
+/// native draw. Each stop carries the missing-input obligation of the
+/// image uses, command buffer and begin pass it leaves unrun.
+pub(crate) fn absent_resolve_stops() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::WitnessBatch>, rdna::seal::Input) {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    crate::gpu::native_pass::direct::device::enable_tool();
+    crate::gpu::vk::init().expect("native draw seal fixtures require Vulkan");
+    crate::hle::kernel::time::init_fixture_once(1_000_000_000);
+    let regs = resolve_regs();
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let area = (0, 0, pair.source.width, pair.source.height);
+    let mut rig = NativeRig::new();
+    let (read, _) = resolve_fixture_bindings(&mut rig, &regs).unwrap();
+    rig.clear(read.surface, area, pair.samples);
+    let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
+    assert_eq!(verdict, Verdict::Done);
+    let present = scope.take_sealed();
+    let mut stops = Vec::new();
+    for slot in 0..2 {
+        let mut no_backing = regs.clone();
+        set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);
+        let (verdict, mut scope) = native_draw(&mut rig, &no_backing, AUTO, false);
+        assert!(matches!(verdict, Verdict::Skip(_) | Verdict::SkipDetail(..)));
+        stops.push(scope.take_sealed());
+    }
+    rig.finish();
+    let expected = crate::gpu::native_frame::draw::RESOLVE_UNREACHED_AFTER_VIEWS
+        .input(AT, rdna::seal::Run::Fixture, "fixed_color_resolve");
+    (present, stops, expected)
+}
+
+pub(crate) const ABSENT_RESOLVE_AT: At = AT;
+
 #[test]
 fn fixdrawsc5_resolve_fixture_requires_legal_binds() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();

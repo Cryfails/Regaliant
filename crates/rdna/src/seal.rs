@@ -132,6 +132,13 @@ pub enum Provenance {
         offer: u64,
         observation: &'static str,
     },
+    /// A consumer input that exists nowhere at this command version. The
+    /// provider names the operand and the native stop predicate whose
+    /// failing arm leaves it unproduced, before that predicate runs.
+    Absent {
+        operand: &'static str,
+        stop: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,7 +155,7 @@ impl Provenance {
             Self::Premise { .. } => InputKind::Premise,
             Self::Tainted(_) | Self::OrderedWriter { .. } | Self::OrderedWriters { .. } | Self::OrderedImageWriter { .. }
             | Self::TextureBinding { writer: Some(_), .. }
-            | Self::DispatchIndirect { writer: Some(_), .. } => InputKind::Tainted,
+            | Self::DispatchIndirect { writer: Some(_), .. } | Self::Absent { .. } => InputKind::Tainted,
             Self::TextureBinding { writer: None, .. } => InputKind::Exact,
             Self::Varied { .. } | Self::TableLookup { partition: Some(_), .. }
             | Self::DispatchIndirect { writer: None, .. } => InputKind::Varied,

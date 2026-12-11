@@ -10213,13 +10213,27 @@ fn adopt_resolve_views<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.resolve.target_view.consume", pair)
 }
 
+/// A refused resolve view stops `resolve_cb` before its image uses, command
+/// buffer and begin pass run, so their results exist nowhere for this command.
+pub(crate) const RESOLVE_UNREACHED_AFTER_VIEWS: allwhy::what_if::wifdraw::AbsentOperand =
+    allwhy::what_if::wifdraw::AbsentOperand {
+        row: rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
+            check: "draw.resolve.unreached_environment", part: "missing input",
+            prerequisite: "actual image-use, command-buffer or begin-pass result absent; known geometry and device extent are evaluated independently" },
+        class: "after_view_stop",
+        operand: "resolve image-use, command-buffer and begin-pass results",
+        stop: "draw.resolve.target_view",
+    };
+
 fn resolve_view_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
     let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
         check: "draw.resolve.target_view", part: "predicate part",
         prerequisite: "CB resolve and actual view-bind attempt" };
-    visit.evaluation(row, "observed", "resolve_view_pair", rdna::seal::Provenance::Exact {
+    let unreached = visit.absent_input(RESOLVE_UNREACHED_AFTER_VIEWS, "fixed_color_resolve");
+    let evaluation = visit.evaluation(row, "observed", "resolve_view_pair", rdna::seal::Provenance::Exact {
         facts: "ordered native resolve source and destination attachment binding results",
-    }, 0, "fixed_color_resolve")
+    }, 0, "fixed_color_resolve")?;
+    Some(evaluation.with_related_inputs(unreached.into_iter().collect()))
 }
 
 const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {

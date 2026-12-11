@@ -258,7 +258,7 @@ fn matches<'a>(capture: u64, scopes: &[Operands], batches: impl IntoIterator<Ite
                 OperandIdentity::StoreRecord(_) => 0,
             };
             let expected = scope.input(input.row, operand);
-            admit(&evidence, &exact, AuditMode::Replay { capture, expected: &[] }, Some(&expected)).is_ok()
+            admit(&evidence, &exact, AuditMode::Replay { capture, expected: &[] }, Some(&expected), &[]).is_ok()
         });
         if matched {
             result.accepted += 1;

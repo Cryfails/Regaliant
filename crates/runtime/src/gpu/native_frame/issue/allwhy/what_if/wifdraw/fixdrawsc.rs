@@ -693,6 +693,12 @@ pub(crate) fn absent_program_stops() -> (rdna::seal::WitnessBatch, Vec<rdna::sea
 
 #[test]
 fn fixdrawsc5_resolve_fixture_requires_legal_binds() {
+    // The process's one Vulkan device is made by the first test that calls `vk::init`: a plain device when that test did not ask for the
+    // shader-object device first (`direct::device::enable_tool`), and `VkDraw::new` then refuses. A test that needs the shader-object
+    // device runs in a child process of its own (`test_state::isolated`), where it asks first.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::fixdrawsc5_resolve_fixture_requires_legal_binds")) {
+        return;
+    }
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     crate::gpu::native_pass::direct::device::enable_tool();
     crate::gpu::vk::init().unwrap();
@@ -926,6 +932,12 @@ fn fixdrawsc3_resolve_source_domain() -> bool {
 
 #[test]
 fn fixdrawsc4_resolve_load_inputs() {
+    // The process's one Vulkan device is made by the first test that calls `vk::init`: a plain device when that test did not ask for the
+    // shader-object device first (`direct::device::enable_tool`), and `VkDraw::new` then refuses. A test that needs the shader-object
+    // device runs in a child process of its own (`test_state::isolated`), where it asks first.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::fixdrawsc4_resolve_load_inputs")) {
+        return;
+    }
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     crate::gpu::native_pass::direct::device::enable_tool();
     crate::gpu::vk::init().expect("native draw seal fixtures require Vulkan");

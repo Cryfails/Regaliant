@@ -917,6 +917,12 @@ fn audit_absent<'a>(
 
 #[test]
 fn fixm3b2_resolve_absent_after_view_stop() {
+    // The process's one Vulkan device is made by the first test that calls `vk::init`: a plain device when that test did not ask for the
+    // shader-object device first (`direct::device::enable_tool`), and `VkDraw::new` then refuses. A test that needs the shader-object
+    // device runs in a child process of its own (`test_state::isolated`), where it asks first.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::fixm3b2_resolve_absent_after_view_stop")) {
+        return;
+    }
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw;
     const VIEW_ROW: RowKey<'static> = RowKey {
         family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.target_view",
@@ -1017,6 +1023,12 @@ fn program_absent_proof(input: &Input) -> AbsentInputProof<'static> {
 
 #[test]
 fn fixm3b2b_missing_program_absent() {
+    // The process's one Vulkan device is made by the first test that calls `vk::init`: a plain device when that test did not ask for the
+    // shader-object device first (`direct::device::enable_tool`), and `VkDraw::new` then refuses. A test that needs the shader-object
+    // device runs in a child process of its own (`test_state::isolated`), where it asks first.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::fixm3b2b_missing_program_absent")) {
+        return;
+    }
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw;
     let (present, stops, expected) = wifdraw::fixm3b2b_absent_program_stops();
     let runtime = catalogues::runtime_path();

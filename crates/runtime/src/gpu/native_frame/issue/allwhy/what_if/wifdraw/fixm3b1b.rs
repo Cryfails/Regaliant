@@ -194,6 +194,12 @@ pub(crate) fn refused_writer_set() -> (WitnessBatch, Vec<Input>) {
 
 #[test]
 fn fixm3b1b_clean_inputs_writers() {
+    // The process's one Vulkan device is made by the first test that calls `vk::init`: a plain device when that test did not ask for the
+    // shader-object device first (`direct::device::enable_tool`), and `VkDraw::new` then refuses. A test that needs the shader-object
+    // device runs in a child process of its own (`test_state::isolated`), where it asks first.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::fixm3b1b_clean_inputs_writers")) {
+        return;
+    }
     let (batch, expected) = clean_inputs_writers();
     let branches: BTreeSet<_> = batch.events().filter(|(_, _, input)| input.row == attach_t::CLEAN_INPUTS)
         .map(|(witness, _, input)| {

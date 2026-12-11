@@ -1373,6 +1373,18 @@ impl Visit<'_> {
         }
     }
 
+    pub(in crate::gpu::native_frame) fn survey_estimate(
+        &mut self, row: RowKey<'static>, rule: DrawRule, part: u8, value: Option<u64>,
+        reason: Option<&'static str>, passed: bool,
+    ) {
+        self.scope.draw_shadows.estimate(rdna::seal::Estimate {
+            row,
+            outcome: if passed { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+            premises: "survey evaluation outside the native draw's adopted decision",
+        });
+        self.named(rule, part, Outcome::Unresolved("survey_estimate"), value, reason.unwrap_or(rule.reason));
+    }
+
     pub(in crate::gpu::native_frame) fn output_primitive(
         &mut self, rule: DrawRule, output: u32, check: ProductionCheck<bool>,
     ) {

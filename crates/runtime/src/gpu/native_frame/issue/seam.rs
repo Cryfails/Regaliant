@@ -1787,6 +1787,12 @@ pub trait ImageStore {
         }
         self.sampler_used(ssharp, uses)
     }
+    fn sampler_compare_what_if(
+        &mut self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses,
+        _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Result<vk::Sampler, &'static str> {
+        self.sampler_compare(words, compare, uses)
+    }
     /// Whether this optimal-tiling view format supports depth comparison on the device.
     fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
         false

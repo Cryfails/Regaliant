@@ -711,15 +711,33 @@ pub(in crate::gpu) fn ps_no_consumer(shader: u32, alpha_to_mask: u32, facts: &Ds
 pub(super) fn pixel_invocation_check<const OBSERVE: bool>(
     shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool,
 ) -> super::draw::ProductionCheck<bool> {
-    let invoked = if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
-        true
-    } else {
-        let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
-        (facts.z_write || facts.s_write) && changes_write
-    };
+    let invoked = admit_pixel_invocation(&mut rdna::seal::Evaluation::off(), shader, alpha_to_mask, facts, color_written);
     super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::pixel_invocation_check", invoked, |invoked| {
         if *invoked { Ok(()) } else { Err("pixel_stage_not_invoked") }
     })
+}
+
+#[inline]
+fn pixel_invocation_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool,
+) -> bool {
+    if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
+        return rdna::decide!(P, evaluation, "draw.stage.pixel_invocation.consumer", true);
+    }
+    let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
+    if (facts.z_write || facts.s_write) && changes_write {
+        rdna::decide!(P, evaluation, "draw.stage.pixel_invocation.changes_write", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.stage.pixel_invocation.off", false)
+    }
+}
+
+#[inline]
+pub(super) fn admit_pixel_invocation<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool,
+) -> bool {
+    let result = pixel_invocation_predicate(evaluation, shader, alpha_to_mask, facts, color_written);
+    rdna::consume_decision!(P, evaluation, "draw.stage.pixel_invocation.consume", result)
 }
 
 /// The pixel stage of a draw (`PsDraw`): `writes_memory` is `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name,
@@ -731,17 +749,38 @@ pub(in crate::gpu) fn ps_draw_of(regs: &Regs, facts: &DsFacts, t: &Targets, writ
 
 #[inline]
 pub(super) fn ps_draw_of_check<const OBSERVE: bool>(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> super::draw::ProductionCheck<Result<PsDraw, &'static str>> {
-    let result = (|| -> Result<PsDraw, &'static str> {
-        let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
-        if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
-            return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
-        }
-        let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
-        let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
-        Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
-    })();
+    let result = admit_ps_draw(&mut rdna::seal::Evaluation::off(), regs, facts, t, writes_memory, early_and_late);
     super::draw::ProductionCheck::new::<OBSERVE>("targets.rs::ps_draw_of_check", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+}
+
+#[inline]
+fn ps_draw_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, facts: &DsFacts, t: &Targets,
+    writes_memory: Option<bool>, early_and_late: bool,
+) -> Result<PsDraw, &'static str> {
+    let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
+    if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
+        // The draw recorder strips this stage before it reaches the execution check.
+        return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
+    }
+    let Some(writes_memory) = writes_memory else {
+        return rdna::decide!(P, evaluation, "draw.state.pixel_execution.writes_unknown",
+            Err(refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+    };
+    let order = ps_order(shader, writes_memory, early_and_late);
+    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
+    rdna::decide!(P, evaluation, "draw.state.pixel_execution.invoked",
+        Ok(PsDraw { no_stage: false, order, early_alpha_to_mask }))
+}
+
+#[inline]
+pub(super) fn admit_ps_draw<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs, facts: &DsFacts, t: &Targets,
+    writes_memory: Option<bool>, early_and_late: bool,
+) -> Result<PsDraw, &'static str> {
+    let result = ps_draw_predicate(evaluation, regs, facts, t, writes_memory, early_and_late);
+    rdna::consume_decision!(P, evaluation, "draw.state.pixel_execution.consume", result)
 }
 
 /// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers

@@ -897,31 +897,69 @@ enum InstanceLocation {
 fn instance_location<const OBSERVE: bool>(
     pair: &StagePair, location: InstanceLocation,
 ) -> ProductionCheck<Result<Option<u8>, &'static str>> {
+    let result = admit_instance_location(&mut rdna::seal::Evaluation::off(), pair, location);
+    ProductionCheck::new::<OBSERVE>("draw.rs::instance_location", result,
+        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+}
+
+#[inline]
+fn instance_location_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, pair: &StagePair, location: InstanceLocation,
+) -> Result<Option<u8>, &'static str> {
     let decoded = match pair.instance {
         Instance::Unread => Err(refusal::INSTANCE_SLOT_UNREAD),
         Instance::NoSlot => Ok(None),
         Instance::Slot(slot) => Ok(Some(slot)),
     };
-    let result = match location {
-        // The direct draw passes the declared user word as its first instance.
-        InstanceLocation::Program { indirect: false } => Ok(decoded.ok().flatten()),
-        InstanceLocation::Program { indirect: true } => decoded.and_then(|slot| {
-            if pair.slot_check.is_some_and(|proof| proof != Ok(slot)) {
-                Err(refusal::INSTANCE_SLOT_UNREAD)
-            } else {
-                Ok(slot)
-            }
-        }),
-        InstanceLocation::IndirectPacket(word) => decoded.and_then(|slot| {
-            if word == 0 || slot.is_some_and(|slot| word == GS_USER_DATA + u32::from(slot)) {
-                Ok(slot)
-            } else {
-                Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH)
-            }
-        }),
+    // The direct draw passes the declared user word as its first instance.
+    if matches!(location, InstanceLocation::Program { indirect: false }) {
+        return rdna::decide!(P, evaluation, "draw.stage.instance_location.direct", Ok(decoded.ok().flatten()));
+    }
+    let slot = match decoded {
+        Ok(slot) => slot,
+        Err(reason) => return rdna::decide!(P, evaluation, "draw.stage.instance_location.unread", Err(reason)),
     };
-    ProductionCheck::new::<OBSERVE>("draw.rs::instance_location", result,
-        |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    match location {
+        InstanceLocation::Program { .. } if pair.slot_check.is_some_and(|proof| proof != Ok(slot)) => {
+            rdna::decide!(P, evaluation, "draw.stage.instance_location.header_conflict", Err(refusal::INSTANCE_SLOT_UNREAD))
+        }
+        InstanceLocation::Program { .. } => {
+            rdna::decide!(P, evaluation, "draw.stage.instance_location.header_agrees", Ok(slot))
+        }
+        InstanceLocation::IndirectPacket(word) if word == 0 || slot.is_some_and(|slot| word == GS_USER_DATA + u32::from(slot)) => {
+            rdna::decide!(P, evaluation, "draw.stage.instance_location.packet_agrees", Ok(slot))
+        }
+        InstanceLocation::IndirectPacket(_) => {
+            rdna::decide!(P, evaluation, "draw.stage.instance_location.packet_conflict", Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH))
+        }
+    }
+}
+
+#[inline]
+fn admit_instance_location<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, pair: &StagePair, location: InstanceLocation,
+) -> Result<Option<u8>, &'static str> {
+    let result = instance_location_predicate(evaluation, pair, location);
+    rdna::consume_decision!(P, evaluation, "draw.stage.instance_location.consume", result)
+}
+
+#[inline]
+fn instance_location_at<const OBSERVE: bool>(
+    pair: &StagePair, location: InstanceLocation, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<Option<u8>, &'static str> {
+    if OBSERVE && let Some(visit) = visit {
+        let class = match location {
+            InstanceLocation::Program { indirect: false } => "direct_program",
+            InstanceLocation::Program { indirect: true } => "indirect_program",
+            InstanceLocation::IndirectPacket(_) => "indirect_packet",
+        };
+        if let Some(mut evaluation) = survey_seal::exact(visit, survey_seal::INSTANCE_LOCATION, class,
+            "prepared vertex header and packet form", 0)
+        {
+            return admit_instance_location(&mut evaluation, pair, location);
+        }
+    }
+    instance_location::<false>(pair, location).value
 }
 
 /// What a stage's preparation reads: guest words through the walk's arena, and the image store (whether a sampled image
@@ -1769,9 +1807,46 @@ mod state_predicate {
 
     #[inline]
     pub(super) fn blend_equation<const OBSERVE: bool>(control: u32) -> ProductionCheck<Result<tables::BlendEquation, &'static str>> {
-        let equation = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED);
+        let equation = admit_blend_equation(&mut rdna::seal::Evaluation::off(), control);
         ProductionCheck::new::<OBSERVE>("draw.rs::state_predicate::blend_equation", equation,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn blend_equation_predicate<P: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, control: u32,
+    ) -> Result<tables::BlendEquation, &'static str> {
+        match tables::blend_equation(control) {
+            Ok(equation) => rdna::decide!(P, evaluation, "draw.state.blend_equation.supported", Ok(equation)),
+            Err(_) => rdna::decide!(P, evaluation, "draw.state.blend_equation.unsupported", Err(refusal::BLEND_UNSUPPORTED)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn admit_blend_equation<P: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, control: u32,
+    ) -> Result<tables::BlendEquation, &'static str> {
+        let result = blend_equation_predicate(evaluation, control);
+        rdna::consume_decision!(P, evaluation, "draw.state.blend_equation.consume", result)
+    }
+
+    #[inline]
+    fn blend_offer_predicate<P: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, reported: bool,
+    ) -> bool {
+        if reported {
+            rdna::decide!(P, evaluation, "draw.state.blend_offer.reported", true)
+        } else {
+            rdna::decide!(P, evaluation, "draw.state.blend_offer.unavailable", false)
+        }
+    }
+
+    #[inline]
+    pub(super) fn admit_blend_offer<P: rdna::seal::EvaluationPolicy>(
+        evaluation: &mut rdna::seal::Evaluation<'_, P>, reported: bool,
+    ) -> bool {
+        let result = blend_offer_predicate(evaluation, reported);
+        rdna::consume_decision!(P, evaluation, "draw.state.blend_offer.consume", result)
     }
 
     #[inline]
@@ -2086,14 +2161,30 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
             // The equation (its factors, SRC1_* among them) is read only for a slot that blends: a bypassed slot never picks the dual-source
             // form (`form_need` reads `blend.enable`) and is never refused for an equation it does not use.
             if !super::targetstate::slot_bypasses_blend(ctx(regs, 0x28C70 + 0x3C * i as u32)) {
-                let e = state_predicate::blend_equation::<false>(control).value?;
+                // Separate-face decodes can be discarded by the later order check.
+                let e = if SEAL && faces.is_none() && regs.proven_addr(0x28780 + 4 * i as u32)
+                    && let Some(mut evaluation) = shadow.as_deref_mut()
+                        .and_then(|visit| survey_seal::blend_equation(visit, i))
+                {
+                    state_predicate::admit_blend_equation(&mut evaluation, control)
+                } else {
+                    state_predicate::blend_equation::<false>(control).value
+                }?;
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
                 let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
                     if OBSERVE { ds::observed_blend_offer(format) } else { Some(ds::blendable(format)) }
                 }).value
                     .ok_or("unknown:blend_format:device_offer")?;
-                if !blendable {
+                let offered = if SEAL && faces.is_none() && crate::gpu::vk::try_ctx().is_some()
+                    && let Some(mut evaluation) = shadow.as_deref_mut()
+                        .and_then(|visit| survey_seal::blend_offer(visit, i, slot.format, blendable))
+                {
+                    state_predicate::admit_blend_offer(&mut evaluation, blendable)
+                } else {
+                    state_predicate::admit_blend_offer(&mut rdna::seal::Evaluation::off(), blendable)
+                };
+                if !offered {
                     return Err(ds::refusal::BLEND_FORMAT);
                 }
                 blend.enable = true;
@@ -2190,6 +2281,7 @@ pub enum Item {
     Formatted { res: usize },
 }
 
+#[derive(Clone, Copy)]
 enum SamplerUse<'a> {
     Single { smp: usize, bindless: bool },
     Pair(&'a PairRow),
@@ -2220,12 +2312,20 @@ impl StageIo {
 
     #[inline]
     fn items_check<const OBSERVE: bool>(&self) -> ProductionCheck<Result<Vec<Item>, &'static str>> {
-        let result = (|| -> Result<Vec<Item>, &'static str> {
+        let result = self.admit_stage_items(&mut rdna::seal::Evaluation::off());
+        ProductionCheck::new::<OBSERVE>("draw.rs::items_check", result,
+            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn stage_items_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Vec<Item>, &'static str> {
         if self.address_mode {
-            return Err(refusal::ADDRESS_MODE);
+            return rdna::decide!(P, evaluation, "draw.stage.items.address_mode", Err(refusal::ADDRESS_MODE));
         }
         if self.batched {
-            return Err(refusal::BATCHED);
+            return rdna::decide!(P, evaluation, "draw.stage.items.batched", Err(refusal::BATCHED));
         }
         let mut out = Vec::with_capacity(self.bindings.len());
         for b in &self.bindings {
@@ -2245,15 +2345,22 @@ impl StageIo {
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(res) if self.compare_pairs.iter().any(|&(_, smp)| smp == res) =>
                     Item::CompareSampler { binding: b.binding, res },
-                BindingKind::CompareSampler(_) => return Err(refusal::COMPARE_SAMPLER),
+                BindingKind::CompareSampler(_) => {
+                    return rdna::decide!(P, evaluation, "draw.stage.items.compare_pair_missing", Err(refusal::COMPARE_SAMPLER));
+                }
                 #[cfg(feature = "loop-watchdog")]
                 BindingKind::Watchdog => Item::Watchdog { binding: b.binding },
-                // A default build binds no watchdog: a stage whose translation has one is refused by name.
-                #[cfg(not(feature = "loop-watchdog"))]
-                BindingKind::Watchdog => return Err(cs_refusal::LOOP_WATCHDOG_NOT_BUILT),
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
                 BindingKind::TexelBuffer(res) => Item::Formatted { res },
-                other => return Err(refusal::binding_kind(other)),
+                other => {
+                    let reason = match other {
+                        // A default build binds no watchdog.
+                        #[cfg(not(feature = "loop-watchdog"))]
+                        BindingKind::Watchdog => cs_refusal::LOOP_WATCHDOG_NOT_BUILT,
+                        _ => refusal::binding_kind(other),
+                    };
+                    return rdna::decide!(P, evaluation, "draw.stage.items.binding_unsupported", Err(reason));
+                }
             });
         }
         // The vertex attributes have no binding: the vertex input unit reads them.
@@ -2262,10 +2369,27 @@ impl StageIo {
                 out.push(Item::Formatted { res });
             }
         }
-        Ok(out)
-        })();
-        ProductionCheck::new::<OBSERVE>("draw.rs::items_check", result,
-            |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+        rdna::decide!(P, evaluation, "draw.stage.items.decoded", Ok(out))
+    }
+
+    #[inline]
+    fn admit_stage_items<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Vec<Item>, &'static str> {
+        let result = self.stage_items_predicate(evaluation);
+        rdna::consume_decision!(P, evaluation, "draw.stage.items.consume", result)
+    }
+
+    #[inline]
+    fn stage_items_at<const OBSERVE: bool>(
+        &self, stage: &'static str, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Vec<Item>, &'static str> {
+        if OBSERVE && let Some(mut evaluation) = visit.and_then(|visit| {
+            survey_seal::exact(visit, survey_seal::STAGE_ITEMS, stage, "prepared stage and translated binding list", 0)
+        }) {
+            return self.admit_stage_items(&mut evaluation);
+        }
+        self.items()
     }
 
     /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
@@ -2378,7 +2502,26 @@ impl StageIo {
 
     #[inline]
     fn buffer_decision<const OBSERVE: bool>(&self, res: usize) -> DrawDecision<(GuestRange, u32, u32)> {
-        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, self.buffer_with(res, ()))
+        let result = self.admit_buffer_descriptor(&mut rdna::seal::Evaluation::off(), res, ());
+        DrawDecision::new::<OBSERVE>(DrawGate::BufferDescriptor, result)
+    }
+
+    #[inline]
+    fn buffer_descriptor_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize, watch: impl RangeWatch,
+    ) -> Result<(GuestRange, u32, u32), &'static str> {
+        match self.buffer_with(res, watch) {
+            Ok(buffer) => rdna::decide!(P, evaluation, "draw.stage.buffer_descriptor.decoded", Ok(buffer)),
+            Err(reason) => rdna::decide!(P, evaluation, "draw.stage.buffer_descriptor.refused", Err(reason)),
+        }
+    }
+
+    #[inline]
+    fn admit_buffer_descriptor<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize, watch: impl RangeWatch,
+    ) -> Result<(GuestRange, u32, u32), &'static str> {
+        let result = self.buffer_descriptor_predicate(evaluation, res, watch);
+        rdna::consume_decision!(P, evaluation, "draw.stage.buffer_descriptor.consume", result)
     }
 
     fn buffer_with(&self, res: usize, watch: impl RangeWatch) -> Result<(GuestRange, u32, u32), &'static str> {
@@ -2438,17 +2581,31 @@ impl StageIo {
 
     #[inline]
     fn image_descriptor<const OBSERVE: bool>(&self, res: usize, write: bool) -> ProductionCheck<Result<[u32; 8], &'static str>> {
-        let result = if write && !self.is_written(res) {
-            Err(refusal::BINDING_MISMATCH)
-        } else {
-            match self.resources.get(res) {
-                Some(Resolved::Image(t)) => Ok(t.raw),
-                Some(Resolved::ImageTable(_)) => Err(refusal::IMAGE_TABLE),
-                _ => Err(refusal::BINDING_MISMATCH),
-            }
-        };
+        let result = self.admit_image_descriptor(&mut rdna::seal::Evaluation::off(), res, write);
         ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::image_descriptor", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn image_descriptor_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize, write: bool,
+    ) -> Result<[u32; 8], &'static str> {
+        if write && !self.is_written(res) {
+            return rdna::decide!(P, evaluation, "draw.stage.image_descriptor.not_written", Err(refusal::BINDING_MISMATCH));
+        }
+        match self.resources.get(res) {
+            Some(Resolved::Image(t)) => rdna::decide!(P, evaluation, "draw.stage.image_descriptor.decoded", Ok(t.raw)),
+            Some(Resolved::ImageTable(_)) => rdna::decide!(P, evaluation, "draw.stage.image_descriptor.table", Err(refusal::IMAGE_TABLE)),
+            _ => rdna::decide!(P, evaluation, "draw.stage.image_descriptor.mismatch", Err(refusal::BINDING_MISMATCH)),
+        }
+    }
+
+    #[inline]
+    fn admit_image_descriptor<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize, write: bool,
+    ) -> Result<[u32; 8], &'static str> {
+        let result = self.image_descriptor_predicate(evaluation, res, write);
+        rdna::consume_decision!(P, evaluation, "draw.stage.image_descriptor.consume", result)
     }
 
     /// The entries of an image table resource (None: no usable T#).
@@ -2458,14 +2615,39 @@ impl StageIo {
 
     #[inline]
     fn table_check<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<&[Option<Tsharp>], &'static str>> {
-        let result = (|| -> Result<&[Option<Tsharp>], &'static str> {
-        match self.resources.get(res) {
-            Some(Resolved::ImageTable(e)) => Ok(e),
-            _ => Err(refusal::BINDING_MISMATCH),
-        }
-        })();
-        ProductionCheck::new::<OBSERVE>("draw.rs::table_check", result,
+        let result = self.admit_table_descriptor(&mut rdna::seal::Evaluation::off(), res);
+        ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::table_check", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn table_descriptor_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize,
+    ) -> Result<&[Option<Tsharp>], &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::ImageTable(entries)) => rdna::decide!(P, evaluation, "draw.stage.table_descriptor.decoded", Ok(entries.as_slice())),
+            _ => rdna::decide!(P, evaluation, "draw.stage.table_descriptor.mismatch", Err(refusal::BINDING_MISMATCH)),
+        }
+    }
+
+    #[inline]
+    fn admit_table_descriptor<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize,
+    ) -> Result<&[Option<Tsharp>], &'static str> {
+        let result = self.table_descriptor_predicate(evaluation, res);
+        rdna::consume_decision!(P, evaluation, "draw.stage.table_descriptor.consume", result)
+    }
+
+    #[inline]
+    fn image_descriptor_at<const OBSERVE: bool>(
+        &self, res: usize, write: bool, stage: &str, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<[u32; 8], &'static str> {
+        if OBSERVE && let Some(mut evaluation) =
+            survey_seal::resource(visit, survey_seal::IMAGE_DESCRIPTOR, stage)
+        {
+            return self.admit_image_descriptor(&mut evaluation, res, write);
+        }
+        self.image_descriptor::<false>(res, write).value
     }
 
     fn empty_image_table(&self, res: usize) -> bool {
@@ -2483,14 +2665,27 @@ impl StageIo {
 
     #[inline]
     fn sampler_check<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<[u32; 4], &'static str>> {
-        let result = (|| -> Result<[u32; 4], &'static str> {
-        match self.resources.get(res) {
-            Some(Resolved::Sampler(s)) => Ok(*s),
-            _ => Err(refusal::BINDING_MISMATCH),
-        }
-        })();
-        ProductionCheck::new::<OBSERVE>("draw.rs::sampler_check", result,
+        let result = self.admit_sampler_descriptor(&mut rdna::seal::Evaluation::off(), res);
+        ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::sampler_check", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn sampler_descriptor_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize,
+    ) -> Result<[u32; 4], &'static str> {
+        match self.resources.get(res) {
+            Some(Resolved::Sampler(words)) => rdna::decide!(P, evaluation, "draw.stage.sampler_descriptor.decoded", Ok(*words)),
+            _ => rdna::decide!(P, evaluation, "draw.stage.sampler_descriptor.mismatch", Err(refusal::BINDING_MISMATCH)),
+        }
+    }
+
+    #[inline]
+    fn admit_sampler_descriptor<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, res: usize,
+    ) -> Result<[u32; 4], &'static str> {
+        let result = self.sampler_descriptor_predicate(evaluation, res);
+        rdna::consume_decision!(P, evaluation, "draw.stage.sampler_descriptor.consume", result)
     }
 
     /// The border colour mapping sampler resource `smp` needs for the image whose T# is `t` (`images::border_map`: an opaque black S#
@@ -2555,12 +2750,51 @@ impl StageIo {
 
     #[inline]
     fn sampler_use<const OBSERVE: bool>(&self, kind: SamplerUse<'_>) -> ProductionCheck<Result<SamplerUses, &'static str>> {
-        let result = match kind {
-            SamplerUse::Single { smp, bindless } => self.single_sampler_uses(smp, bindless).map(SamplerUses::Single),
-            SamplerUse::Pair(p) => self.pair_sampler_uses(p).map(SamplerUses::Pair),
-        };
+        let result = self.admit_sampler_use(&mut rdna::seal::Evaluation::off(), kind);
         ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::sampler_use", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
+    }
+
+    #[inline]
+    fn sampler_use_predicate<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, kind: SamplerUse<'_>,
+    ) -> Result<SamplerUses, &'static str> {
+        match kind {
+            SamplerUse::Single { smp, bindless } => match self.single_sampler_uses(smp, bindless) {
+                Ok(uses) => rdna::decide!(P, evaluation, "draw.program.sampler_view_use.single", Ok(SamplerUses::Single(uses))),
+                Err(reason) => rdna::decide!(P, evaluation, "draw.program.sampler_view_use.single_refused", Err(reason)),
+            },
+            SamplerUse::Pair(pair) => match self.pair_sampler_uses(pair) {
+                Ok(uses) => rdna::decide!(P, evaluation, "draw.program.sampler_view_use.pair", Ok(SamplerUses::Pair(uses))),
+                Err(reason) => rdna::decide!(P, evaluation, "draw.program.sampler_view_use.pair_refused", Err(reason)),
+            },
+        }
+    }
+
+    #[inline]
+    fn admit_sampler_use<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>, kind: SamplerUse<'_>,
+    ) -> Result<SamplerUses, &'static str> {
+        let result = self.sampler_use_predicate(evaluation, kind);
+        rdna::consume_decision!(P, evaluation, "draw.program.sampler_view_use.consume", result)
+    }
+
+    #[inline]
+    fn sampler_use_at<const OBSERVE: bool>(
+        &self, kind: SamplerUse<'_>, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<SamplerUses, &'static str> {
+        if OBSERVE && let Some(visit) = visit {
+            let class = match kind {
+                SamplerUse::Single { .. } => "fixed_sampler",
+                SamplerUse::Pair(_) => "paired_sampler",
+            };
+            if let Some(mut evaluation) = survey_seal::exact(visit, survey_seal::SAMPLER_USE, class,
+                "resolved sampler, translated sampling uses and image views", 0)
+            {
+                return self.admit_sampler_use(&mut evaluation, kind);
+            }
+        }
+        self.sampler_use::<false>(kind).value
     }
 
     fn single_sampler_uses(&self, smp: usize, bindless: bool) -> Result<SampleUses, &'static str> {
@@ -2943,6 +3177,7 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
     program_binding_check::<false>(program, ProgramBinding::Resources(stage, items)).value
 }
 
+#[derive(Clone, Copy)]
 enum ProgramBinding<'a> {
     Pixel(&'a StagePair),
     Resources(GfxStage, &'a [Item]),
@@ -2952,17 +3187,54 @@ enum ProgramBinding<'a> {
 fn program_binding_check<const OBSERVE: bool>(
     program: &GraphicsProgram, binding: ProgramBinding<'_>,
 ) -> ProductionCheck<Result<(), &'static str>> {
-    let result = match binding {
+    let result = admit_program_bindings(&mut rdna::seal::Evaluation::off(), program, binding);
+    ProductionCheck::new::<OBSERVE>("draw.rs::program_binding_check", result, |result| *result)
+}
+
+#[inline]
+fn program_binding_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, binding: ProgramBinding<'_>,
+) -> Result<(), &'static str> {
+    match binding {
         ProgramBinding::Pixel(pair) => {
             if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()) {
-                Ok(())
+                rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_matches", Ok(()))
             } else {
-                Err(refusal::STORE_BINDINGS_DIFFER)
+                rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_differs", Err(refusal::STORE_BINDINGS_DIFFER))
             }
         }
-        ProgramBinding::Resources(stage, items) => check_program_resources(program, stage, items),
-    };
-    ProductionCheck::new::<OBSERVE>("draw.rs::program_binding_check", result, |result| *result)
+        ProgramBinding::Resources(stage, items) => match check_program_resources(program, stage, items) {
+            Ok(()) => rdna::decide!(P, evaluation, "draw.program.stage_bindings.items_match", Ok(())),
+            Err(reason) => rdna::decide!(P, evaluation, "draw.program.stage_bindings.items_differ", Err(reason)),
+        },
+    }
+}
+
+#[inline]
+fn admit_program_bindings<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, binding: ProgramBinding<'_>,
+) -> Result<(), &'static str> {
+    let result = program_binding_predicate(evaluation, program, binding);
+    rdna::consume_decision!(P, evaluation, "draw.program.stage_bindings.consume", result)
+}
+
+#[inline]
+fn program_bindings<const OBSERVE: bool>(
+    program: &GraphicsProgram, binding: ProgramBinding<'_>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(), &'static str> {
+    if OBSERVE && let Some(visit) = visit {
+        let class = match binding {
+            ProgramBinding::Pixel(_) => "pixel_presence",
+            ProgramBinding::Resources(GfxStage::Vertex, _) => "vertex_items",
+            ProgramBinding::Resources(GfxStage::Pixel, _) => "pixel_items",
+        };
+        if let Some(mut evaluation) = survey_seal::exact(visit, survey_seal::PROGRAM_BINDINGS, class,
+            "selected native store program and translated stage items", 0)
+        {
+            return admit_program_bindings(&mut evaluation, program, binding);
+        }
+    }
+    program_binding_check::<false>(program, binding).value
 }
 
 fn check_program_resources(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> Result<(), &'static str> {
@@ -3824,12 +4096,50 @@ fn indirect_base_proof<const OBSERVE: bool>(c: &CommandCtx<'_>) -> DrawDecision<
 
 #[inline]
 fn draw_range_shape<const OBSERVE: bool>(range: GuestRange) -> DrawDecision<GuestRange> {
-    DrawDecision::new::<OBSERVE>(DrawGate::RangeShape, super::ranges::guest_range(range.base, range.len))
+    let result = admit_draw_range_shape(&mut rdna::seal::Evaluation::off(), range);
+    DrawDecision::new::<OBSERVE>(DrawGate::RangeShape, result)
+}
+
+#[inline]
+fn draw_range_shape_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, range: GuestRange,
+) -> Result<GuestRange, &'static str> {
+    match super::ranges::guest_range(range.base, range.len) {
+        Ok(range) => rdna::decide!(P, evaluation, "draw.range.shape.valid", Ok(range)),
+        Err(reason) => rdna::decide!(P, evaluation, "draw.range.shape.outside", Err(reason)),
+    }
+}
+
+#[inline]
+fn admit_draw_range_shape<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, range: GuestRange,
+) -> Result<GuestRange, &'static str> {
+    let result = draw_range_shape_predicate(evaluation, range);
+    rdna::consume_decision!(P, evaluation, "draw.range.shape.consume", result)
 }
 
 #[inline]
 fn draw_range_placement<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, range: GuestRange) -> DrawDecision<BufRef> {
-    DrawDecision::new::<OBSERVE>(DrawGate::RangePlacement, arena.locate(range))
+    let result = admit_draw_range_placement(&mut rdna::seal::Evaluation::off(), arena, range);
+    DrawDecision::new::<OBSERVE>(DrawGate::RangePlacement, result)
+}
+
+#[inline]
+fn range_placement_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn super::issue::seam::Arena, range: GuestRange,
+) -> Result<BufRef, &'static str> {
+    match arena.locate(range) {
+        Ok(buf) => rdna::decide!(P, evaluation, "draw.range.placement.mapped", Ok(buf)),
+        Err(reason) => rdna::decide!(P, evaluation, "draw.range.placement.unmapped", Err(reason)),
+    }
+}
+
+#[inline]
+fn admit_draw_range_placement<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn super::issue::seam::Arena, range: GuestRange,
+) -> Result<BufRef, &'static str> {
+    let result = range_placement_predicate(evaluation, arena, range);
+    rdna::consume_decision!(P, evaluation, "draw.range.placement.consume", result)
 }
 
 fn range_offset_aligned(offset: u64, align: u64) -> bool {
@@ -3869,23 +4179,85 @@ fn place_save_hole(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, rang
 
 #[inline]
 fn place_save_hole_check<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> ProductionCheck<Option<&str>> {
-    let hole = arena.save_hole(range).filter(|_| super::guest::rewrote_pages(arena, &[], sub, range).is_none());
+    let hole = admit_saved_range(&mut rdna::seal::Evaluation::off(), arena, sub, range);
     ProductionCheck::new::<OBSERVE>("draw.rs::place_save_hole_check", hole, |hole| hole.map_or(Ok(()), |kind| Err(save_kind_name(kind))))
 }
 
 #[inline]
+fn saved_range_predicate<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &'a dyn super::issue::seam::Arena,
+    sub: Option<u32>, range: GuestRange,
+) -> Option<&'a str> {
+    match arena.save_hole(range).filter(|_| super::guest::rewrote_pages(arena, &[], sub, range).is_none()) {
+        None => rdna::decide!(P, evaluation, "draw.range.saved_version.available", None),
+        Some(kind) => rdna::decide!(P, evaluation, "draw.range.saved_version.hole", Some(kind)),
+    }
+}
+
+#[inline]
+fn admit_saved_range<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &'a dyn super::issue::seam::Arena,
+    sub: Option<u32>, range: GuestRange,
+) -> Option<&'a str> {
+    let result = saved_range_predicate(evaluation, arena, sub, range);
+    rdna::consume_decision!(P, evaluation, "draw.range.saved_version.consume", result)
+}
+
+#[inline]
 fn stage_save_hole_check<const OBSERVE: bool>(arena: &dyn super::issue::seam::Arena, sub: Option<u32>, range: GuestRange) -> ProductionCheck<Option<&str>> {
-    let hole = super::guest::unversioned_save_hole(arena, sub, range);
+    let hole = admit_stage_version(&mut rdna::seal::Evaluation::off(), arena, sub, range);
     ProductionCheck::new::<OBSERVE>("draw.rs::stage_save_hole_check", hole, |hole| hole.map_or(Ok(()), |kind| Err(save_kind_name(kind))))
 }
 
+#[inline]
+fn stage_version_predicate<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &'a dyn super::issue::seam::Arena,
+    sub: Option<u32>, range: GuestRange,
+) -> Option<&'a str> {
+    match super::guest::unversioned_save_hole(arena, sub, range) {
+        None => rdna::decide!(P, evaluation, "draw.stage.input_version.available", None),
+        Some(kind) => rdna::decide!(P, evaluation, "draw.stage.input_version.hole", Some(kind)),
+    }
+}
+
+#[inline]
+fn admit_stage_version<'a, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &'a dyn super::issue::seam::Arena,
+    sub: Option<u32>, range: GuestRange,
+) -> Option<&'a str> {
+    let result = stage_version_predicate(evaluation, arena, sub, range);
+    rdna::consume_decision!(P, evaluation, "draw.stage.input_version.consume", result)
+}
+
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
-fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
-    draw_range_shape::<false>(range).result?;
+fn place<const OBSERVE: bool>(
+    cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>,
+    mut visit: Option<&mut DrawVisit<'_>>,
+) -> Result<Place, &'static str> {
+    let range = if OBSERVE && let Some(mut evaluation) = visit.as_deref_mut().and_then(|visit| {
+        survey_seal::exact(visit, survey_seal::RANGE_SHAPE, "range", "command range and unsigned extent", 0)
+    }) {
+        admit_draw_range_shape(&mut evaluation, range)
+    } else {
+        draw_range_shape::<false>(range).result
+    }?;
     let arena = cx.io.arena;
-    let buf = draw_range_placement::<false>(arena, range).result?;
+    let buf = if OBSERVE && let Some(mut evaluation) = visit.as_deref_mut().and_then(|visit| {
+        survey_seal::exact(visit, survey_seal::RANGE_PLACEMENT, "arena", "command range and replay arena", 0)
+    }) {
+        admit_draw_range_placement(&mut evaluation, arena, range)
+    } else {
+        draw_range_placement::<false>(arena, range).result
+    }?;
     // Rewritten pages with a saved version are put on the device before the draw.
-    if let Some(kind) = place_save_hole(arena, sub, range) {
+    let hole = if OBSERVE && let Some(mut evaluation) = visit.and_then(|visit| {
+        survey_seal::exact(visit, survey_seal::RANGE_VERSION, "saved_pages", "command range and submission's save map", 0)
+    }) {
+        admit_saved_range(&mut evaluation, arena, sub, range)
+    } else {
+        place_save_hole(arena, sub, range)
+    };
+    if let Some(kind) = hole {
         // Run-all reads what the arena holds and taints the draw.
         if !cx.unrun.run_all() {
             return Err(save_kind_name(kind));
@@ -3896,6 +4268,33 @@ fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static s
         return Err(misaligned);
     }
     Ok(Place { range, buf })
+}
+
+#[inline]
+fn index_binding_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn super::issue::seam::Arena,
+    index: Option<Place>, sized: bool,
+) -> Option<Result<(), Skip>> {
+    if sized {
+        return rdna::decide!(P, evaluation, "draw.index.exact_device_binding.sized", Some(Ok(())));
+    }
+    // A missing placement stops upstream of the exact binding decision.
+    let index = index?;
+    if arena.buffer_ends_at(index.range, index.buf) {
+        rdna::decide!(P, evaluation, "draw.index.exact_device_binding.exact_tail", Some(Ok(())))
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.exact_device_binding.extra_tail",
+            Some(Err(Skip::of("index_buffer_exact_binding_unavailable"))))
+    }
+}
+
+#[inline]
+fn admit_index_binding<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, arena: &dyn super::issue::seam::Arena,
+    index: Option<Place>, sized: bool,
+) -> Option<Result<(), Skip>> {
+    let result = index_binding_predicate(evaluation, arena, index, sized);
+    rdna::consume_decision!(P, evaluation, "draw.index.exact_device_binding.consume", result)
 }
 
 /// VGT_INDEX_TYPE (uconfig 0x243, bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; AMD's `VGT_INDEX_TYPE_MODE`): the Vulkan type
@@ -4310,8 +4709,26 @@ fn scissors_empty_check<const OBSERVE: bool>(state: &EmitState) -> ProductionChe
 
 #[inline]
 fn program_mrt_classes<const OBSERVE: bool>(program: &GraphicsProgram, bound: &[Option<vk::Format>; 8]) -> ProductionCheck<Result<(), &'static str>> {
-    let result = crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, bound).map_err(|reason| reason.name());
+    let result = admit_mrt_classes(&mut rdna::seal::Evaluation::off(), program, bound);
     ProductionCheck::new::<OBSERVE>("draw.rs::program_mrt_classes", result, |result| *result)
+}
+
+#[inline]
+fn mrt_classes_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, bound: &[Option<vk::Format>; 8],
+) -> Result<(), &'static str> {
+    match crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, bound) {
+        Ok(()) => rdna::decide!(P, evaluation, "draw.program.mrt_classes.compatible", Ok(())),
+        Err(reason) => rdna::decide!(P, evaluation, "draw.program.mrt_classes.incompatible", Err(reason.name())),
+    }
+}
+
+#[inline]
+fn admit_mrt_classes<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, bound: &[Option<vk::Format>; 8],
+) -> Result<(), &'static str> {
+    let result = mrt_classes_predicate(evaluation, program, bound);
+    rdna::consume_decision!(P, evaluation, "draw.program.mrt_classes.consume", result)
 }
 
 #[inline]
@@ -4343,10 +4760,29 @@ fn indirect_count_offer<const OBSERVE: bool>(dev: &dyn DrawDevice) -> Production
 
 #[inline]
 fn indirect_index_backing<const OBSERVE: bool>(count: u32) -> ProductionCheck<bool> {
-    let nonempty = !zero_draw_count(count);
+    let nonempty = admit_indirect_index_backing(&mut rdna::seal::Evaluation::off(), count);
     ProductionCheck::new::<OBSERVE>("draw.rs::indirect_index_backing", nonempty, |nonempty| {
         if *nonempty { Ok(()) } else { Err(refusal::BUFFER_EMPTY) }
     })
+}
+
+#[inline]
+fn indirect_index_backing_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32,
+) -> bool {
+    if zero_draw_count(count) {
+        rdna::decide!(P, evaluation, "draw.index.indirect_backing_count.empty", false)
+    } else {
+        rdna::decide!(P, evaluation, "draw.index.indirect_backing_count.nonempty", true)
+    }
+}
+
+#[inline]
+fn admit_indirect_index_backing<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, count: u32,
+) -> bool {
+    let result = indirect_index_backing_predicate(evaluation, count);
+    rdna::consume_decision!(P, evaluation, "draw.index.indirect_backing_count.consume", result)
 }
 
 #[inline]
@@ -4355,13 +4791,73 @@ pub(super) fn sampler_spec_check<const OBSERVE: bool>(
     uses: crate::gpu::native_pass::rres_sampler::SampleUses,
 ) -> ProductionCheck<Result<crate::gpu::native_pass::rres_sampler::SamplerSpec, crate::gpu::native_pass::rres_sampler::SamplerRefusal>> {
     use crate::gpu::native_pass::rres_sampler;
-    let result = rres_sampler::decode_for(*words, compare, caps, uses);
+    let result = admit_sampler_spec(&mut rdna::seal::Evaluation::off(), words, compare, caps, uses);
     ProductionCheck::new::<OBSERVE>("draw.rs::sampler_spec_check", result,
         |result| result.as_ref().map(|_| ()).map_err(|&reason| rres_sampler::refusal_name(reason)))
 }
 
-fn stored_pixel_stage_matches(program: &GraphicsProgram, pair: &StagePair) -> bool {
-    program_binding_check::<false>(program, ProgramBinding::Pixel(pair)).value.is_ok()
+#[inline]
+fn sampler_spec_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, words: &[u32; 4], compare: bool,
+    caps: crate::gpu::native_pass::rres_sampler::SamplerCaps, uses: SampleUses,
+) -> Result<crate::gpu::native_pass::rres_sampler::SamplerSpec, crate::gpu::native_pass::rres_sampler::SamplerRefusal> {
+    use crate::gpu::native_pass::rres_sampler;
+    match rres_sampler::decode_for(*words, compare, caps, uses) {
+        Ok(spec) => rdna::decide!(P, evaluation, "draw.program.sampler_compatible.decoded", Ok(spec)),
+        Err(reason) => rdna::decide!(P, evaluation, "draw.program.sampler_compatible.refused", Err(reason)),
+    }
+}
+
+#[inline]
+fn admit_sampler_spec<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, words: &[u32; 4], compare: bool,
+    caps: crate::gpu::native_pass::rres_sampler::SamplerCaps, uses: SampleUses,
+) -> Result<crate::gpu::native_pass::rres_sampler::SamplerSpec, crate::gpu::native_pass::rres_sampler::SamplerRefusal> {
+    let result = sampler_spec_predicate(evaluation, words, compare, caps, uses);
+    rdna::consume_decision!(P, evaluation, "draw.program.sampler_compatible.consume", result)
+}
+
+pub(super) fn sampler_spec_at(
+    words: &[u32; 4], compare: bool, caps: crate::gpu::native_pass::rres_sampler::SamplerCaps,
+    uses: SampleUses, visit: &mut DrawVisit<'_>,
+) -> Result<crate::gpu::native_pass::rres_sampler::SamplerSpec, crate::gpu::native_pass::rres_sampler::SamplerRefusal> {
+    let class = if compare { "depth_compare" } else { "ordinary_sample" };
+    let offer = (u64::from(caps.max_lod_bias.to_bits()) << 32) | u64::from(caps.max_anisotropy.to_bits());
+    if let Some(mut evaluation) = survey_seal::exact(visit, survey_seal::SAMPLER_SPEC, class,
+        "actual sampler words, image uses and reported sampler offer on a cache miss", offer)
+    {
+        admit_sampler_spec(&mut evaluation, words, compare, caps, uses)
+    } else {
+        sampler_spec_check::<false>(words, compare, caps, uses).value
+    }
+}
+
+#[inline]
+fn bind_draw_sampler<const OBSERVE: bool>(
+    images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, uses: SampleUses, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<vk::Sampler, &'static str> {
+    if OBSERVE && let Some(visit) = visit {
+        images.sampler_compare_what_if(words, compare, uses, visit)
+    } else {
+        images.sampler_compare(words, compare, uses)
+    }
+}
+
+#[inline]
+fn pixel_stage_invoked<const OBSERVE: bool>(
+    regs: &Regs, facts: &DsFacts, tgt: &Targets, visit: Option<&mut DrawVisit<'_>>,
+) -> bool {
+    let shader = targets::ctx(regs, 0x2880C);
+    let alpha_to_mask = targets::ctx(regs, 0x28B70);
+    let color_written = tgt.color_count() > 0;
+    if OBSERVE && let Some(mut evaluation) = visit.and_then(|visit| {
+        survey_seal::exact(visit, survey_seal::PIXEL_INVOCATION, "stage_and_targets",
+            "pixel shader control and decoded target consumers", 0)
+    }) {
+        targets::admit_pixel_invocation(&mut evaluation, shader, alpha_to_mask, facts, color_written)
+    } else {
+        !targets::ps_no_consumer(shader, alpha_to_mask, facts, color_written)
+    }
 }
 
 fn resolver_jobs_fit(jobs: usize) -> bool {
@@ -5267,7 +5763,15 @@ fn unrun_findings<const OBSERVE: bool>(
         // `--run-all`: the words were read as the arena holds them where the save does not prove them.
         if run_all {
             for &(base, len) in &io.reads {
-                if let Some(kind) = stage_save_hole_check::<false>(cx.io.arena, sub, GuestRange { base, len }).value {
+                let range = GuestRange { base, len };
+                let hole = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                    survey_seal::exact(visit, survey_seal::STAGE_VERSION, "stage_pages", "saved stage range and submission", 0)
+                }) {
+                    admit_stage_version(&mut evaluation, cx.io.arena, sub, range)
+                } else {
+                    stage_save_hole_check::<false>(cx.io.arena, sub, range).value
+                };
+                if let Some(kind) = hole {
                     found!(save_kind_name(kind), base, Vec::new(), false);
                 }
             }
@@ -5840,8 +6344,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 
     #[inline]
-    fn check_index_range(&self, arena: &dyn super::issue::seam::Arena, index: Place) -> Result<(), Skip> {
-        self.index_binding_proof(arena, Some(index)).expect("index is placed")
+    fn check_index_range<const OBSERVE: bool>(
+        &self, arena: &dyn super::issue::seam::Arena, index: Place, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<(), Skip> {
+        let sized = self.dev.sized_index_binding();
+        if OBSERVE && let Some(mut evaluation) = visit.and_then(|visit| survey_seal::index_binding(visit, sized)) {
+            admit_index_binding(&mut evaluation, arena, Some(index), sized)
+        } else {
+            admit_index_binding(&mut rdna::seal::Evaluation::off(), arena, Some(index), sized)
+        }
+        .expect("index is placed")
     }
 
     #[inline]
@@ -5851,17 +6363,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     #[inline]
     fn index_binding_proof_check<const OBSERVE: bool>(&self, arena: &dyn super::issue::seam::Arena, index: Option<Place>) -> ProductionCheck<Option<Result<(), Skip>>> {
-        let result = (|| -> Option<Result<(), Skip>> {
-        if self.dev.sized_index_binding() {
-            return Some(Ok(()));
-        }
-        let index = index?;
-        Some(if arena.buffer_ends_at(index.range, index.buf) {
-            Ok(())
-        } else {
-            Err(Skip::of("index_buffer_exact_binding_unavailable"))
-        })
-        })();
+        let result = admit_index_binding(&mut rdna::seal::Evaluation::off(), arena, index, self.dev.sized_index_binding());
         ProductionCheck::new::<OBSERVE>("draw.rs::index_binding_proof_check", result,
             |result| {
             result.as_ref().ok_or("index_backing_unplaced")?.as_ref().map(|_| ()).map_err(|skip| skip.name)
@@ -5889,8 +6391,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let base = index_start(c.index_base, offset, width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
-        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
-        self.check_index_range(cx.io.arena, index)?;
+        let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit), shadow.as_deref_mut())?;
+        self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -5917,8 +6419,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         restart_index_ok(regs, width)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
-        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
-        self.check_index_range(cx.io.arena, index)?;
+        let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit), shadow.as_deref_mut())?;
+        self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -6028,22 +6530,29 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
         let args_range = GuestRange { base: args_base, len: args_len };
         self.serve_images(cx, args_range)?;
-        let args = place(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let args = place::<OBSERVE>(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub, shadow.as_deref_mut())?;
         let count_word = match count_addr {
             Some(a) => {
                 self.serve_images(cx, GuestRange { base: a, len: 4 })?;
-                Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?)
+                Some(place::<OBSERVE>(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub, shadow.as_deref_mut())?)
             }
             None => None,
         };
         let index = if indexed {
-            if !indirect_index_backing::<false>(c.index_count).value {
+            let backing = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                survey_seal::exact(visit, survey_seal::INDEX_BACKING, "index_count", "command index buffer count", 0)
+            }) {
+                admit_indirect_index_backing(&mut evaluation, c.index_count)
+            } else {
+                indirect_index_backing::<false>(c.index_count).value
+            };
+            if !backing {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
             self.serve_images(cx, range)?;
-            let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?;
-            self.check_index_range(cx.io.arena, index)?;
+            let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub, shadow.as_deref_mut())?;
+            self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
             Some((ty, index))
         } else {
             None
@@ -6065,8 +6574,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     ///
     /// `--run-all` (stand-in `instance_slot_from_packet`): the header's start-instance slot was not read; the packet's own
     /// start-instance location names the user word the CP writes the start instance to (0: none), which is what the draw's slot is.
-    fn slotted(&mut self, cx: &Ctx<'_>, pair: &StagePair, start_loc: u32, args_base: u64) -> Result<bool, &'static str> {
-        match indirect_slot(pair, start_loc) {
+    fn slotted<const OBSERVE: bool>(
+        &mut self, cx: &Ctx<'_>, pair: &StagePair, start_loc: u32, args_base: u64, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<bool, &'static str> {
+        let slot = instance_location_at::<OBSERVE>(pair, InstanceLocation::IndirectPacket(start_loc), visit);
+        match slot.map(|slot| slot.is_some()) {
             Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
                 let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args_base };
                 if !self.stood.contains(&s) {
@@ -6080,8 +6592,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     /// [`instance_slot_of`]; under `--run-all` (stand-in `instance_slot_from_packet`) a slot the header did not give (or two reads of
     /// the header that differ) is the packet's own start-instance location: a user word of the vertex stage, or none.
-    fn instance_slot_run(&mut self, cx: &Ctx<'_>, issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
-        match instance_slot_of(issue, pair) {
+    fn instance_slot_run<const OBSERVE: bool>(
+        &mut self, cx: &Ctx<'_>, issue: &Issue, pair: &StagePair, visit: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Option<u8>, &'static str> {
+        let location = InstanceLocation::Program { indirect: matches!(issue, Issue::Indirect { .. }) };
+        match instance_location_at::<OBSERVE>(pair, location, visit) {
             Err(refusal::INSTANCE_SLOT_UNREAD) if cx.unrun.run_all() => {
                 let Issue::Indirect { start_loc, args, .. } = issue else { return Err(refusal::INSTANCE_SLOT_UNREAD) };
                 let s = taint::StandIn { name: "instance_slot_from_packet", hole: refusal::INSTANCE_SLOT_UNREAD, addr: args.range.base };
@@ -6096,7 +6611,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     fn check_indirect<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
-        let slotted = self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
+        let slotted = self.slotted::<OBSERVE>(cx, pair, *start_loc, args.range.base, shadow.as_deref_mut()).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
@@ -6468,14 +6983,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// a placed range and one args job (one invocation, `instances` records of 20 bytes).
     fn bind_instance_ids<const OBSERVE: bool>(
         &mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: &mut Issue,
-        shadow: Option<&mut DrawVisit<'_>>,
+        mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<(), Skip> {
         let Some(table) = c.instance_ids.filter(|&t| t != 0) else { return Ok(()) };
         let Issue::Indexed { ids, .. } = issue else { return Ok(()) };
         if pair.vertex.fetch.names_instance_id() == Ok(false) {
             return Ok(());
         }
-        if OBSERVE && let Some(mut evaluation) = shadow.and_then(|visit| {
+        if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
             visit.exact_guard_evaluation("draw.stage.instance_table", 0, None)
         }) {
             let invalid_form = matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some();
@@ -6485,7 +7000,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         let range = GuestRange { base: table, len: 4 * u64::from(c.num_instances) };
         self.serve_images(cx, range)?;
-        *ids = Some(place(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?);
+        *ids = Some(place::<OBSERVE>(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED,
+            cx.io.arena.submission(c.queue, c.submit), shadow)?);
         Ok(())
     }
 
@@ -6542,7 +7058,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 return Err(s);
             }
         };
-        let instance_slot = match self.instance_slot_run(cx, &issue, pair) {
+        let instance_slot = match self.instance_slot_run::<OBSERVE>(cx, &issue, pair, shadow.as_deref_mut()) {
             Ok(slot) => slot,
             Err(name) => {
                 let area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
@@ -6603,7 +7119,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
         // lose their pixel parts for this draw. The census counts it. A draw with a consumer pays one word test and no copy.
         let stripped;
-        let (pair, program) = if pair.pixel.is_some() && targets::ps_no_consumer(targets::ctx(regs, 0x2880C), targets::ctx(regs, 0x28B70), &facts, tgt.color_count() > 0) {
+        let (pair, program) = if pair.pixel.is_some() && !pixel_stage_invoked::<OBSERVE>(regs, &facts, &tgt, shadow.as_deref_mut()) {
             if C::ENABLED && cx.unrun.is_replay() {
                 cx.images.note_ps_order(targets::ps_rows::NO_STAGE);
             }
@@ -6794,7 +7310,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         if pair.pixel_off.is_none() {
-            program_mrt_classes::<false>(program, &bound).value?;
+            if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                survey_seal::exact(visit, survey_seal::PROGRAM_MRT, "exports_and_attachments", "selected program export classes and bound formats", 0)
+            }) {
+                admit_mrt_classes(&mut evaluation, program, &bound)?;
+            } else {
+                program_mrt_classes::<false>(program, &bound).value?;
+            }
         }
         // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
         let locations = match (pair.pixel.as_ref(), program.form.as_ref()) {
@@ -6824,9 +7346,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Some(back) = &back {
             back.validate(caps, shaders)?;
         }
-        if !stored_pixel_stage_matches(program, pair) {
-            return Err(refusal::STORE_BINDINGS_DIFFER);
-        }
+        program_bindings::<OBSERVE>(program, ProgramBinding::Pixel(pair), shadow.as_deref_mut())?;
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
         let job_count = resolver_jobs(pair, issue)?;
         let jobs_fit = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
@@ -6853,13 +7373,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // The stored program names every resource the translation binds, those the device resolves too; the lane binds the
         // others (`StageIo::cpu_items`).
-        let v_items = pair.vertex.items()?;
-        check_program(program, GfxStage::Vertex, &v_items)?;
+        let v_items = pair.vertex.stage_items_at::<OBSERVE>("vertex", shadow.as_deref_mut())?;
+        program_bindings::<OBSERVE>(program, ProgramBinding::Resources(GfxStage::Vertex, &v_items), shadow.as_deref_mut())?;
         let v_items = pair.vertex.cpu_items(v_items);
         let p_items = match &pair.pixel {
             Some(p) => {
-                let items = p.items()?;
-                check_program(program, GfxStage::Pixel, &items)?;
+                let items = p.stage_items_at::<OBSERVE>("pixel", shadow.as_deref_mut())?;
+                program_bindings::<OBSERVE>(program, ProgramBinding::Resources(GfxStage::Pixel, &items), shadow.as_deref_mut())?;
                 p.cpu_items(items)
             }
             None => Vec::new(),
@@ -6871,7 +7391,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let order = match pair.pixel.as_ref() {
             Some(p) => {
                 let early_and_late = crate::gpu::offer_modes::current().early_and_late;
-                let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
+                let ps = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| survey_seal::pixel_execution(visit, early_and_late))
+                {
+                    targets::admit_ps_draw(&mut evaluation, regs, facts, tgt, p.writes_memory, early_and_late)
+                } else {
+                    targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)
+                }?;
                 let shader = targets::ctx(regs, 0x2880C);
                 let tests_match = if OBSERVE && regs.proven_addr(targets::DB_SHADER_CONTROL) && let Some(writes) = p.writes_memory
                     && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
@@ -6957,7 +7483,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
                         watch.resource(res);
-                        let range = io.buffer_with(res, watch);
+                        let range = if OBSERVE && let Some(mut evaluation) =
+                            survey_seal::resource(shadow.as_deref_mut(), survey_seal::BUFFER_DESCRIPTOR, stage)
+                        {
+                            io.admit_buffer_descriptor(&mut evaluation, res, watch)
+                        } else {
+                            io.buffer_with(res, watch)
+                        };
                         if watch.enabled() && matches!(*item, Item::Buffer { .. })
                             && matches!(range, Err(refusal::BUFFER_UNBOUNDED | refusal::BUFFER_UNBOUNDED_GLOBAL)) {
                             watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
@@ -6967,13 +7499,30 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let (r, ..) = range?;
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
-                    Item::Image { res, .. } => needs.push(UseKey::Texture(io.texture(res)?)),
-                    Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
-                        io.sampler(res)?;
+                    Item::Image { res, .. } => {
+                        needs.push(UseKey::Texture(io.image_descriptor_at::<OBSERVE>(res, false, stage, shadow.as_deref_mut())?));
                     }
-                    Item::StorageImage { res, .. } => needs.push(UseKey::StorageTexture(io.storage_texture(res)?)),
+                    Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
+                        if OBSERVE && let Some(mut evaluation) =
+                            survey_seal::resource(shadow.as_deref_mut(), survey_seal::SAMPLER_DESCRIPTOR, stage)
+                        {
+                            io.admit_sampler_descriptor(&mut evaluation, res)?;
+                        } else {
+                            io.sampler(res)?;
+                        }
+                    }
+                    Item::StorageImage { res, .. } => {
+                        needs.push(UseKey::StorageTexture(io.image_descriptor_at::<OBSERVE>(res, true, stage, shadow.as_deref_mut())?));
+                    }
                     Item::ImageTable { res, .. } => {
-                        for t in io.table(res)?.iter().flatten() {
+                        let entries = if OBSERVE && let Some(mut evaluation) =
+                            survey_seal::resource(shadow.as_deref_mut(), survey_seal::TABLE_DESCRIPTOR, stage)
+                        {
+                            io.admit_table_descriptor(&mut evaluation, res)
+                        } else {
+                            io.table(res)
+                        }?;
+                        for t in entries.iter().flatten() {
                             if !needs.contains(&UseKey::Texture(t.raw)) {
                                 needs.push(UseKey::Texture(t.raw));
                             }
@@ -8281,11 +8830,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if io.paired(bindless, res) {
                             continue;
                         }
-                        let s = (words, io.uses_of(res, compare, bindless)?);
+                        let use_kind = SamplerUse::Single { smp: res, bindless };
+                        let uses = io.sampler_use_at::<OBSERVE>(use_kind, shadow.as_deref_mut())?.single();
+                        let s = (words, uses);
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
-                        let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
+                        let smp = bind_draw_sampler::<OBSERVE>(cx.images, &s.0, compare, s.1, shadow.as_deref_mut())?;
                         g.samplers.push(((s, compare), smp));
                     }
                     Item::ImageTable { res, .. } => {
@@ -8325,13 +8876,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if p.table && io.empty_image_table(p.img) {
                     let key = ((super::bindless::EMPTY_TABLE_COMPARE_SAMPLER, Default::default()), true);
                     if p.compare && !g.samplers.iter().any(|(k, _)| *k == key) {
-                        let sampler = cx.images.sampler_compare(&key.0.0, true, key.0.1)?;
+                        let sampler = bind_draw_sampler::<OBSERVE>(cx.images, &key.0.0, true, key.0.1, shadow.as_deref_mut())?;
                         g.samplers.push((key, sampler));
                     }
                     continue;
                 }
                 let Ok(words) = io.sampler(p.smp) else { continue };
-                for (_, uses) in io.pair_uses(p)? {
+                let uses = io.sampler_use_at::<OBSERVE>(SamplerUse::Pair(p), shadow.as_deref_mut())?.pair();
+                for (_, uses) in uses {
                     for compare in [false, true] {
                         if !(if compare { p.compare } else { p.plain }) {
                             continue;
@@ -8340,7 +8892,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
-                        let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
+                        let smp = bind_draw_sampler::<OBSERVE>(cx.images, &s.0, compare, s.1, shadow.as_deref_mut())?;
                         g.samplers.push(((s, compare), smp));
                     }
                 }
@@ -9892,6 +10444,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
 pub(in crate::gpu::native_frame) mod survey;
+mod survey_seal;
+#[cfg(test)]
+pub(crate) use tests::witness_fixdrawsa::fixdrawsa_batch;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;

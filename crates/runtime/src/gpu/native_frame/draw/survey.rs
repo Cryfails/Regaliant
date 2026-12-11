@@ -56,7 +56,12 @@ fn capture_decision<T>(
 ) -> Result<T, &'static str> {
     if let Some(visit) = visit {
         let reason = decision.result.as_ref().err().copied();
-        visit.survey(SurveyPredicate::from_branch(decision.branch.expect("draw decision was observed")), part, value, reason, None);
+        let check = SurveyPredicate::from_branch(decision.branch.expect("draw decision was observed"));
+        if let Some(row) = sealed_row(check.rule().id()) {
+            visit.survey_estimate(row, check.rule(), part, value, reason, decision.result.is_ok());
+        } else {
+            visit.survey(check, part, value, reason, None);
+        }
     }
     decision.result
 }
@@ -71,7 +76,11 @@ fn production<T>(
             DrawBranch::Accepted(_) => None,
             DrawBranch::Refused(_, reason) => Some(reason),
         };
-        visit.survey(SurveyPredicate::production(rule, branch), part, operand, reason, None);
+        if let Some(row) = sealed_row(rule.id()) {
+            visit.survey_estimate(row, rule, part, operand, reason, reason.is_none());
+        } else {
+            visit.survey(SurveyPredicate::production(rule, branch), part, operand, reason, None);
+        }
     }
     check.value
 }
@@ -81,7 +90,36 @@ fn production_selector(
     route: &'static str, check: ProductionCheck<bool>,
 ) {
     let branch = check.branch.expect("production selector was observed");
-    visit.survey(SurveyPredicate::production(rule, branch), part, operand, None, Some(route));
+    if let Some(row) = sealed_row(rule.id()) {
+        visit.survey_estimate(row, rule, part, operand, Some(route), matches!(branch, DrawBranch::Accepted(_)));
+    } else {
+        visit.survey(SurveyPredicate::production(rule, branch), part, operand, None, Some(route));
+    }
+}
+
+fn sealed_row(check: &str) -> Option<rdna::seal::RowKey<'static>> {
+    use survey_seal::*;
+    Some(match check {
+        "draw.state.blend_equation" => BLEND_EQUATION,
+        "draw.state.blend_offer" => BLEND_OFFER,
+        "draw.state.pixel_execution" => PIXEL_EXECUTION,
+        "draw.index.exact_device_binding" => INDEX_BINDING,
+        "draw.index.indirect_backing_count" => INDEX_BACKING,
+        "draw.range.shape" => RANGE_SHAPE,
+        "draw.range.placement" => RANGE_PLACEMENT,
+        "draw.range.saved_version" => RANGE_VERSION,
+        "draw.stage.input_version" => STAGE_VERSION,
+        "draw.program.stage_bindings" => PROGRAM_BINDINGS,
+        "draw.program.mrt_classes" => PROGRAM_MRT,
+        "draw.stage.buffer_descriptor" => BUFFER_DESCRIPTOR,
+        "draw.stage.image_descriptor" => IMAGE_DESCRIPTOR,
+        "draw.stage.table_descriptor" => TABLE_DESCRIPTOR,
+        "draw.stage.sampler_descriptor" => SAMPLER_DESCRIPTOR,
+        "draw.stage.instance_location" => INSTANCE_LOCATION,
+        "draw.stage.pixel_invocation" => PIXEL_INVOCATION,
+        "draw.program.sampler_view_use" => SAMPLER_USE,
+        _ => return None,
+    })
 }
 
 fn capture_mask(
@@ -732,8 +770,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 } else {
                     visit.check(INDEX_BINDING, 0, Outcome::Unresolved("index_backing_unplaced"), None);
                 }
+            } else if let Some(start) = start {
+                missing_index_range_shape(visit, start, width);
             } else {
-                visit.check(RANGE_SHAPE, 0, Outcome::Unresolved("index_range_extent_absent"), start);
+                visit.check(RANGE_SHAPE, 0, Outcome::Unresolved("index_range_extent_absent"), None);
             }
         };
         if c.regs.proven_addr(0x3090c) {
@@ -1375,7 +1415,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let branch = decoded.branch.expect("stage item predicate was observed");
             let reason = decoded.value.as_ref().err().copied();
             for rule in [STAGE_ITEM, RESOURCE_DESCENDANTS] {
-                visit.survey(SurveyPredicate::production(rule, branch), part, None, reason, None);
+                let row = if rule.id() == STAGE_ITEM.id() { survey_seal::STAGE_ITEMS } else { survey_seal::RESOURCE_DESCENDANTS };
+                visit.survey_estimate(row, rule, part, None, reason, matches!(branch, DrawBranch::Accepted(_)));
             }
         }
         let decoded = decoded.value;
@@ -1670,7 +1711,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         DrawBranch::Accepted(_) => None,
                         DrawBranch::Refused(_, name) => Some(name),
                     };
-                    visit.survey(SurveyPredicate::production(STAGE_SAMPLER_SPEC, branch), part, Some(res as u64), reason, None);
+                    visit.survey_estimate(survey_seal::SAMPLER_SPEC, STAGE_SAMPLER_SPEC, part,
+                        Some(res as u64), reason, matches!(branch, DrawBranch::Accepted(_)));
                     Some(branch)
                 });
                 if let Some(branch) = branch {
@@ -2294,6 +2336,40 @@ fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, 
         visit.check(RANGE_WRITER, part, Outcome::NotApplicable("no_replay_writer_book"), None);
     }
     placed.ok()
+}
+
+pub(super) fn missing_index_range_shape(visit: &mut DrawVisit<'_>, base: u64, width: u64) {
+    use super::super::ranges::GUEST_END;
+
+    // Both native index widths are positive. The unproved u32 count is
+    // split at zero (no fetch) and the last positive count in the guest range.
+    // For a known base at or above the guest limit no positive count fits.
+    let bound = GUEST_END.checked_sub(base)
+        .map_or(0, |bytes| (bytes / width).min(u64::from(u32::MAX)) as u32);
+    let mut decide = |class, count| {
+        let range = GuestRange { base, len: u64::from(count) * width };
+        let domain = "positive u32 index counts at the captured start, bounded by the guest end and index width";
+        let result = if let Some(mut evaluation) = visit.evaluation(survey_seal::RANGE_SHAPE, "varied_operand", class,
+            rdna::seal::Provenance::Varied { domain, representative: class, preserved: "captured index start and decoded width" },
+            0, "draw.range.shape")
+        {
+            admit_draw_range_shape(&mut evaluation, range)
+        } else {
+            draw_range_shape::<false>(range).result
+        };
+        result.is_ok()
+    };
+    let fits = bound == 0 || decide("fits_guest", bound);
+    let rejects = match bound.checked_add(1) {
+        Some(next) => {
+            let class = if base >= GUEST_END { "base_outside_guest" } else { "crosses_guest_end" };
+            !decide(class, next)
+        }
+        None => true,
+    };
+    let outcome = if fits && rejects { Outcome::Interval { pass_through: bound } }
+        else { Outcome::Unresolved("index_range_partition_changed") };
+    visit.check(RANGE_SHAPE, 0, outcome, Some(base));
 }
 
 fn observe_restart(regs: &Regs, width: u64, evidence: &mut allwhy::Evidence) {

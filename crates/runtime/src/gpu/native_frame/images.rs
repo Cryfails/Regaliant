@@ -1744,6 +1744,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.sampler_inner(ssharp, compare, uses)
     }
 
+    fn sampler_compare_what_if(
+        &mut self, words: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+    ) -> Result<vk::Sampler, &'static str> {
+        self.sampler_inner_with::<true>(words, compare, uses, Some(visit))
+    }
+
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
         *self.sampler_cache.compare_formats.entry(format).or_insert_with(|| Self::depth_compare_offer(format))
     }

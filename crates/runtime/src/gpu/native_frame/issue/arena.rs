@@ -1298,6 +1298,14 @@ impl GpuArena {
         self.space.place_write(&*self.table, r).map(|_| ())
     }
 
+    /// Stable placement geometry before allocating a missing frame-space buffer.
+    pub(super) fn what_if_cp_target(&self, r: GuestRange) -> Result<(u64, Option<vk::Buffer>), &'static str> {
+        Ok(match self.space.place_write(&*self.table, r)? {
+            Place::Run(i, off) => (off, Some(self.runs[i].buffer)),
+            Place::Space { block, offset, .. } => (offset, self.space_bufs.get(&block).map(|(buffer, _)| *buffer)),
+        })
+    }
+
     pub fn cp_target(&mut self, r: GuestRange) -> Result<(BufRef, Option<(vk::Buffer, u64, u64)>), &'static str> {
         match self.space.place_write(&*self.table, r)? {
             Place::Run(i, off) => Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None)),
@@ -1369,6 +1377,11 @@ fn free_runs(runs: &[Run]) {
 }
 
 impl Arena for GpuArena {
+    fn what_if_byte(&self, addr: u64) -> Option<u8> {
+        self.space.place_read(&*self.table, GuestRange { base: addr, len: 1 }).ok()?;
+        self.host.what_if_byte(addr)
+    }
+
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         Ok(self.bufref(self.space.place_read(&*self.table, r)?, r.len))
     }

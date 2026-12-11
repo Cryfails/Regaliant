@@ -1060,9 +1060,32 @@ fn picture_range_timing(dirty: &RangeSet, unbounded: bool, base: u64, bytes: u64
 }
 
 /// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
-const CP_UNALIGNED: &str = "cp_unaligned";
+pub(super) const CP_UNALIGNED: &str = "cp_unaligned";
+
+#[inline(always)]
+pub(super) fn cp_dword_aligned(byte_offset_or_len: u64) -> bool {
+    byte_offset_or_len % 4 == 0
+}
+
+#[inline(always)]
+pub(super) fn cp_copy_length(src: u64, dst: u64) -> bool {
+    src == dst && src != 0
+}
+
+#[inline(always)]
+pub(super) fn cp_copy_overlaps(src: BufRef, dst: BufRef) -> bool {
+    // VUID-vkCmdCopyBuffer-pRegions-00117: each accessed location "must not
+    // be accessed by both a source region and a destination region".
+    src.buffer == dst.buffer && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len
+}
 
 impl<P: PicturePolicy> Recorder for VkRecorder<P> {
+    fn what_if_transfer_cmd(&self) -> Option<vk::CommandBuffer> {
+        // Only queried outside rendering, after the caller has closed the
+        // preceding draw. Never open or submit a canonical recording here.
+        self.open.then_some(self.cmd)
+    }
+
     fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
         if !self.snaps.as_ref().is_some_and(|s| s.bases.contains(&base)) {
             return;
@@ -1306,14 +1329,13 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
     }
 
     fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> {
-        if src.len != dst.len || src.len == 0 {
+        if !cp_copy_length(src.len, dst.len) {
             return Err("cp_copy_length");
         }
-        if src.offset % 4 != 0 || dst.offset % 4 != 0 || src.len % 4 != 0 {
+        if !cp_dword_aligned(src.offset) || !cp_dword_aligned(dst.offset) || !cp_dword_aligned(src.len) {
             return Err(CP_UNALIGNED);
         }
-        if src.buffer == dst.buffer && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len {
-            // vkCmdCopyBuffer does not allow overlapping regions; a CP copy of overlapping ranges is not done yet.
+        if cp_copy_overlaps(src, dst) {
             return Err("cp_copy_overlap");
         }
         self.buffer_use(src, Use::TransferSrc);
@@ -1327,7 +1349,9 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
         if dst.len == 0 {
             return Ok(());
         }
-        if dst.offset % 4 != 0 || dst.len % 4 != 0 {
+        // VUID-vkCmdFillBuffer-dstOffset-00025: "dstOffset must be a multiple
+        // of 4". VUID-vkCmdFillBuffer-size-00028 applies to the explicit size.
+        if !cp_dword_aligned(dst.offset) || !cp_dword_aligned(dst.len) {
             return Err(CP_UNALIGNED);
         }
         self.buffer_use(dst, Use::TransferDst);

@@ -19,6 +19,7 @@ use super::trace::TraceWriter;
 use super::{Counts, FlipSink, NO_DETAIL, Skips, name};
 use super::images::NoDiag;
 use super::issue::allwhy::ReplayDiagnostics;
+use super::issue::allwhy::what_if::Policy as WhatIfPolicy;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -218,6 +219,9 @@ pub struct CommandCtx<'a> {
 /// Called for every draw and dispatch packet, after it is counted.
 pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
+    fn what_if_packet(&mut self, _at: At, _opcode: u32, _header: u32, _words: u64, _predicated: bool) {}
+    fn what_if_packet_end(&mut self, _at: At, _flow: Flow, _private_opcode: Option<u32>) {}
+    fn what_if_tail(&mut self, _at: At, _name: &'static str) {}
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
     fn replay_reader_finding(&mut self, _packet: Option<(At, u32, bool)>, _name: &'static str, _detail: u32) {}
     fn replay_reader_draw(&mut self, _at: At, _opcode: u32, _reason: Option<(&'static str, u32)>) {}
@@ -529,12 +533,21 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     pub(super) fn stop(&mut self, why: &'static str, at: u64) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            self.what_if_tail(at, why);
+        }
         if !self.stops.contains(&why) {
             self.stops.push(why);
         }
         crate::error!("native_frame[{}]: stream not readable at {at:#x}: {why}", self.name);
         self.abandon = true;
         self.sub_stopped = true;
+    }
+
+    fn what_if_tail(&mut self, packet: u64, cause: &'static str) {
+        if let Some(hook) = &mut self.hook {
+            hook.what_if_tail(At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets }, cause);
+        }
     }
 
     /// A buffer reached through an indirect-buffer packet or a branch.
@@ -636,6 +649,9 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     if D::ENABLED {
                         self.replay_unindexed_finding(name::PACKET_PAST_RANGE_END, opcode);
                     }
+                    if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                        self.what_if_tail(cur, name::PACKET_PAST_RANGE_END);
+                    }
                 } else {
                     self.stop(name::STOP_PACKET_OVERRUN, cur);
                 }
@@ -728,6 +744,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
     /// Cost: one compare and two stores per packet.
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut self.hook {
+            let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
+            hook.what_if_packet(command, opcode, h, n, h & 1 != 0 && self.pred.is_some());
+        }
         let previous = if D::ENABLED {
             let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
             let current = (command, opcode, !draw_or_dispatch(opcode));
@@ -737,6 +757,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
             None
         };
         let flow = self.packet_body(opcode, h, at, n, p);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let (command, selected_opcode, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
+            if let Some(hook) = &mut self.hook {
+                hook.what_if_packet_end(command, flow, (selected_opcode != opcode).then_some(selected_opcode));
+            }
+        }
         if D::ENABLED {
             *D::packet(&mut self.diagnostic_packet) = previous;
             self.host.replay_cp_packet(previous);
@@ -748,7 +774,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
     fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         // A packet with fewer payload dwords than its opcode's minimum (`pm4_min::PAYLOAD_MIN`, PAL's packet sizes) is named
         // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
-        if n < pm4_min::PAYLOAD_MIN[opcode as usize & 0xFF] as u64 {
+        if !pm4_min::payload_fits(opcode, n) {
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, opcode);
             if D::ENABLED {
                 if draw_or_dispatch(opcode) {

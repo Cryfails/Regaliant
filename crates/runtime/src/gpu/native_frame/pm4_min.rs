@@ -43,6 +43,11 @@ pub(super) const PAYLOAD_MIN: [u8; 256] = {
     t
 };
 
+#[inline(always)]
+pub(super) fn payload_fits(opcode: u32, words: u64) -> bool {
+    words >= u64::from(PAYLOAD_MIN[opcode as usize & 255])
+}
+
 /// The minimum argument count of a private NOP operation (`[NOP header, DS_MAGIC, op, args...]`): the arguments the library writes for it
 /// (`hle/libs/agc_cmd.rs`, the call of `private` for each operation, and the field list beside each `pop` constant). `None` for an
 /// operation with its own length rule (`LOD_STATS` in `Reader::private`) or an unknown operation.

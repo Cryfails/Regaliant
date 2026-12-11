@@ -14,6 +14,7 @@
 
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::allwhy::ReplayDiagnostics;
+use super::allwhy::what_if::{Outcome as ShadowOutcome, Policy as WhatIfPolicy, Rule as ShadowRule};
 use super::super::images::NoDiag;
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
@@ -243,12 +244,14 @@ pub struct Consumers {
 const USE_KEYMISS_WORDS: u32 = 100;
 
 pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> {
-    pub(super) allwhy: D::Frame,
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
     pub rec: VkRecorder<P>,
+    // The recorder waits for submitted work on drop, before private readback
+    // memory is freed after an aborted frame.
+    pub(super) allwhy: D::Frame,
     pub(super) prt_pictures: P::Frame,
     pub holes: HoleBook,
     pub draws: Tally,
@@ -314,15 +317,20 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     }
 
     /// Runs `f` with the seam's context and the two consumers.
+    #[inline]
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
-        let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
+        self.with_ctx_and_diagnostics(|cx, draw, dispatch, _| f(cx, draw, dispatch))
+    }
+
+    fn with_ctx_and_diagnostics<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame) -> R) -> R {
+        let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, allwhy, .. } = self;
         let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
         let (ring, notes, gates) = (rec.ring().address(), rec.ring().notes(), rec.ring().gates());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
         cx.ring = ring;
         cx.notes = Some(notes);
         cx.gates = gates;
-        let result = f(&mut cx, &mut **draw, &mut **dispatch);
+        let result = f(&mut cx, &mut **draw, &mut **dispatch, allwhy);
         // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
         // unknown writer does.
         if unrun.unknown != unknown || unrun.ranged != ranged {
@@ -414,6 +422,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         self.close_draw();
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
         let result = self.cp_op(r, |rec, b| rec.cp_write(b, &words));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let shadow = D::what_if(&mut self.allwhy);
+            for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
+                what_if_cp_record(shadow, span.at, &result);
+            }
+        }
         if D::ENABLED {
             let spans = D::cp_writes(&mut self.pending_cp_writes).drain(..);
             if let Err(failure) = result {
@@ -483,6 +497,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun)
         };
         self.holes.0.extend(checked);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::what_if(&mut self.allwhy).fence();
+        }
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
@@ -657,7 +674,24 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         w.flush_pending();
         w.close_draw();
         let r = GuestRange { base: a, len: 4 * dwords };
-        if let Err(failure) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            let placed = w.arena.what_if_cp_target(r);
+            let shadow = D::what_if(&mut w.allwhy);
+            shadow.result(at, ShadowRule::FillTarget, 0, placed.map(|_| ()));
+            shadow.check(at, ShadowRule::FillZero, 0, ShadowOutcome::Selector { taken: r.len == 0, route: "empty_fill" }, Some(r.len));
+            let outcome = if r.len == 0 {
+                ShadowOutcome::NotApplicable("empty_fill")
+            } else {
+                placed.map_or(ShadowOutcome::Unresolved("fill_offset_unplaced"), |(offset, _)|
+                    ShadowOutcome::Exact(super::barrier::cp_dword_aligned(offset) && super::barrier::cp_dword_aligned(r.len)))
+            };
+            shadow.check(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset));
+        }
+        let result = w.cp_op(r, |rec, b| rec.cp_fill(b, v));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            what_if_cp_record(D::what_if(&mut w.allwhy), at, &result);
+        }
+        if let Err(failure) = result {
             if D::ENABLED {
                 self.cp_failure(&mut w, r, failure.name, "fill destination", failure.blocked(), true);
             }
@@ -676,7 +710,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         // A copy that is not recorded leaves its destination as the device had it: the range is on the book.
         let source = GuestRange { base: src, len: bytes };
         let target = GuestRange { base: dst, len: bytes };
-        let not_recorded = match w.arena.locate(source) {
+        let found_source = w.arena.locate(source);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            let found_target = w.arena.what_if_cp_target(target);
+            what_if_copy(D::what_if(&mut w.allwhy), at, bytes, found_source, found_target);
+        }
+        let not_recorded = match found_source {
             Err(name) => {
                 if D::ENABLED {
                     self.cp_failure(&mut w, source, name, "copy source", Some("cp_copy:source_device_range"), true);
@@ -687,7 +726,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 w.holes.hole(Hole::new(name, src));
                 true
             }
-            Ok(s) => match w.cp_op(target, |rec, d| rec.cp_copy(s, d)) {
+            Ok(s) => {
+                let result = w.cp_op(target, |rec, d| rec.cp_copy(s, d));
+                if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+                    what_if_cp_record(D::what_if(&mut w.allwhy), at, &result);
+                }
+                match result {
                 Ok(()) => false,
                 Err(failure) => {
                     if D::ENABLED {
@@ -696,7 +740,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                     w.holes.hole(Hole::new(failure.name, dst));
                     true
                 }
-            },
+                }
+            }
         };
         if not_recorded {
             w.unrun.cmd = Unrun::NO_CMD;
@@ -762,6 +807,81 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
     }
 }
 
+fn what_if_cp_record(
+    shadow: &mut super::allwhy::what_if::Scope, at: At, result: &Result<(), CpFailure>,
+) {
+    match result {
+        Err(failure) if !failure.placed =>
+            shadow.check(at, ShadowRule::CpRecord, 0, ShadowOutcome::Unresolved(failure.name), None),
+        _ => shadow.result(at, ShadowRule::CpRecord, 0, result.as_ref().map(|_| ()).map_err(|failure| failure.name)),
+    }
+}
+
+fn what_if_copy(
+    shadow: &mut super::allwhy::what_if::Scope, at: At, len: u64,
+    src: Result<BufRef, &'static str>, dst: Result<(u64, Option<ash::vk::Buffer>), &'static str>,
+) {
+    use super::barrier::{cp_copy_length, cp_copy_overlaps, cp_dword_aligned};
+    shadow.result(at, ShadowRule::CopySource, 0, src.map(|_| ()));
+    shadow.result(at, ShadowRule::CopyTarget, 0, dst.map(|_| ()));
+    let length_valid = cp_copy_length(len, len);
+    shadow.check(at, ShadowRule::CopyLength, 0, ShadowOutcome::Exact(length_valid), Some(len));
+    if !length_valid {
+        for rule in [ShadowRule::CopySourceAlignment, ShadowRule::CopyTargetAlignment, ShadowRule::CopyLengthAlignment, ShadowRule::CopyOverlap] {
+            shadow.check(at, rule, 0, ShadowOutcome::NotApplicable("copy_length_refused"), None);
+        }
+        return;
+    }
+    shadow.check(at, ShadowRule::CopyLengthAlignment, 0, ShadowOutcome::Exact(cp_dword_aligned(len)), Some(len));
+    let src_offset = src.ok().map(|b| b.offset);
+    let dst_offset = dst.ok().map(|(offset, _)| offset);
+    for (rule, offset, other, proof) in [
+        (ShadowRule::CopySourceAlignment, src_offset, dst_offset, "destination_placed_with_same_extent"),
+        (ShadowRule::CopyTargetAlignment, dst_offset, src_offset, "source_placed_with_same_extent"),
+    ] {
+        let outcome = match (offset, other) {
+            (None, _) => ShadowOutcome::Unresolved("device_offset_unplaced"),
+            (Some(offset), None) => ShadowOutcome::Assumed { pass: cp_dword_aligned(offset), proof },
+            (Some(offset), Some(_)) => ShadowOutcome::Exact(cp_dword_aligned(offset)),
+        };
+        shadow.check(at, rule, 0, outcome, offset);
+    }
+    let overlap = match (src, dst) {
+        (Ok(src), Ok((offset, Some(buffer)))) =>
+            ShadowOutcome::Exact(!cp_copy_overlaps(src, BufRef { buffer, offset, len })),
+        (Ok(_), Ok((_, None))) =>
+            ShadowOutcome::Assumed { pass: true, proof: "private_frame_space_buffer_allocated" },
+        _ => ShadowOutcome::Unresolved("physical_placements_unproved"),
+    };
+    shadow.check(at, ShadowRule::CopyOverlap, 0, overlap, None);
+    if src.is_err() {
+        shadow.check(at, ShadowRule::CpRecord, 0, ShadowOutcome::Unresolved("source_range_unplaced"), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_if_copy_keeps_destination_alignment_after_a_missing_source() {
+    use super::allwhy::CollectWithWhatIf as Diagnostics;
+    fn report(src_offset: Option<u64>, dst_offset: u64) -> String {
+        let mut totals = <Diagnostics as ReplayDiagnostics>::Totals::default();
+        let mut frame = Diagnostics::start(&totals, 0);
+        let at = At { queue: 1, submit: 0, packet: 16, seq: 2 };
+        let src = src_offset.map(|offset| BufRef { buffer: ash::vk::Buffer::null(), offset, len: 4 }).ok_or("fixture_source_missing");
+        what_if_copy(Diagnostics::what_if(&mut frame), at, 4, src, Ok((dst_offset, Some(ash::vk::Buffer::null()))));
+        Diagnostics::finish(frame, &mut totals).unwrap()
+    }
+    for residue in 0..4 {
+        let blocked = report(None, 16 + residue);
+        let real = report(Some(0), 16 + residue);
+        let verdict = if residue == 0 { "PASS" } else { "FAIL" };
+        assert!(blocked.contains(&format!("mode=ASSUMED(source_placed_with_same_extent) outcome={verdict} reason=cp_unaligned")), "{blocked}");
+        assert!(real.contains(&format!("mode=EXACT outcome={verdict} reason=cp_unaligned")), "{real}");
+        assert!(blocked.contains("fixture_source_missing"));
+        assert!(!real.contains("fixture_source_missing"));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Draws and dispatches reach the consumers
 // ---------------------------------------------------------------------------------------------
@@ -788,6 +908,27 @@ struct Hook<D: ReplayDiagnostics, P: PicturePolicy> {
 }
 
 impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
+    fn what_if_packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            D::what_if(&mut w.allwhy).packet(at, opcode, header, words, predicated);
+        }
+    }
+
+    fn what_if_tail(&mut self, at: At, reason: &'static str) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            D::what_if(&mut w.allwhy).tail(at, reason);
+        }
+    }
+
+    fn what_if_packet_end(&mut self, at: At, flow: super::super::reader::Flow, private_opcode: Option<u32>) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            D::what_if(&mut w.allwhy).packet_end(at, flow, private_opcode);
+        }
+    }
+
     fn command(&mut self, c: &CommandCtx<'_>) {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         self.sh.baton.progress();
@@ -808,6 +949,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let start = w.holes.0.len();
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
             w.images.observe_image_command(at);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                super::super::draw::what_if_packet(at, c, D::what_if(&mut w.allwhy));
+            }
             let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
             let w = &mut *w;
             let holes = &w.holes.0[start..];
@@ -840,6 +984,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             return;
         }
         let mut w = self.sh.world();
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let limits = w.dispatch.what_if_group_limits();
+            super::super::compute::what_if_packet(at, regs, packet, limits, D::what_if(&mut w.allwhy));
+        }
         let evidence = D::collecting(&mut w.allwhy).start(at, opcode);
         super::super::regs::regvalid::observe_dispatch(regs, evidence);
         super::super::compute::observe_packet(at, regs, packet, evidence);
@@ -906,8 +1054,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             std::mem::take(D::collecting(&mut w.allwhy).start(*at, opcode))
         });
         let mut start = 0;
-        let v = w.with_ctx(|cx, draw, dispatch| {
+        let v = w.with_ctx_and_diagnostics(|cx, draw, dispatch, collected| {
             draw.close(cx);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                super::super::compute::what_if_arguments(
+                    *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
+                    dispatch.what_if_group_limits(), D::what_if(collected),
+                );
+            }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.
                 start = cx.io.holes.emitted();
@@ -1000,8 +1154,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
 
 fn finish_early_dispatch<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, at: At, why: &'static str, missing: &str) {
     let observed = D::collecting(&mut w.allwhy);
-    observed.start(at, op::DISPATCH_DIRECT).unevaluated(missing);
-    observed.finish(at, op::DISPATCH_DIRECT, Verdict::Skip(why), Some(why.to_owned()), false, true);
+    let opcode = observed.opcode(at).unwrap_or(op::DISPATCH_DIRECT);
+    observed.start(at, opcode).unevaluated(missing);
+    observed.finish(at, opcode, Verdict::Skip(why), Some(why.to_owned()), false, true);
 }
 
 // ---------------------------------------------------------------------------------------------

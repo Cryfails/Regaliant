@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--prt-pictures] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--what-if | --no-what-if] [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--prt-pictures] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -68,6 +68,7 @@ pub struct ReplayArgs {
     /// `--run-all`: every command that can be recorded runs, on whatever the arena holds; one whose only refusals are about
     /// its input data runs tainted (`issue/taint.rs`). Test side only.
     pub run_all: bool,
+    pub what_if: bool,
     /// `--lax-input <folder>` (with `--store-input`'s walk): the capture input of the dispatches whose forms a lax store takes one
     /// stated way (`store/lax.rs`), and only those. Test side only.
     pub lax_input: bool,
@@ -95,6 +96,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
     let (mut shared, mut keys) = (None, None);
     let (mut run_all, mut lax_input, mut lax_store, mut lax_keys) = (false, false, None, None);
+    let mut what_if = None;
     let mut dump = Vec::new();
     let mut compare_gimg = false;
     let mut prt_pictures = false;
@@ -113,6 +115,12 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--shared" => shared = Some(value("a folder or auto")?),
             "--keys" => keys = Some(value("a save name")?),
             "--run-all" => run_all = true,
+            "--what-if" | "--no-what-if" => {
+                let enabled = a == "--what-if";
+                if what_if.replace(enabled).is_some_and(|previous| previous != enabled) {
+                    return Err("--what-if and --no-what-if are mutually exclusive".to_owned());
+                }
+            }
             "--lax-input" => {
                 store_input = Some(PathBuf::from(value("a folder")?));
                 lax_input = true;
@@ -146,6 +154,9 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if run_all && (census || store_input.is_some()) {
         return Err(format!("--run-all goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
+    if what_if.is_some() && !run_all {
+        return Err("--what-if and --no-what-if require --run-all native issue".to_owned());
+    }
     if !dump.is_empty() && (census || store_input.is_some()) {
         return Err(format!("--dump-image goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
@@ -158,7 +169,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if gpu_time && (census || store_input.is_some()) {
         return Err(format!("--gpu-time goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, lax_keys, dump, compare_gimg, prt_pictures, gpu_time })
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, what_if: what_if.unwrap_or(run_all), lax_input, lax_store, lax_keys, dump, compare_gimg, prt_pictures, gpu_time })
 }
 
 /// What one run of a frame made.
@@ -316,18 +327,21 @@ pub fn replay_main(args: &[String]) -> i32 {
 }
 
 fn replay(a: &ReplayArgs) -> Result<(), String> {
-    use issue::allwhy::{Collect, StrictCensus};
+    use issue::allwhy::{Collect, CollectWithWhatIf, StrictCensus};
     use super::{images::NoDiag, prtpics::policy::{Off, Record}};
-    match (a.run_all, a.prt_pictures) {
-        (true, true) => replay_with::<Collect, true, Record>(a),
-        (true, false) => replay_with::<Collect, true, Off>(a),
-        (false, true) => replay_with::<StrictCensus, false, Record>(a),
-        (false, false) if a.census || a.store_input.is_some() => replay_with::<NoDiag, false, Off>(a),
-        (false, false) => replay_with::<StrictCensus, false, Off>(a),
+    match (a.run_all, a.prt_pictures, a.what_if) {
+        (true, true, true) => replay_with::<CollectWithWhatIf, true, Record>(a),
+        (true, false, true) => replay_with::<CollectWithWhatIf, true, Off>(a),
+        (true, true, false) => replay_with::<Collect, true, Record>(a),
+        (true, false, false) => replay_with::<Collect, true, Off>(a),
+        (false, true, _) => replay_with::<StrictCensus, false, Record>(a),
+        (false, false, _) if a.census || a.store_input.is_some() => replay_with::<NoDiag, false, Off>(a),
+        (false, false, _) => replay_with::<StrictCensus, false, Off>(a),
     }
 }
 
 fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: super::prtpics::policy::Policy>(a: &ReplayArgs) -> Result<(), String> {
+    use issue::allwhy::what_if::Policy as WhatIfPolicy;
     // The save load's phases (one line after the first frame's map, `save_load_line`).
     let mut laps = Laps::new();
     let save = Arc::new(Save::open(&a.save)?);
@@ -341,7 +355,10 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     };
     if frames.is_empty() {
         std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
-        return if RUN_ALL { write_allwhy(a, &issue::allwhy::Totals::default().text()) } else { Ok(()) };
+        return match D::text(&D::Totals::default()) {
+            Some(text) => write_allwhy(a, &text, &[], None),
+            None => Ok(()),
+        };
     }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
@@ -420,7 +437,7 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     }
     laps.lap("lanes");
     let mut load_logged = false;
-    for &i in &frames {
+    for (position, &i) in frames.iter().enumerate() {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
         host.set_mirror(false);
@@ -445,7 +462,17 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
         println!("frame {i}: the reader-only walk took {run_ms:.0} ms, the native issue {:.0} ms", issue_t.elapsed().as_secs_f64() * 1e3);
-        let native = native?;
+        let native = match native {
+            Ok(native) => native,
+            Err(cause) => {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(all) = session.all_reasons() {
+                    if let Err(report_error) = write_allwhy(a, &all, &frames[..position], Some((i, &cause))) {
+                        return Err(format!("{cause}; aborted WhatIf report: {report_error}"));
+                    }
+                }
+                return Err(cause);
+            }
+        };
         #[cfg(feature = "live5-timing")]
         if super::live5time::on() {
             let f = a.out.join(format!("live5-timing-{i}.txt"));
@@ -535,15 +562,43 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }
     if let Some(all) = session.all_reasons() {
-        write_allwhy(a, &all)?;
+        write_allwhy(a, &all, &frames, None)?;
     }
     Ok(())
 }
 
-fn write_allwhy(a: &ReplayArgs, text: &str) -> Result<(), String> {
+fn write_allwhy(a: &ReplayArgs, text: &str, frames: &[usize], abort: Option<(usize, &str)>) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, BufWriter, Write};
     let filename = a.frame.map_or_else(|| "allwhy.txt".to_owned(), |i| format!("allwhy-{i}.txt"));
     let path = a.out.join(filename);
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut out = BufWriter::new(std::fs::File::create(&path)?);
+        out.write_all(text.as_bytes())?;
+        if a.what_if {
+            if let Some((frame, reason)) = abort {
+                writeln!(out, "whatif_session=aborted frame={frame} reason={reason:?} coverage=incomplete")?;
+            } else {
+                writeln!(out, "whatif_session={} completed_frames={}", if frames.is_empty() { "empty" } else { "fenced" }, frames.len())?;
+            }
+            let mut line = Vec::new();
+            for &frame in frames {
+                let mut input = BufReader::new(std::fs::File::open(a.out.join(format!("allreasons-{frame}.txt")))?);
+                loop {
+                    line.clear();
+                    if input.read_until(b'\n', &mut line)? == 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame {frame} has no WhatIf section")));
+                    }
+                    if line.starts_with(b"# WHATIF v1 frame=") {
+                        out.write_all(&line)?;
+                        std::io::copy(&mut input, &mut out)?;
+                        break;
+                    }
+                }
+            }
+        }
+        out.flush()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))?;
     print!("{text}");
     Ok(())
 }
@@ -864,13 +919,20 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, prt_pictures: false, gpu_time: false });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, what_if: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, prt_pictures: false, gpu_time: false });
         let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
         assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
         assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--dump-image", "nope"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--dump-image", "display", "--census"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--run-all"])).unwrap().run_all);
+        assert!(parse_replay_args(&s(&["save", "--run-all"])).unwrap().what_if);
+        let a = parse_replay_args(&s(&["save", "--run-all", "--no-what-if", "--prt-pictures"])).unwrap();
+        assert!(!a.what_if && a.prt_pictures);
+        assert!(parse_replay_args(&s(&["save", "--what-if"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--what-if", "--census"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--run-all", "--what-if", "--store-input", "cap"])).is_err());
+        assert!(parse_replay_args(&s(&["save", "--run-all", "--what-if", "--no-what-if"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--compare-gimg"])).unwrap().compare_gimg);
         assert!(parse_replay_args(&s(&["save", "--compare-gimg", "--census"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--run-all", "--census"])).is_err());

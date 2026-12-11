@@ -267,6 +267,9 @@ pub trait Arena {
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
+    fn what_if_byte(&self, _addr: u64) -> Option<u8> {
+        None
+    }
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
     /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
     /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is
@@ -503,6 +506,10 @@ pub trait Recorder {
     /// between them wrote memory. Resolves of descriptor words are batched across commands only while it holds still.
     fn write_epoch(&self) -> u64 {
         0
+    }
+    /// Command-time replay probe. An unavailable recorder leaves a named residual.
+    fn what_if_transfer_cmd(&self) -> Option<vk::CommandBuffer> {
+        None
     }
     /// The resolver's job budget for the optional replay picture batch.
     fn picture_resolve_jobs(&self) -> Option<usize> {
@@ -1034,6 +1041,13 @@ impl<'a> UnrunBook<'a> {
             Kind::None => None,
             Kind::Replay(u) => Some(u),
             Kind::Live(_, d) => Some(d),
+        }
+    }
+
+    pub(super) fn what_if_replay_book(&self) -> &Unrun {
+        match &self.0 {
+            Kind::Replay(book) => book,
+            _ => unreachable!("WhatIf is selected only for saved replay"),
         }
     }
 
@@ -2384,6 +2398,8 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
+    /// Used only by the setup-selected diagnostic replay.
+    fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)

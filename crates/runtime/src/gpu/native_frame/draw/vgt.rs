@@ -239,6 +239,39 @@ pub(super) fn observe_initiator(v: u32, source: u32, evidence: &mut super::allwh
     }
 }
 
+pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Option<u32>, shadow: &mut super::allwhy::what_if::Scope) {
+    use super::allwhy::what_if::{Outcome, Rule};
+    let mut check = |rule, part, word: Option<u32>, mask, expected, name| {
+        let outcome = word.map_or(Outcome::MaskEqual { mask, expected }, |value| Outcome::Exact(value & mask == expected));
+        shadow.named(at, rule, part, outcome, word.map(u64::from), Some(name));
+    };
+    let source = if indexed { 0 } else { 2 };
+    for (part, &(mask, name)) in INITIATOR_FIELDS.iter().enumerate() {
+        check(Rule::DrawInitiator, part as u8, initiator, mask, source & mask, name);
+    }
+    let word = |addr| regs.proven_addr(addr).then(|| absolute_word(regs, addr));
+    let mut part = 0;
+    for &(mask, expected, name) in STAGE_RULES {
+        check(Rule::DrawVgtState, part, word(0x28b54), mask, expected, name);
+        part += 1;
+    }
+    for &(addr, expected, name) in INDEX_IDENTITY {
+        check(Rule::DrawVgtState, part, word(addr), u32::MAX, expected, name);
+        part += 1;
+    }
+    for &(addr, mask, name) in ZERO_CTX.iter().chain(ZERO_UC) {
+        check(Rule::DrawVgtState, part, word(addr), mask, 0, name);
+        part += 1;
+    }
+    let known = word(0x28a94);
+    if indexed || known.is_some() {
+        check(Rule::DrawVgtState, part, known, if indexed { !1 } else { 2 }, 0, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    }
+    if let Some(class) = word(0x30908).and_then(|prim| out_prim_class(prim & 0x3f)) {
+        check(Rule::DrawVgtState, part + 1, word(0x28a6c), 0x3f, class, OUT_PRIM_DIFFERS);
+    }
+}
+
 /// AMD's CIK 3D Registers, pp. 28–29, describes the 32-bit index adder and the min/max clamp applied after it. The AGC context
 /// clear image programs the unsigned identity (MAX all ones, MIN and OFFSET zero). Mesa radeonsi's
 /// `si_init_cs_preamble_state` sets the same triplet for GFX9. Mesa `gfx103.json` defines the full-width GFX10.3 context fields.

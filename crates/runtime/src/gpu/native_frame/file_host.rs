@@ -1006,6 +1006,12 @@ impl FileHost {
         self.gather(a, out, None);
     }
 
+    /// Replay diagnostic input already resident in the host. Leave the block
+    /// cache and canonical hole ledger untouched when data is missing.
+    pub(super) fn what_if_byte(&self, addr: u64) -> Option<u8> {
+        self.fast::<1>(addr).map(|[byte]| byte)
+    }
+
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
         self.wrote.lock().add(a, a.saturating_add(data.len() as u64));

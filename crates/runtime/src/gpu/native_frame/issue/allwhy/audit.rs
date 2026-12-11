@@ -505,3 +505,138 @@ fn audit_rejects_unclassified_writes_and_stale_routes() {
     assert_eq!(errors.len(), BOUNDARIES.len());
     assert!(errors.iter().all(|e| e.contains("stale route")));
 }
+
+/// Crosswalk for the newly shared pure predicates. Discovery starts with their
+/// owners and follows unambiguous local calls, including into a new file.
+/// This extends the audit for these leaves. The report keeps the wider
+/// inventory open until the other routes have independently checked contracts.
+struct WhatIfRoute<'a> {
+    file: &'a str,
+    owner: &'a str,
+    body: &'a str,
+    disposition: WhatIfDisposition,
+}
+
+#[derive(Clone, Copy)]
+enum WhatIfDisposition {
+    Rule { witness: fn() -> (bool, bool) },
+    Forward,
+    Census,
+}
+
+fn inspect_what_if_routes(sources: &BTreeMap<String, String>, roots: &[&str], routes: &[WhatIfRoute<'_>]) -> Vec<String> {
+    let streams = sources.iter().map(|(path, text)| (path.as_str(), production(text))).collect::<Vec<_>>();
+    let mut owners = BTreeMap::<&str, Vec<(&str, Function<'_>)>>::new();
+    for (path, stream) in &streams {
+        for function in functions(stream) {
+            owners.entry(function.name).or_default().push((path, function));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut todo = roots.to_vec();
+    let mut errors = Vec::new();
+    while let Some(owner) = todo.pop() {
+        if !visited.insert(owner) {
+            continue;
+        }
+        let Some(entries) = owners.get(owner) else {
+            errors.push(format!("missing owner {owner}"));
+            continue;
+        };
+        let [entry] = entries.as_slice() else {
+            errors.push(format!("ambiguous owner {owner}"));
+            continue;
+        };
+        let (file, function) = entry;
+        let matches = routes.iter().enumerate().filter(|(_, r)| r.file == *file && r.owner == owner).collect::<Vec<_>>();
+        let [(index, route)] = matches.as_slice() else {
+            errors.push(format!("{file}::{owner} needs exactly one contract"));
+            continue;
+        };
+        seen.insert(*index);
+        if !function.body.iter().map(|t| t.text).eq(tokens(route.body).iter().map(|t| t.text)) {
+            errors.push(format!("{file}::{owner} changed decisions or delivery"));
+        }
+        let calls = function.body.windows(2).enumerate().filter_map(|(i, p)| {
+            let unqualified = i == 0 || !matches!(function.body[i - 1].text, "." | "::");
+            (unqualified && p[1].text == "(" && p[0].text != owner && owners.contains_key(p[0].text))
+                .then_some(p[0].text)
+        }).collect::<Vec<_>>();
+        match route.disposition {
+            WhatIfDisposition::Rule { witness } if witness() == (true, true) => {}
+            WhatIfDisposition::Census => {}
+            WhatIfDisposition::Rule { .. } => errors.push(format!("{file}::{owner} lacks a pass or refusal witness")),
+            WhatIfDisposition::Forward if calls.len() == 1 => {}
+            WhatIfDisposition::Forward => errors.push(format!("{file}::{owner} lacks a unique forward destination")),
+        }
+        todo.extend(calls);
+    }
+    for (index, route) in routes.iter().enumerate() {
+        if !seen.contains(&index) {
+            errors.push(format!("unused contract {}::{}", route.file, route.owner));
+        }
+    }
+    errors
+}
+
+#[test]
+fn what_if_shared_leaf_routes_keep_their_reviewed_predicates() {
+    use super::super::barrier::{cp_copy_length, cp_dword_aligned};
+    use crate::gpu::native_frame::{compute::{dispatch_base_fits, dispatch_start_aligned}, pm4_min::payload_fits};
+    use crate::hle::libs::agc_cmd::op;
+    let leaves = [
+        WhatIfRoute { file: "issue/barrier.rs", owner: "cp_copy_length", body: "src == dst && src != 0",
+            disposition: WhatIfDisposition::Rule { witness: || (cp_copy_length(4, 4), !cp_copy_length(0, 0) && !cp_copy_length(4, 8)) } },
+        WhatIfRoute { file: "issue/barrier.rs", owner: "cp_dword_aligned", body: "byte_offset_or_len % 4 == 0",
+            disposition: WhatIfDisposition::Rule { witness: || (cp_dword_aligned(16), (17..=19).all(|offset| !cp_dword_aligned(offset))) } },
+        WhatIfRoute { file: "compute.rs", owner: "dispatch_base_fits", body: "base < max && count <= max - base",
+            disposition: WhatIfDisposition::Rule { witness: || (dispatch_base_fits(1, 5, 6), !dispatch_base_fits(1, 6, 6) && !dispatch_base_fits(6, 0, 6)) } },
+        WhatIfRoute { file: "compute.rs", owner: "dispatch_start_aligned", body: "start % local == 0",
+            disposition: WhatIfDisposition::Rule { witness: || (dispatch_start_aligned(14, 7), !dispatch_start_aligned(15, 7)) } },
+        WhatIfRoute { file: "pm4_min.rs", owner: "payload_fits", body: "words >= u64::from(PAYLOAD_MIN[opcode as usize & 255])",
+            disposition: WhatIfDisposition::Rule { witness: || (payload_fits(op::SET_BASE, 3), !payload_fits(op::SET_BASE, 2)) } },
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let mut sources = BTreeMap::new();
+    rust_sources(&root, &root, &mut sources);
+    let errors = inspect_what_if_routes(&sources, &leaves.iter().map(|r| r.owner).collect::<Vec<_>>(), &leaves);
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn what_if_audit_rejects_hidden_checks_and_unwitnessed_routes() {
+    const LEAF: &str = r#"if !guard() { return Err("bad_guard"); } finish()?; census(); Ok(())"#;
+    let fixture = |body: &str| BTreeMap::from([
+        ("reader.rs".to_owned(), format!("fn entry() {{ leaf() }} fn leaf() {{ {body} }}")),
+        ("finish.rs".to_owned(), "fn finish() { closed() } fn closed() { if !complete { return Err(\"deferred_failure\"); } Ok(()) }".to_owned()),
+        ("census.rs".to_owned(), "fn census() { add(1); }".to_owned()),
+    ]);
+    let pass = WhatIfDisposition::Rule { witness: || (true, true) };
+    let routes = [
+        WhatIfRoute { file: "reader.rs", owner: "entry", body: "leaf()", disposition: WhatIfDisposition::Forward },
+        WhatIfRoute { file: "reader.rs", owner: "leaf", body: LEAF, disposition: pass },
+        WhatIfRoute { file: "finish.rs", owner: "finish", body: "closed()", disposition: WhatIfDisposition::Forward },
+        WhatIfRoute { file: "finish.rs", owner: "closed", body: r#"if !complete { return Err("deferred_failure"); } Ok(())"#, disposition: pass },
+        WhatIfRoute { file: "census.rs", owner: "census", body: "add(1);", disposition: WhatIfDisposition::Census },
+    ];
+    let inspect = |sources: &BTreeMap<String, String>| inspect_what_if_routes(sources, &["entry"], &routes);
+    assert!(inspect(&fixture(LEAF)).is_empty());
+    for body in [
+        format!("if early {{ return Ok(()); }} {LEAF}"),
+        format!("if !guard() {{ return Err(\"bad_guard\"); }} {LEAF}"),
+        LEAF.replace("guard()", "guard() && hidden_sibling()"),
+        LEAF.replace(r#"return Err("bad_guard");"#, "let dynamic = source(); let mut alias = &mut taints; alias.insert(dynamic); return Err(dynamic);"),
+        LEAF.replace("finish()?;", "finish()?; if late_error { return Err(\"late\"); }"),
+    ] {
+        assert!(!inspect(&fixture(&body)).is_empty(), "{body}");
+    }
+    let mut new_module = fixture(LEAF);
+    new_module.insert("extra.rs".to_owned(), "fn guard() { false }".to_owned());
+    assert!(inspect(&new_module).iter().any(|message| message.contains("extra.rs::guard")), "{:?}", inspect(&new_module));
+    new_module.insert("extra2.rs".to_owned(), "fn guard() { true }".to_owned());
+    assert!(inspect(&new_module).iter().any(|message| message.contains("ambiguous owner guard")));
+    let mut unwitnessed = routes;
+    unwitnessed[1].disposition = WhatIfDisposition::Rule { witness: || (false, true) };
+    assert!(inspect_what_if_routes(&fixture(LEAF), &["entry"], &unwitnessed).iter().any(|reason| reason.contains("lacks a pass")));
+}

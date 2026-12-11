@@ -480,6 +480,164 @@ pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacke
     }
 }
 
+/// Pure packet facts are available before shader registration, store lookup or placement.
+pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket, &'static str>, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope) {
+    use allwhy::what_if::{Outcome, Rule};
+    let Ok(d) = packet else {
+        shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Unresolved("dispatch_packet_not_decoded"), None);
+        return;
+    };
+    shadow.check(at, Rule::Predication, 0, Outcome::Exact(!d.predicated), None);
+    if d.predicated {
+        shadow.check(at, Rule::DispatchEnable, 0, Outcome::Unresolved("dispatch_predicate_unproved"), None);
+        return;
+    }
+    let executes = !shader_en_clear_noop(d.initiator);
+    shadow.check(at, Rule::DispatchEnable, 0, Outcome::Selector { taken: executes, route: "dispatch_evaluated" }, Some(u64::from(d.initiator)));
+    if !executes {
+        shadow.check(at, Rule::DispatchInitiator, 0, Outcome::NotApplicable("shader_enable_clear"), None);
+        return;
+    }
+    let initiator = initiator_refusal(d.initiator);
+    shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Exact(initiator.is_none()), initiator.and_then(|(_, bits)| bits).map(u64::from));
+    for axis in 0..3 {
+        let index = REG_NUM_THREAD_X + axis;
+        let word = regs.proven_addr(sh_address(index)).then(|| regs.get(Space::Sh, index));
+        shadow.check(at, Rule::DispatchPartial, axis as u8,
+            word.map_or(Outcome::Interval { pass_through: 0xffff }, |w| Outcome::Exact(w >> 16 == 0)), word.map(u64::from));
+    }
+    let (start, local) = what_if_launch_regs(d, regs);
+    let thread = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
+    let Some(dim) = d.groups else {
+        if let (Some(range), Some(max_groups)) = (d.indirect, max)
+            && range.len == 12 && range.base.checked_add(range.len).is_some() {
+            shadow.early_indirect(at, range, allwhy::what_if::Indirect {
+                values: [None; 3], partial: [(0, 0); 3], local, max_groups, start, threads: thread, epoch: 0,
+            });
+        }
+        return;
+    };
+    let mut base = [None; 3];
+    let mut count = [None; 3];
+    let mut past_end = false;
+    let mut aligned = true;
+    for axis in 0..3 {
+        match (thread, start[axis], local[axis]) {
+            (false, Some(start), _) => {
+                base[axis] = Some(start);
+                count[axis] = Some(dim[axis].saturating_sub(start));
+                past_end |= dim[axis] < start;
+                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::NotApplicable("group_dimensions"), None);
+            }
+            (true, Some(start), Some(local)) => {
+                let local = local.max(1);
+                let axis_aligned = dispatch_start_aligned(start, local);
+                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::Exact(axis_aligned), Some(u64::from(start)));
+                aligned &= axis_aligned;
+                base[axis] = Some(start / local);
+                count[axis] = Some(dim[axis].div_ceil(local).saturating_sub(start / local));
+                past_end |= dim[axis] < start;
+            }
+            _ => {
+                aligned = false;
+                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::Unresolved("direct_launch_register_unproved"), None);
+            }
+        }
+    }
+    let empty = past_end || count.contains(&Some(0));
+    let guard = if !aligned {
+        Outcome::Unresolved("direct_launch_alignment_unproved_or_refused")
+    } else if empty {
+        Outcome::Exact(true)
+    } else if count.iter().all(Option::is_some) {
+        Outcome::Exact(false)
+    } else {
+        Outcome::Unresolved("direct_launch_count_unproved")
+    };
+    let zero = match guard {
+        Outcome::Exact(taken) => Outcome::Selector { taken, route: "zero_or_past_end" },
+        other => other,
+    };
+    shadow.check(at, Rule::DispatchZero, 0, zero, None);
+    let any_base = base.iter().any(|value| value.is_some_and(|n| n != 0));
+    for axis in 0..3 {
+        let outcome = match (guard, any_base, base[axis], count[axis], max) {
+            (Outcome::Exact(true), _, _, _, _) => Outcome::NotApplicable("zero_or_past_end"),
+            (Outcome::Exact(false), false, _, _, _) => Outcome::NotApplicable("no_base"),
+            (Outcome::Exact(false), true, Some(base), Some(count), Some(max)) => Outcome::Exact(dispatch_base_fits(base, count, max[axis])),
+            _ => Outcome::Unresolved("direct_launch_or_device_offer_unproved"),
+        };
+        shadow.check(at, Rule::DirectBase, axis as u8, outcome, base[axis].map(u64::from));
+    }
+}
+
+fn what_if_launch_regs(d: &DispatchPacket, regs: &Regs) -> ([Option<u32>; 3], [Option<u32>; 3]) {
+    let sh = |index| regs.proven_addr(sh_address(index)).then(|| regs.get(Space::Sh, index));
+    let start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [Some(0); 3] }
+        else { std::array::from_fn(|axis| sh(REG_START_X + axis as u32)) };
+    let local = std::array::from_fn(|axis| sh(REG_NUM_THREAD_X + axis as u32).map(|word| word & 0xffff));
+    (start, local)
+}
+
+pub(super) fn what_if_arguments(
+    at: At, d: &DispatchPacket, regs: &Regs, io: &super::issue::seam::Io<'_>, images: &dyn ImageStore,
+    unrun: &Unrun, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope,
+) {
+    use allwhy::what_if::{Indirect, Outcome, Rule};
+    let Some(range) = d.indirect else { return; };
+    if d.predicated || shader_en_clear_noop(d.initiator) {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::NotApplicable("dispatch_suppressed"), None);
+        return;
+    }
+    let arena = io.arena;
+    let placed = arena.locate(range);
+    shadow.result(at, Rule::ArgumentPlacement, 0, placed.map(|_| ()));
+    let Some(max_groups) = max else {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
+        return;
+    };
+    if range.len != 12 || range.base.checked_add(range.len).is_none() {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
+        return;
+    }
+    let (start, local) = what_if_launch_regs(d, regs);
+    let image_sync_owed = images.guest_sync_owed(arena, range);
+    let partial = std::array::from_fn(|axis| {
+        let mut known = 0;
+        let mut value = 0;
+        if !image_sync_owed {
+            for offset in 0..4 {
+                let byte = GuestRange { base: range.base + 4 * axis as u64 + offset, len: 1 };
+                if !unrun.covers(byte) && !arena.gpu_written(byte) && !arena.gpu_image_dirty(byte)
+                    && arena.save_hole(byte).is_none() && let Some(bits) = arena.what_if_byte(byte.base) {
+                    known |= 0xff << (8 * offset);
+                    value |= u32::from(bits) << (8 * offset);
+                }
+            }
+        }
+        (known, value)
+    });
+    let values = partial.map(|(known, value)| (known == u32::MAX).then_some(value));
+    let facts = Indirect {
+        values, partial, local, start, max_groups, threads: d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0, epoch: io.rec.write_epoch(),
+    };
+    shadow.indirect(at, range, unrun, facts);
+    if unrun.covers(range) && arena.gpu_written(range) && values.contains(&None) {
+        // Only capture an ordered buffer version. An image synchronization or
+        // a page rewrite can replace the contents the canonical command sees.
+        let source = placed.and_then(|src| {
+            if image_sync_owed || arena.save_hole(range).is_some() || arena.gpu_image_dirty(range) {
+                return Err("snapshot_source_version_unproved");
+            }
+            if src.offset % 4 != 0 || src.len != 12 {
+                return Err("snapshot_source_extent_unproved");
+            }
+            Ok(src)
+        });
+        shadow.snapshot(at, range, facts, source, &*io.rec);
+    }
+}
+
 fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -> Option<[u32; 3]> {
     let mut all_proved = true;
     let mut any_partial = false;
@@ -576,7 +734,7 @@ pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32
     for k in 0..3 {
         if thread {
             let l = local[k].max(1);
-            if start[k] % l != 0 {
+            if !dispatch_start_aligned(start[k], l) {
                 return Err(refusal::DISPATCH_START_NOT_GROUP_ALIGNED);
             }
             whole_threads &= dim[k] % l == 0;
@@ -589,10 +747,23 @@ pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32
     }
     let past_end = (0..3).any(|k| dim[k] < start[k]);
     let count = [end[0].saturating_sub(base[0]), end[1].saturating_sub(base[1]), end[2].saturating_sub(base[2])];
-    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| base[k] >= max[k] || count[k] > max[k] - base[k]) {
+    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| !dispatch_base_fits(base[k], count[k], max[k])) {
         return Err(refusal::DISPATCH_BASE_OVER_LIMIT);
     }
     Ok(DirectLaunch { base, end, count, past_end, whole_threads })
+}
+
+#[inline(always)]
+pub(super) fn dispatch_start_aligned(start: u32, local: u32) -> bool {
+    start % local == 0
+}
+
+#[inline(always)]
+pub(super) fn dispatch_base_fits(base: u32, count: u32, max: u32) -> bool {
+    // VUID-vkCmdDispatchBase-baseGroupX-00421 (likewise Y/Z): "must be less
+    // than" the corresponding maxComputeWorkGroupCount. The count is bounded
+    // by the remaining groups from base (VUIDs 00424 through 00426).
+    base < max && count <= max - base
 }
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
@@ -4533,6 +4704,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
 
 impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P> {
     fn take_table_census(&mut self) -> Option<TableExtentCounts> { self.table_census.take() }
+
+    fn what_if_group_limits(&self) -> Option<[u32; 3]> { Some(self.gpu.max_group_count()) }
 
     fn begin_frame(&mut self) {
         self.new_frame();

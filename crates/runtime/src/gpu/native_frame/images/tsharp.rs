@@ -444,6 +444,21 @@ pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
     })
 }
 
+pub(in crate::gpu::native_frame) fn what_if_components(
+    shadow: &mut super::super::issue::allwhy::what_if::Scope, at: super::super::compute::At,
+    selectors: [Option<u16>; 4],
+) {
+    use super::super::issue::allwhy::what_if::{Outcome, Rule};
+    // RDNA2 ISA Table 45: DST_SEL_{X,Y,Z,W} are each three bits. The
+    // Vulkan mapping uses the same strict component() rule for all eight.
+    let pass_bits = (0..8).filter(|&sel| component(sel).is_some()).fold(0, |bits, sel| bits | (1 << sel));
+    for (channel, selector) in selectors.into_iter().enumerate() {
+        let outcome = selector.map_or(Outcome::Finite { encodings: 8, pass_bits },
+            |sel| Outcome::Exact(component(sel).is_some()));
+        shadow.check(at, Rule::TextureSelect, channel as u8, outcome, selector.map(u64::from));
+    }
+}
+
 pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::ComponentSwizzle::IDENTITY, g: vk::ComponentSwizzle::IDENTITY, b: vk::ComponentSwizzle::IDENTITY, a: vk::ComponentSwizzle::IDENTITY };
 
 /// The array layers a T#'s view names (first, count), as `texture_spec` derives them (a 2D or 3D view is layer 0 alone);

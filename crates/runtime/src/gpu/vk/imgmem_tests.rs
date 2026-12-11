@@ -34,6 +34,9 @@ enum Disposition {
 const SITES: &[(&str, usize, usize, Disposition)] = &[
     ("native_frame/images/memplace.rs", 1, 1, Disposition::Placer),
     ("native_frame/images/sparse/attempt.rs", 0, 1, Disposition::SparsePagePool),
+    // WhatIf uses a dedicated replay readback buffer on a coherent host heap
+    // whose reported headroom can accommodate the bounded allocation.
+    ("native_frame/issue/allwhy/what_if/transfer.rs", 1, 0, Disposition::NotAnImage),
     ("native_frame/prtpics/gpu.rs", 1, 0, Disposition::NotAnImage),
     ("native_frame/submit/device.rs", 1, 0, Disposition::SparsePagePool),
     ("vk/imgmem.rs", 0, 1, Disposition::ImgMem),

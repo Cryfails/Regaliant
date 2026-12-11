@@ -1,6 +1,7 @@
 //! Command evidence from a single run-all replay. The original holes and verdicts still belong to the scheduler.
 #[cfg(test)]
 mod audit;
+pub(crate) mod what_if;
 
 use super::seam::{Hole, Reason};
 use crate::gpu::native_frame::compute::{At, GuestRange, Verdict, cmd_name};
@@ -14,6 +15,7 @@ pub(crate) trait ReplayDiagnostics: 'static {
     const ENABLED: bool;
     type Images: ImageDiagnostics;
     type Census: Census;
+    type WhatIf: what_if::Policy;
     type Frame;
     type Totals: Default;
     type ReaderPacket: Default;
@@ -23,6 +25,7 @@ pub(crate) trait ReplayDiagnostics: 'static {
     fn start(totals: &Self::Totals, index: usize) -> Self::Frame;
     // Called only in a compile-time enabled arm.
     fn collecting(frame: &mut Self::Frame) -> &mut Frame;
+    fn what_if(frame: &mut Self::Frame) -> &mut what_if::Scope;
     fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String>;
     fn text(totals: &Self::Totals) -> Option<String>;
     // Only used in the enabled reader, including when returning from a nested buffer.
@@ -43,6 +46,7 @@ impl ReplayDiagnostics for NoDiag {
     const ENABLED: bool = false;
     type Images = NoDiag;
     type Census = NoDiag;
+    type WhatIf = what_if::Off;
     type Frame = ();
     type Totals = ();
     type ReaderPacket = ();
@@ -53,6 +57,7 @@ impl ReplayDiagnostics for NoDiag {
     fn start(_: &(), _: usize) {}
 
     fn collecting(_: &mut ()) -> &mut Frame { unreachable!("diagnostics disabled") }
+    fn what_if(_: &mut ()) -> &mut what_if::Scope { unreachable!("WhatIf disabled") }
 
     #[inline(always)]
     fn finish(_: (), _: &mut ()) -> Option<String> { None }
@@ -66,28 +71,76 @@ impl ReplayDiagnostics for NoDiag {
 }
 
 pub(in crate::gpu::native_frame) type Collect = Collector<ReplayCensus, ImageDiagnosticsOn>;
+pub(in crate::gpu::native_frame) type CollectWithWhatIf = Collector<ReplayCensus, ImageDiagnosticsOn, what_if::On>;
 
-pub(in crate::gpu::native_frame) struct Collector<C, I>(std::marker::PhantomData<(C, I)>);
+pub(in crate::gpu::native_frame) struct Collector<C, I, W = what_if::Off>(std::marker::PhantomData<(C, I, W)>);
 
-impl<C: Census, I: ImageDiagnostics> ReplayDiagnostics for Collector<C, I> {
+pub(in crate::gpu::native_frame) struct Collected<W: what_if::Policy> {
+    canonical: Frame,
+    what_if: W::Frame,
+}
+
+// Existing image fixtures use the ordinary collector as a Frame.
+#[cfg(test)]
+impl std::ops::Deref for Collected<what_if::Off> {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame { &self.canonical }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for Collected<what_if::Off> {
+    fn deref_mut(&mut self) -> &mut Frame { &mut self.canonical }
+}
+
+pub(in crate::gpu::native_frame) struct CollectedTotals<W: what_if::Policy> {
+    canonical: Totals,
+    what_if: W::Totals,
+}
+
+impl<W: what_if::Policy> Default for CollectedTotals<W> {
+    fn default() -> Self {
+        Self { canonical: Totals::default(), what_if: W::Totals::default() }
+    }
+}
+
+impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for Collector<C, I, W> {
     const ENABLED: bool = true;
     type Images = I;
     type Census = C;
-    type Frame = Frame;
-    type Totals = Totals;
+    type WhatIf = W;
+    type Frame = Collected<W>;
+    type Totals = CollectedTotals<W>;
     type ReaderPacket = Option<(At, u32, bool)>;
     type CpPacket = parking_lot::Mutex<Option<(At, u32, bool)>>;
     type CpWrites = Vec<CpWrite>;
 
-    fn start(totals: &Totals, index: usize) -> Frame { totals.frame(index) }
-
-    fn collecting(frame: &mut Frame) -> &mut Frame { frame }
-
-    fn finish(frame: Frame, totals: &mut Totals) -> Option<String> {
-        Some(frame.report(totals))
+    fn start(totals: &Self::Totals, index: usize) -> Self::Frame {
+        Collected { canonical: totals.canonical.frame(index), what_if: W::Frame::default() }
     }
 
-    fn text(totals: &Totals) -> Option<String> { Some(totals.text()) }
+    fn collecting(frame: &mut Self::Frame) -> &mut Frame { &mut frame.canonical }
+    fn what_if(frame: &mut Self::Frame) -> &mut what_if::Scope { W::collecting(&mut frame.what_if) }
+
+    fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String> {
+        if W::ENABLED {
+            let mut what_if = String::new();
+            W::finish(frame.what_if, &frame.canonical, &mut totals.what_if, &mut what_if);
+            let mut text = frame.canonical.report(&mut totals.canonical);
+            text.push_str(&what_if);
+            Some(text)
+        } else {
+            Some(frame.canonical.report(&mut totals.canonical))
+        }
+    }
+
+    fn text(totals: &Self::Totals) -> Option<String> {
+        let mut text = totals.canonical.text();
+        if W::ENABLED {
+            W::text(&totals.what_if, &mut text);
+        }
+        Some(text)
+    }
 
     fn packet(slot: &mut Self::ReaderPacket) -> &mut Self::ReaderPacket { slot }
     fn cp_packet(slot: &Self::CpPacket) -> &Self::CpPacket { slot }
@@ -101,6 +154,7 @@ impl ReplayDiagnostics for StrictCensus {
     const ENABLED: bool = false;
     type Images = super::super::images::ImageCensusOnly;
     type Census = ReplayCensus;
+    type WhatIf = what_if::Off;
     type Frame = ();
     type Totals = ();
     type ReaderPacket = ();
@@ -109,6 +163,7 @@ impl ReplayDiagnostics for StrictCensus {
 
     fn start(_: &(), _: usize) {}
     fn collecting(_: &mut ()) -> &mut Frame { unreachable!("AllWhy disabled") }
+    fn what_if(_: &mut ()) -> &mut what_if::Scope { unreachable!("WhatIf disabled") }
     fn finish(_: (), _: &mut ()) -> Option<String> { None }
     fn text(_: &()) -> Option<String> { None }
     fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("AllWhy disabled") }
@@ -179,6 +234,11 @@ pub(crate) fn check_parity(fixture: impl ParityFixture) {
         assert_eq!(baseline, fixture.run::<Collect, Off>(run_all));
         assert_eq!(baseline, fixture.run::<Collect, Record>(run_all));
     }
+    type ShadowOnly = Collector<NoDiag, ImageAllWhyOnly, what_if::On>;
+    assert_eq!(fixture.run::<AllWhyOnly, Off>(true), fixture.run::<ShadowOnly, Off>(true));
+    assert_eq!(fixture.run::<AllWhyOnly, Record>(true), fixture.run::<ShadowOnly, Record>(true));
+    assert_eq!(fixture.run::<Collect, Off>(true), fixture.run::<CollectWithWhatIf, Off>(true));
+    assert_eq!(fixture.run::<Collect, Record>(true), fixture.run::<CollectWithWhatIf, Record>(true));
 }
 
 type Name = Arc<str>;
@@ -218,7 +278,7 @@ pub(crate) struct WriterRef {
     pub cmd: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ImageWork {
     Texture([u32; 8], bool),
     Target(Option<u32>),
@@ -684,6 +744,10 @@ impl Frame {
 
     pub(in crate::gpu::native_frame) fn start(&mut self, at: At, opcode: u32) -> &mut Evidence {
         &mut self.row(at, opcode).evidence
+    }
+
+    pub(super) fn opcode(&self, at: At) -> Option<u32> {
+        self.index.get(&(at.queue, at.seq)).map(|&index| self.rows[index].opcode)
     }
 
     pub(super) fn reader_finding(&mut self, packet: Option<(At, u32, bool)>, name: &'static str, detail: u32) {

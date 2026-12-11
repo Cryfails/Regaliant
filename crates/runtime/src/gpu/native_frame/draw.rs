@@ -3116,21 +3116,107 @@ fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static s
 /// VGT_INDEX_TYPE (uconfig 0x243, bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; AMD's `VGT_INDEX_TYPE_MODE`): the Vulkan type
 /// and the index width in bytes. The 8-bit type needs an extension this lane does not use.
 fn index_type_of(regs: &Regs) -> Result<(vk::IndexType, u64), &'static str> {
-    match regs.get(Space::Uc, 0x243) & 3 {
+    index_type_encoding(regs.get(Space::Uc, 0x243) & 3)
+}
+
+#[inline(always)]
+fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str> {
+    match value {
         0 => Ok((vk::IndexType::UINT16, 2)),
         1 => Ok((vk::IndexType::UINT32, 4)),
         _ => Err(refusal::INDEX_TYPE_UNSUPPORTED),
     }
 }
 
+pub(super) fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
+    use allwhy::what_if::{Outcome, Rule};
+    shadow.check(at, Rule::DrawPredication, 0, Outcome::Exact(!c.predicated), None);
+    if c.predicated {
+        shadow.check(at, Rule::DrawRoute, 0, Outcome::Unresolved("draw_predicate_unproved"), None);
+        return;
+    }
+    let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
+    match mode {
+        Some(mode) => shadow.check(at, Rule::DrawRoute, 0,
+            Outcome::Selector { taken: mode == targets::CB_MODE_RESOLVE, route: "resolve" }, Some(u64::from(mode))),
+        None => shadow.check(at, Rule::DrawRoute, 0,
+            Outcome::Finite { encodings: 8, pass_bits: 1 << targets::CB_MODE_RESOLVE }, None),
+    }
+    if mode == Some(targets::CB_MODE_RESOLVE) {
+        shadow.check(at, Rule::DrawIndexType, 0, Outcome::NotApplicable("cb_resolve"), None);
+    } else if mode.is_none() {
+        shadow.guarded(at, "CB_COLOR_CONTROL.MODE in {0,1}", |shadow| what_if_geometry(at, c, shadow));
+    } else {
+        what_if_geometry(at, c, shadow);
+    }
+}
+
+fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
+    use allwhy::what_if::{Outcome, Rule};
+    let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
+    let initiator = match c.opcode {
+        op::DRAW_INDEX_AUTO => 1,
+        op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 3,
+        op::DRAW_INDEX_2 => 4,
+        op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => 8,
+        _ => {
+            shadow.check(at, Rule::DrawInitiator, 0, Outcome::Unresolved("draw_packet_layout_unknown"), None);
+            return;
+        }
+    };
+    vgt::what_if(at, c.regs, indexed, c.payload.get(initiator).copied(), shadow);
+    if !indexed {
+        shadow.check(at, Rule::DrawIndexType, 0, Outcome::NotApplicable("non_indexed"), None);
+        return;
+    }
+    let regs = c.regs;
+    let width = if regs.proven_addr(0x3090c) {
+        let encoding = regs.get(Space::Uc, 0x243) & 3;
+        let result = index_type_encoding(encoding);
+        shadow.check(at, Rule::DrawIndexType, 0, Outcome::Exact(result.is_ok()), Some(u64::from(encoding)));
+        result.ok().map(|(_, width)| width)
+    } else {
+        let pass_bits = (0..4).filter(|value| index_type_encoding(*value).is_ok()).fold(0, |bits, value| bits | (1 << value));
+        shadow.check(at, Rule::DrawIndexType, 0, Outcome::Finite { encodings: 4, pass_bits }, None);
+        None
+    };
+    let enabled = regs.proven_addr(0x28a94).then(|| targets::ctx(regs, 0x28a94) & 1 != 0);
+    let prim = regs.proven_addr(0x30908).then(|| regs.get(Space::Uc, 0x242) & 0x3f);
+    if enabled == Some(false) || prim.is_some_and(|n| !(1..=6).contains(&n)) {
+        shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::NotApplicable("restart_inactive"), None);
+        return;
+    }
+    let sentinel = regs.proven_addr(0x2840c).then(|| targets::ctx(regs, 0x2840c));
+    let assign = |shadow: &mut allwhy::what_if::Scope, width| {
+        let expected = restart_value(width);
+        let result = sentinel.map_or(Outcome::MaskEqual { mask: u32::MAX, expected }, |word| Outcome::Exact(word == expected));
+        shadow.check(at, Rule::DrawRestartIndex, width as u8, result, sentinel.map(u64::from));
+    };
+    match (enabled, prim, width) {
+        (Some(true), Some(_), Some(width)) => assign(shadow, width),
+        (Some(true), Some(_), None) if !regs.proven_addr(0x3090c) => {
+            shadow.guarded(at, "VGT_INDEX_TYPE.INDEX_TYPE=0", |shadow| assign(shadow, 2));
+            shadow.guarded(at, "VGT_INDEX_TYPE.INDEX_TYPE=1", |shadow| assign(shadow, 4));
+        }
+        _ => shadow.check(at, Rule::DrawRestartIndex, 0, Outcome::Unresolved("restart_selector_or_index_width_unproved"), sentinel.map(u64::from)),
+    }
+}
+
 /// Vulkan fixes the primitive restart index to all ones of the bound index width.
+#[inline(always)]
+fn restart_value(width: u64) -> u32 {
+    // Vulkan Primitive Restart: "the restart index is 0xFFFFFFFF,
+    // 0xFFFF or 0xFF" depending on indexType.
+    if width == 2 { 0xffff } else { u32::MAX }
+}
+
 fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     use targets::ctx;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
     // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
     if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
-        let all_ones = if width == 2 { 0xFFFF } else { 0xFFFF_FFFF };
+        let all_ones = restart_value(width);
         if ctx(regs, 0x2840C) != all_ones {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
         }

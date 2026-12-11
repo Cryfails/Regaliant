@@ -21,12 +21,26 @@ const AUTO: &[u32] = &[3, 2];
 
 pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    packet_and_draw(record);
-    native_stages_and_writers(record);
-    targets_and_device_offer(record);
-    reserved_registers(record);
-    resolve_forms_and_recording(record);
-    colour_pass(record);
+    // A fixture assertion in one producer should leave the other groups' evidence visible.
+    type Fixture = fn(&mut dyn FnMut(&Scope));
+    let fixtures: [(&str, Fixture); 6] = [
+        ("packet and draw", packet_and_draw),
+        ("native stages and writers", native_stages_and_writers),
+        ("targets and device offer", targets_and_device_offer),
+        ("reserved registers", reserved_registers),
+        ("resolve forms and recording", resolve_forms_and_recording),
+        ("colour pass", colour_pass),
+    ];
+    let mut failed = Vec::new();
+    for (name, evaluate) in fixtures {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate(record))).is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "draw witness fixture groups failed: {failed:?}"
+    );
 }
 
 fn expect(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
@@ -278,6 +292,7 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
         // setting while the stored program remains readable for the code-only scan.
         assert!(inputs.write_by_addr(0xb228, gs_rsrc | (u32::from(blocked_interface) << 20)));
         let mut r = rig();
+        r.imgs.depth_needs_binding = bound_depth;
         if missing_backing {
             r.imgs.unavailable_targets.push(DEPTH_BASE);
         }

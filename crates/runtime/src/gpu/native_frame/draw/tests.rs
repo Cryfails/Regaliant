@@ -415,6 +415,7 @@ struct Imgs {
     cut: Option<u64>,
     unavailable_targets: Vec<u64>,
     expired_load: Option<(u64, Rc<Cell<bool>>)>,
+    depth_needs_binding: bool,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -516,11 +517,15 @@ impl seam::ImageStore for Imgs {
         if self.unavailable_targets.contains(&base) {
             return Err("fixture_target_backing_unavailable");
         }
+        self.depth_needs_binding = false;
         let (first, last) = crate::gpu::native_frame::images::depth_view_slices(targets::ctx(regs, 0x28008));
         self.log.borrow_mut().push(format!("depth_target {base:#x} slices {first}..={last}"));
         let mut depth = surface(base, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
         depth.view = vk::ImageView::from_raw(depth.view.as_raw() + ((first as u64) << 32) + ((last as u64) << 45));
         Ok(depth)
+    }
+    fn depth_planned(&self, _: &Regs) -> bool {
+        !self.depth_needs_binding
     }
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
@@ -801,7 +806,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, unavailable_targets: Vec::new(), expired_load: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,

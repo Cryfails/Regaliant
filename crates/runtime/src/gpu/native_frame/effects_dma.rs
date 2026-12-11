@@ -44,7 +44,7 @@
 
 use super::LiveCp;
 use crate::gpu::native_frame::reader::Reader;
-use rdna::seal::{Evaluation, EvaluationPolicy};
+use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
 use std::sync::Arc;
 
 /// A DMA_DATA copy with an increment flag whose source and destination ranges overlap: no source states the result.
@@ -84,21 +84,55 @@ pub(super) const SRC_SEL_SRC_ADDR_USING_L2: u32 = 3;
 /// - `src_sel` 1 (`gds`): refused (with `sas`: `dma_data_src_sel_sas_unmodelled:1`). 2 (`data`): the immediate fill, whole dwords, `sas` must be 0.
 ///   3 (`src_addr_using_l2`): a memory copy whatever `sas` is (`sas` is not read for this source: the form is checked as `sas` 0; the walk counts
 ///   `dma_data_sas_ignored:3`).
-pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool) -> Option<&'static str> {
+#[inline(always)]
+pub(super) fn refuse_form_with<D: super::super::issue::allwhy::ReplayDiagnostics>(
+    src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool, mut reader: Option<&mut Reader<D>>,
+) -> Option<&'static str> {
+    use super::super::issue::allwhy::what_if::Policy as _;
+    if !D::WhatIf::ENABLED {
+        reader = None;
+    }
     let form = SourceForm { src_sel, sas, bytes, saic, daic };
-    if !form.known_selector() {
+
+    // Every source selector still stops at the first incompatible guard.
+    // Diagnostics observe the operative source form after PAL's unused SAS
+    // bit has been masked for L2 sources.
+    macro_rules! source_check {
+        ($check:literal, $premise:literal, $method:ident, $off:ident) => {{
+            const ROW: RowKey<'static> = RowKey {
+                family: "wifcomp", owner: "effects_dma.rs::refuse_form", check: $check,
+                part: "0", prerequisite: $premise,
+            };
+            match reader.as_deref_mut().and_then(|reader| reader.cp_evaluation(ROW, "PAL DMA_DATA source")) {
+                Some(mut evaluation) => form.$method(&mut evaluation),
+                None => form.$off(),
+            }
+        }};
+    }
+    if !source_check!("cp.dma.form.encoding", "DMA_DATA fields decode", known_selector_with, known_selector) {
         Some(DMA_DATA_SRC_SEL_UNDEFINED)
-    } else if let Some(name) = form.source_space_refusal() {
+    } else if let Some(name) = source_check!(
+        "cp.dma.form.source_space", "DMA_DATA source GDS or immediate", source_space_refusal_with, source_space_refusal
+    ) {
         Some(name)
-    } else if !form.supports_source() {
+    } else if !source_check!("cp.dma.form.gds", "DMA_DATA source selector", supports_source_with, supports_source) {
         Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS)
-    } else if form.needs_whole_dwords() && !form.whole_dwords() {
+    } else if form.needs_whole_dwords() && !source_check!(
+        "cp.dma.form.dwords", "DMA_DATA immediate register or no-increment form", whole_dwords_with, whole_dwords
+    ) {
         Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
-    } else if form.register_increment() {
+    } else if source_check!(
+        "cp.dma.form.register_increment", "DMA_DATA register source", register_increment_with, register_increment
+    ) {
         Some(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED)
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool) -> Option<&'static str> {
+    refuse_form_with::<super::super::images::NoDiag>(src_sel, sas, bytes, saic, daic, None)
 }
 
 #[derive(Clone, Copy)]
@@ -465,14 +499,23 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             self.observe_dma_check(Check::DmaWaitLabel, 0, Outcome::NotApplicable("wait_value_stale"), Some(a));
             return name::WAIT_WORD_CPU_REWRITTEN;
         }
-        let known = self.book.known(a);
+        let known = if <D::WhatIf as Policy>::ENABLED {
+            let book = self.book.clone();
+            match self.cp_evaluation(super::WAIT_LABEL_KNOWN_ROW, "WAIT_REG_MEM label history") {
+                Some(mut evaluation) => super::wait_label_known_with(&book, a, &mut evaluation),
+                None => super::wait_label_known_with(&book, a, &mut Evaluation::off()),
+            }
+        } else {
+            super::wait_label_known_with(&self.book, a, &mut Evaluation::off())
+        };
         self.observe_dma_check(Check::DmaWaitLabel, 0, Outcome::Exact(known), Some(a));
         if known {
             self.observe_dma_check(Check::DmaRangeCovers, 0, Outcome::NotApplicable("wait_label_has_writer"), Some(a));
             return name::WAIT_TIMEOUT;
         }
         let may_cover = if <D::WhatIf as Policy>::ENABLED {
-            let checks = self.book.block_written.lock().timeout_checks(a, bytes);
+            let book = self.book.clone();
+            let checks = book.block_written.lock().timeout_replay(self, a, bytes);
             self.observe_dma_timeout(a, bytes, checks);
             checks.may_cover()
         } else {

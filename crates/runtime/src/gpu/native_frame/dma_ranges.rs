@@ -10,6 +10,24 @@
 //! written by a copy (the name the reader gave before this set existed): a fact the set cannot hold is never dropped into the weaker name.
 
 use super::super::compute::At;
+use super::super::issue::allwhy::ReplayDiagnostics;
+use super::super::reader::Reader;
+use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+
+const fn range_row(owner: &'static str, check: &'static str, prerequisite: &'static str) -> RowKey<'static> {
+    RowKey { family: "wifcomp", owner, check, part: "0", prerequisite }
+}
+
+pub(in crate::gpu::native_frame) const INSERT: RowKey<'static> =
+    range_row("dma_ranges.rs::DmaRanges::insert", "cp.dma.range.insert", "booked DMA_DATA or COPY_DATA range");
+const OVERFLOW: RowKey<'static> =
+    range_row("dma_ranges.rs::DmaRanges::covers", "cp.dma.range.overflow", "timeout range query");
+const END: RowKey<'static> =
+    range_row("dma_ranges.rs::DmaRanges::covers", "cp.dma.range.end", "timeout with a decoded address and fixed access width");
+const NONEMPTY: RowKey<'static> =
+    range_row("dma_ranges.rs::DmaRanges::covers", "cp.dma.range.nonempty", "timeout with known access width");
+const COVERS: RowKey<'static> =
+    range_row("dma_ranges.rs::DmaRanges::covers", "cp.dma.range.covers", "timeout range query");
 use super::super::issue::allwhy::what_if::{Outcome, Scope, wifcomp::{Check, Trace}};
 
 /// The most disjoint intervals kept.
@@ -98,16 +116,30 @@ pub struct DmaRanges {
 
 impl DmaRanges {
     /// A copy or fill wrote `[at, at + len)`. A zero length or a range past the address space writes nothing to record.
+    #[inline(always)]
     pub fn insert(&mut self, at: u64, len: u64) -> Insert {
+        self.insert_with(at, len, &mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn insert_with<P: EvaluationPolicy>(
+        &mut self, at: u64, len: u64, evaluation: &mut Evaluation<'_, P>,
+    ) -> Insert {
+        let booking = self.decide_insert(at, len, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.range.insert.use", booking)
+    }
+
+    #[inline(always)]
+    fn decide_insert<P: EvaluationPolicy>(&mut self, at: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> Insert {
         let Some(end) = at.checked_add(len) else {
             self.overflowed = true; // A range that wraps cannot be held as an interval: answer as before.
-            return Insert::Wrapped;
+            return rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.wrapped", Insert::Wrapped);
         };
         if len == 0 {
-            return Insert::Empty;
+            return rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.empty", Insert::Empty);
         }
         if self.overflowed {
-            return Insert::AlreadyOverflowed;
+            return rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.alreadyoverflowed", Insert::AlreadyOverflowed);
         }
         // The first interval that ends at or after `at` (it touches or overlaps, or lies wholly after).
         let lo = self.ranges.partition_point(|r| r.1 < at);
@@ -118,13 +150,13 @@ impl DmaRanges {
             let stop = end.max(self.ranges[hi - 1].1);
             self.ranges[lo] = (start, stop);
             self.ranges.drain(lo + 1..hi);
-            Insert::Merged
+            rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.merged", Insert::Merged)
         } else if self.ranges.len() >= MAX_RANGES {
             self.overflowed = true;
-            Insert::CapacityOverflow
+            rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.capacityoverflow", Insert::CapacityOverflow)
         } else {
             self.ranges.insert(lo, (at, end));
-            Insert::Disjoint
+            rdna::decide!(P, evaluation, "wifcomp.dma.range.insert.disjoint", Insert::Disjoint)
         }
     }
 
@@ -134,10 +166,11 @@ impl DmaRanges {
     }
 
     pub(super) fn coverage(&self, at: u64, len: u64) -> Coverage {
-        if self.overflowed {
+        if !self.usable_with(&mut Evaluation::off()) {
             return Coverage::Overflowed;
         }
-        self.coverage_for(at, at.checked_add(len), len != 0)
+        self.coverage_for(at, endpoint_with(at, len, &mut Evaluation::off()),
+            nonempty_with(len, &mut Evaluation::off()))
     }
 
     #[inline]
@@ -146,7 +179,35 @@ impl DmaRanges {
         if !nonempty {
             return Coverage::Empty;
         }
-        if self.intersects(at, end) { Coverage::Overlap } else { Coverage::Disjoint }
+        self.overlap_with(at, end, &mut Evaluation::off())
+    }
+
+    #[inline(always)]
+    fn usable_with<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        let usable = self.decide_usable(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.range.overflow.use", usable)
+    }
+
+    #[inline(always)]
+    fn decide_usable<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.overflowed {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.range.overflow.lost", false);
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dma.range.overflow.usable", true)
+    }
+
+    #[inline(always)]
+    fn overlap_with<P: EvaluationPolicy>(&self, at: u64, end: u64, evaluation: &mut Evaluation<'_, P>) -> Coverage {
+        let result = self.decide_overlap(at, end, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dma.range.covers.use", result)
+    }
+
+    #[inline(always)]
+    fn decide_overlap<P: EvaluationPolicy>(&self, at: u64, end: u64, evaluation: &mut Evaluation<'_, P>) -> Coverage {
+        if self.intersects(at, end) {
+            return rdna::decide!(P, evaluation, "wifcomp.dma.range.covers.overlap", Coverage::Overlap);
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dma.range.covers.disjoint", Coverage::Disjoint)
     }
 
     fn intersects(&self, at: u64, end: u64) -> bool {
@@ -160,6 +221,37 @@ impl DmaRanges {
         let end = at.checked_add(len);
         let nonempty = len != 0;
         let coverage = if self.overflowed { Coverage::Overflowed } else { self.coverage_for(at, end, nonempty) };
+        TimeoutChecks { coverage, end: end.is_some(), nonempty }
+    }
+
+    /// Follow the actual ledger lookup. The old timeout fields remain
+    /// shadow facts when the lost ledger prevents the lookup.
+    pub(in crate::gpu::native_frame) fn timeout_replay<D: ReplayDiagnostics>(
+        &self, reader: &mut Reader<D>, at: u64, len: u64,
+    ) -> TimeoutChecks {
+        let usable = match reader.cp_evaluation(OVERFLOW, "DMA range ledger") {
+            Some(mut evaluation) => self.usable_with(&mut evaluation),
+            None => self.usable_with(&mut Evaluation::off()),
+        };
+        if !usable {
+            return TimeoutChecks { coverage: Coverage::Overflowed, end: at.checked_add(len).is_some(), nonempty: len != 0 };
+        }
+        let end = match reader.cp_evaluation(END, "DMA range endpoint") {
+            Some(mut evaluation) => endpoint_with(at, len, &mut evaluation),
+            None => endpoint_with(at, len, &mut Evaluation::off()),
+        };
+        let nonempty = match reader.cp_evaluation(NONEMPTY, "DMA range access width") {
+            Some(mut evaluation) => nonempty_with(len, &mut evaluation),
+            None => nonempty_with(len, &mut Evaluation::off()),
+        };
+        let coverage = match (end, nonempty) {
+            (None, _) => Coverage::Wrapped,
+            (_, false) => Coverage::Empty,
+            (Some(end), true) => match reader.cp_evaluation(COVERS, "DMA range overlap") {
+                Some(mut evaluation) => self.overlap_with(at, end, &mut evaluation),
+                None => self.overlap_with(at, end, &mut Evaluation::off()),
+            },
+        };
         TimeoutChecks { coverage, end: end.is_some(), nonempty }
     }
 
@@ -178,6 +270,38 @@ impl DmaRanges {
         self.overflowed
     }
 }
+
+#[inline(always)]
+fn endpoint_with<P: EvaluationPolicy>(at: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    let end = decide_endpoint(at, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dma.range.end.use", end)
+}
+
+#[inline(always)]
+fn decide_endpoint<P: EvaluationPolicy>(at: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    if let Some(end) = at.checked_add(len) {
+        return rdna::decide!(P, evaluation, "wifcomp.dma.range.end.fits", Some(end));
+    }
+    None
+}
+
+#[inline(always)]
+fn nonempty_with<P: EvaluationPolicy>(len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let nonempty = decide_nonempty(len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dma.range.nonempty.use", nonempty)
+}
+
+#[inline(always)]
+fn decide_nonempty<P: EvaluationPolicy>(len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if len != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.dma.range.nonempty.positive", true);
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "fixcompa_dma_ranges_witnesses.rs"]
+pub(crate) mod fixcompa_dma_ranges_witnesses;
 
 #[cfg(test)]
 mod tests {

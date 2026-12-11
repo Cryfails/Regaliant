@@ -23,7 +23,9 @@ pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
 
 pub(crate) use rdna::seal::{Off, On};
-use rdna::seal::EvaluationPolicy;
+use rdna::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
+use crate::gpu::native_frame::effects::{LabelBook, fixcompa_capture};
+use std::sync::Arc;
 
 mod sealed {
     pub trait Sealed {}
@@ -35,8 +37,16 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
+    type CpSealFrame;
+    type CpSealQueue;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
 
+    fn cp_seal_frame(book: &Arc<LabelBook>, capture: u64) -> Self::CpSealFrame;
+    fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch>;
+    fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue;
+    fn cp_evaluation(
+        queue: &mut Self::CpSealQueue, input: impl FnOnce(u64) -> Input,
+    ) -> Option<Evaluation<'_, On>>;
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
@@ -47,8 +57,18 @@ impl Policy for Off {
     const ENABLED: bool = false;
     type Frame = ();
     type Totals = ();
+    type CpSealFrame = ();
+    type CpSealQueue = ();
     type Images<I: ImageDiagnostics> = I;
 
+    #[inline(always)]
+    fn cp_seal_frame(_: &Arc<LabelBook>, _: u64) {}
+    #[inline(always)]
+    fn finish_cp_seal(_: ()) -> Vec<WitnessBatch> { Vec::new() }
+    #[inline(always)]
+    fn cp_seal_queue(_: &Arc<LabelBook>) {}
+    #[inline(always)]
+    fn cp_evaluation(_: &mut (), _: impl FnOnce(u64) -> Input) -> Option<Evaluation<'_, On>> { None }
     #[inline(always)]
     fn seal_batch(state: &mut ()) -> &mut () { state }
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
@@ -62,7 +82,20 @@ impl Policy for On {
     const ENABLED: bool = true;
     type Frame = Scope;
     type Totals = Summary;
+    type CpSealFrame = fixcompa_capture::Capture;
+    type CpSealQueue = fixcompa_capture::Queue;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
+
+    fn cp_seal_frame(book: &Arc<LabelBook>, capture: u64) -> Self::CpSealFrame {
+        fixcompa_capture::Capture::start(book, capture)
+    }
+    fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch> { frame.finish() }
+    fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue {
+        fixcompa_capture::Queue::attach(book)
+    }
+    fn cp_evaluation(
+        queue: &mut Self::CpSealQueue, input: impl FnOnce(u64) -> Input,
+    ) -> Option<Evaluation<'_, On>> { queue.begin(input) }
 
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
@@ -424,6 +457,8 @@ pub(crate) struct Scope {
     sealed: rdna::seal::WitnessBatch,
     sealed_capture: Option<u64>,
     compute_shadows: rdna::seal::Shadows,
+    pub(in crate::gpu::native_frame) native_seal_capture: Option<u64>,
+    pub(in crate::gpu::native_frame) cp_seal_batches: Vec<WitnessBatch>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -996,6 +1031,15 @@ impl Scope {
         if compute_witnesses != 0 || !self.compute_shadows.estimates().is_empty() || !self.compute_shadows.partitions().is_empty() {
             let _ = writeln!(text, "compute_seal frame={frame} decisions={compute_witnesses} estimates={} partitions={}",
                 self.compute_shadows.estimates().len(), self.compute_shadows.partitions().len());
+        }
+        for (witness, sequence, input) in std::iter::once(&self.sealed)
+            .chain(&self.cp_seal_batches).flat_map(WitnessBatch::events)
+            .filter(|(_, _, input)| matches!(input.scenario, "native-replay" | "cp-replay"))
+        {
+            let _ = writeln!(text,
+                "seal family={} row={} part={} command={} version={} evaluation={} provenance={:?} branch={} outcome={:?}",
+                input.row.family, input.row.check, input.row.part, input.occurrence.command, input.occurrence.version,
+                sequence, input.provenance.kind(), witness.branch(), witness.outcome());
         }
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();

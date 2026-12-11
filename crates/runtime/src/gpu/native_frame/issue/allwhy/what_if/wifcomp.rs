@@ -460,7 +460,7 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 }
 
 /// A replay-only observer. Callers select the path before running a command.
-pub(crate) struct Trace<'a, const ENABLED: bool> {
+pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> {
     scope: Option<&'a mut Scope>,
     at: At,
     overwrite_epoch: u64,
@@ -469,7 +469,7 @@ pub(crate) struct Trace<'a, const ENABLED: bool> {
     assumption: Option<&'static str>,
 }
 
-impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
+impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEAL> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
         Self { scope, at, overwrite_epoch: 0, reached: 0, taint_source: None, assumption: None }
     }
@@ -514,7 +514,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
             image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
-            guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: v.native_copy_predicate,
+            guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: cfg!(test) && v.native_copy_predicate,
             #[cfg(test)]
             native_predicate: false,
         }));
@@ -542,6 +542,41 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     pub(crate) fn seal_scope(&mut self) -> Option<(At, &mut Scope)> {
         let at = self.at;
         self.scope().map(|scope| (at, scope))
+    }
+
+    /// Use sealed evidence with the forwarding path's ordinary copy
+    /// semantics. The survey's more permissive traversal remains separate.
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn native_decision_trace(&mut self) -> Option<Trace<'_, false, true>> {
+        if !ENABLED || self.taint_source.is_some() || self.assumption.is_some() {
+            return None;
+        }
+        let at = self.at;
+        Some(Trace::new(Some(self.scope()?), at))
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn native_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
+            return None;
+        }
+        let at = self.at;
+        let scope = self.scope.as_deref_mut()?;
+        let capture = scope.native_seal_capture?;
+        let provenance = rdna::seal::Provenance::Exact { facts: row.prerequisite };
+        Some(rdna::seal::Evaluation::begin(&mut scope.sealed, || rdna::seal::Input {
+            row,
+            // The speculative copy survey cannot contribute exact evidence.
+            scenario: "native-replay",
+            class: "command_operands",
+            occurrence: rdna::seal::Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
+            run: rdna::seal::Run::Replay { capture },
+            provenance,
+            device_offer: 0,
+            specialization,
+        }))
     }
 
     /// Mark exactly the private checks that read a tainted specimen.
@@ -664,7 +699,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
             if let Some(scope) = &mut self.scope {
                 scope.checks.entry(self.at).or_default().push(super::Check {
                     rule: check.rule(), part, outcome, value: Some(index), reason,
-                    guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: true, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None,
+                    guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: cfg!(test), range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None,
                     #[cfg(test)]
                     native_predicate: false,
                 });
@@ -1093,7 +1128,9 @@ pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
     let (mut rows, mut visits, mut open, mut excluded) = (0, 0, 0, 0);
     for row in CATALOGUE.lines().skip(1).filter_map(CatalogueRow::parse) {
         rows += 1;
-        let state = observed.get(row.id);
+        let sealed_owner = ["copyproof.rs::", "dma_ranges.rs::", "effects.rs::", "effects_dma.rs::", "fmtbuf.rs::"]
+            .iter().any(|prefix| row.owner.starts_with(prefix));
+        let state = if sealed_owner { None } else { observed.get(row.id) };
         visits += usize::from(state.is_some());
         if row.status == "live-only" && state.is_none_or(|(applicable, _)| !applicable) {
             excluded += 1;
@@ -1108,6 +1145,11 @@ pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
         if row.status == "residual" {
             open += 1;
             let _ = writeln!(text, "wifcomp_rule={} coverage=open mode={} reason={:?}", row.id, row.mode, row.detail);
+            continue;
+        }
+        if sealed_owner {
+            open += 1;
+            let _ = writeln!(text, "wifcomp_rule={} coverage=open reason=seal_replay_match_pending", row.id);
             continue;
         }
         let reason = match state {
@@ -1264,6 +1306,35 @@ pub(crate) fn seal_domain_proofs() -> [crate::seal_audit::DomainProof<'static>; 
 }
 
 #[cfg(test)]
+pub(crate) fn fixcompa_seal_fixtures() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna::seal::Input>) {
+    use crate::gpu::native_frame::{
+        copyproof::fixcompa_witnesses,
+        effects::{dma_ranges::fixcompa_dma_ranges_witnesses, fixcompa_effects_witnesses},
+        fmtbuf::fixcompa_fmtbuf_witnesses,
+    };
+    let mut batches = Vec::new();
+    let mut inputs = Vec::new();
+    for (batch, specimens) in [
+        fixcompa_witnesses::copy_operands(),
+        fixcompa_dma_ranges_witnesses::fixtures(),
+        fixcompa_effects_witnesses::fixtures(),
+        fixcompa_fmtbuf_witnesses::fixtures(),
+    ] {
+        batches.push(batch);
+        inputs.extend(specimens);
+    }
+    (batches, inputs)
+}
+
+#[cfg(test)]
+pub(crate) fn fixcompa_domain_proofs() -> Vec<crate::seal_audit::DomainProof<'static>> {
+    use crate::gpu::native_frame::effects;
+    let mut proofs = vec![effects::dma_source_encoding_proof()];
+    proofs.extend(effects::dma_ranges::fixcompa_dma_ranges_witnesses::domain_proofs());
+    proofs
+}
+
+#[cfg(test)]
 #[test]
 fn wifcomp_seal_audit() {
     use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
@@ -1272,8 +1343,12 @@ fn wifcomp_seal_audit() {
     let rows = catalogue.catalogue_rows().unwrap();
     let entries = catalogue.entries().unwrap();
     let live_only = live_only_proofs(&rows);
-    let domains = seal_domain_proofs();
-    let (batches, expected) = seal_fixture_batches();
+    let mut domains = seal_domain_proofs().to_vec();
+    domains.extend(fixcompa_domain_proofs());
+    let (mut batches, mut expected) = seal_fixture_batches();
+    let (lane_batches, lane_inputs) = fixcompa_seal_fixtures();
+    batches.extend(lane_batches);
+    expected.extend(lane_inputs);
     let audit = verify(rows.iter().copied(), &entries, &batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
     let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)

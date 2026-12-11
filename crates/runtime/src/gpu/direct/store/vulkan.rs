@@ -572,6 +572,18 @@ mod tests {
         }
     }
 
+    /// The identity folder follows the enabled device digest (`device_digest`): the same digest is one folder for the store tool and the
+    /// replay, another digest (VK_KHR_maintenance8 enabled by one and not the other, the cause of the pm3dra `store_miss` on every key) another.
+    #[test]
+    fn the_identity_folder_follows_the_enabled_device_digest() {
+        let offer = crate::gpu::offer::Offer::from_report(crate::gpu::offer::Report::everything());
+        let (props, object) = (vk::PhysicalDeviceProperties::default(), vk::PhysicalDeviceShaderObjectPropertiesEXT::default());
+        let folder = |digest: &[u8]| Identity::from_properties(&props, &object, 5, &offer, digest).folder_name();
+        let (without, with) = (b"digest without maintenance8".as_slice(), b"digest with maintenance8".as_slice());
+        assert_eq!(folder(with), folder(with));
+        assert_ne!(folder(with), folder(without));
+    }
+
     #[test]
     fn pixel_memory_facts_distinguish_game_stores_from_emitted_lod_atomics() {
         use rdna::translate::{ImageDim, NumClass, ResSpec};

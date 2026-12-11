@@ -507,6 +507,24 @@ fn rebuild_rejected_compute<T>(
     result.or_else(|error| if enabled && binary_incompatible(&error) { rebuild() } else { Err(error) })
 }
 
+/// A compute key with no entry and no stored refusal is named absent; a key with an entry or a stored refusal is not.
+#[cfg(test)]
+#[test]
+fn compute_keys_with_no_entry_and_no_refusal_are_reported_absent() {
+    use super::tests::Temp;
+    let temp = Temp::new();
+    let identity = super::vulkan::Identity { uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0 };
+    let root = super::shared::SharedRoot::open(&temp.0, &identity, true).unwrap();
+    super::shared::publish_refusal(&root, 2, "compute_record_unreadable").unwrap();
+    std::fs::create_dir_all(root.entry_dir(3).unwrap()).unwrap();
+    let (paths, absent) = entry_paths(&root, &[1, 2, 3, 4].into()).unwrap();
+    assert_eq!(absent, vec![1, 4], "key 2 has a stored refusal and key 3 an entry");
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].ends_with("0000000000000003.a7cp"));
+    // Nothing absent: every key decided.
+    assert!(entry_paths(&root, &[2, 3].into()).unwrap().1.is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn reused_compute_shader_rebuilds_only_after_binary_incompatibility() {
@@ -625,6 +643,8 @@ pub(crate) struct LoadReport {
     pub census: Census,
     pub loaded: usize,
     pub failed: Vec<(u64, Refusal)>,
+    /// The shared store's keys with neither an entry nor a stored refusal (`store_entry_absent`), in key order.
+    pub absent: Vec<u64>,
     pub create_us: u128,
     /// Programs loaded from a verified record with no lowering again (`load_shared` with `trusted`).
     pub trusted: usize,
@@ -675,12 +695,7 @@ pub(super) fn load_shared_observing(
     loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let start = Instant::now();
-    let mut paths = Vec::new();
-    for &k in keys {
-        if root.has_entry(k) {
-            paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
-        }
-    }
+    let (paths, absent) = entry_paths(root, keys)?;
     let paths_us = start.elapsed().as_micros();
     let (mut out, records) = if trusted {
         (load_trusted(c, d, paths, rebuild_rejected, &|id| root.entry_folder(id), loaded)?, compute::RecordPhases::default())
@@ -689,6 +704,7 @@ pub(super) fn load_shared_observing(
         (load_with(c, d, programs, census, rebuild_rejected, &|id| root.entry_folder(id), loaded)?, records)
     };
     out.1.paths_us = paths_us;
+    out.1.absent = absent;
     out.1.records = records;
     crate::info!(
         "compute load: {} records ({} trusted), paths {} ms; records read {} ms + lowered again {} ms + compared {} ms of work, {} ms wall on {} threads; objects: file {} ms + recipe {} ms + driver {} ms of work, {} ms wall; index {} ms",
@@ -696,6 +712,20 @@ pub(super) fn load_shared_observing(
         records.wall_us / 1000, records.threads, out.1.binary_read_us / 1000, out.1.recipe_us / 1000, out.1.driver_us / 1000, out.1.wall_us / 1000, out.1.index_us / 1000
     );
     Ok(out)
+}
+
+/// The record path of each key that has an entry, and the keys with neither an entry nor a stored refusal (`store_entry_absent`).
+/// Cost: one `stat` per key, and a second for a key without an entry.
+fn entry_paths(root: &super::shared::SharedRoot, keys: &BTreeSet<u64>) -> Result<(Vec<std::path::PathBuf>, Vec<u64>), String> {
+    let (mut paths, mut absent) = (Vec::new(), Vec::new());
+    for &k in keys {
+        if root.has_entry(k) {
+            paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
+        } else if !root.has_refusal(k) {
+            absent.push(k);
+        }
+    }
+    Ok((paths, absent))
 }
 
 type FolderOf<'a> = &'a (dyn Fn(u64) -> Result<Folder, String> + Sync);

@@ -611,6 +611,14 @@ mod vs_out_offer_tests {
     }
 }
 
+/// Whether device creation enables VK_KHR_maintenance8: when the device's report offers it (Vulkan 1.1, the feature and the extension),
+/// whatever the process is. The enabled extensions and features are the store's identity (`device_digest`, `store_id::device_key`),
+/// so the store tool, the saved-frame replay and the live frame must make the same device from the same report. Cost: device creation
+/// only.
+fn maintenance8_enabled(report: &crate::gpu::offer::Report) -> bool {
+    report.depth_color_copy()
+}
+
 /// The native store uses only the logical device's enabled extensions and features here.
 /// Vulkan's "Binary Shader Compatibility" allows binaries to be used on a "different logical
 /// and/or physical device". Queue allocation, application info and instance layers are outside this key.
@@ -1480,8 +1488,9 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
         // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
-        let native_restore = live_frame || maintenance8::native_replay() || cfg!(test);
-        let has_m8 = native_restore && offer.report.depth_color_copy();
+        // (maintenance8 by what the device offers alone: the store's identity digest names it, so no process kind decides it;
+        // a device that does not offer it runs without, and the transfers take the buffer route, `images::upload::TransferCaps`.)
+        let has_m8 = maintenance8_enabled(&offer.report);
         let mut m8 = maintenance8::Features::new(has_m8);
         if has_m8 {
             dexts.push(maintenance8::NAME.as_ptr());

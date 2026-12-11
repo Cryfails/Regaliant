@@ -90,6 +90,9 @@ pub(in crate::gpu) fn load_shared_compute_observing(
     let root_us = opened.elapsed().as_micros();
     let (index, mut report) = super::computevk::load_shared_observing(c, d, &root, &keys.compute, trusted, rebuild_rejected, loaded)?;
     report.root_us = root_us;
+    if !report.absent.is_empty() {
+        crate::warn!("compute load: {} keys have neither an entry nor a stored refusal ({}), first {:016x}", report.absent.len(), super::shared::STORE_ENTRY_ABSENT, report.absent[0]);
+    }
     Ok((index, report))
 }
 
@@ -1214,8 +1217,8 @@ struct KeyOut<'a> {
     missing: u64,
 }
 
-/// The first half of one key's load. Ok(Done(Ok)) is a conflict or an absent key left to the lookup, Done(Err(name))
-/// a refusal.
+/// The first half of one key's load. Ok(Done(Ok)) is a conflict left to the lookup, Done(Err(name)) a refusal (a key with no entry
+/// is its stored refusal or `store_entry_absent`).
 fn stage_shared_key<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, rebuild_rejected: bool,
 ) -> KeyOut<'a> {
@@ -1232,10 +1235,13 @@ fn stage_shared_key_inner<'a>(
         return Ok(KeyLoad::Done(Ok(())));
     }
     if !root.has_entry(key) {
-        return Ok(KeyLoad::Done(match root.refusal(key)? {
-            Some(why) => Err(super::shared::intern(&why)),
-            None => Ok(()),
-        }));
+        // A key with neither an entry nor a stored refusal is the named `store_entry_absent` (it was `Done(Ok)`, which left a draw
+        // the generic `store_miss`).
+        let stored = root.refusal(key)?;
+        if stored.is_none() {
+            *missing += 1;
+        }
+        return Ok(KeyLoad::Done(Err(super::shared::absent_key_refusal(stored))));
     }
     let t0 = Instant::now();
     let folder = root.entry_folder(key)?;

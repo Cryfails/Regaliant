@@ -2,18 +2,8 @@
 
 use ash::vk;
 use std::{ffi::{c_void, CStr}, ptr};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const NAME: &CStr = c"VK_KHR_maintenance8";
-static NATIVE_REPLAY: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn set_native_replay() {
-    NATIVE_REPLAY.store(true, Ordering::Relaxed);
-}
-
-pub(super) fn native_replay() -> bool {
-    NATIVE_REPLAY.load(Ordering::Relaxed)
-}
 
 // Khronos vk.xml defines this C layout and structure type (extension 575, offset 0).
 #[repr(C)]

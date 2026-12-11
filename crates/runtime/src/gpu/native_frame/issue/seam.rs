@@ -1957,6 +1957,7 @@ pub trait ImageStore {
     fn observe_guest_sync_range(&self, _arena: &dyn Arena, _range: GuestRange, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observe_image_frame(&mut self, _frame: usize) {}
+    fn begin_range_replay(&mut self, _identity: Option<(u64, u64)>) {}
 
     fn observe_image_command(&mut self, _at: At) {}
 

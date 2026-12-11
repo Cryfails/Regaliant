@@ -116,7 +116,11 @@ impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for C
     type CpWrites = Vec<CpWrite>;
 
     fn start(totals: &Self::Totals, index: usize) -> Self::Frame {
-        Collected { canonical: totals.canonical.frame(index), what_if: W::Frame::default() }
+        let mut what_if = W::Frame::default();
+        if W::ENABLED {
+            W::collecting(&mut what_if).begin_range_seal();
+        }
+        Collected { canonical: totals.canonical.frame(index), what_if }
     }
 
     fn collecting(frame: &mut Self::Frame) -> &mut Frame { &mut frame.canonical }

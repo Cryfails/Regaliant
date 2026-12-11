@@ -698,17 +698,18 @@ pub(crate) fn collect() -> (WitnessBatch, Vec<Input>) {
 #[test]
 fn wifrange_seal_audit_native_decisions() {
     let entries = rdna::seal::registry::parse("wifrange", CROSSWALK).unwrap();
-    let (batch, expected) = collect();
+    let (batch, mut expected) = collect();
+    let range_a = super::fixrangea_fixtures::collect(&mut expected);
     let proofs = domains();
     let mode = AuditMode::Unit { expected: &expected };
-    let audit = seal_audit::verify(catalogue().iter().copied(), &entries, [&batch], mode,
+    let audit = seal_audit::verify(catalogue().iter().copied(), &entries, [&batch, &range_a], mode,
         &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     use std::io::Write;
     std::io::stdout().lock().write_all(audit.report().as_bytes()).unwrap();
     // Check crosswalk entries against the same matcher. The complete report
     // above retains every unregistered obligation.
     let checked = catalogue().iter().copied().filter(|row| entries.iter().any(|entry| entry.row == row.key));
-    let audit = seal_audit::verify(checked, &entries, [&batch], mode,
+    let audit = seal_audit::verify(checked, &entries, [&batch, &range_a], mode,
         &Proofs { domains: &proofs, ..Default::default() }).unwrap();
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }

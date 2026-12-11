@@ -2214,8 +2214,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.contents.ledger.diagnostics.what_if_visits()
     }
 
+    fn begin_range_replay(&mut self, identity: Option<(u64, u64)>) {
+        self.contents.ledger.diagnostics.begin_range_replay(identity);
+    }
+
     fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
         self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
+        if let Some(recording) = self.contents.ledger.diagnostics.range_replay() {
+            scope.append_range_batch(std::mem::take(&mut recording.batch));
+        }
     }
 
     fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut issue::allwhy::Evidence, holes: Option<issue::allwhy::CommandHoles<'_>>) {

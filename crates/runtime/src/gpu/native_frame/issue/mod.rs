@@ -307,6 +307,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         if D::ENABLED {
             consumers.images.observe_image_frame(frame);
         }
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            consumers.images.begin_range_replay(D::what_if(&mut diagnostics).range_replay_identity());
+        }
         let stats = arena.stats.clone();
         host.reset(frame)?;
         for r in &records {

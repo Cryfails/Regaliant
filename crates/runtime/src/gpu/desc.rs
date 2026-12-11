@@ -161,11 +161,19 @@ impl Vsharp {
     /// there has no meaning to read. Cost: two mask tests per V# a stage reads, once at its preparation (`stagedecode` `resolve`, through
     /// `fmtbuf::v_sharp_fields`), and the same two in the resolver kernel for a V# a shader wrote.
     pub fn unmapped_field(&self) -> Option<&'static str> {
-        let buffer = Self::buffer_type_valid(self.raw[3]);
+        self.unmapped_field_with(&mut (), |word, _| Self::buffer_type_valid(word),
+            |word, _| Self::buffer_bits_valid(word))
+    }
+
+    #[inline(always)]
+    pub(crate) fn unmapped_field_with<S>(
+        &self, state: &mut S, type_check: impl FnOnce(u32, &mut S) -> bool, bits_check: impl FnOnce(u32, &mut S) -> bool,
+    ) -> Option<&'static str> {
+        let buffer = type_check(self.raw[3], state);
         #[cfg(test)]
         witness::decided(witness::Check::Type, buffer);
         if !buffer { return Some(V_TYPE_NOT_BUFFER); }
-        let valid = Self::buffer_bits_valid(self.raw[3]);
+        let valid = bits_check(self.raw[3], state);
         #[cfg(test)]
         witness::decided(witness::Check::Bits, valid);
         (!valid).then_some(V_WORDS_UNMAPPED)

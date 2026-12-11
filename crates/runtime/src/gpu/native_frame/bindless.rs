@@ -182,6 +182,15 @@ impl Slots {
         self.size.saturating_sub(self.next) + self.free.len() as u32
     }
 
+    #[inline(always)]
+    fn require_texel_slot<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+        if self.next >= self.size && self.free.is_empty() {
+            self.full += 1;
+            return rdna::decide!(P, evaluation, "binding.texel_register.full", Err(ARRAY_FULL));
+        }
+        Ok(())
+    }
+
     /// (size, in use now, the most in use at once, requests refused for want of a slot).
     pub fn stats(&self) -> (u32, u32, u32, u64) {
         (self.size, self.live(), self.peak, self.full)
@@ -1039,7 +1048,7 @@ pub(super) fn record_table_gate(
     images: u64, samplers: u64, offer: Option<TableFacts>,
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) -> Option<Result<(), &'static str>> {
-    use super::issue::allwhy::what_if::wifrange::RangeRule as R;
+    use super::issue::allwhy::what_if::wifrange::{RangeRule as R, evaluate_range};
     let Some(offer) = offer else {
         for rule in [R::TableNonuniform, R::TableUpdate, R::TableImageLimit, R::TableSamplerLimit, R::TableGate] {
             watch.unknown(rule, "table_device_offer_unobserved");
@@ -1060,7 +1069,10 @@ pub(super) fn record_table_gate(
         watch.exact(rule, pass, Some(count));
         watch.record(rule, 1, Outcome::UnsignedWindow { lo: 0, hi: limit.into(), max: u64::MAX }, None, None);
     }
-    let result = table_gate_of_with(&offer, images, samplers, watch);
+    let result = evaluate_range!(watch, "compute.rs::read_table", "table.read.offer",
+        "device indexing features and command-local table counts", table_gate_evaluated,
+        &offer, images, samplers);
+    super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
     watch.result(R::TableGate, &result);
     Some(result)
 }
@@ -1106,11 +1118,14 @@ pub(super) fn observe_texel_registration_in(
     format: vk::Format, table: Option<&Table>,
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) {
-    use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
+    use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, evaluate_range}};
     let valid = |binding| texel_kind_matches(binding, Some(storage));
     let kind_watch = watch.predicate("bindless::is_texel_array_and_array_kind");
     if let Some(binding) = binding {
-        kind_watch.exact(R::RegisterKind, valid(binding), Some(u64::from(binding)));
+        let compatible = evaluate_range!(watch, "bindless.rs::observe_texel_registration", "binding.register.kind",
+            "the taken resource slot and its required descriptor kind", texel_kind_evaluated,
+            binding, Some(storage));
+        kind_watch.exact(R::RegisterKind, compatible, Some(u64::from(binding)));
     } else {
         for start in (0..tr::BINDLESS_BINDINGS).step_by(64) {
             let count = (tr::BINDLESS_BINDINGS - start).min(64);
@@ -1181,59 +1196,54 @@ pub(super) fn observe_texel_registration_in(
 
 #[inline]
 fn texel_kind_matches(binding: u32, storage: Option<bool>) -> bool {
-    descriptor_branch!(RegisterKind, is_texel_array(binding) && storage.is_none_or(|storage| {
+    texel_kind_evaluated(binding, storage, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn texel_kind_evaluated<P: EvaluationPolicy>(
+    binding: u32, storage: Option<bool>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    let matched = decide_texel_kind(binding, storage, evaluation);
+    rdna::consume_decision!(P, evaluation, "range.texel_kind.use", matched)
+}
+
+#[inline(always)]
+fn decide_texel_kind<P: EvaluationPolicy>(binding: u32, storage: Option<bool>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if descriptor_branch!(RegisterKind, is_texel_array(binding) && storage.is_none_or(|storage| {
         array_kind(binding) == Some(if storage { ArrayKind::Storage } else { ArrayKind::Sampled })
-    }))
+    })) {
+        rdna::decide!(P, evaluation, "range.texel_kind.matched", true)
+    } else {
+        rdna::decide!(P, evaluation, "range.texel_kind.mismatched", false)
+    }
 }
 
 fn record_slot_domain(limit: u32, remaining: Option<u32>, watch: impl super::issue::allwhy::what_if::wifrange::Watch) {
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
-    // vkCreateBufferView lists VK_ERROR_OUT_OF_DEVICE_MEMORY and
-    // VK_ERROR_OUT_OF_HOST_MEMORY as failures, independent of the host array.
-    // In Table::texel a failed call ends registration before Slots::alloc.
-    watch.record(R::RegisterAllocation, 2, Outcome::RuntimeCall("vkCreateBufferView"), None, Some(WRITE_FAILED));
-
-    // Only the success arm of that call tries a slot. Slots::alloc takes a
-    // released or virgin index above zero, so remaining = 0 and remaining > 0
-    // exhaust its domain. Fenced releases are already included by remaining().
-    let passes = |count| {
-        let decide = || finish_texel_registration(Ok(vk::BufferView::null()), || (count > 0).then_some(1), |_| {},
-            &mut Evaluation::off()).is_ok();
-        #[cfg(test)]
-        let decide = || super::issue::allwhy::what_if::wifrange::descriptor_decisions::outside(decide);
-        decide()
-    };
     let max = remaining.unwrap_or(limit);
-    let lo = u64::from(!passes(0));
-    let hi = if max > 0 && passes(max) { u64::from(max) } else { 0 };
-    watch.under_proof("vkCreateBufferView_succeeded", || {
-        watch.record(R::RegisterAllocation, 1, Outcome::UnsignedWindow { lo, hi, max: max.into() },
-            remaining.map(u64::from), Some(ARRAY_FULL));
-        if let Some(remaining) = remaining {
-            let pass = passes(remaining);
-            watch.record(R::RegisterAllocation, 0, Outcome::Exact(pass),
-                Some(remaining.into()), (!pass).then_some(ARRAY_FULL));
-        }
-    });
+    // Only released and virgin slots are available. A zero-slot domain cannot
+    // reach vkCreateBufferView. With capacity its API result is still unknown.
+    watch.record(R::RegisterAllocation, 1, Outcome::UnsignedWindow { lo: 1, hi: max.into(), max: max.into() },
+        remaining.map(u64::from), Some(ARRAY_FULL));
+    if remaining == Some(0) {
+        watch.record(R::RegisterAllocation, 0, Outcome::Exact(false), Some(0), Some(ARRAY_FULL));
+    } else if max > 0 {
+        watch.under_proof("texel_slot_available", || {
+            watch.record(R::RegisterAllocation, 2, Outcome::RuntimeCall("vkCreateBufferView"), None, Some(WRITE_FAILED));
+        });
+    }
 }
 
 #[inline(always)]
 fn finish_texel_registration<P: EvaluationPolicy>(
     view: Result<vk::BufferView, vk::Result>,
-    allocate: impl FnOnce() -> Option<u32>,
-    discard: impl FnOnce(vk::BufferView),
+    allocate: impl FnOnce() -> u32,
     evaluation: &mut Evaluation<'_, P>,
 ) -> Result<(vk::BufferView, u32), &'static str> {
     let Ok(view) = view else {
         return rdna::decide!(P, evaluation, "binding.texel_register.view_failed", Err(WRITE_FAILED));
     };
-    match allocate() {
-        Some(slot) => rdna::decide!(P, evaluation, "binding.texel_register.allocated", Ok((view, slot))),
-        None => {
-            discard(view);
-            rdna::decide!(P, evaluation, "binding.texel_register.full", Err(ARRAY_FULL))
-        }
-    }
+    rdna::decide!(P, evaluation, "binding.texel_register.allocated", Ok((view, allocate())))
 }
 
 #[inline(always)]
@@ -1247,7 +1257,7 @@ fn texel_registration_range_fits(offset: u64, range: u64) -> bool {
 }
 
 #[test]
-fn texel_replay_reports_view_before_conditional_slot_verdict() {
+fn texel_replay_reports_slot_before_conditional_view_verdict() {
     use super::issue::allwhy::what_if::{Outcome, wifrange::{RangeRule as R, Watch}};
     use std::cell::RefCell;
 
@@ -1274,14 +1284,14 @@ fn texel_replay_reports_view_before_conditional_slot_verdict() {
         let report = Report { rows: RefCell::new(Vec::new()), assumption: Default::default() };
         record_slot_domain(limit, remaining, &report);
         let rows = report.rows.into_inner();
-        let passed = Some("vkCreateBufferView_succeeded");
         let max = u64::from(remaining.unwrap_or(limit));
-        assert_eq!(rows[0], (2, Outcome::RuntimeCall("vkCreateBufferView"), None, None));
-        assert_eq!(rows[1], (1, Outcome::UnsignedWindow { lo: 1, hi: max, max }, remaining.map(u64::from), passed));
-        if let Some(remaining) = remaining {
-            assert_eq!(rows[2..], [(0, Outcome::Exact(remaining != 0), Some(remaining.into()), passed)]);
+        assert_eq!(rows[0], (1, Outcome::UnsignedWindow { lo: 1, hi: max, max }, remaining.map(u64::from), None));
+        if remaining == Some(0) {
+            assert_eq!(rows[1..], [(0, Outcome::Exact(false), Some(0), None)]);
+        } else if max > 0 {
+            assert_eq!(rows[1..], [(2, Outcome::RuntimeCall("vkCreateBufferView"), None, Some("texel_slot_available"))]);
         } else {
-            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.len(), 1);
         }
     }
 }
@@ -1334,7 +1344,7 @@ pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
     let mut texel = |table: &mut Table, offset, class| {
         let mut evaluation = Evaluation::<rdna::seal::On>::begin(batch, || varied(
             "binding.register.allocation", class,
-            "cache hit; uncached Vulkan refusal; uncached Vulkan success with and without a free slot",
+            "cache hit; no free slot; with a free slot, Vulkan view success or refusal",
             "same private table, buffer view format, usage and offered alignment", seq,
         ));
         seq += 1;
@@ -1359,13 +1369,13 @@ pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
     for expected in 2..size {
         assert_eq!(table.slots[binding as usize].alloc(1), Some(expected));
     }
-    // At zero slots the Vulkan refusal wins and the allocator is never run.
-    with_failures(&[Call::BufferView(format)], || {
-        assert_eq!(texel(table, alignment, "view-failed"), Err(WRITE_FAILED));
+    // At zero slots the injected Vulkan failure must still be armed.
+    let create_view = Call::BufferView(format);
+    with_failures(&[create_view], || {
+        assert_eq!(texel(table, alignment, "no-slot"), Err(ARRAY_FULL));
+        assert!(crate::gpu::vk::test_failure::armed(create_view));
+        assert!(crate::gpu::vk::test_failure::take(create_view).is_some());
     });
-    assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 0));
-    // Once Vulkan succeeds, the same empty array is the deciding refusal.
-    assert_eq!(texel(table, alignment, "no-slot"), Err(ARRAY_FULL));
     assert_eq!(table.slots[binding as usize].stats(), (size, size - 1, size - 1, 1));
     assert_eq!(table.texels.len(), 1);
     // A hit in the view cache needs neither the Vulkan call nor a new slot.
@@ -1858,7 +1868,7 @@ impl Table {
     }
 
     #[inline]
-    fn texel_evaluated<P: EvaluationPolicy>(
+    pub(super) fn texel_evaluated<P: EvaluationPolicy>(
         &mut self, buffer: vk::Buffer, offset: u64, range: u64, format: vk::Format, binding: u32,
         evaluation: &mut Evaluation<'_, P>,
     ) -> Result<Slot, &'static str> {
@@ -1868,11 +1878,16 @@ impl Table {
         // A zero-element view is represented by slot 0, and callers must
         // already supply a finite element-sized range (VUID range-00928).
         if !texel_registration_range_fits(offset, range) {
-            return Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT);
+            return adopt_texel_slot(Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT), evaluation);
         }
         let frame = self.frame;
         if let Some(slot) = self.cached_texel_slot(buffer, offset, range, format, binding, evaluation) {
             return adopt_texel_slot(Ok(slot), evaluation);
+        }
+        // This table is exclusively borrowed through descriptor publication.
+        // The checked slot stays available across format queries and view creation.
+        if let Err(name) = self.slots[binding as usize].require_texel_slot(evaluation) {
+            return adopt_texel_slot(Err(name), evaluation);
         }
         let c = ctx();
         // The view serves one binding kind: a sampled texel array reads it as a uniform texel buffer, a storage one as a storage
@@ -1890,12 +1905,12 @@ impl Table {
         let features = self.texel_features.entry(format).or_insert_with(|| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.buffer_features);
         if !features.contains(feature) {
             crate::info!("bindless texel view refused: {format:?} binding {binding} (sampled {sampled}) needs {feature:?}, the card's buffer features {features:?}");
-            return Err(TEXEL_FORMAT_UNSUPPORTED);
+            return adopt_texel_slot(Err(TEXEL_FORMAT_UNSUPPORTED), evaluation);
         }
         // Without maintenance5 the view has the buffer's usage (both): refused unless the format serves both.
         if !features.contains(texel_features_for(c.maintenance5, feature)) {
             crate::info!("bindless texel view refused: {format:?} binding {binding}: no maintenance5 and the card's buffer features {features:?} lack one of the two texel usages");
-            return Err(TEXEL_FORMAT_UNSUPPORTED);
+            return adopt_texel_slot(Err(TEXEL_FORMAT_UNSUPPORTED), evaluation);
         }
         let mut view_usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage);
         let mut info = vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range);
@@ -1906,8 +1921,7 @@ impl Table {
         #[cfg(test)]
         let create = || crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::BufferView(format)).map_or_else(create, Err);
         let (view, index) = match finish_texel_registration(
-            create(), || self.slots[binding as usize].alloc(frame),
-            |view| unsafe { c.device.destroy_buffer_view(view, None) },
+            create(), || self.slots[binding as usize].alloc(frame).expect("checked texel slot"),
             evaluation,
         ) {
             Ok(registered) => registered,

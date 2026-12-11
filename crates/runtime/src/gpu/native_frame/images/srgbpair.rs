@@ -428,18 +428,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     pub(super) fn degamma_held_view(&mut self, io: &mut Io<'_>, base: u64, requested: vk::Format) -> Result<vk::Format, &'static str> {
-        let held = self.active.surfaces.get(&base).map(|e| (e.format, e.srgb_pair));
-        let mut evaluation = Evaluation::off();
-        let view = held_view_decision(requested, held, |twin, evaluation| {
-            let entry = &self.active.surfaces[&base];
-            let writer = Some((self.contents.frame_no, self.contents.ledger.cmd));
-            let held = HeldSrgbImage::of(entry, entry.bound_writer == writer);
-            plan_held_remake_evaluated(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {
-                let usage = Self::usage_of(format, false);
-                (self.cached_pair_offer(format, twin, usage, cube), usage)
-            }, evaluation)
-        }, (), &mut evaluation);
-        match adopt_held_view(view, &mut evaluation)? {
+        use rdna::seal::{Input, Occurrence, On, Provenance, Run};
+        let entry = self.active.surfaces.get(&base);
+        let offers = &mut self.srgb_views.srgb_limits;
+        let writer = || (self.contents.frame_no, self.contents.ledger.cmd);
+        let view = if let Some(recording) = self.contents.ledger.diagnostics.range_replay()
+            && let Some(entry) = entry
+        {
+            use super::super::issue::allwhy::what_if::wifrange::replay_row;
+            let mut evaluation = Evaluation::<On>::begin(&mut recording.batch, || Input {
+                row: replay_row("images/srgbpair.rs::held_view_format", "descriptor.tsharp.srgb_pair"),
+                scenario: "observed", class: "command-input",
+                occurrence: Occurrence { command: writer().1, version: 0, generation: ash::vk::Handle::as_raw(entry.image) },
+                run: Run::Replay { capture: recording.capture },
+                provenance: Provenance::Exact { facts: "the current held image incarnation, requested format and immutable format offer" },
+                device_offer: recording.device_offer,
+                specialization: "force-degamma image view",
+            });
+            select_held_view::<D, On>(Some(entry), requested, writer, offers, &mut evaluation)
+        } else {
+            select_held_view::<D, rdna::seal::Off>(entry, requested, writer, offers, &mut Evaluation::off())
+        };
+        match view? {
             HeldView::Existing(format) => Ok(format),
             HeldView::Remake { format, usage } => {
                 self.srgb_remake(io, base, format, usage)?;
@@ -510,6 +520,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.fill_line(format!("srgb pair {base:#x}: {format:?} made again viewable as {twin:?}, {} MiB copied on the GPU", bytes >> 20));
         Ok(())
     }
+}
+
+#[inline(always)]
+fn select_held_view<D: ImageDiagnostics, P: EvaluationPolicy>(
+    entry: Option<&Entry>, requested: vk::Format, writer: impl FnOnce() -> (u64, u64), offers: &mut PairOffers,
+    evaluation: &mut Evaluation<'_, P>,
+) -> HeldViewResult {
+    let held = entry.map(|entry| (entry.format, entry.srgb_pair));
+    let view = held_view_decision(requested, held, |twin, evaluation| {
+        let entry = entry.expect("a remake requires a held image");
+        let held = HeldSrgbImage::of(entry, entry.bound_writer == Some(writer()));
+        plan_held_remake_evaluated(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {
+            let usage = NativeImages::<D>::usage_of(format, false);
+            let offer = cached_offer(offers, (format, usage, cube), || {
+                pair_limits(ctx(), format, twin, usage, cube)
+            });
+            (offer, usage)
+        }, evaluation)
+    }, (), evaluation);
+    adopt_held_view(view, evaluation)
 }
 
 /// An entry for the image `image` (made viewable as `twin`) with everything the held entry `e` knows about the guest image: the same shape,

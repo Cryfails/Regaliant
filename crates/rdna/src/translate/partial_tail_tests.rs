@@ -89,7 +89,10 @@ fn the_flag_adds_the_push_word_and_one_uniform_tail_branch_for_every_shape_of_gr
         assert!(count(&on.spirv, OP_SELECTION_MERGE) >= count(&off.spirv, OP_SELECTION_MERGE) + 2, "{local:?}");
         assert!(count(&on.spirv, OP_BRANCH_CONDITIONAL) >= count(&off.spirv, OP_BRANCH_CONDITIONAL) + 2, "{local:?}");
         // The divisions by the tail group's own (run-time) extents exist only in the module with the flag.
-        assert!(count(&on.spirv, OP_U_DIV) + count(&on.spirv, OP_U_MOD) > count(&off.spirv, OP_U_DIV) + count(&off.spirv, OP_U_MOD), "{local:?}");
+        // (A group of one axis only on Z needs none: its id is the thread index.)
+        if local != [1, 1, 7] {
+            assert!(count(&on.spirv, OP_U_DIV) + count(&on.spirv, OP_U_MOD) > count(&off.spirv, OP_U_DIV) + count(&off.spirv, OP_U_MOD), "{local:?}");
+        }
         // A program that has no use for another invocation of the group leaves the invalid ones out (the early-exit form).
         assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) + 1, "{local:?}: the early exit");
     }

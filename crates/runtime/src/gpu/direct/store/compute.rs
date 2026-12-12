@@ -606,7 +606,7 @@ pub(super) fn lower_for_store(
     (result, receipt)
 }
 
-fn lower_offered_with(
+pub(super) fn lower_offered_with(
     capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool,
     addresses: bool, check_lanes: bool, offer: &tr::lodfeed::LodOffer,
     translate: impl FnOnce(&[u32], u64, Spec) -> Result<(Spec, shaders::Translated), Refusal>,

@@ -963,7 +963,8 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
 /// last group (a count of 1 to the full count minus one) is the PC way: the dispatch's push word carries the counts, the translated compute program
 /// starts the invocations past them with EXEC 0, and the launch is split so the last groups alone have the word set (`Launch::Tail`).
 /// A launch the rule does not take (all three counts 0 with the bit set, a count above the full count, thread dimensions that disagree with the
-/// counts, an indirect launch with a partial count) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`).
+/// counts) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`). An indirect launch (covcomp3) carries its
+/// counts too: PARTIAL_TG_EN counts apply to the launch's last group, and thread dimensions (GPU memory) give counts the arguments job makes on the device.
 /// Cost per dispatch: three register reads, two ors and one compare for a dispatch in groups with no partial half (every dispatch of the saved frames);
 /// a dimension in threads adds three remainders; a copy of the register file only for a dispatch that carries a half or thread dimensions.
 pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) -> Option<(Result<DispatchPacket, &'static str>, Regs)> {
@@ -1167,14 +1168,12 @@ pub mod refusal {
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
-    /// A dispatch with a partial last thread group whose stored program does not mask it (`CsProgram::partial_tail`: a module made without the
-    /// per-dispatch partial-group word, or one the translator declined it for): every invocation of the last group would run.
+    /// A dispatch with a partial last thread group whose stored program does not take it (`CsProgram::partial_tail`: a module made without the
+    /// per-dispatch partial-group word): every invocation of the last group would run. Since covcomp3 every bindless compute module of a group of more
+    /// than one thread takes the word (lane-layout programs, thread-group size words, wave-mask and subgroup-wave modules included; the
+    /// partial-group lane layout refusal of covcomp2 is retired), so this stays only for the plain, non-bindless form, which has no fixed push range to
+    /// read the word from (the game's stored programs are all bindless: census line `COVCOMP3 bindless_records`).
     pub const PARTIAL_TAIL_MODULE_UNMASKED: &str = "partial_tail_module_unmasked";
-    /// A dispatch with a partial last thread group whose program's result can depend on which invocations share a wave (`reguse::Uses::lane_layout`:
-    /// lane reads, DPP, permlanes, `ds_swizzle`/`ds_permute`/`ds_bpermute`, `v_mbcnt`, `v_writelane`, `ds_append`/`ds_consume`, a lane mask read as data)
-    /// or that takes the thread group size word (RSRC2.TG_SIZE_EN, whose wave count is the group's): no AMD text says how the threads of a partial
-    /// group are packed into waves, so the console's result is not known.
-    pub const PARTIAL_GROUP_LANE_LAYOUT: &str = "partial_group_lane_layout";
     /// The program reads a trap temporary (TTMP0..15) as a source operand: a launch gives them no value (RDNA2 ISA 3.10, 3.12) and nothing here holds a
     /// trap handler's values. Census (covcomp2, the whole game's 8981 compute programs in 6430 files): 0 programs read a TTMP as a source, so the refusal
     /// is unreachable for the game and no kind of it is built; 479 programs write a TTMP only, which is a no-op without PRIV (ISA 3.10, the translation drops
@@ -1273,6 +1272,11 @@ pub mod refusal {
     /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
     /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
+    /// An indirect dispatch with USE_THREAD_DIMENSIONS and PARTIAL_TG_EN whose GPU-written thread dimensions leave last-group counts (the dimension
+    /// modulo the local size, per axis) that differ from the registers' NUM_THREAD_PARTIAL counts (covcomp3): the args job launches nothing and the
+    /// device names it after the fence. No source says which of the two the console takes (RADV writes both from one dimension, so they agree
+    /// there), so neither is guessed (the direct form, whose dimensions the CPU knows, refuses the same case: `partial_group`).
+    pub const INDIRECT_PARTIAL_COUNTS_DISAGREE: &str = "indirect_partial_counts_disagree";
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
     /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
     /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:

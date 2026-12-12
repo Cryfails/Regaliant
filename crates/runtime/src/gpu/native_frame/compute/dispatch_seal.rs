@@ -845,32 +845,20 @@ fn decide_program_use<P: EvaluationPolicy>(
         let f = FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
         regs.get(Space::Sh, f.index) & f.mask() != 0
     };
-    // A program that could not be scanned is refused by the name of why, for the fields that need the scan.
-    if on("COMPUTE_PGM_RSRC1.PRIV") {
-        match prog.uses {
-            Err(why) => return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.unscanned", Some((why, field("COMPUTE_PGM_RSRC1.PRIV")))),
-            Ok(uses) if uses.names_ttmp || uses.reads_hw_state => {
-                return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.priv_trap_handler", Some((refusal::PRIV_TRAP_HANDLER_MODE, field("COMPUTE_PGM_RSRC1.PRIV"))));
-            }
-            Ok(_) => {}
-        }
+    // A program that could not be scanned is refused by the name of why, for the first field that needs the scan (PRIV, FWD_PROGRESS, SCRATCH_EN).
+    let scanned = ["COMPUTE_PGM_RSRC1.PRIV", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", "COMPUTE_PGM_RSRC2.SCRATCH_EN"].into_iter().find(|name| on(name));
+    if let (Some(name), Err(why)) = (scanned, prog.uses) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.unscanned", Some((why, field(name))));
     }
-    if on("COMPUTE_PGM_RSRC1.FWD_PROGRESS") {
-        match prog.uses {
-            Err(why) => return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.unscanned", Some((why, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS")))),
-            Ok(uses) if uses.memory_read_loop => {
-                return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.fwd_progress_loop", Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS"))));
-            }
-            Ok(_) => {}
+    if let Ok(uses) = prog.uses {
+        if on("COMPUTE_PGM_RSRC1.PRIV") && (uses.names_ttmp || uses.reads_hw_state) {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.priv_trap_handler", Some((refusal::PRIV_TRAP_HANDLER_MODE, field("COMPUTE_PGM_RSRC1.PRIV"))));
         }
-    }
-    if on("COMPUTE_PGM_RSRC2.SCRATCH_EN") {
-        match prog.uses {
-            Err(why) => return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.unscanned", Some((why, field("COMPUTE_PGM_RSRC2.SCRATCH_EN")))),
-            Ok(uses) if uses.scratch_touched => {
-                return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.scratch_read", Some((refusal::SCRATCH_OFFSET_READ, field("COMPUTE_PGM_RSRC2.SCRATCH_EN"))));
-            }
-            Ok(_) => {}
+        if on("COMPUTE_PGM_RSRC1.FWD_PROGRESS") && uses.memory_read_loop {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.fwd_progress_loop", Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS"))));
+        }
+        if on("COMPUTE_PGM_RSRC2.SCRATCH_EN") && uses.scratch_touched {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.scratch_read", Some((refusal::SCRATCH_OFFSET_READ, field("COMPUTE_PGM_RSRC2.SCRATCH_EN"))));
         }
     }
     if on("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT") && !prog.vgprs.is_ok_and(|e| !e.relative) {

@@ -1421,6 +1421,100 @@ mod tests {
         }
     }
 
+    /// Research probe (ignored; `DS_R4_GAME` names the game's folder), covcomp3 cost of the partial-group word. Every distinct compute program of
+    /// the game with more than one thread per group is translated in the store's own form (bindless, wave64) three ways: without the word, with it, and
+    /// without the word and without the entry shortcut (`Spec::known_active` false: what a module that cannot keep `known_active` has to guard). Lines
+    /// `COVCOMP3 <key> <n>`: the modules, their modes, the modules whose translation without the word has `known_active` pcs (A), of them the ones
+    /// that keep them with the word (E: early-exit form) and those that lose them (D), the pcs, and the guards (selects and selection merges)
+    /// the lost shortcut costs in A (what the covcomp2 rule added to every whole launch of these modules) and in D (what is left after covcomp3).
+    #[test]
+    #[ignore = "reads the game's files, named by DS_R4_GAME"]
+    fn covcomp3_cost_of_the_partial_group_word() {
+        use super::super::compute::{lower_offered_with, translate_specialization};
+        let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
+        let mut seen = BTreeSet::<u64>::new();
+        let mut stats = BTreeMap::<String, u64>::new();
+        let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1200));
+        let offer = crate::gpu::offer_modes::current().lod_offer();
+        let ops = |spirv: &[u32], wanted: &[u32]| {
+            let (mut i, mut n) = (5, 0u64);
+            while i < spirv.len() {
+                n += u64::from(wanted.contains(&(spirv[i] & 0xFFFF)));
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        let guards = |spirv: &[u32]| ops(spirv, &[169, 247]);
+        let mut add = |raw: &RawStage| {
+            let Ok(cap) = compute_capture(raw) else { return };
+            if !seen.insert(cap.code_hash) {
+                return;
+            }
+            let Ok(regs) = super::super::compute::ComputeRegs::read(&cap.header) else { return };
+            if regs.num_thread.iter().map(|&w| (w & 0xFFFF).max(1)).product::<u32>() <= 1 {
+                *stats.entry("programs_of_one_thread".into()).or_default() += 1;
+                return;
+            }
+            let mut bump = |k: &str, n: u64| *stats.entry(k.to_string()).or_default() += n;
+            // A time cap (named in the output, never silent): the debug build translates slowly; past it a program is only counted.
+            if started.elapsed().as_secs() > cap_secs {
+                bump("not_translated_after_the_time_cap", 1);
+                return;
+            }
+            let result = lower_offered_with(&cap, true, None, true, false, true, &offer, |words, hash, spec| {
+                let mut off = spec.clone();
+                off.partial_tail = false;
+                let off_t = translate_specialization(words, hash, off.clone())?;
+                let mut no_shortcut = off.clone();
+                no_shortcut.known_active = false;
+                let nk_t = translate_specialization(words, hash, no_shortcut)?;
+                let on_t = translate_specialization(words, hash, spec.clone());
+                bump("modules", 1);
+                for (key, yes) in [("mode_wave_masks", off_t.1.out.wave_masks), ("mode_sg_waves", off_t.1.out.sg_waves), ("mode_lockstep", off_t.1.out.lockstep)] {
+                    if yes { bump(key, 1); }
+                }
+                let Ok(on_t) = on_t else {
+                    bump("with_word_translation_refused", 1);
+                    return Ok(off_t);
+                };
+                if !on_t.1.out.partial_tail { bump("word_declined", 1); }
+                let a = off_t.1.out.known_active;
+                if a > 0 {
+                    bump("A_modules_with_known_active", 1);
+                    bump("A_known_active_pcs", u64::from(a));
+                    let lost = guards(&nk_t.1.out.spirv).saturating_sub(guards(&off_t.1.out.spirv));
+                    bump("A_guards_the_lost_shortcut_costs", lost);
+                    if on_t.1.out.known_active == a {
+                        bump("E_modules_keep_known_active", 1);
+                    } else {
+                        bump("D_modules_lose_known_active", 1);
+                        bump("D_known_active_pcs", u64::from(a));
+                        bump("D_guards_left", lost);
+                    }
+                }
+                bump("spirv_words_without_word", off_t.1.out.spirv.len() as u64);
+                bump("spirv_words_with_word", on_t.1.out.spirv.len() as u64);
+                Ok(on_t)
+            });
+            if let Err(e) = result {
+                bump(&format!("refused:{}", e.name), 1);
+            }
+        };
+        let eboot = super::super::ebootset::read(&game);
+        for p in &eboot.programs {
+            add(&p.raw);
+        }
+        let files = scan_raw(&game, |raw| {
+            if raw.kind == BUNDLE_COMPUTE {
+                add(raw);
+            }
+        }).unwrap();
+        println!("COVCOMP3 files_scanned={files} bindless_records={}", super::super::tool::bindless_records());
+        for (key, n) in &stats {
+            println!("COVCOMP3 {key} {n}");
+        }
+    }
+
     fn wholeset_scan_for_probe(game: &Path, files: &mut u32, refused: &mut u32) {
         let mut shown = BTreeSet::new();
         *files = scan(game, |folder, bytes| {

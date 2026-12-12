@@ -44,8 +44,8 @@ pub struct Uses {
     /// Which invocations of a group share a wave can change a result of the program: it reads another lane (`rdna::cross_lane`: a lane read,
     /// a DPP form, a permlane, `ds_swizzle`, `ds_permute`, `ds_bpermute`), counts lanes (`v_mbcnt_*`), writes one lane (`v_writelane_*`), appends
     /// or consumes through the wave (`ds_append`, `ds_consume`), or reads a mask value (a compare's lane mask read as data,
-    /// `rdna::wavemask::reads_mask_values_except`, for either wave size). No AMD text says how the threads of a PARTIAL last group are packed into
-    /// waves, so a launch with a partial group is taken only for a program without any of these (covcomp2, `partial_group_lane_layout`).
+    /// `rdna::wavemask::reads_mask_values_except`, for either wave size). Census only since covcomp3 (705 of 8981 programs of the game): a partial last
+    /// group is packed as every group is (`rdna::translate::partial_tail`, best evidence `partial_group_packed`), so no launch is refused for it.
     pub lane_layout: bool,
 }
 

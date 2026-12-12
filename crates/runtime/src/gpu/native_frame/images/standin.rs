@@ -37,6 +37,9 @@ pub(in crate::gpu::native_frame::images) struct State {
     /// The frame's census count of the pre-draw plane copies a draw sampled (`pre_draw_copy`, row `texture_is_target:predraw_copy`): kept only
     /// when the census tool asked, from zero each frame (`begin_frame`).
     pub predraw: u64,
+    /// Reads of bytes a refused or tainted writer owes that a `&self` check let through (`owe_read`): noted as stand-ins with the other
+    /// notes when the consumer drains them (`flush_owed`).
+    pub owed: std::cell::RefCell<Vec<(&'static str, u64)>>,
 }
 
 /// A reader's own image of a surface: what the reader describes, at the surface's base.
@@ -106,6 +109,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn stand_note(&mut self, name: &str, addr: u64, hole: &str) {
         self.push_stand_note(format!("stand_in:{name}"), addr);
         self.push_stand_note(hole.to_string(), addr);
+    }
+
+    /// `--run-all`, owner G271: a read of bytes a refused or tainted writer owes (`read_before_write`) is a taint, never a refusal. The
+    /// stand-in names itself (`stand_in:<what>`) beside the hole it covers; the consumer notes both as taint reasons of its command
+    /// with the roots of the surface's writers (`take_stand_ins`). A rule for any tainted writer and any image kind: strict and live
+    /// never reach it (`stand.on` is set by the replay's run-all only).
+    pub(in crate::gpu::native_frame::images) fn note_owed_read(&mut self, what: &str, addr: u64) {
+        self.stand_note(what, addr, hole::READ_BEFORE_WRITE);
+    }
+
+    /// A view of levels nothing filled (`view_levels_check`: `texture_view_unfilled`, or `read_before_write` when a refused or
+    /// skipped writer owes a level). Strict refuses by `refusal`. `--run-all`: the view reads the hole pattern the levels hold, and the
+    /// command is tainted by the refusal's name (owner G271). Any image kind: the check names levels, not a format.
+    pub(in crate::gpu::native_frame::images) fn unfilled_view_or_taint(&mut self, base: u64, refusal: &'static str) -> Result<(), &'static str> {
+        if !self.stand.on {
+            return Err(refusal);
+        }
+        self.stand_note("view_unfilled_pattern", base, refusal);
+        Ok(())
+    }
+
+    /// [`Self::note_owed_read`] from a check that only holds `&self`: kept until `flush_owed`. Cost: one push per owed read.
+    pub(in crate::gpu::native_frame::images) fn owe_read(&self, what: &'static str, addr: u64) {
+        self.stand.owed.borrow_mut().push((what, addr));
+    }
+
+    /// The owed reads `owe_read` kept become stand-in notes (the consumer's `take_stand_ins` calls it first).
+    pub(in crate::gpu::native_frame::images) fn flush_owed(&mut self) {
+        let owed = std::mem::take(&mut *self.stand.owed.borrow_mut());
+        for (what, addr) in owed {
+            self.note_owed_read(what, addr);
+        }
     }
 
     fn push_stand_note(&mut self, kind: String, addr: u64) {
@@ -423,6 +458,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.bury(sd.entry);
         }
         self.stand.notes.clear();
+        self.stand.owed.borrow_mut().clear();
     }
 }
 

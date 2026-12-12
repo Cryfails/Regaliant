@@ -8,7 +8,7 @@ const DEPTH: u64 = 0x1030_0000_00;
 const STENCIL: u64 = 0x1030_8000_00;
 const META: u64 = 0x1031_0000_00;
 
-fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
+pub(super) fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
     let mut r = Regs::new();
     set(&mut r, 0x2801C, (63 << 16) | 63);
     set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
@@ -25,7 +25,7 @@ fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
     r
 }
 
-fn attachment(r: &Regs) -> Result<(TargetSpec, DepthLayout), &'static str> {
+pub(super) fn attachment(r: &Regs) -> Result<(TargetSpec, DepthLayout), &'static str> {
     let t = depth_target_spec(r)?;
     let meta = t.compressed.then(|| htile_bind(r, &t));
     let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(r, 0x28044), t.stencil_base)).transpose()?;
@@ -59,7 +59,7 @@ fn retained(t: TargetSpec, proof: DepthLayout) -> Entry {
     e
 }
 
-fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
+pub(super) fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
     let mut images = NativeImages::new();
     images.refills.transfer_caps = Some(TransferCaps::default());
     images.surf_insert(t.base, retained(t, proof));

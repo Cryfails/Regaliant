@@ -890,16 +890,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// depth aspect backed by HTILE on the guest. Use the same proof for the
     /// view, the read-only survey and the source of a strict pre-draw copy.
     pub(super) fn check_sampled_depth(&self, e: &Entry, s: &TextureSpec) -> Result<(), &'static str> {
+        self.check_sampled_depth_owed(e, s, false).map(|_| ())
+    }
+
+    /// [`Self::check_sampled_depth`] for the bind of a sampled view. `owed_ok` (`--run-all` only, `ImageStore::set_run_all`): bytes a
+    /// refused or tainted writer owes are no refusal; `Ok(true)` says they are owed, and the caller notes the read as a taint
+    /// (`NativeImages::note_owed_read`). Every other refusal stands. Strict and live pass `false` and see the same refusals as before.
+    pub(super) fn check_sampled_depth_owed(&self, e: &Entry, s: &TextureSpec, owed_ok: bool) -> Result<bool, &'static str> {
         let native_only = e.native_only_depth_read(s, false);
         let range = e.texture_plane_range(DsPlane::Depth, s, false, native_only)?;
         if !native_only {
-            return Ok(());
+            return Ok(false);
         }
-        self.check_held_depth_texels(e, s.t.base, range, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))
+        self.held_depth_texels(e, s.t.base, range, (s.base_level, s.view_levels), (s.base_layer, s.view_layers), owed_ok)
     }
 
     /// `range` is the layout-checked guest data range for these subresources.
-    pub(super) fn check_held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+    pub(super) fn check_held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, levels: (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+        self.held_depth_texels(e, base, range, levels, layers, false).map(|_| ())
+    }
+
+    /// The proof of `check_held_depth_texels`. A writer of the texels or of their HTILE that was refused or skipped leaves them owed
+    /// (`read_before_write`): refused, or with `owed_ok` carried on as `Ok(true)` after every other check has passed (a read of
+    /// bytes owed by a tainted writer is a taint with that writer's roots, owner G271). The ledger's own refusal by that name
+    /// (a level a refused writer owes) is the same case. Any other name is refused as before. Cost: the same range lookups as
+    /// before; no allocation.
+    pub(super) fn held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32), owed_ok: bool) -> Result<bool, &'static str> {
         if e.touched != self.contents.frame_no {
             return Err(name::CARRY_INCOMPLETE);
         }
@@ -911,15 +927,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
+        let mut owed = false;
         if self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
             || self.contents.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
         {
-            return Err(hole::READ_BEFORE_WRITE);
+            if !owed_ok {
+                return Err(hole::READ_BEFORE_WRITE);
+            }
+            owed = true;
         }
-        if let Some((why, _)) = self.contents.ledger.unproven(base, level, last_level, layers, e.holes_for_plane(DsPlane::Depth, layers), e.incomplete) {
-            return Err(why);
+        match self.contents.ledger.unproven(base, level, last_level, layers, e.holes_for_plane(DsPlane::Depth, layers), e.incomplete) {
+            Some((hole::READ_BEFORE_WRITE, _)) if owed_ok => owed = true,
+            Some((why, _)) => return Err(why),
+            None => {}
         }
-        Ok(())
+        Ok(owed)
     }
 }
 

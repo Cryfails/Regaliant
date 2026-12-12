@@ -5,6 +5,7 @@ use super::*;
 
 mod dense;
 mod depthslice4;
+mod fixm5taint;
 pub(super) mod depthslice7;
 mod depthslice8;
 mod tsharp;

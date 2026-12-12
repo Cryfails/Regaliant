@@ -1819,11 +1819,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
             if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
-                // `--run-all`: the view reads the hole pattern the levels hold, and the command is tainted by the refusal's name.
-                if !self.stand.on {
-                    return Err(refusal);
-                }
-                self.stand_note("view_unfilled_pattern", t.base, refusal);
+                self.unfilled_view_or_taint(t.base, refusal)?;
             }
         } else {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
@@ -1938,8 +1934,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
         let t = &s.t;
         let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
-        self.check_sampled_depth(e, s)?;
+        // `--run-all`: bytes a refused or tainted writer owes are read as the image holds them, and the read is a taint (owner G271).
+        let owed = self.check_sampled_depth_owed(e, s, self.stand.on)?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
+        if owed {
+            self.note_owed_read("depth_texels_owed", base);
+        }
         let ty = match s.dim {
             Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
             // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.

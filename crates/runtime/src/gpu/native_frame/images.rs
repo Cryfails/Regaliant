@@ -1512,6 +1512,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        self.flush_owed();
         std::mem::take(&mut self.stand.notes)
     }
 

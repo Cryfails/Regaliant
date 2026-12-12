@@ -26,6 +26,12 @@ const HWREG_MODE: u32 = 1;
 pub struct Uses {
     /// An instruction names a trap temporary (TTMP0..15) as an operand, or moves a scalar register by an M0 index (which can reach one).
     pub names_ttmp: bool,
+    /// An instruction names a trap temporary (TTMP0..15, operand codes 108 to 123) as a source operand: the value it reads is the trap handler's
+    /// (`{TTMP1, TTMP0}` is written by a taken trap, RDNA2 ISA 3.10), and a launch gives them none (ISA 3.12).
+    pub ttmp_read: bool,
+    /// An instruction names a trap temporary as a destination: with PRIV clear the write is ignored (ISA 3.10: "When not privileged, writes to these are
+    /// ignored"), and the translation of a compute stage drops it (`T::set_sreg`).
+    pub ttmp_write: bool,
     /// An instruction reads or writes a hardware register other than MODE (`s_getreg`, `s_setreg`: STATUS holds PRIV), or is one of
     /// `s_sethalt`, `s_rfe_b64` (the instructions whose action depends on PRIV, ISA 4.1).
     pub reads_hw_state: bool,
@@ -35,6 +41,12 @@ pub struct Uses {
     /// The program has a backward branch whose loop body (the instructions from the branch target to the branch) reads memory (any
     /// scalar, vector, image, flat or local-data read or atomic): the shape of a wave waiting for a value another wave writes.
     pub memory_read_loop: bool,
+    /// Which invocations of a group share a wave can change a result of the program: it reads another lane (`rdna::cross_lane`: a lane read,
+    /// a DPP form, a permlane, `ds_swizzle`, `ds_permute`, `ds_bpermute`), counts lanes (`v_mbcnt_*`), writes one lane (`v_writelane_*`), appends
+    /// or consumes through the wave (`ds_append`, `ds_consume`), or reads a mask value (a compare's lane mask read as data,
+    /// `rdna::wavemask::reads_mask_values_except`, for either wave size). No AMD text says how the threads of a PARTIAL last group are packed into
+    /// waves, so a launch with a partial group is taken only for a program without any of these (covcomp2, `partial_group_lane_layout`).
+    pub lane_layout: bool,
 }
 
 /// The SGPR index of the scratch offset: after the user data, the enabled threadgroup ids and the thread group size word (ISA 3.12.2).
@@ -74,10 +86,11 @@ pub fn uses_of(insts: &[Inst], rsrc2: u32) -> Uses {
         if matches!(i.enc, Enc::Scratch | Enc::Flat) {
             u.scratch_touched = true;
         }
-        scalar_operands(i, name, &mut |base, width, _dest| {
+        scalar_operands(i, name, &mut |base, width, dest| {
             let end = base + width;
             if base <= *TTMP.end() && end > *TTMP.start() {
                 u.names_ttmp = true;
+                if dest { u.ttmp_write = true } else { u.ttmp_read = true }
             }
             if base <= scratch && scratch < end {
                 u.scratch_touched = true;
@@ -85,7 +98,23 @@ pub fn uses_of(insts: &[Inst], rsrc2: u32) -> Uses {
         });
     }
     u.memory_read_loop = memory_read_loop(insts);
+    u.lane_layout = lane_layout(insts);
     u
+}
+
+/// The `Uses::lane_layout` scan: one pass over the decoded code, at store build.
+fn lane_layout(insts: &[Inst]) -> bool {
+    let none = rdna::HashSet::<u32>::default();
+    insts.iter().any(|i| {
+        let name = i.base_name().unwrap_or("");
+        rdna::cross_lane(i)
+            || name.starts_with("v_mbcnt_")
+            || name.starts_with("v_writelane_")
+            || name.starts_with("v_permlane")
+            || name.starts_with("v_readlane_")
+            || name.starts_with("v_readfirstlane_")
+            || matches!(name, "ds_append" | "ds_consume" | "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")
+    }) || [false, true].into_iter().any(|wave64| rdna::wavemask::reads_mask_values_except(insts, wave64, &none))
 }
 
 fn is_memory_read(i: &Inst) -> bool {
@@ -271,6 +300,26 @@ mod tests {
         assert!(scan(&[s_mov_b32(5, 123), END], 0).names_ttmp);
         // 124 is M0, 107 is VCC_HI: not trap temporaries.
         assert!(!scan(&[s_mov_b32(124, 107), END], 0).names_ttmp);
+    }
+
+    #[test]
+    fn a_trap_temporary_is_a_read_or_a_write_by_its_operand_field() {
+        // s_mov_b32 ttmp3, s6 writes; s_mov_b32 s5, ttmp15 reads; neither names the other.
+        let w = scan(&[s_mov_b32(111, 6), END], 0);
+        assert!(w.ttmp_write && !w.ttmp_read && w.names_ttmp);
+        let r = scan(&[s_mov_b32(5, 123), END], 0);
+        assert!(r.ttmp_read && !r.ttmp_write && r.names_ttmp);
+        let n = scan(&[s_mov_b32(5, 6), END], 0);
+        assert!(!n.ttmp_read && !n.ttmp_write);
+    }
+
+    #[test]
+    fn lane_layout_is_set_by_every_instruction_that_sees_which_lanes_share_a_wave_and_not_by_plain_code() {
+        // v_mov_b32 v2, 1.0: plain. v_readfirstlane_b32 s8, v1; v_readlane_b32 s8, v1, s4 (the other forms are `rdna::cross_lane` and the name list).
+        assert!(!scan(&[0x7E0402F2, END], 0).lane_layout);
+        assert!(scan(&[0x7E10_0501, END], 0).lane_layout, "v_readfirstlane_b32");
+        let vop3 = |name: &str| rdna::tables::VOP3.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32;
+        assert!(scan(&[0xd500_0000 | vop3("v_readlane_b32_e64") << 16 | 8, 0x101 | 4 << 9, END], 0).lane_layout, "v_readlane_b32");
     }
 
     #[test]

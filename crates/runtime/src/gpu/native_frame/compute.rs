@@ -48,7 +48,7 @@ use super::guest::{Addr, Guest, Val, Why, covered};
 use super::issue::arena::DeviceRuns;
 use super::resolve::{Chain, Job, Src};
 use rdna::translate::ring as rc;
-use super::regs::{Regs, Space};
+use super::regs::{PartialTail, Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -116,6 +116,7 @@ pub const MAX_USER_SGPRS: u32 = 16;
 ///   `QueueCreateInfo::dispatchTunneling` ("This queue uses compute dispatch tunneling", palQueue.h; "Mask of QueuePrioritySupport flags indicating which queue
 ///   priority levels support dispatch tunneling on this engine", palDevice.h): a property of how the queue is scheduled against others, which
 ///   moves no data. Vulkan promises no order between queues' work beyond its barriers either. No effect, counted (`dispatch_tunnel_noop`).
+/// * RESERVED (12), RESTORE (14) (covcomp2, best evidence, G391): taken as no effect and counted, see `INITIATOR_RESERVED`.
 /// * RESTORE (14) and every bit above 15 (and 7 to 9, 12) stay refused `initiator_bits_unknown` with the bits as detail: Mesa and Linux name RESTORE, no
 ///   source read defines what a dispatch with it does (its place beside the COMPUTE_WAVE_RESTORE_ADDR registers points at relaunching saved
 ///   waves, which no title code does: the Agc dispatch writer keeps only the bits `0xA038`, bit 14 not among them), so there is nothing to carry out.
@@ -129,6 +130,12 @@ pub const INITIATOR_ORDERED_APPEND_ENBL: u32 = 1 << 3;
 pub const INITIATOR_ORDERED_APPEND_MODE: u32 = 1 << 4;
 pub const INITIATOR_ORDERED_APPEND: u32 = INITIATOR_ORDERED_APPEND_ENBL | INITIATOR_ORDERED_APPEND_MODE;
 pub const INITIATOR_TUNNEL_ENABLE: u32 = 1 << 13;
+/// Bit 12 (Mesa gfx103.json `RESERVED`, Linux gc_10_3_0_sh_mask.h `COMPUTE_DISPATCH_INITIATOR__RESERVED`) and bit 14 (`RESTORE`): named by both and
+/// given no meaning by any source read (best evidence, owner G391, covcomp2): the game's only dispatch writer keeps the bits `0xA038` of the
+/// modifier (`hle/libs/agc_cmd.rs`), so it never sets them, and nothing a program can read depends on them, so they are taken as no effect and
+/// counted (`dispatch_initiator_reserved_inert`, `dispatch_initiator_restore_inert`). A source that shows a result change for either makes them refuse again.
+pub const INITIATOR_RESERVED: u32 = 1 << 12;
+pub const INITIATOR_RESTORE: u32 = 1 << 14;
 pub const INITIATOR_SCALAR_L1_INV_VOL: u32 = 1 << 10;
 pub const INITIATOR_VECTOR_L1_INV_VOL: u32 = 1 << 11;
 pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
@@ -140,7 +147,9 @@ pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
     | INITIATOR_ORDERED_APPEND
     | INITIATOR_TUNNEL_ENABLE
     | INITIATOR_SCALAR_L1_INV_VOL
-    | INITIATOR_VECTOR_L1_INV_VOL;
+    | INITIATOR_VECTOR_L1_INV_VOL
+    | INITIATOR_RESERVED
+    | INITIATOR_RESTORE;
 
 // ---------------------------------------------------------------------------------------------
 // The compute registers in force at a dispatch: what each field is allowed to hold (round R11)
@@ -443,6 +452,9 @@ fn registers_refusal_with(
         if let Some(refused) = program_use_refusal(regs, prog) {
             return Some(refused);
         }
+        if let Some(refused) = dispatch_seal::partial_tail_program(&mut Evaluation::off(), &regs.tail, prog) {
+            return Some(refused);
+        }
         return vgpr(rsrc1 & c.vgpr_mask, prog, wave64);
     }
     FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| field_refusal(regs, f, Some(prog)))
@@ -457,10 +469,15 @@ pub fn program_use_refusal(regs: &Regs, prog: &CsProgram) -> Option<(&'static st
     let rsrc1 = regs.get(Space::Sh, REG_RSRC1) & c.use_rsrc1;
     let rsrc2 = regs.get(Space::Sh, REG_RSRC2) & c.use_rsrc2;
     let rsrc3 = regs.get(Space::Sh, REG_RSRC3) & c.use_rsrc3;
+    let field = |name: &str| FIELDS.iter().find(|f| f.name == name).map_or(0, Field::address);
+    // A source operand that is a trap temporary (TTMP0..15) holds the trap handler's values, which a launch does not give (RDNA2 ISA 3.10, 3.12):
+    // refused whatever PRIV says (a write is ignored without PRIV, ISA 3.10, and the translation drops it: `T::set_sreg`). One flag test of the record.
+    if prog.uses.is_ok_and(|u| u.ttmp_read) {
+        return Some((refusal::TTMP_READ_UNPRIVILEGED, field("COMPUTE_PGM_RSRC1.PRIV")));
+    }
     if rsrc1 | rsrc2 | rsrc3 == 0 {
         return None;
     }
-    let field = |name: &str| FIELDS.iter().find(|f| f.name == name).map_or(0, Field::address);
     let on = |name: &str| {
         let f = FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
         regs.get(Space::Sh, f.index) & f.mask() != 0
@@ -947,12 +964,28 @@ pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> 
 /// The census rows of the initiator bits that change nothing a program can read (`ORDERED_APPEND_*` here is only called for a program that
 /// passed the ordered-count check): `dispatch_ordered_append_noop` once when either append bit is set, `dispatch_tunnel_noop` once when TUNNEL_ENABLE
 /// is. Cost: two bit tests per dispatch that runs; the notes themselves cost nothing unless the census tool asked.
-pub fn launch_rule_notes(initiator: u32, mut note: impl FnMut(&'static str)) {
+pub fn launch_rule_notes(initiator: u32, tail: &PartialTail, indirect: bool, mut note: impl FnMut(&'static str)) {
+    use super::images::name;
     if initiator & INITIATOR_ORDERED_APPEND != 0 {
-        note(super::images::name::DISPATCH_ORDERED_APPEND_NOOP);
+        note(name::DISPATCH_ORDERED_APPEND_NOOP);
     }
     if initiator & INITIATOR_TUNNEL_ENABLE != 0 {
-        note(super::images::name::DISPATCH_TUNNEL_NOOP);
+        note(name::DISPATCH_TUNNEL_NOOP);
+    }
+    if initiator & INITIATOR_RESERVED != 0 {
+        note(name::DISPATCH_INITIATOR_RESERVED_INERT);
+    }
+    if initiator & INITIATOR_RESTORE != 0 {
+        note(name::DISPATCH_INITIATOR_RESTORE_INERT);
+    }
+    if tail.counts != [0; 3] {
+        note(name::DISPATCH_PARTIAL_TAIL);
+    }
+    if tail.inert_count {
+        note(name::DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE);
+    }
+    if indirect && initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+        note(name::DISPATCH_INDIRECT_THREAD_DIMS_TAIL);
     }
 }
 
@@ -962,43 +995,35 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
     !dispatch_seal::execute_shader(&mut Evaluation::off(), initiator)
 }
 
-/// A dispatch whose COMPUTE_NUM_THREAD_X/Y/Z hold a NUM_THREAD_PARTIAL ([31:16]) that makes no partial group is the whole-group dispatch,
-/// and is handed on as that: the partial halves cleared on those axes and PARTIAL_TG_EN dropped where every axis is whole. Sources: Mesa
-/// gfx103.json (COMPUTE_NUM_THREAD_X: NUM_THREAD_FULL [15:0], NUM_THREAD_PARTIAL [31:16]; COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN [1]) and
-/// RADV `radv_get_dispatch_params` and `radv_emit_dispatch_packets` (mesa-radv_cmd_buffer.c lines 15724-15848): NUM_THREAD_PARTIAL starts at 0
-/// (`memset`, a launch that is not `unaligned`); an `unaligned` launch writes, per axis, the thread count of the last group, which is the block
-/// size when the dimension is a multiple of it ("If aligned, these should be an entire block size, not 0"), and sets PARTIAL_TG_EN only
-/// "if (num_thread_partial[0] != cs_block_size[0] || ...)", so a last group of the full block size runs with the bit clear. So:
-/// * PARTIAL_TG_EN clear: an axis whose partial count is 0 or its own full count is a whole-group axis (both are what RADV writes with the
-///   bit clear); any other count on a clear bit has no source, and a dispatch with one is left as it was (refused `partial_group`).
-/// * PARTIAL_TG_EN set: the last group of an axis has `count` threads, so when every axis' count equals its full count no group is partial: the
-///   launch is the whole-group one with the bit dropped. A count of 0 on one axis (RADV writes 1..block), all counts 0 (`partial_tg_en_without_counts`)
-///   and a count between 1 and the full count (a real partial group: the PS5's last group on that axis has `count` threads; the PC way, invocations
-///   past the count starting with EXEC 0, needs the count and the last group's id per dispatch in every compute module, which no stored form has) stay as they were.
-/// * USE_THREAD_DIMENSIONS set: the dimensions are in threads, no source says what a nonzero NUM_THREAD_PARTIAL means with it, unchanged.
-/// Cost per dispatch: three register reads, two ors and one compare; a copy of the register file only for a dispatch that carries a partial count.
+/// The dispatch's last thread group, taken to the form the consumers read (covcomp2). `dispatch_seal::partial_tail_of` decides what the dispatch
+/// initiator and COMPUTE_NUM_THREAD_X/Y/Z say (its doc has the sources and the cases: Mesa gfx103.json, RADV `radv_get_dispatch_params` and
+/// `radv_emit_dispatch_packets`); a dispatch with a NUM_THREAD_PARTIAL half or a dimension in threads is handed on as a copy of the register file with
+/// the partial halves cleared, PARTIAL_TG_EN dropped, and the last group's thread counts in `Regs::tail` (0 per axis: a whole last group). A real partial
+/// last group (a count of 1 to the full count minus one) is the PC way: the dispatch's push word carries the counts, the translated compute program
+/// starts the invocations past them with EXEC 0, and the launch is split so the last groups alone have the word set (`Launch::Tail`).
+/// A launch the rule does not take (all three counts 0 with the bit set, a count above the full count, thread dimensions that disagree with the
+/// counts, an indirect launch with a partial count) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`).
+/// Cost per dispatch: three register reads, two ors and one compare for a dispatch in groups with no partial half (every dispatch of the saved frames);
+/// a dimension in threads adds three remainders; a copy of the register file only for a dispatch that carries a half or thread dimensions.
 pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) -> Option<(Result<DispatchPacket, &'static str>, Regs)> {
     let d = packet.as_ref().ok()?;
     let words = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
-    if (words[0] | words[1] | words[2]) >> 16 == 0 || d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+    let halves = (words[0] | words[1] | words[2]) >> 16 != 0;
+    // The dispatches of the saved frames: no partial half and dimensions in groups. A dimension in threads is cut into groups here (3 remainders).
+    if !halves && d.initiator & INITIATOR_USE_THREAD_DIMENSIONS == 0 {
         return None;
     }
-    let whole = |w: u32| w >> 16 == w & 0xFFFF;
-    let en = d.initiator & INITIATOR_PARTIAL_TG_EN != 0;
-    // One axis that is not whole leaves the dispatch to the consumer as it was (its own refusal), whichever the bit says.
-    let axes: [bool; 3] = words.map(|w| if en { whole(w) } else { w >> 16 == 0 || whole(w) });
-    if !axes.iter().all(|&a| a) {
+    let tail = dispatch_seal::partial_tail_of(&mut Evaluation::off(), d.initiator, words, d.groups).ok()?;
+    if !halves && tail == PartialTail::default() {
         return None;
     }
     let mut canonical = regs.clone();
-    for (k, &whole_axis) in axes.iter().enumerate() {
-        if whole_axis {
-            // Written in the file itself: the register keeps its proof bit (a clone, so the reader's own file is untouched).
-            canonical.sh[(REG_NUM_THREAD_X as usize) + k] = words[k] & 0xFFFF;
-        }
+    for (k, &word) in words.iter().enumerate() {
+        // Written in the file itself: the register keeps its proof bit (a clone, so the reader's own file is untouched).
+        canonical.sh[(REG_NUM_THREAD_X as usize) + k] = word & 0xFFFF;
     }
-    let initiator = if en { d.initiator & !INITIATOR_PARTIAL_TG_EN } else { d.initiator };
-    Some((Ok(DispatchPacket { initiator, ..*d }), canonical))
+    canonical.tail = tail;
+    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, ..*d }), canonical))
 }
 
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
@@ -1136,6 +1161,8 @@ pub mod refusal {
     pub const PRIV_TRAP_HANDLER_MODE: &str = "priv_trap_handler_mode";
     /// COMPUTE_PGM_RSRC1.FWD_PROGRESS is set and the program has a backward branch over a memory read: a wave that waits on another wave's
     /// write needs the scheduler's forward progress, which Vulkan does not promise between invocations.
+    /// Census (covcomp2): 0 of the game's programs have FWD_PROGRESS set, so the combination does not occur and keeps its named refusal (a cross-wave spin
+    /// has no Vulkan form: no forward progress is promised between invocations).
     pub const FWD_PROGRESS_MEMORY_READ_LOOP: &str = "fwd_progress_memory_read_loop";
     /// COMPUTE_PGM_RSRC2.SCRATCH_EN is set and the program reads the scratch offset SGPR or addresses a private segment.
     pub const SCRATCH_OFFSET_READ: &str = "scratch_offset_read";
@@ -1154,6 +1181,8 @@ pub mod refusal {
     /// A dispatch with ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE set whose program has a GWS or ordered-count instruction (or one of a memory encoding the
     /// decoder cannot name, `WaveOrder::Refused`): the ISA gives those the launch order of the waves (lines 703 and 11369 of the RDNA2 ISA text) and Vulkan's
     /// dispatch promises none. Any queue. Without such an instruction the two bits change nothing a program can read (`dispatch_ordered_append_noop`).
+    /// Census (covcomp2): 0 of the game's programs have a ds_ordered_count, GWS instruction or a DS instruction with the GDS bit, so the refusal does not
+    /// occur in the game and keeps its named refusal (the launch order of the waves has no unordered-dispatch form).
     pub const ORDERED_APPEND_WITH_ORDERED_COUNT: &str = "ordered_append_with_ordered_count";
     /// The consumer that has no program code to read (`ComputeConsumer`) takes ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE as refused: whether the program
     /// has an ordered-count instruction is not known to it (`SeamCompute` knows, and counts the dispatch instead).
@@ -1177,6 +1206,19 @@ pub mod refusal {
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
+    /// A dispatch with a partial last thread group whose stored program does not mask it (`CsProgram::partial_tail`: a module made without the
+    /// per-dispatch partial-group word, or one the translator declined it for): every invocation of the last group would run.
+    pub const PARTIAL_TAIL_MODULE_UNMASKED: &str = "partial_tail_module_unmasked";
+    /// A dispatch with a partial last thread group whose program's result can depend on which invocations share a wave (`reguse::Uses::lane_layout`:
+    /// lane reads, DPP, permlanes, `ds_swizzle`/`ds_permute`/`ds_bpermute`, `v_mbcnt`, `v_writelane`, `ds_append`/`ds_consume`, a lane mask read as data)
+    /// or that takes the thread group size word (RSRC2.TG_SIZE_EN, whose wave count is the group's): no AMD text says how the threads of a partial
+    /// group are packed into waves, so the console's result is not known.
+    pub const PARTIAL_GROUP_LANE_LAYOUT: &str = "partial_group_lane_layout";
+    /// The program reads a trap temporary (TTMP0..15) as a source operand: a launch gives them no value (RDNA2 ISA 3.10, 3.12) and nothing here holds a
+    /// trap handler's values. Census (covcomp2, the whole game's 8981 compute programs in 6430 files): 0 programs read a TTMP as a source, so the refusal
+    /// is unreachable for the game and no kind of it is built; 479 programs write a TTMP only, which is a no-op without PRIV (ISA 3.10, the translation drops
+    /// the write) and is not refused.
+    pub const TTMP_READ_UNPRIVILEGED: &str = "ttmp_read_unprivileged";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
     /// A word a shader of the frame wrote that the command reads where it takes no hint (a launch argument, what a skipped
@@ -1951,6 +1993,9 @@ pub struct CsProgram {
     /// The module leaves its f32 denormals to the device (`spirv_code::denorm32_left`): the dispatch tells the image store the module it ran
     /// by its handle, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: bool,
+    /// The module masks a partial last thread group (`Spec::partial_tail` honoured by the translation: it reads the partial-group push word). A launch
+    /// with a partial last group runs only a program with it (`partial_tail_module_unmasked`).
+    pub partial_tail: bool,
 }
 
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
@@ -2224,6 +2269,10 @@ impl ComputeConsumer {
         }
         if partial_tg_en_without_counts(d.initiator, regs) {
             return Err(Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        }
+        // This consumer (the M1 seam's, parked) builds no launch: a partial last group (`whole_launch`) stays refused here.
+        if regs.tail.counts != [0; 3] {
+            return Err(Verdict::Skip(refusal::PARTIAL_GROUP));
         }
         if local != prog.object.local_size || !rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), prog.rsrc2) {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
@@ -2628,7 +2677,39 @@ pub enum Launch {
     Direct([u32; 3]),
     /// `vkCmdDispatchBase`: the first group and the group count.
     Base { start: [u32; 3], count: [u32; 3] },
+    /// A launch with a partial last thread group: the groups `start` to `start + count` as `Base`, with the thread counts of the last group of each
+    /// axis in `partial` (0: that axis' last group is whole). Recorded as up to eight `vkCmdDispatchBase` (`tail_split`), the partial-group push word
+    /// set for the sub-launches that hold last groups.
+    Tail { start: [u32; 3], count: [u32; 3], partial: [u32; 3] },
     Indirect { buffer: vk::Buffer, offset: u64 },
+}
+
+/// The sub-launches of a `Launch::Tail`: (first group, group count, partial-group push word) for each subset of the partial axes, the groups with
+/// no last group first (word 0, the one `push_fixed` wrote). On each axis `k` with a count the last group is `start + count - 1`; a sub-launch holds
+/// the last group on the axes of its subset and the other groups on the other partial axes, so the sub-launches partition the launch exactly, and
+/// the word of one holds the counts of its subset's axes only (every group of it is a last group on those axes and a whole one on the rest).
+/// Vulkan (`vkCmdDispatchBase`): "WorkgroupId values ranging from [baseGroup*, baseGroup* + groupCount*) in each component", so each sub-launch's
+/// groups keep the ids they have in the whole launch; groups of one dispatch have no order the program can see (`WaveOrder::AnyValid`), so the split
+/// changes no result. At most 8 entries; an empty sub-launch (a partial axis of one group has no other groups) is left out.
+pub fn tail_split(start: [u32; 3], count: [u32; 3], partial: [u32; 3]) -> Vec<([u32; 3], [u32; 3], u32)> {
+    let axes: Vec<usize> = (0..3).filter(|&k| partial[k] != 0).collect();
+    let mut out = Vec::with_capacity(1 << axes.len());
+    for subset in 0..(1u32 << axes.len()) {
+        let (mut base, mut n, mut word) = (start, count, 0u32);
+        for (bit, &k) in axes.iter().enumerate() {
+            if subset >> bit & 1 != 0 {
+                base[k] = start[k] + count[k] - 1;
+                n[k] = 1;
+                word |= partial[k] << (rc::CS_PARTIAL_BITS * k as u32);
+            } else {
+                n[k] = count[k] - 1;
+            }
+        }
+        if !n.contains(&0) {
+            out.push((base, n, word));
+        }
+    }
+    out
 }
 
 /// The device side of a dispatch (a fake in the tests).
@@ -5399,6 +5480,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
                 compute_decision!(trace, epoch0, REGISTER_FIELD, check_compute_field(regs, f, Some(&prog)))
             }).or_else(|| program_use_refusal(regs, &prog)).or_else(|| {
+                compute_decision!(trace, epoch0, PARTIAL_PROGRAM, partial_tail_program(&regs.tail, &prog))
+            }).or_else(|| {
                 let field = regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask;
                 let recorded = compute_decision!(trace, epoch0, REGISTER_VGPR, check_compute_vgpr(field, &prog, wave64));
                 if W::ENABLED && let Some(scope) = trace.scope() {
@@ -5542,7 +5625,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID);
         }
         // ORDERED_APPEND_* with no ordered-count instruction in the program, and TUNNEL_ENABLE: no effect, counted (`launch_rule_notes`).
-        if C::ENABLED { launch_rule_notes(d.initiator, |row| cx.images.note_compute_launch(row)); }
+        if C::ENABLED { launch_rule_notes(d.initiator, &regs.tail, d.groups.is_none(), |row| cx.images.note_compute_launch(row)); }
         if !compute_decision!(trace, epoch0, BINDING_COUNT, program_bindings_match(plan, &prog)) {
             // A table is stored only in the bindless form: a plain program of the id has none.
             if !prog.object.bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
@@ -6734,6 +6817,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let launch = match launch_args {
             Some((buffer, offset)) => Launch::Indirect { buffer, offset },
+            // A partial last group (`whole_launch`): the module masks the invocations past its counts and the last groups carry them.
+            None if regs.tail.counts != [0; 3] && !count.contains(&0) => Launch::Tail { start, count, partial: regs.tail.counts },
             None if start != [0, 0, 0] => Launch::Base { start, count },
             None => Launch::Direct(groups),
         };
@@ -7160,7 +7245,7 @@ fn publish_dispatch_writes(
 ) {
     use allwhy::writer_log::{Origin, ReadVersion, Resource, Strength};
     use super::images::ImageWrite;
-    if matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } if count.contains(&0)) {
+    if matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } | Launch::Tail { count, .. } if count.contains(&0)) {
         return;
     }
     let exact = exact.filter(|_| matches!(launch, Launch::Direct(_)) && !unranged && log.unconditionally_launched());
@@ -7823,11 +7908,23 @@ pub(super) fn device_max_range(dev: &dyn super::live::winhost::WinDevice) -> u64
 /// SAFETY: the caller supplies a recording compute command buffer, the
 /// bound shader or pipeline, and a validated launch and indirect buffer.
 #[inline(always)]
-unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, launch: Launch) {
+unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layout: vk::PipelineLayout, launch: Launch) {
     unsafe {
         match launch {
             Launch::Direct(groups) => device.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
             Launch::Base { start, count } => device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
+            Launch::Tail { start, count, partial } => {
+                // The word is at byte 4 of the fixed push range (`ring::PUSH_CS_PARTIAL`); `push_fixed` wrote 0 there, and the sub-launches without
+                // a last group come first, so a push is made only to change it. Every stage of the range (vkCmdPushConstants).
+                let mut current = 0u32;
+                for (base, n, word) in tail_split(start, count, partial) {
+                    if word != current {
+                        device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
+                        current = word;
+                    }
+                    device.cmd_dispatch_base(cb, base[0], base[1], base[2], n[0], n[1], n[2]);
+                }
+            }
             Launch::Indirect { buffer, offset } => device.cmd_dispatch_indirect(cb, buffer, offset),
         }
     }
@@ -7920,7 +8017,7 @@ impl CsGpu for VkGpu {
                     c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &[set], &[]);
                 }
             }
-            record_vulkan_launch(&c.device, cb, launch);
+            record_vulkan_launch(&c.device, cb, object.pipeline_layout, launch);
         }
         Ok(())
     }

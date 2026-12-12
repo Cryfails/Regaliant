@@ -390,6 +390,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         lane_identity: true,
         stencil_dropped: false,
         lane_pad: false,
+        partial_tail: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
         vgprs: Some(regs.vgprs(wave64)),
@@ -757,6 +758,9 @@ pub(crate) fn specialization_spec(regs: &ComputeRegs, wave64: bool, specs: Vec<R
     // feedback is selected from the Vulkan offer and the program's samples.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, insts, Stage::Compute);
+    // The partial last thread group (covcomp2): the module reads the per-dispatch partial-group push word of the fixed layout, which only the bindless
+    // form has, and masks the invocations past it. A group of one thread has no partial group. `specialize` clears it where the translation declines.
+    spec.partial_tail = bindless && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
     spec
 }
 
@@ -790,6 +794,9 @@ pub(crate) fn specialize(
         spec.lane_pad = true;
         translated = translate(&spec)?;
     }
+    // A translation that declined the partial-group word (`Output::partial_tail` false: wave-mask and subgroup-wave modes) made the module it makes
+    // without the flag, so the spec says so: the store never records a module as masking that does not.
+    spec.partial_tail &= translated.out.partial_tail;
     Ok((spec, translated))
 }
 
@@ -1121,6 +1128,8 @@ pub(crate) struct Facts {
     /// The module's f32 denormals are the device's (`spirv_code::denorm32_left` of the program's own float mode against what the device
     /// reports it offers; the store's key holds those offers).
     pub denorm32_left: bool,
+    /// The module masks a partial last thread group (`Spec::partial_tail`, honoured: the stored spec carries the flag only then).
+    pub partial_tail: bool,
 }
 
 impl Facts {
@@ -1208,6 +1217,7 @@ impl ComputeIndex {
             spirv_hash: program.cs.spirv_hash,
             addresses: spec.addresses,
             denorm32_left: spec.float_mode.is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &crate::gpu::vk::float_facts())),
+            partial_tail: spec.partial_tail,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -1378,7 +1388,7 @@ impl ComputeIndex {
 
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, uses: facts.uses, denorm32_left: facts.denorm32_left })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, uses: facts.uses, denorm32_left: facts.denorm32_left, partial_tail: facts.partial_tail })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {

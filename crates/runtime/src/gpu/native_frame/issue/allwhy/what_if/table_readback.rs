@@ -1889,7 +1889,7 @@ pub(crate) mod tests {
                     match launch {
                         Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
                         Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
-                        Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
+                        Launch::Base { start, count } | Launch::Tail { start, count, .. } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
                     }
                 }
             }

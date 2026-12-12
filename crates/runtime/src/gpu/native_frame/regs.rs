@@ -49,6 +49,19 @@ pub struct Regs {
     /// The packet being walked is predicated (a SET_PREDICATION is active and it carries the predicate bit): the reader applies it as if it
     /// ran, but whether it ran is not known, so a register it writes keeps the value and loses its proof bit (set by the walk, per packet).
     pub unproven_writes: bool,
+    /// The partial last thread group of the dispatch being walked (`compute::whole_launch`, covcomp2): set only in the reader's per-dispatch
+    /// canonical copy of the file, never by a register write; every other file holds the default (a launch of whole groups).
+    pub tail: PartialTail,
+}
+
+/// What a dispatch's thread counts say about its last group (`compute::partial_tail_of`): the thread count of the last group on each axis, 0
+/// where the axis is whole (RADV `radv_get_dispatch_params`: COMPUTE_NUM_THREAD_PARTIAL, or the dimension in threads modulo the group size).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartialTail {
+    pub counts: [u32; 3],
+    /// PARTIAL_TG_EN was clear and a NUM_THREAD_PARTIAL half held a count that is neither 0 nor the full count: taken as no effect (the bit is the
+    /// enable), counted (`dispatch_partial_count_without_enable`).
+    pub inert_count: bool,
 }
 
 /// A saved context register file (the private context-state packet's push), with its proof bits.
@@ -132,6 +145,7 @@ impl Regs {
             wstat: vec![2; CTX_DWORDS],
             proof: Proof::none(),
             unproven_writes: false,
+            tail: PartialTail::default(),
         }
     }
 

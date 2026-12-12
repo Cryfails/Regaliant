@@ -339,6 +339,57 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
                 tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
             }
+            // The partial last group (`Spec::partial_tail`): an invocation whose thread id on an axis is at or past that axis' count in the
+            // dispatch's partial-group word (0: the whole axis) is a lane with no work-item and starts with its EXEC bit 0, as the padding lanes
+            // above do (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is the "workitem valid mask"). The thread ids are cut from the thread index,
+            // x fastest, as everywhere above; an axis of one thread has no count (a count of 1 on it is the whole axis).
+            if let Some(word) = tr.cs_partial {
+                let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
+                let mut valid: Option<Word> = None;
+                for k in 0..3u32 {
+                    let size = [sx, sy, sz][k as usize];
+                    if size == 1 {
+                        continue;
+                    }
+                    let lid = match k {
+                        0 => {
+                            let kx = tr.u(sx);
+                            e(tr.b.u_mod(tr.t.u32, None, idx, kx))?
+                        }
+                        1 => {
+                            let kx = tr.u(sx);
+                            let q = e(tr.b.u_div(tr.t.u32, None, idx, kx))?;
+                            if sz == 1 {
+                                q
+                            } else {
+                                let ky = tr.u(sy);
+                                e(tr.b.u_mod(tr.t.u32, None, q, ky))?
+                            }
+                        }
+                        _ => {
+                            let kxy = tr.u(sx * sy);
+                            e(tr.b.u_div(tr.t.u32, None, idx, kxy))?
+                        }
+                    };
+                    let (shift, mask) = (tr.u(k * super::ring::CS_PARTIAL_BITS), tr.u((1 << super::ring::CS_PARTIAL_BITS) - 1));
+                    let moved = e(tr.b.shift_right_logical(tr.t.u32, None, word, shift))?;
+                    let count = e(tr.b.bitwise_and(tr.t.u32, None, moved, mask))?;
+                    let zero = tr.u(0);
+                    let whole = e(tr.b.i_equal(tr.t.bool_, None, count, zero))?;
+                    let inside = e(tr.b.u_less_than(tr.t.bool_, None, lid, count))?;
+                    let axis_ok = e(tr.b.logical_or(tr.t.bool_, None, whole, inside))?;
+                    valid = Some(match valid {
+                        Some(v) => e(tr.b.logical_and(tr.t.bool_, None, v, axis_ok))?,
+                        None => axis_ok,
+                    });
+                }
+                if let Some(valid) = valid {
+                    let exec = tr.sreg(crate::OP_EXEC_LO as u32)?;
+                    let zero = tr.u(0);
+                    let lo = e(tr.b.select(tr.t.u32, None, valid, exec, zero))?;
+                    tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+                }
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });

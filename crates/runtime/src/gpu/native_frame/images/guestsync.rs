@@ -1362,10 +1362,10 @@ mod tests {
             s.note_compute_launch(r);
         }
         s.note_compute_launch("some_other_row");
-        assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2)]);
+        assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2), Some(0), Some(0), Some(0), Some(0), Some(0)]);
         assert_eq!((name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP), ("dispatch_ordered_append_noop", "dispatch_tunnel_noop"));
         assert_eq!((name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END), ("dispatch_order_any_valid", "compute_shader_en_clear_noop", "dispatch_start_past_end"));
-        s.frame_census.launch_counts = [0; 5]; // (`begin_frame` does this with the other counts)
+        s.frame_census.launch_counts = [0; 10]; // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), Some(0));
         done(s);
     }

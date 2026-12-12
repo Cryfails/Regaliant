@@ -994,6 +994,15 @@ pub struct Spec {
     /// The runtime sets it for a group whose translation needs subgroup operations (`Output::pad_needed`); a spec
     /// without it is the words and the hash it always had. Part of the spec's words and hash only when set.
     pub lane_pad: bool,
+    /// Compute, bindless, a group of more than one thread (covcomp2): the module reads the per-dispatch partial-group word (`ring::PUSH_CS_PARTIAL`, push
+    /// constant byte 4) and an invocation whose thread id on an axis is at or past that axis' count (a count of 0: the whole axis) starts with its guest EXEC
+    /// bit 0, as a lane with no work-item does (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is the "workitem valid mask"). It is the PC way of the console's
+    /// partial last thread group (COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN with COMPUTE_NUM_THREAD_PARTIAL, or USE_THREAD_DIMENSIONS with a dimension that
+    /// is not a whole number of groups): the last group runs with fewer threads, the runtime launches it with the counts (`vkCmdDispatchBase` of the last
+    /// groups alone, the word set) and every other group with the word 0, which changes nothing. Part of the spec's words and hash only when set; the
+    /// translation may decline (`Output::partial_tail` false: wave-mask and subgroup-wave modes, whose entry masks are not per invocation), and the
+    /// caller then clears the flag.
+    pub partial_tail: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
     /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
@@ -1251,6 +1260,9 @@ impl std::hash::Hash for Spec {
         }
         if self.lane_pad {
             0x4C50_4144u32.hash(state);
+        }
+        if self.partial_tail {
+            0x5054_4C31u32.hash(state);
         }
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
@@ -1684,6 +1696,10 @@ pub struct Output {
     /// The invocations a padded group (`Spec::lane_pad`) has past its threads: the thread count rounded up to a multiple of 32, minus
     /// the thread count. 0: not padded.
     pub group_padded_lanes: u32,
+    /// `Spec::partial_tail` was honoured: the module reads the partial-group push word (`ring::PUSH_CS_PARTIAL`) and masks EXEC from it. False
+    /// when the spec did not ask, or the translation declined (wave-mask or subgroup-wave mode); a module without it runs every invocation of a
+    /// launch's groups, so the runtime must not launch it with a partial group.
+    pub partial_tail: bool,
 }
 
 /// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
@@ -2120,6 +2136,12 @@ pub mod ring {
     pub const PUSH_SEQ: u32 = 8;
     /// Byte offset of the command's queue in the push constants (the fixed layout only; the word after the sequence number).
     pub const PUSH_QUEUE: u32 = 12;
+    /// Byte offset of the compute partial-group word in the push constants (`Spec::partial_tail`; the fixed layout, compute stages only: the bytes the
+    /// pixel stage's SGPR base takes in the graphics layouts, which no compute block reads). Bits 0 to 9 the thread count on X, 10 to 19 on Y and 20 to 29
+    /// on Z, each 1 to 1023; a count of 0 is the whole axis, and the word 0 is a launch of whole groups.
+    pub const PUSH_CS_PARTIAL: u32 = 4;
+    /// The bits of one axis' count in the partial-group word.
+    pub const CS_PARTIAL_BITS: u32 = 10;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
 
@@ -2626,6 +2648,10 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// control flow, so barriers and subgroup operations see whole subgroups, and nothing is written for them while their bit is
     /// off. Their thread ids are cut from the same index and lie past the group. 0: the group is not padded.
     pub pad_threads: u32,
+    /// `Spec::partial_tail`, honoured: the partial-group push word, loaded once in the entry block (`ring::PUSH_CS_PARTIAL`).
+    pub cs_partial: Option<Word>,
+    /// `Spec::partial_tail` honoured for this module (set before `known_active`; `cs_partial` is the loaded word).
+    pub cs_partial_on: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -2817,6 +2843,12 @@ impl<'a, H: EmissionHook> T<'a, H> {
     pub fn set_sreg(&mut self, idx: u32, v: Word) -> R<()> {
         if idx >= 128 || idx == crate::OP_NULL as u32 {
             return Ok(()); // writes to constants / null are ignored
+        }
+        // A compute program runs with STATUS.PRIV clear (a program with PRIV set that names a trap temporary is refused at its dispatch,
+        // `priv_trap_handler_mode`), and RDNA2 ISA 3.10: "All Trap temporary SGPRs (TTMP*) are privileged for writes ... When not privileged, writes to
+        // these are ignored." The translation of a compute stage drops them.
+        if (108..=123).contains(&idx) && self.spec.stage == Stage::Compute {
+            return Ok(());
         }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
             self.active_cache = None;
@@ -5183,6 +5215,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         frame,
         subgroup_lanes,
         pad_threads: if lane_identity && spec.lane_pad && partial { group_threads.next_multiple_of(lanes) as u32 } else { 0 },
+        cs_partial: None,
+        cs_partial_on: false,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -5622,8 +5656,15 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
+    // `Spec::partial_tail` honoured (decided here, before the entry EXEC bit is read for `known_active`; the push word is loaded below).
+    tr.cs_partial_on = spec.partial_tail
+        && spec.stage == Stage::Compute
+        && !spec.batched
+        && !tr.wave_masks
+        && !tr.sg_waves
+        && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && !tr.cs_partial_on);
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -5864,13 +5905,21 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
         let compute_probe = probe_table && spec.stage == Stage::Compute;
-        if compute_probe {
-            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64, tr.t.u64]);
-        } else if ring_writes {
-            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64]);
-        } else {
-            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        // `Spec::partial_tail`: one more u32 member, at byte 4, last in the member list (the other members keep their indices). Per invocation only:
+        // wave-mask and subgroup-wave entries are not per invocation, so they decline (`Output::partial_tail` false, the module as without it).
+        let partial_tail = tr.cs_partial_on;
+        let mut members = vec![tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64];
+        if ring_writes || compute_probe {
+            members.push(tr.t.u64);
         }
+        if compute_probe {
+            members.push(tr.t.u64);
+        }
+        let partial_member = members.len() as u32;
+        if partial_tail {
+            members.push(tr.t.u32);
+        }
+        tr.b.type_struct_id(Some(st), members);
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
         tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
@@ -5885,6 +5934,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         if compute_probe {
             tr.b.member_decorate(st, 5, Decoration::Offset, [Operand::LiteralBit32(32)]);
         }
+        if partial_tail {
+            tr.b.member_decorate(st, partial_member, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_CS_PARTIAL)]);
+        }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
@@ -5897,6 +5949,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         let p = e(tr.b.access_chain(p64, None, var, [four]))?;
         let address = e(tr.b.load(tr.t.u64, None, p, None, []))?;
         tr.sgpr_addr = Some(address);
+        if partial_tail {
+            let member = tr.u(partial_member);
+            let p = e(tr.b.access_chain(pu, None, var, [member]))?;
+            tr.cs_partial = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        }
         if let Some((bits, sites, draw_index, varying_components)) = table_probe_bits {
             if matches!(draw_index, TableProbeDrawIndex::Varying(_)) && tr.bary_io.is_some() {
                 return Err(TABLE_PROBE_DRAW_INDEX_GEOMETRY.into());
@@ -6268,7 +6325,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
-    Ok(Output { pops_delivery_mask: if pops_region.is_some() { pops::WAVE_DELIVERY } else { 0 }, spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes })
+    Ok(Output { pops_delivery_mask: if pops_region.is_some() { pops::WAVE_DELIVERY } else { 0 }, spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes, partial_tail: tr.cs_partial.is_some() })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -7575,7 +7632,7 @@ fn translate_one<const TABLE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(t
 /// word was `g<small>.<large>` (the two granule readings of the VGPRS field, `large` twice `small`), and the same text now reads
 /// `g<encoded>.<allocated>` (the encoded count and the count rounded up to the allocation granule), so an old word read with the new meaning
 /// would give a program an allocation it does not have. `s2`: the flags `stencil_dropped` bit 36, `lane_pad` bit 37 and `pops_interlock`
-/// bit 38 and the trailing words `o a m g t p v` in that one order. A word of another token is `None` (a named "can't decode spec" at the
+/// bit 38 and the trailing words `o a m g t p v` in that one order (`partial_tail`, bit 39, was added later: set only by a spec of the partial group word, so a spec without it has the words it always had). A word of another token is `None` (a named "can't decode spec" at the
 /// store), never read by the other grammar. Bump it whenever a word changes meaning or position.
 pub const WORDS_TOKEN: &str = "s2";
 
@@ -7672,6 +7729,7 @@ impl Spec {
             lane_identity,
             stencil_dropped,
             lane_pad,
+            partial_tail,
             vertex_input_limit,
             float_mode,
             vgprs,
@@ -7720,6 +7778,7 @@ impl Spec {
             *stencil_dropped,
             *lane_pad,
             *pops_interlock,
+            *partial_tail,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -8094,6 +8153,7 @@ impl Spec {
             lane_identity: f(35),
             stencil_dropped: f(36),
             lane_pad: f(37),
+            partial_tail: f(39),
             vertex_input_limit,
             float_mode,
             vgprs,
@@ -8107,6 +8167,8 @@ impl Spec {
 
 #[cfg(test)]
 mod pad_tests;
+#[cfg(test)]
+mod partial_tail_tests;
 
 #[cfg(test)]
 mod spec_bits_tests;
@@ -8744,6 +8806,7 @@ mod tests {
             lane_identity: false,
             stencil_dropped: false,
             lane_pad: false,
+            partial_tail: false,
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,

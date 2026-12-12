@@ -494,8 +494,18 @@ pub mod name {
     /// ORDERED_APPEND_MODE set on a program with no ordered-count instruction, and TUNNEL_ENABLE set.
     pub const DISPATCH_ORDERED_APPEND_NOOP: &str = "dispatch_ordered_append_noop";
     pub const DISPATCH_TUNNEL_NOOP: &str = "dispatch_tunnel_noop";
+    /// Census counts of the second pass of the compute dispatch registers (`compute::launch_rule_notes`, covcomp2): dispatch initiator bits 12 (RESERVED)
+    /// and 14 (RESTORE), taken as no effect (best evidence, owner G391: named by Mesa and Linux, no source gives an effect); a dispatch whose last
+    /// thread group is partial and was launched the PC way (`compute::whole_launch`, `Launch::Tail`); NUM_THREAD_PARTIAL halves with PARTIAL_TG_EN clear,
+    /// taken as no effect (the bit is the enable); and an indirect dispatch in threads, whose last group is not known to the CPU (the named gap).
+    pub const DISPATCH_INITIATOR_RESERVED_INERT: &str = "dispatch_initiator_reserved_inert";
+    pub const DISPATCH_INITIATOR_RESTORE_INERT: &str = "dispatch_initiator_restore_inert";
+    pub const DISPATCH_PARTIAL_TAIL: &str = "dispatch_partial_tail";
+    pub const DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE: &str = "dispatch_partial_count_without_enable";
+    pub const DISPATCH_INDIRECT_THREAD_DIMS_TAIL: &str = "dispatch_indirect_thread_dims_tail";
     /// The launch rows, in the order `launch_counts` keeps them.
-    pub const LAUNCH_ROWS: [&str; 5] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP];
+    pub const LAUNCH_ROWS: [&str; 10] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP,
+        DISPATCH_INITIATOR_RESERVED_INERT, DISPATCH_INITIATOR_RESTORE_INERT, DISPATCH_PARTIAL_TAIL, DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE, DISPATCH_INDIRECT_THREAD_DIMS_TAIL];
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -2024,6 +2034,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::LAUNCH_ROWS[2], self.frame_census.launch_counts[2]),
             (name::LAUNCH_ROWS[3], self.frame_census.launch_counts[3]),
             (name::LAUNCH_ROWS[4], self.frame_census.launch_counts[4]),
+            (name::LAUNCH_ROWS[5], self.frame_census.launch_counts[5]),
+            (name::LAUNCH_ROWS[6], self.frame_census.launch_counts[6]),
+            (name::LAUNCH_ROWS[7], self.frame_census.launch_counts[7]),
+            (name::LAUNCH_ROWS[8], self.frame_census.launch_counts[8]),
+            (name::LAUNCH_ROWS[9], self.frame_census.launch_counts[9]),
         ];
         // The first three rows are printed even when their count is zero.
         rows.extend(targets::ps_rows::NAMES.iter().zip(&self.frame_census.ps_order_rows).enumerate()

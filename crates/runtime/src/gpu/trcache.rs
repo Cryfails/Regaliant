@@ -422,6 +422,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         first_lane: Vec::new(),
         pad_needed: false,
         group_padded_lanes: 0,
+        partial_tail: false,
     })
 }
 
@@ -454,6 +455,7 @@ mod tests {
             first_lane: Vec::new(),
             pad_needed: false,
             group_padded_lanes: 0,
+            partial_tail: false,
         };
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
@@ -507,6 +509,7 @@ mod storero_tests {
             first_lane: Vec::new(),
             pad_needed: false,
             group_padded_lanes: 0,
+            partial_tail: false,
         };
         store(1, 2, &out);
         if ro {

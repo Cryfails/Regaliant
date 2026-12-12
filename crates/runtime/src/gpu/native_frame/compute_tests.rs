@@ -8,7 +8,7 @@ use super::compute::*;
 mod lodscan;
 use super::effects::{LabelBook, SparseHost};
 use super::reader::Reader;
-use super::regs::{Regs, Space};
+use super::regs::{PartialTail, Regs, Space};
 use super::tests::REGISTRY_TURN;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
@@ -348,6 +348,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
         uses: Ok(reguse::Uses::default()),
         denorm32_left: false,
+        partial_tail: false,
     }
 }
 
@@ -553,9 +554,11 @@ fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
         | INITIATOR_ORDERED_APPEND_MODE
         | INITIATOR_TUNNEL_ENABLE
         | INITIATOR_SCALAR_L1_INV_VOL
-        | INITIATOR_VECTOR_L1_INV_VOL;
+        | INITIATOR_VECTOR_L1_INV_VOL
+        | INITIATOR_RESERVED
+        | INITIATOR_RESTORE;
     assert_eq!(INITIATOR_KNOWN, known);
-    assert_eq!(known, 0xAC7F);
+    assert_eq!(known, 0xFC7F);
     for b in 0..32u32 {
         let mut c = plain();
         let mut d = direct_packet([1, 1, 1], 0);
@@ -570,13 +573,22 @@ fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
             assert!(c.recorded.lock().is_empty(), "bit {b}");
         } else if known & (1 << b) != 0 {
             assert_eq!(v, Verdict::Done, "bit {b}");
+            assert_eq!(c.recorded.lock().len(), 1, "bit {b}: 12 and 14 run as the dispatch without them");
         } else {
             assert_eq!(v, Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << b), "bit {b}");
             assert!(c.recorded.lock().is_empty(), "bit {b}");
         }
     }
-    // The named bits that stay unknown, and every undefined bit at once: all of them are the detail.
-    assert_eq!(!known & 0xFFFF, (1 << 7) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 14));
+    // Bits 12 (RESERVED) and 14 (RESTORE) are taken as no effect and counted (`launch_rule_notes`); 7 to 9 stay unknown, and every undefined bit at once is the detail.
+    for (bit, row) in [(INITIATOR_RESERVED, crate::gpu::native_frame::images::name::DISPATCH_INITIATOR_RESERVED_INERT), (INITIATOR_RESTORE, crate::gpu::native_frame::images::name::DISPATCH_INITIATOR_RESTORE_INERT)] {
+        let mut seen = Vec::new();
+        launch_rule_notes(INITIATOR_COMPUTE_SHADER_EN | bit, &PartialTail::default(), false, |n| seen.push(n));
+        assert_eq!(seen, vec![row]);
+    }
+    let mut none = Vec::new();
+    launch_rule_notes(0x41, &PartialTail::default(), false, |n| none.push(n));
+    assert!(none.is_empty(), "no bit, no note: {none:?}");
+    assert_eq!(!known & 0xFFFF, (1 << 7) | (1 << 8) | (1 << 9));
     let mut c = plain();
     let mut d = direct_packet([1, 1, 1], 0);
     d.initiator = u32::MAX;
@@ -1000,13 +1012,32 @@ fn cs_program_use_rules_priv_fwd_scratch_shared() {
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done);
     // The saved frames' words (all four fields zero) are never looked at: the same dispatch with every flag of the record set.
     let mut p = program(vec![]);
-    p.uses = Ok(Uses { names_ttmp: true, reads_hw_state: true, scratch_touched: true, memory_read_loop: true });
+    p.uses = Ok(Uses { names_ttmp: true, reads_hw_state: true, scratch_touched: true, memory_read_loop: true, ..Default::default() });
     assert_eq!(registers_refusal(&regs(), &p, true), None);
     assert_eq!(program_use_refusal(&regs(), &p), None);
 }
 
+/// A source operand that is a trap temporary is refused whatever PRIV says (a launch gives TTMP0..15 no value, RDNA2 ISA 3.10, 3.12); a destination
+/// operand is not (the write is ignored without PRIV and the translation drops it).
+#[test]
+fn cs_a_trap_temporary_read_is_refused_and_a_write_is_not() {
+    use reguse::Uses;
+    for (uses, refused) in [
+        (Uses { ttmp_read: true, names_ttmp: true, ..Default::default() }, true),
+        (Uses { ttmp_write: true, names_ttmp: true, ..Default::default() }, false),
+        (Uses::default(), false),
+    ] {
+        let mut p = program(vec![]);
+        p.uses = Ok(uses);
+        let got = program_use_refusal(&regs(), &p);
+        assert_eq!(got.map(|g| g.0), refused.then_some(refusal::TTMP_READ_UNPRIVILEGED));
+        assert_eq!(registers_refusal(&regs(), &p, true).map(|g| g.0), refused.then_some(refusal::TTMP_READ_UNPRIVILEGED));
+    }
+}
+
 /// Rows COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN and COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL (`whole_launch`): a partial count that
-/// makes no partial group is the whole-group dispatch; every other value is left to the consumer, which refuses it as before.
+/// makes no partial group is the whole-group dispatch, a count that makes one is carried as the last group's thread counts (`Regs::tail`), and
+/// every value no source defines is left to the consumer, which refuses it by name.
 #[test]
 fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
     let launch = |packet: DispatchPacket, r: &Regs| {
@@ -1022,7 +1053,8 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
     assert!(whole_launch(&Ok(direct_packet([3, 2, 1], 0)), &regs()).is_none());
     assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en)), &regs()).is_none(), "PARTIAL_TG_EN with no count is the consumer's `partial_tg_en_without_counts`");
     assert!(whole_launch(&Err(refusal::PACKET_SHORT), &regs()).is_none());
-    // PARTIAL_TG_EN clear: per axis a count of 0 or the axis' own full count is whole; any other count has no source and stays refused.
+    // PARTIAL_TG_EN clear: the halves are not read (covcomp2: the bit is the enable; RADV writes the full count there). Any half is cleared from the
+    // launch; one that is neither 0 nor the full count is counted (`inert_count`).
     for axis in 0..3usize {
         let full = LOCAL[axis];
         for count in [0u32, full, 1, full + 1, 0x7FFF, 0xFFFF] {
@@ -1030,28 +1062,26 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
             r.set(Space::Sh, REG_NUM_THREAD_X + axis as u32, full | (count << 16));
             let packet = direct_packet([3, 2, 1], 0);
             let got = whole_launch(&Ok(packet), &r);
-            let whole = count == 0 || count == full;
-            if count == 0 || !whole {
-                assert!(got.is_none(), "axis {axis} count {count:#x}");
+            if count == 0 {
+                assert!(got.is_none(), "axis {axis}: no half, nothing to do");
+                continue;
             }
-            if !whole {
-                assert_eq!(launch(packet, &r).0, Verdict::Skip(refusal::PARTIAL_GROUP), "axis {axis} count {count:#x}: the consumer is unchanged");
-            } else if count != 0 {
-                let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count:#x}"));
-                assert_eq!(p.unwrap(), packet, "no initiator bit moves with the bit clear");
-                assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full);
-                assert_eq!(r.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full | (count << 16), "the reader's own registers are not touched");
-                assert_eq!(launch(p.unwrap(), &canonical), clean, "axis {axis} count {count:#x}: the clean dispatch's launch");
-            }
+            let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count:#x}"));
+            assert_eq!(p.unwrap(), packet, "no initiator bit moves with the bit clear");
+            assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full);
+            assert_eq!(canonical.tail, PartialTail { counts: [0; 3], inert_count: count != full }, "axis {axis} count {count:#x}");
+            assert_eq!(r.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full | (count << 16), "the reader's own registers are not touched");
+            assert_eq!(launch(p.unwrap(), &canonical), clean, "axis {axis} count {count:#x}: the clean dispatch's launch");
         }
     }
-    // PARTIAL_TG_EN set: whole only when every axis' count is its full count; the bit is dropped from the launch.
+    // PARTIAL_TG_EN set, every axis' count its full count: no partial group, the bit is dropped from the launch.
     let mut all = regs();
     for k in 0..3 {
         all.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize] | (LOCAL[k as usize] << 16));
     }
     let (p, canonical) = whole_launch(&Ok(direct_packet([3, 2, 1], en)), &all).expect("every axis full");
     assert_eq!(p.unwrap(), direct_packet([3, 2, 1], 0));
+    assert_eq!(canonical.tail, PartialTail::default());
     for k in 0..3 {
         assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + k), LOCAL[k as usize]);
     }
@@ -1059,19 +1089,52 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
     // A raw dispatch with the bit set and the counts is the consumer's `partial_group`, as before.
     assert_eq!(launch(direct_packet([3, 2, 1], en), &all).0, Verdict::Skip(refusal::PARTIAL_GROUP));
     for axis in 0..3u32 {
-        // One axis short of its full count (a real partial group), one axis with count 0 (RADV writes 1..block): not whole.
-        for count in [0u32, 1, LOCAL[axis as usize] + 1] {
-            if count == LOCAL[axis as usize] {
-                continue;
-            }
+        let full = LOCAL[axis as usize];
+        // Counts of 1 to the full count minus one are a real partial last group, carried; 0 and a count above the full count (no source) are not.
+        for count in [0u32, 1, full - 1, full, full + 1, 0xFFFF] {
             let mut r = all.clone();
-            r.set(Space::Sh, REG_NUM_THREAD_X + axis, LOCAL[axis as usize] | (count << 16));
-            assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en)), &r).is_none(), "axis {axis} count {count}");
+            r.set(Space::Sh, REG_NUM_THREAD_X + axis, full | (count << 16));
+            let got = whole_launch(&Ok(direct_packet([3, 2, 1], en)), &r);
+            if count == 0 || count > full {
+                assert!(got.is_none(), "axis {axis} count {count}");
+            } else {
+                let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count}"));
+                let mut counts = [0u32; 3];
+                counts[axis as usize] = if count == full { 0 } else { count };
+                assert_eq!(canonical.tail, PartialTail { counts, inert_count: false }, "axis {axis} count {count}");
+                assert_eq!(p.unwrap().initiator & en, 0);
+                assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis), full, "the halves are cleared");
+                if counts != [0; 3] {
+                    // This consumer (the M1 seam's) builds no launch: a partial last group stays refused there.
+                    assert_eq!(launch(p.unwrap(), &canonical).0, Verdict::Skip(refusal::PARTIAL_GROUP), "axis {axis} count {count}");
+                }
+            }
         }
     }
-    // With USE_THREAD_DIMENSIONS the dimensions are threads and no source gives a count's meaning: unchanged.
-    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], INITIATOR_USE_THREAD_DIMENSIONS)), &all).is_none());
-    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en | INITIATOR_USE_THREAD_DIMENSIONS)), &all).is_none());
+    // USE_THREAD_DIMENSIONS: the last group of an axis has `dim mod full` threads (local 64 on X).
+    let thread = INITIATOR_USE_THREAD_DIMENSIONS;
+    for dim in [1u32, 63, 64, 65, 100, 128, 129, 1000] {
+        let got = whole_launch(&Ok(direct_packet([dim, 3, 1], thread)), &regs());
+        let rest = dim % 64;
+        match got {
+            None => assert_eq!(rest, 0, "dim {dim}: a whole last group needs no copy"),
+            Some((p, canonical)) => {
+                assert_ne!(rest, 0, "dim {dim}");
+                assert_eq!(canonical.tail, PartialTail { counts: [rest, 0, 0], inert_count: false }, "dim {dim}");
+                assert_eq!(p.unwrap().initiator & thread, thread, "the dimensions stay in threads for `direct_launch`");
+            }
+        }
+    }
+    // Both, in agreement: one tail. Both, disagreeing: left as it was.
+    let mut r = all.clone();
+    r.set(Space::Sh, REG_NUM_THREAD_X, 64 | (36 << 16));
+    let (_, canonical) = whole_launch(&Ok(direct_packet([100, 3, 1], en | thread)), &r).expect("agree");
+    assert_eq!(canonical.tail.counts, [36, 0, 0]);
+    assert!(whole_launch(&Ok(direct_packet([101, 3, 1], en | thread)), &r).is_none());
+    // An indirect launch has dimensions only in GPU memory: its partial count is refused, its whole counts are not.
+    let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: BASE, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN | en, predicated: false };
+    assert!(whole_launch(&Ok(indirect), &r).is_none());
+    assert!(whole_launch(&Ok(indirect), &all).is_some_and(|(p, c)| c.tail == PartialTail::default() && p.unwrap().initiator & en == 0));
 }
 
 /// Rows sh-0231 EXCP_EN, sh-0232 EXCP_EN_MSB: the header compare ignores the exception enables only where no trap handler is present
@@ -2935,6 +2998,134 @@ pub(super) mod seam_consumer {
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([2, 3, 1]));
         assert_eq!(t.dispatch(&direct_packet([0, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    /// The reference of the console's result for a partial last group: the thread of a group is a work-item unless the group is the last one on an
+    /// axis with a count and the thread's id on that axis is at or past the count (the console's last group has `count` threads on the axis).
+    fn console_valid(group: [u32; 3], lid: [u32; 3], end: [u32; 3], partial: [u32; 3]) -> bool {
+        (0..3).all(|k| partial[k] == 0 || group[k] != end[k] - 1 || lid[k] < partial[k])
+    }
+
+    /// What the translated module does with the push word (`mem.rs`, the partial-tail block): an invocation is valid unless an axis has a count
+    /// (0: the whole axis) and the thread id on it is at or past it. Fields of 10 bits, X first.
+    fn module_valid(word: u32, lid: [u32; 3]) -> bool {
+        (0..3).all(|k| {
+            let count = (word >> (10 * k)) & 0x3FF;
+            count == 0 || lid[k] < count
+        })
+    }
+
+    /// Row COMPUTE_NUM_THREAD_PARTIAL (covcomp2): the split launch and the module's rule together run exactly the console's work-items, for every
+    /// count of every axis alone and for pairs and triples of axes, with and without a start, and every group runs in exactly one sub-launch.
+    #[test]
+    fn cs_partial_tail_every_count() {
+        let local = [8u32, 4, 2];
+        for (start, count) in [([0u32, 0, 0], [3u32, 2, 2]), ([1, 2, 0], [3, 2, 3]), ([0, 0, 0], [1, 1, 1]), ([2, 0, 5], [1, 3, 1])] {
+            let end = [start[0] + count[0], start[1] + count[1], start[2] + count[2]];
+            let counts_of = |k: usize| (0..local[k]).collect::<Vec<_>>();
+            // every combination of per-axis counts 0 (whole) to the full count minus one
+            for cx in counts_of(0) {
+                for cy in counts_of(1) {
+                    for cz in counts_of(2) {
+                        let partial = [cx, cy, cz];
+                        let split = tail_split(start, count, partial);
+                        let pieces: u32 = split.iter().map(|(_, n, _)| n[0] * n[1] * n[2]).sum();
+                        assert_eq!(pieces, count[0] * count[1] * count[2], "{start:?} {count:?} {partial:?}: the sub-launches partition the launch");
+                        assert!(split.len() <= 8);
+                        for gx in start[0]..end[0] {
+                            for gy in start[1]..end[1] {
+                                for gz in start[2]..end[2] {
+                                    let g = [gx, gy, gz];
+                                    let holders: Vec<u32> = split.iter().filter(|(b, n, _)| (0..3).all(|k| g[k] >= b[k] && g[k] < b[k] + n[k])).map(|(_, _, w)| *w).collect();
+                                    assert_eq!(holders.len(), 1, "{g:?} in {partial:?}");
+                                    for lx in 0..local[0] {
+                                        for ly in 0..local[1] {
+                                            for lz in 0..local[2] {
+                                                let lid = [lx, ly, lz];
+                                                assert_eq!(module_valid(holders[0], lid), console_valid(g, lid, end, partial), "group {g:?} thread {lid:?} counts {partial:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if partial == [0; 3] {
+                            assert_eq!(split, vec![(start, count, 0)], "a launch of whole groups is the one sub-launch with the word 0");
+                        } else {
+                            assert!(split.iter().position(|s| s.2 == 0).is_none_or(|at| at == 0), "the sub-launch with no last group, when there is one, comes first");
+                        }
+                    }
+                }
+            }
+        }
+        // The word's fields hold every count a last group can have (at most 1023 threads, a group having at most 1024).
+        assert!(!module_valid(1023, [1023, 0, 0]) && module_valid(1023, [1022, 0, 0]));
+        // A partial axis with one group has only the last group; the other axes' groups are all last groups too.
+        assert_eq!(tail_split([0; 3], [1, 1, 1], [3, 0, 0]), vec![([0, 0, 0], [1, 1, 1], 3)]);
+    }
+
+    /// Rows PARTIAL_TG_EN, NUM_THREAD_PARTIAL X/Y/Z through the reader's canonical form and the seam consumer: a real partial last group is one
+    /// `Launch::Tail`; whole counts, a bit with every count full, and a clear bit are the launch they were; a module that does not mask it, and a
+    /// program whose result can depend on which invocations share a wave, are refused by name.
+    #[test]
+    fn a_partial_last_group_is_one_tail_launch_for_a_module_that_masks_it() {
+        let p = hash_of(&READER);
+        let en = INITIATOR_PARTIAL_TG_EN;
+        let run = |masks: bool, lane_layout: bool, packet: DispatchPacket, regs: &Regs| {
+            let mut t = rig(vec![]);
+            {
+                let program = t.store.0.get_mut(&p).expect("the reader's program");
+                program.partial_tail = masks;
+                program.uses = Ok(reguse::Uses { lane_layout, ..Default::default() });
+            }
+            let (packet, canonical) = match whole_launch(&Ok(packet), regs) {
+                Some((packet, canonical)) => (packet.unwrap(), canonical),
+                None => (packet, regs.clone()),
+            };
+            let v = t.dispatch(&packet, p, &canonical);
+            let runs: Vec<Launch> = t.gpu.lock().runs.iter().map(|r| r.1).collect();
+            (v, runs)
+        };
+        // RADV writes the thread count of the last group on every axis, the full count on a whole one (1 on the axes of one thread).
+        let with_half = |x: u32| {
+            let mut r = regs_for(READER_AT, TABLE);
+            r.set(Space::Sh, REG_NUM_THREAD_X, LOCAL[0] | (x << 16));
+            r.set(Space::Sh, REG_NUM_THREAD_X + 1, 1 | (1 << 16));
+            r.set(Space::Sh, REG_NUM_THREAD_X + 2, 1 | (1 << 16));
+            r
+        };
+        for x in 1..LOCAL[0] {
+            let (v, runs) = run(true, false, direct_packet([5, 3, 1], en), &with_half(x));
+            assert_eq!(v, Verdict::Done, "count {x}");
+            assert_eq!(runs, vec![Launch::Tail { start: [0, 0, 0], count: [5, 3, 1], partial: [x, 0, 0] }], "count {x}");
+        }
+        // With a start: the last group is the end value minus one.
+        let mut r = with_half(10);
+        r.set(Space::Sh, REG_START_X, 2);
+        let (v, runs) = run(true, false, direct_packet([5, 3, 1], en), &r);
+        assert_eq!((v, runs), (Verdict::Done, vec![Launch::Tail { start: [2, 0, 0], count: [3, 3, 1], partial: [10, 0, 0] }]));
+        assert_eq!(tail_split([2, 0, 0], [3, 3, 1], [10, 0, 0]), vec![([2, 0, 0], [2, 3, 1], 0), ([4, 0, 0], [1, 3, 1], 10)]);
+        // Thread dimensions: 100 threads of 64 are two groups, the last of 36 threads.
+        let (v, runs) = run(true, false, direct_packet([100, 3, 1], INITIATOR_USE_THREAD_DIMENSIONS), &regs_for(READER_AT, TABLE));
+        assert_eq!((v, runs), (Verdict::Done, vec![Launch::Tail { start: [0, 0, 0], count: [2, 3, 1], partial: [36, 0, 0] }]));
+        // Must change nothing: whole counts, the bit clear, a dimension that is a whole number of groups, a clear bit with a half.
+        for (packet, regs, expected) in [
+            (direct_packet([5, 3, 1], en), with_half(LOCAL[0]), Launch::Direct([5, 3, 1])),
+            (direct_packet([5, 3, 1], 0), with_half(0), Launch::Direct([5, 3, 1])),
+            (direct_packet([5, 3, 1], 0), with_half(7), Launch::Direct([5, 3, 1])),
+            (direct_packet([128, 3, 1], INITIATOR_USE_THREAD_DIMENSIONS), regs_for(READER_AT, TABLE), Launch::Direct([2, 3, 1])),
+        ] {
+            for masks in [true, false] {
+                let (v, runs) = run(masks, true, packet, &regs);
+                assert_eq!((v, runs), (Verdict::Done, vec![expected]), "{packet:?} masks {masks}");
+            }
+        }
+        // Refused by name, nothing recorded.
+        assert_eq!(run(false, false, direct_packet([5, 3, 1], en), &with_half(3)), (Verdict::SkipDetail(refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0), vec![]));
+        assert_eq!(run(true, true, direct_packet([5, 3, 1], en), &with_half(3)), (Verdict::SkipDetail(refusal::PARTIAL_GROUP_LANE_LAYOUT, 0), vec![]));
+        assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &with_half(LOCAL[0] + 1)), (Verdict::Skip(refusal::PARTIAL_GROUP), vec![]));
+        assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &with_half(0)), (Verdict::Skip(refusal::PARTIAL_GROUP), vec![]));
+        assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &regs_for(READER_AT, TABLE)), (Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS), vec![]));
     }
 
     fn start_regs(start: [u32; 3]) -> Regs {

@@ -2,7 +2,7 @@
 //! Plan, pure maps and records only (no device); the made-up T# words are `tests/dcckeys.rs`'s with the format as an argument.
 
 use super::*;
-use crate::gpu::native_frame::images::refill::dcccompose::{self, Step};
+use crate::gpu::native_frame::images::refill::dcccompose;
 use crate::gpu::native_frame::images::refill::dcckeymap::{self, Rect, Shape};
 use crate::gpu::native_frame::images::refill::dcckeys::{why, KeysMade};
 use std::cell::Cell;
@@ -276,59 +276,128 @@ fn dcc_keys_tail_uniform_or_named_and_mode_and_msaa_unaddressed() {
     assert_eq!(said(&im), [dcckeymap::MODE_UNADDRESSED]);
 }
 
-/// R2: a comp to single key needs a footprint of one tile: 256 bytes of texels (4, 8 and 16 byte elements), else the named refusal.
+/// R2 (fixlive5c): a comp to single key takes the colour of the first texel of its 256 byte block for every texel size: the tile itself for 4, 8 and 16 byte
+/// texels, the corner of the 16x16 or 16x8 block the 8x8 pixel group lies in for 1 and 2 byte texels (addrlib `Block256_2d`).
 #[test]
-fn dcc_keys_single_needs_a_rectangular_footprint() {
+fn dcc_keys_singles_of_every_texel_size_take_the_colour_of_their_256_byte_block() {
     for (format, bytes) in FORMATS {
+        let (bw, bh) = dcckeymap::block_dims(bytes.trailing_zeros()).expect("a block");
+        assert_eq!(u64::from(bw * bh) * u64::from(bytes), 256, "{bytes} bytes: a block is 256 bytes of texels");
         for pa in [false, true] {
             let s = spec(format, 64, 64, 27, pa);
             let mut im = live();
-            let made = im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x10, 0x10]), &s);
-            if bytes >= 4 {
-                assert!(matches!(&made, KeysMade::Compose(c) if !c.singles.is_empty() && u64::from(c.tile.0 * c.tile.1) * u64::from(bytes) == 256), "{bytes} bytes pa {pa}");
-            } else {
-                assert!(matches!(made, KeysMade::Hole), "{bytes} bytes pa {pa}");
-                assert_eq!(said(&im), [dcckeymap::SINGLE_FOOTPRINT], "{bytes} bytes pa {pa}");
+            let made = im.texture_dcc_from_keys(&PatternArena::of(&[0x10]), &s);
+            assert!(said(&im).is_empty(), "{bytes} bytes pa {pa}: {:?}", said(&im));
+            let KeysMade::Compose(c) = made else { panic!("{bytes} bytes pa {pa}: compose") };
+            let (tw, th) = c.tile;
+            assert_eq!(c.singles.len() as u32, (64 / tw) * (64 / th), "{bytes} bytes pa {pa}: every tile");
+            assert_eq!(c.origins.len(), c.singles.len());
+            let mut blocks = BTreeSet::new();
+            for (r, o) in c.singles.iter().zip(&c.origins) {
+                assert!(o.0 % bw == 0 && o.1 % bh == 0, "{bytes} bytes: the origin is a block's corner");
+                assert!(o.0 <= r.x && r.x < o.0 + bw && o.1 <= r.y && r.y < o.1 + bh, "{bytes} bytes: the tile ({},{}) lies in the block of origin {o:?}", r.x, r.y);
+                assert_eq!(*o, dcckeymap::block_origin(bytes.trailing_zeros(), r.x, r.y).unwrap());
+                blocks.insert(*o);
             }
+            assert_eq!(blocks.len() as u32, (64 / bw) * (64 / bh), "{bytes} bytes: every block has a colour");
+            // 1 and 2 byte texels: a block is several tiles; 4, 8 and 16 byte texels: a block is one.
+            let per_block = (bw * bh) / (tw * th);
+            assert_eq!(per_block, if bytes >= 4 { 1 } else { 256 / bytes / (64) }, "{bytes} bytes: tiles in a block");
+            if bytes >= 4 {
+                assert!(c.singles.iter().zip(&c.origins).all(|(r, o)| (r.x, r.y) == *o), "{bytes} bytes: the tile is the block");
+            }
+            assert_eq!(dcccompose::first_apart(&c), bytes < 4, "{bytes} bytes");
         }
     }
+    // No texel size is refused any more: the one named refusal of fixlive5b is gone from the walk.
+    let s = spec(1, 64, 64, 27, true);
+    let mut im = live();
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x10, 0x10]), &s), KeysMade::Compose(_)));
+    assert!(said(&im).is_empty());
 }
 
-/// R2: the doubling copies fill every texel of a tile from its first texel, never read and write one image in one call, and write no texel twice in a call.
+/// The block's corner of a texel, by texel size and edge (the table is addrlib's; an element size over 16 bytes has none).
+#[test]
+fn dcc_keys_block_origin_is_the_blocks_corner() {
+    assert_eq!(dcckeymap::block_dims(0), Some((16, 16)));
+    assert_eq!(dcckeymap::block_dims(1), Some((16, 8)));
+    assert_eq!(dcckeymap::block_dims(2), Some((8, 8)));
+    assert_eq!(dcckeymap::block_dims(3), Some((8, 4)));
+    assert_eq!(dcckeymap::block_dims(4), Some((4, 4)));
+    assert_eq!(dcckeymap::block_dims(5), None);
+    assert_eq!(dcckeymap::block_origin(0, 8, 8), Some((0, 0)));
+    assert_eq!(dcckeymap::block_origin(0, 17, 31), Some((16, 16)));
+    assert_eq!(dcckeymap::block_origin(1, 8, 8), Some((0, 8)));
+    assert_eq!(dcckeymap::block_origin(1, 23, 15), Some((16, 8)));
+    assert_eq!(dcckeymap::block_origin(2, 15, 15), Some((8, 8)));
+    assert_eq!(dcckeymap::block_origin(3, 9, 7), Some((8, 4)));
+    assert_eq!(dcckeymap::block_origin(4, 7, 7), Some((4, 4)));
+}
+
+/// A model of the doubling copies: image texel (tile, x, y) and scratch texel (tile, x, y); a texel holds the colour or not. `rect` is the part of each tile
+/// inside the image (an edge tile is smaller than `tile`), `origin_of` the texel of each tile's block the colour is read from.
+fn doubling_model(tile: (u32, u32), rect: (u32, u32), n: usize, origin_of: impl Fn(&Rect) -> (u32, u32)) {
+    let tiles: Vec<Rect> = (0..n as u32).map(|i| Rect { level: 0, layer: i % 2, x: 32 + i * 8, y: 16, w: rect.0, h: rect.1 }).collect();
+    let origins: Vec<(u32, u32)> = tiles.iter().map(&origin_of).collect();
+    let apart = tiles.iter().zip(&origins).any(|(r, o)| (r.x, r.y) != *o);
+    let steps = dcccompose::single_steps(tile.0, tile.1, apart);
+    assert_eq!(steps.len() as u32, 2 * (tile.0.trailing_zeros() + tile.1.trailing_zeros()) + u32::from(apart), "{tile:?}: calls");
+    let (grid, extent) = dcccompose::scratch_grid(n, tile);
+    assert_eq!((grid, extent), (n as u32, (n as u32 * tile.0, tile.1)));
+    // The image holds the colour at a tile's own first texel when that is the tile's origin (a tile that is a part of a block does not hold it there).
+    let mut image: BTreeSet<(usize, u32, u32)> = (0..n).filter(|&i| (tiles[i].x, tiles[i].y) == origins[i]).map(|i| (i, 0, 0)).collect();
+    let mut scratch: BTreeSet<(usize, u32, u32)> = BTreeSet::new();
+    for step in &steps {
+        let regions = dcccompose::step_regions(step, &tiles, &origins, grid, tile);
+        let mut written = BTreeSet::new();
+        let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+        let by_tile: Vec<usize> = if step.gather { (0..n).collect() } else { (0..n).filter(|&i| !dcccompose::step_regions(step, &tiles[i..=i], &origins[i..=i], 1, tile).is_empty()).collect() };
+        assert_eq!(regions.len(), by_tile.len(), "{tile:?} {rect:?}: one region for each tile that has texels in the step");
+        for (r, &i) in regions.iter().zip(&by_tile) {
+            let cell = dcccompose::cell_origin(i, grid, tile);
+            for dy in 0..r.extent.1 {
+                for dx in 0..r.extent.0 {
+                    if step.gather {
+                        assert_eq!((r.src_offset, r.extent, r.src), (origins[i], (1, 1), (tiles[i].level, tiles[i].layer)), "the gather reads the colour's texel");
+                    } else if step.to_scratch {
+                        let (sx, sy) = (r.src_offset.0 - tiles[i].x + dx, r.src_offset.1 - tiles[i].y + dy);
+                        assert!(sx < rect.0 && sy < rect.1, "{tile:?} {rect:?}: a copy reads outside the part of the tile in the image");
+                        assert!(image.contains(&(i, sx, sy)), "{tile:?} step {step:?}: texel ({sx},{sy}) of tile {i} is read before it holds the colour");
+                    } else {
+                        let (sx, sy) = (r.src_offset.0 - cell.0 + dx, r.src_offset.1 - cell.1 + dy);
+                        assert!(scratch.contains(&(i, sx, sy)), "{tile:?} step {step:?}: scratch texel ({sx},{sy}) of tile {i} is read before it holds the colour");
+                    }
+                    let (tx, ty) = if step.to_scratch { (r.dst_offset.0 - cell.0 + dx, r.dst_offset.1 - cell.1 + dy) } else { (r.dst_offset.0 - tiles[i].x + dx, r.dst_offset.1 - tiles[i].y + dy) };
+                    if !step.to_scratch {
+                        assert!(tx < rect.0 && ty < rect.1, "{tile:?} {rect:?}: a copy writes outside the part of the tile in the image");
+                    }
+                    assert!(written.insert((i, tx, ty)), "{tile:?}: a texel written twice in one call");
+                    moved.push((i, tx, ty));
+                }
+            }
+        }
+        let to = if step.to_scratch { &mut scratch } else { &mut image };
+        to.extend(moved);
+    }
+    let full: BTreeSet<(usize, u32, u32)> = (0..n).flat_map(|i| (0..rect.1).flat_map(move |y| (0..rect.0).map(move |x| (i, x, y)))).collect();
+    assert_eq!(image, full, "{tile:?} {rect:?}: every texel of every tile holds the colour at the end");
+}
+
+/// R2: the doubling copies fill every texel of a tile from its first texel, never read and write one image in one call, write no texel twice in a call,
+/// and (fixlive5c) read the colour from the tile's block corner and stay inside an edge tile.
 #[test]
 fn dcc_keys_compose_records_clear_copy_and_doubling() {
     for tile in [(8u32, 8u32), (8, 4), (4, 4)] {
-        let steps = dcccompose::single_steps(tile.0, tile.1);
-        assert_eq!(steps.len() as u32, 2 * (tile.0.trailing_zeros() + tile.1.trailing_zeros()), "{tile:?}: calls");
-        // Model: image texel (tile, x, y) and scratch texel (tile, x, y); None = not yet the colour.
-        let n = 5usize;
-        let tiles: Vec<Rect> = (0..n as u32).map(|i| Rect { level: 0, layer: i % 2, x: i * 8, y: 16, w: tile.0, h: tile.1 }).collect();
-        let (grid, extent) = dcccompose::scratch_grid(n, tile);
-        assert_eq!((grid, extent), (5, (5 * tile.0, tile.1)));
-        let mut image: BTreeSet<(usize, u32, u32)> = (0..n).map(|i| (i, 0, 0)).collect();
-        let mut scratch: BTreeSet<(usize, u32, u32)> = BTreeSet::new();
-        for step in &steps {
-            let regions = dcccompose::step_regions(step, &tiles, grid, tile);
-            let mut written = BTreeSet::new();
-            let mut moved: Vec<(usize, u32, u32)> = Vec::new();
-            for (i, r) in regions.iter().enumerate() {
-                let from = if step.to_scratch { &image } else { &scratch };
-                for dy in 0..r.extent.1 {
-                    for dx in 0..r.extent.0 {
-                        // The source texel in the tile's own coordinates.
-                        let (sx, sy) = if step.to_scratch { (r.src_offset.0 - tiles[i].x + dx, r.src_offset.1 - tiles[i].y + dy) } else { (r.src_offset.0 - dcccompose::cell_origin(i, grid, tile).0 + dx, r.src_offset.1 - dcccompose::cell_origin(i, grid, tile).1 + dy) };
-                        assert!(from.contains(&(i, sx, sy)), "{tile:?} step {step:?}: texel ({sx},{sy}) of tile {i} is read before it holds the colour");
-                        let (tx, ty) = if step.to_scratch { (r.dst_offset.0 - dcccompose::cell_origin(i, grid, tile).0 + dx, r.dst_offset.1 - dcccompose::cell_origin(i, grid, tile).1 + dy) } else { (r.dst_offset.0 - tiles[i].x + dx, r.dst_offset.1 - tiles[i].y + dy) };
-                        assert!(written.insert((i, tx, ty)), "{tile:?}: a texel written twice in one call");
-                        moved.push((i, tx, ty));
-                    }
-                }
-            }
-            let to = if step.to_scratch { &mut scratch } else { &mut image };
-            to.extend(moved);
+        // A whole tile, the colour in the tile's own first texel.
+        doubling_model(tile, tile, 5, |r| (r.x, r.y));
+        // A 1 or 2 byte texel's tile in a 16x16 or 16x8 block: the colour is at the block's corner, another tile's texel.
+        doubling_model(tile, tile, 5, |r| (r.x - r.x % 16, r.y - r.y % 16));
+    }
+    // An edge tile smaller than the tile (the image's width or height is not a multiple of the tile): no copy leaves the image.
+    for tile in [(8u32, 8u32), (8, 4), (4, 4)] {
+        for rect in [(1u32, 1u32), (3, 2), (tile.0, 1), (1, tile.1), (tile.0 - 1, tile.1 - 1), (5.min(tile.0), 3.min(tile.1))] {
+            doubling_model(tile, rect, 3, |r| (r.x, r.y));
         }
-        let full: BTreeSet<(usize, u32, u32)> = (0..n).flat_map(|i| (0..tile.1).flat_map(move |y| (0..tile.0).map(move |x| (i, x, y)))).collect();
-        assert_eq!(image, full, "{tile:?}: every texel of every tile holds the first texel's colour at the end");
     }
     // The clear copy: rectangles of colour i come from layer i of the patch at offset 0, the patch is as large as the largest rectangle.
     let s = spec(56, 64, 64, 27, true);
@@ -338,6 +407,89 @@ fn dcc_keys_compose_records_clear_copy_and_doubling() {
     assert_eq!(regions.len(), c.clears.iter().map(|(_, r)| r.len()).sum::<usize>(), "one region a rectangle, one copy call for all");
     assert!(regions.iter().all(|r| r.src_offset == (0, 0) && r.src.0 == 0 && (r.src.1 as usize) < c.clears.len() && r.extent == (8, 8)));
     assert_eq!(dcccompose::patch_extent(&c), (8, 8), "as large as the largest rectangle");
+}
+
+/// The words a register clear of RGBA8 unorm was applied with: R 0x20, G 0x40, B 0x80, A 0xFF (the standard swap: R in the lowest bits).
+const REGISTER_WORDS: [u32; 2] = [0xFF80_4020, 0];
+
+fn register_floats() -> [f32; 4] {
+    [0x20 as f32 / 255.0, 0x40 as f32 / 255.0, 0x80 as f32 / 255.0, 1.0]
+}
+
+fn record_register(im: &mut NativeImages<ImageCensusOnly>, base: u64, format: vk::Format, comp_swap: u32) {
+    im.active.register_clear_words.insert(base, crate::gpu::native_frame::images::create::RegisterClear { words: REGISTER_WORDS, format, comp_swap });
+}
+
+fn floats_of(v: vk::ClearColorValue) -> [f32; 4] {
+    // SAFETY: the clears of these tests are float clears (RGBA8 unorm).
+    unsafe { v.float32 }
+}
+
+/// R3 (fixlive5c): key 0x20 is the colour of the writer's clear registers, recorded when the engine applied the register clear; no record, another format
+/// or a swap the words are not proven for stay the named refusals. Uniform, beside data, and beside a clear code.
+#[test]
+fn dcc_keys_register_keys_take_the_writers_clear_words() {
+    let s = spec(56, 64, 64, 27, true);
+    let base = s.t.base;
+    let oracle = metaclear::dcc_clear(metaclear::DccCode::Register, vk::Format::R8G8B8A8_UNORM, 0, Some(REGISTER_WORDS)).expect("the target's own value");
+    assert_eq!(floats_of(oracle), register_floats());
+    // Every tile 0x20: the image is the colour (the same value the target's clear used).
+    let mut im = live();
+    record_register(&mut im, base, s.format, 0);
+    let KeysMade::Clear(v) = im.texture_dcc_from_keys(&PatternArena::of(&[0x20]), &s) else { panic!("clear") };
+    assert_eq!(floats_of(v), register_floats());
+    assert!(said(&im).is_empty());
+    // Beside data: the 0x20 tiles are clear rectangles of the registers' colour, the others stay data.
+    let mut im = live();
+    record_register(&mut im, base, s.format, 0);
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x20]), &s) else { panic!("compose") };
+    assert_eq!((c.clears.len(), c.singles.len()), (1, 0));
+    assert_eq!(floats_of(c.clears[0].0), register_floats());
+    assert_eq!(c.clears[0].1.len(), 32, "half of the 64 tiles");
+    assert!(c.clears[0].1.iter().all(|r| r.w == 8 && r.h == 8 && (r.x / 8) % 2 == 1));
+    // Beside a clear code and comp to single: three colours' layers in the patch, singles as before.
+    let mut im = live();
+    record_register(&mut im, base, s.format, 0);
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&PatternArena::of(&[0x20, 0x00, 0x10, 0xFF]), &s) else { panic!("compose") };
+    assert_eq!(c.clears.len(), 2);
+    assert!(c.clears.iter().any(|(v, _)| floats_of(*v) == register_floats()) && c.clears.iter().any(|(v, _)| floats_of(*v) == [0.0; 4]));
+    assert!(!c.singles.is_empty());
+    let regions = dcccompose::clear_regions(&c);
+    assert!(regions.iter().all(|r| (r.src.1 as usize) < c.clears.len()));
+    // No writer recorded: the old name, in both shapes.
+    for pattern in [&[0x20u8][..], &[0xFF, 0x20][..]] {
+        let mut im = live();
+        assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(pattern), &s), KeysMade::Hole));
+        assert_eq!(said(&im), [metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD]);
+    }
+    // A record of another format: the words are packed for that one.
+    let mut im = live();
+    record_register(&mut im, base, vk::Format::R16G16B16A16_SFLOAT, 0);
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x20]), &s), KeysMade::Hole));
+    assert_eq!(said(&im), [why::REGISTER_WRITER_FORMAT]);
+    // A swap the words are not proven for (the target's own rule).
+    let mut im = live();
+    record_register(&mut im, base, s.format, 1);
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0x20]), &s), KeysMade::Hole));
+    assert_eq!(said(&im), [metaclear::name::CLEAR_WORD_UNPROVEN]);
+    // A record of another base is no record of this texture.
+    let mut im = live();
+    record_register(&mut im, base + 0x1000_0000, s.format, 0);
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0x20]), &s), KeysMade::Hole));
+    assert_eq!(said(&im), [metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD]);
+    // Must change nothing: a replay run reads nothing and keeps nothing, with the record there.
+    let arena = PatternArena::of(&[0x20]);
+    let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+    record_register(&mut im, base, s.format, 0);
+    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Hole));
+    assert_eq!(arena.reads.get(), 0);
+    // The other keys do not depend on the record (a clear code is the same with and without one).
+    let mut with = live();
+    record_register(&mut with, base, s.format, 0);
+    let mut without = live();
+    let a = with.texture_dcc_from_keys(&PatternArena::of(&[0x40]), &s);
+    let b = without.texture_dcc_from_keys(&PatternArena::of(&[0x40]), &s);
+    assert!(matches!((a, b), (KeysMade::Clear(x), KeysMade::Clear(y)) if floats_of(x) == floats_of(y)));
 }
 
 /// The device report: a format that lacks a transfer feature leaves the texture a hole with the named reason, nothing made.
@@ -460,4 +612,25 @@ fn dcc_keys_fixlive5b_sites_are_in_place() {
     assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 2);
     let live = text("live.rs");
     assert!(live.contains("memory_write_unknown_reach(&delta.reach)") && live.contains("memory_write_unknown_reach(reach)"));
+}
+
+/// fixlive5c: the sites of the third pass are in place (a source check, as for fixlive5b's): the fill stamp, the flip's judgement and the writer record's two writers.
+#[test]
+fn dcc_keys_fixlive5c_sites_are_in_place() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let text = |f: &str| std::fs::read_to_string(root.join(f)).expect("source");
+    let images = text("images.rs");
+    assert_eq!(images.matches("self.meta_carry_note(r.base, r.base.saturating_add(r.len));").count(), 1, "the one site of a metadata fill");
+    assert_eq!(text("images/fresh.rs").matches("self.meta_carried_flip(now);").count(), 1, "the flip's one judgement");
+    assert!(text("images/target_spec.rs").contains("create::RegisterClear { words, format: clear.target.format, comp_swap: clear.comp_swap }"));
+    assert!(text("images/partclear.rs").contains("create::RegisterClear { words: [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)], format: t.format, comp_swap }"));
+    // Every writer of the record is one of those two: a third would need the writer's format and swap too.
+    let (mut sites, mut files) = (0, 0);
+    for f in ["images.rs", "images/target_spec.rs", "images/partclear.rs", "images/create.rs", "images/fixm2a2_writers.rs"] {
+        let t = text(f);
+        let n = t.matches("register_clear_words.insert(").count();
+        sites += n;
+        files += usize::from(n > 0);
+    }
+    assert_eq!((sites, files), (2, 2));
 }

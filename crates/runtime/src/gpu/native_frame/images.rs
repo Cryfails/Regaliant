@@ -2191,6 +2191,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        self.meta_carry_note(r.base, r.base.saturating_add(r.len));
         // The fill is a GPU write of those bytes: the game's memory does not hold them (`images/dcckeys.rs`).
         self.meta_writes_note(r.base, r.base.saturating_add(r.len));
         // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).

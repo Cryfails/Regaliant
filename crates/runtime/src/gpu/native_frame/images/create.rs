@@ -85,13 +85,23 @@ pub(super) struct ActiveImages {
     /// `2D_ARRAY_COMPATIBLE` (`volume_target_offer`), or None where it returned an error.
     pub(super) volume_offers: HashMap<(i32, u32), Option<vk::ImageFormatProperties>>,
     /// The CB_COLORn_CLEAR_WORD0/1 a colour target's register clear (DCC code 0x20) was applied with, by the target's guest base: what a later
-    /// fast-clear eliminate or DCC decompress pass over that target would expand with on the card (`register_clear_words_changed`).
-    pub(super) register_clear_words: HashMap<u64, [u32; 2]>,
+    /// fast-clear eliminate or DCC decompress pass over that target would expand with on the card (`register_clear_words_changed`), and (fixlive5c)
+    /// the colour a texture's 0x20 keys stand for (`dcckeys.rs`: the words with the writer's format and swap, so the words are read as the writer read them).
+    pub(super) register_clear_words: HashMap<u64, RegisterClear>,
     #[cfg(test)]
     pub(super) create_offer: Option<crate::gpu::offer::Offer>,
 }
 
 use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource};
+
+/// A colour target's register clear (DCC code 0x20) as the engine applied it: the CB_COLORn_CLEAR_WORD0/1 in force, the target's format and the
+/// CB_COLORn_INFO component swap they were packed for (`metaclear::dcc_clear` reads the words with exactly these two).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct RegisterClear {
+    pub words: [u32; 2],
+    pub format: vk::Format,
+    pub comp_swap: u32,
+}
 
 /// Whether an image made as a colour target has the usage a rendering instance needs: the spec leaves `COLOR_ATTACHMENT` out where the device's
 /// `optimalTilingFeatures` of the format do not hold `COLOR_ATTACHMENT` (`createinfo::usage_by_features`). Every other kind of image (a texture, a

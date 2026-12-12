@@ -84,6 +84,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The event number before the copies are judged: a copy no event named is as fresh as of it (`flip_prune`).
         let now = self.freshness.fresh.now();
+        // The metadata fills carried to the next frame: the ones an event named since they were taken are dropped (`dcckeys.rs`).
+        self.meta_carried_flip(now);
         self.freshness.fresh.pull();
         let (gone, lost) = self.freshness.fresh.take();
         if lost {
@@ -146,6 +148,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let (mut oldest, mut unseen) = (None::<u64>, 0u64);
+        // A carried metadata fill holds its stamp as a copy does (`meta_carried_flip` set it to the flip's number).
+        if let Some(&(_, _, stamp)) = self.refills.meta_writes.carried.iter().min_by_key(|e| e.2) {
+            oldest = Some(stamp);
+        }
         for (b, e) in &self.active.surfaces {
             if self.is_pure_copy(*b, e) {
                 let st = self.freshness.fresh.born_of(*b);

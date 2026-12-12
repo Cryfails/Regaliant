@@ -297,3 +297,131 @@ fn a_carried_fill_is_voided_by_a_write_between_frames() {
         assert!(im.texture_dcc_clear(&s).is_none(), "{what}: the carried fill is voided");
     }
 }
+
+/// A live engine whose held-copy table is its own (the events of the test are the only ones it sees).
+fn live_over(table: &'static crate::gpu::native_frame::copyfresh::Freshness) -> NativeImages<ImageCensusOnly> {
+    let mut im = live();
+    im.freshness.fresh = crate::gpu::native_frame::streamnote::Cursor::over(table);
+    im
+}
+
+fn own_table() -> &'static crate::gpu::native_frame::copyfresh::Freshness {
+    Box::leak(Box::new(crate::gpu::native_frame::copyfresh::Freshness::new()))
+}
+
+/// fixlive5c R7: a CPU store over carried metadata between frames. The game's CPU writes are seen as the events of the held-copy table (the CP executor's own
+/// writes, the port's reads into the guest, map changes, the title's stream chunks): a carried fill an event named after it was taken is dropped at the
+/// flip; an event before it, or elsewhere, leaves it. Nothing is read from the GPU.
+#[test]
+fn a_carried_fill_is_dropped_by_an_event_over_it_after_it_was_taken() {
+    use crate::gpu::native_frame::copyfresh::Event;
+    let (base, w, h) = (0x10_bf90_0000u64, 64u32, 64u32);
+    let s = spec_at(base, w, h);
+    let (lo, size) = texture_dcc_meta(&s).expect("extent");
+    let word = 0x4040_4040u32;
+    // (Whether the whole fill is still held: `texture_dcc_clear` would take it, and a second look would find none.)
+    let carried = |im: &mut NativeImages<ImageCensusOnly>| {
+        im.fresh_flip();
+        im.frame_start_meta();
+        matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::Whole(f) if f.lo == lo && f.hi == lo + size)
+    };
+    // No event: the fill is carried (and the engine holds a record of it).
+    let t = own_table();
+    let mut im = live_over(t);
+    ImageStore::meta_filled(&mut im, range(lo, lo + size), word);
+    assert_eq!(im.refills.meta_writes.carried.len(), 1);
+    assert!(carried(&mut im), "no event: carried");
+    assert_eq!(im.refills.meta_writes.carried_dropped, (0, 0));
+    // Several flips with no event keep it, and the stamp follows the flips (the table's prune is not held back by it).
+    t.invalidate(base + 0x4000_0000, 0x1000, Event::PortWrite);
+    assert!(carried(&mut im), "an event elsewhere: carried");
+    assert_eq!(im.refills.meta_writes.carried[0].2, t.latest());
+    // An event of every kind over any part of the range, after the fill: dropped.
+    let hits: Vec<(&str, Box<dyn Fn(&'static crate::gpu::native_frame::copyfresh::Freshness)>)> = vec![
+        ("a port write over part of the keys", Box::new(move |t| t.invalidate(lo + 0x10, 0x20, Event::PortWrite))),
+        ("a port write over all of it", Box::new(move |t| t.invalidate(lo, size, Event::PortWrite))),
+        ("a write that starts before it and reaches in", Box::new(move |t| t.invalidate(lo - 0x100, 0x110, Event::PortWrite))),
+        ("a stream chunk over it", Box::new(move |t| t.invalidate(lo, 0x1000, Event::StreamChunk))),
+        ("a map change over it", Box::new(move |t| t.map_changed(lo, lo + size))),
+        ("events dropped (the whole map changed)", Box::new(|t| t.invalidate_all())),
+    ];
+    for (what, event) in hits {
+        let t = own_table();
+        let mut im = live_over(t);
+        ImageStore::meta_filled(&mut im, range(lo, lo + size), word);
+        event(t);
+        assert!(!carried(&mut im), "{what}: the carried fill is dropped");
+        assert_eq!(im.refills.meta_writes.carried_dropped, (1, 0), "{what}");
+        assert!(im.refills.meta_writes.carried.is_empty(), "{what}");
+        // The same event after a quiet flip: the fill was carried once, then dropped.
+        let t = own_table();
+        let mut im = live_over(t);
+        ImageStore::meta_filled(&mut im, range(lo, lo + size), word);
+        assert!(carried(&mut im));
+        event(t);
+        assert!(!carried(&mut im), "{what}: dropped at the later flip");
+    }
+    // An event BEFORE the fill was taken is no write over it (the fill is the newer write).
+    let t = own_table();
+    t.invalidate(lo, size, Event::PortWrite);
+    let mut im = live_over(t);
+    ImageStore::meta_filled(&mut im, range(lo, lo + size), word);
+    assert!(carried(&mut im), "an event before the fill: carried");
+    // A fill taken again after the event is carried, the first one is gone with the write: only the range the event named goes.
+    let t = own_table();
+    let mut im = live_over(t);
+    ImageStore::meta_filled(&mut im, range(lo, lo + size / 2), word);
+    ImageStore::meta_filled(&mut im, range(lo + size / 2, lo + size), word);
+    t.invalidate(lo, 0x10, Event::PortWrite);
+    im.fresh_flip();
+    assert!(matches!(im.refills.meta.find(lo, lo + size / 2), metaclear::Found::None), "the half the event named is dropped");
+    assert!(matches!(im.refills.meta.find(lo + size / 2, lo + size), metaclear::Found::Whole(_)), "the other half stays");
+    // An entry whose fill a target took has no fill left: the entry goes with no count.
+    let t = own_table();
+    let mut im = live_over(t);
+    ImageStore::meta_filled(&mut im, range(lo, lo + size), word);
+    im.refills.meta.take(lo, lo + size);
+    t.invalidate(lo, size, Event::PortWrite);
+    im.fresh_flip();
+    assert!(im.refills.meta_writes.carried.is_empty() && im.refills.meta_writes.carried_dropped == (0, 0));
+}
+
+/// The state a dropped fill gave the surface goes with it, and the cap is a named drop, not a silent one.
+#[test]
+fn carried_fills_over_the_cap_are_all_dropped_and_counted() {
+    use crate::gpu::native_frame::images::refill::dcckeys::CARRIED_CAP;
+    let t = own_table();
+    let mut im = live_over(t);
+    let n = CARRIED_CAP + 1;
+    for i in 0..n as u64 {
+        let a = 0x20_0000_0000 + i * 0x1000;
+        ImageStore::meta_filled(&mut im, range(a, a + 0x100), 0);
+    }
+    assert_eq!(im.refills.meta_writes.carried.len(), n);
+    im.fresh_flip();
+    assert!(im.refills.meta.is_empty() && im.refills.meta_writes.carried.is_empty());
+    assert_eq!(im.refills.meta_writes.carried_dropped, (0, n as u64));
+    // At the cap exactly nothing is dropped.
+    let mut im = live_over(own_table());
+    for i in 0..CARRIED_CAP as u64 {
+        let a = 0x20_0000_0000 + i * 0x1000;
+        ImageStore::meta_filled(&mut im, range(a, a + 0x100), 0);
+    }
+    im.fresh_flip();
+    assert_eq!(im.refills.meta_writes.carried.len(), CARRIED_CAP);
+    assert_eq!(im.refills.meta_writes.carried_dropped, (0, 0));
+}
+
+/// Must change nothing: a replay run (no live engine) takes no stamp, keeps no entry, and its frame start drops the fills as before.
+#[test]
+fn a_replay_run_keeps_no_record_of_its_fills() {
+    let (base, w, h) = (0x10_bf90_0000u64, 64u32, 64u32);
+    let s = spec_at(base, w, h);
+    let (lo, size) = texture_dcc_meta(&s).expect("extent");
+    let mut im = replay();
+    ImageStore::meta_filled(&mut im, range(lo, lo + size), 0x4040_4040);
+    assert!(im.refills.meta_writes.carried.is_empty());
+    assert_eq!(im.meta_carried_flip(7), 0);
+    assert_eq!(im.fresh_flip(), (0, 0));
+    assert!(im.refills.meta_writes.is_empty());
+}

@@ -1,25 +1,31 @@
 //! fixlive5b: the compose of a DCC texture whose keys are of different kinds (`dcckeys.rs`, `dcckeymap.rs`), the PC way: Vulkan copies and clears only.
 //!
 //! The image is first made from the data bytes as a plain texture (every 0xFF tile is right). Then:
-//! * every tile whose key is a clear code is written as the code's colour. `vkCmdClearColorImage` clears whole subresources, so the colour is made in a
-//!   small patch image of the texture's own format (one array layer for each clear colour, at most four codes, as large as the largest clear rectangle
-//!   (one tile row high, or a whole mip tail level); the driver converts the colour to the format, the CPU does no format math) and ONE `vkCmdCopyImage` copies every clear rectangle from it
+//! * every tile whose key is a clear code, or 0x20 (the colour of the writer's clear registers, `dcckeys.rs::register_value`), is written as that colour.
+//!   `vkCmdClearColorImage` clears whole subresources, so the colour is made in a small patch image of the texture's own format (one array layer for each
+//!   clear colour, at most five: the four codes and the registers'; as large as the largest clear rectangle (one tile row high, or a whole mip tail
+//!   level); the driver converts the colour to the format, the CPU does no format math) and ONE `vkCmdCopyImage` copies every clear rectangle from it
 //!   (Vulkan, Copying Data Between Images: "the formats of srcImage and dstImage must be compatible", the regions of one call do not overlap in the
 //!   destination: the rectangles are disjoint tiles);
-//! * every tile whose key is comp to single (0x10) takes the colour of its first texel over the whole tile. The tile is one DCC block (256 bytes of
-//!   texels: 8x8 of 4 byte, 8x4 of 8 byte, 4x4 of 16 byte texels), whose first texel the clear wrote (Mesa radv: the clear stores the colour at the first
-//!   pixel of each DCC block, and "the hardware gets the value from the image directly"). The copy cannot read and write one image
+//! * every tile whose key is comp to single (0x10) takes the colour of the first texel of the 256 byte block it lies in, over the whole tile (fixlive5c: any
+//!   texel size). The block is addrlib's `Block256_2d` (16x16, 16x8, 8x8, 8x4, 4x4 texels for 1, 2, 4, 8, 16 byte texels, `dcckeymap::block_dims`) and the colour is
+//!   in its first texel: Mesa radv's clear (`radv_meta_clear.c`, `build_clear_dcc_comp_to_single_shader` and `radv_clear_dcc_comp_to_single`, Mesa 23.0.0) stores
+//!   the clear value "at the beginning of every 256B block" with a shader that writes the texel `block id * dcc block size` through an unsigned view of the
+//!   texel's size (`R8_UINT` .. `R32G32B32A32_UINT`), and `dcc_block_width` and `dcc_block_height` are the library's compress block. A key's pixel group (the
+//!   `tile` here: 8x8 for 1, 2 and 4 byte texels) is one block for 4, 8 and 16 byte texels and a part of one for 1 and 2 byte texels: each tile takes the
+//!   colour of the block it lies in (`Compose::origins`). The copy cannot read and write one image
 //!   (the recorder has no `GENERAL` use), so the origin texels are gathered into a scratch image of the size-compatible unsigned format (Vulkan, Copying
 //!   Data Between Images, Size Compatibility: "formats with the same texel block size are compatible"), one cell of the tile's size for each tile, and the
 //!   tile is filled by doubling: scratch to image and image to scratch alternately, x then y, `2 * (log2 w + log2 h)` copy calls in all, each one call
-//!   with one region for every tile. Nothing is converted: bytes move.
-//!   Evidence (owner G391, best available, named): the local radv text (`radv_cmd_buffer.c`) says only that a comp-to-single image's value is read by the hardware "from the
-//!   image directly"; the page of radv's clear shader (`radv_meta_clear.c`, where the colour is stored in the block) could not be read here (the host's bot wall refused the
-//!   fetch, not bypassed), so the first texel of the block as the place is the best evidence, not a proven fact.
+//!   with one region for every tile (a region is clipped to the part of the tile inside the image). Nothing is converted: bytes move. The singles are
+//!   recorded before the clear copy, so a gather reads the data bytes of the plain upload.
+//!   Evidence: the radv text above (downloaded to `coverage/public/fixlive5c-mesa`, Mesa 23.0.0 `radv_meta_clear.c`) and `addrlib2.cpp` `Block256_2d` and
+//!   `gfx10addrlib.cpp` `HwlComputeDccInfo` (Mesa 26.3.2-2). The hardware's own read of the block is not in any text; Mesa's write is what the hardware reads
+//!   back for every driver that uses comp to single (best evidence, owner G391, named).
 //!
 //! Cost per texture made from keys (once, never per draw): the clear patch (`largest rectangle * texel * colours` bytes), the scratch for singles
-//! (`tiles * 256` bytes, within the depth moves' scratch budget; over it the refusal `image_map_depth_stencil_scratch_budget` names the cap and the texture stays a hole);
-//! GPU: at most four clears and one copy call, and for singles `2 * (log2 w + log2 h)` copy calls; CPU: one region per rectangle or tile (recorded, not looped over texels).
+//! (`tiles * tile bytes`, within the depth moves' scratch budget; over it the refusal `image_map_depth_stencil_scratch_budget` names the cap and the texture stays a hole);
+//! GPU: at most five clears and one copy call, and for singles `2 * (log2 w + log2 h)` copy calls; CPU: one region per rectangle or tile (recorded, not looped over texels).
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::images::refill::dcckeymap::Rect;
@@ -30,32 +36,44 @@ use crate::gpu::native_frame::images::refill::dcckeys::{why, Compose};
 pub(in crate::gpu::native_frame::images) struct Step {
     /// The copy goes image to scratch (else scratch to image).
     pub to_scratch: bool,
+    /// The first step: it gathers the texel of the tile's 256 byte block's corner (`Compose::origins`), not a texel of the tile.
+    pub gather: bool,
     pub src: (u32, u32),
     pub dst: (u32, u32),
     pub extent: (u32, u32),
 }
 
-/// The copy calls that fill every texel of a `w` by `h` tile (powers of two) with its first texel, bytes only. The scratch cell of a tile holds a copy of the
-/// part of the tile already filled, so the next doubling can read it (the image is never both source and destination of one call).
-pub(in crate::gpu::native_frame::images) fn single_steps(w: u32, h: u32) -> Vec<Step> {
-    let mut v = vec![Step { to_scratch: true, src: (0, 0), dst: (0, 0), extent: (1, 1) }];
+/// The copy calls that fill every texel of a `w` by `h` tile (powers of two) with the colour gathered from the tile's block corner, bytes only. The scratch
+/// cell of a tile holds a copy of the part of the tile already filled, so the next doubling can read it (the image is never both source and destination of
+/// one call). `first_apart`: some tile's colour is not at its own first texel (a tile that is a part of a bigger block), so one more call writes the tile's
+/// first texel from the cell (every doubling after it writes the other texels).
+pub(in crate::gpu::native_frame::images) fn single_steps(w: u32, h: u32, first_apart: bool) -> Vec<Step> {
+    let mut v = vec![Step { to_scratch: true, gather: true, src: (0, 0), dst: (0, 0), extent: (1, 1) }];
+    if first_apart {
+        v.push(Step { to_scratch: false, gather: false, src: (0, 0), dst: (0, 0), extent: (1, 1) });
+    }
     let mut k = 1;
     while k < w {
-        v.push(Step { to_scratch: false, src: (0, 0), dst: (k, 0), extent: (k, 1) });
+        v.push(Step { to_scratch: false, gather: false, src: (0, 0), dst: (k, 0), extent: (k, 1) });
         if 2 * k < w || h > 1 {
-            v.push(Step { to_scratch: true, src: (k, 0), dst: (k, 0), extent: (k, 1) });
+            v.push(Step { to_scratch: true, gather: false, src: (k, 0), dst: (k, 0), extent: (k, 1) });
         }
         k *= 2;
     }
     k = 1;
     while k < h {
-        v.push(Step { to_scratch: false, src: (0, 0), dst: (0, k), extent: (w, k) });
+        v.push(Step { to_scratch: false, gather: false, src: (0, 0), dst: (0, k), extent: (w, k) });
         if 2 * k < h {
-            v.push(Step { to_scratch: true, src: (0, k), dst: (0, k), extent: (w, k) });
+            v.push(Step { to_scratch: true, gather: false, src: (0, k), dst: (0, k), extent: (w, k) });
         }
         k *= 2;
     }
     v
+}
+
+/// Whether some single's colour is not at its own tile's first texel (`single_steps`).
+pub(in crate::gpu::native_frame::images) fn first_apart(c: &Compose) -> bool {
+    c.singles.iter().zip(&c.origins).any(|(r, o)| (r.x, r.y) != *o)
 }
 
 /// The cells the scratch of `n` tiles of `tile` texels is cut in: `grid` cells a row (at most 256), and the scratch's extent.
@@ -80,16 +98,27 @@ pub(in crate::gpu::native_frame::images) struct Region {
     pub extent: (u32, u32),
 }
 
-/// The regions of a step for every single tile (`tiles[i]` is in cell `i` of the scratch).
-pub(in crate::gpu::native_frame::images) fn step_regions(step: &Step, tiles: &[Rect], grid: u32, tile: (u32, u32)) -> Vec<Region> {
-    tiles.iter().enumerate().map(|(i, r)| {
+/// The regions of a step for every single tile (`tiles[i]` is in cell `i` of the scratch, its colour is at `origins[i]` of its own level and layer). The
+/// gather step reads the colour's texel; every other step is clipped to the part of the tile inside the image (`Rect::w` and `h` are the clipped
+/// tile of an edge: a copy region must lie in the image, Vulkan, Copying Data Between Images: "the sum of offset and extent ... must not be greater than
+/// the extent of the subresource"), and a tile with nothing left in a step has no region in it.
+pub(in crate::gpu::native_frame::images) fn step_regions(step: &Step, tiles: &[Rect], origins: &[(u32, u32)], grid: u32, tile: (u32, u32)) -> Vec<Region> {
+    tiles.iter().enumerate().filter_map(|(i, r)| {
         let cell = cell_origin(i, grid, tile);
         let at = |origin: (u32, u32), off: (u32, u32)| (origin.0 + off.0, origin.1 + off.1);
-        if step.to_scratch {
-            Region { src: (r.level, r.layer), src_offset: at((r.x, r.y), step.src), dst: (0, 0), dst_offset: at(cell, step.dst), extent: step.extent }
-        } else {
-            Region { src: (0, 0), src_offset: at(cell, step.src), dst: (r.level, r.layer), dst_offset: at((r.x, r.y), step.dst), extent: step.extent }
+        if step.gather {
+            return Some(Region { src: (r.level, r.layer), src_offset: origins[i], dst: (0, 0), dst_offset: at(cell, step.dst), extent: step.extent });
         }
+        let on_image = if step.to_scratch { step.src } else { step.dst };
+        let extent = (step.extent.0.min(r.w.saturating_sub(on_image.0)), step.extent.1.min(r.h.saturating_sub(on_image.1)));
+        if extent.0 == 0 || extent.1 == 0 {
+            return None;
+        }
+        Some(if step.to_scratch {
+            Region { src: (r.level, r.layer), src_offset: at((r.x, r.y), step.src), dst: (0, 0), dst_offset: at(cell, step.dst), extent }
+        } else {
+            Region { src: (0, 0), src_offset: at(cell, step.src), dst: (r.level, r.layer), dst_offset: at((r.x, r.y), step.dst), extent }
+        })
     }).collect()
 }
 
@@ -212,6 +241,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => Ok(()),
             }
         };
+        // The tiles of comp to single first: the colour is read from the texel the data bytes hold at the block's corner (the clear copy below writes tiles
+        // of other keys only, but it must not be what a gather reads).
+        if let Some((scratch, grid)) = &scratches.single {
+            for step in single_steps(c.tile.0, c.tile.1, first_apart(c)) {
+                let regions: Vec<vk::ImageCopy> = step_regions(&step, &c.singles, &c.origins, *grid, c.tile).iter().map(&copy).collect();
+                if regions.is_empty() {
+                    continue;
+                }
+                let (src, dst) = if step.to_scratch { (image, scratch.image) } else { (scratch.image, image) };
+                io.rec.image_use(src, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
+                io.rec.image_use(dst, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                ready(cmd, io.rec)?;
+                unsafe { device.device.cmd_copy_image(cmd, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+            }
+        }
         if let Some(patch) = &scratches.patch {
             // The colours: one layer of the patch each, cleared by the device (it converts the value to the format).
             io.rec.image_use(patch.image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
@@ -227,17 +272,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             ready(cmd, io.rec)?;
             let regions: Vec<vk::ImageCopy> = clear_regions(c).iter().map(&copy).collect();
             unsafe { device.device.cmd_copy_image(cmd, patch.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
-        }
-        if let Some((scratch, grid)) = &scratches.single {
-            for step in single_steps(c.tile.0, c.tile.1) {
-                let regions: Vec<vk::ImageCopy> = step_regions(&step, &c.singles, *grid, c.tile).iter().map(&copy).collect();
-                let (src, dst) = if step.to_scratch { (image, scratch.image) } else { (scratch.image, image) };
-                io.rec.image_use(src, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
-                io.rec.image_use(dst, vk::ImageAspectFlags::COLOR, Use::TransferDst);
-                let cmd = io.rec.cmd();
-                ready(cmd, io.rec)?;
-                unsafe { device.device.cmd_copy_image(cmd, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
-            }
         }
         Ok(())
     }

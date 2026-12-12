@@ -1939,6 +1939,8 @@ pub struct ColorClearJob {
     bits: [u32; 4],
     /// CB_COLORn_CLEAR_WORD0/1 in force at the bind when the fill is a register clear (DCC code 0x20): what the colour was taken from.
     register_words: Option<[u32; 2]>,
+    /// CB_COLORn_INFO's component swap (with the DCC bits as `MetaKind::Dcc` carries it) the words were packed for (`RegisterClear`).
+    comp_swap: u32,
 }
 
 impl ColorClearJob {
@@ -2258,7 +2260,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => return Err(metaclear::name::EXTENT_UNPROVEN),
             }
         };
-        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 },
+        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 }, comp_swap,
             register_words: (code == metaclear::DccCode::Register).then(|| [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)]) })))
     }
 
@@ -2467,8 +2469,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return false;
             }
             let base = ((ctx_reg(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-            self.active.register_clear_words.get(&base).is_some_and(|words| {
-                *words != [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)]
+            self.active.register_clear_words.get(&base).is_some_and(|rec| {
+                rec.words != [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)]
             })
         })
     }
@@ -2480,7 +2482,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn complete_color_clear(&mut self, clear: ColorClearJob, end: Option<&Arc<super::super::draw::color_pass::End>>) {
         let base = clear.target.base;
         match clear.register_words {
-            Some(words) => { self.active.register_clear_words.insert(base, words); }
+            Some(words) => { self.active.register_clear_words.insert(base, create::RegisterClear { words, format: clear.target.format, comp_swap: clear.comp_swap }); }
             None => { self.active.register_clear_words.remove(&base); }
         }
         let Some(e) = self.active.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };

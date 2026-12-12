@@ -179,7 +179,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 ImageStore::mark_written_cover(self, t.base, 0, 0, (r.layer, 1), Must::Rect { rect: (r.x, r.y, r.x + r.w, r.y + r.h), extent: (width, height) });
             }
             if clear.register {
-                self.active.register_clear_words.insert(t.base, [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)]);
+                let comp_swap = match m.kind { MetaKind::Cmask { comp_swap, .. } | MetaKind::Dcc { comp_swap, .. } => comp_swap, MetaKind::Htile { .. } => 0 };
+                self.active.register_clear_words.insert(t.base, create::RegisterClear { words: [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)], format: t.format, comp_swap });
             }
             let bits = unsafe { clear.value.uint32 };
             self.fill_line(format!("meta fill #{} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} cleared to {bits:08x?} in {} rectangles of the blocks it holds",

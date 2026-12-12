@@ -108,6 +108,9 @@ impl Host for MirrorHost {
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
     }
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.inner.pointer_extent(base, write)
+    }
     fn rd32(&self, a: u64) -> u32 {
         self.inner.rd32(a)
     }
@@ -671,7 +674,16 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
                 f.buffers.push(Buf { index: i, kind: "V#", base, bytes, stride: v.stride, format: v.format as u32, written, state, words: v.raw });
             }
             Resolved::Global(base, n) => {
-                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes: n.unwrap_or(0), stride: 0, format: 0, written, state: n.map_or_else(|| "buffer_range_unknown".to_owned(), |bytes| state_of(*base, bytes, gpu_holes)), words: [0; 4] });
+                // A pointer no proof bounds: the bytes the game's GPU-visible mapping holding its base gives it (`ptrext`), row
+                // `buffer_unbounded_map_extent` with the bound length; a base the rule refuses keeps `buffer_range_unknown` and the rule's name.
+                let (bytes, state) = match n {
+                    Some(bytes) => (*bytes, state_of(*base, *bytes, gpu_holes)),
+                    None => match super::ptrext::live_map_extent(*base, written).map(|b| b.min(super::ptrext::SHADER_LEN_MAX)) {
+                        Ok(bytes) => (bytes, format!("{} {}", super::ptrext::name::BUFFER_UNBOUNDED_MAP_EXTENT, state_of(*base, bytes, gpu_holes))),
+                        Err(rule) => (0, format!("buffer_range_unknown {rule}")),
+                    },
+                };
+                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes, stride: 0, format: 0, written, state, words: [0; 4] });
             }
             Resolved::Image(t) => f.textures.push(tex_of(i, t, written, gpu_holes)),
             Resolved::ImageTable(e) => {

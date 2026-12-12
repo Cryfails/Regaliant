@@ -1080,6 +1080,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_global: false,
         ring_buffer: false,
         null_reads: Vec::new(),
+        map_extent: Vec::new(),
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
@@ -8383,4 +8384,65 @@ pub(in crate::gpu::native_frame) fn seal_storage_and_instance_table_fixture() ->
         }
     }
     scope.take_sealed()
+}
+
+/// A draw stage's pointer with no proven extent, read by address with the ring that names a lane past the bound length, is bound by the
+/// game's own GPU-visible mapping that holds its base (`ptrext`); a written one needs PROT_GPU_WRITE; a base the rule refuses keeps the
+/// refusal (strict) and names the rule in the run-all stand-in; a stage whose globals are all proven binds exactly as before.
+#[test]
+fn draw_pointer_extent_from_the_games_map_table() {
+    use crate::gpu::native_frame::ptrext::{fixture::{MapArena, rec}, name};
+    use crate::mem::{PROT_CPU_READ, PROT_GPU_READ, PROT_GPU_WRITE};
+    const A: u64 = 0x10_0000_0000;
+    let images = crate::gpu::native_frame::images::NativeImages::new();
+    let arena = MapArena { recs: Some(vec![rec(A, 0x4000, PROT_GPU_READ | PROT_CPU_READ), rec(A + 0x4000, 0x4000, PROT_GPU_READ | PROT_GPU_WRITE)]), run: (0, u64::MAX), image: None };
+    let stage = |r: Resolved| {
+        let mut s = io(1, Vec::new(), vec![r]);
+        s.ring_global = true;
+        s.ring_buffer = true;
+        s.addressing.on = true;
+        s
+    };
+    let bound = |s: &StageIo| s.buffer(0).map(|(r, _, _)| (r.base, r.len));
+    // Read: the whole GPU-readable run from the base.
+    let mut read = stage(Resolved::Global(A + 0x100, None));
+    assert_eq!(bound(&read), Err(refusal::BUFFER_UNBOUNDED_GLOBAL), "before the rule: refused");
+    assert_eq!(read.bind_map_extents(&arena, &images), 1);
+    assert_eq!(bound(&read), Ok((A + 0x100, 0x8000 - 0x100)));
+    let mut notes = Vec::new();
+    read.use_null_reads(&mut notes);
+    assert!(notes.is_empty(), "a bound pointer is no stand-in");
+    assert_eq!(bound(&read), Ok((A + 0x100, 0x8000 - 0x100)));
+    // Written: only the GPU-writable map counts.
+    let mut write = stage(Resolved::Global(A + 0x4000, None));
+    write.written = vec![true];
+    assert_eq!(write.bind_map_extents(&arena, &images), 1);
+    assert_eq!(bound(&write), Ok((A + 0x4000, 0x4000)));
+    let mut write_ro = stage(Resolved::Global(A, None));
+    write_ro.written = vec![true];
+    assert_eq!(write_ro.bind_map_extents(&arena, &images), 0);
+    assert_eq!(bound(&write_ro), Err(refusal::BUFFER_UNBOUNDED_GLOBAL), "strict keeps the refusal");
+    // A base in a gap: refused, and the run-all stand-in names the rule.
+    let mut gap = stage(Resolved::Global(A + 0x9000, None));
+    assert_eq!(gap.bind_map_extents(&arena, &images), 0);
+    assert_eq!(bound(&gap), Err(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    gap.use_null_reads(&mut notes);
+    assert_eq!((notes.len(), notes[0].hole), (1, name::GLOBAL_BASE_UNMAPPED));
+    // Without the ring (no lane check) nothing is bound.
+    let mut no_ring = stage(Resolved::Global(A, None));
+    no_ring.ring_global = false;
+    assert_eq!(no_ring.bind_map_extents(&arena, &images), 0);
+    assert_eq!(bound(&no_ring), Err(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // Must change nothing: a proven global binds exactly as before.
+    let mut proven = stage(Resolved::Global(A + 0x100, Some(0x40)));
+    let before = bound(&proven);
+    assert_eq!(proven.bind_map_extents(&arena, &images), 0);
+    assert_eq!((bound(&proven), before), (Ok((A + 0x100, 0x40)), Ok((A + 0x100, 0x40))));
+    // An unchecked V# (OOB_SELECT 1) takes the same rule.
+    let v = Vsharp { base: A + 0x200, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: 1, raw: [0; 4] };
+    let mut vs = stage(Resolved::Buffer(v));
+    vs.reach = vec![None];
+    assert_eq!(bound(&vs), Err(refusal::BUFFER_UNBOUNDED));
+    assert_eq!(vs.bind_map_extents(&arena, &images), 1);
+    assert_eq!(bound(&vs), Ok((A + 0x200, 0x8000 - 0x200)));
 }

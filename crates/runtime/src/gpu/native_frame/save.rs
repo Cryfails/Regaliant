@@ -72,6 +72,11 @@ pub trait GuestMem: Send + Sync {
     fn prt(&self, _a: u64, _len: u64) -> bool {
         false
     }
+    /// The reach of a pointer no proof bounds (`ptrext`): the run of GPU-readable mappings in the game's own map table from `a`, cut at
+    /// the shader's 32-bit length. The default (memory with no map table): `global_extent_no_map_table`.
+    fn pointer_extent(&self, _a: u64) -> Result<u64, &'static str> {
+        Err(super::ptrext::name::GLOBAL_EXTENT_NO_MAP_TABLE)
+    }
 }
 
 pub struct LiveMem;
@@ -91,6 +96,9 @@ impl GuestMem for LiveMem {
     }
     fn span_end(&self, a: u64) -> Option<u64> {
         crate::mem::readable_span(a).map(|(_, e)| e)
+    }
+    fn pointer_extent(&self, a: u64) -> Result<u64, &'static str> {
+        super::ptrext::live_map_extent(a, false).map(|n| n.min(super::ptrext::SHADER_LEN_MAX))
     }
 
     fn prt(&self, a: u64, len: u64) -> bool {
@@ -1035,7 +1043,12 @@ impl Collector {
             }
             Resolved::Buffer(_) => {}
             Resolved::Global(base, Some(n)) => t.range(&*self.mem, *base, *n, origin::BUFFER, "buffer_unmapped"),
-            Resolved::Global(base, None) if *base != 0 => t.hole(super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL, *base),
+            // A pointer no proof bounds is bound by the game's GPU-visible mapping that holds its base (`ptrext`): the save holds those
+            // bytes. A base the rule refuses stays the named hole.
+            Resolved::Global(base, None) if *base != 0 => match self.mem.pointer_extent(*base) {
+                Ok(n) => t.range(&*self.mem, *base, n, origin::BUFFER, "buffer_unmapped"),
+                Err(_) => t.hole(super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL, *base),
+            },
             Resolved::Global(_, None) => {}
             Resolved::Image(tex) => self.texture(t, tex),
             Resolved::ImageTable(entries) => {

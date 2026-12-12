@@ -816,8 +816,14 @@ impl Walk {
                 }
                 Resolved::Global(_, extent) => {
                     *self.st.desc.entry((stage, "global", flags, Vec::new())).or_insert(0) += 1;
-                    if extent.is_none() {
-                        *self.st.not_read.entry((stage, "global_extent_none".into())).or_insert(0) += 1;
+                    // A pointer no proof bounds takes the game's GPU-visible mapping holding its base (`ptrext`): counted as
+                    // `buffer_unbounded_map_extent`, or `global_extent_none` with the rule's name where the rule refuses the base.
+                    if let (None, Resolved::Global(base, _)) = (extent, r) {
+                        let row = match super::ptrext::live_map_extent(*base, false) {
+                            Ok(_) => super::ptrext::name::BUFFER_UNBOUNDED_MAP_EXTENT.to_string(),
+                            Err(rule) => format!("global_extent_none {rule}"),
+                        };
+                        *self.st.not_read.entry((stage, row)).or_insert(0) += 1;
                     }
                 }
                 Resolved::Image(t) => {

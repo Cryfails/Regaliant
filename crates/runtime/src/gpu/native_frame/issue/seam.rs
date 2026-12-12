@@ -318,6 +318,12 @@ pub trait Arena {
     fn gpu_image_from(&self, _base: u64) -> Option<u64> {
         None
     }
+    /// The length from `base` to the end of the contiguous run of GPU-visible mappings in the game's own map table that holds it (a read
+    /// needs `PROT_GPU_READ`, a write `PROT_GPU_WRITE`; `ptrext::map_run_extent`): the reach of a pointer no proof bounds (`ptrext`).
+    /// `global_base_unmapped` for a base in no such mapping. The default (an arena with no map table): `global_extent_no_map_table`.
+    fn pointer_extent(&self, _base: u64, _write: bool) -> Result<u64, &'static str> {
+        Err(super::super::ptrext::name::GLOBAL_EXTENT_NO_MAP_TABLE)
+    }
     /// The image store wrote the guest-layout bytes of the image at `base` into the arena's device copy (`ImageStore::sync_to_arena`):
     /// the save's GPU-image holes at `base` no longer describe the device copy, and the arena's bytes there are the memory's contents
     /// again (until a later write of the image). Nothing by default (an arena that names no hole).

@@ -1957,6 +1957,9 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         vgprs: None,
         tests_declare: translate::TestsDeclare::Nothing,
         pops_interlock: false,
+        smask_dropped: false,
+        mrtz_alpha_color0: false,
+        post_depth_coverage: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
     }
@@ -2092,6 +2095,7 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
     if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
         return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);
     }
+    super::forms::db_kinds(&mut spec, key);
     Ok(spec)
 }
 

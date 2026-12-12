@@ -391,9 +391,26 @@ pub fn mrt_exports_written(code: &[Inst]) -> u32 {
     code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8 && !export_writes_nothing(i)).fold(0u32, |m, i| m | 1 << i.exp_target())
 }
 
+/// Whether the pixel program exports a stencil value: an export to the Z target (target 8) that carries it, as `mem::mrtz` reads the export (Mesa
+/// `ac_export_mrt_z`): enabled channel 1 (EN bit 1) of an uncompressed export, or the X dword (EN 0x3) of a compressed one. Cost: one pass over the program's
+/// instructions at stage preparation.
+pub fn exports_stencil(code: &[Inst]) -> bool {
+    code.iter().any(|i| {
+        if i.enc != crate::Enc::Exp || i.exp_target() != 8 {
+            return false;
+        }
+        let en = i.exp_en();
+        if i.exp_compr() {
+            en & !0xF == 0 && en & 3 == 3
+        } else {
+            en & 2 != 0
+        }
+    })
+}
+
 /// Whether the pixel program exports a sample mask: an export to the Z target (target 8) that carries it, as `mem::mrtz` reads the export (Mesa
 /// `ac_export_mrt_z`): enabled channel 2 (EN bit 2) of an uncompressed export, or the Y dword (EN 0xC, valid with EN 0x0 or 0x3 for the X dword) of a compressed
-/// one. An export `mrtz` refuses with a warning (an EN no table allows) has no mask. Cost: one pass over the program's instructions at stage preparation.
+/// one. Cost: one pass over the program's instructions at stage preparation.
 pub fn exports_sample_mask(code: &[Inst]) -> bool {
     code.iter().any(|i| {
         if i.enc != crate::Enc::Exp || i.exp_target() != 8 {
@@ -1024,6 +1041,19 @@ pub struct Spec {
     /// wait and release with its exact region boundaries. A register-only ordered shader
     /// retains the entry/exit wrapping. The flag is part of the store key.
     pub pops_interlock: bool,
+    /// Pixel stage (second form, covdbs2 row 74): the program's export of a sample mask (the Z export's mask channel, the `SampleMask` output) is left
+    /// out of the module: no output, no store. The runtime sets it for a draw whose DB_SHADER_CONTROL.MASK_EXPORT_ENABLE (bit 8) is clear: the
+    /// depth block reads no mask channel then, so the exported mask changes no coverage. Part of the spec's words (flag bit 39) and hash only when set.
+    pub smask_dropped: bool,
+    /// Pixel stage (second form, covdbs2 row 73): the alpha of the program's Z export (MRTZ, enabled channel 0x8), which DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE
+    /// (bit 7) makes the alpha that alpha to coverage reads, is written to the alpha of the colour output at Location 0 and the alpha of the program's
+    /// own export to colour target 0 is not (Vulkan's alpha to coverage reads the alpha of the Location 0 output alone). Part of the spec's words
+    /// (flag bit 40) and hash only when set.
+    pub mrtz_alpha_color0: bool,
+    /// Pixel stage (second form, covdbs2 row 83): the module declares `PostDepthCoverage` (capability SampleMaskPostDepthCoverage, extension
+    /// SPV_KHR_post_depth_coverage), so the `SampleMask` input holds the coverage after the early depth and stencil tests, as DB_SHADER_CONTROL.
+    /// PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23) asks of the coverage input. Part of the spec's words (flag bit 41) and hash only when set.
+    pub post_depth_coverage: bool,
     /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
     /// hash only when not the default.
     pub ps_words: PsWords,
@@ -1270,6 +1300,15 @@ impl std::hash::Hash for Spec {
         }
         if self.pops_interlock {
             0x504F_5053u32.hash(state);
+        }
+        if self.smask_dropped {
+            0x534D_4452u32.hash(state);
+        }
+        if self.mrtz_alpha_color0 {
+            0x4D5A_4130u32.hash(state);
+        }
+        if self.post_depth_coverage {
+            0x5044_4356u32.hash(state);
         }
         if !self.ps_words.is_default() {
             0x5053_5744u32.hash(state);
@@ -6188,6 +6227,17 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
             }
+            // PostDepthCoverage (covdbs2 row 83): the coverage input is the mask after the early depth and stencil tests; Vulkan requires the
+            // EarlyFragmentTests mode beside it, which the stage declares when the game's own DEPTH_BEFORE_SHADER is set (`Spec::early_tests`, with or
+            // without an export): the form without it is the named refusal `post_depth_coverage_needs_early_tests`.
+            if spec.post_depth_coverage {
+                if !spec.early_tests {
+                    return Err("post_depth_coverage_needs_early_tests".into());
+                }
+                tr.b.capability(spirv::Capability::SampleMaskPostDepthCoverage);
+                tr.b.extension("SPV_KHR_post_depth_coverage");
+                tr.b.execution_mode(func, ExecutionMode::PostDepthCoverage, []);
+            }
             // Primitive ordered pixel shading where the device offers the pixel interlock (`Spec::pops_interlock`): Vulkan's fragment
             // shader interlock, SPV_EXT_fragment_shader_interlock with its capability and execution mode (token names from the registry).
             if spec.pops_interlock {
@@ -7575,7 +7625,7 @@ fn translate_one<const TABLE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(t
 /// word was `g<small>.<large>` (the two granule readings of the VGPRS field, `large` twice `small`), and the same text now reads
 /// `g<encoded>.<allocated>` (the encoded count and the count rounded up to the allocation granule), so an old word read with the new meaning
 /// would give a program an allocation it does not have. `s2`: the flags `stencil_dropped` bit 36, `lane_pad` bit 37 and `pops_interlock`
-/// bit 38 and the trailing words `o a m g t p v` in that one order. A word of another token is `None` (a named "can't decode spec" at the
+/// bit 38 (covdbs2: `smask_dropped` bit 39, `mrtz_alpha_color0` bit 40, `post_depth_coverage` bit 41) and the trailing words `o a m g t p v` in that one order. A word of another token is `None` (a named "can't decode spec" at the
 /// store), never read by the other grammar. Bump it whenever a word changes meaning or position.
 pub const WORDS_TOKEN: &str = "s2";
 
@@ -7677,6 +7727,9 @@ impl Spec {
             vgprs,
             tests_declare,
             pops_interlock,
+            smask_dropped,
+            mrtz_alpha_color0,
+            post_depth_coverage,
             ps_words,
             vs_out,
         } = self;
@@ -7720,6 +7773,9 @@ impl Spec {
             *stencil_dropped,
             *lane_pad,
             *pops_interlock,
+            *smask_dropped,
+            *mrtz_alpha_color0,
+            *post_depth_coverage,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -8099,6 +8155,9 @@ impl Spec {
             vgprs,
             tests_declare,
             pops_interlock: f(38),
+            smask_dropped: f(39),
+            mrtz_alpha_color0: f(40),
+            post_depth_coverage: f(41),
             ps_words,
             vs_out,
         })
@@ -8749,6 +8808,9 @@ mod tests {
             vgprs: None,
             tests_declare: TestsDeclare::Nothing,
             pops_interlock: false,
+            smask_dropped: false,
+            mrtz_alpha_color0: false,
+            post_depth_coverage: false,
             ps_words: PsWords::default(),
             vs_out: None,
         }
@@ -10919,6 +10981,109 @@ mod tests {
         let dropped = translate(&code, &plan, &spec).unwrap();
         assert_eq!(kept.spirv, dropped.spirv);
         assert!(execution_modes(&dropped.spirv).contains(&EARLY_FRAGMENT_TESTS));
+    }
+
+    /// Module facts of a translation: (builtin decorations of `b`, capability named, extension named, execution modes).
+    fn depth_block_facts(code: &[crate::Inst], spec: &Spec) -> Result<(Vec<u32>, Vec<u32>, Vec<String>, Vec<u32>), String> {
+        let plan = crate::analysis::analyze(code, 2, 0);
+        let out = translate(code, &plan, spec)?;
+        if !out.warnings.is_empty() {
+            return Err(format!("{:?}", out.warnings));
+        }
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let builtins = m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate)
+            .filter_map(|i| i.operands.iter().find_map(|o| if let rspirv::dr::Operand::BuiltIn(b) = o { Some(*b as u32) } else { None })).collect();
+        let caps = m.capabilities.iter().filter_map(|c| if let Some(rspirv::dr::Operand::Capability(c)) = c.operands.first() { Some(*c as u32) } else { None }).collect();
+        let exts = m.extensions.iter().filter_map(|i| if let Some(rspirv::dr::Operand::LiteralString(n)) = i.operands.first() { Some(n.clone()) } else { None }).collect();
+        Ok((builtins, caps, exts, execution_modes(&out.spirv)))
+    }
+
+    /// `Spec::smask_dropped` (covdbs2 row 74): the Z export's mask channel leaves no `SampleMask` output, for the plain (EN bit 2) and the compressed (EN 0xC)
+    /// export, with the depth kept; a program with no mask channel is the same module either way.
+    #[test]
+    fn a_dropped_mask_export_leaves_no_sample_mask_output() {
+        const SAMPLE_MASK: u32 = 20;
+        const FRAG_DEPTH: u32 = 22;
+        let facts = |en: u32, compr: bool, drop: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let mut spec = ps_spec(&[]);
+            spec.smask_dropped = drop;
+            depth_block_facts(&code, &spec).unwrap()
+        };
+        let count = |f: &(Vec<u32>, Vec<u32>, Vec<String>, Vec<u32>), b: u32| f.0.iter().filter(|&&x| x == b).count();
+        for (en, compr, depth) in [(0x4, false, 0), (0x5, false, 1), (0xC, true, 0), (0xF, true, 0)] {
+            let (kept, dropped) = (facts(en, compr, false), facts(en, compr, true));
+            assert_eq!((count(&kept, SAMPLE_MASK), count(&kept, FRAG_DEPTH)), (1, depth), "kept EN {en:#x} compr {compr}");
+            assert_eq!((count(&dropped, SAMPLE_MASK), count(&dropped, FRAG_DEPTH)), (0, depth), "dropped EN {en:#x} compr {compr}");
+        }
+        for (en, compr) in [(0x1, false), (0x3, true)] {
+            assert_eq!(facts(en, compr, false), facts(en, compr, true), "no mask channel: EN {en:#x} compr {compr}");
+        }
+    }
+
+    /// `Spec::post_depth_coverage` (covdbs2 row 83): the module declares the capability, the extension and the `PostDepthCoverage` mode, with the early tests
+    /// it needs; without the early tests the translation is the named refusal; off, nothing of it is declared.
+    #[test]
+    fn post_depth_coverage_declares_the_mode_beside_the_early_tests() {
+        const POST_DEPTH_COVERAGE_MODE: u32 = 4446;
+        const EARLY_FRAGMENT_TESTS: u32 = 9;
+        const POST_DEPTH_COVERAGE_CAP: u32 = 4447;
+        let words = [0xF800_0000 | 0x0F | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let mut spec = ps_spec(&[]);
+        spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+        spec.early_tests = true;
+        let off = depth_block_facts(&code, &spec).unwrap();
+        assert!(!off.3.contains(&POST_DEPTH_COVERAGE_MODE) && !off.1.contains(&POST_DEPTH_COVERAGE_CAP) && !off.2.iter().any(|e| e == "SPV_KHR_post_depth_coverage"));
+        spec.post_depth_coverage = true;
+        let on = depth_block_facts(&code, &spec).unwrap();
+        assert!(on.3.contains(&POST_DEPTH_COVERAGE_MODE) && on.3.contains(&EARLY_FRAGMENT_TESTS), "{:?}", on.3);
+        assert!(on.1.contains(&POST_DEPTH_COVERAGE_CAP), "{:?}", on.1);
+        assert!(on.2.iter().any(|e| e == "SPV_KHR_post_depth_coverage"), "{:?}", on.2);
+        spec.early_tests = false;
+        assert!(depth_block_facts(&code, &spec).unwrap_err().contains("post_depth_coverage_needs_early_tests"));
+    }
+
+    /// `Spec::mrtz_alpha_color0` (covdbs2 row 73): the Z export's alpha is stored to the alpha of the Location 0 output, whichever export comes first; the
+    /// module has one output at Location 0; off, the alpha is not stored (the stored form).
+    #[test]
+    fn the_mrtz_alpha_goes_to_the_location_zero_alpha() {
+        let colour = [0xF800_0000 | 0x0F | (1 << 11), 0x0302_0100];
+        let z = [0xF800_0000 | (8 << 4) | 0x0F | (1 << 11), 0x0302_0100];
+        for z_first in [false, true] {
+            let words: Vec<u32> = if z_first { [&z[..], &colour[..], &[0xBF81_0000]].concat() } else { [&colour[..], &z[..], &[0xBF81_0000]].concat() };
+            let code = crate::decode_program(&words).unwrap();
+            let mut spec = ps_spec(&[]);
+            spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+            spec.mrtz_alpha_color0 = true;
+            let (a, b) = (translate(&code, &crate::analysis::analyze(&code, 2, 0), &{ let mut s = spec.clone(); s.mrtz_alpha_color0 = false; s }).unwrap(), translate(&code, &crate::analysis::analyze(&code, 2, 0), &spec).unwrap());
+            assert_eq!(a.mrt_mask, b.mrt_mask, "the colour outputs are the stored form's");
+            assert_ne!(a.spirv, b.spirv, "z first {z_first}: the alpha store changes the module");
+        }
+    }
+
+    /// The three depth-block flags (bits 39 to 41) are part of the words and of the hash only when set: a spec with them clear has the words and the hash it
+    /// always had.
+    #[test]
+    fn the_depth_block_bits_are_part_of_the_key_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let off = ps_spec(&[(0, false)]);
+        for (n, set) in [(39u32, (|s: &mut Spec| s.smask_dropped = true) as fn(&mut Spec)), (40, |s| s.mrtz_alpha_color0 = true), (41, |s| s.post_depth_coverage = true)] {
+            let mut on = off.clone();
+            set(&mut on);
+            assert_ne!(hash(&off), hash(&on), "bit {n}");
+            assert_eq!(Spec::from_words(&on.to_words()).as_ref(), Some(&on), "bit {n}");
+            let mask = |s: &Spec| u64::from_str_radix(s.to_words().split(' ').nth(6).unwrap(), 16).unwrap();
+            assert_eq!(mask(&off) ^ mask(&on), 1 << n, "bit {n}");
+        }
     }
 
     /// `Spec::stencil_dropped` is part of the words and of the hash only when set: a spec with it clear has the words and the hash it

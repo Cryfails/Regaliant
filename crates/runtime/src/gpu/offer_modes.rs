@@ -98,6 +98,11 @@ pub struct Modes {
     /// (`native_frame::setpool::push_offered`). Where it does not, every program takes an ordinary set layout
     /// (`native_frame::setpool::push_switch`).
     pub push_descriptors: bool,
+    /// The device offers VK_EXT_post_depth_coverage (the extension; no feature structure, `offer.rs` `SampleMaskPostDepthCoverage`): a pixel
+    /// program whose draw asks for the coverage after the depth and stencil tests (DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE) gets the
+    /// second form that declares `PostDepthCoverage` (`rdna::translate::Spec::post_depth_coverage`); where it is not offered the draw is the named
+    /// stop `post_depth_coverage_unoffered`. Not part of the digest (no stored module depends on it: the form is session-only, `forms`).
+    pub post_depth_coverage: bool,
 }
 
 /// `DB_SHADER_CONTROL` bits 1 and 2 (`STENCIL_TEST_VAL_EXPORT_ENABLE`, `STENCIL_OP_VAL_EXPORT_ENABLE`; AMD's register description, Mesa
@@ -116,7 +121,7 @@ impl Modes {
 
     /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
     /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false, pixel_interlock: false, pops_memory_model: false, lod: [false; 3] };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false, pixel_interlock: false, pops_memory_model: false, lod: [false; 3], post_depth_coverage: false };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -339,6 +344,7 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     };
     // VK_EXT_shader_stencil_export has no feature structure: the extension listed is the offer (`offer.rs`, `StencilExportEXT`).
     let stencil_export = r.extensions.contains("VK_EXT_shader_stencil_export");
+    let post_depth_coverage = r.extensions.contains("VK_EXT_post_depth_coverage");
     let push_descriptors = crate::gpu::native_frame::setpool::push_offered(r);
     // VK_AMD_shader_early_and_late_fragment_tests: the extension and its feature (a feature of an extension the device does not offer
     // reads false in the report, so the extension is named here as well, as for reconvergence).
@@ -346,7 +352,7 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     // VK_EXT_fragment_shader_interlock: the extension and its feature `fragmentShaderPixelInterlock` (named in both places, as above).
     let pixel_interlock = f.fragment_shader_pixel_interlock && r.extensions.contains("VK_EXT_fragment_shader_interlock");
     let pops_memory_model = pixel_interlock && f.vulkan_memory_model && f.vulkan_memory_model_device_scope;
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late, pixel_interlock, pops_memory_model, lod: lod_stages(r) }
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late, pixel_interlock, pops_memory_model, lod: lod_stages(r), post_depth_coverage }
 }
 
 /// What the report offers the LOD feedback of the fixed layout, per stage kind (`native_frame::lodfeed::offer` of the report's facts):

@@ -79,6 +79,30 @@ pub struct FormKey {
     pub rt: Option<u64>,
     pub classes: u16,
     pub dual: bool,
+    /// The depth-block kinds (`kind::*`, bits): what else the draw needs of the program's form beside the colour outputs (covdbs2).
+    pub kinds: u8,
+}
+
+/// The depth-block kinds a second form can have (`FormKey::kinds`); each changes only the Z export or the coverage of the stored program.
+pub mod kind {
+    /// The Z export's mask channel is left out (`Spec::smask_dropped`): the draw's DB_SHADER_CONTROL.MASK_EXPORT_ENABLE is clear.
+    pub const MASK_DROP: u8 = 1;
+    /// The Z export's alpha is the Location 0 alpha (`Spec::mrtz_alpha_color0`): COVERAGE_TO_MASK_ENABLE.
+    pub const MRTZ_ALPHA_L0: u8 = 2;
+    /// The coverage input is the post-depth coverage (`Spec::post_depth_coverage`): PRE_SHADER_DEPTH_COVERAGE_ENABLE.
+    pub const POST_DEPTH_COV: u8 = 4;
+    /// The Z export's stencil channel is left out (`Spec::stencil_dropped`): no reachable consumer reads the exported reference.
+    pub const STENCIL_DROP: u8 = 8;
+}
+
+/// Sets the `Spec` fields of the depth-block kinds of `key` on a form's spec (the one line `stagedecode::second_form_spec` adds).
+pub fn db_kinds(spec: &mut translate::Spec, key: &FormKey) {
+    spec.smask_dropped = key.kinds & kind::MASK_DROP != 0;
+    spec.mrtz_alpha_color0 = key.kinds & kind::MRTZ_ALPHA_L0 != 0;
+    spec.post_depth_coverage = key.kinds & kind::POST_DEPTH_COV != 0;
+    if key.kinds & kind::STENCIL_DROP != 0 {
+        spec.stencil_dropped = true;
+    }
 }
 
 impl FormKey {
@@ -439,7 +463,7 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, kinds: 0 };
                 match store.second_form(&FormRequest { key: fk, src, base }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
@@ -481,7 +505,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, kinds: 0 }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {

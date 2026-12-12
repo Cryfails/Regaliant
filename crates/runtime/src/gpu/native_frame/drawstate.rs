@@ -1433,11 +1433,13 @@ fn shader_control_predicate<P: rdna::seal::EvaluationPolicy>(
 /// (`S_02880C_MASK_EXPORT_ENABLE(ps->info.ps.writes_sample_mask)`, radv_pipeline_graphics), and the pixel program exports the mask in its Z export
 /// (`rdna::translate::exports_sample_mask`: EN bit 2, or the Y half of a compressed export), which the translation gives the stage as the SPIR-V
 /// `SampleMask` output, "where each bit represents coverage as computed by the shader" (Vulkan, interfaces, SampleMask). So the bit and the export
-/// agree (an export under a clear bit or a set bit with no export is `ps_sample_mask_export`), and the mask reaches the draw by the translation alone: the
-/// rasterization sample count, DB_EQAA.MASK_EXPORT_NUM_SAMPLES (`msaa::eqaa_multi`) and the sample mask state of the draw are the draw's own.
+/// agree, and the mask reaches the draw by the translation alone: the rasterization sample count, DB_EQAA.MASK_EXPORT_NUM_SAMPLES (`msaa::eqaa_multi`)
+/// and the sample mask state of the draw are the draw's own. A set bit with no export is `ps_sample_mask_export` (nothing writes the channel the depth block
+/// reads). Second pass (covdbs2, row 74): a clear bit with an export is the draw whose depth block reads no mask channel, so the program's export changes no
+/// coverage: the second form without the `SampleMask` output (`forms::kind::MASK_DROP`, `draw/dbforms.rs`), no refusal here.
 /// Cost: one bit test a draw.
 pub fn mask_export(word: u32, program_exports_mask: bool) -> Result<(), &'static str> {
-    if (word & 0x100 != 0) != program_exports_mask {
+    if word & 0x100 != 0 && !program_exports_mask {
         Err(refusal::PS_MASK_EXPORT)
     } else {
         Ok(())
@@ -2625,7 +2627,8 @@ mod tests {
         assert_eq!(shader_control(0x100, 1), Ok(()));
         for word in [0u32, 0x1410, 0x100, 0x1510, 0xFFFF_FE7F] {
             assert_eq!(mask_export(word, word & 0x100 != 0), Ok(()), "{word:#x}");
-            assert_eq!(mask_export(word, word & 0x100 == 0), Err(refusal::PS_MASK_EXPORT), "{word:#x}");
+            // A clear bit with an export is the mask-dropped form (`forms::kind::MASK_DROP`), not a refusal; a set bit with no export is.
+            assert_eq!(mask_export(word, word & 0x100 == 0), if word & 0x100 != 0 { Err(refusal::PS_MASK_EXPORT) } else { Ok(()) }, "{word:#x}");
         }
     }
 

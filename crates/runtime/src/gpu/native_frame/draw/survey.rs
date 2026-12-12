@@ -2655,7 +2655,7 @@ pub(super) fn observe_draw_state(
             let base_range = ds::clamp_range(clip, low, high, depth);
             let clamp = match ds::clip_volume(clip, ctx(regs, 0x2800c), low, high, depth) {
                 Ok(base) => match super::super::viewport_clamp::decide(clip, ctx(regs, 0x2800c), ctx(regs, 0x2880c),
-                    (base.0, base.1), base_range, facts.z_test, range_free)
+                    (base.0, base.1), base_range, facts.z_test, range_free, super::super::viewport_clamp::zmin_zmax(regs, depth), depth)
                 {
                     Ok(form) => form.range,
                     Err(name) => {

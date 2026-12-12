@@ -214,6 +214,8 @@ pub(in crate::gpu) struct Enable {
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
     stencil_export: bool,
+    /// VK_EXT_post_depth_coverage (no feature structure): the `PostDepthCoverage` execution mode of a pixel stage's second form.
+    post_depth_coverage: bool,
     capabilities: Capabilities,
 }
 
@@ -408,6 +410,7 @@ impl Enable {
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
+            post_depth_coverage: has(c"VK_EXT_post_depth_coverage"),
         })
     }
 
@@ -421,6 +424,7 @@ impl Enable {
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
             (self.capabilities.legacy_vertex_attributes, LEGACY_VERTEX_ATTRIBUTES),
             (self.stencil_export, c"VK_EXT_shader_stencil_export"),
+            (self.post_depth_coverage, c"VK_EXT_post_depth_coverage"),
             (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
             (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
             (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),

@@ -24,8 +24,8 @@ mod reserved_bits;
 pub(in crate::gpu::native_frame) fn seal_reserved_bit_fixtures() -> rdna::seal::WitnessBatch {
     reserved_bits::seal_fixtures()
 }
-mod stencil_export;
-mod depth_block;
+pub(in crate::gpu) mod stencil_export;
+pub(in crate::gpu::native_frame) mod depth_block;
 
 pub const MAX_COLOR: usize = 8;
 
@@ -101,6 +101,8 @@ pub mod refusal {
     pub const POPS_OVERLAP_SAMPLES_RESERVED: &str = "pops_overlap_samples_reserved";
     /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23) with a pixel program that receives the coverage input (SAMPLE_COVERAGE, bit 14 of SPI_PS_INPUT_ENA or ADDR).
     pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
+    /// The draw asks for the coverage after the depth and stencil tests (bit 23, early tests, multisampled) and the device does not offer VK_EXT_post_depth_coverage.
+    pub const POST_DEPTH_COVERAGE_UNOFFERED: &str = "post_depth_coverage_unoffered";
     /// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (22:20) or BLEND_OPT_DISCARD_PIXEL (25:23) with a value of 2 to 7 on a written slot: the
     /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
     /// (AUTO) and 1 (FORCE_OPT_DISABLE, the plain path) are the admitted values.
@@ -528,10 +530,14 @@ pub(in crate::gpu) enum PopsForm {
 }
 
 /// AMD's gc_10_3_0_sh_mask.h gives bits 16, 17 and 22:20. RDNA 2 ISA §3.12.2 describes the collision
-/// inputs and S_ENDPGM_ORDERED_PS_DONE signals completion of the critical section. Neither that guide nor
-/// the RDNA 1 ISA gives EXEC_IF_OVERLAPPED a defined execution rule, so a set bit is a named refusal.
-/// Mesa RADV sets PRIMITIVE_ORDERED_PIXEL_SHADER from the shader's POPS use and programs the sample
-/// field as 0 for PixelInterlock or log2(samples) for SampleInterlock. The active encodings 5–7 are refused.
+/// inputs (the collision VGPR's DidOverlap bit) and S_ENDPGM_ORDERED_PS_DONE signals completion of the critical section.
+/// Second pass (covdbs2, rows 81 and 82). EXEC_IF_OVERLAPPED picks when an overlapped wave launches; the ordered
+/// sections stay in primitive order either way, which Vulkan's PixelInterlockOrderedEXT gives for every overlap of the pixel
+/// (best evidence, named `exec_if_overlapped_is_launch_timing`: the RDNA2 ISA collision text; no source gives it another result), so the bit beside the
+/// ordered shader is the same ordered form. Mesa RADV sets PRIMITIVE_ORDERED_PIXEL_SHADER from the shader's POPS use and programs the sample
+/// field as 0 for PixelInterlock or log2(samples) for SampleInterlock; the pixel interlock orders every overlap any sample granularity orders
+/// (Vulkan, Fragment Operations, Interlocked Operations: "cover at least one sample in the same pixel"), so the encodings 5 to 7 are the same form
+/// (best evidence, named `overlap_samples_are_granularity`). The device offer is the remaining stop (`ps_overlap_order_unoffered`).
 pub(super) fn pops_request(shader: u32) -> Result<PopsRequest, &'static str> {
     pops_checks(shader, Err)
 }
@@ -547,13 +553,21 @@ fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &
     Ok(if ordered { PopsRequest::Required } else { PopsRequest::Off })
 }
 
+/// POPS_OVERLAP_NUM_SAMPLES (22:20) is a three-bit field and every one of its eight encodings is the one ordered form (covdbs2 row 82).
+#[inline]
+const fn pops_samples_encoded(log2: u32) -> bool {
+    log2 <= 7
+}
+
+/// EXEC_IF_OVERLAPPED (bit 17) and PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16): every one of the four encodings of the pair is a form (covdbs2 row 81).
+#[inline]
+const fn pops_exec_encoded(shader: u32) -> bool {
+    (shader >> 16) & 3 <= 3
+}
+
 #[inline]
 fn pops_samples_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, log2: u32) -> bool {
-    if log2 <= 4 {
-        rdna::decide!(P, evaluation, "draw.pops.samples.accept", true)
-    } else {
-        rdna::decide!(P, evaluation, "draw.pops.samples.refuse", false)
-    }
+    rdna::decide!(P, evaluation, "draw.pops.samples.accept", pops_samples_encoded(log2))
 }
 
 #[inline]
@@ -565,12 +579,9 @@ fn admit_pops_samples<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::se
 #[inline]
 fn pops_exec_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32) -> bool {
     // EXEC_IF_OVERLAPPED (bit 17) is a field of the ordered pixel shader (bit 16): AMD's term for the overlap is the ordered shader's (RDNA 2 ISA 3.12.2), so
-    // with bit 16 clear no ordering acts and the program runs for every fragment that passes the tests, as Vulkan runs it. Both set: no source for the ordered form.
-    if shader & (3 << 16) != 3 << 16 {
-        rdna::decide!(P, evaluation, "draw.pops.execution.accept", true)
-    } else {
-        rdna::decide!(P, evaluation, "draw.pops.execution.refuse", false)
-    }
+    // with bit 16 clear no ordering acts and the program runs for every fragment that passes the tests, as Vulkan runs it. Both set: the ordered form
+    // (`pops_form` interlock, covdbs2 row 81): the bit picks when an overlapped wave launches, not the order of the ordered sections.
+    rdna::decide!(P, evaluation, "draw.pops.execution.accept", pops_exec_encoded(shader))
 }
 
 #[inline]
@@ -816,20 +827,11 @@ pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
 /// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
 /// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
 #[inline]
-fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32, kill_removed: bool) -> Result<(), &'static str> {
-    draw_fields_into(regs, colors, facts, Some(log2), kill_removed, Err)
+fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32) -> Result<(), &'static str> {
+    draw_fields_into(regs, colors, facts, Some(log2), Err)
 }
 
-/// Whether a killed colour (`depth_block::color_killed`) removed a slot the draw's registers and program would have written: the kill is in force and the
-/// unkilled select (CB_TARGET_MASK and CB_SHADER_MASK, SPI_SHADER_COL_FORMAT, the program's exports) picks a slot. Only the draws with a kill pay for it.
-fn kill_removed_slot(regs: &Regs, sel: ColorSelect, facts: &DsFacts) -> bool {
-    depth_block::color_killed(ctx(regs, 0x28800), ctx(regs, 0x2800C), || facts.z_test || facts.s_test) && {
-        let unkilled = ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), ..sel };
-        (0..MAX_COLOR).any(|i| unkilled.mask(i) != 0)
-    }
-}
-
-fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, kill_removed: bool, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let any_color = colors.iter().any(Option::is_some);
     if any_color {
         if ctx(regs, 0x28808) & (1 << 3) != 0 {
@@ -848,8 +850,10 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) turning a passed fragment's colour write off. Field names and bits: Mesa
         // `gfx103.json` type DB_DEPTH_CONTROL.
         // Bit 31 alone (no colour on a pass, none on a fail) is a killed colour (`ColorSelect::of`), so no slot is written here; bit 30 is the refusal.
-        if depth_block::color_on_fail(ctx(regs, 0x28800), facts.z_test || facts.s_test) {
-            refuse(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED)?;
+        // Second pass (covdbs2 rows 68 and 69): `depth_block::depth_result_form` is the draw state that gives the colour of a failing fragment; a draw it has
+        // no form for is the named refusal. (The split of a program that writes memory is refused with the draw's stages, `draw::decode_draw_faces`.)
+        if let Err(name) = depth_block::depth_result_form(ctx(regs, 0x28800), facts.z_test, facts.z_write, facts.s_test, facts.has_z) {
+            refuse(name)?;
         }
     }
     let shader = ctx(regs, 0x2880C);
@@ -859,7 +863,9 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     // SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR, the delivery the translation reads). RADV writes it from the SPIR-V PostDepthCoverage mode (`radv_shader_graphics.c`),
     // the input's coverage taken after the early depth test. A program that does not receive the coverage has nothing the bit changes: handled for both values;
     // one that does needs PostDepthCoverage (VK_EXT_post_depth_coverage) in a translated form this draw state does not give: refused.
-    if shader & (1 << 23) != 0 && (ctx(regs, 0x286CC) | ctx(regs, 0x286D0)) & (1 << 14) != 0 {
+    // Second pass (covdbs2, row 83): with the tests early (DEPTH_BEFORE_SHADER, bit 12) a multisampled draw is the second form that declares
+    // `PostDepthCoverage` (`draw/dbforms.rs`) and a one-sample draw is the same draw with the bit either way; late tests stay refused.
+    if shader & (1 << 23) != 0 && shader & (1 << 12) == 0 && (ctx(regs, 0x286CC) | ctx(regs, 0x286D0)) & (1 << 14) != 0 {
         refuse(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED)?;
     }
     // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`):
@@ -871,24 +877,25 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     // Fragment Operations: with those modes "the implementation may perform depth bounds test before fragment shading and perform an
     // additional depth test immediately after that using the interpolated depth value", an extra test that leaves the result alone.
     let (over, over2) = (ctx(regs, 0x2800C), ctx(regs, 0x28010));
-    if (shader >> 13) & 3 == 3 {
+    // Second pass (covdbs2, row 78): the enum qualifies the depth the program exports (DB_SHADER_CONTROL.Z_EXPORT_ENABLE, bit 0) for the depth test
+    // that compares it: with no export, or no depth test to compare it in, every value names nothing (best evidence, named `conservative_z_qualifies_export`).
+    if (shader >> 13) & 3 == 3 && shader & 1 != 0 && facts.z_test {
         refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?;
     }
     // ALPHA_TO_MASK_DISABLE (bit 11) is no refusal: with or without the enable it is "no alpha to mask", `drawstate::alpha_to_mask_on`.
-    // A killed colour (FORCE_COLOR_KILL, DB_DEPTH_CONTROL bit 31 alone) writes no slot (`ColorSelect::of`). It is exact unless the kill removed the only consumer of
-    // the pixel program (the registers could select a slot, no other consumer is left): whether the depth block then turns the pixel stage off has no source.
+    // A killed colour (FORCE_COLOR_KILL, DB_DEPTH_CONTROL bit 31 alone, rows 27 and 69) writes no slot (`ColorSelect::of`): every write mask is 0, the path a zero
+    // CB_TARGET_MASK nibble takes. Second pass (covdbs2): the pixel stage then runs exactly when EXEC_ON_NOOP says it does (RADV `radv_shader_graphics.c` sets
+    // EXEC_ON_NOOP from `writes_memory`, so a program with another consumer keeps its stage and a program with none is exact either way: best evidence, named
+    // `kill_is_noop`), which `invoked` already decides for a draw with no colour slot. No refusal.
     let dctl = ctx(regs, 0x28800);
     let killed = depth_block::color_killed(dctl, over, || facts.z_test || facts.s_test);
     let alpha_to_mask = ctx(regs, 0x28B70);
     let invoked = |color: bool| admit_pixel_invocation(&mut rdna::seal::Evaluation::off(), shader, alpha_to_mask, facts, color);
-    if kill_removed && !any_color && !invoked(false) && invoked(true) {
-        refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
-    }
     if any_color && over2 & (1 << 7) != 0 {
         refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
     }
     // DB_DFSM_CONTROL.PUNCHOUT_MODE FORCE_ON and RESERVED on a pixel stage that runs.
-    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038)) && invoked(any_color || killed) {
+    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038), ctx(regs, 0x28C44)) && invoked(any_color || killed) {
         refuse(refusal::DFSM_PUNCHOUT_FORCED)?;
     }
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
@@ -910,7 +917,7 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
             refuse(refusal::TARGET_PARTIALLY_RESIDENT)?;
         }
-        if let Some(name) = depth_block::hier_refusal(over, over2, shader, dctl, facts.z_test, facts.s_test) {
+        if let Some(name) = depth_block::hier_refusal(over, over2, shader, dctl, zinfo, sinfo, facts.z_test, facts.s_test) {
             refuse(name)?;
         }
         if ctx(regs, 0x28ABC) & (3 << 19) != 0 {
@@ -1209,6 +1216,21 @@ pub(super) fn admit_depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation
     rdna::consume_decision!(P, evaluation, "draw.depth.form.admission", attachment)
 }
 
+/// The module form a draw needs of a pixel program that exports a stencil value (`stencil_export::decide`): `Keep` for every draw the export
+/// does not reach (the stored form serves it), else the verdict of the registers. Gates: the stencil test runs, a program bit of DB_SHADER_CONTROL
+/// (bit 1 or 2) says the program exports, and the stencil state reads the reference (`stencil_consumed`). A few ANDs per draw decode.
+pub(in crate::gpu) fn stencil_export_form(regs: &Regs, modes: &Modes, facts: &DsFacts, has_depth: bool, stencil: bool) -> Result<stencil_export::Form, &'static str> {
+    let shader_control = ctx(regs, 0x2880C);
+    if !(facts.s_test && shader_control & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs))) {
+        return Ok(stencil_export::Form::Keep);
+    }
+    let dctl = ctx(regs, 0x28800);
+    // The draw's own words for `drawstate::stencil` (`draw::record`): the bounds bit from the planes bound.
+    let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(tests_can_reject_of(dctl, has_depth, stencil).bounds) << 3);
+    let words = stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test };
+    stencil_export::decide(&words, modes.stencil_export)
+}
+
 fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
     regs: &Regs, modes: &Modes,
 ) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
@@ -1224,30 +1246,27 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     };
     let has_depth = zfmt != 0;
     let facts = ds_regs(regs, has_depth, stencil).facts();
-    if facts.clear_z || facts.clear_s {
-        return rdna::decide!(P, evaluation, "draw.depth.form.legacy_clear", Err(refusal::DEPTH_CLEAR_UNSUPPORTED));
+    // The DB_RENDER_CONTROL clears (covdbs2 rows 1 and 2): the draw state of `depth_block::apply_clear` inside the domain of
+    // `depth_block::clear_refusal`, the named refusal outside it.
+    let clearing = facts.clear_z || facts.clear_s;
+    if clearing && let Some(why) = depth_block::clear_refusal(
+        facts.clear_z, facts.clear_s, ctx(regs, 0x28800), ctx(regs, 0x2880C), ctx(regs, 0x28814), ctx(regs, 0x28008), facts.refm, facts.refm_bf,
+        ctx(regs, depth_block::DB_DEPTH_CLEAR), facts.s_test,
+    ) {
+        return rdna::decide!(P, evaluation, "draw.depth.form.legacy_clear", Err(why));
     }
     // A plane the draw only bounds-tests is still bound: the depth bounds test reads the stored depth (Vulkan, Fragment Operations: it
     // is skipped only with no depth attachment), and DEPTH_BOUNDS_ENABLE is independent of Z_ENABLE (PAL `SetupDbDepthControl`).
-    if !uses_depth_attachment::<false>(regs, has_depth, &facts, None) {
+    if !clearing && !uses_depth_attachment::<false>(regs, has_depth, &facts, None) {
         return Ok((None, facts));
     }
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
-    // Otherwise the form is the device's (`Modes::stencil_export`: the export kept where VK_EXT_shader_stencil_export is offered, dropped
-    // for every program where it is not: `Spec::stencil_dropped`, one module per program on a device, never decided by this draw's state)
-    // and `stencil_export::decide` runs the draw or refuses it by name: the test value export alone is `FragStencilRefEXT` and exact when no
-    // operation that can run stores the reference; the op value export, a device without the extension and a REPLACE are named refusals.
-    let shader_control = ctx(regs, 0x2880C);
-    if facts.s_test && shader_control & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
-        let dctl = ctx(regs, 0x28800);
-        // The draw's own words for `drawstate::stencil` (`draw::record`): the bounds bit from the planes bound.
-        let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(tests_can_reject_of(dctl, has_depth, stencil).bounds) << 3);
-        let words = stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test };
-        if let Err(why) = stencil_export::decide(&words, modes.stencil_export) {
-            return rdna::decide!(P, evaluation, "draw.depth.form.stencil_export_unavailable", Err(why));
-        }
+    // Otherwise `stencil_export_form` says which module the draw needs (`stencil_export::decide`: the one that keeps the export, or the one
+    // that drops it, a second form of the program, `forms::kind::STENCIL_DROP`) or refuses it by name.
+    if let Err(why) = stencil_export_form(regs, modes, &facts, has_depth, stencil) {
+        return rdna::decide!(P, evaluation, "draw.depth.form.stencil_export_unavailable", Err(why));
     }
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
@@ -1430,7 +1449,7 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
     let log2 = super::msaa::log2_samples(regs)?;
     let colors = colors_of(regs, sel, log2)?;
     let (depth, facts) = depth_of(regs, modes)?;
-    draw_fields(regs, &colors, &facts, log2, kill_removed_slot(regs, sel, &facts))?;
+    draw_fields(regs, &colors, &facts, log2)?;
     reserved_bits::check(regs, &colors, depth.as_ref())?;
     let zinfo = ctx(regs, 0x28040);
     let raster = super::msaa::decide(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 })?;
@@ -1455,7 +1474,7 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
             // have no such source and refuse. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a
             // rasterizer discard (`targetstate`); a bit above 13 has no field and refuses.
             let db = ctx(regs, 0x28000);
-            db_control(db, super::targetstate::plane_bound(regs), depth_block::render_control_allowed(db, 0x1070 | super::targetstate::PS_INVOKE_DISABLE), refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
+            db_control(db, super::targetstate::plane_bound(regs), depth_block::render_control_allowed(db, 0x1073 | super::targetstate::PS_INVOKE_DISABLE), refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
         }
         // (An instance with no attachment has the rasterizer's sample count: `raster.samples`.)
         None => {
@@ -1548,6 +1567,19 @@ pub(in crate::gpu::native_frame) fn seal_pops_fixtures() -> rdna::seal::WitnessB
     let batch = scope.take_sealed();
     assert_eq!(batch.events().count(), 14);
     batch
+}
+
+/// Whether every encoding of POPS_OVERLAP_NUM_SAMPLES (22:20) is admitted (covdbs2 row 82): the walk of the domain proof of `draw.pops.overlap_samples`.
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn every_overlap_sample_encoding_is_admitted() -> bool {
+    (0..8).all(|log2| admit_pops_samples(&mut rdna::seal::Evaluation::off(), log2))
+}
+
+/// Whether every encoding of the pair (EXEC_IF_OVERLAPPED, PRIMITIVE_ORDERED_PIXEL_SHADER) is admitted, with every other bit of the word clear and set
+/// (covdbs2 row 81): the walk of the domain proof of `draw.pops.exec_if_overlapped`.
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn every_overlap_execution_encoding_is_admitted() -> bool {
+    (0..4u32).all(|pair| [0u32, !(3 << 16)].into_iter().all(|rest| admit_pops_execution(&mut rdna::seal::Evaluation::off(), (rest & !(3 << 16)) | (pair << 16))))
 }
 
 const COLOR_SLOT: DrawRule = DrawRule::new("draw.color.slot_selected", "-", REGISTERS);
@@ -1922,8 +1954,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
             None
         }
     };
-    let kill_removed = select.is_some_and(|sel| kill_removed_slot(regs, sel, &facts));
-    let _ = draw_fields_into(regs, &colors, &facts, log2, kill_removed, |name| {
+    let _ = draw_fields_into(regs, &colors, &facts, log2, |name| {
         stop.refuse(evidence, name, None);
         Ok(())
     });
@@ -2257,7 +2288,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0035", reg: "DB_RENDER_OVERRIDE", name: "FAST_Z_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0036", reg: "DB_RENDER_OVERRIDE", name: "FAST_STENCIL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0037", reg: "DB_RENDER_OVERRIDE", name: "NOOP_CULL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", name: "FORCE_COLOR_KILL", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ColorSelect::of with depth_block::color_killed (every slot's write mask 0, the path a zero CB_TARGET_MASK nibble takes); draw_fields_into refuses only a kill that removes the pixel program's only consumer (target_color_kill_unmodeled)") },
+    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", name: "FORCE_COLOR_KILL", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ColorSelect::of with depth_block::color_killed (every slot's write mask 0, the path a zero CB_TARGET_MASK nibble takes); the pixel stage then runs exactly when EXEC_ON_NOOP says it does, `ps_no_consumer`: covdbs2 rows 27 and 69, `kill_is_noop`") },
     Field { id: "ctx-0039", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0040", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0041", reg: "DB_RENDER_OVERRIDE", name: "FORCE_FULL_Z_RANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::DB_HIER_FORCE_UNMODELED) },
@@ -2436,8 +2467,8 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0492", reg: "CB_COLOR_CONTROL", name: "ENABLE_1FRAG_PS_INVOKE", addr: 0x28808, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::MsaaGated) },
     Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::CB_DEGAMMA_UNSUPPORTED) },
     Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
-    Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
-    Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
+    Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Applied("targets/stencil_export.rs decide (the compare and REPLACE_TEST read the exported value with this bit; the stored form keeps the export or the second form drops it, forms::kind::STENCIL_DROP; two references are stencil_export_replace_opval)") },
+    Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Applied("targets/stencil_export.rs decide (REPLACE_OP reads the exported value with this bit, the Z export having one stencil channel; same forms as ctx-0497)") },
     Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Applied("targets.rs ps_order (the program's declaration, or the late order, from Z_ORDER with DEPTH_BEFORE_SHADER and a memory-writing program; cgimgpsorder over round R6c)") },
     Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Applied("targets.rs ps_order (set: the late order for a program that writes memory; cgimgpsorder over round R6c)") },
     Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ps_no_consumer (EXEC_ON_NOOP clear and no consumer of the program: the draw is built with no fragment stage, draw.rs issue; cgimgpsorder over round R6c)") },
@@ -2445,8 +2476,8 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
     Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
     Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Applied("targets.rs pops_form (ordered pixel interlock where offered, ps_overlap_order_unoffered otherwise)") },
-    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
-    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Refused(refusal::POPS_OVERLAP_SAMPLES_RESERVED) },
+    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Applied("targets.rs pops_form: EXEC_IF_OVERLAPPED beside the ordered shader is the ordered pixel interlock form (covdbs2 row 81; the bit picks when an overlapped wave launches, RDNA2 ISA 3.12.2)") },
+    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Applied("targets.rs pops_form: every overlap sample encoding (0 to 7) is the ordered pixel interlock form (covdbs2 row 82; Vulkan PixelInterlockOrderedEXT orders every overlap of a pixel)") },
     Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
     Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0777", reg: "DB_HTILE_SURFACE", name: "FULL_CACHE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::HtileEncoding) },
@@ -2715,9 +2746,17 @@ mod tests {
         set(&mut r, 0x28040, 1);
         for bit in [0x1u32, 0x2, 0x4, 0x8] {
             set(&mut r, 0x28000, 0x10 | bit);
-            // A depth clear of the bound depth plane is named for the plane; the others by the attachless row.
-            let want = if bit == 1 { refusal::DEPTH_CLEAR_UNSUPPORTED } else { refusal::ATTACHLESS_DB_RENDER_CONTROL };
-            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(want), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+            if bit == 1 {
+                // Second pass (covdbs2 row 1): a depth clear of the bound depth plane is the draw state of `depth_block::clear_refusal`'s domain, so the word is
+                // not refused as a DB_RENDER_CONTROL bit; with a depth test that can fail it is named for the plane.
+                assert_ne!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+                set(&mut r, 0x28800, 2 | (1 << 4));
+                assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DEPTH_CLEAR_UNSUPPORTED), "DB_RENDER_CONTROL {:#x}, ZFUNC LESS", 0x10 | bit);
+                set(&mut r, 0x28800, 0);
+                continue;
+            }
+            // The others (the copies, and a stencil clear of a plane with no stencil aspect) by the attachless row.
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
         }
         for word in [0x80u32, 0x100, 0xF00, 0x1000, 0x1F80] {
             set(&mut r, 0x28000, 0x10 | word);
@@ -3006,16 +3045,21 @@ mod tests {
         assert!(decode(&r, sel(&r)).unwrap().0.depth.is_some());
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x28800, 1);
-        // The test value export alone, the stencil test reading it (NEVER on both faces): `FragStencilRefEXT` where the device offers the
-        // extension, refused by name where it does not.
+        // The test value export alone with NEVER on the compare (it reads no reference) and KEEP operations: nothing reads the exported value, so the
+        // draw runs on every device (second pass, row 70).
         set(&mut r, 0x2880C, 2);
+        assert!(decode_with(&r, sel(&r), &modes_offering(false)).is_ok());
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
+        // The test value export with the compare EQUAL (it reads the exported value): `FragStencilRefEXT` where the device offers the extension,
+        // refused by name where it does not (no module has the export there).
+        set(&mut r, 0x28800, 1 | (2 << 8));
         assert_eq!(decode_with(&r, sel(&r), &modes_offering(false)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
-        // Op value export, front face EQUAL: no source for its channel, refused on every device.
+        // Op value export, front face EQUAL: the compare reads the register's test value (bit 1 clear), and no operation reads the op value: the module
+        // without the export (`Form::Drop`), on every device (second pass, row 71).
         set(&mut r, 0x2880C, 4);
-        set(&mut r, 0x28800, 1 | (2 << 8));
         for offered in [true, false] {
-            assert_eq!(decode_with(&r, sel(&r), &modes_offering(offered)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+            assert!(decode_with(&r, sel(&r), &modes_offering(offered)).is_ok());
         }
         // Both faces ALWAYS and every operation KEEP: the exported values are never read, the draw is not refused.
         set(&mut r, 0x2880C, 6);
@@ -3023,20 +3067,28 @@ mod tests {
         for offered in [true, false] {
             assert!(decode_with(&r, sel(&r), &modes_offering(offered)).is_ok());
         }
-        // The same with one operation REPLACE_TEST: read again (both bits: the op value export is refused).
+        // The same with one operation REPLACE_TEST on a clear write mask: it stores no bit, the draw runs.
         set(&mut r, 0x2842C, 3 << 4);
-        assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
-        // The test value alone with the write mask clear: REPLACE writes no bit, the draw runs; with a write mask it is the named refusal.
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
+        // With a write mask the REPLACE_TEST store reads the test value: the exported one with bit 1 (where the extension is offered), the register's without.
+        set(&mut r, 0x28430, 0xFF << 16);
         set(&mut r, 0x2880C, 2);
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
-        set(&mut r, 0x28430, 0xFF << 16);
+        assert_eq!(decode_with(&r, sel(&r), &modes_offering(false)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        set(&mut r, 0x2880C, 4);
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
+        // Both kinds of reader that can run (the compare reads the exported test value, the REPLACE_OP stores the register's op value): two references, named.
+        set(&mut r, 0x2842C, 4 << 4);
+        set(&mut r, 0x28800, 1 | (2 << 8));
+        set(&mut r, 0x2880C, 2);
         assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL));
+        set(&mut r, 0x28800, 1 | (1 << 7) | (7 << 8) | (7 << 20));
         set(&mut r, 0x28430, 0);
         set(&mut r, 0x2880C, 6);
         set(&mut r, 0x2842C, 0);
-        // Back face off: the back face's function field is not the front's, so the proof does not hold.
+        // Back face off with ALWAYS compares and every operation KEEP: no reader of the reference.
         set(&mut r, 0x28800, 1 | (7 << 8) | (7 << 20));
-        assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
         set(&mut r, 0x2880C, 0);
         set(&mut r, 0x28800, 1);
         // A rasterizer of 4 samples over a one-sample slot: Vulkan's rule that every attachment has the rasterization count.
@@ -3081,25 +3133,27 @@ mod tests {
 
     /// The draw that consumes the exported stencil reference, in every state with no operation that stores a reference: every value of the
     /// two export bits (and the bits around them) against every stencil state (no plane, test off, a compare that reads the reference,
-    /// ALWAYS with every operation KEEP, a read-only stencil view, with an operation REPLACE on a clear write mask). The op value export and
-    /// a device without the extension are refused by name (`stencil_export_unsupported`); the test value export alone on a device that
-    /// offers it runs; a draw whose program exports no stencil value is never refused for it, whatever the state and the device.
+    /// ALWAYS with every operation KEEP, a read-only stencil view, with an operation REPLACE on a clear write mask). Second pass: a compare that
+    /// reads the exported test value (bit 1) on a device without the extension is refused by name (`stencil_export_unsupported`); every other
+    /// state runs, the form being the one that keeps the export or the one that drops it; a draw whose program exports no stencil value is never
+    /// refused for it, whatever the state and the device.
     #[test]
     fn a_draw_that_consumes_the_exported_reference_refuses_by_name_or_runs_by_the_device_and_the_bits() {
         const ENABLE: u32 = 1;
         const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
         const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
         const REPLACE_TEST: u32 = 3 << 4;
-        // (DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW, plane, whether the reference is read)
+        // (DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW, plane, whether a compare that can run reads the reference). The write mask is clear in every
+        // state, so no operation stores the reference; the compare NEVER and ALWAYS read none (second pass: `stencil_export::decide`).
         let states = [
             (0, 0, 0, true, false),
             (2 | 4, 0x321, 0, true, false),
-            (ENABLE, 0, 0, true, true),
+            (ENABLE, 0, 0, true, false),
             (EQUAL, 0, 0, true, true),
             (ALWAYS, 0, 0, true, false),
-            (ALWAYS, REPLACE_TEST, 0, true, true),
-            (ALWAYS, REPLACE_TEST << 12, 0, true, true),
-            (ENABLE | 7 << 8 | 7 << 20, 0, 0, true, true),
+            (ALWAYS, REPLACE_TEST, 0, true, false),
+            (ALWAYS, REPLACE_TEST << 12, 0, true, false),
+            (ENABLE | 7 << 8 | 7 << 20, 0, 0, true, false),
             (ALWAYS, REPLACE_TEST, 1 << 25, true, false),
             (EQUAL, REPLACE_TEST, 1 << 25, true, true),
         ];
@@ -3112,15 +3166,16 @@ mod tests {
                 let enabled = dctl & ENABLE != 0;
                 for (name, modes) in [("offered", &offered), ("withheld", &withheld)] {
                     let out = decode_with(&r, sel(&r), modes).map(|_| ());
-                    let refused = exports && enabled && reads && (dsc & 4 != 0 || name == "withheld");
+                    // The compare reads the exported value with bit 1 and the register's without: a device with no export cannot serve the first.
+                    let refused = exports && enabled && reads && dsc & 2 != 0 && name == "withheld";
                     assert_eq!(out, if refused { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) } else { Ok(()) }, "{name} dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} view {view:#x}");
                 }
             }
         }
     }
 
-    /// The test value export alone on a device that offers the extension: the draw runs unless an operation that can run stores the
-    /// reference. Every selector of every operation (the 16 values of the field), in each of the three events, on the front face and on the
+    /// The test value export alone on a device that offers the extension: the draw runs unless a compare that reads the exported value runs beside an
+    /// operation that stores the register's reference (two references, `stencil_export_replace_opval`). Every selector of every operation (the 16 values of the field), in each of the three events, on the front face and on the
     /// back face (own, and the front's copied), under every compare function (which events can run), a depth test that can and cannot
     /// fail, three write masks and three op values: the refusal is exactly a Vulkan REPLACE (by the draw's own stencil decision,
     /// `drawstate::stencil`) that runs under a nonzero write mask; a program that exports nothing runs in every one of them.
@@ -3166,10 +3221,17 @@ mod tests {
                                             let (f, p, zf, _) = face.ops;
                                             face.write_mask != 0 && [f, p, zf].iter().zip(reach).any(|(&o, on)| on && o == vk::StencilOp::REPLACE)
                                         };
+                                        // The readers of the reference that can run (second pass): the compare unless it is NEVER or ALWAYS, and each Vulkan REPLACE
+                                        // under a nonzero write mask (the slot's selector: REPLACE_TEST takes the test value, which bit 1 exports; every other store
+                                        // takes the register's value, bit 2 being clear here).
+                                        let compare_reads = !matches!(func, 0 | 7);
                                         match (&words, consumed) {
                                             (_, false) => assert_eq!(got, Ok(()), "not consumed: sel {sel_v}"),
                                             (Ok(w), true) => {
-                                                let expect = w.iter().any(stores);
+                                                let stored = w.iter().any(stores);
+                                                let takes_export = compare_reads || (stored && sel_v == 3);
+                                                let takes_register = stored && sel_v != 3;
+                                                let expect = takes_export && takes_register;
                                                 assert_eq!(got, if expect { Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL) } else { Ok(()) },
                                                     "sel {sel_v} slot {slot} func {func} z {zmode} back {back_on} write {write:#x} opv {opv:#x} face ops {front_ops:#x}/{back_ops:#x}");
                                                 if expect { refused_count += 1 } else { ran_count += 1 }
@@ -3177,9 +3239,9 @@ mod tests {
                                             // The draw's own stencil decision refuses this state by its name; the export decision may name it first.
                                             (Err(_), true) => {
                                                 assert!(got == Ok(()) || got == Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL), "{got:?}");
-                                                // The selectors that are REPLACE on their own (ONES, REPLACE_TEST, REPLACE_OP) are named whenever they can run.
-                                                let any_replace = [front_ops, if back_on { back_ops >> 12 } else { front_ops }].iter().any(|o| (2..=4).contains(&((o >> (4 * slot)) & 0xF)));
-                                                if any_replace && reach[slot as usize] && write != 0 {
+                                                // ONES and REPLACE_OP stored while the compare reads the exported value are two references: named whenever they can run.
+                                                let any_replace = [front_ops, if back_on { back_ops >> 12 } else { front_ops }].iter().any(|o| matches!((o >> (4 * slot)) & 0xF, 2 | 4));
+                                                if any_replace && reach[slot as usize] && write != 0 && !matches!(func, 0 | 7) {
                                                     assert_eq!(got, Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL), "sel {sel_v}");
                                                 }
                                             }
@@ -3312,7 +3374,7 @@ mod tests {
         // The covdbs rows whose refusal needs more than the field alone (a plane and an exporting program, a pixel stage that runs, the ordered
         // pixel shader bit) are checked by value in `covdbs_depth_block_rows_by_value`.
         let special = ["ctx-0031", "ctx-0032", "ctx-0033", "ctx-0041", "ctx-0062", "ctx-0063", "ctx-0064", "ctx-0065", "ctx-0083", "ctx-0510", "ctx-0511", "ctx-0512",
-            "ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
+            "ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-0507", "ctx-0002", "ctx-0003", "ctx-0477", "ctx-1003", "ctx-1005", "ctx-1006"];
         let mut exercised = 0;
         for f in FIELDS {
             let Disp::Refused(name) = f.disp else { continue };
@@ -3385,12 +3447,11 @@ mod tests {
         for bit in [1u32, 2] {
             let mut r = all_targets();
             set(&mut r, 0x2880C, 1 << bit);
-            // Bit 1 (the test value) alone is `FragStencilRefEXT` where the device offers VK_EXT_shader_stencil_export and no operation that
-            // can run stores the reference (`stencil_export::decide`: here the compare is NEVER, so only the STENCILFAIL operation, KEEP,
-            // runs); refused on a device that does not offer it. Bit 2 (the op value) is refused on every device.
+            // Second pass (rows 70 and 71, `stencil_export::decide`): here the compare is NEVER (it reads no reference) and the operation that can run
+            // is KEEP, so no reader of the reference exists: either bit, on every device, is the same draw.
             for offered in [true, false] {
                 let got = decode_with(&r, all_sel(&r), &modes_offering(offered)).map(|_| ());
-                assert_eq!(got, if bit == 1 && offered { Ok(()) } else { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) }, "bit {bit} offered {offered}");
+                assert_eq!(got, Ok(()), "bit {bit} offered {offered}");
             }
             // Not consumed (both faces ALWAYS, every operation KEEP): admitted.
             set(&mut r, 0x2842C, 0);
@@ -3465,6 +3526,19 @@ mod tests {
             set(&mut r, 0x28038, mode);
             let got = decode(&r, all_sel(&r));
             assert_eq!(got, if mode == 1 || mode == 3 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { Ok(want) }, "mode {mode}");
+            // Second pass (row 61): with the binner disabled (PA_SC_BINNER_CNTL_0.BINNING_MODE 2 or 3) there is no batch to cull in: every mode is the plain launch.
+            for binner in [2u32, 3] {
+                let mut b = all_targets();
+                set(&mut b, 0x28038, mode);
+                set(&mut b, 0x28C44, binner);
+                assert_eq!(decode(&b, all_sel(&b)), Ok(want), "mode {mode} binning mode {binner}");
+            }
+            for binner in [0u32, 1] {
+                let mut b = all_targets();
+                set(&mut b, 0x28038, mode);
+                set(&mut b, 0x28C44, binner);
+                assert_eq!(decode(&b, all_sel(&b)), if mode == 1 || mode == 3 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { Ok(want) }, "mode {mode} binning mode {binner}");
+            }
             // No colour slot, no consumer of the program (EXEC_ON_NOOP clear, nothing that changes a write): no pixel stage runs, so nothing is forced.
             let none = ColorSelect::of(&r, 0);
             assert!(decode(&r, none).is_ok(), "mode {mode} without a pixel stage");
@@ -3492,7 +3566,11 @@ mod tests {
                 let mut r = all_targets();
                 set(&mut r, 0x2800C, v << lo);
                 let got = decode(&r, all_sel(&r));
-                assert_eq!(got, if v == 3 { Err(refusal::DB_HIER_FORCE_UNMODELED) } else { Ok(want) }, "field at {lo} value {v}");
+                // Second pass (rows 20 to 22, 30): the plane of `all_targets` has no tile surface, so no value of a hierarchical field reads anything.
+                assert_eq!(got, Ok(want), "field at {lo} value {v}");
+                // With a tile surface the reserved value is refused (the pure rule, `hier_refusal`).
+                assert_eq!(depth_block::hier_refusal(v << lo, 0, 0, 0, 3 | (1 << 29), 1, true, true), (v == 3).then_some(refusal::DB_HIER_FORCE_UNMODELED), "tiled, field at {lo} value {v}");
+                assert_eq!(depth_block::hier_refusal(v << lo, 0, 0, 0, 3, 1, true, true), None, "untiled, field at {lo} value {v}");
                 // Not a plane bound: the field acts on no surface.
                 let mut r = Regs::new();
                 set(&mut r, 0x28034, (64 << 16) | 64);
@@ -3509,11 +3587,14 @@ mod tests {
             let mut r = all_targets();
             set(&mut r, 0x2880C, exports);
             set(&mut r, 0x2800C, 1 << lo);
-            assert_eq!(decode(&r, all_sel(&r)), if ok { Ok(with_export) } else { Err(refusal::DB_HIER_FORCE_UNMODELED) }, "field at {lo} with a depth export");
+            // No tile surface on the plane of `all_targets`: inert for every field; the pure rule with one: refused for the field the export meets.
+            assert_eq!(decode(&r, all_sel(&r)), Ok(with_export), "field at {lo} with a depth export");
+            assert_eq!(depth_block::hier_refusal(1 << lo, 0, exports, 0, 3 | (1 << 29), 1, true, true).is_none(), ok, "tiled, field at {lo} with a depth export");
         }
         use depth_block::hier_refusal as hr;
         for (lo, shader, refused) in [(0u32, 2u32, false), (0, 4, false), (2, 1, false), (2, 2, true), (2, 4, true), (4, 2, true), (4, 4, true), (4, 1, false), (13, 7, false)] {
-            assert_eq!(hr(1 << lo, 0, shader, 0, true, true).is_some(), refused, "field at {lo} shader {shader:#x}");
+            assert_eq!(hr(1 << lo, 0, shader, 0, 3 | (1 << 29), 1, true, true).is_some(), refused, "field at {lo} shader {shader:#x}");
+            assert!(hr(1 << lo, 0, shader, 0, 3, 1, true, true).is_none(), "no tile surface, field at {lo} shader {shader:#x}");
         }
         // SEPARATE_HIZS_FUNC_ENABLE (bit 11 of DB_RENDER_OVERRIDE2): HIZ_ZFUNC (14:12), HIS_SFUNC_FF (17:15), HIS_SFUNC_BF (20:18) against ZFUNC (6:4),
         // STENCILFUNC (10:8) and STENCILFUNC_BF (22:20). all_targets: ZFUNC LESS (1), both stencil functions NEVER (0), both tests running.
@@ -3521,7 +3602,9 @@ mod tests {
         for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), true), (word(1, 0, 7), true), (word(7, 7, 7), true), (0x1F_F000, false)] {
             let mut r = all_targets();
             set(&mut r, 0x28010, over2);
-            assert_eq!(decode(&r, all_sel(&r)), if refused { Err(refusal::DB_HIER_FUNC_SEPARATE) } else { Ok(want) }, "{over2:#x}");
+            // Second pass (rows 51 to 54): the plane has no tile surface, so no hierarchical test exists to have a function; with one the functions are compared.
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{over2:#x}");
+            assert_eq!(depth_block::hier_refusal(0, over2, 0, ctx(&r, 0x28800), 3 | (1 << 29), 1, true, true), refused.then_some(refusal::DB_HIER_FUNC_SEPARATE), "tiled {over2:#x}");
         }
         // A function of a test that does not run is read by nothing; the enable clear leaves every function alone.
         let mut r = all_targets();
@@ -3541,11 +3624,11 @@ mod tests {
         let base = all_targets();
         let (want, _) = decode(&base, all_sel(&base)).unwrap();
         assert_eq!(want.color_count(), 8);
-        // The kill by the override: no slot is drawn to. The pixel program's only consumer was the colour: the depth block's rule for a killed colour has no source.
+        // The kill by the override: no slot is drawn to (rows 27 and 69, second pass: a kill that leaves the program no consumer is the stage-less draw, `kill_is_noop`).
         let mut r = all_targets();
         set(&mut r, 0x2800C, 1 << 10);
         assert_eq!(ColorSelect::of(&r, 0xFF).write_masks, 0);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_COLOR_KILL_UNMODELED));
+        assert_eq!(decode(&r, all_sel(&r)).unwrap().0.color_count(), 0);
         // A program that is a consumer by another way (EXEC_ON_NOOP, KILL_ENABLE with a depth write): exact, no colour attachment.
         for shader in [1u32 << 10, 1 << 6] {
             let mut r = all_targets();
@@ -3614,16 +3697,16 @@ mod tests {
     #[test]
     fn covdbs_pops_and_post_depth_coverage_rows() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
-        // The four encodings of bits 17 and 16: only both set is refused (the ordered form with an overlap-only execution has no source).
-        for (word, want) in [(0u32, Ok(PopsRequest::Off)), (1 << 16, Ok(PopsRequest::Required)), (1 << 17, Ok(PopsRequest::Off)), (3 << 16, Err(refusal::DB_SHADER_ORDER_UNMODELED))] {
+        // The four encodings of bits 17 and 16: both set is the ordered form (covdbs2 row 81: the bit picks when an overlapped wave launches).
+        for (word, want) in [(0u32, Ok(PopsRequest::Off)), (1 << 16, Ok(PopsRequest::Required)), (1 << 17, Ok(PopsRequest::Off)), (3 << 16, Ok(PopsRequest::Required))] {
             assert_eq!(pops_request(word), want, "{word:#x}");
             // The game's word 0x20600 (EXEC_IF_OVERLAPPED with the ordered shader off, the saves' 1-1): admitted.
         }
         assert_eq!(pops_request(0x20600), Ok(PopsRequest::Off));
-        // The overlap samples: read only with the ordered shader; 0 to 4 are log2 of 1 to 16 samples (RADV), 5 to 7 are refused.
+        // The overlap samples: read only with the ordered shader; 0 to 4 are log2 of 1 to 16 samples (RADV), 5 to 7 the same ordered form (covdbs2 row 82).
         for v in 0..8u32 {
             assert_eq!(pops_request(v << 20), Ok(PopsRequest::Off), "ordered off, samples {v}");
-            assert_eq!(pops_request((1 << 16) | (v << 20)), if v <= 4 { Ok(PopsRequest::Required) } else { Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED) }, "ordered on, samples {v}");
+            assert_eq!(pops_request((1 << 16) | (v << 20)), Ok(PopsRequest::Required), "ordered on, samples {v}");
         }
         // PRE_SHADER_DEPTH_COVERAGE_ENABLE: read only by a program that receives the coverage input (SPI_PS_INPUT_ENA or ADDR bit 14).
         let base = all_targets();
@@ -3642,6 +3725,32 @@ mod tests {
             let mut r = all_targets();
             set(&mut r, 0x2880C, 1 | (v << 13));
             assert_eq!(decode(&r, all_sel(&r)), if v == 3 { Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) } else { Ok(decode(&{ let mut z = all_targets(); set(&mut z, 0x2880C, 1); z }, all_sel(&r)).unwrap()) }, "value {v}");
+        }
+    }
+
+    /// Covdbs2 row 78: CONSERVATIVE_Z_EXPORT 3 qualifies the depth the program exports for the depth test that compares it: with no export, or no depth test, every value
+    /// is read by nothing; with both it stays the named reserved value. Must change nothing: the values 0 to 2 with the export.
+    #[test]
+    fn covdbs2_conservative_z_export_three_needs_an_export_and_a_depth_test() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let tested = all_targets();
+        let mut untested = all_targets();
+        set(&mut untested, 0x28800, 0);
+        for (name, regs) in [("tested", &tested), ("untested", &untested)] {
+            for export in [0u32, 1] {
+                let mut r = regs.clone();
+                set(&mut r, 0x2880C, export);
+                let plain = decode(&r, all_sel(&r));
+                for v in 0..3u32 {
+                    let mut z = regs.clone();
+                    set(&mut z, 0x2880C, export | (v << 13));
+                    assert_eq!(decode(&z, all_sel(&z)), plain, "{name} export {export} value {v}");
+                }
+                let mut z = regs.clone();
+                set(&mut z, 0x2880C, export | (3 << 13));
+                let want = if name == "tested" && export == 1 { Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) } else { plain };
+                assert_eq!(decode(&z, all_sel(&z)), want, "{name} export {export} value 3");
+            }
         }
     }
 
@@ -3783,11 +3892,11 @@ mod tests {
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
-        // EXEC_IF_OVERLAPPED beside PRIMITIVE_ORDERED_PIXEL_SHADER is refused even without an attachment; alone it is admitted (covdbs row 81).
+        // EXEC_IF_OVERLAPPED beside PRIMITIVE_ORDERED_PIXEL_SHADER is the ordered form even without an attachment, as alone (covdbs2 row 81).
         set(&mut r, 0x2880C, 1 << 17);
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         set(&mut r, 0x2880C, 3 << 16);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         // EXEC_ON_HIER_FAIL and FORCE_SHADER_Z_ORDER are the draw's order, not refusals.
         set(&mut r, 0x2880C, 1 << 9);
         set(&mut r, 0x2800C, 1 << 6);
@@ -4403,7 +4512,7 @@ mod tests {
         set(&mut r, 0x2880C, 1 << 17);
         assert_eq!(decode(&r, all_sel(&r)), Ok(want), "EXEC_IF_OVERLAPPED without the ordered shader is read by nothing");
         set(&mut r, 0x2880C, 3 << 16);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want), "covdbs2 row 81: the decode of the ordered form does not depend on EXEC_IF_OVERLAPPED");
     }
 
     #[test]
@@ -4414,12 +4523,8 @@ mod tests {
             for exec_if_overlapped in [false, true] {
                 for samples in 0..8 {
                     let word = (u32::from(ordered) << 16) | (u32::from(exec_if_overlapped) << 17) | (samples << 20);
-                    let request = match (ordered, exec_if_overlapped, samples) {
-                        (true, _, 5..=7) => Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED),
-                        (true, true, _) => Err(refusal::DB_SHADER_ORDER_UNMODELED),
-                        (false, _, _) => Ok(PopsRequest::Off),
-                        (true, false, _) => Ok(PopsRequest::Required),
-                    };
+                    // Covdbs2 rows 81 and 82: every encoding of the ordered shader is the one ordered form.
+                    let request: Result<PopsRequest, &'static str> = if ordered { Ok(PopsRequest::Required) } else { Ok(PopsRequest::Off) };
                     set(&mut regs, 0x2880C, word);
                     assert_eq!(pops_request(word), request, "{word:#x}");
                     assert_eq!(decode(&regs, ColorSelect::of(&regs, 0)).map(|_| ()), request.map(|_| ()), "{word:#x}");
@@ -4438,7 +4543,8 @@ mod tests {
         }
         let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
         assert!(matches!(row("ctx-0509").disp, Disp::Applied(_)));
-        assert!(matches!(row("ctx-0510").disp, Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Applied(_)));
+        assert!(matches!(row("ctx-0511").disp, Disp::Applied(_)));
         assert_eq!(ps_rows::NAMES[ps_rows::OVERLAP_INTERLOCK], "ps_overlap_interlock");
     }
 
@@ -4456,13 +4562,13 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_order_rows_include_the_exec_if_overlapped_refusal() {
+    fn the_pixel_order_rows_include_the_exec_if_overlapped_form() {
         let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
         for id in ["ctx-0499", "ctx-0503", "ctx-0504"] {
             assert!(matches!(row(id).disp, Disp::Applied(_)), "{id}");
         }
         assert!(matches!(row("ctx-0034").disp, Disp::Inert(Why::ShaderZOrderHint)));
-        assert!(matches!(row("ctx-0510").disp, Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Applied(_)));
         assert!(row("ctx-0034").why().contains("RE_Z"));
     }
 }
@@ -4472,11 +4578,11 @@ mod tests {
 fn allwhy_observes_pops_fields_and_the_injected_offer_only_for_geometry() {
     let ordered = 1 << 16;
     let shader = ordered | (1 << 17) | (7 << 20);
-    assert_eq!(pops_request(shader), Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+    assert_eq!(pops_request(shader), Ok(PopsRequest::Required));
     let mut evidence = Evidence::default();
     observe_pops(shader, Some(false), || false, &mut evidence);
-    assert!(evidence.contains(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
-    assert!(evidence.contains(refusal::DB_SHADER_ORDER_UNMODELED));
+    assert!(!evidence.contains(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+    assert!(!evidence.contains(refusal::DB_SHADER_ORDER_UNMODELED));
     assert!(evidence.contains(refusal::PS_OVERLAP_ORDER_UNOFFERED));
     for (resolve, offered) in [(true, false), (true, true), (false, true)] {
         let mut evidence = Evidence::default();

@@ -1715,10 +1715,12 @@ mod tests {
                 (7 << 20, Ok(false)),
                 (1 << 16, if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
                 ((1 << 16) | (4 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
-                ((1 << 16) | (5 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
-                (1 << 17, Err(ps::DB_SHADER_ORDER_UNMODELED)),
-                ((1 << 17) | (1 << 16), Err(ps::DB_SHADER_ORDER_UNMODELED)),
-                ((1 << 17) | (1 << 16) | (7 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
+                // Second pass (covdbs2, rows 81 and 82): every sample granularity (5 to 7 included) and EXEC_IF_OVERLAPPED beside the ordered shader
+                // are the ordered form (the pixel interlock orders every overlap), and the bit alone names nothing.
+                ((1 << 16) | (5 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                (1 << 17, Ok(false)),
+                ((1 << 17) | (1 << 16), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                ((1 << 17) | (1 << 16) | (7 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
             ] {
                 let mut regs = iface_baseline();
                 regs.ctx[((0x2880C - 0x28000) / 4) as usize] = shader;

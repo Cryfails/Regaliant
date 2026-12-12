@@ -512,6 +512,7 @@ type Rule = (u32, &'static str, fn(&Report) -> bool);
 /// - FragmentBarycentricKHR: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR::fragmentShaderBarycentric (the extension
 ///   being listed is not enough: the feature must be on).
 /// - StencilExportEXT: the extension VK_EXT_shader_stencil_export (no feature).
+/// - SampleMaskPostDepthCoverage: the extension VK_EXT_post_depth_coverage (no feature).
 /// - Sampled1D, Image1D, SampledBuffer, ImageBuffer, ImageQuery: the core version VK_VERSION_1_0.
 ///
 /// Routes the table also lists and the report does not read stay refusals, never accepted: for DrawParameters the extension
@@ -566,6 +567,7 @@ const RULES: &[Rule] = &[
     (C::VulkanMemoryModel as u32, "VulkanMemoryModel", |r| r.features.vulkan_memory_model),
     (C::VulkanMemoryModelDeviceScope as u32, "VulkanMemoryModelDeviceScope", |r| r.features.vulkan_memory_model_device_scope),
     (C::StencilExportEXT as u32, "StencilExportEXT", |r| has_ext(r, "VK_EXT_shader_stencil_export")),
+    (C::SampleMaskPostDepthCoverage as u32, "SampleMaskPostDepthCoverage", |r| has_ext(r, "VK_EXT_post_depth_coverage")),
     (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| r.features.fragment_shader_barycentric && has_ext(r, "VK_KHR_fragment_shader_barycentric")),
 ];
 

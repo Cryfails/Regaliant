@@ -1117,7 +1117,7 @@ mod tests {
 
         let mut scope = super::super::Scope::default();
         let form = forms::FormKey { vertex: key.vertex, pixel: 7, instance_slot: None, shared: None,
-            rt: None, classes: 0, dual: false };
+            rt: None, classes: 0, dual: false, kinds: 0 };
         refused_form(&mut scope, at(), &store, &form, "form_refused", false);
         let mut report = String::new();
         scope.translation_selections.report(&mut report);
@@ -1209,7 +1209,7 @@ mod tests {
         let store = ArtifactStore::native(&words, spec.clone(), shader);
         let key = GraphicsKey { vertex: 1, pixel: Some(store.program), instance_slot: None, key: None, rt: None };
         let form = forms::FormKey { vertex: key.vertex, pixel: store.program, instance_slot: None, shared: None,
-            rt: None, classes: 0, dual: false };
+            rt: None, classes: 0, dual: false, kinds: 0 };
         let mut graphics = (*forms::tests::base()).clone();
         graphics.pixel = Some(shader);
         graphics.form = Some(forms::MrtMap::of(&spec.mrt, 0));

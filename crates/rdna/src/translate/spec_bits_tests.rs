@@ -47,6 +47,9 @@ const FLAGS: &[(&str, fn(&mut Spec))] = &[
     ("stencil_dropped", |s| s.stencil_dropped = !s.stencil_dropped),
     ("lane_pad", |s| s.lane_pad = !s.lane_pad),
     ("pops_interlock", |s| s.pops_interlock = !s.pops_interlock),
+    ("smask_dropped", |s| s.smask_dropped = !s.smask_dropped),
+    ("mrtz_alpha_color0", |s| s.mrtz_alpha_color0 = !s.mrtz_alpha_color0),
+    ("post_depth_coverage", |s| s.post_depth_coverage = !s.post_depth_coverage),
 ];
 
 fn hash(s: &Spec) -> u64 {
@@ -177,7 +180,7 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
         }
     }
     assert_eq!(mask_of(&on.to_words()), (1u64 << FLAGS.len()) - 1);
-    assert_eq!(FLAGS.len(), 39, "bits 0..=38");
+    assert_eq!(FLAGS.len(), 42, "bits 0..=41");
     let all = with_tail(&on, 127);
     let words = all.to_words();
     assert_eq!(Spec::from_words(&words).as_ref(), Some(&all), "{words}");

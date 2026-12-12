@@ -66,6 +66,9 @@ pub struct ImageBindOp {
     pub ordered: bool,
     pub blocks: Vec<BlockBind>,
     pub opaque: Vec<OpaqueBind>,
+    /// The image's create info and requirements in one line (`images::sparse::bindcheck::describe`, made once when the image is registered): only read by
+    /// the log of a batch the driver refuses ([`log_refused_batch_once`]).
+    pub about: Option<std::sync::Arc<str>>,
 }
 
 impl ImageBindOp {
@@ -76,6 +79,9 @@ impl ImageBindOp {
     /// Adds `later`'s binds; a range `later` binds again replaces the earlier bind of that range (the net result of the two change sets).
     fn merge(&mut self, later: ImageBindOp) {
         self.ordered |= later.ordered;
+        if self.about.is_none() {
+            self.about = later.about;
+        }
         for b in later.blocks {
             self.blocks.retain(|e| e.key() != b.key());
             self.blocks.push(b);
@@ -111,6 +117,30 @@ impl BindBatch {
     }
 }
 
+/// The whole batch in words: its value and waits, and for each image its facts and every bind.
+pub fn describe_batch(batch: &BindBatch) -> String {
+    let mut s = format!("bind batch value {} waits {:?}", batch.value, batch.waits);
+    for i in &batch.images {
+        s.push_str(&format!("\n  image {:#x} ordered {} [{}]", i.image, i.ordered, i.about.as_deref().unwrap_or("facts not recorded")));
+        for b in &i.blocks {
+            s.push_str(&format!("\n    block aspect {:#x} level {} layer {} offset {:?} extent {:?} memory {:?}", b.aspect, b.level, b.layer, b.offset, b.extent, b.memory));
+        }
+        for o in &i.opaque {
+            s.push_str(&format!("\n    opaque offset {:#x} size {:#x} metadata {} memory {:?}", o.resource_offset, o.size, o.metadata, o.memory));
+        }
+    }
+    s
+}
+
+/// The driver refused a batch every bind of which passed `bindcheck`: the whole batch is logged once (each image's facts and each bind) before the
+/// spine stops, so the refusal can be named. Later refusals log nothing more.
+pub fn log_refused_batch_once(batch: &BindBatch) {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::warn!("native_frame submit: vkQueueBindSparse refused a checked batch: {}", describe_batch(batch));
+    }
+}
+
 /// The spine's bind state: the newest bind value handed out and the batch of binds not yet submitted (the open gap's batch).
 #[derive(Default)]
 pub struct BindState {
@@ -130,8 +160,8 @@ mod tests {
 
     #[test]
     fn a_later_bind_of_a_range_replaces_the_earlier_one_in_a_merged_batch() {
-        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false }] };
-        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: false }], ordered: false }]);
+        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false, about: None }] };
+        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: false }], ordered: false, about: None }]);
         assert_eq!(b.images.len(), 1);
         let i = &b.images[0];
         assert_eq!(i.blocks.iter().filter(|e| e.offset[0] == 0).count(), 1, "a range is bound once in a batch");
@@ -143,7 +173,19 @@ mod tests {
     #[test]
     fn another_image_is_added_and_an_empty_op_is_dropped() {
         let mut b = BindBatch { value: 1, waits: [0; super::super::MAX_QUEUES], images: vec![] };
-        b.merge(vec![ImageBindOp { image: 1, blocks: vec![blk(0, 0, Some(0))], opaque: vec![], ordered: false }, ImageBindOp { image: 2, ..Default::default() }, ImageBindOp { image: 3, blocks: vec![blk(1, 0, Some(0))], opaque: vec![], ordered: false }]);
+        b.merge(vec![ImageBindOp { image: 1, blocks: vec![blk(0, 0, Some(0))], opaque: vec![], ordered: false, about: None }, ImageBindOp { image: 2, ..Default::default() }, ImageBindOp { image: 3, blocks: vec![blk(1, 0, Some(0))], opaque: vec![], ordered: false, about: None }]);
         assert_eq!(b.images.iter().map(|i| i.image).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn bindcheck_a_refused_batch_is_described_bind_by_bind_with_each_images_facts() {
+        let mut b = BindBatch { value: 4, waits: [0; super::super::MAX_QUEUES], images: vec![] };
+        b.merge(vec![ImageBindOp { image: 0x10, blocks: vec![blk(1, 64, Some(0x20000))], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: true }], ordered: false, about: Some("extent [320, 180, 1]".into()) }]);
+        b.merge(vec![ImageBindOp { image: 0x10, blocks: vec![blk(2, 0, None)], opaque: vec![], ordered: true, about: None }]);
+        let d = describe_batch(&b);
+        assert!(d.contains("image 0x10 ordered true [extent [320, 180, 1]]"), "{d}");
+        assert!(d.contains("block aspect 0x1 level 1 layer 0 offset [64, 0, 0] extent [128, 64, 1] memory Some(ChunkRef { chunk: 0, offset: 131072 })"), "{d}");
+        assert!(d.contains("opaque offset 0x40000 size 0x10000 metadata true memory None"), "{d}");
+        assert_eq!(d.lines().count(), 5);
     }
 }

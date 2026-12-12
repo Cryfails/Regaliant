@@ -40,6 +40,7 @@
 
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, CheckResult, Predicate};
 use super::bind::ImageGeom;
+use super::bindcheck;
 use super::feed::{KernelLog, MapLog};
 use super::host::{ImagePlanes, ImageUnits, StencilGuest};
 use super::make::{self, Ask, SparseRecord};
@@ -719,11 +720,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             MEMORY_TYPE_ROW.prerequisite, |evaluation| pool::take_memory_type(evaluation, mem.memory_type_bits, &types),
             || pool::pick_memory_type(mem.memory_type_bits, &types));
         let Some(memory_type) = memory_type else { return fail(self, name::PRT_PAGE_POOL_FULL) };
-        let geom = LevelGeom::of(layout);
+        // Every bind is sized from the image's own levels: `max(1, extent >> level)` of the create info (piece fixm5bind rule 2), not the guest layout's;
+        // a guest unit outside them is `prt_bind_granularity` (`ImageGeom::shape`). The image's facts are what each bind is checked against (`bindcheck`).
         let (compressed, block_mode) = (is_compressed(p.format), units::block_mode(layout, &fs));
+        let extent = [sci.extent.width, sci.extent.height, sci.extent.depth];
+        let geom = bindcheck::levels_of_image(extent, sci.mip_levels, compressed);
+        let vk_facts = bindcheck::VkFacts { extent, flags: sci.flags.as_raw(), size: mem.size, memory_type_bits: mem.memory_type_bits, address_space: c.limits.sparse_address_space_size, aliased: false };
         let extra = units::Aspects {
             stencil: match (&stencil_in, &asp.stencil) {
-                (Some(si), Some(se)) => Some(units::PlaneGeom { aspect: se.aspect.as_raw(), fs: se.fs, levels: LevelGeom::of(si.layout), block_mode: units::block_mode(si.layout, &se.fs) }),
+                (Some(si), Some(se)) => Some(units::PlaneGeom { aspect: se.aspect.as_raw(), fs: se.fs, levels: bindcheck::levels_of_image(extent, sci.mip_levels, false), block_mode: units::block_mode(si.layout, &se.fs) }),
                 _ => None,
             },
             meta: asp.meta,
@@ -733,7 +738,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let id = self.sparse.next_id();
         {
             let mut h = host.lock();
-            h.register(id, image, ImageGeom { levels: geom.clone(), mip_levels: p.levels, array_layers: p.layers, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: mem.alignment, memory_type, compressed, block_mode, extra: extra.clone() });
+            h.register(id, image, ImageGeom { levels: geom.clone(), mip_levels: sci.mip_levels, array_layers: sci.array_layers, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: mem.alignment, memory_type, compressed, block_mode, extra: extra.clone(), vk: vk_facts });
             let mut observed = None;
             if D::WHAT_IF {
                 self.contents.ledger.diagnostics.what_if(|v| {

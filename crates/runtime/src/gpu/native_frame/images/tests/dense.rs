@@ -44,6 +44,11 @@ fn each_fallback_name_routes_here_and_no_other_name_does() {
         "prt_sparse_format_unsupported",
         "prt_sparse_single_miptail",
         "prt_bind_granularity",
+        "prt_bind_outside_subresource",
+        "prt_bind_tail_range",
+        "prt_bind_memory_range",
+        "prt_bind_memory_type",
+        "prt_bind_alias",
         "prt_page_pool_full",
         "prt_replay_map_order_unproven",
     ];

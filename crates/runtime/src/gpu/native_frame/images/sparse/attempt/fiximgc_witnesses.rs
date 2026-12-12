@@ -303,6 +303,7 @@ pub(crate) fn attempt_batch() -> WitnessBatch {
             levels: vec![LevelGeom { texel_w: 128, texel_h: 128, width: 128, height: 128, depth: 1 }],
             mip_levels: 1, array_layers: 1, aspect: color.as_raw(), fs: primary, block_bytes: 65536,
             memory_type: 0, compressed: false, block_mode: false, extra: units::Aspects::default(),
+            vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&[LevelGeom { texel_w: 128, texel_h: 128, width: 128, height: 128, depth: 1 }]),
         });
         let parts = if initially_resident { vec![(p0, Residency::Resident)] } else { Vec::new() };
         let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(SPARSE_BIND_ROW, "initial_parts",

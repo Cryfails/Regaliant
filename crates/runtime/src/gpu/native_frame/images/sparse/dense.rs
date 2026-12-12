@@ -53,13 +53,18 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
 /// Names that send an image to route C, including saved replay's map-order fallback. `prt_replay_map_change` and `prt_change_log_overflow` are
 /// notes of sparse images, not fallbacks, and `prt_nonresident_device_value` is the count of a read; none of them sends an image here.
-pub const FALLBACKS: [&str; 8] = [
+pub const FALLBACKS: [&str; 13] = [
     name::PRT_DEVICE_NOT_STRICT,
     name::PRT_SPARSE_UNSUPPORTED,
     name::PRT_SPARSE_NO_QUEUE,
     name::PRT_SPARSE_FORMAT_UNSUPPORTED,
     name::PRT_SPARSE_SINGLE_MIPTAIL,
     name::PRT_BIND_GRANULARITY,
+    name::PRT_BIND_OUTSIDE_SUBRESOURCE,
+    name::PRT_BIND_TAIL_RANGE,
+    name::PRT_BIND_MEMORY_RANGE,
+    name::PRT_BIND_MEMORY_TYPE,
+    name::PRT_BIND_ALIAS,
     name::PRT_PAGE_POOL_FULL,
     name::PRT_REPLAY_MAP_ORDER_UNPROVEN,
 ];

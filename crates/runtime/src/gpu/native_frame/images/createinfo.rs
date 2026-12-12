@@ -17,8 +17,10 @@
 //! - Usage and format features: an image of tiling OPTIMAL may be used as STORAGE only if the format's `optimalTilingFeatures`
 //!   contain `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`, and as COLOR_ATTACHMENT only if they contain
 //!   `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT` (`vkGetPhysicalDeviceFormatProperties`, `VkFormatProperties`).
-//! The engine's own rules on top (the game's code in `create.rs` as it was written): no COLOR_ATTACHMENT for a volume (a render target
-//! is a 2D image or a layer of one) or for a block-compressed format.
+//! The engine's own rules on top (the game's code in `create.rs` as it was written): no COLOR_ATTACHMENT for a volume a texture made or for a
+//! block-compressed format. A volume made as a colour target's image (`Request::target`) has COLOR_ATTACHMENT and `2D_ARRAY_COMPATIBLE`:
+//! a 2D array view of its slices is a framebuffer attachment (`VkImageViewCreateInfo`, "Such an image view can be used as a framebuffer attachment"),
+//! and the device is asked once per (format, usage) whether it makes such an image (`volume_target_offer`).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
@@ -39,11 +41,15 @@ pub(in crate::gpu::native_frame::images) struct Request {
     pub depth: u32,
     pub levels: u32,
     pub layers: u32,
+    /// The volume is a colour target's image (`ColorForm::Volume`): it is made with the colour attachment usage and `2D_ARRAY_COMPATIBLE`, so a 2D array view of
+    /// its slices is a framebuffer attachment (Vulkan, `VkImageViewCreateInfo`: "Such an image view can be used as a framebuffer attachment"). False for every
+    /// other image, a volume a texture made included.
+    pub target: bool,
 }
 
 impl Request {
     pub(in crate::gpu::native_frame::images) fn of(p: &Plan) -> Request {
-        Request { format: p.format, volume: p.volume, cube: p.cube, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers }
+        Request { format: p.format, volume: p.volume, cube: p.cube, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers, target: p.volume && p.made == Made::Color }
     }
 
     pub(in crate::gpu::native_frame::images) fn kind(&self) -> vk::ImageType {
@@ -114,7 +120,8 @@ pub(in crate::gpu::native_frame::images) fn cube_shape(cube: bool, volume: bool,
 /// The usage of an image of a format whose `optimalTilingFeatures` are `features`: always SAMPLED, TRANSFER_SRC, TRANSFER_DST (the
 /// engine reads, uploads, clears and copies every image); a depth or stencil format adds DEPTH_STENCIL_ATTACHMENT; a colour format
 /// adds STORAGE where the device offers `STORAGE_IMAGE` and COLOR_ATTACHMENT where it offers `COLOR_ATTACHMENT`, never for a
-/// block-compressed format; a volume never has COLOR_ATTACHMENT.
+/// block-compressed format; a volume a texture made never has COLOR_ATTACHMENT (`volume`: the image is such a volume; a volume made as a colour target's image,
+/// `Request::target`, is asked with `false` and has the usage where the format's features offer it).
 pub(in crate::gpu::native_frame::images) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Format, volume: bool) -> vk::ImageUsageFlags {
     let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
     if vkformat::is_depth_stencil(format) {
@@ -148,10 +155,15 @@ fn decide_with_cube(
     flags_for: impl FnOnce(bool, bool) -> Result<vk::ImageCreateFlags, &'static str>,
 ) -> Result<CreateSpec, &'static str> {
     format_table::aspects(req.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
-    let usage = usage_by_features(features, req.format, req.volume);
+    let usage = usage_by_features(features, req.format, req.volume && !req.target);
     let cube_ok = cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height)
         && cube_offered(usage);
-    let flags = flags_for(req.cube, cube_ok)?;
+    let mut flags = flags_for(req.cube, cube_ok)?;
+    // Vulkan, VkImageCreateInfo: "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT specifies that the image can be used to create a VkImageView of type
+    // VK_IMAGE_VIEW_TYPE_2D or VK_IMAGE_VIEW_TYPE_2D_ARRAY" (VUID-VkImageCreateInfo-flags-00950: the image type must be 3D; VUID-09403: no sparse flag).
+    if req.volume && req.target {
+        flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+    }
     Ok(CreateSpec {
         flags,
         image_type: req.kind(),
@@ -389,6 +401,20 @@ fn build_msaa_spec<P: EvaluationPolicy>(
     })
 }
 
+/// Whether the device makes a colour target's volume (`Request::target`), from its own answer to `vkGetPhysicalDeviceImageFormatProperties` for the image's
+/// format, `TYPE_3D`, OPTIMAL tiling, its usage and `2D_ARRAY_COMPATIBLE` (`offered`: None is `VK_ERROR_FORMAT_NOT_SUPPORTED`, a made-up report in the
+/// tests). Vulkan: that command returns the error "if the combination of parameters is not supported by the implementation for use in vkCreateImage", and
+/// the properties' `maxExtent` bound the image. A named stop, `target_volume_unoffered` (G372: a device fact enters only as what the device offers); the
+/// extent against the device's limits is `image_over_limit` as for every image. Pure.
+pub(in crate::gpu::native_frame::images) fn decide_volume_target(req: &Request, offered: Option<vk::ImageFormatProperties>) -> Result<(), &'static str> {
+    let Some(info) = offered else { return Err(name::TARGET_VOLUME_UNOFFERED) };
+    if req.width <= info.max_extent.width && req.height <= info.max_extent.height && req.depth <= info.max_extent.depth && req.levels <= info.max_mip_levels {
+        Ok(())
+    } else {
+        Err(name::IMAGE_OVER_LIMIT)
+    }
+}
+
 /// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the
 /// engine's plans are checked where they are decoded); the tests hold every spec `decide` makes to it.
 pub(in crate::gpu::native_frame::images) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
@@ -421,6 +447,15 @@ pub(in crate::gpu::native_frame) fn image_create_shape_violation(s: &vk::ImageCr
         }
         if s.image_type != vk::ImageType::TYPE_2D || s.array_layers < 6 {
             return Some("CUBE_COMPATIBLE needs a 2D image of at least 6 layers");
+        }
+    }
+    // VUID-VkImageCreateInfo-flags-00950 and -09403 (vulkan-spec-r18 resources.txt): 2D_ARRAY_COMPATIBLE needs a 3D image and no sparse flag.
+    if s.flags.contains(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE) {
+        if s.image_type != vk::ImageType::TYPE_3D {
+            return Some("2D_ARRAY_COMPATIBLE needs a 3D image");
+        }
+        if s.flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED) {
+            return Some("2D_ARRAY_COMPATIBLE has no sparse flag");
         }
     }
     if s.samples != vk::SampleCountFlags::TYPE_1 && (s.image_type != vk::ImageType::TYPE_2D || s.mip_levels != 1 || s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE)) {
@@ -510,6 +545,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
         usage_by_features(features, format, false)
+    }
+
+    /// The device's answer for a colour target's volume (`decide_volume_target`), asked once per (format, usage) with `query` and kept.
+    pub(in crate::gpu::native_frame::images) fn volume_target_offer(&mut self, req: &Request, usage: vk::ImageUsageFlags,
+        query: impl FnOnce(vk::ImageUsageFlags) -> Option<vk::ImageFormatProperties>) -> Result<(), &'static str> {
+        let offered = *self.active.volume_offers.entry((req.format.as_raw(), usage.as_raw())).or_insert_with(|| query(usage));
+        decide_volume_target(req, offered)
     }
 
     /// The create info of a plan on this device: the format's `optimalTilingFeatures` (one driver call) and, for a cube compatible shape

@@ -161,7 +161,7 @@ fn color_target_from_cb_registers() {
     // The slot's DCC has a base (a DCC with none is `target_base_unproven:dcc`, `colorproof.rs`), laid after the colour plane.
     set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, form: ColorForm::Plain });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -171,9 +171,11 @@ fn color_target_from_cb_registers() {
     set(&mut r, info, (12 << 2) | (7 << 8));
     set(&mut r, 0x28C6C + 0x3C * slot, 2 << 26);
     assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_VIEW);
-    // A 3D surface; a view that ends before it starts.
+    // A 3D surface is a volume (covcb2t2r2a); RESOURCE_TYPE 3 names no image type; a view that ends before it starts.
     set(&mut r, 0x28C6C + 0x3C * slot, 0);
     set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (2 << 24));
+    assert_eq!(color_target_spec(&r, slot).unwrap().form, ColorForm::Volume);
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (3 << 24));
     assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_VIEW);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     set(&mut r, 0x28C6C + 0x3C * slot, 3 | (1 << 13));
@@ -283,7 +285,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, form: ColorForm::Plain };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };

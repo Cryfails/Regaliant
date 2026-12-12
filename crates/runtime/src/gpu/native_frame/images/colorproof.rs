@@ -231,7 +231,9 @@ thread_local! {
 
 /// The answer for a spec and the three auxiliary bases.
 fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: u64, fmask: u64) -> Result<(), &'static str> {
-    if !depthproof::base_ok(t.base, t.sw_mode) {
+    // A linear row's base holds SLICE_START as a byte offset (< 256): the register's BASE_256B is what the base rule asks (`ColorForm::LinearRow`).
+    let aligned = if t.form == ColorForm::LinearRow { t.base & !0xFF } else { t.base };
+    if !depthproof::base_ok(aligned, t.sw_mode) {
         return Err(TARGET_BASE_UNPROVEN_COLOUR);
     }
     let dcc = if t.compressed { Some(dcc_bind(regs, slot, t)) } else { None };

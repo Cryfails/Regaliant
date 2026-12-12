@@ -9,7 +9,7 @@ const BASE: u64 = 0x10000;
 const COLOR: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 fn request(cube: bool, width: u32, layers: u32) -> Request {
-    Request { format: COLOR, volume: false, cube, width, height: width, depth: 1, levels: 1, layers }
+    Request { format: COLOR, volume: false, cube, width, height: width, depth: 1, levels: 1, layers, target: false }
 }
 
 fn offers(witness: &mut wi::Witnesses) {

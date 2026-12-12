@@ -45,11 +45,11 @@ fn assert_store<D: ImageDiagnostics>(
         active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
         retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand,
     } = &mut store;
-    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer, register_clear_words } = active;
+    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, volume_offers, create_offer, register_clear_words } = active;
     assert!(register_clear_words.is_empty());
     assert!(create_offer.is_none());
     assert!(!*store_only_maker);
-    assert_eq!((surfaces.capacity(), cube_limits.capacity()), (0, 0));
+    assert_eq!((surfaces.capacity(), cube_limits.capacity(), volume_offers.capacity()), (0, 0, 0));
     placer.assert_device_default();
     let tsharp::DecodeState { lax_unread } = texture_decode;
     assert!(!*lax_unread);

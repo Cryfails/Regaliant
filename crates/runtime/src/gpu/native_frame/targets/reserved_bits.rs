@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn colour(slot: u8) -> ColorTarget {
-        ColorTarget { slot, base: 0x10d0980000, width: 64, height: 64, format: vk::Format::R8G8B8A8_UNORM, swz: 0, sw_mode: 27, slices: (0, 0) }
+        ColorTarget { slot, base: 0x10d0980000, width: 64, height: 64, format: vk::Format::R8G8B8A8_UNORM, swz: 0, sw_mode: 27, slices: (0, 0), volume: false }
     }
 
     fn depth(has_depth: bool, has_stencil: bool) -> DepthTarget {

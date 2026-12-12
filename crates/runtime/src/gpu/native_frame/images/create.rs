@@ -81,6 +81,9 @@ pub(super) struct ActiveImages {
     pub(super) placer: SharedPlacer,
     /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
     pub(super) cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+    /// What the device says of a colour target's volume by (format, usage): its `vkGetPhysicalDeviceImageFormatProperties` for `TYPE_3D`, OPTIMAL and
+    /// `2D_ARRAY_COMPATIBLE` (`volume_target_offer`), or None where it returned an error.
+    pub(super) volume_offers: HashMap<(i32, u32), Option<vk::ImageFormatProperties>>,
     /// The CB_COLORn_CLEAR_WORD0/1 a colour target's register clear (DCC code 0x20) was applied with, by the target's guest base: what a later
     /// fast-clear eliminate or DCC decompress pass over that target would expand with on the card (`register_clear_words_changed`).
     pub(super) register_clear_words: HashMap<u64, [u32; 2]>,
@@ -92,9 +95,10 @@ use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource}
 
 /// Whether an image made as a colour target has the usage a rendering instance needs: the spec leaves `COLOR_ATTACHMENT` out where the device's
 /// `optimalTilingFeatures` of the format do not hold `COLOR_ATTACHMENT` (`createinfo::usage_by_features`). Every other kind of image (a texture, a
-/// depth target, a volume, which never has the usage) is admitted here. Pure; one bit test per image made.
-pub(super) fn color_target_usage_offered(made: Made, volume: bool, usage: vk::ImageUsageFlags) -> bool {
-    made != Made::Color || volume || usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+/// depth target, a volume a texture made, which never has the usage) is admitted here; a volume made as a colour target's image is asked for it like any
+/// colour target (`Request::target`). Pure; one bit test per image made.
+pub(super) fn color_target_usage_offered(made: Made, _volume: bool, usage: vk::ImageUsageFlags) -> bool {
+    made != Made::Color || usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
 }
 
 pub(super) const FILL_VOIDED_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -1337,6 +1341,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => self.create_spec(&req)?,
         };
         let cube_ok = spec.cube_ok;
+        // A colour target's volume: the device is asked once per (format, usage) whether it makes the 3D image with the colour attachment usage and
+        // `2D_ARRAY_COMPATIBLE` (`createinfo::decide_volume_target`), before the sparse route or any memory is asked for.
+        if req.volume && req.target && ms.is_none() {
+            self.volume_target_offer(&req, spec.usage, |usage| {
+                // vkGetPhysicalDeviceImageFormatProperties: "returns VK_ERROR_FORMAT_NOT_SUPPORTED if the combination of parameters is not supported".
+                unsafe {
+                    c.instance.get_physical_device_image_format_properties(c.pdev, req.format, vk::ImageType::TYPE_3D, vk::ImageTiling::OPTIMAL, usage,
+                        vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE).ok()
+                }
+            })?;
+        }
         // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
         let offer = crate::gpu::offer::current();
         #[cfg(test)]
@@ -2358,7 +2373,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             evidence.unevaluated("image_create:actual_format_features");
             return;
         };
-        let basic_usage = createinfo::usage_by_features(features, req.format, req.volume);
+        let basic_usage = createinfo::usage_by_features(features, req.format, req.volume && !req.target);
         let missing_sample_offer = std::cell::Cell::new(false);
         let ms = (samples > 1).then(|| {
             let depth = vkformat::is_depth_stencil(req.format);
@@ -2418,7 +2433,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let general = extent_fits(cube);
             let mut extent = general.into();
             diag.what_if(|v| {
-                let flags = if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { msaa_flags };
+                let mut flags = if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { msaa_flags };
+                // A colour target's volume is made with `2D_ARRAY_COMPATIBLE` (`createinfo::decide_with_cube`): the device is asked for that image.
+                if req.volume && req.target {
+                    flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+                }
                 let plain = ImageOfferQuery { format: req.format, kind: req.kind(), usage, flags, twin: None };
                 let get_plain = |v: &mut w::Visits| cached_image_offer(v, plain, &query_offer);
                 let offer = if let Some(twin) = twin {

@@ -39,6 +39,20 @@ fn grow_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, layers: u32, wid
         .collect()
 }
 
+/// The copy regions of a volume made again (`regrow_volume_target`): each level whole. Vulkan, `VkImageCopy`: for a 3D image `baseArrayLayer` is 0 and
+/// `layerCount` 1 (VUID-VkImageCopy-srcImage-08793 and its destination form), the depth is the extent's `depth`, halved per level like the sizes.
+fn volume_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, width: u32, height: u32, depth: u32) -> Vec<vk::ImageCopy> {
+    (0..levels)
+        .map(|level| {
+            let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: 0, layer_count: 1 };
+            vk::ImageCopy::default()
+                .src_subresource(sub)
+                .dst_subresource(sub)
+                .extent(vk::Extent3D { width: (width >> level).max(1), height: (height >> level).max(1), depth: (depth >> level).max(1) })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[test]
 fn depthslice_grow_copy_uses_matching_aspects_present_in_both_images() {
@@ -770,6 +784,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// whatever the old one was: Vulkan has no way to add that flag to a live image. The
     /// recorder preserves the source layout and carries each copied subresource's history.
     pub(in crate::gpu::native_frame::images) fn regrow(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool) -> Result<(), &'static str> {
+        self.regrow_with(io, base, layers, locations, false)
+    }
+
+    /// The volume a texture made (`TYPE_3D`, no colour attachment usage, no `2D_ARRAY_COMPATIBLE`) made again as a colour target's image (`Request::target`):
+    /// the same slices and levels, copied on the GPU (`vkCmdCopyImage` of the 3D image, the whole extent), once per surface. Cost: one image and one
+    /// copy, the first time a volume the game sampled is rendered to.
+    pub(in crate::gpu::native_frame::images) fn regrow_volume_target(&mut self, io: &mut Io<'_>, base: u64) -> Result<(), &'static str> {
+        self.regrow_with(io, base, 1, false, true)
+    }
+
+    fn regrow_with(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
         if self.active.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
@@ -808,9 +833,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             layers,
             sw_mode: old.sw_mode,
             cube: false,
-            volume: false,
-            depth: 1,
-            made: old.made,
+            // (A volume is made again as a volume: its depth and its one layer. Only a texture's volume is made again, as a target's.)
+            volume: old.volume,
+            depth: old.depth,
+            made: if volume_target { Made::Color } else { old.made },
             layout: old.layout.clone(),
             slice_extent: old.slice_extent,
             start_hole: old.grow_start_hole(dcc_saved),
@@ -848,7 +874,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             io.rec.image_use(image, new.aspect, Use::TransferDst);
         }
-        let regions = grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height);
+        let regions = if old.volume { volume_copy_regions(old.aspect, old.levels, old.width, old.height, old.depth) } else { grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height) };
         let cmd = io.rec.cmd();
         if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MSAA_COPY)) {
             if let Some(failed) = self.surf_insert(base, old) {

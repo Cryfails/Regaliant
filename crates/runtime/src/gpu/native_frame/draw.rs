@@ -6284,7 +6284,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                     {
                         #[cfg(feature = "live5-timing")]
                         let _t = super::live5time::part(super::live5time::Part::TImages);
-                        let layers = (spec.slice, spec.slice_count);
+                        let layers = spec.store_layers();
                         if let Some(area) = color_area {
                             cx.images.refuse_color_area(spec.base, layers, area);
                         } else {
@@ -7228,7 +7228,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
-        let source_layers = (pair.source.slices.0, 1);
+        let source_layers = (pair.source.first_layer(), 1);
         let read = color_pass::Read { surface: src, layers: source_layers, samples: pair.samples };
         let Some(source) = distinct_resolve_source::<OBSERVE>(read, dst, shadow.as_deref_mut()) else {
             if OBSERVE && let Some(visit) = &mut shadow {
@@ -7246,7 +7246,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let plan = plan?;
         let used = resolve_image_uses::<OBSERVE>(cx.io.rec, [
             ImageUse::color(src.image, source_layers),
-            ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
+            ImageUse::color(dst.image, (pair.dest.first_layer(), 1)),
         ], shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
             if used.is_err() {
@@ -7287,7 +7287,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // Vulkan Render Pass Multisample Resolve Operations: "Fixed-function
             // resolve operations only update values within the defined render area".
             let strength = if load == ColorLoad::Diagnostic { Strength::May } else { Strength::Definite };
-            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.slices.0, 1), strength);
+            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.first_layer(), 1), strength);
             write.area = Some(area);
             cx.images.publish_image_write(&mut log, dst, write);
         }
@@ -7303,7 +7303,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.unrun.taint_image(src.base, area);
             Self::note_unproven_resolve::<false>(cx, regs, None);
         } else {
-            cx.images.record_color_resolve(dst, pair.dest.slices.0, at);
+            cx.images.record_color_resolve(dst, pair.dest.first_layer(), at);
         }
         Ok(Drawn::default())
     }
@@ -7317,7 +7317,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 return;
             }
         };
-        cx.images.refused_write_layers(dest.base, (dest.slice, dest.slice_count));
+        cx.images.refused_write_layers(dest.base, dest.store_layers());
         cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
         let unknown = match super::images::target_bytes(&dest, false) {
             Ok(range) => {
@@ -9144,8 +9144,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
                 let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), tgt.colors[i].map_or(0, |t| t.swz), s))?;
-                let first = tgt.colors[i]?.slices.0;
-                Some(color_pass::Read { surface, layers: (first, tgt.layered.unwrap_or(1)), samples: tgt.raster.samples })
+                let target = tgt.colors[i]?;
+                Some(color_pass::Read { surface, layers: (target.first_layer(), target.layers_of(tgt.layered.unwrap_or(1))), samples: tgt.raster.samples })
             });
             cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
         }
@@ -9644,8 +9644,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let layers = tgt.layered.unwrap_or(1);
         let reads: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
             let surface = g.colors.get(i).copied().flatten()?;
-            let first = tgt.colors[i]?.slices.0;
-            Some(color_pass::Read { surface, layers: (first, layers), samples: tgt.raster.samples })
+            let target = tgt.colors[i]?;
+            Some(color_pass::Read { surface, layers: (target.first_layer(), target.layers_of(layers)), samples: tgt.raster.samples })
         });
         let preferred = if g.depth.is_none() && g.colors.iter().any(Option::is_some) {
             tgt.area().map_or(area, |(w, h)| (0, 0, w, h))

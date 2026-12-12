@@ -1109,7 +1109,7 @@ fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
     for samples in [1, 2, 4, 8] {
         let t = TargetSpec {
             base: BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1,
-            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples,
+            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, form: ColorForm::Plain,
         };
         let mut regs = Regs::new();
         set(&mut regs, 0x28014, (0x80_0000 >> 8) as u32);

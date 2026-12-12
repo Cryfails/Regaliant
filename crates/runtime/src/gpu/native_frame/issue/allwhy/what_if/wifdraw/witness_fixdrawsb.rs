@@ -280,7 +280,7 @@ pub(crate) fn target_extent_offers() -> WitnessBatch {
     let mut scope = Scope::seal_fixture();
     for part in 0..=8 {
         let req = Request { format: if part == 8 { vk::Format::D32_SFLOAT } else { vk::Format::R8G8B8A8_UNORM },
-            cube: false, volume: false, width: 64, height: 32, depth: 1, levels: 1, layers: 2 };
+            cube: false, volume: false, width: 64, height: 32, depth: 1, levels: 1, layers: 2, target: false };
         for (req, dimension, layers, expected) in [
             (req, 64, 2, true), (req, 63, 2, false),
             (Request { width: 32, height: 64, ..req }, 63, 2, false), (req, 64, 1, false),

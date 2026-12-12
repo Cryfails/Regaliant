@@ -259,7 +259,7 @@ fn query_inputs(images: &mut NativeImages<Diagnostics>) {
         ..properties
     };
     let request = |width, height, layers, levels, cube, format| Request {
-        width, height, depth: 1, levels, layers, format, cube, volume: false,
+        width, height, depth: 1, levels, layers, format, cube, volume: false, target: false,
     };
     let features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC
         | vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
@@ -441,7 +441,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         base: REFILL_BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64,
         layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false,
         stencil: true, stencil_base: REFILL_BASE * 2, stencil_tiled: false, stencil_sw_mode: 24,
-        samples: 1,
+        samples: 1, form: ColorForm::Plain,
     };
     #[derive(Clone, Copy)]
     enum Source { Missing, Foreign, Owned, Bound, Unwritten, Multisample, Restricted, Compatible, Compressed }
@@ -1222,7 +1222,7 @@ fn msaa_spec_proof(classes: &[(&str, &str)], premises: &str) -> bool {
     }
     let req = Request {
         format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false,
-        width: 16, height: 8, depth: 1, levels: 1, layers: 6,
+        width: 16, height: 8, depth: 1, levels: 1, layers: 6, target: false,
     };
     check_msaa_spec_forward(&NoDiag::default(), &req)
 }
@@ -1409,7 +1409,7 @@ pub(crate) fn cube_extent_domains() -> WitnessBatch {
     use createinfo::CubeLimits;
     let features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
     let format = vk::Format::R8G8B8A8_UNORM;
-    let ask = Request { format, volume: false, cube: true, width: 64, height: 64, depth: 1, levels: 2, layers: 6 };
+    let ask = Request { format, volume: false, cube: true, width: 64, height: 64, depth: 1, levels: 2, layers: 6, target: false };
     let fits = CubeLimits { extent: 64, layers: 6, mips: 2 };
     let mut images = fixture();
     // A cube candidate is a square 2D image. The smaller reported side bounds

@@ -20,6 +20,7 @@ mod createinfo;
 mod formats;
 mod covcb2t;
 mod covcb2t2r;
+mod covcb2t2r2a;
 pub(super) mod refill;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;
@@ -507,6 +508,7 @@ fn title_depth() -> TargetSpec {
         stencil_tiled: false,
         stencil_sw_mode: 24,
         samples: 1,
+        form: ColorForm::Plain,
     }
 }
 

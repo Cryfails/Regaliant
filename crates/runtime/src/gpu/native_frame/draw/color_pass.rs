@@ -35,7 +35,7 @@ fn attachment_use<P: rdna::seal::EvaluationPolicy>(
 ) -> Option<ImageUse> {
     let (surface, target) = surface.zip(target)?;
     rdna::decide!(P, evaluation, "draw.color_pass.attachment_use.declared",
-        Some(ImageUse::color(surface.image, (target.slices.0, layers))))
+        Some(ImageUse::color(surface.image, (target.first_layer(), target.layers_of(layers)))))
 }
 
 #[inline]

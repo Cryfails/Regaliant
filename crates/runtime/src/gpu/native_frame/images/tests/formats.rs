@@ -705,7 +705,7 @@ fn covcb_slice_max_every_width() {
         let offer = Offer::from_report(report);
         for slice_max in [0u32, 1, 2046, 2047, 2048, 4095, 8190, 8191] {
             let layers = slice_max + 1;
-            let req = crate::gpu::native_frame::images::createinfo::Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 64, height: 64, depth: 1, levels: 1, layers };
+            let req = crate::gpu::native_frame::images::createinfo::Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 64, height: 64, depth: 1, levels: 1, layers, target: false };
             assert_eq!(req.extent_fits(&offer, false), layers <= limit, "SLICE_MAX {slice_max} against {limit} layers");
         }
     }

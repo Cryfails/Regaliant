@@ -1409,6 +1409,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)))
     }
 
+    /// What the device offers the multisample plane move between a depth image and its colour image (`plane_msaa.rs`): the device's report, or the
+    /// report a test gave. Cost: one field read, the device's offer read once.
+    pub(super) fn plane_msaa_offer(&self) -> plane_msaa::PlaneMsaaOffer {
+        self.refills.plane_msaa.unwrap_or_else(plane_msaa::PlaneMsaaOffer::of_device)
+    }
+
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     pub(super) fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.active.surfaces.get(&base)?;
@@ -1573,6 +1579,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(old) = self.surf_remove(&base) {
             if old.aspect == vk::ImageAspectFlags::COLOR {
                 self.contents.ledger.discard_cover(base);
+                // The colour image of a lent depth plane is gone: the lent depth image can never be taken back.
+                self.drop_lend_of_colour(base, old.image);
             }
             // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
             // fence of the last frame that used it (`bindless::Slots`).

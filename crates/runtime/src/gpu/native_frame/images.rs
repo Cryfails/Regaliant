@@ -78,7 +78,7 @@ mod parity_pictures;
 
 use create::{createinfo, memplace};
 pub(super) use createinfo::{CUBE_EXTENT_NOT_SQUARE, image_create_shape_violation};
-use depth_layout::{msaaimg, planes};
+use depth_layout::{msaaimg, plane_msaa, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;
 #[cfg(test)]
@@ -354,6 +354,25 @@ pub mod name {
     /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
     /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
     pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    /// A multisampled depth or stencil plane and its colour image whose formats Vulkan does not list as size-compatible for a bit-wise
+    /// depth-stencil to colour copy (Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies"): no route moves the samples
+    /// exactly (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_FORMAT: &str = "image_msaa_plane_format_unpaired";
+    /// A multisampled 32-bit float depth plane moved by the sample pass on a device that does not preserve float denormals, signed zero, infinity
+    /// and NaN (`shaderDenormPreserveFloat32`, `shaderSignedZeroInfNanPreserveFloat32`): a shader may flush or change them (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_FLOAT: &str = "image_msaa_plane_float_inexact";
+    /// A multisampled 16-bit (or 24-bit) depth plane without the maintenance8 copy: a sampled UNORM depth is a float and a float to UNORM write is
+    /// only "one of the two closest" values, so the pass is not proven exact (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_UNORM: &str = "image_msaa_plane_unorm_inexact";
+    /// A multisampled 32-bit depth import without the maintenance8 copy: writing `FragDepth` of a colour plane's float, which may be a NaN or an
+    /// infinity, is poison outside the depth range, and no CPU read may prove it holds none (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_DEPTH: &str = "image_msaa_plane_depth_nonfinite";
+    /// A multisampled plane move whose colour format has no `COLOR_ATTACHMENT` and `SAMPLED_IMAGE` use on the device (a guard: Vulkan's mandatory
+    /// format support lists both for the formats the move uses).
+    pub const IMAGE_MSAA_PLANE_ATTACHMENT: &str = "image_msaa_plane_attachment_unoffered";
+    /// A multisampled stencil plane moved by the sample pass to or from an 8-bit colour format other than R8_UINT: the conversion of a byte to a
+    /// signed or normalised value is not proven exact (`plane_msaa.rs`); the maintenance8 copy is.
+    pub const IMAGE_MSAA_PLANE_CONVERSION: &str = "image_msaa_plane_conversion_unproven";
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
     pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
@@ -766,6 +785,8 @@ struct KeptRows {
 enum PlaneOf {
     Depth,
     Stencil,
+    /// The colour image of a lent depth image's HTILE-tiled stencil plane (`depth_lend.rs`): dropped at the bind, not copied.
+    StencilKept,
 }
 
 struct Staging {
@@ -1181,6 +1202,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.srgb_views.srgb_family.remove(&b);
             self.retire(b);
         }
+        self.drop_lends_meeting(&meets);
         n + self.retire_parked_meeting(gone)
     }
 
@@ -1902,6 +1924,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
+        self.drop_all_lends();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -2717,6 +2740,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.frame_census.touches = [0; 3];
         self.frame_census.touches_native = [0; 3];
         self.refills.refill.new_frame();
+        self.carry_lends(f);
         self.refill_prune();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
@@ -2773,14 +2797,15 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
-            let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     bindless::destroy_view(&c.device, *v);

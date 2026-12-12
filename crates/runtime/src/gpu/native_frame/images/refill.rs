@@ -74,6 +74,8 @@ pub(super) struct RefillState {
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     pub(super) transfer_caps: Option<TransferCaps>,
+    /// What the device offers the multisample plane move (`plane_msaa.rs`); None: asked of the device's report. Set by tests with a made-up report.
+    pub(super) plane_msaa: Option<plane_msaa::PlaneMsaaOffer>,
     /// The (level, layer) cells a buffer, CP, DMA or fill write left the arena newer bytes of, and the refill that serves them (`images/refill.rs`).
     pub(super) refill: Refill,
 }

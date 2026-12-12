@@ -215,7 +215,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// depth image the bind made (if it got that far) in the graveyard. Returns the refusal to give.
     pub(in crate::gpu::native_frame::images) fn put_back_planes(&mut self, planes: Vec<(u64, PlaneOf, Entry)>, why: &'static str) -> &'static str {
         for (base, plane, old) in planes {
-            if plane == PlaneOf::Depth {
+            if plane == PlaneOf::Depth && !self.relend(base) {
                 self.retire(base);
             }
             self.surf_insert(base, old);
@@ -376,8 +376,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(plane) => plane,
             Err(why) => return ImportDecision::refuse("plane_layout_missing", why),
         };
-        match plane.colour_source(which, base, e) {
-            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass("written_plane_layout_proved")),
+        // The depth image this plane was exported from is still lent, and its HTILE and layout are what this bind names: the plane
+        // goes back into that image (`depth_lend.rs`), so no storage is proved again.
+        let lent = which == DsPlane::Depth && self.lend_matches(t, proof, base, e);
+        match if lent { Ok(()) } else { plane.colour_source(which, base, e) } {
+            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible",
+                ImportDecision::pass(if lent { "written_plane_lent_back" } else { "written_plane_layout_proved" })),
             Err(why) => rdna::decide!(P, evaluation, "image.depth.import.written_incompatible", ImportDecision::refuse(why, why)),
         }
     }
@@ -660,7 +664,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 new.touched = self.contents.frame_no;
             }
         }
-        self.bury(old_entry);
+        self.lend_depth(base, old_entry);
         self.contents.grown += 1;
         self.fill_line(format!(
             "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",

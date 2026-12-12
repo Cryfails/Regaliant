@@ -2791,7 +2791,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 layers = layers.max(f.layers);
                 if let Some(old) = self.take_surface(t.base) {
+                    // The depth image the colour image's plane was exported from, lent and proved by the preflight
+                    // (`depth_lend.rs`), is the image of the bind again: the plane's bytes are copied into it below.
+                    let lent = self.wrote(t.base, &old) && depth_layout.is_some_and(|p| self.lend_matches(&t, p, t.base, &old));
                     planes.push((t.base, PlaneOf::Depth, old));
+                    if lent {
+                        self.restore_lent(t.base);
+                    }
                 }
             }
         }
@@ -2941,6 +2947,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Err(why) = self.import_target_planes::<WHAT_IF>(io, &t, planes, shadow.as_deref_mut(), part) {
             return rdna::decide!(P, evaluation, "draw.target.initial_contents.import_refused", Err(why));
         }
+        self.lend_done(t.base);
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if depth && t.stencil {
             self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);

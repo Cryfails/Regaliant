@@ -7,6 +7,8 @@ use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 pub(in crate::gpu) mod depth_restore;
 #[path = "planes.rs"]
 pub(super) mod planes;
+#[path = "depth_lend.rs"]
+pub(super) mod depth_lend;
 #[path = "msaaimg.rs"]
 pub(super) mod msaaimg;
 
@@ -17,6 +19,8 @@ pub(super) struct DepthBindings {
     pub(super) depth_moves: sparse::depth_remap::DepthMoves,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     pub(super) stencil_of: HashMap<u64, u64>,
+    /// Depth images lent to the colour image that holds their plane (`depth_lend.rs`).
+    pub(super) lent: depth_lend::Lends,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

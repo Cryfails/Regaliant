@@ -1181,6 +1181,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.srgb_views.srgb_family.remove(&b);
             self.retire(b);
         }
+        self.drop_lends_meeting(&meets);
         n + self.retire_parked_meeting(gone)
     }
 
@@ -1902,6 +1903,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
+        self.drop_all_lends();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -2717,6 +2719,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.frame_census.touches = [0; 3];
         self.frame_census.touches_native = [0; 3];
         self.refills.refill.new_frame();
+        self.sweep_lends();
         self.refill_prune();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
@@ -2773,14 +2776,15 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
-            let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     bindless::destroy_view(&c.device, *v);

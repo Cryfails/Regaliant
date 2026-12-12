@@ -10275,7 +10275,9 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(conversions, comps, "{name}: one branch of the scaled conversion for each component stored");
+            // (A store that takes the V#'s DST_SEL has the plain side, one branch for each component it supplies, and the side that gathers
+            // the four channels by the word, one for each of the four: `mem::raw_store_fields` on both sides of one uniform branch.)
+            assert_eq!(conversions, comps + 4, "{name}: one branch of the scaled conversion for each component stored, and four for the gathered side");
         }
         // A load has none of them.
         let m = build("buffer_load_format_xyz");

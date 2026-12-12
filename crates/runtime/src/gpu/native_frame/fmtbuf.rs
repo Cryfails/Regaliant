@@ -14,8 +14,10 @@
 //!   the constant 0, 1 the constant 1, 4 to 7 the components R, G, B, A). Three swizzles need no word: the identity, a component
 //!   the format lacks selected as its default (0, 0, 0, 1: Vulkan's defaults for the missing components of a texel or an
 //!   attribute, the same ones a buffer format load gives), and for a four 8-bit component format the swizzle B, G, R, A, which is
-//!   the `B8G8R8A8` format. A value of 2 or 3 selects nothing the ISA table defines and a store applies no swizzle the ISA
-//!   defines: those stay `buffer_swizzle_unsupported`. An instruction that names its own format (MTBUF) has the identity DST_SEL
+//!   the `B8G8R8A8` format. A value of 2 or 3 reads as the constant 1 (`dst_sel_2_3_read_one`). A store takes the same
+//!   word: the translated BUFFER_STORE_FORMAT_* gathers the channels of the element from its data by DST_SEL as a load gathers its components
+//!   (Table 31 gives the store-format DST_SEL as the resource's; `rdna::translate` `store_sources`), so no DST_SEL value refuses a store.
+//!   An instruction that names its own format (MTBUF) has the identity DST_SEL
 //!   (RDNA 2 ISA, Table 31: "TBUFFER_LOAD_FORMAT_*  instruction  identity"), whatever the V# says;
 //! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is served (round 9) by the translated accesses' swizzled side
 //!   where the stage reads its buffers by address (`swizzled_bytes` for its bound); `buffer_swizzled_addressing` stays for a stage with no
@@ -215,22 +217,11 @@ fn identity_like(dst_sel: u16, comps: u8, used: u8) -> bool {
     })
 }
 
-/// Whether a store whose `Mapped` still carries a swizzle word (`identity_like` said no) is nevertheless one the store route serves, for
-/// the first `used` components of the data. A store applies no swizzle (the word is the loads'), so what matters is which memory channel
-/// each component of the data would land in. The sources, each named:
-/// * RDNA 2 ISA 8.1.4 (Table 31): the BUFFER_STORE_FORMAT_* instructions take the data format and the DST_SEL from the resource, and "DST_SEL
-///   identity: Depending on the number of components in the data-format, this is: X000, XY00, XYZ0, or XYZW". A component the format has
-///   selecting its own channel, and a component past the format selecting the constant 0, is that identity (`store_dst_sel_identity`).
-/// * `store_dst_sel_past_format_unwritten` (best evidence, G391): a component past the format selecting the constant 1 names no memory
-///   channel either, and the store writes only the format's own components (8.1.4: what is written "is controlled by the resource format
-///   field"); the load side already takes W = 1 past the format as the Vulkan default (`identity_like`), X, Y and Z get the same rule.
-/// Everything else (a component the format has selecting a constant or another channel, a channel selector past the format) has no text
-/// that says what the store writes: it stays `buffer_swizzle_unsupported`.
-fn store_dst_sel_ok(dst_sel: u16, comps: u8, used: u8) -> bool {
-    (0..u32::from(used.min(4))).all(|i| {
-        let s = (dst_sel >> (3 * i)) & 7;
-        if i < u32::from(comps) { s == sel(i) } else { s == 0 || s == 1 }
-    })
+/// Whether the DST_SEL of a V# gives every channel the format has the data component of its own position: the one case where a store's
+/// gather (`store_sources`, the translated store's) writes what the unit would write with no word, whatever the positions past the format
+/// select (the unit writes only the format's own channels, RDNA 2 ISA 8.1.4: what is written "is controlled by the resource format field").
+fn store_dst_sel_is_identity(dst_sel: u16, comps: u8) -> bool {
+    (0..u32::from(comps.min(4))).all(|i| (dst_sel >> (3 * i)) & 7 == sel(i))
 }
 
 /// The format id (32 bits per component, four components) that types the null slot of an unbound V# for a code of this number class
@@ -1014,18 +1005,22 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     let all_own = mine.iter().all(|t| t.own_format.is_some());
     let mixed = own.is_some() && !all_own;
     let unified = if unbound { unbound_format(class) } else { own.unwrap_or(u16::from(v.format)) };
+    // A store gathers all four channels of the element by the V#'s DST_SEL (`store_sources`), whatever number of components its instruction
+    // supplies (a channel it does not supply is 0 unless DST_SEL names a constant for it): the word is made for the four positions.
+    let store_by_v = mine.iter().any(|t| t.store && t.own_format.is_none());
+    let used_by_v = if store_by_v { 4 } else { used };
     let m = if unbound {
         map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
     } else if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
         if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format)) || (vulkan(f).is_none() && f != u16::from(v.format))) {
             return Err(refusal::SWIZZLE_UNSUPPORTED);
         }
-        let by_v = map_used_watched(u16::from(v.format), v.dst_sel, used, watch)?;
-        let plain = map_used_watched(u16::from(v.format), IDENTITY, used, watch)?;
+        let by_v = map_used_watched(u16::from(v.format), v.dst_sel, used_by_v, watch)?;
+        let plain = map_used_watched(u16::from(v.format), IDENTITY, used_by_v, watch)?;
         let word = if by_v.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { by_v.swizzle };
         Mapped { swizzle: word, ..plain }
     } else {
-        map_used_watched(unified, if all_own { IDENTITY } else { v.dst_sel }, used, watch)?
+        map_used_watched(unified, if all_own { IDENTITY } else { v.dst_sel }, used_by_v, watch)?
     };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
     if unbound {
@@ -1039,12 +1034,18 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
         let info = TexelInfo { stride: m.bytes, index_scale: 0, count: 0, bound: 0, swizzle, lead: 0, back: 0 };
         return Ok((TexelBind::View { format: m.format, range: 0 }, m.class, info));
     }
-    // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions): only the
-    // DST_SELs that name the ISA's own identity for the format (`store_dst_sel_ok`: X000, XY00, XYZ0, or a constant 1 past the format) are
-    // served, the word stays the loads' (`m.swizzle` is not changed); any other selector has no text on what the store writes.
-    if m.swizzle != 0 && mine.iter().any(|t| t.store) && !store_dst_sel_ok(v.dst_sel, m.comps, used) {
-        return Err(refusal::SWIZZLE_UNSUPPORTED);
-    }
+    // A store takes the V#'s DST_SEL as the loads do (the translated store's gather, `rdna::translate` `store_sources`; best evidence, G391,
+    // named there): every DST_SEL value is served, each shape (a component the format has selecting a constant, a permutation of the format's own
+    // channels other than the BGRA twin, a selector for a component past the format) as the one gather says. The word is the loads' word of the
+    // bind block; a resource whose word-taking accesses are all stores and whose in-format positions select themselves has no word to give (the
+    // unit writes what the store gives), which keeps the store of such a resource (the ISA's identity X000, XY00, XYZ0, or constants past the
+    // format) as it was.
+    let loads_by_v = mine.iter().any(|t| !t.store && t.own_format.is_none());
+    let m = if store_by_v && !loads_by_v && !m.twin && store_dst_sel_is_identity(crate::gpu::desc::effective_dst_sel(v.dst_sel), m.comps) {
+        Mapped { swizzle: 0, ..m }
+    } else {
+        m
+    };
     // What a texel buffer view of the card cannot serve, each by the rule that says so (Vulkan, "Buffer Views" and "Format features"):
     // * the value's class: a view's format has one numeric type and the shader's image variable one sampled type that must match it
     //   (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's). A load or store whose code uses the value as
@@ -1710,8 +1711,9 @@ mod tests {
         assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, BGRA ^ IDENTITY)));
         // Without the MTBUF access it is the BGRA twin and no word, as before.
         assert_eq!(view(&v, &[&plain]), Ok((vk::Format::B8G8R8A8_UNORM, 0)));
-        // A store applies no swizzle the ISA defines (Table 31 gives the store-format DST_SEL as the resource's, with no text on what it does).
-        assert_eq!(view(&v, &[&own, &store]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // A store takes the V#'s word as the loads do (Table 31 gives the store-format DST_SEL as the resource's; the translated store gathers by it):
+        // the MTBUF access of the resource has the identity whatever the word is, so the view is the plain format and the word is the store's.
+        assert_eq!(view(&v, &[&own, &store]), Ok((vk::Format::R8G8B8A8_UNORM, BGRA ^ IDENTITY)));
         // The identity changes nothing; a format of its own that is not the V#'s has no one view with a swizzle.
         v.dst_sel = IDENTITY;
         assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, 0)));
@@ -1733,36 +1735,43 @@ mod tests {
         [0, 256 << 16 | u32::from(swizzle_enable) << 31, 256, u32::from(dst_sel) | u32::from(format) << 12 | oob << 28]
     }
 
-    /// Every DST_SEL value of a store4 against a table written from RDNA 2 ISA 8.1.4: the V#'s DST_SEL is served when the base served it (the
-    /// loads' identity form) or when each component the format has selects its own channel and each past it selects the constant 0 (the ISA's
-    /// identity X000, XY00, XYZ0) or 1 (`store_dst_sel_past_format_unwritten`).
+    /// Every DST_SEL value of a store4 against a table written from RDNA 2 ISA 8.1.4 (Table 31: the store-format instructions take the DST_SEL
+    /// from the resource): no value is refused for its swizzle; a V# whose every channel the format has selects its own position (the ISA's
+    /// identity X000, XY00, XYZ0, XYZW, whatever is selected past the format) has no word, any other has the V#'s DST_SEL xor the identity
+    /// for the store's gather (or the BGRA twin's format, which is the swizzle).
     #[test]
     fn store_dst_sel_every_value() {
         let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
-        let mut served_new = 0;
+        let (mut identity, mut word, mut twins) = (0, 0, 0);
         for format in [20u16, 62, 72, 75, 56] {
             let comps = map(format, IDENTITY).unwrap().comps;
             for dst in 0..4096u16 {
                 let eff = crate::gpu::desc::effective_dst_sel(dst);
-                let base_served = map_used(format, dst, 4).map(|m| m.swizzle == 0);
-                let identity_by_isa = (0..4u32).all(|i| {
-                    let s = (eff >> (3 * i)) & 7;
-                    if i < u32::from(comps) { s == sel(i) } else { s <= 1 }
-                });
+                let base_served = map_used(format, dst, 4);
                 let got = live_store_view(live_v_sharp(dst, format, false, 0), true, &all, 4);
-                // (The oracle: a refusal of the format or other names is as the base's; the swizzle refusal is the table's.)
-                let want_refused = base_served == Ok(false) && !identity_by_isa;
-                assert_eq!(got == Err(refusal::SWIZZLE_UNSUPPORTED), want_refused, "format {format} dst_sel {dst:#05x}");
-                if base_served == Ok(false) && identity_by_isa {
-                    served_new += 1;
-                    assert!(got.is_ok(), "format {format} dst_sel {dst:#05x}: {got:?}");
+                assert_ne!(got, Err(refusal::SWIZZLE_UNSUPPORTED), "format {format} dst_sel {dst:#05x}");
+                // (A refusal of the format or other names is as the base's.)
+                assert_eq!(got.is_ok(), base_served.is_ok(), "format {format} dst_sel {dst:#05x}: {got:?}");
+                let Ok((_, _, info)) = got else { continue };
+                let twin = base_served.unwrap().twin;
+                let in_format_identity = (0..u32::from(comps)).all(|i| (eff >> (3 * i)) & 7 == sel(i));
+                if twin {
+                    twins += 1;
+                    assert_eq!(info.swizzle, 0, "format {format} dst_sel {dst:#05x}: the twin's format is the swizzle");
+                } else if in_format_identity {
+                    identity += 1;
+                    assert_eq!(info.swizzle, 0, "format {format} dst_sel {dst:#05x}");
+                } else {
+                    word += 1;
+                    assert_eq!(info.swizzle, (eff ^ IDENTITY) & 0xFFF, "format {format} dst_sel {dst:#05x}");
                 }
             }
         }
-        assert!(served_new > 0);
-        // The ISA's own identities, by name.
+        assert!(identity > 0 && word > 0 && twins > 0);
+        // The ISA's own identities, by name, are served with no word.
         for (format, dst) in [(20u16, 4u16), (62, 4 | 5 << 3), (72, 4 | 5 << 3 | 6 << 6), (62, 4 | 5 << 3 | 1 << 6 | 1 << 9)] {
-            assert!(live_store_view(live_v_sharp(dst, format, false, 0), true, &all, 4).is_ok(), "format {format} dst_sel {dst:#05x}");
+            let (_, _, info) = live_store_view(live_v_sharp(dst, format, false, 0), true, &all, 4).unwrap();
+            assert_eq!(info.swizzle, 0, "format {format} dst_sel {dst:#05x}");
         }
     }
 
@@ -1813,15 +1822,42 @@ mod tests {
         assert_eq!(info.swizzle, (4 | 5 << 3) ^ IDENTITY);
     }
 
-    /// Still refused by name (no text says what the store writes): a component the format has selecting a constant, a permutation of the
-    /// format's own channels, a channel selector for a component past the format.
+    /// `fixlive7b`: the three shapes `fixlive7` refused are served (the translated store gathers the channels by the V#'s DST_SEL): a component
+    /// the format has selecting a constant (FL7-R1), a permutation of the format's own channels (FL7-R2), a selector for a component past the
+    /// format (FL7-R3), on the linear layout (a view or the raw route) and on AMD's swizzled one (the raw route); each with the V#'s DST_SEL xor the
+    /// identity as the word. The shapes past the format that select only constants or the own position are the identity: no word (must change nothing).
     #[test]
-    fn store_dst_sel_without_a_source_stays_refused() {
+    fn store_dst_sel_every_shape_is_served_with_the_word() {
         let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
-        for dst in [4u16 | 0 << 3, 4 | 1 << 3, 5 | 4 << 3, 5 | 4 << 3 | 1 << 9, 4 | 5 << 3 | 4 << 6, 4 | 5 << 3 | 0 << 6 | 6 << 9, 6 | 5 << 3] {
-            assert_eq!(live_store_view(live_v_sharp(dst, 62, false, 0), true, &all, 4), Err(refusal::SWIZZLE_UNSUPPORTED), "dst_sel {dst:#05x}");
-            assert_eq!(live_store_view(live_v_sharp(dst, 62, true, 0), true, &all, 4), Err(refusal::SWIZZLE_UNSUPPORTED), "swizzled, dst_sel {dst:#05x}");
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        // (format 62 has two components.)
+        for (name, dst, word) in [
+            ("R1 Y = 0", 4u16 | 0 << 3, true), ("R1 Y = 1", 4 | 1 << 3, true), ("R2 swap", 5 | 4 << 3, true), ("R2 swap, W = 1", 5 | 4 << 3 | 1 << 9, true),
+            ("R3 X = B", 6 | 5 << 3, true), ("R3 X = A, Y = 1", 7 | 1 << 3, true),
+            ("past the format: Z = R", 4 | 5 << 3 | 4 << 6, false), ("past the format: Z = 0, W = A", 4 | 5 << 3 | 0 << 6 | 6 << 9, false),
+        ] {
+            let want = if word { (dst ^ IDENTITY) & 0xFFF } else { 0 };
+            for (swizzled, card) in [(false, &all as &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool), (false, &none), (true, &all), (true, &none)] {
+                let (_, _, info) = live_store_view(live_v_sharp(dst, 62, swizzled, 0), true, card, 4).unwrap_or_else(|e| panic!("{name} swizzled {swizzled}: {e}"));
+                assert_eq!(info.swizzle, want, "{name} swizzled {swizzled}");
+            }
         }
+        // A four-component format (75): Z = 0, a permutation, and the BGRA twin on an 8-bit one (the format is the swizzle, no word).
+        let (_, _, info) = live_store_view(live_v_sharp(4 | 5 << 3 | 0 << 6 | 7 << 9, 75, false, 0), true, &all, 4).unwrap();
+        assert_eq!(info.swizzle, (4 | 5 << 3 | 0 << 6 | 7 << 9) ^ IDENTITY);
+        let (_, _, info) = live_store_view(live_v_sharp(5 | 6 << 3 | 4 << 6 | 7 << 9, 75, false, 0), true, &all, 4).unwrap();
+        assert_eq!(info.swizzle, (5 | 6 << 3 | 4 << 6 | 7 << 9) ^ IDENTITY);
+        let (bind, _, info) = live_store_view(live_v_sharp(BGRA, 56, false, 0), true, &all, 4).unwrap();
+        assert_eq!((bind, info.swizzle), (TexelBind::View { format: vk::Format::B8G8R8A8_UNORM, range: 65536 }, 0));
+        // The raw route of the twin keeps the BGRA word (the store gathers by it).
+        let (_, _, info) = live_store_view(live_v_sharp(BGRA, 56, false, 0), true, &none, 4).unwrap();
+        assert_eq!(info.swizzle, BGRA ^ IDENTITY);
+        // A resource that is also loaded keeps the loads' word whatever the stores' positions select (one word for the resource).
+        use rdna::translate::fmtplan::TexelAccess;
+        let a = |store| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
+        let v = crate::gpu::desc::Vsharp::decode(&live_v_sharp(4 | 5 << 3, 62, false, 0));
+        let (_, _, info) = texel_view(&Limits::GUARANTEED, &all, &v, &[&a(true), &a(false)], NumClass::Any, true, 256, 65536, 0).unwrap();
+        assert_eq!(info.swizzle, (4 | 5 << 3) ^ IDENTITY);
     }
 
     #[test]

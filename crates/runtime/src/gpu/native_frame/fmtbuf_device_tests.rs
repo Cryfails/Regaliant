@@ -449,6 +449,24 @@ fn encode(id: u16, regs: [u32; 4]) -> u128 {
     bits
 }
 
+/// The registers a formatted store takes through the V#'s DST_SEL (a value of 2 or 3 reads as 1): channel `k` is the constant 0, the constant
+/// 1 of the format's class, or the register of the R, G, B or A the position selects. The identity is the registers.
+fn store_gather(id: u16, dst_sel: u16, regs: [u32; 4]) -> [u32; 4] {
+    let f = format::gfx10(id).expect("format");
+    let one = if matches!(f.num, Num::Uint | Num::Sint) { 1 } else { 1.0f32.to_bits() };
+    let eff = crate::gpu::desc::effective_dst_sel(dst_sel);
+    let mut out = [0u32; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = match (eff >> (3 * k)) & 7 {
+            0 => 0,
+            1 => one,
+            s @ 4..=7 => regs[(s - 4) as usize],
+            _ => unreachable!("effective_dst_sel reads 2 and 3 as 1"),
+        };
+    }
+    out
+}
+
 /// One case: a format, a V#'s stride and a constant offset, where the V#'s range starts in the buffer and how many records it has.
 #[derive(Clone, Copy)]
 struct Case {
@@ -628,7 +646,8 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     let mut want = before.clone();
     for lane in 0..32u32 {
         if let Some(ps) = case.positions(lane) {
-            let bits = encode(case.id, regs[lane as usize]);
+            // (The V#'s DST_SEL: channel k of the element is the source position k names, `rdna::translate` `store_sources`.)
+            let bits = encode(case.id, store_gather(case.id, case.dst_sel, regs[lane as usize]));
             for (i, p) in ps.iter().enumerate() {
                 want[case.base as usize + p] = (bits >> (8 * i)) as u8;
             }
@@ -1289,6 +1308,50 @@ fn a_formatted_store_of_the_isa_identity_writes_the_two_components() {
         Case::new(62, 256, 8, 0, 16).with_dst_sel(4 | 5 << 3 | 1 << 6 | 1 << 9),
     ] {
         check_store(c, case, &l, &no_view, None);
+    }
+}
+
+/// `fixlive7b`: the three DST_SEL shapes of a typed buffer store that `fixlive7` refused, by the raw route (a card with no view), on the linear
+/// layout and on AMD's swizzled one: a component the format has selecting a constant (FL7-R1), a permutation of the format's own channels other
+/// than the BGRA twin (FL7-R2), a selector for a component past the format (FL7-R3). The oracle is the one gather (`store_gather`); the bytes
+/// around the element are as they were. The BGRA twin and the identity (must change nothing) are in the list.
+#[test]
+fn a_formatted_store_gathers_its_channels_by_the_v_sharps_dst_sel() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let (r, g, b, a) = (4u16, 5u16, 6u16, 7u16);
+    let word = |x: u16, y: u16, z: u16, w: u16| x | y << 3 | z << 6 | w << 9;
+    let two = [
+        word(r, g, 0, 0),            // the identity (X, Y, 0, 0)
+        word(r, 0, 0, 0),            // R1: Y constant 0
+        word(r, 1, 0, 0),            // R1: Y constant 1
+        word(0, g, 0, 0),            // R1: X constant 0
+        word(g, r, 0, 0),            // R2: swapped
+        word(g, r, 0, 1),            // R2 with the constant 1 past the format
+        word(r, g, r, a),            // past the format selecting channels: the identity
+        word(b, g, 0, 0),            // R3: X takes the component B the format has no channel for
+        word(a, 1, 0, 0),            // R3: X takes A, Y constant 1
+        word(2, 3, 0, 0),            // 2 and 3 read as the constant 1
+    ];
+    let four = [
+        word(r, g, b, a),            // the identity
+        word(g, b, r, a),            // R2: a 3-cycle
+        word(a, b, g, r),            // R2: reversed
+        word(r, g, 0, 1),            // R1: Z constant 0, W constant 1
+        word(r, 1, b, 0),            // R1: Y constant 1, W constant 0
+        word(b, g, r, a),            // the BGRA twin on an 8-bit format, a permutation otherwise
+    ];
+    for (format, words) in [(62u16, &two[..]), (75, &four[..]), (56, &four[..])] {
+        for &dst in words {
+            for case in [
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst),
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst).swizzled(0, false, 0),
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst).swizzled(1, true, 0),
+            ] {
+                check_store(c, case, &l, &no_view, None);
+            }
+        }
     }
 }
 

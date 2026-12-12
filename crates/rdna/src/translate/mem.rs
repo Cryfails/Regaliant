@@ -3664,33 +3664,43 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     let vd = ins.vdst() as u32;
     let zero = tr.u(0);
     if acc.store {
-        let RawLayout { comps, packed, plain_bits, kind, code } = raw_layout(tr, word)?;
+        let lay = raw_layout(tr, word)?;
+        let RawLayout { comps, packed, plain_bits, kind, .. } = lay;
         let act = tr.active()?;
         let go = e(tr.b.logical_and(b, None, act, inr))?;
-        // The element's bits as up to four dwords: component `k` is the field at its bit offset.
-        let mut d = [zero; 4];
-        for k in 0..4u32 {
-            if k >= u32::from(acc.comps) {
-                break;
-            }
-            let kk = tr.u(k);
-            let has = r_lt(tr, kk, comps)?;
-            let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
-            let v = tr.store_vreg(vd + k)?;
-            let field = raw_encode(tr, v, width, kind)?;
-            let k5 = tr.u(5);
-            let j = r_shr(tr, off, k5)?;
-            let k31 = tr.u(31);
-            let s = r_and(tr, off, k31)?;
-            let placed = r_shl(tr, field, s)?;
-            for jj in 0..=k {
-                let jc = tr.u(jj);
-                let at_j = r_eq(tr, j, jc)?;
-                let hit = e(tr.b.logical_and(b, None, at_j, has))?;
-                let part = r_sel(tr, hit, placed, zero)?;
-                d[jj as usize] = r_or(tr, d[jj as usize], part)?;
-            }
+        // The element's bits as up to four dwords: component `k` is the field at its bit offset. The V#'s DST_SEL (an access that names its own
+        // format has the identity, RDNA 2 ISA Table 31) is the loads' word of the bind block, applied as the loads apply it (`store_sources`): one
+        // uniform branch on the word; the plain side is the store as it was (the components the instruction supplies), the other side encodes
+        // the four channels the selection gives.
+        let mut src = [zero; 4];
+        for (k, s) in src.iter_mut().enumerate().take(acc.comps.min(4) as usize) {
+            *s = tr.store_vreg(vd + k as u32)?;
         }
+        let d = if acc.own_format.is_some() {
+            raw_store_fields(tr, &lay, &src, acc.comps as usize)?
+        } else {
+            let swz = swizzle_of_word(tr, word)?;
+            let any = e(tr.b.i_not_equal(b, None, swz, zero))?;
+            let (merge, b_swz, b_plain) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(any, b_swz, b_plain, []))?;
+            e(tr.b.begin_block(Some(b_plain)))?;
+            let plain = raw_store_fields(tr, &lay, &src, acc.comps as usize)?;
+            let plain_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(b_swz)))?;
+            let one_bits = raw_one_bits(tr, kind)?;
+            let got = store_sources(tr, swz, src, one_bits)?;
+            let swizzled = raw_store_fields(tr, &lay, &got, 4)?;
+            let swz_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(merge)))?;
+            let mut d = [zero; 4];
+            for (j, o) in d.iter_mut().enumerate() {
+                *o = e(tr.b.phi(u, None, [(plain[j], plain_end), (swizzled[j], swz_end)]))?;
+            }
+            d
+        };
         // The element's size in bits (a packed one is one dword).
         let k32 = tr.u(32);
         let k31 = tr.u(31);
@@ -3784,7 +3794,37 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr), None)
 }
 
+/// The element's bits of a raw store as up to four dwords, from the `n` first of the components `src` (register bits): component `k` is the
+/// field of the format at its bit offset in its dword, converted by the format's number kind (`raw_encode`); a component the format lacks has
+/// no field.
+fn raw_store_fields<H: EmissionHook>(tr: &mut T<'_, H>, lay: &RawLayout, src: &[Word; 4], n: usize) -> R<[Word; 4]> {
+    let RawLayout { comps, packed, plain_bits, kind, code } = *lay;
+    let b = tr.t.bool_;
+    let zero = tr.u(0);
+    let mut d = [zero; 4];
+    for k in 0..n.min(4) as u32 {
+        let kk = tr.u(k);
+        let has = r_lt(tr, kk, comps)?;
+        let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
+        let field = raw_encode(tr, src[k as usize], width, kind)?;
+        let k5 = tr.u(5);
+        let j = r_shr(tr, off, k5)?;
+        let k31 = tr.u(31);
+        let s = r_and(tr, off, k31)?;
+        let placed = r_shl(tr, field, s)?;
+        for jj in 0..=k {
+            let jc = tr.u(jj);
+            let at_j = r_eq(tr, j, jc)?;
+            let hit = e(tr.b.logical_and(b, None, at_j, has))?;
+            let part = r_sel(tr, hit, placed, zero)?;
+            d[jj as usize] = r_or(tr, d[jj as usize], part)?;
+        }
+    }
+    Ok(d)
+}
+
 /// The fields of a raw layout word (`fmtplan::raw_word`, from `FMT_RAW_SHIFT` up in the bind word).
+#[derive(Clone, Copy)]
 struct RawLayout {
     comps: Word,
     packed: Word,
@@ -4266,10 +4306,13 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
         return Err("a texel store through a sampled view".into());
     }
     tr.b.capability(Capability::StorageImageWriteWithoutFormat);
+    let zero_bits = tr.u(0);
+    let mut data = [zero_bits; 4];
     let mut comps = Vec::new();
     for k in 0..4u32 {
         comps.push(if k < acc.comps as u32 {
             let v = tr.store_vreg(vd + k)?;
+            data[k as usize] = v;
             e(tr.b.bitcast(comp_ty, None, v))?
         } else {
             match ir.class {
@@ -4282,7 +4325,68 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
     let texel = e(tr.b.composite_construct(res_ty, None, comps))?;
     let act = tr.active()?;
     let go = e(tr.b.logical_and(b, None, act, inr))?;
-    tr.guarded(go, &mut |tr| ok(tr.b.image_write(image, coord, texel, None, [])))
+    // The V#'s DST_SEL (an access that names its own format has the identity, RDNA 2 ISA Table 31): the store takes the same word as the
+    // loads, from the bind block, and applies it as the loads do (`store_sources`). One uniform branch on the word; the plain side is the store as it was.
+    let swz = match (ir.bind, acc.own_format) {
+        (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
+        _ => None,
+    };
+    let Some(swz) = swz else {
+        return tr.guarded(go, &mut |tr| ok(tr.b.image_write(image, coord, texel, None, [])));
+    };
+    let one = if ir.class == NumClass::Float { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+    tr.guarded(go, &mut |tr| {
+        let zero = tr.u(0);
+        let any = e(tr.b.i_not_equal(b, None, swz, zero))?;
+        let (merge, b_swz, b_plain) = (tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(any, b_swz, b_plain, []))?;
+        e(tr.b.begin_block(Some(b_plain)))?;
+        ok(tr.b.image_write(image, coord, texel, None, []))?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(b_swz)))?;
+        let got = store_sources(tr, swz, data, one)?;
+        let mut cs = Vec::new();
+        for g in got {
+            cs.push(e(tr.b.bitcast(comp_ty, None, g))?);
+        }
+        let selected = e(tr.b.composite_construct(res_ty, None, cs))?;
+        ok(tr.b.image_write(image, coord, selected, None, []))?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        Ok(())
+    })
+}
+
+/// The four components a formatted store writes to the element, from the `data` it takes (register bits; a component the instruction does not
+/// supply is 0) through the V#'s DST_SEL (`swz`, the word of the bind block: DST_SEL xor the identity, not 0). BUFFER_STORE_FORMAT_* takes
+/// the DST_SEL from the resource (RDNA 2 ISA 8.1.4, Table 31: "BUFFER_STORE_FORMAT_*  resource  resource"), and the field is a selector
+/// of what each component of the element takes (Table 37: 0 the constant 0, 1 the constant 1, 4 to 7 the data's R, G, B, A; a constant
+/// has meaning only as a value an output position takes), so the store takes the one gather the load does, by the element's position:
+/// channel `k` of the element is the source DST_SEL `k` names (best evidence, G391: no text says the direction of a store's DST_SEL; the
+/// radv code stores a BGRA texel buffer's logical RGBA through the format's swizzle in the descriptor with no swap of its own, which this
+/// reproduces). `one` is the constant 1 of the value's class. A channel past the format has nowhere to go: the unit writes only the
+/// format's own channels.
+fn store_sources<H: EmissionHook>(tr: &mut T<'_, H>, swz: Word, data: [Word; 4], one: Word) -> R<[Word; 4]> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let zero = tr.u(0);
+    let ident = tr.u(super::FMT_IDENTITY_SEL);
+    let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, data))?;
+    let (one_i, four, three, seven) = (tr.u(1), tr.u(4), tr.u(3), tr.u(7));
+    let mut out = [zero; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        let sh = tr.u(3 * k as u32);
+        let s = e(tr.b.shift_right_logical(u, None, sel, sh))?;
+        let s = e(tr.b.bitwise_and(u, None, s, seven))?;
+        let constant = e(tr.b.u_less_than(b, None, s, four))?;
+        let is_one = e(tr.b.i_equal(b, None, s, one_i))?;
+        let cv = e(tr.b.select(u, None, is_one, one, zero))?;
+        let at = e(tr.b.bitwise_and(u, None, s, three))?;
+        let dynv = e(tr.b.vector_extract_dynamic(u, None, v4, at))?;
+        *o = e(tr.b.select(u, None, constant, cv, dynv))?;
+    }
+    Ok(out)
 }
 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.

@@ -3198,13 +3198,13 @@
 1	native_frame/fmtbuf.rs	texel_view	optional	Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)
 1	native_frame/fmtbuf.rs	texel_view	propagation	&'staticstr>{v_sharp_fields(v)?
 1	native_frame/fmtbuf.rs	texel_view	propagation	(back).ok_or(refusal::TEXEL_RANGE_OVER_LIMIT)?
-1	native_frame/fmtbuf.rs	texel_view	propagation	(v.format),IDENTITY,used)?
-1	native_frame/fmtbuf.rs	texel_view	propagation	.format),v.dst_sel,used)?
+1	native_frame/fmtbuf.rs	texel_view	propagation	(v.format),IDENTITY,used_by_v)?
+1	native_frame/fmtbuf.rs	texel_view	propagation	.format),v.dst_sel,used_by_v)?
 1	native_frame/fmtbuf.rs	texel_view	propagation	offsets,stored,raw.is_some())?
-1	native_frame/fmtbuf.rs	texel_view	propagation	}else{v.dst_sel},used)?
+1	native_frame/fmtbuf.rs	texel_view	propagation	}else{v.dst_sel},used_by_v)?
 1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::FORMAT_UNSUPPORTED)
 1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::SWIZZLED_ADDRESSING)
-2	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::SWIZZLE_UNSUPPORTED)
+1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::SWIZZLE_UNSUPPORTED)
 1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::TEXEL_CLASS_MISMATCH)
 1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::TEXEL_OFFSET_NOT_ELEMENT)
 1	native_frame/fmtbuf.rs	texel_view	return	Err(refusal::TEXEL_RANGE_EMPTY)

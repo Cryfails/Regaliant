@@ -450,8 +450,8 @@ struct Imgs {
     unavailable_targets: Vec<u64>,
     expired_load: Option<(u64, Rc<Cell<bool>>)>,
     depth_needs_binding: bool,
-    /// T# words 0 whose texture has this view handle (a view of its own, not the target view that shares the image).
-    views: Vec<(u32, u64)>,
+    /// T# words (0, 2) whose texture has this view handle (a view of its own, not the target view that shares the image).
+    views: Vec<((u32, u32), u64)>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -515,7 +515,7 @@ impl seam::ImageStore for Imgs {
             return Ok(s);
         }
         let mut s = surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
-        if let Some((_, v)) = self.views.iter().find(|(w, _)| *w == t[0]) {
+        if let Some((_, v)) = self.views.iter().find(|(w, _)| *w == (t[0], t[2])) {
             s.view = vk::ImageView::from_raw(*v);
         }
         Ok(s)
@@ -8616,7 +8616,7 @@ mod covcb2t2m2f {
                     ps.image_uses = vec![ImageUses { reach, ..Default::default() }];
                 }
             }
-            r.imgs.views.push((word, tex_view));
+            r.imgs.views.push(((word, 0), tex_view));
             note_view(vk::ImageView::from_raw(tex_view), info(word, self.tex_levels, self.tex_layers, self.volume));
             let slice_count = self.slices.1 - self.slices.0 + 1;
             // (The store's attachment view of the target: its one level and its slices.)
@@ -8762,7 +8762,7 @@ mod covcb2t2m2f {
         };
         let mut plan = Plan { resources: vec![resource(ResKind::ImageTable)], ..Plan::default() };
         let view = 0xB000_0000 + n;
-        r.imgs.views = vec![(word, view)];
+        r.imgs.views = vec![((word, 0), view)];
         note_view(vk::ImageView::from_raw(view), info(word, view_levels, (0, 1), false));
         note_view(vk::ImageView::from_raw(u64::from(word)), info(word, (1, 1), (0, 1), false));
         let words = [word, 0, 0, 9 << 28 | 0x924 | (t.0 << 12) | (t.1 << 16), 0, 0, 0, 0];
@@ -8802,6 +8802,47 @@ mod covcb2t2m2f {
         assert!(shared(&table_draw(301, (2, 3), (2, 2)), 301));
         assert!(!shared(&table_draw(302, (0, 1), (0, 2)), 302), "level 1 is read and written");
         assert!(!shared(&table_draw(303, (1, 1), (1, 1)), 303));
+    }
+
+    /// R3: a stage that stores to level 1 of an image and samples levels `sampled` of it. Disjoint: the draw is taken, the sampled view is read in
+    /// GENERAL and the image's one use is the storage write; meeting: `storage_image_aliased`, as before.
+    fn storage_draw(n: u64, sampled: (u32, u32)) -> (Verdict, Vec<String>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let word = 0x3000_0000 + (n as u32) * 0x100;
+        let mut r = rig();
+        let mut p = (*program(vec![named(GfxStage::Pixel, 1, BindKind::Image), named(GfxStage::Pixel, 2, BindKind::Sampler)], true)).clone();
+        p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+        p.ps_early_tests = true;
+        r.store = Store(Ok(Arc::new(p)));
+        let words = |w2: u32, base: u32, last: u32| Tsharp::decode(&[word, 0, w2, 9 << 28 | 0x924 | (base << 12) | (last << 16), 0, 0, 0, 0]);
+        let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0)), bind(4, BindingKind::Image(1)), bind(5, BindingKind::Sampler(2))],
+            vec![Resolved::Image(words(1, 1, 1)), Resolved::Image(words(0, sampled.0, sampled.0 + sampled.1 - 1)), Resolved::Sampler([2, 0, 0, 0])]);
+        ps.written = vec![true, false, false];
+        *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+        let (store_view, tex_view) = (0xC000_0000 + n * 2, 0xC000_0000 + n * 2 + 1);
+        r.imgs.views = vec![((word, 1), store_view), ((word, 0), tex_view)];
+        note_view(vk::ImageView::from_raw(store_view), info(word, (1, 1), (0, 1), false));
+        note_view(vk::ImageView::from_raw(tex_view), info(word, sampled, (0, 1), false));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, 1 << 12);
+        set(&mut regs, 0x28800, 1);
+        let verdict = r.auto(&regs);
+        (verdict, r.take())
+    }
+
+    #[test]
+    fn covcb2t2m2f_storage_other_level_binds_in_general() {
+        let (verdict, log) = storage_draw(400, (0, 1));
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        let image = 0x3000_0000 + 400 * 0x100;
+        assert!(log.contains(&format!("use image {image} Write")), "{log:?}");
+        assert!(!log.contains(&format!("use image {image} Read")), "the image's one use is the write: {log:?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("Image { binding: 4") && desc.contains("layout: GENERAL"), "{desc}");
+        // Levels 1..=2 of the image meet the stored level 1: the refusal it always was.
+        assert_eq!(storage_draw(401, (1, 2)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
+        assert_eq!(storage_draw(402, (1, 1)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
+        assert_eq!(storage_draw(403, (2, 3)).0, Verdict::Done);
     }
 
     /// Must change nothing: an unrelated texture is read in SHADER_READ_ONLY_OPTIMAL with its Read use, the attachment is in the colour layout.

@@ -10341,13 +10341,13 @@ fn covdesc2t5_a_skipped_draw_notes_the_volume_a_3d_uav_of_a_level_above_0_stores
         r.imgs.uav_span = span;
         let mut ps = io(0xbb, vec![], vec![Resolved::Image(Tsharp::decode(&t))]);
         ps.written = vec![true];
-        let mut unknown = None;
+        let mut unknown = super::super::issue::seam::Unknowns::default();
         {
             let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
             note_stage_writes(&ps, &mut cx, &mut unknown);
         }
         let covered = |range: GuestRange| r.unrun.images.overlaps(range.base, range.base + range.len);
-        (unknown, covered(GuestRange { base: want.base + want.len - 4, len: 4 }), covered(GuestRange { base: own.base + own.len, len: 4 }))
+        (unknown.cause(), covered(GuestRange { base: want.base + want.len - 4, len: 4 }), covered(GuestRange { base: own.base + own.len, len: 4 }))
     };
     // The store holds the volume: its whole span is the skipped draw's write.
     let (unknown, volume_end, past_window) = note(Some(Ok(srv)), uav);

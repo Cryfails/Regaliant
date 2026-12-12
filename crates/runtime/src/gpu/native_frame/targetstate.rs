@@ -280,7 +280,9 @@ mod tests {
     fn a_bound_depth_plane_keeps_every_effect_bit_refused() {
         // DB_Z_INFO.FORMAT Z_16 (1), then a stencil-only plane (DB_STENCIL_INFO.FORMAT 1): each is a plane that is bound.
         for (z, s) in [(1u32, 0u32), (3, 1), (0, 1)] {
-            // The copy parameters (bits 7 to 11) alone are read by no copy: admitted (`depth_block::render_control_allowed`); beside a copy bit they refuse.
+            // The copy parameters (bits 7 to 11) alone are read by no copy: admitted (`depth_block::render_control_allowed`); beside a copy bit the draw is a
+            // copy (covdbs4) and the copy's own rule names what this draw lacks (this one writes a two channel colour slot of 0xF: `db_copy_target`, or the plane
+            // is absent); a bit above 13 has no field and keeps the refusal.
             for bit in [1u32 << 2, 1 << 3, (1 << 7) | (1 << 2), (1 << 8) | (1 << 3), (1 << 11) | (1 << 2), PS_INVOKE_DISABLE | (1 << 3), 1 << 14] {
                 let mut r = one_slot(0, 7, 0);
                 set(&mut r, 0x28040, z);
@@ -288,15 +290,23 @@ mod tests {
                 set(&mut r, 0x2801C, (63 << 16) | 63);
                 set(&mut r, 0x28000, bit);
                 assert!(plane_bound(&r));
-                assert_eq!(targets::decode(&r, sel(&r)), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED), "plane {z} {s} bit {bit:#x}");
+                let got = targets::decode(&r, sel(&r));
+                if bit == 1 << 14 {
+                    assert_eq!(got, Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED), "plane {z} {s} bit {bit:#x}");
+                } else {
+                    assert!(matches!(got, Err(e) if e.starts_with("db_copy_")), "plane {z} {s} bit {bit:#x}: {got:?}");
+                }
             }
-            // The same with no colour slot and a plane bound: the attachless name.
+            // The same with no colour slot and a plane bound: the copy is bound to the plane it reads (covdbs4c) and has no colour surface to write, the copy's own
+            // name (a plane the draw does not copy still reads as it did: a depth or stencil clear alone is the attachless row, tested above).
             let mut r = Regs::new();
             set(&mut r, 0x28034, (64 << 16) | 64);
             set(&mut r, 0x28040, z);
             set(&mut r, 0x28044, s);
             set(&mut r, 0x28000, 1 << 2);
-            assert_eq!(targets::decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "plane {z} {s}");
+            // The depth copy of a stencil-only plane has no depth plane to read.
+            let want = if z == 0 { refusal::DB_COPY_PLANE_ABSENT } else { refusal::DB_COPY_TARGET };
+            assert_eq!(targets::decode(&r, ColorSelect::of(&r, 0)), Err(want), "plane {z} {s}");
         }
     }
 

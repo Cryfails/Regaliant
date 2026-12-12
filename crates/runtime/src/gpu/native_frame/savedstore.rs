@@ -213,7 +213,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, generated: Default::default(), geometry: None })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, generated: Default::default(), geometry: None, copy: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -620,6 +620,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).rect_form(req)
     }
 
+    fn copy_form(&self, req: &super::forms::CopyRequest<'_>) -> super::forms::Form {
+        (**self).copy_form(req)
+    }
+
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         (**self).compute_refusal(packet)
     }
@@ -759,6 +763,21 @@ impl ShaderStore for SavedStore {
 
     fn rect_form(&self, req: &super::forms::RectRequest<'_>) -> super::forms::Form {
         self.forms.lookup_rect(req)
+    }
+
+    fn copy_form(&self, req: &super::forms::CopyRequest<'_>) -> super::forms::Form {
+        // The store's exact specialization of the vertex stage a copy form in a rasterizer form makes again (as `second_form`: the stored program's own layout).
+        let keys = self.shared.then(|| [req.shared, req.rt]);
+        let stored = |stage: rdna::translate::Stage, hash: u64| {
+            let shader = match stage {
+                rdna::translate::Stage::Vertex => req.base.vertex,
+                _ => req.base.pixel?,
+            };
+            self.store.replay_graphics_table_spec(shader, stage, hash, keys).cloned()
+        };
+        self.forms.lookup_copy(&super::forms::CopyRequest {
+            vertex: req.vertex, rect: req.rect, kernel: req.kernel, pa: req.pa, provoking_last: req.provoking_last, shared: req.shared, rt: req.rt, stored: Some(&stored), base: req.base,
+        })
     }
 
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {

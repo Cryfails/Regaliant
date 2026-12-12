@@ -255,7 +255,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }),
             Err(e) => Err(e),
         }
     }
@@ -593,6 +593,13 @@ impl seam::ImageStore for Imgs {
     fn depth_planned(&self, _: &Regs) -> bool {
         !self.depth_needs_binding
     }
+    /// The plane view of a copy draw (covdbs4): the depth attachment's own image, the view named by the aspect and layers asked for.
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("plane_view {base:#x} {aspect:?} {layers:?} {arrayed}"));
+        let mut s = surface(base, if aspect == vk::ImageAspectFlags::DEPTH { vk::Format::D32_SFLOAT } else { vk::Format::S8_UINT }, aspect);
+        s.view = vk::ImageView::from_raw(0x5000_0000 + aspect.as_raw() as u64);
+        Ok(s)
+    }
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
     }
@@ -715,6 +722,12 @@ thread_local! {
 }
 
 thread_local! {
+    /// The answer of the test store's `copy_form`, and the (rect, kernel) of every request it was asked.
+    static COPY_ANSWER: RefCell<Option<super::super::forms::Form>> = const { RefCell::new(None) };
+    static ASKED_COPIES: RefCell<Vec<(bool, rdna::kernels::plane_copy::CopyKernel, rdna::translate::PaForm, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     /// The answer of the test store's `second_form`, and the keys it was asked for.
     static FORM_ANSWER: RefCell<Option<super::super::forms::Form>> = const { RefCell::new(None) };
     static ASKED_FORMS: RefCell<Vec<super::super::forms::FormKey>> = const { RefCell::new(Vec::new()) };
@@ -724,6 +737,10 @@ impl ShaderStore for Store {
     fn rect_form(&self, _req: &super::super::forms::RectRequest<'_>) -> super::super::forms::Form {
         ASKED_RECTS.with(|a| *a.borrow_mut() += 1);
         RECT_ANSWER.with(|a| a.borrow().clone()).unwrap_or(super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE))
+    }
+    fn copy_form(&self, req: &super::super::forms::CopyRequest<'_>) -> super::super::forms::Form {
+        ASKED_COPIES.with(|a| a.borrow_mut().push((req.rect, req.kernel, req.pa, req.provoking_last)));
+        COPY_ANSWER.with(|a| a.borrow().clone()).unwrap_or(super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE))
     }
     fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
         ASKED_FORMS.with(|a| a.borrow_mut().push(req.key));
@@ -761,6 +778,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         form: None,
         generated: Default::default(),
         geometry: None,
+        copy: None,
     })
 }
 
@@ -3379,7 +3397,8 @@ fn ps_invoke_disable_with_no_plane_bound_is_a_rasterizer_discard_and_with_a_plan
     set(&mut regs, 0x28040, 1);
     set(&mut regs, 0x2801C, (2159 << 16) | 3839);
     set(&mut regs, 0x28000, 1 << 2);
-    assert_eq!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+    // (A copy draw of the bound plane is covdbs4's: it is no longer a DB_RENDER_CONTROL refusal, `targets::depth_block::copy_of` names what it lacks.)
+    assert_ne!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED));
     set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
     assert!(!state(&regs, 1).unwrap().rasterizer_discard);
 }
@@ -9960,4 +9979,262 @@ fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_st
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Depth and stencil copies (covdbs4): DB_RENDER_CONTROL.DEPTH_COPY and STENCIL_COPY through the copy form
+// ---------------------------------------------------------------------------------------------
+
+/// The copy form the fake store answers: vertex 77, plane fetch fragment 78, the plane set's layouts 21 and 22.
+fn copy_answer(r: &Rig, plane: rdna::kernels::plane_copy::Plane, geometry: Option<u64>) -> super::super::forms::Form {
+    // The copy form keeps the stored program's vertex bindings (the copy replaces the pixel stage only).
+    let base = r.store.0.clone().expect("the rig's stored program");
+    let bind = super::super::issue::seam::CopyBind { layout: vk::PipelineLayout::from_raw(21), set_layout: vk::DescriptorSetLayout::from_raw(22) };
+    let mut p = super::super::forms_copy::copy_program(&base, plane, vk::ShaderEXT::from_raw(77), geometry.map(vk::ShaderEXT::from_raw), vk::ShaderEXT::from_raw(78), bind, false);
+    super::super::forms::Form::Ready(Arc::new(p))
+}
+
+/// The registers of a depth copy: the rig's draw, a one-component float colour slot 0, a depth plane that is neither tested nor written, DEPTH_COPY or
+/// STENCIL_COPY (`db`).
+fn copy_regs(db: u32) -> Regs {
+    let mut regs = regs_with_depth(0x10d0980000, 0, false);
+    // COLOR_32, FLOAT: the one-component colour surface the depth copy writes.
+    set(&mut regs, 0x28C70, (4 << 2) | (7 << 8) | (1 << 18));
+    set(&mut regs, 0x28000, db);
+    regs
+}
+
+/// A depth copy draw is drawn through the copy form: the form is asked for once with the plane's kernel, its vertex and fragment objects are bound in
+/// place of the stored program's, the game's pixel textures are not bound, the plane's view is set 1 of the form's extended layout, and the depth image is
+/// held read-only while it is sampled. Must change nothing: the same draw without the copy bit asks for no form, binds the stored program and sets no set 1.
+#[test]
+fn covdbs4_copy_draw_binds_kernel_and_plane_set() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use rdna::kernels::plane_copy::{CopyKernel, Plane};
+    let run = |db: u32| {
+        let mut r = rig();
+        script_rect(&mut r);
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, None)));
+        let regs = copy_regs(db);
+        let verdict = r.auto(&regs);
+        r.close();
+        (verdict, r.take())
+    };
+    let (verdict, log) = run(0x10 | 4);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    let kernel = CopyKernel { plane: Plane::Depth, ms: false, arrayed: false, float32_exact: super::super::images::plane_float32_exact() };
+    assert_eq!(ASKED_COPIES.with(|a| a.borrow().clone()), vec![(false, kernel, rdna::translate::PaForm::default(), false)]);
+    assert!(log.iter().any(|l| l == "shaders 77 Some(78)"), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("plane_view") && l.contains("DEPTH")), "{log:#?}");
+    // Set 1 of the extended layout holds the plane's view; the game's pixel textures are not bound.
+    assert_eq!(log.iter().filter(|l| l.starts_with("set 22 1 ") && l.contains("DepthRead")).count(), 1, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("desc ")).map(|l| l.matches("Image {").count()).sum::<usize>(), 0, "{log:#?}");
+    assert_eq!(count(&log, "draw"), 1, "{log:#?}");
+    // Two copy draws of the same plane are one rendering instance and bind the plane each.
+    let mut r = rig();
+    script_rect(&mut r);
+    COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, None)));
+    let regs = copy_regs(0x10 | 4);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "draw"), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("set 22 1 ")).count(), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin")).count(), 1, "{log:#?}");
+    // The stencil copy asks for the stencil kernel.
+    let mut r = rig();
+    script_rect(&mut r);
+    ASKED_COPIES.with(|a| a.borrow_mut().clear());
+    COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Stencil, None)));
+    let mut regs = regs_with_depth(0x10d0980000, 0, true);
+    set(&mut regs, 0x28C70, (1 << 2) | (4 << 8) | (1 << 18));
+    set(&mut regs, 0x28000, 0x10 | 8);
+    let verdict = r.auto(&regs);
+    let log = r.take();
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(ASKED_COPIES.with(|a| a.borrow().clone()), vec![(false, CopyKernel { plane: Plane::Stencil, ms: false, arrayed: false, float32_exact: kernel.float32_exact }, rdna::translate::PaForm::default(), false)]);
+    assert!(log.iter().any(|l| l.starts_with("plane_view") && l.contains("STENCIL")), "{log:#?}");
+    // A form still being built holds the draw back; one the builder refused names itself. Nothing is drawn.
+    for (answer, name) in [(super::super::forms::Form::Pending, "form_pending"), (super::super::forms::Form::Refused("copy_layered_unoffered"), "copy_layered_unoffered")] {
+        let mut r = rig();
+        script_rect(&mut r);
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(answer));
+        assert_eq!(r.auto(&copy_regs(0x10 | 4)), Verdict::Skip(name));
+        assert!(r.take().iter().all(|l| !l.starts_with("draw")));
+    }
+    // Must change nothing: the same draw without a copy bit (and with the copy parameters set) asks for no form and binds the stored program.
+    for db in [0x10u32, 0x10 | 0xF80] {
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        let (verdict, log) = run(db);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert!(ASKED_COPIES.with(|a| a.borrow().is_empty()));
+        assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("plane_view") || l.starts_with("set 22")), "{log:#?}");
+    }
+}
+
+/// A copy replaces the game's pixel stage, so the stage must have no effect but its colour: the exports and kill of DB_SHADER_CONTROL, alpha to mask, a
+/// memory write (or one not shown) and a pixel stage that is not invoked each stop the draw by name; a plain one passes. WhatIf names itself.
+#[test]
+fn covdbs4_copy_program_effects() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let pair = |_: u64| {
+        let (vertex, pixel, _) = textured(0x1000, 0x10_0100);
+        StagePair { vertex, pixel, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }
+    };
+    let regs_of = |shader: u32, db: u32| {
+        let mut r = regs_with_depth(0x10d0980000, 0, false);
+        set(&mut r, 0x2880C, shader);
+        set(&mut r, 0x28000, db);
+        r
+    };
+    // A plain pixel stage passes, takes the stage out of the pair and keeps its hash for the store's key.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, 0x10 | 4)), Ok(()));
+    assert!(p.copy && p.pixel.is_none() && p.pixel_off == Some(0xbb));
+    // Each effect bit: Z_EXPORT 0, STENCIL_TEST_VAL 1, STENCIL_OP_VAL 2, KILL 6, COVERAGE_TO_MASK 7, MASK_EXPORT 8.
+    for bit in [0u32, 1, 2, 6, 7, 8] {
+        let mut p = pair(0);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(1 << bit, 0x10 | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS), "DB_SHADER_CONTROL bit {bit}");
+        assert!(!p.copy);
+    }
+    // A memory write, or a program whose writes are not shown.
+    for writes in [Some(true), None] {
+        let mut p = pair(0);
+        p.pixel.as_mut().unwrap().writes_memory = writes;
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, 0x10 | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS), "{writes:?}");
+    }
+    // A pixel stage that is not invoked (PS_INVOKE_DISABLE with the plane bound) leaves nothing to write the colour.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, PS_INVOKE_DISABLE | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS));
+    // WhatIf has no receipt for the copy form.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<true>(&mut p, &regs_of(0, 0x10 | 4)), Err(targets::refusal::DB_COPY_WHAT_IF));
+    // Must change nothing: a draw with no copy bit keeps its pixel stage whatever its program does, WhatIf included.
+    for shader in [0u32, 1, 1 << 6, 0x1C7] {
+        for what_if in [false, true] {
+            let mut p = pair(0);
+            let r = regs_of(shader, 0x10 | 0xF80);
+            let done = if what_if { dbcopy::take_pixel::<true>(&mut p, &r) } else { dbcopy::take_pixel::<false>(&mut p, &r) };
+            assert_eq!(done, Ok(()));
+            assert!(!p.copy && p.pixel.is_some() && p.pixel_off.is_none());
+        }
+    }
+}
+
+/// covdbs4c: the game's own export is what the copy replaces. The game's pixel stage must write colour slot 0 (its export mask and SPI_SHADER_COL_FORMAT's
+/// nibble 0) and no other written slot, as radeonsi's copy program exports MRT0 alone; a draw with no pixel program has no export at all. Each is
+/// `db_copy_target`. Must change nothing: slot 0 alone passes, and a second export whose format nibble is 0 is no written slot.
+#[test]
+fn covdbs4_copy_game_export() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let pair = |mrt_mask: u32| {
+        let (vertex, mut pixel, _) = textured(0x1000, 0x10_0100);
+        pixel.as_mut().unwrap().mrt_mask = mrt_mask;
+        StagePair { vertex, pixel, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }
+    };
+    let regs_of = |col_format: u32| {
+        let mut r = regs_with_depth(0x10d0980000, 0, false);
+        // Every slot's channels are enabled (CB_TARGET_MASK and CB_SHADER_MASK), so the export mask and the format nibbles alone say which slots the game writes.
+        set(&mut r, 0x28238, 0xFFFF_FFFF);
+        set(&mut r, 0x2823C, 0xFFFF_FFFF);
+        set(&mut r, 0x28714, col_format);
+        set(&mut r, 0x28000, 0x10 | 4);
+        r
+    };
+    let target = Err(targets::refusal::DB_COPY_TARGET);
+    // Slot 0 alone.
+    let mut p = pair(0b1);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), Ok(()));
+    assert!(p.copy);
+    // The game exports slot 1 only, or slots 0 and 1 with both formats set: the copy would write a slot the game does not, or leave one the game writes.
+    for (mask, col) in [(0b10, 0x40u32), (0b10, 0x44), (0b11, 0x44), (0b110, 0x444)] {
+        let mut p = pair(mask);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(col)), target, "export mask {mask:#b}, SPI_SHADER_COL_FORMAT {col:#x}");
+        assert!(!p.copy);
+    }
+    // SPI_SHADER_COL_FORMAT's nibble 0 is ZERO: the game exports nothing from slot 0.
+    let mut p = pair(0b1);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x0)), target);
+    // A second export whose format nibble is ZERO is no written slot: slot 0 alone.
+    let mut p = pair(0b11);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), Ok(()));
+    // No pixel program at all: no export, no source says the colour block receives the copy.
+    let mut p = pair(0b1);
+    p.pixel = None;
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), target);
+    assert!(!p.copy);
+    // Must change nothing: no copy bit, any export, any pixel stage.
+    for (mask, col, none) in [(0b10u32, 0x40u32, false), (0b11, 0x44, false), (0b1, 0x0, false), (0b1, 0x4, true)] {
+        let mut p = pair(mask);
+        if none {
+            p.pixel = None;
+        }
+        let mut r = regs_of(col);
+        set(&mut r, 0x28000, 0x10 | 0xF80);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &r), Ok(()));
+        assert!(!p.copy && p.pixel.is_some() != none && p.pixel_off.is_none());
+    }
+}
+
+/// covdbs4c: a rect-list copy asks the store's copy form with `rect` and the draw's provoking vertex (the rect geometry stage's layer and viewport index); a
+/// copy that also needs a generated pixel-stage output (the depth offset of a point or line, POLY_OFFSET_PARA_ENABLE with a depth plane) stops by name before any
+/// form is asked (`db_copy_pixel_output`). Must change nothing: the same point draw with no offset words asks the plain form.
+#[test]
+fn covdbs4_copy_rect_and_pixel_output() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use rdna::kernels::plane_copy::{CopyKernel, Plane};
+    use rdna::translate::PaForm;
+    let kernel = CopyKernel { plane: Plane::Depth, ms: false, arrayed: false, float32_exact: super::super::images::plane_float32_exact() };
+    let run = |setup: &dyn Fn(&mut Regs)| {
+        let mut r = rig();
+        script_rect(&mut r);
+        // The geometry stage (the rect form) and the last provoking vertex (the device states `provoking_last` offers).
+        r.msaa.set(Some(Capabilities { geometry_shader: true, provoking_last: true, ..Default::default() }));
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, Some(88))));
+        let mut regs = copy_regs(0x10 | 4);
+        setup(&mut regs);
+        let verdict = r.auto(&regs);
+        (verdict, ASKED_COPIES.with(|a| a.borrow().clone()), r.take())
+    };
+    // A rect list (type 17, and type 7), the first provoking vertex and the last.
+    for ty in [17u32, 7] {
+        for last in [false, true] {
+            let (verdict, asked, log) = run(&|regs| {
+                regs.set(Space::Uc, 0x242, ty);
+                set(regs, 0x28A6C, if ty == 7 { 3 } else { 4 });
+                let mode = targets::ctx(regs, 0x28814);
+                set(regs, 0x28814, if last { mode | 1 << 19 } else { mode & !(1 << 19) });
+            });
+            assert_eq!(verdict, Verdict::Done, "type {ty} last {last}: {log:#?}");
+            assert_eq!(asked, vec![(true, kernel, PaForm::default(), last)], "type {ty} last {last}");
+        }
+    }
+    // A triangle list is no rect form.
+    let (verdict, asked, _) = run(&|_| {});
+    assert_eq!(verdict, Verdict::Done);
+    assert_eq!(asked, vec![(false, kernel, PaForm::default(), false)]);
+    // A point list with the parallel depth offset (a nonzero front scale) and a depth plane: the offset is a pixel-stage output the copy has no form of.
+    let points = |offset: bool| move |regs: &mut Regs| {
+        regs.set(Space::Uc, 0x242, 1);
+        set(regs, 0x28A6C, 0);
+        let mode = targets::ctx(regs, 0x28814);
+        set(regs, 0x28814, mode | 1 << 13);
+        // One pixel (8 by 8 eighths, limits wide): a size of zero is its own refusal.
+        set(regs, 0x28A00, 8 | (8 << 16));
+        set(regs, 0x28A04, 0xFFFF_0000);
+        if offset {
+            set(regs, 0x28B80, 1.0f32.to_bits());
+        }
+    };
+    let (verdict, asked, log) = run(&points(true));
+    assert_eq!(verdict, Verdict::Skip(targets::refusal::DB_COPY_PIXEL_OUTPUT), "{log:#?}");
+    assert!(asked.is_empty());
+    // Must change nothing: the offset words zero (the bit alone is no output).
+    let (verdict, asked, log) = run(&points(false));
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(asked.len(), 1);
 }

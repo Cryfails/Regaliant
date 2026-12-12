@@ -2885,6 +2885,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.depth_compare_format(_format)
     }
 
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        self.shared.lock_images().0.depth_plane_view(base, aspect, layers, arrayed)
+    }
+
     fn written(&self, base: u64) -> Option<Surface> {
         self.shared.lock_images().0.written(base)
     }

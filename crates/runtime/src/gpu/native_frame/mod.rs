@@ -88,6 +88,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod forms;
 mod rectgs;
+pub mod forms_copy;
 pub mod stagedecode;
 mod probe_seal;
 pub mod savedstore;
@@ -1055,6 +1056,8 @@ mod pm4_min_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod forms_copy_device_tests;
 #[cfg(test)]
 mod cp4refuse_tests;
 #[cfg(test)]

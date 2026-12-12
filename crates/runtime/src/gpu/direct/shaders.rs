@@ -189,6 +189,36 @@ impl Device {
         unsafe { self.shaders.destroy_shader(shader, None) };
     }
 
+    /// Whether the device offers the geometry stage (`Capabilities::geometry_shader`, the device's own report): a rect-list form needs it.
+    pub(crate) fn offers_geometry(&self) -> bool {
+        self.capabilities.geometry_shader
+    }
+
+    /// The two stage objects of a rect-list form (`native_frame::forms`): a vertex object made again from the stored program's module with the
+    /// geometry stage as its next stage (VK_EXT_shader_object: `nextStage` names the stages that may be bound after it), and the geometry object
+    /// (`rdna::translate::gs::rect_list_gs`) whose next stage is the fragment stage when the draw has one. Both are unlinked against the stored
+    /// program's `interface`, like every stored stage object, and `vkCreateShadersEXT` needs no host synchronization, so the form worker calls it
+    /// while the frame thread records. A device without the geometry stage is refused (`ERROR_FEATURE_NOT_PRESENT`, named by the caller).
+    pub(crate) unsafe fn create_rect_form(
+        &self, interface: &Interface<'_>, vertex: &[u32], vertex_subgroup: Option<u32>, geometry: &[u32], pixel: bool,
+    ) -> Result<(vk::ShaderEXT, vk::ShaderEXT), vk::Result> {
+        use vk::ShaderStageFlags as Stage;
+        if !self.capabilities.geometry_shader {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        // The byte view keeps the original u32 pointer alignment and exact words.
+        let bytes = |words: &[u32]| unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        let v = unsafe { self.create_stage(interface, Stage::VERTEX, Stage::GEOMETRY, vk::ShaderCodeTypeEXT::SPIRV, bytes(vertex), vertex_subgroup) }?;
+        let after = if pixel { Stage::FRAGMENT } else { Stage::empty() };
+        match unsafe { self.create_stage(interface, Stage::GEOMETRY, after, vk::ShaderCodeTypeEXT::SPIRV, bytes(geometry), None) } {
+            Ok(g) => Ok((v, g)),
+            Err(e) => {
+                unsafe { self.shaders.destroy_shader(v, None) };
+                Err(e)
+            }
+        }
+    }
+
     /// Prepare stages before entering a timed window. The caller supplies the
     /// final module words, live layouts and the same subgroup request used for
     /// the corresponding stage. These inputs must be valid for this device.

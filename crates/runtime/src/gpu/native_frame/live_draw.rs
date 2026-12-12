@@ -331,8 +331,8 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
         self.seg().set_state(cb, old, new)
     }
-    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
-        self.seg().bind_shaders(cb, vertex, pixel)
+    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
+        self.seg().bind_shaders(cb, vertex, pixel, geometry)
     }
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.seg().push_descriptors(cb, layout, writes)
@@ -360,6 +360,10 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, first_instance: u32) {
         self.touch();
         self.seg().draw_first(cb, vertices, instances, first_instance)
+    }
+    fn draw_offset(&mut self, cb: vk::CommandBuffer, indexed: bool, count: u32, instances: u32, first_instance: u32, vertex_offset: i32) {
+        self.touch();
+        self.seg().draw_offset(cb, indexed, count, instances, first_instance, vertex_offset)
     }
     fn sized_index_binding(&self) -> bool {
         self.segr().sized_index_binding()
@@ -462,7 +466,7 @@ mod tests {
         }
         fn end_rendering(&mut self, _cb: vk::CommandBuffer) {}
         fn set_state(&mut self, _cb: vk::CommandBuffer, _old: Option<&EmitState>, _new: &EmitState) {}
-        fn bind_shaders(&mut self, _cb: vk::CommandBuffer, _v: vk::ShaderEXT, _p: Option<vk::ShaderEXT>) {}
+        fn bind_shaders(&mut self, _cb: vk::CommandBuffer, _v: vk::ShaderEXT, _p: Option<vk::ShaderEXT>, _g: vk::ShaderEXT) {}
         fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _l: vk::PipelineLayout, _w: &[DescWrite]) {}
         fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _l: vk::PipelineLayout, _b: [u32; 2]) {}
         fn draw(&mut self, _cb: vk::CommandBuffer, _v: u32, _i: u32) {
@@ -471,6 +475,7 @@ mod tests {
         fn sized_index_binding(&self) -> bool { true }
         fn bind_index(&mut self, _cb: vk::CommandBuffer, _range: BufRef, _t: vk::IndexType) {}
         fn draw_indexed(&mut self, _cb: vk::CommandBuffer, _c: u32, _i: u32) {}
+        fn draw_offset(&mut self, _cb: vk::CommandBuffer, _indexed: bool, _c: u32, _i: u32, _f: u32, _o: i32) {}
         fn draw_indexed_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}
         fn draw_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}
         fn draw_indexed_indirect_count(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _cbuf: vk::Buffer, _co: u64, _m: u32, _s: u32) {}

@@ -428,7 +428,30 @@ fn all_five_catalogues_use_one_audit() {
                 prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
                 ..predicted_extent
             };
-            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)], &draw_retired).unwrap();
+            // covvgt: the VGT rows whose masks, names or output classes changed with the rules they describe (the part and the check stay).
+            let csv = |text: &str| -> &'static str { Box::leak(format!("\"{}\"", text.replace('"', "\"\"")).into_boxed_str()) };
+            let vgt_field = |part: &'static str, prerequisite: &'static str| RowKey {
+                family: "wifdraw", owner: "draw/vgt.rs::observe/what_if => draw/vgt.rs::predicate::changed_bits",
+                check: "draw.vgt.field", part, prerequisite,
+            };
+            let field_rename = |part: &'static str, before: &str, after: &str| {
+                (vgt_field(part, csv(&format!("selected geometry and {before}"))), vgt_field(part, csv(&format!("selected geometry and {after}"))))
+            };
+            let output_primitive = |prerequisite| RowKey {
+                family: "wifdraw", owner: "draw/vgt.rs::out_prim_class => draw/vgt.rs::predicate::output_primitive_check",
+                check: "draw.vgt.output_primitive", part: "0", prerequisite,
+            };
+            let renames = [
+                (old, selection), (predicted_extent, guarded_extent),
+                field_rename("2", "STAGE_RULES 0x0000_0018, 0, \"vgt_stage_unsupported:es_en\"", "STAGE_RULES 0x0000_0008, 0, \"vgt_stage_unsupported:es_en\""),
+                field_rename("13", "STAGE_RULES 0x0400_0000, 0, \"vgt_stage_unsupported:primgen_passthru_no_msg\"", "STAGE_RULES 0xF800_0000, 0, \"vgt_stage_unsupported:reserved_bits\""),
+                field_rename("21", "ZERO_CTX 0x28A6C, 0x8FFF3F00, \"vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE\"", "ZERO_CTX 0x28A6C, 0xFFFF_FFC0, \"vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE\""),
+                field_rename("46", "ZERO_CTX 0x28B90, 0x800001FD, \"vgt_state_unproven:VGT_GS_INSTANCE_CNT\"", "ZERO_CTX 0x28B90, 0xFFFF_FFFF, \"vgt_state_unproven:VGT_GS_INSTANCE_CNT\""),
+                field_rename("50", "ZERO_UC 0x3097C, 0x0000017F, \"vgt_state_unproven:GE_STEREO_CNTL\"", "ZERO_UC 0x3097C, 0xFFFF_FF80, \"vgt_state_unproven:GE_STEREO_CNTL\""),
+                field_rename("51", "ZERO_UC 0x30988, 0x00000007, \"vgt_state_unproven:GE_USER_VGPR_EN\"", "ZERO_UC 0x30988, 0xFFFF_FFFF, \"vgt_state_unproven:GE_USER_VGPR_EN\""),
+                (output_primitive("geometry and primitive in 1..=6"), output_primitive("geometry and primitive in 1..=7 or 17")),
+            ];
+            catalogues::reconcile(&family_rows, &guards, &renames, &draw_retired).unwrap();
         } else if *family == "wiftrans" {
             let renames = renames::reviewed(family, &guards, &family_rows);
             assert!(!renames.is_empty(), "the stage preparation owners are renamed");

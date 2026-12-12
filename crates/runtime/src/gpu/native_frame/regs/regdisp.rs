@@ -72,7 +72,7 @@ pub enum Class {
     /// program GPU counters for the game.
     PerfCounter,
     /// Command state (inside a GFX10.3 shadow range) whose decode is not built and whose values no source defines yet:
-    /// COHER_DEST_BASE and its HI registers, CP_STRMOUT_CNTL, CP_COHER_START_DELAY, GE_MIN_VTX_INDX, GE_INDX_OFFSET, VGT_NUM_INSTANCES,
+    /// COHER_DEST_BASE and its HI registers, CP_STRMOUT_CNTL, CP_COHER_START_DELAY, GE_MIN_VTX_INDX, VGT_NUM_INSTANCES,
     /// GE_MAX_VTX_INDX, VGT_INSTANCE_BASE_ID. Each line closes when its owning round cites a source.
     ValueUnsourced,
     /// A register index or address outside the register file: a LOAD_*_REG pair-table index past the file (detail 4 of

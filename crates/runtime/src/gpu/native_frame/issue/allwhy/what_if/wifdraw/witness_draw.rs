@@ -237,11 +237,22 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
     }
     for width in [2, 4] {
         let sentinel = restart_value(width);
+        // MATCH_ALL_BITS clear: the low `width` bytes of the word are the compare value, so the bytes above are free.
         for word in [sentinel, 0, 0x7ad4_e649].into_iter().chain((0..32).map(|bit| sentinel ^ (1 << bit))) {
+            let passes = word & sentinel == sentinel;
             let scope = target_scope(|visit| {
-                assert_eq!(restart_index_predicate::<true>(word, width, Some(visit)), word == sentinel);
+                assert_eq!(restart_index_predicate::<true>(word, false, width, Some(visit)), passes);
             });
-            expect_report(&scope, AT, "draw.index.restart", width as u8, word == sentinel);
+            expect_report(&scope, AT, "draw.index.restart", width as u8, passes);
+            record(&scope);
+        }
+        // MATCH_ALL_BITS set: the whole word is, so only the sentinel restarts and a word above it matches no index (restart off).
+        for word in [sentinel, 0, 0x7ad4_e649, u32::MAX].into_iter().chain((0..32).map(|bit| sentinel ^ (1 << bit))) {
+            let passes = word >= sentinel;
+            let scope = target_scope(|visit| {
+                assert_eq!(restart_index_predicate::<true>(word, true, width, Some(visit)), passes);
+            });
+            expect_report(&scope, AT, "draw.index.restart", width as u8, passes);
             record(&scope);
         }
         let mut regs = index_regs(u32::from(width == 4));
@@ -407,10 +418,10 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
         let range = range(i);
         Place { range, buf: rig.arena.locate(range).unwrap() }
     };
-    let direct = Issue::Indexed { ty: vk::IndexType::UINT16, index: place(0), count: 8, ids: Some(place(1)) };
+    let direct = Issue::Indexed { ty: vk::IndexType::UINT16, index: place(0), count: 8, ids: Some(place(1)), rewrite: None };
     let indirect = Issue::Indirect {
         indexed: true, args: place(2), count: 1, stride: 20, index: Some((vk::IndexType::UINT16, place(3))),
-        start_loc: 0, count_word: Some(place(4)),
+        start_loc: 0, count_word: Some(place(4)), rewrite: None,
     };
     let mut vertex = io(0, Vec::new(), vec![vsharp(range(6).base, 16), Resolved::Image(Tsharp::decode(&raw))]);
     vertex.reads.push((range(5).base, range(5).len));

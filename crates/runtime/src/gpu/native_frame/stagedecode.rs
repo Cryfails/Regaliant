@@ -242,7 +242,7 @@ const VGT_PRIMITIVE_TYPE: usize = 0x242;
 //   (`counted_nonzero`, rows `reg_field_no_effect:<name>`), which no draw does itself.
 // * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). The decode never reads it while
 //   VGT_SHADER_STAGES_EN keeps that stage off, so whatever the register holds changes nothing, and no refusal is made for it; a draw whose
-//   VGT_SHADER_STAGES_EN names such a stage (or has no NGG, PRIMGEN_EN clear) is refused as `legacy_stage_enabled` (Mesa `gfx103.json`
+//   VGT_SHADER_STAGES_EN names such a stage (ES_EN other than 0 and `ES_STAGE_REAL`; or has no NGG, PRIMGEN_EN clear) is refused as `legacy_stage_enabled` (Mesa `gfx103.json`
 //   enums VGT_STAGES_*_EN; RADV 23.1.0 radv_emit_hw_ngg writes the NGG stage's program to the ES register and its resources to the GS
 //   registers; PAL fills a stage's registers only when the pipeline has the stage): the stage itself is unbuilt, not its registers.
 // * `FollowAddr`: SPI_PS_INPUT_ENA must equal SPI_PS_INPUT_ADDR, the word the translation lays the pixel VGPRs out by.
@@ -368,7 +368,13 @@ const SPI_PS_INPUT_ENA: u32 = ctx_addr(0x01b3);
 /// `mmSPI_BARYC_CNTL` 0x286E0.
 const SPI_BARYC_CNTL: u32 = ctx_addr(0x01b8);
 const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
-const VGT_STAGES_LEGACY: u32 = 0xFF;
+/// The stage fields of `VGT_SHADER_STAGES_EN` (bits 7:0: LS_EN, HS_EN, ES_EN, GS_EN, VS_EN) that name a stage the draw lane does not run, as a
+/// mask: all of them but bit 4 (ES_EN value 2, `ES_STAGE_REAL`, with bit 3 clear). ES_STAGE_REAL is what Mesa programs for a plain NGG vertex draw
+/// (radv `radv_emit_vgt_shader_config_gfx`: `else if (key->ngg) stages |= S_028B54_ES_EN(V_028B54_ES_STAGE_REAL)`; radeonsi `si_state_shaders.cpp`:
+/// `ES_EN(es_stage == MESA_SHADER_TESS_EVAL ? ES_STAGE_DS : ES_STAGE_REAL)`), and radv writes that NGG stage's program to the ES program registers
+/// (`radv_emit_hw_ngg`), the registers `vertex_spec` reads: the same stage as with ES_EN 0. ES_STAGE_DS (1, a tessellation evaluation shader in the ES
+/// slot) and the reserved 3 stay a stage the lane does not run.
+const VGT_STAGES_LEGACY: u32 = 0xEF;
 const VGT_STAGES_PRIMGEN_EN: u32 = 1 << 13;
 /// The refusal of a draw whose VGT_SHADER_STAGES_EN names a stage the draw lane does not run, or has no NGG.
 const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
@@ -1369,7 +1375,8 @@ impl NativeStage {
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
         io.mrtz_alpha = self.code.mrtz_alpha;
         io.export_no_write = self.code.export_no_write;
-        if self.tr.spec.stage == StageKind::Fragment {
+        // The pixel stage's second forms (`forms::FormService::lookup`) and the vertex stage's rect form (`lookup_rect`) are made from the stage's own translation.
+        if matches!(self.tr.spec.stage, StageKind::Fragment | StageKind::Vertex) {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }
         io
@@ -6223,10 +6230,20 @@ mod r8_tests {
         assert_eq!(rows, 88);
         // The gate: LS_EN [1:0], HS_EN 2, ES_EN [4:3], GS_EN 5, VS_EN [7:6] (any value but 0: DS, copy shader, reserved) and PRIMGEN_EN 13.
         let at = ((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize;
-        for bit in 0..8 {
+        for bit in (0..8).filter(|&bit| bit != 4) {
             let mut regs = base.clone();
             regs.ctx[at] |= 1 << bit;
             assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "stage bit {bit}");
+        }
+        // ES_EN 2 (ES_STAGE_REAL, bit 4 alone) is the NGG stage itself (radv and radeonsi program it for a plain NGG vertex draw): the same spec.
+        let mut regs = base.clone();
+        regs.ctx[at] |= 1 << 4;
+        assert_eq!(vertex(&lane, &regs).unwrap(), want_vs, "ES_EN 2");
+        // ES_EN 1 (ES_STAGE_DS) and 3 (reserved) have bit 3: still a stage the lane does not run.
+        for es in [1u32, 3] {
+            let mut regs = base.clone();
+            regs.ctx[at] |= es << 3;
+            assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "ES_EN {es}");
         }
         let mut regs = base.clone();
         regs.ctx[at] &= !VGT_STAGES_PRIMGEN_EN;
@@ -6329,7 +6346,7 @@ mod r8_tests {
             assert_eq!(got.err(), Some(name), "{row}");
         }
         let at = ((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize;
-        for bit in 0..8 {
+        for bit in (0..8).filter(|&bit| bit != 4) {
             let mut regs = base.clone();
             regs.ctx[at] |= 1 << bit;
             assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "stage bit {bit}");

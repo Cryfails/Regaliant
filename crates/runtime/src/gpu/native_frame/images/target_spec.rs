@@ -187,10 +187,13 @@ fn color_resource_supported(encoding: u32) -> bool {
     encoding != 2
 }
 
-#[inline(always)]
-fn color_sample_metadata_supported(fragments: u32, flags: u32) -> bool {
-    fragments == 0 || flags == 0
-}
+// CB_COLORn_INFO FAST_CLEAR (bit 13) and COMPRESSION (bit 14) name where the card keeps a colour target's samples (CMASK tile state, the FMASK
+// sample-to-fragment map), not what the samples are: AMD's own Vulkan driver sets them for plain VkImages whose contents the application reads as
+// plain samples (Mesa `ac_descriptors.c`, PAL `gfx9ColorTargetView.cpp`), and the Vulkan specification makes the arrangement of an optimal-tiling
+// image implementation-dependent (Resources, "Image layout"). The native image is uncompressed, one plane per fragment (`msaaimg.rs`), so every
+// fragment count with every flag value is taken (covcb2m, rows CB_COLORn_INFO FAST_CLEAR and COMPRESSION): there is no rule row for it. The guest
+// bytes of such a surface are the console's compressed storage: `TargetSpec::compressed` (set by these flags too) gives it the start hole
+// `target_dcc`, and a base word is read only for a plane its flag names (`colorproof::aux_planes`).
 
 pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> Result<(u32, u32), &'static str> {
     depth_target_view_checked(view, zinfo, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
@@ -216,7 +219,6 @@ enum TargetField {
     DepthMaxMip(u32),
     DepthOrder(u32, u32),
     SampleMatch(u32, u32),
-    SampleMetadata(u32, u32),
 }
 
 #[inline(always)]
@@ -233,7 +235,6 @@ fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
         TargetField::DepthMaxMip(value) => value & 0xf_0000 == 0,
         TargetField::DepthOrder(first, last) => last >= first,
         TargetField::SampleMatch(samples, fragments) => samples == fragments,
-        TargetField::SampleMetadata(fragments, flags) => color_sample_metadata_supported(fragments, flags),
     };
     if supported {
         rdna::decide!(P, evaluation, "draw.target.field.accept", true)
@@ -416,21 +417,6 @@ fn target_field_partition(
         "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => [(0x0, "accepted", true), (0x10000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMaxMip(word), class, pass)),
         "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthOrder(word, 0), class, pass)),
         "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" if !regs.proven_addr(attr) => [(0x0, "accepted", true), (0x1f000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::SampleMatch((word >> 12) & 7, (word >> 15) & 3), class, pass)),
-        "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments" => {
-            let fragments = target_word(regs, attr).map(|word| (word >> 15) & 3);
-            let flags = target_word(regs, info).map(|word| (word >> 13) & 3);
-            if fragments.is_some() && flags.is_some() {
-                true
-            } else {
-                (0..4).filter(|value| fragments.is_none_or(|known| *value == known)).all(|fragments| {
-                    (0..4).filter(|value| flags.is_none_or(|known| *value == known)).all(|flags| {
-                        let pass = fragments == 0 || flags == 0;
-                        let class = if pass { "accepted" } else { "refused" };
-                        check(TargetField::SampleMetadata(fragments, flags), class, pass)
-                    })
-                })
-            }
-        }
         _ => true,
     };
     if !agrees {
@@ -454,7 +440,6 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
         ("draw.depth.slice_order", "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START", true),
         ("draw.color.sample_fragment_match", "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS", false),
-        ("draw.color.multisample_metadata", "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments", false),
     ] {
         let rule = DrawRule::new(rule, "-", REGISTERS);
         if depth {
@@ -509,20 +494,6 @@ fn target_requirement(regs: &Regs, slot: Option<u32>, field: &'static str, pass:
         "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" => ("draw.color.sample_fragment_match", {
             let value = word(attr);
             (value.map_or(Outcome::DrawDomain(Domain::EqualSampleCounts { sample_max: 7, fragment_max: 3 }), |_| Outcome::Exact(pass)), value.map(u64::from))
-        }),
-        "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments" => ("draw.color.multisample_metadata", {
-            let fragments = word(attr).map(|word| (word >> 15) & 3);
-            let flags = word(info).map(|word| (word >> 13) & 3);
-            // Each input is a two-bit field. Their Cartesian product is all
-            // 16 cases, and a proved zero operand admits every other value.
-            let outcome = match (fragments, flags) {
-                (Some(0), _) | (_, Some(0)) => Outcome::Exact(true),
-                (Some(fragments), Some(flags)) => Outcome::Exact(color_sample_metadata_supported(fragments, flags)),
-                (Some(fragments), None) => wifdraw::field(None, 4, |flags| color_sample_metadata_supported(fragments, flags)),
-                (None, Some(flags)) => wifdraw::field(None, 4, |fragments| color_sample_metadata_supported(fragments, flags)),
-                (None, None) => wifdraw::field(None, 16, |word| color_sample_metadata_supported(word & 3, word >> 2)),
-            };
-            (outcome, None)
         }),
         // Plane tests have per-plane operands and an applicability guard. Their visitors own the records.
         _ => return None,
@@ -762,15 +733,18 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
     let (log_samples, log_frags) = color_sample_fields(r(0x14));
     let plain_msaa = checks.require_field(TargetField::SampleMatch(log_samples, log_frags), name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
-    checks.require_field(TargetField::SampleMetadata(log_frags, (info >> 13) & 3), name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
     let sw_mode = (a3 >> 14) & 0x1F;
-    let compressed = info & (1 << 28) != 0;
+    // DCC_ENABLE (bit 28) is the DCC plane; FAST_CLEAR (13) or COMPRESSION (14) is CMASK/FMASK metadata (`colorproof::aux_planes`). Either way the
+    // guest colour bytes are the console's compressed storage, not samples: `compressed` (the start hole and the saved-image rules), while the DCC
+    // plane's own rules key on `dcc` alone.
+    let dcc = info & (1 << 28) != 0;
+    let compressed = dcc || info & (3 << 13) != 0;
     if OBSERVE {
-        colorproof::observe_bases(regs, slot, checks, base, sw_mode, compressed)?;
+        colorproof::observe_bases(regs, slot, checks, base, sw_mode, dcc)?;
     }
     let (Some(format), Some((first, last)), true) = (format, slices, plain_msaa) else {
         if OBSERVE {
-            colorproof::observe_overlaps(regs, slot, checks, base, compressed, None)?;
+            colorproof::observe_overlaps(regs, slot, checks, base, dcc, None)?;
             checks.blocked("color_plane_spans", "mapped format, valid view and plain multisampling");
             checks.blocked("image_bind", "valid CB target description");
         }
@@ -784,7 +758,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
     if OBSERVE {
-        colorproof::observe_overlaps(regs, slot, checks, base, compressed, Some(&spec))?;
+        colorproof::observe_overlaps(regs, slot, checks, base, dcc, Some(&spec))?;
         if let Some(first) = checks.first {
             checks.blocked("image_bind", "valid CB target description");
             return Err(first);
@@ -1034,7 +1008,6 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                 let _ = color_target_view_checked(r(0x28c6c + 0x3c * slot), r(0x28ec0 + 4 * slot), r(0x28ee0 + 4 * slot), &mut checks);
                 let (log_samples, log_frags) = color_sample_fields(r(0x28c74 + 0x3c * slot));
                 checks.record_what_if(log_samples == log_frags, name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS");
-                checks.record_what_if(false, name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments");
             }
             colorproof::what_if_planes(regs, slot, visit);
         };
@@ -1785,7 +1758,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // A colour target's DCC metadata clear is applied after materialization (`color_clear_job_with` below): its pending
         // fill gives the target's first contents, so the contents question asks no producer under it. WhatIf only.
-        let colour_clear = (WHAT_IF && target.compressed).then(|| dcc_bind(regs, slot, &target));
+        let dcc = dcc_on(regs, slot);
+        let colour_clear = (WHAT_IF && dcc).then(|| dcc_bind(regs, slot, &target));
         let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
@@ -1793,7 +1767,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let layers = (target.slice, target.slice_count.max(1));
         self.note_compression(surface.base, target.compressed);
         let mut deferred = None;
-        if target.compressed {
+        // CMASK and FMASK planes (FAST_CLEAR or COMPRESSION without DCC): a pending fill that reaches one changed the card's samples.
+        if !self.refills.meta.is_empty() {
+            self.meta_aux_pending(regs, slot, &target);
+        }
+        if dcc {
             let meta = dcc_bind(regs, slot, &target);
             if let Some(watch) = &mut self.refills.refill.watch {
                 let (lo, hi) = meta.void_range();
@@ -1970,7 +1948,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return None;
         }
         let surface = e.last?;
-        if t.compressed && !self.refills.meta.is_empty() {
+        if dcc_on(regs, slot) && !self.refills.meta.is_empty() {
             match self.color_clear_job(regs, slot, t, e.image, dcc_bind(regs, slot, &t)) {
                 Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
                     return Some(Vec::new());
@@ -2384,6 +2362,22 @@ fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
 /// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
 fn htile_base(regs: &Regs) -> u64 {
     ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40)
+}
+
+/// Whether colour slot `slot`'s CB_COLORn_INFO has DCC_ENABLE (bit 28, Mesa `gfx103.json`): the DCC plane's own switch, apart from the
+/// CMASK and FMASK flags that also make the guest bytes compressed storage (`TargetSpec::compressed`).
+pub(super) fn dcc_on(regs: &Regs, slot: u32) -> bool {
+    ctx_reg(regs, color_info_addr(slot)) & (1 << 28) != 0
+}
+
+/// The guest ranges a draw's write through colour slot `slot` can change in its CMASK and FMASK planes (`colorproof::aux_planes`): from the
+/// plane's base on as far as any fill goes, as their size is not proven (no addrlib extent in the sources of this tree). Cost: a few register
+/// reads, only when a fill is pending.
+pub fn color_aux_write_void(regs: &Regs, slot: u32) -> [Option<(u64, u64)>; 2] {
+    if (ctx_reg(regs, color_info_addr(slot)) >> 2) & 0x1F == 0 {
+        return [None, None];
+    }
+    colorproof::aux_planes(regs, slot).map(|plane| plane.filter(|base| *base != 0).map(|base| (base, u64::MAX)))
 }
 
 /// The DCC metadata range a draw's write through colour slot `slot` can change, None when the slot binds no target or its

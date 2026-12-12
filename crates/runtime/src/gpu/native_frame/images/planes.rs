@@ -924,6 +924,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.log_removal(base, format!("meta_unresolved {why}: created_holes now true"));
     }
 
+    /// A colour target bound with CMASK or FMASK planes present (`colorproof::aux_planes`): a fill proven earlier over a plane's first byte
+    /// is a fast clear or re-init of the card's tile and fragment state, which changed the samples. Neither plane's extent is proven (no addrlib
+    /// CMASK or FMASK size in the sources of this tree) and no source in the tree maps the words the game would write to a clear value, so
+    /// the value is not made up: that fill is taken (no later target takes it again) and the image is named `target_meta_extent_unproven`
+    /// for the draws that read it, as an unproven DCC extent is (`meta_clear`). A plane no fill reaches, flags off, or no pending fill
+    /// changes nothing. Cost: two ordered-list lookups per bound slot with a plane, only when a fill is pending.
+    pub(in crate::gpu::native_frame::images) fn meta_aux_pending(&mut self, regs: &Regs, slot: u32, t: &TargetSpec) {
+        for (what, base) in ["cmask", "fmask"].into_iter().zip(colorproof::aux_planes(regs, slot)) {
+            let Some(base) = base.filter(|base| *base != 0) else { continue };
+            let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f)) = self.refills.meta.find(base, base.saturating_add(1)) else { continue };
+            self.refills.meta.take(f.lo, f.hi);
+            if let Some(watch) = &mut self.refills.refill.watch {
+                watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
+            }
+            self.fill_line(format!("meta fill #{} {what} {base:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::EXTENT_UNPROVEN));
+            self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
+        }
+    }
+
     /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,
     /// is a clear of the whole image to the value its word means (`metaclear.rs`), recorded before the draw as a Vulkan
     /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any

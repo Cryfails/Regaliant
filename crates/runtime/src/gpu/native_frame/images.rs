@@ -348,9 +348,6 @@ pub mod name {
     /// A multisampled surface whose samples and fragments differ (EQAA: `CB_COLORn_ATTRIB` NUM_SAMPLES above NUM_FRAGMENTS): the fragment
     /// plane count is not the sample count, and FMASK (which maps them) is its own mechanism.
     pub const TARGET_MSAA_EQAA: &str = "target_eqaa_unmodeled";
-    /// A multisampled colour target with FMASK or CMASK metadata on (`CB_COLORn_INFO` FAST_CLEAR bit 13 or COMPRESSION bit 14): those bytes are not a
-    /// plane of samples. FMASK and CMASK are their own mechanism (the metadata decompress), not this piece's; the name is `targets.rs`' own.
-    pub const TARGET_MSAA_METADATA: &str = "target_cmask_fmask_unmodeled";
     /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
     /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
     pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
@@ -374,7 +371,7 @@ pub mod name {
     pub const IMAGE_GUEST_READ_BEFORE_REGISTERED: &str = "image_guest_read_before_registered";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
-    /// Frame-start colour contents are DCC compressed (native does not use DCC).
+    /// Frame-start colour contents are DCC compressed, or the target has CMASK or FMASK planes (FAST_CLEAR or COMPRESSION): native uses neither.
     pub const TARGET_DCC: &str = "target_dcc";
     /// Frame-start texture contents are DCC compressed (native does not use DCC).
     pub const TEXTURE_DCC: &str = "texture_dcc";
@@ -1929,6 +1926,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         };
         if let Some((first, end)) = range {
             self.refills.meta.take(first, end);
+        }
+        // The CMASK and FMASK planes of a colour target the draw would have written (covcb2m).
+        if let Some(slot) = color_slot {
+            for (first, end) in color_aux_write_void(regs, slot).into_iter().flatten() {
+                self.refills.meta.take(first, end);
+            }
         }
     }
 

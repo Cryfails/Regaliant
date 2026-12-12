@@ -10,9 +10,10 @@
 //! - DCC base: only the zero case. A DCC (CB_COLORn_INFO bit 28, Mesa `gfx103.json` DCC_ENABLE) with no base (CB_COLORn_DCC_BASE and
 //!   CB_COLORn_DCC_BASE_EXT zero) has no metadata address. The address library's alignment of the DCC base is not in the sources of
 //!   this tree and the game's own DCC bases are on 4 KiB only (`cmdscan/regvals.tsv`), so no alignment is asserted: no value is made up.
-//! - CMASK and FMASK: a plane is present when its base words (CB_COLORn_CMASK, _CMASK_BASE_EXT, _FMASK, _FMASK_BASE_EXT) are not
-//!   zero. Neither their alignment nor their size is in the sources of this tree, so neither rule is asserted for them; every written
-//!   slot with such a base is refused anyway by name before the image is asked (`targets::refusal::TARGET_CMASK_FMASK_UNMODELED`).
+//! - CMASK and FMASK: a plane is present when the slot's CB_COLORn_INFO says so (`aux_planes`: FAST_CLEAR or COMPRESSION for CMASK,
+//!   COMPRESSION for FMASK); a base word with its flag clear is not read. A present plane with a zero base has no address
+//!   (`target_base_unproven:cmask`, `:fmask`). Neither their alignment nor their size is in the sources of this tree, so neither rule is
+//!   asserted for them (their size is unproven: `metaclear::name::EXTENT_UNPROVEN` where a pending fill reaches them, `planes::meta_aux_pending`).
 //! - Disjoint planes: the byte ranges (colour: the proven layout, `target_bytes`; DCC: `metaclear::dcc_size`) are laid separately by the
 //!   driver; two that overlap mean a base or a size is wrong (the same rule as `depthproof::ranges_overlap`, half open). A plane whose
 //!   size is not proven (CMASK and FMASK always, DCC and colour in a mode the layout does not prove) still has its base: a base that
@@ -31,6 +32,23 @@ use std::cell::RefCell;
 pub const TARGET_BASE_UNPROVEN_COLOUR: &str = "target_base_unproven:colour";
 /// DCC is on and its base is zero (see the module text).
 pub const TARGET_BASE_UNPROVEN_DCC: &str = "target_base_unproven:dcc";
+/// The CMASK plane is present (FAST_CLEAR or COMPRESSION) and its base is zero (see the module text).
+pub const TARGET_BASE_UNPROVEN_CMASK: &str = "target_base_unproven:cmask";
+/// The FMASK plane is present (COMPRESSION) and its base is zero (see the module text).
+pub const TARGET_BASE_UNPROVEN_FMASK: &str = "target_base_unproven:fmask";
+
+/// Which of the slot's CMASK and FMASK planes its CB_COLORn_INFO says are present, and their guest bases. Best evidence (G391), named:
+/// Mesa `ac_descriptors.c` writes a CMASK base only for a surface with CMASK (FAST_CLEAR, bit 13, set with it) and an FMASK base only for one
+/// with FMASK (COMPRESSION, bit 14, `COMPRESSION(!!surf->fmask_offset)`); with neither it writes the colour base into the word. PAL
+/// `gfx9ColorTargetView.cpp` writes both words only when the view has CMASK and FMASK data and then sets COMPRESSION. So the CMASK word names a
+/// plane when either flag is set, the FMASK word when COMPRESSION is; a word with its flag clear names no surface and is not read, whatever it holds.
+pub(in crate::gpu::native_frame::images) fn aux_planes(regs: &Regs, slot: u32) -> [Option<u64>; 2] {
+    let info = ctx_reg(regs, color_info_addr(slot));
+    [
+        (info & (3 << 13) != 0).then(|| aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot)),
+        (info & (1 << 14) != 0).then(|| aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot)),
+    ]
+}
 
 /// The planes a colour slot binds, in the order their pairs are asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +136,13 @@ pub(super) fn observe_bases<const OBSERVE: bool>(regs: &Regs, slot: u32, checks:
     if compressed {
         checks.require(depthproof::base_ok(color_dcc_base(regs, slot), 0), TARGET_BASE_UNPROVEN_DCC, "DCC base")?;
     }
+    let [cmask, fmask] = aux_planes(regs, slot);
+    if let Some(cmask) = cmask {
+        checks.require(cmask != 0, TARGET_BASE_UNPROVEN_CMASK, "CMASK base")?;
+    }
+    if let Some(fmask) = fmask {
+        checks.require(fmask != 0, TARGET_BASE_UNPROVEN_FMASK, "FMASK base")?;
+    }
     Ok(())
 }
 
@@ -125,8 +150,7 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
     let [_, _, _, attrib3] = color_view_inputs(slot);
     let base_valid = depthproof::base_ok(base, (ctx_reg(regs, attrib3) >> 14) & 0x1F);
     let colour = base_valid.then(|| (base, spec.and_then(|t| target_bytes(t, false).ok()).map(|r| r.base.saturating_add(r.len))));
-    let cmask = aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot);
-    let fmask = aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot);
+    let [cmask, fmask] = aux_planes(regs, slot).map(|plane| plane.unwrap_or(0));
     let dcc = compressed.then(|| color_dcc_base(regs, slot)).filter(|base| *base != 0).map(|base| {
         (base, spec.and_then(|t| dcc_bind(regs, slot, t).size.ok()).map(|size| base.saturating_add(size)))
     });
@@ -146,8 +170,8 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
         });
         let operands = [
             [lo, hi, view, attrib3, 0x28ec0 + 4 * slot, 0x28c74 + 0x3c * slot].into_iter().all(proved) && views && spec.is_some(),
-            [0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot].into_iter().all(proved),
-            [0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot].into_iter().all(proved),
+            [color_info_addr(slot), 0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot].into_iter().all(proved),
+            [color_info_addr(slot), 0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot].into_iter().all(proved),
             !compressed || ([dcc_lo, dcc_hi, attrib3].into_iter().all(proved) && views && spec.is_some()),
         ];
         for i in 0..spans.len() {
@@ -216,13 +240,13 @@ pub(in crate::gpu::native_frame::images) fn what_if_planes(regs: &Regs, slot: u3
 }
 
 /// The base a CMASK or FMASK pair of registers names (the register << 8, the extension in bits 47:40).
-fn aux_base(regs: &Regs, lo: u32, ext: u32) -> u64 {
+pub(in crate::gpu::native_frame::images) fn aux_base(regs: &Regs, lo: u32, ext: u32) -> u64 {
     ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, ext) as u64 & 0xFF) << 40)
 }
 
 /// Everything the answer depends on besides the spec: the CMASK, FMASK and DCC bases and CB_COLORn_ATTRIB3 (the DCC size's PIPE_ALIGNED,
 /// RESOURCE_TYPE and META_LINEAR).
-type Key = (TargetSpec, u64, u64, u64, u32);
+type Key = (TargetSpec, Option<u64>, Option<u64>, Option<u64>, u32);
 
 thread_local! {
     /// The last question asked of each colour slot and its answer.
@@ -230,19 +254,25 @@ thread_local! {
 }
 
 /// The answer for a spec and the three auxiliary bases.
-fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: u64, fmask: u64) -> Result<(), &'static str> {
+fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: Option<u64>, fmask: Option<u64>) -> Result<(), &'static str> {
     if !depthproof::base_ok(t.base, t.sw_mode) {
         return Err(TARGET_BASE_UNPROVEN_COLOUR);
     }
-    let dcc = if t.compressed { Some(dcc_bind(regs, slot, t)) } else { None };
+    let dcc = if dcc_on(regs, slot) { Some(dcc_bind(regs, slot, t)) } else { None };
     if dcc.as_ref().is_some_and(|d| !depthproof::base_ok(d.base, 0)) {
         return Err(TARGET_BASE_UNPROVEN_DCC);
+    }
+    if cmask == Some(0) {
+        return Err(TARGET_BASE_UNPROVEN_CMASK);
+    }
+    if fmask == Some(0) {
+        return Err(TARGET_BASE_UNPROVEN_FMASK);
     }
     let end = |b: u64, len: u64| Some(b.saturating_add(len));
     let colour = (t.base, target_bytes(t, false).ok().and_then(|r| end(r.base, r.len)));
     let aux = |b: u64| if b == 0 { None } else { Some((b, None)) };
     let dcc = dcc.map(|d| (d.base, d.size.ok().and_then(|s| end(d.base, s))));
-    match first_overlap(&[Some(colour), aux(cmask), aux(fmask), dcc]) {
+    match first_overlap(&[Some(colour), cmask.and_then(aux), fmask.and_then(aux), dcc]) {
         Some(name) => Err(name),
         None => Ok(()),
     }
@@ -251,9 +281,8 @@ fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: u64, fmask: u64) -> Res
 /// The colour slot `slot`'s planes are bases the layout can lay and are disjoint memory (rows of the colour plane rules, see the module
 /// text). `t` is the slot's spec as `color_target_spec` made it from `regs`.
 pub(super) fn proven(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<(), &'static str> {
-    let cmask = aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot);
-    let fmask = aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot);
-    let dcc = if t.compressed { color_dcc_base(regs, slot) } else { 0 };
+    let [cmask, fmask] = aux_planes(regs, slot);
+    let dcc = dcc_on(regs, slot).then(|| color_dcc_base(regs, slot));
     let key = (*t, cmask, fmask, dcc, ctx_reg(regs, 0x28EE0 + 4 * slot));
     let at = (slot & 7) as usize;
     if let Some(answer) = LAST.with(|last| last.borrow()[at].filter(|(k, _)| *k == key).map(|(_, a)| a)) {
@@ -286,7 +315,22 @@ mod tests {
         r
     }
 
+    /// The CMASK and FMASK words, with the INFO flags that name the planes (`aux_planes`: FAST_CLEAR names CMASK, COMPRESSION names both). A zero
+    /// plane is left absent where the flags allow; a FMASK with no CMASK gets a CMASK far from every other plane.
     fn set_aux(r: &mut Regs, slot: u32, cmask: u64, fmask: u64) {
+        let flags = if fmask != 0 { 1 << 14 } else if cmask != 0 { 1 << 13 } else { 0 };
+        or_info(r, slot, flags);
+        let cmask = if cmask == 0 && fmask != 0 { 0x30_0000_0000 } else { cmask };
+        set_aux_words(r, slot, cmask, fmask);
+    }
+
+    fn or_info(r: &mut Regs, slot: u32, bits: u32) {
+        let info = 0x28C70 + 0x3C * slot;
+        let word = ctx_reg(r, info);
+        set(r, info, word | bits);
+    }
+
+    fn set_aux_words(r: &mut Regs, slot: u32, cmask: u64, fmask: u64) {
         set(r, 0x28C7C + 0x3C * slot, (cmask >> 8) as u32);
         set(r, 0x28E60 + 4 * slot, (cmask >> 40) as u32);
         set(r, 0x28C84 + 0x3C * slot, (fmask >> 8) as u32);
@@ -381,6 +425,50 @@ mod tests {
         assert!(color_target_spec(&r, 1).is_ok());
     }
 
+    /// covcb2m (rows ctx-1043, 1045, 1051, 1052): a base word with its flag clear names no plane and is not read; with the flag on the plane is
+    /// present, a zero base is `target_base_unproven:cmask` or `:fmask`, and distinct bases pass. Every flag combination.
+    #[test]
+    fn covcb2m_planes_present_by_flag() {
+        let far = 0x30_0000_0000u64;
+        for flags in 0..4u32 {
+            // Words on the colour plane's own base (Mesa's form for a plane the surface lacks) with the flags off: not read, no overlap.
+            let mut r = slot_regs(1, 27, COLOUR, DCC);
+            set_aux_words(&mut r, 1, COLOUR, COLOUR);
+            or_info(&mut r, 1, flags << 13);
+            let want = match flags { 0 => Ok(()), 1 | 2 => Err("target_ranges_overlap:colour+cmask"), _ => Err("target_ranges_overlap:colour+cmask") };
+            assert_eq!(color_target_spec(&r, 1).map(|_| ()), want, "flags {flags} words on the colour base");
+            // Zero words: absent planes are fine, present planes have no address.
+            let mut r = slot_regs(1, 27, COLOUR, DCC);
+            or_info(&mut r, 1, flags << 13);
+            let want = match flags { 0 => Ok(()), 1 | 2 | 3 => Err("target_base_unproven:cmask"), _ => unreachable!() };
+            assert_eq!(color_target_spec(&r, 1).map(|_| ()), want, "flags {flags} zero words");
+            // CMASK present, FMASK zero: COMPRESSION (bit 14) names FMASK too.
+            let mut r = slot_regs(1, 27, COLOUR, DCC);
+            or_info(&mut r, 1, flags << 13);
+            set_aux_words(&mut r, 1, far, 0);
+            let want = if flags & 2 != 0 { Err("target_base_unproven:fmask") } else { Ok(()) };
+            assert_eq!(color_target_spec(&r, 1).map(|_| ()), want, "flags {flags} cmask only");
+            // Distinct bases: every flag combination passes.
+            let mut r = slot_regs(1, 27, COLOUR, DCC);
+            or_info(&mut r, 1, flags << 13);
+            set_aux_words(&mut r, 1, far, far + 0x10000);
+            let t = color_target_spec(&r, 1).unwrap_or_else(|e| panic!("flags {flags}: {e}"));
+            assert_eq!(t.compressed, true);
+            // The same registers with the observing decode (run-all) give the same answer.
+            assert_eq!(observe_slot1(&r).0, Ok(t), "flags {flags} observe");
+        }
+        // Flags on with a base inside another plane still names the pair.
+        let mut r = slot_regs(1, 27, COLOUR, DCC);
+        set_aux(&mut r, 1, DCC + 0x100, far);
+        assert_eq!(color_target_spec(&r, 1).unwrap_err(), "target_ranges_overlap:cmask+dcc");
+        // Flags with no DCC: the DCC plane is absent (its stale base is not a plane) and the surface is still compressed storage.
+        let mut r = slot_regs(1, 27, COLOUR, 0);
+        set(&mut r, 0x28C94 + 0x3C, (COLOUR >> 8) as u32);
+        set_aux(&mut r, 1, far, far + 0x10000);
+        let t = color_target_spec(&r, 1).unwrap();
+        assert!(t.compressed && !dcc_on(&r, 1));
+    }
+
     /// `meet` over every combination of proven and unproven sizes.
     #[test]
     fn meet_takes_a_base_inside_a_proven_range_and_equal_bases_of_unproven_ones() {
@@ -465,7 +553,7 @@ mod tests {
         let endian = test_checks(&scope, at, "draw.color.endian");
         assert!(endian.iter().any(|(part, outcome, _)| *part == 1 && *outcome == Outcome::Exact(false)), "{endian:?}");
         for id in ["draw.color.view_mip", "draw.color.max_mip", "draw.color.slice_order", "draw.color.sample_fragment_match",
-            "draw.color.multisample_metadata", "target_ranges_overlap:colour+dcc"] {
+            "target_ranges_overlap:colour+dcc"] {
             let rows = test_checks(&scope, at, id);
             assert!(!rows.is_empty() && rows.iter().all(|(_, outcome, _)| *outcome == after), "{id}: {rows:?}");
         }

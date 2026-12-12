@@ -44,6 +44,8 @@ mod layout_tests;
 mod rows;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::gpu::native_frame) mod covunk_tests;
 
 use super::{CTX_BASE, CTX_DWORDS, Regs, SH_BASE, SH_DWORDS, Space, UC_BASE, UC_DWORDS};
 use crate::gpu::native_frame::{NO_DETAIL, Skips};
@@ -56,6 +58,13 @@ pub enum Class {
     /// `CONTEXT_RESERVED_REG0/1` and `UCONFIG_RESERVED_REG0/1` (Mesa `gfx103.json` register_mappings: a name, no `type_ref`, so no field) and
     /// `SH_RESERVED_REG0/1` (Linux `gc_10_3_0_offset.h` only: `mmSH_RESERVED_REG0` 0x1c20, Mesa has no such register): the name says reserved
     /// and no source defines a field or a meaning.
+    ///
+    /// Piece covunk (rows COVUNK-0001, 0004 .. 0055), rule U1: a write of any 32-bit value is kept as written, proven, counted under this census name
+    /// and never defaulted or read as zero. No decode reads these offsets (no `Applied` range, no `regvalid` proof entry), so no draw or dispatch
+    /// state, and no draw or dispatch outcome, depends on any value; Vulkan has no state for a register no source defines, so the PC way is to draw
+    /// from the state the engine decodes (owner G397 with G251). The console's library does write 0xDB (the library's clear image value 0) and
+    /// 0xEB/0xEC (0xFF00FF00 and 0x00010000), so the console has registers there; no public source gives their meaning. A register-form read of
+    /// one (COPY_DATA, DMA_DATA, WAIT_REG_MEM) returns the word the game wrote, as for every register the file holds (tested in `tests/covunk.rs`).
     Reserved,
     /// An address with no row and no name in any saved source (Mesa gfx10.json, gfx103.json, Linux gc_10_3_0_offset.h), or a register the
     /// saves hold with no name (`UNNAMED_CTX`, `UNNAMED_SH`, `UNNAMED_UCONFIG`).

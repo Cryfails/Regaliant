@@ -2208,6 +2208,7 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
 
 // Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
 mod cp_fields;
+mod covunk;
 mod cp_forms;
 mod multi_instanced;
 mod cp_rules;

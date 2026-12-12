@@ -2787,6 +2787,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 impl<D: ImageDiagnostics> Drop for NativeImages<D> {
     fn drop(&mut self) {
+        // Rust Reference, "Destructors": a panic in a destructor that runs while the thread unwinds from another panic aborts the process
+        // (exit code 0xc0000409 on Windows: the one failing test ends the whole test process and every other test's report with it).
+        // Nothing here may reach the device then: `ctx()` panics without one, and a store made without a device holds handles no device
+        // made. Vulkan, vkDestroyImage: the image "must be a valid VkImage handle". An unwinding thread leaves what the store holds, counted
+        // in one line (the thread is ending, the process device lives on); the cost is one thread-state read per store drop.
+        if std::thread::panicking() {
+            let held = self.active.surfaces.len() + self.contents.parked.len() + self.retirement.graveyard.len() + self.retirement.doomed.len() + self.sparse.discarded.len();
+            if held != 0 || self.transfers.scratch.is_some() {
+                crate::warn!("native images: dropped while the thread unwinds from a panic: {held} images and the transfer scratch are left to the device");
+            }
+            return;
+        }
         self.stop_reaper();
         if D::SAVED_REPLAY && let Some(host) = &self.sparse.host
             && let Err(why) = host.lock().submit_pending()
@@ -2796,7 +2808,12 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
-        let c = ctx();
+        // Device objects exist only on a device: a store that holds entries and no device holds handles no device made (a store of the pure
+        // tests), so there is nothing to destroy, and `ctx()` would panic in a destructor.
+        let Some(c) = crate::gpu::vk::try_ctx() else {
+            crate::warn!("native images: dropped holding {} surfaces and no Vulkan device: nothing to destroy", self.active.surfaces.len());
+            return;
+        };
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);

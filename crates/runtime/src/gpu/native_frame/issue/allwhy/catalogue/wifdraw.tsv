@@ -65,6 +65,7 @@ regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_STENCIL_
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_DEPTH_CLEAR	geometry route and Gate::DepthBound	P/V	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x2802c	0	visit
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:PA_SC_SCREEN_SCISSOR_TL	geometry route and Gate::Always	P	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28030	0	visit
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:PA_SC_SCREEN_SCISSOR_BR	geometry route and Gate::Always	P	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28034	0	visit
+regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_DFSM_CONTROL	geometry route and Gate::Always	P	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28038	0	visit
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_Z_INFO	geometry route and Gate::Always	P	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28040	0	visit
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_STENCIL_INFO	geometry route and Gate::Always	P	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28044	0	visit
 regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:DB_Z_READ_BASE	geometry route and Gate::DepthBound	P/V	AMD Mesa gfx103.json and AGC register provenance; DRAW_CTX word at 0x28048	0	visit

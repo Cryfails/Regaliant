@@ -1036,6 +1036,9 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28808, 0x00CC0010);
     // PA_CL_CLIP_CNTL: DX_CLIP_SPACE_DEF (bit 19), the z clip on.
     set(&mut r, 0x28810, 1 << 19);
+    // PA_SC_VPORT_ZMIN_0 and ZMAX_0: the viewport's own range [0, 1] (the game writes them with the viewport; covdbs2 reads them for the clamp).
+    set(&mut r, 0x282D0, 0);
+    set(&mut r, 0x282D4, 1f32.to_bits());
     // PA_SC_CLIPRECT_RULE: every clip rectangle combination passes.
     set(&mut r, 0x2820C, 0xFFFF);
     set(&mut r, 0x28238, 0xF);
@@ -1091,6 +1094,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         unchecked_res: 0,
         mrt_mask: 1,
         writes_sample_mask: false,
+        writes_stencil: false,
         address_mode: false,
         addressing: Default::default(),
         batched: false,
@@ -2184,17 +2188,19 @@ fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_word_name
 /// EXEC_ON_NOOP set, keep the stage; the census counts it (`ps_noop_no_fragment_stage`).
 #[test]
 fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
-    let run = |shader: u32, dctl: u32, targets_mask: u32| {
+    let run_with = |shader: u32, dctl: u32, targets_mask: u32, alpha_to_mask: u32| {
         let mut r = rig();
         *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData)], vec![])))));
         let mut regs = regs_with_depth(0x10d0980000, dctl, false);
         set(&mut regs, 0x2880C, shader);
         set(&mut regs, 0x28238, targets_mask);
+        set(&mut regs, 0x28B70, alpha_to_mask);
         let v = r.auto(&regs);
         let log = r.take();
         let shaders: Vec<String> = log.iter().filter(|l| l.starts_with("shaders ")).cloned().collect();
         (v, shaders)
     };
+    let run = |shader: u32, dctl: u32, targets_mask: u32| run_with(shader, dctl, targets_mask, 0);
     let zwrite = 0x2 | 0x4 | (1 << 4);
     let (with_stage, without) = (vec!["shaders 11 Some(12)".to_string()], vec!["shaders 11 None".to_string()]);
     // No colour slot written (CB_TARGET_MASK 0), EXEC_ON_NOOP clear: no stage, whatever Z_ORDER and the depth state say.
@@ -2207,8 +2213,14 @@ fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
     // A kill is a consumer when the draw writes depth (when it only tests it nothing is drawn at all: the draw is inert,
     // and `targets::ps_no_consumer` is tested for that case beside the rule).
     assert_eq!(run((1 << 4) | (1 << 6), zwrite, 0), (Verdict::Done, with_stage.clone()));
-    // DB_SHADER_CONTROL bit 7 (COVERAGE_TO_MASK_ENABLE) has its own refusal.
-    assert_eq!(run((1 << 4) | (1 << 7), zwrite, 0).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK));
+    // DB_SHADER_CONTROL bit 7 (COVERAGE_TO_MASK_ENABLE) has its own refusal with the alpha to mask on; with it off the bit is read by nothing, and the
+    // program that can change the depth write by it (`ps_no_consumer`'s `changes_write`) keeps the stage.
+    assert_eq!(run_with((1 << 4) | (1 << 7), zwrite, 0, 1).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK));
+    assert_eq!(run_with((1 << 4) | (1 << 7), zwrite, 0, 0), (Verdict::Done, with_stage.clone()));
+    // ALPHA_TO_MASK_DISABLE (bit 11) with the enable set: no alpha to mask, so nothing can change the write and a no-consumer draw has no stage.
+    assert_eq!(run_with((1 << 4) | (1 << 11), zwrite, 0, 1), (Verdict::Done, without.clone()));
+    // The enable set, bit 11 clear: alpha to mask can drop a sample, so it is a consumer of a depth write.
+    assert_eq!(run_with(1 << 4, zwrite, 0, 1), (Verdict::Done, with_stage.clone()));
     // Bit 8 (MASK_EXPORT_ENABLE) requires an actual shader export when the fragment stage is used.
     assert_eq!(run((1 << 4) | (1 << 8), zwrite, 0xF).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_MASK_EXPORT));
     // The default word with a colour slot: nothing changes for a draw.
@@ -2308,9 +2320,8 @@ fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module(
                 let shader = (1 << 16) | (samples << 20);
                 for ordered_module in [false, true] {
                     let (verdict, commands) = run(shader, ordered_module);
-                    let expected = if samples > 4 {
-                        Verdict::Skip(ps::POPS_OVERLAP_SAMPLES_RESERVED)
-                    } else if !mode.pixel_interlock {
+                    // Covdbs2 row 82: the encodings 5 to 7 are the same ordered form as 0 to 4.
+                    let expected = if !mode.pixel_interlock {
                         Verdict::Skip(ps::PS_OVERLAP_ORDER_UNOFFERED)
                     } else if !ordered_module {
                         Verdict::Skip(ps::PS_SHADER_CONTROL_DIFFERS)
@@ -2321,7 +2332,7 @@ fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module(
                     if verdict == Verdict::Done {
                         assert_eq!(commands.iter().filter(|c| c.starts_with("draw ")).count(), 1);
                         assert!(commands.iter().any(|c| c == "shaders 11 Some(41)"), "{commands:?}");
-                    } else if !mode.pixel_interlock || samples > 4 {
+                    } else if !mode.pixel_interlock {
                         assert!(commands.is_empty(), "{verdict:?}: {commands:?}");
                     }
                 }
@@ -2337,11 +2348,12 @@ fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module(
 }
 
 #[test]
-fn exec_if_overlapped_refuses_before_a_stage_or_fixed_resolve_can_bypass_it() {
-    use targets::refusal as ps;
+fn exec_if_overlapped_beside_the_ordered_shader_is_the_ordered_form() {
+    // Covdbs2 row 81: EXEC_IF_OVERLAPPED (bit 17) beside PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16) picks when an overlapped wave launches, not the order
+    // of the ordered sections: the draw is the one the ordered shader alone gives, with or without a pixel consumer and with a fixed resolve.
     for pixel_consumer in [false, true] {
-        for order in [0, 1 << 16] {
-            for fixed_resolve in [false, true] {
+        for fixed_resolve in [false, true] {
+            let run = |shader: u32| {
                 let mut r = storing_rig(false);
                 r.live = true;
                 r.pixel_interlock.set(pops_report(true, true).pixel_interlock);
@@ -2355,12 +2367,15 @@ fn exec_if_overlapped_refuses_before_a_stage_or_fixed_resolve_can_bypass_it() {
                 if fixed_resolve {
                     set(&mut regs, 0x28808, 0x00CC0000 | (targets::CB_MODE_RESOLVE << 4));
                 }
-                set(&mut regs, 0x2880C, (1 << 17) | order);
+                set(&mut regs, 0x2880C, shader);
                 let verdict = r.auto(&regs);
                 CODE_ONLY.with(|code| *code.borrow_mut() = None);
-                assert_eq!(verdict, Verdict::Skip(ps::DB_SHADER_ORDER_UNMODELED));
-                assert!(r.take().is_empty());
-            }
+                (verdict, r.take())
+            };
+            let alone = run(1 << 16);
+            let with_exec = run((1 << 17) | (1 << 16));
+            assert_ne!(with_exec.0, Verdict::Skip(targets::refusal::DB_SHADER_ORDER_UNMODELED));
+            assert_eq!(with_exec, alone, "consumer {pixel_consumer} resolve {fixed_resolve}");
         }
     }
 }
@@ -2370,8 +2385,8 @@ fn pops_survey_names_the_refusal_even_without_stages_or_a_store_program() {
     use targets::refusal as ps;
     for (shader, want) in [
         (1 << 16, ps::PS_OVERLAP_ORDER_UNOFFERED),
-        (1 << 17, ps::DB_SHADER_ORDER_UNMODELED),
-        ((1 << 17) | (1 << 16) | (5 << 20), ps::POPS_OVERLAP_SAMPLES_RESERVED),
+        ((1 << 17) | (1 << 16), ps::PS_OVERLAP_ORDER_UNOFFERED),
+        ((1 << 17) | (1 << 16) | (5 << 20), ps::PS_OVERLAP_ORDER_UNOFFERED),
     ] {
         for stage_prepared in [false, true] {
             let mut r = storing_rig(false);
@@ -3388,8 +3403,9 @@ fn ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_
     let s = state_of(&regs, &t, &f, ColorSelect::of(&regs, 0), false).unwrap();
     assert!(s.depth_test && s.depth_write && !s.rasterizer_discard, "the draw is not a discard: depth is written");
     assert_eq!(s.color_count, 0);
-    // The DB copy bits and a depth clear beside it stay refused (never loosened), and a bit above 13 too.
-    for bit in [1u32 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 11, 1 << 14, 1 << 31] {
+    // The DB copy bits and a depth clear beside it stay refused (never loosened), and a bit above 13 too. The copy parameters (bits 7 to 11) are read
+    // only by a copy (`depth_block::render_control_allowed`): alone they are no refusal, with a copy bit they are.
+    for bit in [1u32 << 2, 1 << 3, (1 << 7) | (1 << 2), (1 << 8) | (1 << 3), (1 << 11) | (1 << 2), 1 << 14, 1 << 31] {
         let (verdict, log, _) = run(PS_INVOKE_DISABLE | bit, false, dctl);
         assert!(matches!(verdict, Verdict::Skip(_)), "bit {bit:#x} {log:#?}");
         assert_eq!(count(&log, "draw"), 0);
@@ -3858,13 +3874,16 @@ fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     let s = state(&clamp, 1).unwrap();
     assert_eq!(s.clamp_range.map(|r| r.map(f32::from_bits)), Some([0.25, 1.0]));
     // An unordered range is taken ordered (covpa2v, `pastate::clamp_words`); the clamp off in DB_RENDER_OVERRIDE is still refused.
+    // An unordered range is not one. The clamp off in DB_RENDER_OVERRIDE on a draw with no depth test is the same state as the clamp on
+    // (`viewport_clamp::decide`: the depth is not consumed; the rules with a depth test are that module's tests).
     set(&mut clamp, 0x282D0, 2f32.to_bits());
     let range = state(&clamp, 1).unwrap().clamp_range.expect("the draw's own range").map(f32::from_bits);
     assert!(range[0] <= range[1], "{range:?}");
     assert_eq!(state(&clamp, 1).unwrap().clamp_range, state(&clamp, 1).unwrap().clamp_range);
     set(&mut clamp, 0x282D0, 0f32.to_bits());
+    let on = state(&clamp, 1).unwrap();
     set(&mut clamp, 0x2800C, 1 << 16);
-    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_OFF));
+    assert_eq!(state(&clamp, 1).unwrap(), on);
 }
 
 #[test]
@@ -4806,20 +4825,12 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
         set(&mut ordered, targets::DB_SHADER_CONTROL, (1 << 16) | (samples << 20));
         let mut resolve = rig();
         assert!(!resolve.pixel_interlock.get());
-        if samples > 4 {
-            // Refusal reporting can ask about stages even when the resolve itself uses none.
-            *resolve.script.borrow_mut() = Some(Err("no_stages_for_resolve"));
-        }
+        // Covdbs2 row 82: every sample encoding is the same ordered form, so a resolve with no fragments is done for all of them.
         let verdict = resolve.auto(&ordered);
         let events = resolve.take();
-        if samples <= 4 {
-            assert_eq!(verdict, Verdict::Done, "POPS sample encoding {samples}");
-            assert_eq!(count(&events, "color_target"), 2);
-            assert_eq!(count(&events, "draw"), 0);
-        } else {
-            assert_eq!(verdict, Verdict::Skip(targets::refusal::POPS_OVERLAP_SAMPLES_RESERVED));
-            assert!(events.is_empty());
-        }
+        assert_eq!(verdict, Verdict::Done, "POPS sample encoding {samples}");
+        assert_eq!(count(&events, "color_target"), 2);
+        assert_eq!(count(&events, "draw"), 0);
     }
 
     // Use an actual queue-start default in the resolve's applied inputs.
@@ -8364,14 +8375,14 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
         assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1, 16).is_ok(), valid);
     }
     let valid_dither = 0x18700;
-    for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
-        (1, Err(ds::refusal::ALPHA_TO_MASK_DITHER)), ((valid_dither ^ 0x100) | 1, Err(ds::refusal::ALPHA_TO_MASK_DITHER))] {
+    for (word, shader, expected) in [(0, 0, false), (u32::MAX & !1, 0, false), (valid_dither | 1, 0, true), (1, 0, true),
+        ((valid_dither ^ 0x100) | 1, 0, true), (valid_dither | 1, 1 << 11, false), (u32::MAX, u32::MAX, false)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None).unwrap();
-        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word), expected);
+        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word, shader), Ok(expected));
     }
-    for word in [0, 0x100, 0x80, u32::MAX] {
+    for (word, a2m) in [(0, 1), (0x100, 1), (0x80, 1), (u32::MAX, 1), (0x80, 0), (u32::MAX, 0), (0x80 | 1 << 11, 1), (u32::MAX, u32::MAX)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.shader_control", 0, None).unwrap();
-        assert_eq!(ds::admit_shader_control(&mut evaluation, word).is_ok(), word & 0x80 == 0);
+        assert_eq!(ds::admit_shader_control(&mut evaluation, word, a2m).is_ok(), !(word & 0x80 != 0 && ds::alpha_to_mask_on(a2m, word)));
     }
     for active in [false, true] {
         for (lo, hi) in [(0.0, 1.0), (-1.0, 2.0), (f32::NEG_INFINITY, f32::INFINITY), (f32::NAN, 1.0), (0.0, -f32::NAN)] {
@@ -8473,7 +8484,7 @@ pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::
         (0, 0, z[0], z[1], true), (3 << 26, 0, z[0], z[1], true),
         (1 << 26, 0, z[0], z[1], false), (1 << 16, 0, z[0], z[1], false),
         (1, 0, z[0], z[1], false), (1 << 18, 0, z[0], z[1], false),
-        (3 << 26, 1 << 16, z[0], z[1], false), (3 << 26, 0, z[1], z[0], false),
+        (3 << 26, 1 << 16, z[0], z[1], true), (3 << 26, 0, z[1], z[0], false),
     ] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.clip_volume", 0, None).unwrap();
         assert_eq!(ds::admit_clip_volume(&mut evaluation, clip, override_word, min, max, z).is_ok(), accepted);
@@ -9043,5 +9054,194 @@ mod covcb2t2m2f {
         assert!(!log.iter().any(|l| l.starts_with("shared image")), "{log:?}");
         assert!(log.contains(&"use image 4096 Read".to_string()), "{log:?}");
         assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("SHADER_READ_ONLY_OPTIMAL"));
+    }
+}
+
+/// Covdbs2 (rows 70, 71, 73, 74, 83): the depth-block kinds of a draw's second form follow its registers (`dbforms::kinds`): the sample mask exported under a
+/// clear MASK_EXPORT_ENABLE, the coverage input under PRE_SHADER_DEPTH_COVERAGE_ENABLE on a multisampled draw, a stencil export no reader reads, and the
+/// MRTZ alpha under COVERAGE_TO_MASK_ENABLE where nothing else reads the colour output's alpha.
+#[test]
+fn covdbs2_the_depth_block_kinds_follow_the_registers() {
+    use super::dbforms::kinds;
+    use crate::gpu::native_frame::forms::kind;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let none = crate::gpu::offer_modes::Modes::NONE;
+    let (_, ps, _) = textured(0x1000, 0x10_0100);
+    let ps = ps.unwrap();
+    let base = 0x10d0980000;
+    let decode = |regs: &Regs, alpha_l0: bool| {
+        let sel = ColorSelect::of(regs, 1);
+        let (tgt, facts) = targets::decode(regs, sel).unwrap();
+        let state = state_of_faces_inner::<false, false>(regs, &tgt, &facts, sel, false, None, alpha_l0, None).unwrap();
+        (tgt, facts, state, sel)
+    };
+    let run = |regs: &Regs, p: &StageIo, modes: &crate::gpu::offer_modes::Modes, alpha_l0: bool, samples: u32| {
+        let (mut tgt, facts, state, sel) = decode(regs, alpha_l0);
+        tgt.raster.samples = samples;
+        kinds(regs, p, &tgt, &facts, &state, sel, modes)
+    };
+    // Row 74: the program exports a mask and the bit is clear: the form without it; a set bit, or a program with no export, the stored form.
+    let mut p = ps.clone();
+    p.writes_sample_mask = true;
+    let mut regs = regs_with(base);
+    assert_eq!(run(&regs, &p, &none, false, 1), Ok(kind::MASK_DROP));
+    set(&mut regs, 0x2880C, 1 << 8);
+    assert_eq!(run(&regs, &p, &none, false, 1), Ok(0));
+    assert_eq!(run(&regs_with(base), &ps, &none, false, 1), Ok(0));
+    // Row 83: bit 23 with the early tests and the coverage input: nothing for one sample; the form on a device that offers the extension; a named stop where not.
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x2880C, (1 << 23) | (1 << 12));
+    set(&mut regs, 0x286CC, 1 << 14);
+    set(&mut regs, 0x286D0, 1 << 14);
+    let offered = crate::gpu::offer_modes::Modes { post_depth_coverage: true, ..none };
+    assert_eq!(run(&regs, &ps, &offered, false, 1), Ok(0));
+    assert_eq!(run(&regs, &ps, &offered, false, 4), Ok(kind::POST_DEPTH_COV));
+    assert_eq!(run(&regs, &ps, &none, false, 4), Err(targets::refusal::POST_DEPTH_COVERAGE_UNOFFERED));
+    set(&mut regs, 0x286CC, 0);
+    set(&mut regs, 0x286D0, 0);
+    assert_eq!(run(&regs, &ps, &none, false, 4), Ok(0), "a program that does not receive the coverage has nothing the bit changes");
+    // Rows 70 and 71: a stencil export that no reader reads is dropped where the device offers the extension.
+    let mut p = ps.clone();
+    p.writes_stencil = true;
+    let mut regs = regs_with_depth(base, 1 | (2 << 8), true);
+    set(&mut regs, 0x2880C, 4);
+    assert_eq!(run(&regs, &p, &none, false, 1), Ok(kind::STENCIL_DROP), "the compare reads the register's test value");
+    set(&mut regs, 0x2880C, 2);
+    assert_eq!(run(&regs, &p, &none, false, 1), Ok(0), "the compare reads the exported test value: the stored form");
+    set(&mut regs, 0x2880C, 4);
+    let withheld = crate::gpu::offer_modes::Modes { stencil_export: false, ..none };
+    assert_eq!(run(&regs, &p, &withheld, false, 1), Ok(0), "no export in any module on a device without the extension");
+    assert_eq!(run(&regs, &ps, &none, false, 1), Ok(0), "a program with no stencil export");
+    // Row 73: COVERAGE_TO_MASK_ENABLE with alpha to mask on and the program that can take the form, with nothing else reading the colour alpha.
+    let mut p = ps.clone();
+    (p.mrtz_alpha, p.mrt_mask, p.mrt_split, p.mrt_classes[0]) = (true, 1, 0, 1);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x2880C, 1 << 7);
+    set(&mut regs, 0x28B70, 1);
+    set(&mut regs, 0x28238, 0x7);
+    set(&mut regs, 0x2823C, 0x7);
+    assert_eq!(run(&regs, &p, &none, true, 1), Ok(kind::MRTZ_ALPHA_L0));
+    assert_eq!(run(&regs, &ps, &none, true, 1), Err(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK), "the program exports no MRTZ alpha");
+    set(&mut regs, 0x28238, 0xF);
+    set(&mut regs, 0x2823C, 0xF);
+    assert_eq!(run(&regs, &p, &none, true, 1), Err(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK), "the colour alpha is written");
+    // The state decode alone (no program that can take the form) keeps `ps_coverage_to_mask`; with alpha to mask off the bit is read by nothing.
+    set(&mut regs, 0x28B70, 0);
+    assert_eq!(run(&regs, &ps, &none, false, 1), Ok(0));
+}
+
+/// The draw state of the second-pass depth rows: the DB_RENDER_CONTROL clears (rows 1 and 2) and the colour write on a depth fail (rows 68 and 69).
+fn covdbs2_state(regs: &Regs) -> Result<EmitState, &'static str> {
+    let sel = ColorSelect::of(regs, 1);
+    let (tgt, facts) = targets::decode(regs, sel)?;
+    state_of_faces_inner::<false, false>(regs, &tgt, &facts, sel, false, None, false, None)
+}
+
+#[test]
+fn covdbs2_the_db_render_control_clears_are_draw_state() {
+    use super::super::targets::depth_block::{DB_DEPTH_CLEAR, DB_STENCIL_CLEAR};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let at = |regs: &Regs| covdbs2_state(regs);
+    // Must change nothing: no clear bit, the state is the game's (depth test off, no stencil test).
+    let mut r = regs_with_depth(base, 0, true);
+    set(&mut r, DB_DEPTH_CLEAR, 0.5f32.to_bits());
+    let plain = at(&r).unwrap();
+    assert!(!plain.depth_test && !plain.depth_write && !plain.stencil_test);
+    // Row 1: the depth clear. Every c in [0, 1] is the viewport's depth range [c, c], the test on with ALWAYS and the write on.
+    for c in [0.0f32, 0.25, 0.5, 1.0] {
+        for dctl in [0u32, 2 | (7 << 4), 2 | 4 | (7 << 4)] {
+            let mut r = regs_with_depth(base, dctl, false);
+            set(&mut r, 0x28000, 1);
+            set(&mut r, DB_DEPTH_CLEAR, c.to_bits());
+            let s = at(&r).unwrap();
+            assert_eq!((s.viewport.0[4], s.viewport.0[5]), (c.to_bits(), c.to_bits()), "c {c} dctl {dctl:#x}");
+            assert!(s.depth_test && s.depth_write && s.depth_compare == vk::CompareOp::ALWAYS && !s.stencil_test, "c {c} dctl {dctl:#x}");
+        }
+    }
+    // The domain: a depth outside [0, 1], a test that can fail, a bounds test, a bias, a depth export and a read-only view are `depth_clear_unsupported`.
+    let refused = |edit: &dyn Fn(&mut Regs)| {
+        let mut r = regs_with_depth(base, 0, false);
+        set(&mut r, 0x28000, 1);
+        set(&mut r, DB_DEPTH_CLEAR, 0.5f32.to_bits());
+        edit(&mut r);
+        at(&r)
+    };
+    assert_eq!(refused(&|r| set(r, DB_DEPTH_CLEAR, 2.0f32.to_bits())), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    assert_eq!(refused(&|r| set(r, DB_DEPTH_CLEAR, f32::NAN.to_bits())), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    assert_eq!(refused(&|r| set(r, 0x28800, 2 | (1 << 4))), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    assert_eq!(refused(&|r| set(r, 0x28800, 1 << 3)), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    assert_eq!(refused(&|r| set(r, 0x2880C, 1)), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    assert_eq!(refused(&|r| set(r, 0x28008, 1 << 24)), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    let mode = targets::ctx(&regs_with_depth(base, 0, false), 0x28814);
+    assert_eq!(refused(&|r| set(r, 0x28814, mode | (1 << 11))), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    // Row 2: the stencil clear: both faces REPLACE under ALWAYS with the reference CLEAR (bits 7:0), both masks 0xFF; the depth state is the game's.
+    for value in [0u32, 0x5A, 0xFF] {
+        for dctl in [0u32, 1 | (1 << 7) | (7 << 8) | (7 << 20)] {
+            let mut r = regs_with_depth(base, dctl, true);
+            set(&mut r, 0x28430, 0x00FF_0000);
+            set(&mut r, 0x28434, 0x00FF_0000);
+            set(&mut r, 0x28000, 2);
+            set(&mut r, DB_STENCIL_CLEAR, 0xFFFF_FF00 | value);
+            let s = at(&r).unwrap();
+            let face = ((vk::StencilOp::REPLACE, vk::StencilOp::REPLACE, vk::StencilOp::REPLACE, vk::CompareOp::ALWAYS), 0xFF, 0xFF, value);
+            assert!(s.stencil_test && s.stencil_values() == [face, face] && !s.depth_test, "value {value:#x} dctl {dctl:#x}");
+        }
+    }
+    // A stencil test that can fail, or a partial write mask, is outside the domain.
+    let mut r = regs_with_depth(base, 1 | (2 << 8), true);
+    set(&mut r, 0x28000, 2);
+    assert_eq!(at(&r), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    let mut r = regs_with_depth(base, 1 | (7 << 8), true);
+    set(&mut r, 0x28000, 2);
+    set(&mut r, 0x28430, 0x00F0_00FF);
+    assert_eq!(at(&r), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    set(&mut r, 0x28430, 0x00FF_00FF);
+    set(&mut r, 0x28800, 1 | (7 << 8) | (1 << 7));
+    set(&mut r, 0x28434, 0x00F0_00FF);
+    assert_eq!(at(&r), Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED), "the back face's own function and mask");
+}
+
+#[test]
+fn covdbs2_a_colour_write_on_a_depth_fail_is_the_failing_fragments_draw_state() {
+    use super::dbforms::split_depth_result;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let state = |dctl: u32| covdbs2_state(&regs_with_depth(base, dctl, true));
+    const TEST: u32 = 2;
+    const WRITE: u32 = 4;
+    const ON_FAIL: u32 = 1 << 30;
+    const NOT_ON_PASS: u32 = 1 << 31;
+    // Bit 30 alone, no depth write: every fragment writes colour, the depth test is off.
+    for func in 0..8u32 {
+        let s = state(TEST | (func << 4) | ON_FAIL).unwrap();
+        assert!(!s.depth_test && !s.depth_write, "func {func}");
+    }
+    // Bits 30 and 31, no depth write: the colour of the failing fragments, the opposite compare (`CompareFrag` f ^ 7).
+    let want = |f: u32| tables::compare_op(f).unwrap();
+    for func in 0..8u32 {
+        let s = state(TEST | (func << 4) | ON_FAIL | NOT_ON_PASS).unwrap();
+        assert!(s.depth_test && !s.depth_write, "func {func}");
+        assert_eq!(s.depth_compare, want(func ^ 7), "func {func}");
+    }
+    // Bit 30 alone with the depth write on: the draw state stays the game's (the split is two states, `split_depth_result`).
+    let game = state(TEST | WRITE | (1 << 4)).unwrap();
+    let with = state(TEST | WRITE | (1 << 4) | ON_FAIL).unwrap();
+    assert_eq!(game, with);
+    let (colour, depth) = split_depth_result(with.clone());
+    assert!(!colour.depth_test && !colour.depth_write && colour.colors == with.colors);
+    assert!(depth.depth_test && depth.depth_write && depth.depth_compare == with.depth_compare);
+    assert!(depth.colors.iter().all(|c| c.write_mask.is_empty()));
+    // Bits 30 and 31 with a depth write, any stencil test and a bounds test have no form.
+    for dctl in [TEST | WRITE | ON_FAIL | NOT_ON_PASS, TEST | ON_FAIL | 1, TEST | ON_FAIL | (1 << 3)] {
+        assert_eq!(state(dctl), Err(targets::refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED), "{dctl:#x}");
+    }
+    // Must change nothing: no test, bit 30 clear, and bit 31 alone (a killed colour, no slot written).
+    for dctl in [0u32, ON_FAIL, NOT_ON_PASS | ON_FAIL, TEST | (1 << 4), TEST | WRITE | NOT_ON_PASS] {
+        let s = state(dctl);
+        if dctl & ON_FAIL == 0 || dctl & (TEST | 1) == 0 {
+            let s = s.unwrap();
+            assert_eq!((s.depth_test, s.depth_write), (dctl & TEST != 0, dctl & TEST != 0 && dctl & WRITE != 0), "{dctl:#x}");
+        }
     }
 }

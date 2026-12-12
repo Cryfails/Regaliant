@@ -6952,7 +6952,8 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
                 stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
             }
         }
-        if en & 0xC != 0 {
+        // `Spec::smask_dropped` (covdbs2 row 74): the mask channel is not emitted, the depth block reads none (MASK_EXPORT_ENABLE clear).
+        if en & 0xC != 0 && !tr.spec.smask_dropped {
             let y = tr.to_u(vals[1])?;
             let z = tr.u(0);
             let k16 = tr.u(16);
@@ -6969,14 +6970,27 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
                 stencil = Some(tr.to_u(vals[1])?);
             }
         }
-        if en & 4 != 0 {
+        if en & 4 != 0 && !tr.spec.smask_dropped {
             mask = Some(tr.to_u(vals[2])?);
         }
         // The alpha channel (0x8) has no consumer on this hardware: no DB register field takes an alpha from the Z export (Mesa
         // `gfx103.json` DB_SHADER_CONTROL: Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE, STENCIL_OP_VAL_EXPORT_ENABLE and
         // MASK_EXPORT_ENABLE are the Z exports; Mesa routes alpha to coverage through the Z export on GFX11 only). It is ignored,
         // and a draw whose pixel stage exports it counts `mrtz_alpha_ignored` (`mrtz_alpha`).
-
+        // `Spec::mrtz_alpha_color0` (covdbs2 row 73): with COVERAGE_TO_MASK_ENABLE the alpha is the one alpha to coverage reads (Mesa
+        // `radv_cmd_buffer.c`: "the alpha value from MRTZ.a for alpha-to-coverage"), which Vulkan reads from the Location 0 output alone (Fragment
+        // Operations, Multisample Coverage): it is stored to the alpha of the float output at Location 0, whose other channels the export to colour
+        // target 0 writes (`color_export` leaves the alpha to this store).
+        if en & 8 != 0 && tr.spec.mrtz_alpha_color0 {
+            let alpha = tr.to_f(vals[3])?;
+            let var = color0_float_output(tr)?;
+            let fp = tr.b.type_pointer(None, StorageClass::Output, tr.t.f32);
+            let three = tr.u(3);
+            tr.guarded(act, &mut |tr| {
+                let elem = e(tr.b.access_chain(fp, None, var, [three]))?;
+                ok(tr.b.store(elem, alpha, None, []))
+            })?;
+        }
     }
     if let Some(d) = depth {
         let var = match tr.out_depth {
@@ -7018,6 +7032,21 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
         })?;
     }
     Ok(())
+}
+
+/// The float output of colour slot 0 at its Location (the one `export`'s colour path declares for a single-class float slot), found or declared: the
+/// `mrtz_alpha_color0` form writes its alpha from the Z export, whichever of the two exports comes first.
+fn color0_float_output<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
+    if let Some(&(_, var)) = tr.out_mrt.get(&0) {
+        return Ok(var);
+    }
+    let ty = tr.t.v4f;
+    if tr.mrt_at[0] == u32::MAX {
+        return Err("mrtz_alpha_color0: the program exports no colour target 0 (no Location 0)".to_string());
+    }
+    let v = tr.output(ty, None, Some(tr.mrt_at[0]));
+    tr.out_mrt.insert(0, (ty, v));
+    Ok(v)
 }
 
 /// Whether the program exports the alpha channel (enabled-channels bit 0x8 of an uncompressed export) to the Z target: the draw counts
@@ -7182,6 +7211,19 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 }
                 while cs.len() < 4 {
                     cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
+                }
+                // The `mrtz_alpha_color0` form (a single float class at Location 0, no dual source, no probe): the colour export writes the three colour
+                // channels and the Z export writes the alpha (`mrtz`).
+                if tr.spec.mrtz_alpha_color0 && tgt == 0 && !multi && !dual && ty == tr.t.v4f && tr.probe_var.is_none() {
+                    let fp = tr.b.type_pointer(None, StorageClass::Output, f);
+                    for (c, &val) in cs.iter().take(3).enumerate() {
+                        let k = tr.u(c as u32);
+                        tr.guarded(act, &mut |tr| {
+                            let elem = e(tr.b.access_chain(fp, None, var, [k]))?;
+                            ok(tr.b.store(elem, val, None, []))
+                        })?;
+                    }
+                    continue;
                 }
                 let mut v = e(tr.b.composite_construct(ty, None, cs))?;
                 if let Some(pv) = tr.probe_var {

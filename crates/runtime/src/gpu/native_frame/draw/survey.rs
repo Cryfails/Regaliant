@@ -2631,7 +2631,7 @@ pub(super) fn observe_draw_state(
         }
         evidence.unevaluated("line_width_and_mode:topology_or_polygon_mode");
     }
-    record!("draw.state.shader_control", 0, state_predicate::shader_control::<true>(ctx(regs, 0x2880c)));
+    record!("draw.state.shader_control", 0, state_predicate::shader_control::<true>(ctx(regs, 0x2880c), ctx(regs, 0x28b70)));
     ds::observe_raster(regs, lines, points, t.raster.samples > 1, ds::Handled::PASS_TWO, evidence);
     // The guard band is `pastate`'s (covpa2v): its named refusals, where the table's own check was.
     if let Err(name) = super::super::pastate::guard_band(regs, t.raster.samples > 1) {
@@ -2652,7 +2652,7 @@ pub(super) fn observe_draw_state(
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
     record!("draw.state.stencil", 0, state_predicate::stencil::<true>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
     record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c), t.raster.samples));
-    record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70)));
+    record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70), ctx(regs, 0x2880c)));
 
     use super::super::pastate as pa;
     // The state the sealed predicates see after the second pass's rules (`pastate`, covpa2v), as the draw path hands it (`state_of_faces_inner`).
@@ -2672,10 +2672,23 @@ pub(super) fn observe_draw_state(
             // (An unproved polygon mode claims no boundary edge flag failure: `pastate::clip_word`.)
             record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(clip, ctx(regs, 0x2800c), low, high, depth));
             let mut clamp = ds::clamp_range(clip, low, high, depth);
+            let mut base = ds::clip_volume(clip, ctx(regs, 0x2800c), low, high, depth).ok().map(|b| (b.0, b.1));
             match pa::fixed_point_range(ctx(regs, 0x2800c), low, high, depth, fixed_point) {
-                Ok(Some(range)) => clamp = Some(range),
+                Ok(Some(range)) => {
+                    clamp = Some(range);
+                    if let Some(b) = &mut base {
+                        b.0 = true;
+                    }
+                }
                 Ok(None) => {}
                 Err(name) => evidence.failure(name),
+            }
+            if let Some(base) = base {
+                let zmin_zmax = if regs.proven_addr(0x282d0) && regs.proven_addr(0x282d4) { [low, high] } else { depth };
+                match super::super::viewport_clamp::decide(clip, ctx(regs, 0x2800c), ctx(regs, 0x2880c), base, clamp, facts.z_test, range_free, zmin_zmax, depth) {
+                    Ok(form) => clamp = form.range,
+                    Err(name) => evidence.failure(name),
+                }
             }
             let fits = production(shadow.as_deref_mut(), state_rule("draw.state.clamp_range"), 0, None,
                 clamp_range_fits_check::<true>(range_free, clamp));

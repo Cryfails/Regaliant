@@ -44,9 +44,11 @@ const IDENTITY_SOURCE: &str = "Vulkan VkImageCreateInfo and native resolve decod
 const IDENTITY_PREMISES: &str = "fixed color resolve decoded and both native color targets bound";
 const IDENTITY_CLASSES: &[(&str, &str)] = &[("observed", "bound_resolve_images")];
 
-pub(crate) fn domains() -> [DomainProof<'static>; 6] {
+pub(crate) fn domains() -> [DomainProof<'static>; 7] {
     const START_PREMISES: &str = "saved replay constructs VkDraw, which inherits DrawDevice::draw_start";
     const PREDICATE_PREMISES: &str = "identified draw has predication enabled and its GPU predicate is unresolved";
+    const ALPHA_PREMISES: &str = "DB_ALPHA_TO_MASK and DB_SHADER_CONTROL words reach the alpha to coverage state";
+    const ALPHA_CLASSES: &[(&str, &str)] = &[("native_guard", "alpha_dither")];
     const COLOR_PREMISES: &str = "color slot has a native bound surface and a decoded target";
     const COLOR_CLASSES: &[(&str, &str)] = &[
         ("bound_color_attachment", "slot0"), ("bound_color_attachment", "slot1"),
@@ -110,6 +112,22 @@ pub(crate) fn domains() -> [DomainProof<'static>; 6] {
             test: "fixdrawsc5_resolve_identity_domain",
             executable: |classes, premises| classes == IDENTITY_CLASSES && premises == IDENTITY_PREMISES
                 && resolve_bind_sample_domain(),
+            earlier_stop: None, stop_inputs: &[],
+        },
+        DomainProof {
+            row: RowKey { family: "wifdraw",
+                owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::alpha_to_coverage",
+                check: "draw.state.alpha_to_coverage", part: "occurrence",
+                prerequisite: "draw state descendant with proved register and route inputs" },
+            direction: Direction::PassesForAll,
+            predicate: "draw.state.alpha_to_coverage", branch: "draw.state.alpha_to_coverage.accepted",
+            source: "AMD Mesa gfx103.json and AGC register provenance", premises: ALPHA_PREMISES,
+            classes: ALPHA_CLASSES,
+            exclusion: "every DB_ALPHA_TO_MASK word (enable, four offsets, round) and DB_SHADER_CONTROL word is one PC state, alpha to coverage on or off: the decision never refuses",
+            test: "seal_fixed_draw_state_fixture",
+            executable: |classes, premises| classes == ALPHA_CLASSES && premises == ALPHA_PREMISES
+                && (0..1u32 << 17).all(|word| [0u32, 1 << 11, 1 << 7, !0].into_iter()
+                    .all(|shader| crate::gpu::native_frame::drawstate::alpha_to_coverage(word, shader).is_ok())),
             earlier_stop: None, stop_inputs: &[],
         },
         DomainProof {

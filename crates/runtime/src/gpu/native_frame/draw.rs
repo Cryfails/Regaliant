@@ -73,6 +73,8 @@ use rdna::translate::fmtplan::Form;
 use rdna::translate::{self as tr, BindingKind};
 
 mod writer_spans;
+mod dbforms;
+use targets::depth_block;
 
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
@@ -323,6 +325,8 @@ pub struct StageIo {
     pub mrt_mask: u32,
     /// The program exports a sample mask in its Z export (`rdna::translate::exports_sample_mask`): the `SampleMask` output of its translation.
     pub writes_sample_mask: bool,
+    /// The program exports a stencil value in its Z export (`rdna::translate::exports_stencil`): the draw may need the form without it (`forms::kind::STENCIL_DROP`).
+    pub writes_stencil: bool,
     /// Address mode the lane has no form for (GPU-resolved loads or written-bit marks: the stage reads through the page table,
     /// or an address block the lane does not write). The dyn_buffers form (`Spec::addresses`) is [`Addressing`].
     pub address_mode: bool,
@@ -499,6 +503,7 @@ impl StageIo {
             unchecked_res: 0,
             mrt_mask: 0,
             writes_sample_mask: false,
+            writes_stencil: false,
             address_mode: marks,
             addressing: Addressing::default(),
             batched: false,
@@ -596,6 +601,7 @@ impl StageIo {
             unchecked_res: tr.out.unchecked_res,
             mrt_mask: tr.out.mrt_mask,
             writes_sample_mask: rdna::translate::exports_sample_mask(insts),
+            writes_stencil: rdna::translate::exports_stencil(insts),
             address_mode: (d.zero_page && !tr.spec.addresses) || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             addressing: if tr.spec.addresses {
                 Addressing { on: true, addr_info: d.addr_info as usize, specs: tr.spec.resources.clone(), formatted: tr.plan.resources.iter().map(|r| r.formatted).collect() }
@@ -1906,13 +1912,13 @@ mod state_predicate {
         assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool) -> () => { ds::assembly(mode, window_offset, vs_out, strmout, cliprect_rule, lines) }
         line_mode(word: u32, lines: bool) -> vk::LineRasterizationModeEXT => { ds::line_mode(word, lines) }
         line_width(word: u32, lines: bool) -> u32 => { ds::line_width(word, lines) }
-        shader_control(word: u32) -> () => { ds::shader_control(word) }
+        shader_control(word: u32, alpha_to_mask: u32) -> () => { ds::shader_control(word, alpha_to_mask) }
         raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> () => { ds::raster_registers_handled(regs, lines, points, msaa, ds::Handled::PASS_TWO) }
         depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
         depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
         stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
         sample_mask(w0: u32, w1: u32, samples: u32) -> [u32; 2] => { ds::sample_mask_of(w0, w1, samples) }
-        alpha_to_coverage(word: u32) -> bool => { ds::alpha_to_coverage(word) }
+        alpha_to_coverage(word: u32, shader: u32) -> bool => { ds::alpha_to_coverage(word, shader) }
         viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> [u32; 6] => { ds::viewport(vte, console, range_free, negative_one) }
         clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> (bool, bool, bool) => { ds::clip_volume(clip, render_override, zmin, zmax, depth) }
         logic_operation(rop3: u32) -> Option<vk::LogicOp> => { ds::logic_op(rop3) }
@@ -1992,7 +1998,7 @@ mod state_predicate {
 }
 
 fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> ProductionCheck<Result<EmitState, &'static str>> {
-    let result = state_of_faces_inner::<OBSERVE, false>(regs, t, facts, sel, indexed, faces, None);
+    let result = state_of_faces_inner::<OBSERVE, false>(regs, t, facts, sel, indexed, faces, false, None);
     ProductionCheck::new::<OBSERVE>("draw.rs::state_of_faces_with", result,
         |result| result.as_ref().map(|_| ()).map_err(|&name| name))
 }
@@ -2024,14 +2030,28 @@ fn decode_draw_faces<const OBSERVE: bool>(input: FaceInput<'_>, mut shadow: Opti
     use super::drawstate as ds;
     let (regs, tgt, facts, sel, indexed, pair) = input;
     let mode = targets::ctx(regs, 0x28814);
-    if ds::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-        let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::FRONT_FACES_ONLY), shadow.as_deref_mut())?;
-        let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::BACK_FACES_ONLY), shadow.as_deref_mut())?;
+    // COVERAGE_TO_MASK_ENABLE is the draw's to decide where the program can take the MRTZ alpha form (`dbforms`); `second_form` decides the rest.
+    let alpha_l0 = pair.pixel.as_ref().is_some_and(dbforms::mrtz_alpha_domain);
+    // A colour write on a depth fail with the depth write on is two draws of the same primitives (rows 68, `depth_block::DepthResult::Split`): the stages run
+    // twice, so none may write memory, and the faces must have one state.
+    let dctl = targets::ctx(regs, 0x28800);
+    let split = tgt.colors.iter().any(Option::is_some)
+        && depth_block::depth_result_form(dctl, facts.z_test, facts.z_write, facts.s_test, facts.has_z)? == depth_block::DepthResult::Split;
+    if split && (ds::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) || ![Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert())) {
+        return Err(targets::refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED);
+    }
+    if !split && ds::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
+        let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::FRONT_FACES_ONLY), alpha_l0, shadow.as_deref_mut())?;
+        let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::BACK_FACES_ONLY), alpha_l0, shadow.as_deref_mut())?;
         if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && ds::faces_commute(&front) {
             return Ok((front, Some(back)));
         }
     }
-    let state = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, None, shadow)?;
+    let state = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, None, alpha_l0, shadow)?;
+    if split {
+        let (colour, depth) = dbforms::split_depth_result(state);
+        return Ok((colour, Some(depth)));
+    }
     Ok((state, None))
 }
 
@@ -2059,7 +2079,7 @@ fn state_viewport<const SEAL: bool>(
 }
 
 fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
-    regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>,
+    regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>, alpha_l0: bool,
     mut shadow: Option<&mut DrawVisit<'_>>,
 ) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
@@ -2137,9 +2157,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.shader_control", 0, None))
     {
-        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C))
+        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C) & !(u32::from(alpha_l0) << 7), ctx(regs, 0x28B70))
     } else {
-        ds::shader_control(ctx(regs, 0x2880C))
+        ds::shader_control(ctx(regs, 0x2880C) & !(u32::from(alpha_l0) << 7), ctx(regs, 0x28B70))
     }?;
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.raster_registers", 0, None))
@@ -2209,6 +2229,12 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         depth_clamp = true;
         clamp_range = Some(range);
     }
+    // The clamp beyond the Z clip disables (DISABLE_VIEWPORT_CLAMP, a depth export, a narrow ZMIN and ZMAX): `viewport_clamp::decide`, on the state the rules above left.
+    let zmin_zmax = if regs.proven_addr(0x282D0) && regs.proven_addr(0x282D4) { [zmin, zmax] } else { [viewport[4], viewport[5]] };
+    let clamp_form = super::viewport_clamp::decide(
+        clip_f, ctx(regs, 0x2800C), ctx(regs, 0x2880C), (depth_clamp, depth_clip), clamp_range, facts.z_test, range_free, zmin_zmax, [viewport[4], viewport[5]],
+    )?;
+    let (depth_clamp, depth_clip, clamp_range) = (clamp_form.clamp, clamp_form.clip, clamp_form.range);
     let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.clamp_range", 0, None))
     {
@@ -2226,6 +2252,11 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // allocation; nothing for any other draw.
     let mut extra: Vec<(Viewport, vk::Rect2D)> = Vec::new();
     if ds::vs_out_viewports(ctx(regs, 0x2881C)) {
+        // The other viewports' ZMIN and ZMAX are compared with the clamp range of viewport 0 below; a clamp state of `viewport_clamp` is a rule about
+        // the draw's one depth, not about sixteen viewports' ranges.
+        if clamp_form.changed {
+            return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+        }
         extra.reserve_exact(ds::VIEWPORTS - 1);
         for n in 1..ds::VIEWPORTS as u32 {
             let words = ds::viewport_words(regs, n);
@@ -2298,9 +2329,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
         {
-            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70))
+            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70), ctx(regs, 0x2880C))
         } else {
-            ds::alpha_to_coverage(ctx(regs, 0x28B70))
+            ds::alpha_to_coverage(ctx(regs, 0x28B70), ctx(regs, 0x2880C))
         }?,
         alpha_to_one: false,
         logic_enable: logic.is_some(),
@@ -2328,7 +2359,33 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         // The rasterizer's samples (`msaa::decide`, in `Targets::raster`): the count of the bound attachments, one for every draw of the saved frames.
         samples: vk::SampleCountFlags::from_raw(t.raster.samples),
     };
+    // The clears (covdbs2 rows 1 and 2): the depth is the register's value for every covered fragment, the viewport's depth range [c, c]; a depth clamp that
+    // would move c, outside the clamp's range, is the named refusal. The clamp is checked against the range of the draw (`clamp_range`, else the viewport's own).
+    let (viewport, extra) = if facts.clear_z {
+        let mut extra = extra;
+        let c = ctx(regs, depth_block::DB_DEPTH_CLEAR);
+        let cf = f32::from_bits(c);
+        let [a, b] = [viewport[4], viewport[5]].map(f32::from_bits);
+        let range = clamp_range.map_or((a.min(b), a.max(b)), |[lo, hi]| (f32::from_bits(lo), f32::from_bits(hi)));
+        if depth_clamp && !(range.0 <= cf && cf <= range.1) {
+            return Err(targets::refusal::DEPTH_CLEAR_UNSUPPORTED);
+        }
+        let at_c = |mut v: [u32; 6]| { v[4] = c; v[5] = c; v };
+        let moved = at_c(viewport);
+        for e in extra.iter_mut() {
+            e.0.0 = at_c(e.0.0);
+        }
+        (moved, extra)
+    } else {
+        (viewport, extra)
+    };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    if facts.clear_z || facts.clear_s {
+        dbforms::apply_clear(&mut state, facts, ctx(regs, depth_block::DB_STENCIL_CLEAR));
+    }
+    if t.colors.iter().any(Option::is_some) {
+        dbforms::apply_depth_result(depth_block::depth_result_form(dctl, facts.z_test, facts.z_write, facts.s_test, facts.has_z)?, dctl, &mut state)?;
+    }
     state.extra = extra;
     state.pa = pa.emit;
     state.pa.form = form;
@@ -7903,7 +7960,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
-        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
+        tgt: &Targets, facts: &DsFacts, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         // The rasterizer-state forms of the draw (`state.pa.form`, covpa2v2) ride on the same key as the pixel stage's colour and dual-source forms (`form_need`) and
         // its output forms (`ps_out_need`, covpa2r).
@@ -7934,9 +7991,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // neither has no such form (two register tests).
             None => (None, ps_out_need_no_pixel(regs, tgt.raster.samples, state.topology, tgt.depth.is_some())?, [0; 8], false),
         };
+        // The depth-block kinds (`dbforms`): what the draw's DB registers ask of the one stored program beyond its colour outputs (a draw with a pixel stage only).
+        let kinds = match pair.pixel.as_ref() {
+            Some(p) => dbforms::kinds(regs, p, tgt, facts, state, sel, crate::gpu::offer_modes::current())?,
+            None => 0,
+        };
         let generated = pair.pixel.is_none() && !out.is_default();
         let pa = rdna::translate::PaForm { persp_off: pa.persp_off && pair.pixel.is_some(), ..pa };
-        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() {
+        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() && kinds == 0 {
             return Ok(None);
         }
         let (classes, dual) = need.unwrap_or((0, false));
@@ -7946,7 +8008,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The stage each part is made from: the pixel stage for the colour forms, the output forms and the linear interpolation (the vertex stage for the generated
         // pixel stage of a draw with none), the vertex stage for the rest. A stage that cannot be given a form (no source: a store without forms) refuses by the name
         // the draw had before forms existed.
-        let pixel_part = need.is_some() || pa.persp_off || !out.is_default();
+        let pixel_part = need.is_some() || pa.persp_off || !out.is_default() || kinds != 0;
         let vertex = if pa.vertex_part() {
             match pair.vertex.form.as_ref().filter(|_| pair.vertex.clip_info.is_some()) {
                 Some(v) => Some(v),
@@ -7970,7 +8032,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let pixel = if generated { pair.pixel_off.unwrap_or(0) } else { pair.pixel.as_ref().map_or(0, |p| p.code_hash) };
         let key = FormKey {
             vertex: key.vertex, pixel, instance_slot: key.instance_slot, shared: key.key,
-            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz,
+            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz, kinds,
         };
         self.form_of::<OBSERVE>(cx, src, vertex, program, key, shadow, at)
     }
@@ -8079,7 +8141,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, regs, shadow.as_deref_mut())? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut())? {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     visit.scope.translation_draw.form = Some(Arc::clone(&f));

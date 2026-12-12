@@ -575,6 +575,8 @@ pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixm3b1b::{
 };
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_fixdrawsa::domains as fixdrawsa_domains;
+#[cfg(test)]
+pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::pops_domains as draw_pops_domains;
 
 #[cfg(test)]
 thread_local! {

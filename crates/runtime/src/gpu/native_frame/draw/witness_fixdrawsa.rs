@@ -1212,6 +1212,7 @@ fn fixdrawsa_blend_candidate_requires_selection_and_range_keeps_captured_base() 
         select,
         false,
         Some(super::super::super::drawstate::FRONT_FACES_ONLY),
+        false,
         Some(&mut visit),
     )
     .unwrap();
@@ -1233,6 +1234,7 @@ fn fixdrawsa_blend_candidate_requires_selection_and_range_keeps_captured_base() 
         select,
         false,
         None,
+        false,
         Some(&mut visit),
     )
     .unwrap();

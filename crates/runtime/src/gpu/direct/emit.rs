@@ -333,6 +333,18 @@ impl State {
         }
     }
 
+    /// The stencil state of a DB_RENDER_CONTROL stencil clear (covdbs2 row 2, `depth_block::clear_refusal`): the stencil test on, every fragment REPLACEs the
+    /// plane's value with `value` (both faces: operations REPLACE under ALWAYS, the reference `value`, both masks 0xFF).
+    pub(in crate::gpu) fn clear_stencil(&mut self, value: u32) {
+        self.stencil_test = true;
+        for face in &mut self.stencil {
+            face.ops = (vk::StencilOp::REPLACE, vk::StencilOp::REPLACE, vk::StencilOp::REPLACE, vk::CompareOp::ALWAYS);
+            face.compare_mask = 0xFF;
+            face.write_mask = 0xFF;
+            face.reference = value & 0xFF;
+        }
+    }
+
     /// Whether no scissor of the draw has a pixel: viewport 0's and every other viewport's are empty (the draw draws nothing).
     pub(in crate::gpu) fn scissors_empty(&self) -> bool {
         let empty = |r: &vk::Rect2D| r.extent.width == 0 || r.extent.height == 0;

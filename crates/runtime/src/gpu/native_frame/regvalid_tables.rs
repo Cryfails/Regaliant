@@ -681,6 +681,7 @@ pub static DRAW_CTX: &[Ent] = &[
     Ent { addr: 0x2802c, gate: Gate::DepthBound, name: "register_unwritten:DB_DEPTH_CLEAR" },
     Ent { addr: 0x28030, gate: Gate::Always, name: "register_unwritten:PA_SC_SCREEN_SCISSOR_TL" },
     Ent { addr: 0x28034, gate: Gate::Always, name: "register_unwritten:PA_SC_SCREEN_SCISSOR_BR" },
+    Ent { addr: 0x28038, gate: Gate::Always, name: "register_unwritten:DB_DFSM_CONTROL" },
     Ent { addr: 0x28040, gate: Gate::Always, name: "register_unwritten:DB_Z_INFO" },
     Ent { addr: 0x28044, gate: Gate::Always, name: "register_unwritten:DB_STENCIL_INFO" },
     Ent { addr: 0x28048, gate: Gate::DepthBound, name: "register_unwritten:DB_Z_READ_BASE" },

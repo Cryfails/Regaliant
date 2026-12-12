@@ -35,6 +35,7 @@ pub mod drawstate;
 pub mod pastate;
 #[cfg(test)]
 mod pastate_tests;
+mod viewport_clamp;
 pub mod dump;
 mod prtpics;
 #[cfg(test)]

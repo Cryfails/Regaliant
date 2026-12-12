@@ -2009,6 +2009,9 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         vgprs: None,
         tests_declare: translate::TestsDeclare::Nothing,
         pops_interlock: false,
+        smask_dropped: false,
+        mrtz_alpha_color0: false,
+        post_depth_coverage: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
         ps_out: rdna::translate::psout::PsOut::default(),
@@ -2169,6 +2172,8 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
         spec.early_tests = false;
         spec.early_ok = false;
     }
+    // The depth-block kinds of the key (`covdbs2`): the Z export's mask or stencil channel left out, the alpha to Location 0, the post-depth coverage input.
+    super::forms::db_kinds(&mut spec, key);
     Ok(spec)
 }
 
@@ -4246,7 +4251,7 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
     let z_write = dctl & 6 == 6;
     let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
     let exports = dsc & (0x7 | 0x3 << 7) != 0;
-    let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
+    let may_kill = dsc & (1 << 6) != 0 || super::drawstate::alpha_to_mask_on(ctx(DB_ALPHA_TO_MASK), dsc);
     OPTIONS.early_auto && !exports && (!may_kill || !(z_write || s_write))
 }
 

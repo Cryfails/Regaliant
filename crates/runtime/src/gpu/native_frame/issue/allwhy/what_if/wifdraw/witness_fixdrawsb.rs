@@ -385,7 +385,8 @@ pub(crate) fn depth_attachment_forms() -> WitnessBatch {
     write(&mut regs, 0x28008, 1 << 26);
     check(&regs, Err(depth_target_spec(&regs).unwrap_err()), "unsupported_depth_mip");
     let mut regs = depth_regs(true, false);
-    write(&mut regs, 0x28800, 1);
+    // The stencil compare is EQUAL, which reads the exported test value (bit 1): the device does not offer the export, so no module has it.
+    write(&mut regs, 0x28800, 1 | (2 << 8));
     write(&mut regs, 0x2880c, 2);
     check(&regs, Err(refusal::STENCIL_EXPORT_UNSUPPORTED), "unoffered_stencil_export");
     write(&mut regs, 0x2880c, 0);

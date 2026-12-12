@@ -5106,13 +5106,20 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let unl_mask = k.c(RESOLVE_V_UNLISTED_WORD3);
             let unl = k.b.bitwise_and(k.u32t, None, w3, unl_mask)?;
             let r_unl = k.ne(unl, z)?;
-            k.if_(r_type, |k| k.set_fail_first(CODE_DESC_GPU_TYPE_NOT_BUFFER))?;
-            k.if_(r_unl, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
+            // (covdesc2v2, COVDESC-0045, "decide only what executes": a scalar memory read reads base, stride and NUM_RECORDS only, "Other fields are
+            // ignored" (RDNA2 ISA 7.2.1), so it refuses nothing here; a vector access to a V# whose TYPE or unlisted bits no source gives a result
+            // binds an unbound resource (no records, like FORMAT 0 below) and marks the address entry's kind word (`ADDR_NOT_DECIDED_TYPE` and
+            // `_WORDS`): the lane that runs an access through it names the refusal (`mem::name_undecided`). `resolve::buffer_record` is the CPU twin.)
+            let vector0 = k.eq(scalar_flag, z)?;
+            let und_type = k.and(r_type, vector0)?;
+            let no_type = k.b.logical_not(k.bool_, None, r_type)?;
+            let und_words = k.and(r_unl, no_type)?;
+            let und_words = k.and(und_words, vector0)?;
+            let undecided = k.or(und_type, und_words)?;
             // ADD_TID_ENABLE and SWIZZLE_ENABLE: a vector access reads them (RDNA2 ISA 8.1.5 "Swizzled Buffer Addressing"; the swizzled record below,
-            // `fmtbuf::swizzled_bytes` is its CPU twin); a scalar read has no swizzled form (`buffer_swizzled_scalar`) and keeps the refusal.
+            // `fmtbuf::swizzled_bytes` is its CPU twin); a scalar read has no swizzled form and reads the linear bytes (ISA 7.2.1: "Scalar memory read
+            // does not support swizzled buffers", other fields ignored).
             let swz = k.or(r_tid, r_sw)?;
-            let refused = k.and(swz, scalar)?;
-            k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
             // FORMAT 0 (INVALID) is an unbound resource for the vector memory accesses (RDNA2 ISA 8.1.4, under Table 31: "that format has specific
             // meaning (unbound resource), and for that case the data format is not replaced by the instruction's implied data format"; 8.1.8:
             // "A resource set to all zeros acts as an unbound texture or buffer"): it holds no records, so every access is out of range (reads 0,
@@ -5120,7 +5127,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             // read does not read the format. (`resolve::buffer_record` is the same rule on the CPU, `Vsharp::decode_bound`.)
             let fmt_zero = k.eq(fmt, z)?;
             let vector_read = k.eq(scalar_flag, z)?;
-            let unbound = k.and(fmt_zero, vector_read)?;
+            let fmt_zero_or_undecided = k.or(fmt_zero, undecided)?;
+            let unbound = k.and(fmt_zero_or_undecided, vector_read)?;
             let w2 = k.b.select(k.u32t, None, unbound, z, w2)?;
             // The spec the stored program was made for (the raw form is (0, 0)).
             let formatted = k.mask(flags, 1)?;
@@ -5283,6 +5291,12 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let kb = k.b.bitwise_or(k.u32t, None, kb, b_end)?;
             let kb = k.b.select(k.u32t, None, sw_vec, kb, z0)?;
             let mark = k.b.bitwise_or(k.u32t, None, mark, kb)?;
+            let not_decided_type = k.c(crate::translate::ADDR_NOT_DECIDED_TYPE);
+            let not_decided_words = k.c(crate::translate::ADDR_NOT_DECIDED_WORDS);
+            let b_ty = k.b.select(k.u32t, None, und_type, not_decided_type, z0)?;
+            let b_wd = k.b.select(k.u32t, None, und_words, not_decided_words, z0)?;
+            let mark = k.b.bitwise_or(k.u32t, None, mark, b_ty)?;
+            let mark = k.b.bitwise_or(k.u32t, None, mark, b_wd)?;
             k.put32(kind_v, mark)?;
             let max = k.k64(u64::from(u32::MAX));
             let too_big = k.b.u_greater_than(k.bool_, None, extent, max)?;

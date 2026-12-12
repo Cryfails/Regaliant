@@ -644,20 +644,17 @@ fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[
     let fmt = ((w[3] >> 12) & 0x7f) as u8;
     // TYPE (word 3 bits 31:30) not 0 is no buffer, and a bit among word 3 bits 20:19 and 25 has no meaning in any source (RDNA2 ISA 8.1.8, Table 37;
     // Mesa `gfx10-rsrc.json`): the kernel's own first tests, `Vsharp::unmapped_field` (the CPU's rule). Cost: two mask tests per V# the resolver reads.
-    if w[3] >> 30 != 0 {
-        return Err(rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER);
-    }
-    if w[3] & rdna::kernels::RESOLVE_V_UNLISTED_WORD3 != 0 {
-        return Err(rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED);
-    }
-    // ADD_TID and SWIZZLE_ENABLE are read by a vector access (the swizzled record below); a scalar read has no swizzled form.
-    if proof.scalar && ((w[3] >> 23) & 1 != 0 || w[1] >> 31 != 0) {
-        return Err(rc::CODE_DESC_GPU_REFUSED);
-    }
+    // A scalar memory read reads base, stride and NUM_RECORDS only ("Other fields are ignored", ISA 7.2.1), so it refuses nothing here, and a swizzled
+    // or ADD_TID V# is read as the linear bytes it states. A vector access to a V# whose TYPE or unlisted bits no source gives a result is an unbound
+    // resource (no records, like FORMAT 0 below) whose kind word says why (covdesc2v2, COVDESC-0045): the lane that runs an access through it names
+    // the refusal (`rdna::translate::mem::name_undecided`), so a V# no executed instruction reads decides nothing. TYPE first, as `unmapped_field`.
+    let undecided_type = !proof.scalar && w[3] >> 30 != 0;
+    let undecided_words = !proof.scalar && !undecided_type && w[3] & rdna::kernels::RESOLVE_V_UNLISTED_WORD3 != 0;
+    let not_decided = u32::from(undecided_type) * rdna::translate::ADDR_NOT_DECIDED_TYPE | u32::from(undecided_words) * rdna::translate::ADDR_NOT_DECIDED_WORDS;
     // FORMAT 0 (INVALID) is an unbound resource for the vector memory accesses: no records (every access out of range), whatever spec the
     // stored program was made for (RDNA2 ISA 8.1.4, under Table 31, and 8.1.8; `Vsharp::decode_bound`). A scalar read does not read the format.
     // The kernel's own rule (`desc_resolve`): NUM_RECORDS reads as 0 and the spec test is skipped.
-    let unbound = fmt == 0 && !proof.scalar;
+    let unbound = (fmt == 0 || undecided_type || undecided_words) && !proof.scalar;
     let words = if unbound { [w[0], w[1], 0, w[3]] } else { *w };
     let w = &words;
     let got = if formatted { (fmt, dsel) } else { (0, 0) };
@@ -676,9 +673,12 @@ fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[
         // offset plus SGPR offset, the wave is the widest (64 lanes: the resolver does not know the stage's), and a V# whose range the shader's reach
         // must give (select 1, 2 and 3) with no reach is unbounded as for a linear one. The kernel's own arithmetic (`desc_resolve`, the swizzled record).
         let reach = proof.access.map(|(end, index)| super::fmtbuf::SwzReach { index, voffset: end, soffset: 0 });
-        let extent = match super::fmtbuf::swizzled_bytes(&v, reach, 64) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) | Err(_) => return Err(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED),
+        // (An unbound V# holds no records, whatever else its words say: nothing to bound, and a TYPE or unlisted bit it carries is no refusal here.)
+        let extent = if unbound { 0 } else {
+            match super::fmtbuf::swizzled_bytes(&v, reach, 64) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(_) => return Err(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED),
+            }
         };
         (base, stride, extent, v.index_limit(), u32::from(v.unchecked()) | super::fmtbuf::swizzle_kind(&v))
     } else {
@@ -686,6 +686,7 @@ fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[
         let extent = super::ranges::linear_bytes(&v, proof.access).ok_or(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED)?;
         (base, stride, extent, v.index_limit(), u32::from(v.unchecked()))
     };
+    let kind = kind | not_decided;
     if extent > u64::from(u32::MAX) {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
@@ -1833,12 +1834,13 @@ pub(super) mod tests {
         let scalar = BufferProof { scalar: true, access: None };
         assert_eq!(buffer_record_with(&[0x1100, 0, 12, 0xFAC], false, (0, 0), &r, scalar).unwrap(),
             BufRec { addr: 0xA100, size: 12, stride: 0, limit: u32::MAX, kind: 0 });
-        // The rest of the checks stand: TYPE, the unlisted bits, ADD_TID and SWIZZLE_ENABLE refuse an unbound V# as before.
-        let type_code = rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER;
-        assert_eq!(buffer_record(&[0x1100, 0, 8, 1 << 30], false, (0, 0), &r), Err(type_code));
-        // (ADD_TID on an unbound V# is no refusal for a vector access: it holds no records. A scalar read keeps the refusal.)
+        // TYPE on an unbound V# is no refusal for a vector access either (it holds no records and names why in its kind word, covdesc2v2), and
+        // ADD_TID on one holds no records. A scalar read ignores both fields (ISA 7.2.1: other fields are ignored) and reads the linear bytes.
+        let type_kind = rdna::translate::ADDR_NOT_DECIDED_TYPE;
+        assert_eq!(buffer_record(&[0x1100, 0, 8, 1 << 30], false, (0, 0), &r).map(|b| (b.size, b.kind)), Ok((0, type_kind)));
         assert_eq!(buffer_record(&[0x1100, 0, 8, 1 << 23], false, (0, 0), &r).map(|b| b.size), Ok(0));
-        assert_eq!(buffer_record_with(&[0x1100, 0, 8, 1 << 23], false, (0, 0), &r, scalar), Err(rc::CODE_DESC_GPU_REFUSED));
+        assert_eq!(buffer_record_with(&[0x1100, 0, 8, 1 << 30], false, (0, 0), &r, scalar).map(|b| (b.size, b.kind)), Ok((8, 0)));
+        assert_eq!(buffer_record_with(&[0x1100, 0, 8, 1 << 23], false, (0, 0), &r, scalar).map(|b| (b.size, b.kind)), Ok((8, 0)));
         // Must change nothing: FORMAT 1 with the same words keeps its range, and a spec that differs is still refused.
         let bound = [0x1100, 16 << 16, 8, 0xFAC | 1 << 12];
         assert_eq!(buffer_record(&bound, false, (0, 0), &r).unwrap().size, 128);
@@ -1929,22 +1931,28 @@ pub(super) mod tests {
         gap[0] = 0x5000;
         assert_eq!(buffer_record(&gap, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
         // Rows desc-0155 and desc-0157 (RDNA2 ISA 8.1.8, Table 37): TYPE (word 3 bits 31:30) other than 0 is no buffer's V#, and a bit among word 3
-        // bits 20:19 and 25 has no meaning in any source: each is refused by name, TYPE first, whatever the rest of the V# holds, and the same
-        // as the CPU's `Vsharp::unmapped_field`. The fields that are listed and change nothing (RESOURCE_LEVEL bit 24, LLC_NOALLOC 27:26, word 1
-        // bit 30) leave the record as it was.
+        // bits 20:19 and 25 has no meaning in any source: a vector access to it binds an unbound resource (no records) whose kind word names the field,
+        // TYPE first, whatever the rest of the V# holds, and the same as the CPU's `Vsharp::unmapped_field`; the lane that runs an access names the
+        // refusal (covdesc2v2, COVDESC-0045: decide only what an executed instruction reads). A scalar read ignores both. The fields that are listed
+        // and change nothing (RESOURCE_LEVEL bit 24, LLC_NOALLOC 27:26, word 1 bit 30) leave the record as it was.
         let (type_code, words_code) = (rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER, rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED);
+        let (type_kind, words_kind) = (rdna::translate::ADDR_NOT_DECIDED_TYPE, rdna::translate::ADDR_NOT_DECIDED_WORDS);
+        let scalar_read = BufferProof { scalar: true, access: None };
+        let named = |w: &[u32; 4]| buffer_record(w, false, (0, 0), &r).map(|b| (b.size, b.kind & (type_kind | words_kind)));
         for ty in 1..4u32 {
             let w = v(16, 8, 0, ty << 30);
-            assert_eq!(buffer_record(&w, false, (0, 0), &r), Err(type_code), "TYPE {ty}");
+            assert_eq!(named(&w), Ok((0, type_kind)), "TYPE {ty}");
             assert_eq!(crate::gpu::desc::Vsharp::decode(&w).unmapped_field(), Some(crate::gpu::desc::V_TYPE_NOT_BUFFER));
-            // TYPE wins over an unlisted bit and over the fields refused below it.
-            assert_eq!(buffer_record(&v(16, 8, 0, ty << 30 | 1 << 25 | 1 << 23), false, (0, 0), &r), Err(type_code));
+            // TYPE wins over an unlisted bit and over the fields below it.
+            assert_eq!(named(&v(16, 8, 0, ty << 30 | 1 << 25 | 1 << 23)), Ok((0, type_kind)));
+            assert_eq!(buffer_record_with(&w, false, (0, 0), &r, scalar_read).map(|b| (b.size > 0, b.kind)), Ok((true, 0)), "a scalar read ignores TYPE");
         }
         for bit in [19u32, 20, 25] {
             let w = v(16, 8, 0, 1 << bit);
-            assert_eq!(buffer_record(&w, false, (0, 0), &r), Err(words_code), "bit {bit}");
+            assert_eq!(named(&w), Ok((0, words_kind)), "bit {bit}");
             assert_eq!(crate::gpu::desc::Vsharp::decode(&w).unmapped_field(), Some(crate::gpu::desc::V_WORDS_UNMAPPED));
-            assert_eq!(buffer_record(&v(16, 8, 0, 1 << bit | 1 << 23), false, (0, 0), &r), Err(words_code), "an unlisted bit is named before ADD_TID");
+            assert_eq!(named(&v(16, 8, 0, 1 << bit | 1 << 23)), Ok((0, words_kind)), "an unlisted bit is named before ADD_TID");
+            assert_eq!(buffer_record_with(&w, false, (0, 0), &r, scalar_read).map(|b| (b.size > 0, b.kind)), Ok((true, 0)), "a scalar read ignores bit {bit}");
         }
         assert_eq!(super::super::ring::code_name(type_code), Some("buffer_type_not_buffer"));
         assert_eq!(super::super::ring::code_name(words_code), Some("buffer_words_unmapped"));
@@ -1954,13 +1962,14 @@ pub(super) mod tests {
             assert_eq!(buffer_record(&v(16, 8, 0, ok), false, (0, 0), &r), Ok(plain), "word 3 bits {ok:#x} change nothing");
         }
         // ADD_TID_ENABLE and a swizzled V# (covdesc2v2, COVDESC-0036, `resolver_serves_swizzled_and_add_tid_as_the_cpu_twin`): a vector access reads
-        // them; with select 3 and no proven reach there is no byte bound (named), and a scalar read has no swizzled form.
+        // them; with select 3 and no proven reach there is no byte bound (named), and a scalar read has no swizzled form: it reads the linear bytes the
+        // V# states (ISA 7.2.1, "Other fields are ignored"), as the CPU's scalar bound does.
         assert_eq!(buffer_record(&v(0, 4, 3, 1 << 23), false, (0, 0), &r), Err(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED));
         let mut sw = v(0, 4, 3, 0);
         sw[1] |= 1 << 31;
         assert_eq!(buffer_record(&sw, false, (0, 0), &r), Err(rdna::kernels::CODE_DESC_GPU_BUFFER_UNBOUNDED));
         let scalar = BufferProof { scalar: true, access: None };
-        assert_eq!(buffer_record_with(&sw, false, (0, 0), &r, scalar), Err(rc::CODE_DESC_GPU_REFUSED));
+        assert_eq!(buffer_record_with(&sw, false, (0, 0), &r, scalar).map(|b| (b.size, b.kind)), Ok((4, 0)));
         // Row desc-0154: a raw buffer (OOB_SELECT 3) with a stride that is not swizzled is checked in bytes (Table 35: swizzle_en decides;
         // Table 33: NumRecords is bytes when not swizzled): the range is NumRecords bytes whatever the stride, and no index limit
         // (`Vsharp::isa_bytes` and `index_limit`, the same record as the V# the CPU reads).

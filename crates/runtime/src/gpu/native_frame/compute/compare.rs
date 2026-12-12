@@ -142,7 +142,20 @@ pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, b
     } else {
         None
     };
-    SampleUses { non_volume, perf_mod, ..Default::default() }
+    // A min or max FILTER_MODE and SKIP_DEGAMMA (RDNA2 ISA Table 46) are proved against the S#'s images as `draw.rs` `single_sampler_uses` does, only for an
+    // S# with either. A dispatch does not know that every use is a plain `image_sample`, so a min or max reduction stays unproved here
+    // (`filter_mode_views`) unless the device lacks the feature (`filter_mode_device`): a named follow-on, not a silent stand-in.
+    let (minmax, no_srgb_views) = if rres_sampler::filter_mode(words) != 0 || rres_sampler::skip_degamma(words) {
+        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
+        let minmax = match crate::gpu::vk::try_ctx().map(rres_sampler::native_caps) {
+            Some(caps) => super::super::images::minmax::minmax_proof(words, caps, super::super::images::minmax::MinmaxDevice::of_process(), false, all.iter().map(|t| t.as_ref())),
+            None => Default::default(),
+        };
+        (minmax, super::super::images::minmax::no_srgb_proof(words, all.iter().map(|t| t.as_ref())))
+    } else {
+        Default::default()
+    };
+    SampleUses { non_volume, perf_mod, minmax, no_srgb_views, ..Default::default() }
 }
 
 /// The perf_mod an image's T# gives the secondary LOD bias of the S# `words` (`rres_sampler::perf_mod_of_use`). Cost: a few word tests.

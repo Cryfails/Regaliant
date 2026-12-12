@@ -292,6 +292,8 @@ static IMAGE_FORMAT_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAMPLER_FILTER_MINMAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FILTER_MINMAX_MAPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_border_color_swizzle` with its `borderColorSwizzle` feature enabled (and the `VK_EXT_custom_border_color` it
 /// requires): a sampler may carry the image view's component mapping for its border colour (`VkSamplerBorderColorComponentMappingCreateInfoEXT`).
 static BORDER_COLOR_SWIZZLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -371,6 +373,18 @@ pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::D
 /// `nonSeamlessCubeMap` enabled).
 pub fn non_seamless_cube() -> bool {
     NON_SEAMLESS_CUBE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a sampler may carry a min or max reduction mode (`VkSamplerReductionModeCreateInfo`, core Vulkan 1.2; feature `samplerFilterMinmax`
+/// enabled): VUID-VkSamplerCreateInfo-pNext-06726 requires WEIGHTED_AVERAGE when it is not.
+pub fn sampler_filter_minmax() -> bool {
+    SAMPLER_FILTER_MINMAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a min or max reduction may sample a view whose component mapping is not the identity
+/// (`VkPhysicalDeviceSamplerFilterMinmaxProperties::filterMinmaxImageComponentMapping`, core Vulkan 1.2).
+pub fn filter_minmax_mapping() -> bool {
+    FILTER_MINMAX_MAPPING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a sampler may carry a border colour component mapping (`borderColorSwizzle` enabled).
@@ -1404,7 +1418,17 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
         let dev_version = instance.get_physical_device_properties(pdev).api_version;
         IMAGE_FORMAT_LIST.store(vk::api_version_major(dev_version) > 1 || vk::api_version_minor(dev_version) >= 2, std::sync::atomic::Ordering::Relaxed);
+        // `samplerFilterMinmax` (Vulkan 1.2 core): enabled where offered, never required (a min or max FILTER_MODE then refuses `filter_mode_device`).
+        let filter_minmax = f12_supported.sampler_filter_minmax != 0;
+        SAMPLER_FILTER_MINMAX.store(filter_minmax, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            FILTER_MINMAX_MAPPING.store(p12.filter_minmax_image_component_mapping != 0, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .sampler_filter_minmax(filter_minmax)
             .sampler_mirror_clamp_to_edge(mirror_clamp)
             .buffer_device_address(device_addresses)
             .host_query_reset(host_query_reset)

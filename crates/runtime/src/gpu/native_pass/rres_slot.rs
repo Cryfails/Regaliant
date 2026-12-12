@@ -986,8 +986,8 @@ mod tests {
         assert_eq!(run([0, 0, 0, 3 << 30]), super::super::rres_sampler::BORDER_TABLE);
         assert_eq!(run([1 << 15, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
         assert_eq!(run([1, 0, (1 << 22) | (1 << 20), 0]), super::super::rres_sampler::UNLISTED);
-        // A ratio above 4 keeps its name through the slot arm; a ratio that maps (inert with these filters) is a valid key the store does not hold.
-        assert_eq!(run([5 << 9, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
+        // A ratio above 4 maps now (as 16:1, inert with these filters): a valid key the store does not hold, like a ratio that maps.
+        assert_eq!(run([5 << 9, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
         assert_eq!(run([2 << 9, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
         assert!(slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap().answers.is_empty());
     }

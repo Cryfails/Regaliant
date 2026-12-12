@@ -197,6 +197,23 @@ pub fn made_up_device(report: Option<(bool, HashMap<vk::Format, vk::FormatFeatur
     MADE_UP.with(|m| *m.borrow_mut() = report);
 }
 
+/// The optimal-tiling features the device offers for `format` (one `vkGetPhysicalDeviceFormatProperties` call; a test thread's made-up report
+/// answers in a test build, the unlimited device when it made none).
+pub fn format_features(format: vk::Format) -> vk::FormatFeatureFlags {
+    #[cfg(test)]
+    {
+        return MADE_UP.with(|m| match &*m.borrow() {
+            Some((_, feats)) => feats.get(&format).copied().unwrap_or_default(),
+            None => vk::FormatFeatureFlags::from_raw(!0),
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let c = ctx();
+        unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features
+    }
+}
+
 /// [`resolve_with`] for the device of this process (kept per format after the first question).
 pub fn resolve(id: u16) -> Result<NativeFormat, &'static str> {
     if let Some(format) = base_format(id) {

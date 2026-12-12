@@ -674,7 +674,10 @@ fn secondary_sampler_bias_and_lod_order_match_the_native_gate_at_partition_edges
             for primary in [-8192, lo - 1, lo, hi, hi + 1, 8191] {
                 let raw = [0, 0, ((primary as u32) & 0x3fff) | (((secondary as u32) & 63) << 14), 0];
                 let spec = sampler::decode_for(raw, false, caps, uses);
-                assert_eq!(spec.is_ok(), (lo..=hi).contains(&primary), "{primary},{secondary},{perf}");
+                // A sum beyond the device limit is the limit with its sign (`sampler_lod_bias_device_max`), never a refusal.
+                let sum = primary + scaled;
+                assert_eq!(spec.unwrap().lod_bias, sum.clamp(-256, 256), "{primary},{secondary},{perf}");
+                assert_eq!(sum.abs() <= 256, (lo..=hi).contains(&primary), "{primary},{secondary},{perf}");
             }
         }
     }
@@ -685,7 +688,12 @@ fn secondary_sampler_bias_and_lod_order_match_the_native_gate_at_partition_edges
             for max in [0, min.saturating_sub(1), min, (min + 1).min(4095), 4095] {
                 let raw = [0, min | (max << 12), mip << 26, 0];
                 let spec = sampler::decode_for(raw, false, caps, SampleUses::default());
-                assert_eq!(spec.is_ok(), mip == 0 || (mip != 3 && max >= min));
+                // The mip selector 3 is a refusal; an inverted range with a mip filter folds to the max (`sampler_lod_range_inverted`).
+                assert_eq!(spec.is_ok(), mip != 3);
+                if mip == 1 || mip == 2 {
+                    let s = spec.unwrap();
+                    assert_eq!((s.min_lod, s.max_lod), if max >= min { (min, max) } else { (max, max) });
+                }
             }
         }
     }

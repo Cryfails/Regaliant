@@ -3003,7 +3003,22 @@ impl StageIo {
             }
             _ => false,
         };
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view })
+        // A min or max FILTER_MODE (RDNA2 ISA Table 46: "1 = min, 2 = max") needs the device's `samplerFilterMinmax` and, of every image the S# samples, a
+        // format with `SAMPLED_IMAGE_FILTER_MINMAX` (`images::minmax::minmax_proof`); SKIP_DEGAMMA ("disabled degamma (sRGBLinear) conversion") needs every
+        // image to be a non-sRGB view (`no_srgb_proof`). Cost: a bit test of the S#; for an S# with either bit, one pass over its images, once per stage build.
+        let (minmax, no_srgb_views) = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::filter_mode(*s) != 0 || crate::gpu::native_pass::rres_sampler::skip_degamma(*s) => {
+                let ts = self.sampled_with(smp);
+                let all_plain = uses().next().is_some() && uses().all(|&(_, _, plain, _)| plain);
+                let minmax = match crate::gpu::vk::try_ctx().map(crate::gpu::native_pass::rres_sampler::native_caps) {
+                    Some(caps) => super::images::minmax::minmax_proof(*s, caps, super::images::minmax::MinmaxDevice::of_process(), all_plain, ts.iter().map(|t| t.as_ref())),
+                    None => Default::default(),
+                };
+                (minmax, super::images::minmax::no_srgb_proof(*s, ts.iter().map(|t| t.as_ref())))
+            }
+            _ => Default::default(),
+        };
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the sampler object it names (`PairKey`: the

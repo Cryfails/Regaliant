@@ -662,51 +662,43 @@ fn samplers(driver: &mut Driver) {
         );
     }
 
+    // FILTER_MODE (RDNA2 ISA Table 46: 0 blend, 1 min, 2 max; 3 not defined, taken as the blend): over point filters every value is one texel
+    // and admitted; over a linear footprint 1 and 2 are a reduction no caller proved (unmapped), 0 and 3 are the blend (admitted).
     for reduction in 0..4u32 {
+        for (filters, mip) in [(0u32, 0u32), ((1 << 22) | (1 << 20), 2)] {
+            run(
+                driver,
+                "descriptor.ssharp.unmapped_bits",
+                if filters == 0 || matches!(reduction, 0 | 3) {
+                    "admitted-flag"
+                } else {
+                    "unmapped-flag"
+                },
+                29,
+                [reduction << 29, 0, filters | (mip << 26), 0],
+                CAPS,
+                uses,
+                "all filter reduction encodings over a one-texel and a linear footprint",
+            );
+        }
+    }
+    // (Word 3 bits 12 to 29 are read as inert census names now: no seal site, so nothing to exercise here.)
+    for (accepted, use_offer) in [(false, uses), (true, SampleUses { no_srgb_views: true, ..uses })] {
         run(
             driver,
             "descriptor.ssharp.unmapped_bits",
-            if reduction == 0 {
+            if accepted {
                 "admitted-flag"
             } else {
                 "unmapped-flag"
             },
-            29,
-            [reduction << 29, 0, 0, 0],
+            31,
+            [1 << 31, 0, 0, 0],
             CAPS,
-            uses,
-            "all filter reduction encodings",
+            use_offer,
+            "Table 46 skip-degamma flag, with and without the proof of non-sRGB views",
         );
     }
-    for reserved in std::iter::once(0)
-        .chain((12..30).map(|bit| 1 << bit))
-        .chain([0x3ffff << 12])
-    {
-        run(
-            driver,
-            "descriptor.ssharp.unmapped_bits",
-            if reserved == 0 {
-                "admitted-flag"
-            } else {
-                "unmapped-flag"
-            },
-            3 * 32 + 12,
-            [0, 0, 0, reserved],
-            CAPS,
-            uses,
-            "all reserved-word masks reduce to zero or nonzero",
-        );
-    }
-    run(
-        driver,
-        "descriptor.ssharp.unmapped_bits",
-        "unmapped-flag",
-        31,
-        [1 << 31, 0, 0, 0],
-        CAPS,
-        uses,
-        "Table 46 skip-degamma flag",
-    );
 
     for modulation in 0..8u32 {
         for (secondary, paired) in [(0u32, false), (1, true), (1, false), (32, true), (63, true)] {

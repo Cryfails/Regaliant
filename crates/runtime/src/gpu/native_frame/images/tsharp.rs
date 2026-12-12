@@ -25,6 +25,9 @@ mod linearpitch;
 pub mod vkformat;
 #[path = "format_table.rs"]
 pub(crate) mod format_table;
+// The caller-side proofs of a min or max FILTER_MODE and of SKIP_DEGAMMA (`rres_sampler::SampleUses::minmax`, `no_srgb_views`).
+#[path = "minmax.rs"]
+pub mod minmax;
 
 #[derive(Default)]
 pub(super) struct DecodeState {
@@ -1475,7 +1478,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
-        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view);
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views);
         if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }
@@ -1535,6 +1538,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             ci.push_next(&mut mapping)
         } else {
             ci
+        };
+        // A min or max reduction of the S# FILTER_MODE (`rres_sampler::reduction_info`, core Vulkan 1.2): chained after the border mapping.
+        // The decode made the spec only under the caller's proof of `samplerFilterMinmax` and of the views' format feature.
+        let mut reduction = rres_sampler::reduction_info(&spec);
+        let ci = match reduction.as_mut() {
+            Some(r) => ci.push_next(r),
+            None => ci,
         };
         let sampler = unsafe { c.device.create_sampler(&ci, None).map_err(vk_lost("vkCreateSampler")) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");

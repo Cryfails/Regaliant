@@ -339,7 +339,7 @@ fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], pl
     let caps = sampler::SamplerCaps { mirror_once: device::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias,
         max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: device::sampler_anisotropy(), non_seamless: device::non_seamless_cube() };
     let uses = sampler::SampleUses { plain_2d_only, border_dst_sel: border, non_volume,
-        perf_mod: sampler::common_perf_mod(paired), degamma_view: false };
+        perf_mod: sampler::common_perf_mod(paired), degamma_view: false, ..Default::default() };
     let spec = sampler::decode_for(words, compare == Some(true), caps, uses).map_err(sampler::refusal_name)?;
     Ok(Sampler { spec, border })
 }
@@ -1059,7 +1059,7 @@ mod tests {
                 addr: [sampler::Addr::Repeat; 3], mag_linear: false, min_linear: false,
                 mip: sampler::Mip::Point, aniso: 0, lod_bias: 0, min_lod: 0, max_lod: 256,
                 border: sampler::Border::TransparentBlack, compare: false, compare_func: 0,
-                non_seamless_cube: false,
+                non_seamless_cube: false, reduction: sampler::Reduction::Average,
             },
             border: None,
         };

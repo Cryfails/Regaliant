@@ -118,7 +118,7 @@ pub struct FormKey {
     pub pa: PaForm,
     /// Per colour slot: 0 where the stored form's channel order serves, else the order the slot's target stores its components in
     /// (`format_table::ColorPlan::swz`), so the form permutes that slot's output channels (`rdna::translate::MrtSpec::swz`).
-    pub swz: [u16; 8],
+    pub swz: [u32; 8],
     /// The depth-block kinds (`kind::*`, bits): what else the draw needs of the program's form beside the colour outputs (covdbs2).
     pub kinds: u8,
     /// The folds of the colour exports of the draw's slots for FORCE_DST_ALPHA_1 (`rdna::translate::AlphaFolds`; covcb2b2, covcb2b3), None for the stored form's.
@@ -169,10 +169,10 @@ impl FormKey {
     }
 
     /// `swz` of slots with an order `(slot, swz)`.
-    pub fn pack_swz(orders: impl IntoIterator<Item = (usize, u16)>) -> [u16; 8] {
-        let mut out = [0u16; 8];
+    pub fn pack_swz<Z: Into<u32>>(orders: impl IntoIterator<Item = (usize, Z)>) -> [u32; 8] {
+        let mut out = [0u32; 8];
         for (n, z) in orders {
-            out[n] = z;
+            out[n] = z.into();
         }
         out
     }
@@ -1187,7 +1187,7 @@ pub(crate) mod tests {
     fn a_colour_target_order_is_in_the_key_and_permutes_the_forms_output() {
         let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
         let src = exporting([typed, typed, typed, MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default()]);
-        let (rgba_rev, alpha_only) = (translate::mrt_swz(4, 2).unwrap(), translate::mrt_swz(1, 3).unwrap());
+        let (rgba_rev, alpha_only) = (u32::from(translate::mrt_swz(4, 2).unwrap()), u32::from(translate::mrt_swz(1, 3).unwrap()));
         assert_eq!(FormKey::pack_swz([(0, rgba_rev), (3, alpha_only)]), [rgba_rev, 0, 0, alpha_only, 0, 0, 0, 0]);
         let base = FormKey { classes: 0, ..key(1) };
         let k = FormKey { swz: FormKey::pack_swz([(0, rgba_rev), (2, alpha_only)]), ..base };
@@ -1207,6 +1207,37 @@ pub(crate) mod tests {
         assert_eq!((spec.mrt[0].swz, spec.mrt[1].swz, spec.mrt[1].class), (rgba_rev, rgba_rev, translate::MRT_SRC1));
         // A second key per order: two draws of one program on targets of different orders are two forms.
         assert_ne!(k, FormKey { swz: FormKey::pack_swz([(0, translate::mrt_swz(4, 3).unwrap())]), ..k });
+    }
+
+    /// covcb2t2r2b: a packed colour target (the pack code in the key's `swz`) is served by the form that writes the element's bytes as one unsigned
+    /// output at the slot's Location, whatever class the program's export has; its blend source (the dual-source form) is no packed target's.
+    #[test]
+    fn a_packed_colour_target_is_in_the_key_and_writes_one_unsigned_output() {
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let untyped = MrtSpec { export_format: 9, class: translate::MRT_SPLIT, swz: 0 };
+        let src = exporting([typed, untyped, typed, MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default()]);
+        let code = translate::cbpack::code_of(10, 2, 0, 0);
+        let wide = translate::cbpack::code_of(12, 7, 0, 3);
+        let base = FormKey { classes: 0, ..key(1) };
+        let stored = translate_form(&base, &src).unwrap();
+        let k = FormKey { swz: FormKey::pack_swz([(0, code), (1, wide)]), ..base };
+        let (spec, out) = translate_form(&k, &src).unwrap();
+        assert_eq!(spec.mrt.map(|m| m.swz), [code, wide, 0, 0, 0, 0, 0, 0]);
+        // Slot 0 (a typed float export) and slot 1 (an untyped split export) are one unsigned output each; slot 2 keeps its float output.
+        let map = MrtMap::of(&spec.mrt, out.mrt_mask);
+        assert_eq!(map.classes[..3], [0b100, 0b100, 0b001]);
+        assert_eq!(map.at[..3], [0, 1, 2]);
+        assert_eq!(MrtMap::of(&stored.0.mrt, stored.1.mrt_mask).classes[..3], [0b001, 0b111, 0b001], "the stored form is as it was");
+        assert_ne!(out.spirv, stored.1.spirv);
+        // Two pack codes are two forms; the same code on another slot is another key.
+        assert_ne!(k, FormKey { swz: FormKey::pack_swz([(0, wide), (1, wide)]), ..k });
+        assert_ne!(k, FormKey { swz: FormKey::pack_swz([(0, code), (2, wide)]), ..k });
+        // A packed slot the program does not export has nothing to pack.
+        let unexported = FormKey { swz: FormKey::pack_swz([(5, code)]), ..base };
+        assert_eq!(translate_form(&unexported, &src).err(), Some(super::super::draw::refusal::MRT_CLASS_MISMATCH));
+        // No blend reads a packed target: the dual-source form of a packed attachment 0 is refused.
+        let dual = FormKey { classes: 0, dual: true, swz: FormKey::pack_swz([(0, code)]), ..key(1) };
+        assert_eq!(translate_form(&dual, &src).err(), Some(super::super::drawstate::refusal::BLEND_FORMAT));
     }
 
     /// A refused form stays refused by its name, and past the budget a new key is refused `second_form_budget`.

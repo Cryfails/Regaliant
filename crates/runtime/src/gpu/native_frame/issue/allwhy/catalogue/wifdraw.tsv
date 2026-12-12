@@ -602,6 +602,7 @@ images/target_spec.rs::target_requirement	draw.color.endian	CB_COLOR_INFO.ENDIAN
 images/target_spec.rs::target_requirement	draw.color.view_mip	CB_COLOR_VIEW.MIP_LEVEL	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.color.max_mip	CB_COLOR_ATTRIB2.MAX_MIP	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.color.resource_type	CB_COLOR_ATTRIB3.RESOURCE_TYPE	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
+images/target_spec.rs::target_requirement	draw.color.sw_mode	CB_COLOR_ATTRIB3.COLOR_SW_MODE	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.color.slice_order	CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.depth.view_mip	DB_DEPTH_VIEW.MIPID	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.depth.max_mip	DB_Z_INFO.MAXMIP	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit

@@ -26,6 +26,12 @@ fn cb_format(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
     format_table::color_target(layout, kind, swap).ok()
 }
 
+/// The format the register decode gives a (FORMAT, NUMBER_TYPE, COMP_SWAP) with no ENDIAN: the table's, or where no Vulkan format has the bytes
+/// the unsigned format of the element's size with the CB's packing (covcb2t2r2b, `format_table::color_plan_endian`).
+fn bind_format(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
+    format_table::color_plan_endian(layout, kind, swap, 0).map(|p| p.format).ok()
+}
+
 const MESA_GFX10_FORMAT: [(u16, &str); 160] = [
     (0, "INVALID"), (1, "8_UNORM"), (2, "8_SNORM"), (3, "8_USCALED"), (4, "8_SSCALED"),
     (5, "8_UINT"), (6, "8_SINT"), (7, "16_UNORM"), (8, "16_SNORM"), (9, "16_USCALED"),
@@ -429,7 +435,7 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             for swap in 0..4u32 {
                 set(&mut r, info, (fmt << 2) | (ntype << 8) | (swap << 11));
                 let got = color_target_spec(&r, slot).map(|t| t.format);
-                let table = cb_format(fmt, ntype, swap);
+                let table = bind_format(fmt, ntype, swap);
                 let want = if fmt == 0 {
                     Err(name::TARGET_UNBOUND)
                 } else {
@@ -652,7 +658,7 @@ fn covcb_color_triple_every_value() {
         for ntype in 0..8u32 {
             for swap in 0..4u32 {
                 set(&mut r, 0x28C70, (fmt << 2) | (ntype << 8) | (swap << 11));
-                let want = if fmt == 0 { Err(name::TARGET_UNBOUND) } else { cb_format(fmt, ntype, swap).ok_or(name::TARGET_FORMAT) };
+                let want = if fmt == 0 { Err(name::TARGET_UNBOUND) } else { bind_format(fmt, ntype, swap).ok_or(name::TARGET_FORMAT) };
                 assert_eq!(color_target_spec(&r, 0).map(|t| t.format), want, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
             }
         }

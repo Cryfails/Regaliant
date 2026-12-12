@@ -2354,7 +2354,11 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
         spec.mrt[n].swz = key.swz[n];
     }
     if key.dual {
-        // The second source belongs to attachment 0's blend: it is stored in that target's order.
+        // The second source belongs to attachment 0's blend: it is stored in that target's order. A packed target (`cbpack`) is an unsigned
+        // integer image no blend reads.
+        if key.swz[0] >> translate::cbpack::CODE_SHIFT != 0 {
+            return Err(super::drawstate::refusal::BLEND_FORMAT);
+        }
         spec.mrt[1].swz = spec.mrt[0].swz;
         if exported & 3 != 3 || !translate::mrt_slot_classes(&unfit[1]).contains(&0) {
             return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);

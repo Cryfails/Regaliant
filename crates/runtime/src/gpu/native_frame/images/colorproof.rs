@@ -561,7 +561,7 @@ mod tests {
         what_if_target_spec(&r, Some(1), &mut Visit { at, scope: &mut scope });
         let endian = test_checks(&scope, at, "draw.color.endian");
         assert!(endian.iter().any(|(part, outcome, _)| *part == 1 && *outcome == Outcome::Exact(false)), "{endian:?}");
-        for id in ["draw.color.view_mip", "draw.color.max_mip", "draw.color.slice_order", "draw.color.sample_fragment_match",
+        for id in ["draw.color.view_mip", "draw.color.max_mip", "draw.color.sw_mode", "draw.color.slice_order", "draw.color.sample_fragment_match",
             "target_ranges_overlap:colour+dcc"] {
             let rows = test_checks(&scope, at, id);
             assert!(!rows.is_empty() && rows.iter().all(|(_, outcome, _)| *outcome == after), "{id}: {rows:?}");

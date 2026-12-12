@@ -7706,8 +7706,24 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             // A second form for a target that stores its components in another order than its format's own (`MrtSpec::swz`, from the
             // CB's COMP_SWAP, `mrt_swz`): channel j of the output takes the exported component the order names, so the plain format
             // of the same bits holds the bytes the console's CB would store. One extra composite per export, in that form only.
-            let comps: Vec<Word> = if mrt.swz != 0 {
-                (0..4).map(|j| comps.get(super::mrt_swz_source(mrt.swz, j)).copied().unwrap_or_else(|| tr.f(0.0))).collect()
+            let comps: Vec<Word> = if mrt.swz >> super::cbpack::CODE_SHIFT != 0 && mrt.class != super::MRT_SRC1 {
+                // A target whose bytes no Vulkan format has (`cbpack`): the element's words, converted and packed as the CB does, written as
+                // the unsigned output of the plain unsigned format of the element's size (`mrt_slot_classes`). The words ride as float
+                // words here and are read back as unsigned by the output below. Per fragment: about ten instructions for each field.
+                let plan = super::cbpack::plan_of(mrt.swz).ok_or_else(|| format!("{:#x}: export to mrt{tgt} names a colour pack no rule defines ({:#x})", ins.pc, mrt.swz >> super::cbpack::CODE_SHIFT))?;
+                let zero = tr.f(0.0);
+                let mut four = [zero; 4];
+                for (slot, c) in four.iter_mut().zip(comps.iter()) {
+                    *slot = *c;
+                }
+                let words = super::cbpack::pack(&mut super::cbpack::Emit(&mut *tr), &plan, four)?;
+                let mut out = Vec::with_capacity(4);
+                for w in words {
+                    out.push(tr.to_f(w)?);
+                }
+                out
+            } else if mrt.swz & 0xFFFF != 0 {
+                (0..4).map(|j| comps.get(super::mrt_swz_source(mrt.swz & 0xFFFF, j)).copied().unwrap_or_else(|| tr.f(0.0))).collect()
             } else {
                 comps
             };

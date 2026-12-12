@@ -75,6 +75,8 @@ mod samplemap;
 mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
+#[cfg(test)]
+pub(crate) use target_spec::COLOR_SW_MODE_PROOF;
 mod tsharp;
 mod writer_spans;
 pub(crate) use writer_spans::ImageWrite;

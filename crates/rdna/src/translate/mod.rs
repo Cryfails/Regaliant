@@ -67,6 +67,7 @@ mod active;
 mod alu;
 #[cfg(test)]
 mod batchshrink;
+pub mod cbpack;
 pub mod export_class;
 pub mod floatmode;
 pub mod fmtplan;
@@ -340,8 +341,11 @@ pub struct MrtSpec {
     /// The channel permutation of a second form of the stage whose target stores its components in another order than the
     /// format's own (`mrt_swz`): 0 is the identity (every stored form), else nibble `j` (bits `4j..4j+4`) is 0 where the target's
     /// channel `j` takes the exported component `j`, else the exported component `nibble - 1` (0 R .. 3 A). Components past the
-    /// exported four are written as zero. Hashed and printed only when set, so every form without one keeps its key and its text.
-    pub swz: u16,
+    /// exported four are written as zero. Bits 16 to 31 are the CB's number conversion and packing of a target whose bytes are no Vulkan
+    /// format's (`cbpack`, covcb2t2r2b: a 12 bit code of FORMAT, NUMBER_TYPE, COMP_SWAP and ENDIAN, 0 none); such a slot has the order in
+    /// the code and bits 0 to 15 zero, and writes one unsigned output of the element's bytes (`mrt_slot_classes`). Hashed and printed only
+    /// when set, so every form without one keeps its key and its text.
+    pub swz: u32,
 }
 
 impl std::hash::Hash for MrtSpec {
@@ -355,8 +359,8 @@ impl std::hash::Hash for MrtSpec {
 }
 
 /// The component of the pixel stage's exported colour that channel `j` of a target stores under `swz` (`MrtSpec::swz`).
-pub fn mrt_swz_source(swz: u16, j: usize) -> usize {
-    match (swz >> (4 * j)) & 0xF {
+pub fn mrt_swz_source(swz: impl Into<u32>, j: usize) -> usize {
+    match (swz.into() >> (4 * j)) & 0xF {
         0 => j,
         v => v as usize - 1,
     }
@@ -652,11 +656,15 @@ pub fn mrt_untyped(export_format: u8) -> bool {
 
 /// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
 pub fn mrt_multi(m: &MrtSpec) -> bool {
-    (MRT_SPLIT..=MRT_FLOAT_UINT).contains(&m.class) && mrt_untyped(m.export_format)
+    (MRT_SPLIT..=MRT_FLOAT_UINT).contains(&m.class) && mrt_untyped(m.export_format) && m.swz >> cbpack::CODE_SHIFT == 0
 }
 
 /// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
 pub fn mrt_slot_classes(m: &MrtSpec) -> &'static [u8] {
+    // A slot the CB packs (`cbpack`) writes the element's bytes as one unsigned output, whatever class the program's data has.
+    if m.swz >> cbpack::CODE_SHIFT != 0 && m.class != MRT_SRC1 {
+        return &[2];
+    }
     match m.class {
         MRT_SPLIT if mrt_untyped(m.export_format) => &[0, 1, 2],
         MRT_INTS if mrt_untyped(m.export_format) => &[1, 2],
@@ -12287,7 +12295,7 @@ mod tests {
         for channels in 1..=4u8 {
             for swap in 0..4u8 {
                 let Some(swz) = mrt_swz(channels, swap) else { continue };
-                mrt[0].swz = swz;
+                mrt[0].swz = u32::from(swz);
                 let got = colour_constituents(mrt);
                 if swz == 0 {
                     assert_eq!(got, plain, "identity {channels} {swap}");
@@ -12308,6 +12316,44 @@ mod tests {
         (4u8, 0u8).hash(&mut s);
         assert_eq!(h(&typed), s.finish());
         assert_ne!(h(&MrtSpec { swz: 1, ..typed }), h(&typed));
+    }
+
+    /// covcb2t2r2b: a slot whose target is packed (`cbpack`, the code in `MrtSpec::swz`) has one unsigned output at its Location of the element's
+    /// words, whatever the slot's export class (typed or split) was, and the module translates and validates for every number type, order and
+    /// endian the plan admits; the slots after it keep their Locations and classes; a slot with no code is as it was.
+    #[test]
+    fn a_packed_slot_has_one_unsigned_output_for_every_admitted_plan() {
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let split = MrtSpec { export_format: 9, class: MRT_SPLIT, swz: 0 };
+        let mut admitted = 0;
+        for layout in 0..32u32 {
+            for ntype in 0..8u32 {
+                for swap in 0..4u32 {
+                    for endian in 0..4u32 {
+                        if cbpack::plan(layout, ntype, swap, endian).is_err() {
+                            continue;
+                        }
+                        let code = cbpack::code_of(layout, ntype, swap, endian);
+                        for first in [typed, split] {
+                            let mut mrt = [MrtSpec::default(); 8];
+                            mrt[0] = MrtSpec { swz: code, ..first };
+                            mrt[1] = typed;
+                            let (found, mask) = colour_outputs(mrt);
+                            assert_eq!(mask, 0b111, "({layout},{ntype},{swap},{endian})");
+                            assert_eq!(found[0], (0, 0, "u"), "({layout},{ntype},{swap},{endian}): {found:?}");
+                            assert_eq!(found[1], (1, 0, "f"), "({layout},{ntype},{swap},{endian}): {found:?}");
+                        }
+                        admitted += 1;
+                    }
+                }
+            }
+        }
+        assert!(admitted > 100, "{admitted}");
+        let mut mrt = [MrtSpec::default(); 8];
+        mrt[0] = split;
+        assert_eq!(mrt_location_count(&mrt, 0b1), 3, "a split slot with no code is the three Locations it was");
+        assert!(!mrt_multi(&MrtSpec { swz: cbpack::code_of(10, 2, 0, 0), ..split }));
+        assert_eq!(mrt_slot_classes(&MrtSpec { swz: cbpack::code_of(10, 2, 0, 0), ..typed }), &[2]);
     }
 
     /// A form typed by the draw (each untyped slot has one class: `MrtSpec::class` 0, 1 or 2) has one output at each slot's own

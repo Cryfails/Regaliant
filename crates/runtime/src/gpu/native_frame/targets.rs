@@ -1958,6 +1958,11 @@ pub enum ColorLoad {
     Clear([u32; 4]),
     /// Run-all's defined diagnostic contents. The pass and its outputs are tainted.
     Diagnostic,
+    /// The draw is proved to write every channel of every sample of the render area and to read none of the old bytes
+    /// (`draw::color_cover`). Vulkan, VkAttachmentLoadOp: "VK_ATTACHMENT_LOAD_OP_DONT_CARE specifies that the previous contents
+    /// within the area need not be preserved; the contents of the attachment will be poison inside the render area". The draw
+    /// overwrites all of that area, so no poison survives and the result is the guest's (its old bytes overwritten).
+    DontCare,
 }
 
 impl ColorLoad {
@@ -1967,14 +1972,15 @@ impl ColorLoad {
             None => attachment(Some(view), layout),
         };
         // VkAttachmentLoadOp: “the contents within the render area will be cleared
-        // to a uniform value”. DONT_CARE has no sourced guest raster intent.
-        // The diagnostic path uses zero in each Vulkan clear-value type.
+        // to a uniform value”. DONT_CARE is taken only for a slot a draw is proved to overwrite whole
+        // (`ColorLoad::DontCare`); the diagnostic path uses zero in each Vulkan clear-value type.
         // VkAttachmentStoreOp: with STORE the contents generated within the
         // render area are written to memory. No guest command requests a discard here.
         match self {
             Self::Load => info,
             Self::Clear(bits) => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: bits } }),
             Self::Diagnostic => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: [0; 4] } }),
+            Self::DontCare => info.load_op(vk::AttachmentLoadOp::DONT_CARE),
         }
     }
 }

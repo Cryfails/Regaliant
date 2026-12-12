@@ -9027,7 +9027,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // The attachment plan is applied after the fallible draw bindings.
         if self.group.as_ref().is_some_and(|g| !g.rendering) {
-            self.open_group::<OBSERVE>(cx, *at, area, evidence.as_deref_mut(), shadow.as_deref_mut())?;
+            let overwrite = self.color_overwrite(&*cx, pair, regs, issue, c.num_instances, tgt, sel, split, proved, area);
+            self.open_group::<OBSERVE>(cx, *at, area, overwrite, evidence.as_deref_mut(), shadow.as_deref_mut())?;
         }
         {
             let g = self.group.as_mut().expect("a group is open");
@@ -9593,7 +9594,51 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         Ok(cb_now)
     }
 
-    fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect,
+    /// The uncleared colour slots of the instance about to open that this draw overwrites whole (`color_cover::prove`), recorded in the
+    /// census by the name of the first fact that failed. Run once per rendering instance, only when such a slot is bound: the draw's cover
+    /// rectangle is the depth path's `proved` when it made one, else `cover_of` (replay: with the save's bytes, live: positions the engine
+    /// already knows). Cost: about 25 register compares and at most one `cover_of` (six vertex evaluations).
+    fn color_overwrite(&self, cx: &Ctx<'_>, pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, tgt: &Targets,
+        sel: ColorSelect, split: bool, proved: Option<reads::Rect>, area: super::images::CoverRect) -> color_cover::Overwrite {
+        // The state just set for this draw (its front face's).
+        let (Some(g), Some((_, state))) = (self.group.as_ref(), self.last.as_ref()) else { return color_cover::Overwrite::NONE };
+        let slots: Vec<color_cover::Slot> = (0..g.colors.len().min(8)).filter_map(|i| {
+            let surface = g.colors[i]?;
+            tgt.colors[i]?;
+            g.color_clears[i].is_none().then_some(color_cover::Slot { index: i, image: surface.image, format: surface.format })
+        }).collect();
+        if slots.is_empty() {
+            return color_cover::Overwrite::NONE;
+        }
+        let pixel = pair.pixel.as_ref();
+        let draw = color_cover::Draw {
+            regs, state, tgt, sel, pixel: pixel.map(|p| &p.cover), writes_sample_mask: pixel.is_some_and(|p| p.writes_sample_mask),
+            tainted: cx.unrun.tainted_now(), needed: area,
+        };
+        let feedback = |image: vk::Image| g.textures.iter().any(|(_, s)| s.image == image) || g.storage.iter().any(|(_, s)| s.image == image);
+        let cover = || match proved {
+            Some(r) => Ok(r),
+            None => {
+                let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+                let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+                let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+                let mem: Option<&dyn coverproof::FetchMem> = cx.unrun.records_uses().then_some(&save);
+                cover_of(pair, regs, issue, instances, state, tgt, split, mem)
+            }
+        };
+        let proof = color_cover::prove(&draw, &slots, feedback, cover);
+        if C::ENABLED {
+            C::record(&self.census, |out| {
+                *out.cover.entry(proof.draw).or_default() += 1;
+                for name in proof.slots.iter().flatten() {
+                    *out.cover.entry(name).or_default() += 1;
+                }
+            });
+        }
+        proof.overwrite
+    }
+
+    fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect, overwrite: color_cover::Overwrite,
         evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
@@ -9609,7 +9654,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             area
         };
         if OBSERVE && let Some(visit) = &mut shadow { color_pass::what_if_attachment_uses(&g.colors, tgt, visit); }
-        let plan = color_pass::Plan::open::<OBSERVE>(cx, &mut self.named, &reads[..g.colors.len()], &g.color_clears.map(|c| c.map(|c| c.bits())), area, preferred, evidence, shadow.as_deref_mut())?;
+        let plan = color_pass::Plan::open_proved::<OBSERVE>(cx, &mut self.named, &reads[..g.colors.len()], &g.color_clears.map(|c| c.map(|c| c.bits())), area, preferred, overwrite, evidence, shadow.as_deref_mut())?;
         let (area, colors) = (plan.area, plan.colors);
         let clears: Vec<_> = g.color_clears.iter().flatten().copied().collect();
         if OBSERVE && let Some(visit) = &mut shadow { cx.images.what_if_clear_claims(&clears, g.depth_clear.as_ref(), visit); }
@@ -11259,12 +11304,15 @@ mod survey_seal;
 #[cfg(test)]
 pub(crate) use tests::witness_fixdrawsa::fixdrawsa_batch;
 pub(in crate::gpu::native_frame) mod color_pass;
+pub(in crate::gpu::native_frame) mod color_cover;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;
 #[cfg(test)]
 mod fixm3b1_loads;
+#[cfg(test)]
+mod color_cover_plan;
 #[cfg(test)]
 pub(crate) use fixm3b1_loads::attachment_load_writers as fixm3b1_attachment_load_writers;
 #[cfg(test)]

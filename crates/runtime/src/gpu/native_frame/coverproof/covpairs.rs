@@ -1,17 +1,13 @@
-#[cfg(test)]
 use rdna::{Enc, Inst};
 
-/// Strict replay depth coverage has verified the pixel program control flow.
-/// The MRT export fixtures remain available to coverage tests.
+/// What a pixel program whose control flow `prove_pixel` verified exports to each colour slot (the depth and the colour
+/// overwrite proofs read it: `covers_color`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pixel {
-    #[cfg(test)]
     packed: [u8; 8],
-    #[cfg(test)]
     unpacked: [u8; 8],
 }
 
-#[cfg(test)]
 impl Pixel {
     pub(super) fn export(&mut self, i: &Inst) {
         // A no-write export (`export_enable_empty_color_no_write`) stores nothing to its slot: the value an earlier export left there stays.
@@ -44,6 +40,19 @@ impl Pixel {
             _ => 0,
         };
         required != 0 && (exported & enabled) & required == required
+    }
+
+    /// Test builds only: a program that exports to `slot` with these EN bits (packed: COMPR set).
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn test_export(mut self, slot: usize, compr: bool, en: u8) -> Self {
+        if compr {
+            self.packed[slot] = en;
+            self.unpacked[slot] = 0;
+        } else {
+            self.unpacked[slot] = en;
+            self.packed[slot] = 0;
+        }
+        self
     }
 
     #[cfg(test)]

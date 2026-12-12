@@ -92,7 +92,7 @@ pub struct Overwrites {
 /// Whether a fixed-function test of the draw can discard a pixel the geometry covers: the depth test with a compare
 /// other than ALWAYS, the depth bounds test, a stencil compare other than ALWAYS, alpha to coverage, or no rasterization.
 /// Such a draw overwrites nothing it can be said to cover.
-fn can_discard(state: &EmitState, tgt: &Targets) -> bool {
+pub(super) fn can_discard(state: &EmitState, tgt: &Targets) -> bool {
     let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
     state.rasterizer_discard
         || state.alpha_to_coverage

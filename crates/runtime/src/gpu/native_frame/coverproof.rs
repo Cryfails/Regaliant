@@ -1356,10 +1356,7 @@ enum ExecIs {
 /// Whether the pixel program's exports run on every live lane: see the module documentation.
 pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
     let mut exec = ExecIs::Live;
-    #[cfg(test)]
     let mut pixel = Pixel::default();
-    #[cfg(not(test))]
-    let pixel = Pixel::default();
     // The pairs that hold a copy of EXEC, and what it was then.
     let mut saved: [Option<ExecIs>; 128] = [None; 128];
     let mut ended = false;
@@ -1403,7 +1400,6 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
             }
             continue;
         }
-        #[cfg(test)]
         pixel.export(i);
         // A copy of EXEC into a scalar pair.
         if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {

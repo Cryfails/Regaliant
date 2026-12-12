@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod parity;
+mod color_cover_lane;
 #[path = "../issue/allwhy/what_if/wifdraw/witness_survey.rs"]
 pub(in crate::gpu::native_frame) mod witness_survey;
 #[path = "../issue/allwhy/what_if/wifdraw/witness_draw.rs"]
@@ -5564,7 +5565,11 @@ fn colorload_live_and_replay_both_preserve_the_proved_contents() {
         r.live = live;
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
-        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+        // A draw that reads the old contents (it blends) over bytes nothing proved is refused. (The same draw without the blend
+        // overwrites its whole target: it opens DONT_CARE, `color_cover_lane`.)
+        let mut reader = regs.clone();
+        blend_on(&mut reader);
+        assert_eq!(r.auto(&reader), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
         assert!(r.passes.borrow().is_empty());
         let mut r = rig();
         r.live = live;

@@ -1,6 +1,6 @@
 //! Colour load policy shared by raster and fixed-function resolve.
 
-use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, refusal};
+use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, color_cover::Overwrite, refusal};
 use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
 use crate::gpu::native_frame::images::CoverRect;
 use std::collections::BTreeSet;
@@ -119,15 +119,56 @@ impl Plan {
             diagnostic_load::<OBSERVE>)
     }
 
+    /// `open`, for a draw whose proof says which uncleared slots it overwrites whole (`color_cover::prove`): those take
+    /// `ColorLoad::DontCare`. `Overwrite::NONE` is `open` exactly.
+    pub(super) fn open_proved<const OBSERVE: bool>(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect, overwrite: Overwrite,
+        evidence: Option<&mut super::allwhy::Evidence>,
+        shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Self, &'static str> {
+        Self::open_with_overwrite::<OBSERVE>(cx, named, reads, clears, needed, preferred, overwrite, evidence, shadow,
+            diagnostic_load::<OBSERVE>)
+    }
+
     pub(super) fn open_with_load_check<const OBSERVE: bool>(
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
+        evidence: Option<&mut super::allwhy::Evidence>,
+        shadow: Option<&mut DrawVisit<'_>>,
+        check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&AttachmentRead>, Option<&mut DrawVisit<'_>>) -> bool,
+    ) -> Result<Self, &'static str> {
+        Self::open_with_overwrite::<OBSERVE>(cx, named, reads, clears, needed, preferred, Overwrite::NONE, evidence, shadow, check_load)
+    }
+
+    fn open_with_overwrite<const OBSERVE: bool>(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect, overwrite: Overwrite,
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
         mut check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&AttachmentRead>, Option<&mut DrawVisit<'_>>) -> bool,
     ) -> Result<Self, &'static str> {
+        // A slot the draw is proved to overwrite whole, with no game clear (a clear always wins), whose area lies inside the
+        // proved cover: it reads nothing, so it has no load to prove. Any other slot keeps today's decision.
+        // When the cover does not hold the preferred (wider) area and the slot's old contents are fully proved there, the load
+        // stays: DONT_CARE would narrow the instance to the needed area and end the sharing of one pass between scissors.
+        let candidate: [bool; 8] = std::array::from_fn(|i| {
+            overwrite.has(i) && clears.get(i).is_some_and(Option::is_none) && reads.get(i).is_some_and(Option::is_some) && overwrite.holds(needed)
+        });
+        let dont_care: [bool; 8] = if candidate.contains(&true) {
+            let all: [Option<Read>; 8] = std::array::from_fn(|i| {
+                reads.get(i).copied().flatten().filter(|_| clears.get(i).is_some_and(Option::is_none))
+            });
+            let held = overwrite.holds(preferred);
+            let proved_wide = if held { Vec::new() } else { cx.images.color_pass_holes(&all[..reads.len()], preferred) };
+            std::array::from_fn(|i| candidate[i] && (held || proved_wide.get(i).is_some_and(|holes| !holes.is_empty())))
+        } else {
+            [false; 8]
+        };
+        // The area the loaded slots prefer may be wider than the cover: a DONT_CARE slot is proved for the needed area only.
+        let preferred = if dont_care.iter().any(|&d| d) && !overwrite.holds(preferred) { needed } else { preferred };
         let loads: [Option<Read>; 8] = std::array::from_fn(|i| {
-            reads.get(i).copied().flatten().filter(|_| clears[i].is_none())
+            reads.get(i).copied().flatten().filter(|_| clears[i].is_none() && !dont_care[i])
         });
         let loads = &loads[..reads.len()];
         if reads.is_empty() {
@@ -171,6 +212,13 @@ impl Plan {
                 colors.push(None);
                 continue;
             };
+            if dont_care[slot] {
+                if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+                    report_diagnostic_load(visit, slot as u8, read.surface.base, false);
+                }
+                colors.push(Some((read.surface.view, ColorLoad::DontCare)));
+                continue;
+            }
             if OBSERVE && clear.is_none() && cx.unrun.run_all()
                 && cx.images.replay_map_order_unproven(read.surface.base, Some(read.surface.image))
             {

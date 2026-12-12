@@ -678,6 +678,9 @@ pub trait CmdOps: Send + Sync {
     /// A batch of queue `slot` begins (`end` false: its first command; it completes at timeline value `value`) or ends (`end` true: its last,
     /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
     fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
+    /// A batch of queue `slot` got its command buffer `cb` (whoever opened it, before any command is recorded): the game's GPU stamp
+    /// blocks start a new batch here (`gamestamp::begin`). Nothing by default.
+    fn batch_begin(&self, _slot: usize, _cb: vk::CommandBuffer) {}
     /// A game GPU stamp of queue `slot` at this place of `cb` (`gamestamp::record`): its booking, or the refusal. None by default.
     fn game_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _top: bool) -> Result<u64, &'static str> {
         Err(super::gamestamp::name::NOT_MEASURED)
@@ -738,10 +741,11 @@ impl CmdOps for VkOps {
     }
 
     fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
-        if !end {
-            super::gamestamp::begin(slot, cb);
-        }
         super::gputime::stamp(slot, cb, end, value);
+    }
+
+    fn batch_begin(&self, slot: usize, cb: vk::CommandBuffer) {
+        super::gamestamp::begin(slot, cb);
     }
 
     fn game_stamp(&self, slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
@@ -850,6 +854,9 @@ impl SpineRecorder {
         let a = arena.clone();
         let l = leaf.clone();
         let o = ops.clone();
+        // (The game's GPU stamp blocks: a batch's block is booked for that batch alone, whoever opens the batch's command buffer.)
+        let ob = ops.clone();
+        spine.set_batch_begin(Box::new(move |slot, cmd| ob.batch_begin(slot, vk::CommandBuffer::from_raw(cmd))));
         spine.set_batch_end(Box::new(move |slot, cmd| {
             let cb = vk::CommandBuffer::from_raw(cmd);
             // (L4: an open rendering instance ends first. The barriers that return the images come after it, and so does vkEndCommandBuffer:
@@ -4246,6 +4253,11 @@ pub fn set_host(h: Arc<dyn Host>) -> bool {
     INSTALLED_HOST.set(h).is_ok()
 }
 
+/// Whether this process's host is the game's own (no no-game run installed one): a boot whose engine did not build ends at boot then.
+pub(super) fn game_host() -> bool {
+    INSTALLED_HOST.get().is_none()
+}
+
 /// The installed host, or the process's own (`LiveHost`) when none is.
 pub(super) fn host() -> Arc<dyn Host> {
     host_or_live(INSTALLED_HOST.get())
@@ -4359,14 +4371,16 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
 
 /// Installs the live consumers on a native reader that has its spine slot: its dispatches run through `SeamCompute`, its
 /// draws are named `live_draw_not_run`, its CP operations go in its stream. Ok(false): `DS_NATIVE_STORE` is not set, nothing
-/// was changed. Err: the engine could not be built (logged; the reader runs as before).
+/// was changed. Err: the engine could not be built, with the named reason (the store root tried and what it holds, `boot::store_stop_reason`):
+/// the game's boot ends there (`boot::stop_boot`, `boot::install_failure_stops`); a no-game run gets the error.
 pub fn install(reader: &mut Reader) -> Result<bool, String> {
     let Some(root) = env_store() else { return Ok(false) };
     let Some((spine, slot)) = reader.spine.clone() else { return Ok(false) };
     if reader.cs.is_none() {
         return Ok(false);
     }
-    let g = GLOBAL.get_or_init(|| build(&spine, &root)).clone()?;
+    // (An engine that did not build names the root it tried: the boot stops with this text, `boot::stop_boot`.)
+    let g = GLOBAL.get_or_init(|| build(&spine, &root)).clone().map_err(|e| super::boot::store_stop_reason_at(&root, &e))?;
     let gpu = LiveGpu::new(Box::new(super::compute::VkGpu::new()), spine.clone(), slot);
     let (queue, dispatch, draws) = queue_parts(g.shared.clone(), spine, slot, reader.queue == crate::gpu::GFX, g.slots.clone(), Box::new(VkOps), Box::new(gpu));
     reader.host = Arc::new(GuardHost { inner: reader.host.clone(), arena: g.shared.arena.clone(), holes: queue.holes.clone() });

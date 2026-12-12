@@ -1933,3 +1933,22 @@ fn submit_working_device_never_reports_to_hostlife() {
     r.finish_all();
     assert_eq!(r.spine.fatal(), None);
 }
+
+/// The live engine's batch-begin hook runs once for every command buffer a batch gets, whoever opens it (the recorder's first command, or a
+/// same-queue wait's barrier: `order_wait` calls `open_cmd`), with the new buffer and before anything is recorded in it; a second call into the
+/// open batch does not run it. The game's GPU stamp blocks are per batch because of it (a block joined by a later batch was read already).
+#[test]
+fn submit_batch_begin_hook_runs_once_per_batch_whoever_opens_it() {
+    let r = Rig::new();
+    let g = r.gfx();
+    let seen: Arc<Mutex<Vec<(usize, CmdId)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    r.spine.set_batch_begin(Box::new(move |slot, cmd| s.lock().push((slot, cmd))));
+    let c1 = r.spine.open_cmd(g).unwrap();
+    assert_eq!(r.spine.open_cmd(g), Ok(c1), "the open batch's second call does not begin a batch");
+    assert_eq!(*seen.lock(), vec![(g, c1)]);
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    let (c2, fresh) = r.spine.open_cmd_new(g).unwrap();
+    assert!(fresh);
+    assert_eq!(*seen.lock(), vec![(g, c1), (g, c2)], "the next batch's buffer begins a batch again");
+}

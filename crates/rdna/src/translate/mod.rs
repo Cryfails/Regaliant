@@ -72,6 +72,7 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
+pub mod tess;
 mod mem;
 pub mod lodfeed;
 pub mod emission_seal;
@@ -108,6 +109,10 @@ pub enum Stage {
     Vertex,
     Fragment,
     Compute,
+    /// The domain program of a tessellation draw (the game's NGG passthrough form of a domain shader, `OC_LDS_EN` 1) run as a Vulkan
+    /// tessellation evaluation shader (`translate::tess`): its work is the vertex stage's (positions and parameter exports), its inputs
+    /// are the tessellator's coordinates, the patch id and the words the control stage forwards (`tess::PATCH_WORDS`).
+    TessEval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1117,7 +1122,7 @@ pub const VARYING_LOCATIONS: u32 = 31;
 pub fn sgpr_pc_offset(stage: Stage) -> u32 {
     match stage {
         Stage::Fragment => 4,
-        Stage::Vertex | Stage::Compute => 0,
+        Stage::Vertex | Stage::Compute | Stage::TessEval => 0,
     }
 }
 
@@ -2687,6 +2692,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub wg_id: Option<Word>,
     /// VertexIndex and InstanceIndex (vertex stage; register dumps).
     pub vertex_ids: Option<(Word, Word)>,
+    /// A tessellation evaluation stage: the ids of the words its patch inputs carry (`tess::patch_words`).
+    pub tess_words: Option<[Word; tess::PATCH_WORD_COUNT]>,
     pub sb_struct: Option<Word>,
     /// Binding of each raw buffer variable, and its uvec2/uvec4 views
     /// (aliases of the same binding for aligned 8/16-byte accesses).
@@ -4964,6 +4971,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
+    if spec.stage == Stage::TessEval {
+        b.capability(Capability::Tessellation);
+    }
     b.capability(Capability::ImageQuery);
     b.capability(Capability::StorageImageWriteWithoutFormat);
     b.capability(Capability::StorageImageReadWithoutFormat);
@@ -5202,6 +5212,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         helper_var: None,
         wg_id: None,
         vertex_ids: None,
+        tess_words: None,
         sb_struct: None,
         buffer_binding: HashMap::default(),
         buffer_views: HashMap::default(),
@@ -5848,6 +5859,30 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.sgpr_base = Some(own);
         let out = tr.output(tr.t.u32, None, Some(BATCH_VARYING));
         ok(tr.b.store(out, ps, None, []))?;
+    } else if spec.stage == Stage::TessEval {
+        // The domain program of a tessellation draw reads no push constant (the layout's push range is the vertex, pixel and compute
+        // stages': `bindless::PUSH_RANGE`, so a tessellation stage may not read it, Vulkan, Push Constant Interface): its SGPR data
+        // offset and the SGPR data's device address come from the patch words the generated control stage forwards from the generated
+        // vertex stage, which reads them from the draw's own push constants (`tess::PATCH_WORDS`). A program that reads an image
+        // table or a global pointer of unproven extent writes the refusal ring, whose sequence number and address are push constants
+        // too: it is the named refusal `tess_eval_table_access`. A batched translation is a vertex stage's.
+        if spec.batched || !spec.bindless {
+            return Err(tess::TESS_EVAL_LAYOUT.into());
+        }
+        if ring_writes {
+            return Err(tess::TESS_EVAL_TABLE_ACCESS.into());
+        }
+        let words = tess::patch_words(&mut tr)?;
+        if spec.sgpr_pc.is_some() {
+            tr.sgpr_base = Some(words[tess::W_SGPR_BASE]);
+        }
+        let lo = e(tr.b.u_convert(tr.t.u64, None, words[tess::W_SGPR_ADDR_LO]))?;
+        let hi = e(tr.b.u_convert(tr.t.u64, None, words[tess::W_SGPR_ADDR_HI]))?;
+        let thirty_two = tr.u(32);
+        let hi = e(tr.b.shift_left_logical(tr.t.u64, None, hi, thirty_two))?;
+        let address = e(tr.b.bitwise_or(tr.t.u64, None, lo, hi))?;
+        tr.sgpr_addr = Some(address);
+        tr.tess_words = Some(words);
     } else if spec.batched && spec.stage == Stage::Fragment {
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
@@ -6140,6 +6175,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Fragment => ExecutionModel::Fragment,
         Stage::Compute => ExecutionModel::GLCompute,
+        Stage::TessEval => ExecutionModel::TessellationEvaluation,
     };
     let iface = tr.interface.clone();
     tr.b.entry_point(model, func, "main", iface);
@@ -6220,12 +6256,20 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
-        Stage::Vertex => {}
+        // The tessellation modes (domain, spacing, winding, point mode) are declared by the generated control stage (`tess::tess_tcs`), which
+        // is made for the draw's own VGT_TF_PARAM: the program's form carries none, so one form serves every value (owner G254).
+        Stage::Vertex | Stage::TessEval => {}
     }
     // A group that is not a whole number of 32-lane subgroups, with no padding (`Spec::lane_pad`): Vulkan does not say which invocations
     // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
     // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
     // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
+    // Subgroup operations in a tessellation evaluation stage need the device to offer them there (`subgroupSupportedStages` has
+    // TESSELLATION_EVALUATION, Vulkan, Subgroup Operations): the offers of `lodfeed::LodOffer` name the vertex, pixel and compute stages
+    // only, so the program is refused by name.
+    if spec.stage == Stage::TessEval && tr.uses_subgroup_ops() {
+        return Err(tess::TESS_EVAL_SUBGROUP.into());
+    }
     let pad_needed = emit::partial_subgroup(tr.identity_unproven, tr.identity_unproven && tr.uses_subgroup_ops(), &mut tr.emission);
     if pad_needed {
         tr.warn(format!(
@@ -7376,7 +7420,7 @@ fn reserve_private_probe_slot<H: EmissionHook>(tr: &mut T<'_, H>, probe: Private
                     let id = e(tr.b.load(tr.t.v3u, None, input, None, []))?;
                     [0, 1, 2].map(|axis| e(tr.b.composite_extract(u, None, id, [axis])))
                 }
-                Stage::Vertex => {
+                Stage::Vertex | Stage::TessEval => {
                     let (vertex, instance) = tr.vertex_ids.unwrap();
                     [Ok(vertex), Ok(instance), Ok(z)]
                 }
@@ -7729,6 +7773,7 @@ impl Spec {
                 Stage::Vertex => "v",
                 Stage::Fragment => "f",
                 Stage::Compute => "c",
+                Stage::TessEval => "t",
             }
             .into(),
             user_sgprs.to_string(),
@@ -7827,6 +7872,7 @@ impl Spec {
             "v" => Stage::Vertex,
             "f" => Stage::Fragment,
             "c" => Stage::Compute,
+            "t" => Stage::TessEval,
             _ => return None,
         };
         let user_sgprs: u16 = t.next()?.parse().ok()?;

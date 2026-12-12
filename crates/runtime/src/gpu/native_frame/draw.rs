@@ -9732,6 +9732,33 @@ fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_
     )
 }
 
+/// `graphics_binds` for a device that also enables `tessellationShader` (`Capabilities::tessellation`): the same rule for the two tessellation stages
+/// (VUID-vkCmdDraw-None-08688 and -08689: "If the tessellationShader feature is enabled, and a shader object is bound to the
+/// VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT / VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT stage or VK_NULL_HANDLE ..." the stage is bound, null allowed), so a
+/// draw binds them empty (a tessellation draw binds its generated control stage and the game's domain program there, `tess`) in the one call, two more list
+/// words. Stages in the order vertex, fragment, geometry (if enabled), then the control and evaluation stages (if enabled); the count says how many are
+/// used. With both features off it is `graphics_binds`' answer.
+#[allow(dead_code)]
+fn graphics_binds_with(
+    vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, tessellation: Option<(vk::ShaderEXT, vk::ShaderEXT)>,
+) -> ([vk::ShaderStageFlags; 5], [vk::ShaderEXT; 5], usize) {
+    let mut stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), vk::ShaderStageFlags::empty(), vk::ShaderStageFlags::empty()];
+    let mut shaders = [vertex, pixel.unwrap_or_default(), vk::ShaderEXT::null(), vk::ShaderEXT::null(), vk::ShaderEXT::null()];
+    let mut len = 2;
+    if geometry_shader {
+        stages[len] = vk::ShaderStageFlags::GEOMETRY;
+        len += 1;
+    }
+    if let Some((control, evaluation)) = tessellation {
+        stages[len] = vk::ShaderStageFlags::TESSELLATION_CONTROL;
+        shaders[len] = control;
+        stages[len + 1] = vk::ShaderStageFlags::TESSELLATION_EVALUATION;
+        shaders[len + 1] = evaluation;
+        len += 2;
+    }
+    (stages, shaders, len)
+}
+
 /// How a rendering instance uses its depth target, by its form (`DepthForm`): a plain attachment is a writable one, since the draws that
 /// join the instance decide per draw (by the pipeline's own state) whether they write; a plane sampled by the instance's draws makes it a
 /// read-only attachment, or the split form where the other plane is written. The recorder's layout for it is the layout of the attachment.
@@ -11298,6 +11325,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
+pub(in crate::gpu::native_frame) mod tess_form;
 pub(in crate::gpu::native_frame) mod survey;
 mod survey_seal;
 #[cfg(test)]

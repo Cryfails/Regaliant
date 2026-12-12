@@ -94,6 +94,38 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 }
             }
         }
+        Stage::TessEval => {
+            // The domain program of a tessellation draw, as the game's NGG form runs it (AMD RDNA 2 ISA 3.12.2, the ES+GS table, with the
+            // ES stage a domain shader; Mesa `ac_shader_args` for the VGPRs after the five NGG ones): s3 the merged wave info (the same
+            // word as the vertex stage), s4 the off-chip base of the patch's thread group, v5 and v6 the domain point (u, v as floats),
+            // v7 the patch's index in its thread group, v8 the patch id. The domain point is `TessCoord` x and y: the control stage
+            // declares the upper-left domain origin (`tess::tess_tcs`), where radv's own mapping is the identity
+            // (`radv_emit_tess_domain_origin_state`: the winding flips only for another origin). The patch id is `PrimitiveId`,
+            // which the generated control stage and the words it forwards make the patch's id in its instance.
+            let words = tr.tess_words.expect("a tessellation evaluation stage has its patch words");
+            let k = tr.u(NGG_WAVE_INFO);
+            tr.set_sreg(3, k)?;
+            tr.set_sreg(4, words[super::tess::W_OC_BASE])?;
+            let coord = tr.input(tr.t.v3f, Some(BuiltIn::TessCoord), None);
+            let c = e(tr.b.load(tr.t.v3f, None, coord, None, []))?;
+            for (reg, lane) in [(5u32, 0u32), (6, 1)] {
+                let f = e(tr.b.composite_extract(tr.t.f32, None, c, [lane]))?;
+                let bits = tr.to_u(f)?;
+                tr.set_vreg_raw(reg, bits)?;
+            }
+            tr.set_vreg_raw(7, words[super::tess::W_REL_PATCH])?;
+            tr.set_vreg_raw(8, words[super::tess::W_PATCH_ID])?;
+            tr.vertex_ids = Some((words[super::tess::W_REL_PATCH], words[super::tess::W_PATCH_ID]));
+            let zero_locations: Vec<u32> = tr.spec.out_semantics.iter().filter(|&&(p, _)| p == super::semantic::ZERO_PARAM).filter_map(|&(_, s)| super::semantic::semantic_location(s)).collect();
+            if !zero_locations.is_empty() {
+                let z = tr.f(0.0);
+                let zv = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
+                for location in zero_locations {
+                    let var = tr.output(tr.t.v4f, None, Some(location));
+                    ok(tr.b.store(var, zv, None, []))?;
+                }
+            }
+        }
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
             tr.frag_coord = Some(fc);
@@ -327,6 +359,10 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            // A hull pass's wave inputs are the front end's (`tess::hull_inputs`), over the compute ones above.
+            if tr.spec.cs_rsrc2 & super::tess::RSRC2_HULL != 0 {
+                super::tess::hull_inputs(tr, idx, w)?;
+            }
             // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
             // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
             // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.

@@ -1180,7 +1180,7 @@ fn capture(
 
 fn stage_part(stage: Stage) -> u8 {
     match stage {
-        Stage::Vertex => 0,
+        Stage::Vertex | Stage::TessEval => 0,
         Stage::Fragment => 1,
         Stage::Compute => COMPUTE,
     }
@@ -1601,6 +1601,7 @@ fn prepare(mut job: Job, samplers: &mut readback::SamplerCache) -> Result<Prepar
     let (flags, queue) = match stage {
         Stage::Compute => (vk::ShaderStageFlags::COMPUTE, vk::QueueFlags::COMPUTE),
         Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS),
+        Stage::TessEval => (vk::ShaderStageFlags::TESSELLATION_EVALUATION, vk::QueueFlags::GRAPHICS),
         Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS),
     };
     let storage = if job.graphics.is_none() { 1 + job.plan.resources.len() as u32 } else { 1 };
@@ -1764,6 +1765,7 @@ impl Prepared {
         let flags = match made.stage {
             Stage::Compute => vk::ShaderStageFlags::COMPUTE,
             Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+            Stage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
             Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         };
         let descriptors = slots.iter().map(|&(slot, kind)| {
@@ -2136,7 +2138,7 @@ impl Batch {
                     Stage::Compute => {
                         cost.compute_invocations += job.groups.into_iter().product::<u32>() * job.local_invocations
                     }
-                    Stage::Vertex => cost.vertices += 3 * job.draw.instances,
+                    Stage::Vertex | Stage::TessEval => cost.vertices += 3 * job.draw.instances,
                     Stage::Fragment => {
                         cost.vertices += 3 * job.draw.instances;
                         cost.covered_pixels +=
@@ -3394,7 +3396,7 @@ mod tests {
                         (0..job.groups[0] * job.local_invocations).map(|x| [x, 0, 0]).collect::<Vec<_>>()
                     );
                 }
-                Stage::Vertex => {
+                Stage::Vertex | Stage::TessEval => {
                     let mut ids: Vec<_> = rows.into_iter().map(|row| row.identity).collect();
                     ids.sort_unstable();
                     assert_eq!(ids, [[0, 0, 0], [1, 0, 0], [2, 0, 0]]);

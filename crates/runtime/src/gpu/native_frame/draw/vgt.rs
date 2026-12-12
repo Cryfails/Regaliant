@@ -189,6 +189,71 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `VGT_PRIMITIVE_TYPE` 9 `DI_PT_PATCH` (`gfx103.json` `VGT_DI_PRIM_TYPE`): the only primitive type of a tessellation draw (Mesa radv programs the
+/// patch size in `VGT_LS_HS_CONFIG.HS_NUM_INPUT_CP` with it, `radv_emit_ls_hs_config`).
+pub const TESS_NOT_PATCH: &str = "tess_primitive_not_patch";
+/// A tessellation draw with primitive restart on: no text gives a restart index a meaning in a patch list (Vulkan makes primitive restart for
+/// a patch list a feature of its own, `primitiveTopologyPatchListRestart` of VK_EXT_primitive_topology_list_restart, which the engine does not enable).
+pub const TESS_PATCH_RESTART: &str = "tess_patch_restart";
+
+/// The registers a tessellation set takes as the fields of its form (`tess_form::TessForm`), so they leave `ZERO_CTX` in that set only:
+/// `VGT_HOS_MAX_TESS_LEVEL`, `VGT_HOS_MIN_TESS_LEVEL`, `VGT_LS_HS_CONFIG`, `VGT_TF_PARAM` (the same names and bits `ZERO_CTX` holds).
+const TESS_TAKEN: [u32; 4] = [0x28A18, 0x28A1C, 0x28B58, 0x28B6C];
+
+/// The gate of a draw whose stage word names the tessellation set: the form its registers describe (`tess_form::TessForm`), or the refusal of the first
+/// register that is not what the route draws. It is the vertex gate's rules with the four registers of `TESS_TAKEN` taken instead of zero, the stage set
+/// required to be `Tess` with the hardware primitive generator in passthrough (the domain program is the NGG passthrough form), the primitive type
+/// `DI_PT_PATCH`, no primitive restart, `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` what the tessellator generates (Mesa `radv_shader_graphics.c`: POINTLIST in point
+/// mode, LINESTRIP for isolines, else TRISTRIP) and the device able to run the form (`TessDevice::check`). Pure and allocation-free; about thirty register
+/// loads, once per tessellation draw. The vertex path never calls it.
+pub(super) fn tess_gate(regs: &Regs, indexed: bool, device: &super::tess_form::TessDevice) -> Result<super::tess_form::TessForm, &'static str> {
+    use rdna::translate::tess::Output;
+    let word = ctx(regs, 0x28B54);
+    match stage_set(word)? {
+        StageSet::Tess => {}
+        _ => return Err(stage_name(word)),
+    }
+    if word & 1 << 25 == 0 {
+        return Err("vgt_stage_unsupported:primgen_passthru_off");
+    }
+    if regs.get(Space::Uc, 0x242) & 0x3F != 9 {
+        return Err(TESS_NOT_PATCH);
+    }
+    if indexed && restart_bits(regs, indexed) != 0 {
+        return Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    }
+    if indexed && ctx(regs, 0x28A94) & 1 != 0 {
+        return Err(TESS_PATCH_RESTART);
+    }
+    let mut left = 0;
+    for &(a, want, _) in INDEX_IDENTITY {
+        left |= predicate::changed(ctx(regs, a), u32::MAX, want);
+    }
+    for &(a, m, _) in ZERO_CTX.iter().filter(|r| !TESS_TAKEN.contains(&r.0)) {
+        left |= predicate::changed(ctx(regs, a), m, 0);
+    }
+    for &(a, m, _) in ZERO_UC {
+        left |= predicate::changed(regs.get(Space::Uc, (a - 0x30000) / 4), m, 0);
+    }
+    if left != 0 {
+        let name = INDEX_IDENTITY.iter().find(|&&(a, want, _)| predicate::changed(ctx(regs, a), u32::MAX, want) != 0).map(|r| r.2)
+            .or_else(|| ZERO_CTX.iter().filter(|r| !TESS_TAKEN.contains(&r.0)).find(|&&(a, m, _)| predicate::changed(ctx(regs, a), m, 0) != 0).map(|r| r.2))
+            .or_else(|| ZERO_UC.iter().find(|&&(a, m, _)| predicate::changed(regs.get(Space::Uc, (a - 0x30000) / 4), m, 0) != 0).map(|r| r.2));
+        return Err(name.unwrap_or("vgt_state_unproven"));
+    }
+    let form = super::tess_form::TessForm::of(regs)?;
+    let want = match form.modes.output {
+        Output::Points => 0,
+        Output::Lines => 1,
+        Output::TrianglesCw | Output::TrianglesCcw => 2,
+    };
+    if predicate::changed(ctx(regs, 0x28A6C), 0x3F, want) != 0 {
+        return Err(OUT_PRIM_DIFFERS);
+    }
+    device.check(&form)?;
+    Ok(form)
+}
+
 /// The pre-raster stage set a `VGT_SHADER_STAGES_EN` word describes, by the words AMD's own Vulkan driver programs for each set on gfx10.3 with
 /// NGG (Mesa radv `radv_emit_vgt_shader_config_gfx6`: tessellation = LS_STAGE_ON, HS_EN, DYNAMIC_HS, and ES_STAGE_DS; geometry = ES_STAGE_REAL and
 /// GS_EN; tessellation with geometry = both; every NGG set also PRIMGEN_EN, and PRIMGEN_PASSTHRU_EN only for a draw whose primitives the hardware
@@ -1166,6 +1231,110 @@ mod tests {
             set(&mut r, 0x28B54, 0x0200_2000 | 1 << bit);
             assert_eq!(gate(&r), Err(match name { "hs_en" => "vgt_stage_unsupported:hs_en", _ => "vgt_stage_unsupported:dynamic_hs" }));
             assert!(stage_set(0x0200_2000 | 1 << bit).is_err());
+        }
+    }
+
+    /// The registers of a tessellation draw: the saved ones with the game's hull program's values (`hs_main`: TF_PARAM 0x40069, LS_HS_CONFIG 0xC355, tess
+    /// levels 1 to 64) and a made-up ring, the stage word of the set with passthrough, a patch list and OUTPRIM_TYPE TRISTRIP.
+    fn tess_draw() -> Regs {
+        let mut r = saved();
+        for (a, v) in [(0x28B54, 0x0200_2000 | 1 | 1 << 2 | 1 << 3 | 1 << 8), (0x28B6C, 0x40069), (0x28B58, 0xC355), (0x28A18, 64f32.to_bits()), (0x28A1C, 1f32.to_bits()), (0x28A6C, 2)] {
+            set(&mut r, a, v);
+        }
+        r.set(Space::Uc, 0x242, 9);
+        for (a, v) in [(0x30938, 0x2000), (0x3093C, 0x40 | 1 << 10), (0x30940, 0x1234), (0x30984, 2)] {
+            r.set(Space::Uc, (a - 0x30000) / 4, v);
+        }
+        r
+    }
+
+    fn device() -> super::super::tess_form::TessDevice {
+        super::super::tess_form::TessDevice { tessellation_shader: true, max_tessellation_generation_level: 64, max_tessellation_patch_size: 32 }
+    }
+
+    /// Rows COVVGT-0007 (LS_EN), 0008 (HS_EN), 0012 (DYNAMIC_HS) and the registers the set takes (VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL,
+    /// VGT_LS_HS_CONFIG, VGT_TF_PARAM): the tessellation set's own gate gives its form, and every other word keeps its name.
+    #[test]
+    fn tess_set_gates_to_its_form_and_every_other_word_keeps_its_name() {
+        let form = tess_gate(&tess_draw(), false, &device()).expect("the game's hull program's registers are a tessellation draw");
+        assert_eq!((form.config.patches, form.config.input_cp, form.config.output_cp), (85, 3, 3));
+        // The vertex gate refuses the same registers under the name it always gave (the first failing rule of the stage word).
+        assert_eq!(gate(&tess_draw()), Err("vgt_stage_unsupported:ls_en"));
+        // The vertex form is no tessellation draw, and the saved word still gates as the vertex form.
+        assert_eq!(tess_gate(&saved(), false, &device()), Err(stage_name(0x0200_2000)));
+        assert_eq!(gate(&saved()), Ok(()));
+        // Every LS_EN, HS_EN, ES_EN, GS_EN, DYNAMIC_HS and PRIMGEN_PASSTHRU_EN value: exactly one combination is the tessellation set with passthrough.
+        for ls in 0..4u32 {
+            for hs in 0..2u32 {
+                for es in 0..4u32 {
+                    for gs in 0..2u32 {
+                        for dyn_hs in 0..2u32 {
+                            for passthru in 0..2u32 {
+                                let word = 0x0000_2000 | ls | hs << 2 | es << 3 | gs << 5 | dyn_hs << 8 | passthru << 25;
+                                let mut r = tess_draw();
+                                set(&mut r, 0x28B54, word);
+                                let got = tess_gate(&r, false, &device());
+                                let is_set = (ls, hs, es, gs, dyn_hs, passthru) == (1, 1, 1, 0, 1, 1);
+                                assert_eq!(got.is_ok(), is_set, "{word:#x}: {got:?}");
+                                if !is_set {
+                                    let name = got.unwrap_err();
+                                    // Names the stage rules give, the passthrough rule of this set, or the vertex set's (a vertex word is not a tessellation draw).
+                                    assert!(name.starts_with("vgt_stage_unsupported"), "{word:#x}: {name}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The other wave sizes and bits of the word: HS_W32_EN is read (a form field), GS_W32_EN and VS_W32_EN are not rules.
+        let mut r = tess_draw();
+        let with_w32 = ctx(&r, 0x28B54) | 1 << 21;
+        set(&mut r, 0x28B54, with_w32);
+        assert!(tess_gate(&r, false, &device()).unwrap().hull_wave32);
+        // The registers the set takes are no longer zero-only there, and every other register of the zero list still is.
+        for (a, name) in [(0x28A14, "vgt_state_unproven:VGT_HOS_CNTL"), (0x28A40, "vgt_state_unproven:VGT_GS_MODE"), (0x28B90, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"), (0x28B98, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG")] {
+            let mut r = tess_draw();
+            set(&mut r, a, 1);
+            assert_eq!(tess_gate(&r, false, &device()), Err(name));
+        }
+        for (a, name) in [(0x28400u32, "vgt_state_unproven:VGT_MAX_VTX_INDX")] {
+            let mut r = tess_draw();
+            set(&mut r, a, 7);
+            assert_eq!(tess_gate(&r, false, &device()), Err(name));
+        }
+        // A tessellation draw with another primitive type, or restart on an indexed draw, or an output class that is not what the tessellator makes.
+        let mut r = tess_draw();
+        r.set(Space::Uc, 0x242, 4);
+        assert_eq!(tess_gate(&r, false, &device()), Err(TESS_NOT_PATCH));
+        let mut r = tess_draw();
+        set(&mut r, 0x28A94, 1);
+        assert_eq!(tess_gate(&r, true, &device()), Err(TESS_PATCH_RESTART));
+        assert!(tess_gate(&r, false, &device()).is_ok(), "a draw that is not indexed compares no index");
+        set(&mut r, 0x28A94, 4);
+        assert_eq!(tess_gate(&r, true, &device()), Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
+        for (out, name) in [(0u32, Err(OUT_PRIM_DIFFERS)), (1, Err(OUT_PRIM_DIFFERS)), (3, Err(OUT_PRIM_DIFFERS)), (2, Ok(()))] {
+            let mut r = tess_draw();
+            set(&mut r, 0x28A6C, out);
+            assert_eq!(tess_gate(&r, false, &device()).map(|_| ()), name, "OUTPRIM_TYPE {out}");
+        }
+        // Point mode wants POINTLIST, isolines LINESTRIP (TF_PARAM: TYPE 0 with TOPOLOGY 1, or TOPOLOGY 0 with any type).
+        let mut r = tess_draw();
+        set(&mut r, 0x28B6C, 0x40069 & !(7 << 5));
+        assert_eq!(tess_gate(&r, false, &device()), Err(OUT_PRIM_DIFFERS));
+        set(&mut r, 0x28A6C, 0);
+        assert!(tess_gate(&r, false, &device()).is_ok());
+        let mut r = tess_draw();
+        set(&mut r, 0x28B6C, 0x40069 & !(3 | 7 << 5) | 1 << 5);
+        set(&mut r, 0x28A6C, 1);
+        assert!(tess_gate(&r, false, &device()).is_ok());
+        // The device: no tessellation shader, a level over its maximum, a patch size over it.
+        for (dev, name) in [
+            (super::super::tess_form::TessDevice { tessellation_shader: false, ..device() }, super::super::tess_form::STAGE_NOT_OFFERED),
+            (super::super::tess_form::TessDevice { max_tessellation_generation_level: 32, ..device() }, super::super::tess_form::LEVEL_OVER_DEVICE),
+            (super::super::tess_form::TessDevice { max_tessellation_patch_size: 2, ..device() }, super::super::tess_form::PATCH_OVER_DEVICE),
+        ] {
+            assert_eq!(tess_gate(&tess_draw(), false, &dev), Err(name));
         }
     }
 

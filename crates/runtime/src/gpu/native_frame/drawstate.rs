@@ -176,6 +176,17 @@ pub fn primitive(prim: u32) -> Result<Prim, &'static str> {
     }
 }
 
+/// `primitive` for a draw of the tessellation set (`vgt::StageSet::Tess`): type 9 `DI_PT_PATCH` is Vulkan's `PATCH_LIST` there (the patch size is
+/// `VGT_LS_HS_CONFIG.HS_NUM_INPUT_CP`, which the engine's generated vertex stage turns into one control point per patch: `tess_form`), and every other
+/// type is what `primitive` says, so a patch type stays refused (`primitive_unsupported:patch`) in every other stage set and a tessellation
+/// draw of any other type is refused by `vgt::tess_gate` first. Cost: one compare.
+pub fn primitive_in(tess: bool, prim: u32) -> Result<Prim, &'static str> {
+    if tess && prim == 9 {
+        return Ok(Prim::Topology(vk::PrimitiveTopology::PATCH_LIST));
+    }
+    primitive(prim)
+}
+
 /// Primitive restart: GE_MULTI_PRIM_IB_RESET_EN.RESET_EN (bit 0) on an indexed draw (a draw that is not indexed has no index to compare).
 /// Vulkan's restart applies to the strip and fan topologies, and to the list topologies with `primitiveTopologyListRestart`
 /// (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT: "list type primitives ... can use the primitive restart index value in index
@@ -2184,6 +2195,18 @@ mod tests {
             assert_eq!(primitive(p), Err(n), "type {p}");
         }
     }
+    #[test]
+    fn patch_primitive_is_taken_only_in_the_tess_set() {
+        use vk::PrimitiveTopology as P;
+        assert_eq!(primitive_in(true, 9), Ok(Prim::Topology(P::PATCH_LIST)));
+        // Every other set keeps the refusal, and every other type is `primitive`'s answer in both.
+        assert_eq!(primitive_in(false, 9), Err(refusal::PRIMITIVE_PATCH));
+        for p in (0..70).filter(|&p| p != 9) {
+            assert_eq!(primitive_in(true, p), primitive(p), "type {p}");
+            assert_eq!(primitive_in(false, p), primitive(p), "type {p}");
+        }
+    }
+
     #[test]
     fn restart_mode_is_the_compare_of_the_reset_word_at_each_index_width() {
         // Mesa radv_emit_primitive_restart: with MATCH_ALL_BITS clear only the index type's bytes are compared, set all 32 bits are.

@@ -903,6 +903,10 @@ fn run_with<const REPLAY: bool>(
     // The handle the final pass's sinks write to (every state clone shares it).
     let probe = taint_run.then(|| init.lm.clone());
     for i in 0..user_sgprs.min(32) {
+        // The hull pass's words that are the engine's own per-group values are not user data (`Seeds::hull_user`).
+        if seeds.hull_user.is_some_and(|n| !(i < 2 || (8..8 + u16::from(n)).contains(&i))) {
+            continue;
+        }
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
         }

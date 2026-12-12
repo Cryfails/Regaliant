@@ -2463,7 +2463,7 @@ pub static ARMED_CENSUS: [[[std::sync::atomic::AtomicU64; 4]; 2]; 3] = [const { 
 fn armed_census(stage: Stage, reads: &[(u64, u64)], res: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let st = match stage {
-        Stage::Vertex => 0,
+        Stage::Vertex | Stage::TessEval => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
     };

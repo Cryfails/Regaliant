@@ -132,6 +132,7 @@ fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
         Stage::Vertex => Ok(vk::ShaderStageFlags::VERTEX.as_raw()),
         Stage::Fragment => Ok(vk::ShaderStageFlags::FRAGMENT.as_raw()),
         Stage::Compute => Ok(vk::ShaderStageFlags::COMPUTE.as_raw()),
+        Stage::TessEval => Ok(vk::ShaderStageFlags::TESSELLATION_EVALUATION.as_raw()),
     }
 }
 

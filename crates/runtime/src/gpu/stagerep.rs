@@ -121,7 +121,7 @@ fn kind_of(stage: Stage) -> Option<usize> {
     match stage {
         Stage::Vertex => Some(0),
         Stage::Fragment => Some(1),
-        Stage::Compute => None,
+        Stage::Compute | Stage::TessEval => None,
     }
 }
 

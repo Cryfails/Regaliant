@@ -35,6 +35,11 @@ use taint::TPiece;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Seeds {
     pub tid_max: [Option<u32>; 3],
+    /// The generated hull pass of a tessellation draw (`translate::tess`, `Spec` with `RSRC2_HULL`): `Some(n)` says the SGPR data's words
+    /// are the hardware's front-end wave state (AMD RDNA 2 ISA 3.12.2, "Front End Shader (LS+HS)"), of which only s0 and s1 (the user
+    /// data address) and the HS shader's `n` user data registers from s8 are values the game's registers give; s2 to s7 and the
+    /// scalars after the user data are the engine's own per-group values and hold nothing a plan may take as known.
+    pub hull_user: Option<u8>,
 }
 
 impl Seeds {
@@ -57,7 +62,7 @@ impl Seeds {
                 tid_max[k] = Some(n - 1);
             }
         }
-        Seeds { tid_max }
+        Seeds { tid_max, hull_user: None }
     }
 }
 

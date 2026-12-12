@@ -1394,3 +1394,7 @@ mod wholeset_push_tests;
 #[cfg(test)]
 #[path = "wholeset_vgt_census.rs"]
 mod vgt_census;
+
+#[cfg(test)]
+#[path = "wholeset_tess_real.rs"]
+mod tess_real;

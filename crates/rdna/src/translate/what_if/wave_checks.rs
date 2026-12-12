@@ -698,7 +698,7 @@ pub(crate) fn send_messages(code: &[Inst], stage: Stage, mut visit: impl FnMut(V
             verdict: Verdict::Native(alu::message_check(stage, halt, i.simm16())),
         });
         let domain = match (stage, halt) {
-            (Stage::Vertex, false) => Some(9),
+            (Stage::Vertex | Stage::TessEval, false) => Some(9),
             (Stage::Fragment, false) => Some(7),
             _ => None,
         };

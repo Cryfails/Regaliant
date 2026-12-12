@@ -5483,9 +5483,27 @@ impl Images {
         // m..m+3 of its 4-level resource). Keyed by their range, each such
         // writer got an image of its own that the atlas's readers never
         // saw: smoke lit from those levels came out black (4-2's fog).
-        // A zero MAX_MIP with a longer view keeps the view's count (no such
-        // descriptor seen: possibly a MAX_MIP not filled in).
-        let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+        // A zero MAX_MIP is a resource of one level, whatever its view names, as
+        // the hardware lays it out (MAX_MIP describes the resource, BASE_LEVEL and
+        // LAST_LEVEL the view; Mesa's RADV fills MAX_MIP with the image's level
+        // count less one). Keyed by the view's count before 2026-12-12, a guess
+        // that read such a texture as a chain of that many, its level 0 past the
+        // place the title wrote it. Such T#s of guest memory are logged, the
+        // first 24 kinds.
+        if t.max_mip == 0 && t.last_level > 0 {
+            static KINDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if KINDS.load(std::sync::atomic::Ordering::Relaxed) < 24 && t.width <= 16384 && t.height <= 16384 && crate::gpu::cp::guest_readable(t.base, 4) {
+                static SEEN: parking_lot::Mutex<Vec<(u16, u32, u32, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+                let k = (t.format, t.width, t.height, t.last_level, t.ty);
+                let mut seen = SEEN.lock();
+                if seen.len() < 24 && !seen.contains(&k) {
+                    seen.push(k);
+                    KINDS.store(seen.len() as u32, std::sync::atomic::Ordering::Relaxed);
+                    crate::info!("images: a T# of {:#x} {}x{} type {} format {} names levels {}..{} of a resource of one (MAX_MIP 0): keyed as one level ({} such kinds)", t.base, t.width, t.height, t.ty, t.format, t.base_level, t.last_level, seen.len());
+                }
+            }
+        }
+        let levels = t.max_mip + 1;
         let (ty3d, cube) = (t.ty == 10, t.ty == 11);
         let layers = match t.ty {
             10 | 11 | 12 | 13 | 15 => t.depth.max(1),

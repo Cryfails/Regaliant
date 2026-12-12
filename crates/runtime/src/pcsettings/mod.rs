@@ -229,6 +229,14 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("As Original"), s("8x Anisotropic"), s("16x Anisotropic")], 0),
         },
         Item {
+            id: s("TextureDetail"),
+            label: s("Texture Detail"),
+            // (A card's video memory: `::native::exec::tex_less`; Automatic is Reduced where the
+            // card's budget at the start is under 6 GB, 2026-12-12.)
+            tooltip: s("Reduced saves video memory for cards of 6 GB. Automatic picks it on such cards."),
+            kind: ItemKind::Choice(vec![s("Automatic"), s("Full"), s("Reduced")], 0),
+        },
+        Item {
             id: s("Sharpness"),
             label: s("Sharpening"),
             tooltip: s("Sharpens the image. Off is the original."),
@@ -373,6 +381,20 @@ pub fn apply() {
         _ => 0,
     };
     crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    // Texture Detail: 0 Automatic, 1 Full, 2 Reduced (`::native::exec::tex_less`). A change of
+    // what it gives makes every texture again under it at the executor's next round
+    // (`native_rt::exec::request_tex_remake`): the setting takes effect at once.
+    static TEX_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let td = get("TextureDetail").unwrap_or(0).min(2);
+    let was = TEX_DETAIL.swap(td, std::sync::atomic::Ordering::Relaxed);
+    if was != td {
+        if ::native::exec::set_tex_detail(td as u8) {
+            crate::native_rt::exec::request_tex_remake();
+        }
+        if was != u32::MAX {
+            crate::info!("pc settings: Texture Detail {} (textures held without their top level: {})", ["Automatic", "Full", "Reduced"][td as usize], ::native::exec::tex_less());
+        }
+    }
     // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
@@ -602,6 +624,7 @@ pub fn state_report() {
         format!("GeometryDetail {}", v("GeometryDetail")),
         format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),
         format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::gpu::images::ANISO.load(Relaxed)),
+        format!("TextureDetail {} (top levels left out {})", v("TextureDetail"), ::native::exec::tex_less()),
         format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameRateLimit {} (frame cap {}, uncapped {})", v("FrameRateLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),

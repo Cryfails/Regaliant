@@ -1243,6 +1243,32 @@ static VRAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// The process's video memory under `room_vram_pct` of its budget (the memory thread's): the
 /// executor's images kept however long unused (`Run`'s eviction rounds).
 static VRAM_ROOMY: AtomicBool = AtomicBool::new(false);
+/// Under the budget's pressure alone (the memory thread's): the bytes of video memory above
+/// `vram_target_pct` of the budget, the image slabs' free bytes counted as free, and the look's
+/// number. The eviction rounds give back the longest unused textures until that much is given back
+/// since the look (`Run::evict_since_look`). Until 2026-12-12 every texture unused for 30 flips went
+/// every 15 flips: at the 8 GB card's budget 19,605 given back in a walk, 7,737 of them made again
+/// within 60 flips, 54 GB filled again, the windows 4-6 flips a second under the walk without a
+/// budget (runs -013029, -011420).
+static VRAM_EXCESS: AtomicU64 = AtomicU64::new(0);
+static VRAM_LOOK: AtomicU64 = AtomicU64::new(0);
+/// Set when the pressure comes from more than the budget (memory the driver refused, the commit
+/// short): every texture unused for 30 flips given back then, as before.
+static VRAM_PRESSURE_HARD: AtomicBool = AtomicBool::new(false);
+/// `Texture Detail` changed what it gives (`request_tex_remake`): every texture given back at the
+/// executor's next round, made again under the new choice at its next use.
+static TEX_REMAKE: AtomicBool = AtomicBool::new(false);
+
+/// The PC setting Texture Detail changed what it gives: every texture made again under it.
+pub fn request_tex_remake() {
+    TEX_REMAKE.store(true, Ordering::Relaxed);
+}
+
+/// The share of the budget the eviction rounds bring video memory down to, and below which the
+/// budget's pressure goes off once on (`pressure_vram_pct` turns it on).
+fn vram_target_pct() -> u64 {
+    pressure_vram_pct().saturating_sub(5)
+}
 const PRESSURE_MEMORY_MIB: u64 = 4096;
 /// The PC's memory short for this process (the memory thread's): under `PRESSURE_MEMORY_MIB`
 /// available, or this process's working set within 512 MiB of the cap it is held to (Windows
@@ -7433,6 +7459,147 @@ fn set_ws_max(mib: u64) -> Result<(), String> {
     }
 }
 
+/// `DS_NATIVE_FAULT_WATCH=1` (diagnosis, 2026-12-12: under a 16 GB PC's share of memory, the
+/// working set held to 8800 MiB, the walks took 200,000-360,000 page faults a second against
+/// 1,000-60,000 without it, and their frame rate fell): Windows' working set watch
+/// (`InitializeProcessForWsWatch`, `GetWsChangesEx`: every page added to this process's working
+/// set, its address, the instruction and the thread that touched it) drained every 25 ms on a
+/// thread of its own, and every 20 s a line of the faults by where they were (the guest's span by
+/// the engine's owner, the rest by allocation), by the code that took them (the guest's own code
+/// or the module of the instruction) and by thread.
+fn start_fault_watch() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetWsChangesEx, K32InitializeProcessForWsWatch, PSAPI_WS_WATCH_INFORMATION_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if std::env::var("DS_NATIVE_FAULT_WATCH").ok().as_deref() != Some("1") {
+        return;
+    }
+    if unsafe { K32InitializeProcessForWsWatch(GetCurrentProcess()) } == 0 {
+        crate::warn!("native exec: the page fault watch refused ({})", std::io::Error::last_os_error());
+        return;
+    }
+    let _ = std::thread::Builder::new().name("native-fault-watch".into()).spawn(move || {
+        let (gb, ge) = (crate::mem::GUEST_BASE as usize, crate::mem::GUEST_END as usize);
+        let mut buf: Vec<PSAPI_WS_WATCH_INFORMATION_EX> = Vec::with_capacity(1 << 18);
+        let mut by_owner = [0u64; 256];
+        let mut by_mib: HashMap<usize, u64> = HashMap::default();
+        let mut by_pc: HashMap<usize, u64> = HashMap::default();
+        let mut by_tid: HashMap<usize, u64> = HashMap::default();
+        let (mut total, mut guest_code, mut drains, mut fulls) = (0u64, 0u64, 0u64, 0u64);
+        let mut said = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            loop {
+                let mut cb = (buf.capacity() * std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
+                let ok = unsafe { K32GetWsChangesEx(GetCurrentProcess(), buf.as_mut_ptr(), &mut cb) };
+                if ok == 0 {
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    // (ERROR_INSUFFICIENT_BUFFER: a larger buffer, then again.)
+                    if e == 122 && (cb as usize) > buf.capacity() * std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>() {
+                        let want = cb as usize / std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>() + 1024;
+                        buf = Vec::with_capacity(want);
+                        fulls += 1;
+                        continue;
+                    }
+                    break;
+                }
+                drains += 1;
+                let n = cb as usize / std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>();
+                unsafe { buf.set_len(n.min(buf.capacity())) };
+                for r in buf.iter() {
+                    let (pc, va) = (r.BasicInfo.FaultingPc as usize, r.BasicInfo.FaultingVa as usize);
+                    if pc == 0 && va == 0 {
+                        break;
+                    }
+                    total += 1;
+                    if va >= gb && va < ge {
+                        by_owner[crate::engine::owner(va as u64) as usize] += 1;
+                    } else {
+                        *by_mib.entry(va >> 20).or_insert(0) += 1;
+                    }
+                    if pc >= gb && pc < ge {
+                        guest_code += 1;
+                    } else {
+                        *by_pc.entry(pc >> 16).or_insert(0) += 1;
+                    }
+                    *by_tid.entry(r.FaultingThreadId).or_insert(0) += 1;
+                }
+                unsafe { buf.set_len(0) };
+                break;
+            }
+            if said.elapsed() < Duration::from_secs(20) || total == 0 {
+                continue;
+            }
+            let secs = said.elapsed().as_secs_f64();
+            said = Instant::now();
+            let pct = |n: u64| n as f64 * 100.0 / total as f64;
+            let names = crate::engine::names();
+            let guest: u64 = by_owner.iter().sum();
+            let mut owners: Vec<(usize, u64)> = by_owner.iter().enumerate().filter(|x| *x.1 > 0).map(|(i, &n)| (i, n)).collect();
+            owners.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let owners = owners.iter().take(10).map(|(i, n)| format!("{} {:.1}%", names.get(&(*i as u8)).cloned().unwrap_or_else(|| if *i == 0 { "none".into() } else { format!("id {i}") }), pct(*n))).collect::<Vec<_>>().join(", ");
+            // (Outside the guest's span: the faults' MiBs gathered by their allocation, named by its
+            // base, size and protection.)
+            let mut allocs: HashMap<usize, (u64, usize, u32)> = HashMap::default();
+            for (&m, &n) in by_mib.iter() {
+                let mut mi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let got = unsafe { windows_sys::Win32::System::Memory::VirtualQuery((m << 20) as *const core::ffi::c_void, &mut mi, std::mem::size_of::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>()) } != 0;
+                let key = if got { mi.AllocationBase as usize } else { m << 20 };
+                let e = allocs.entry(key).or_insert((0, 0, if got { mi.Protect } else { 0 }));
+                e.0 += n;
+                e.1 = e.1.max(if got { mi.BaseAddress as usize + mi.RegionSize - key } else { 1 << 20 });
+            }
+            let outside: u64 = allocs.values().map(|x| x.0).sum();
+            let mut av: Vec<(usize, (u64, usize, u32))> = allocs.into_iter().collect();
+            av.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+            let av = av.iter().take(8).map(|(b, (n, sz, pr))| format!("{b:#x} ({} MiB, {pr:#x}) {:.1}%", sz >> 20, pct(*n))).collect::<Vec<_>>().join(", ");
+            // (The code by its module: the file of the module holding the instruction, or none.)
+            let mut mods: HashMap<String, u64> = HashMap::default();
+            for (&k, &n) in by_pc.iter() {
+                let mut h: windows_sys::Win32::Foundation::HMODULE = std::ptr::null_mut();
+                let name = unsafe {
+                    if windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
+                        windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        (k << 16) as *const u16,
+                        &mut h,
+                    ) != 0
+                    {
+                        let mut w = [0u16; 260];
+                        let l = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(h, w.as_mut_ptr(), 260) as usize;
+                        let f = String::from_utf16_lossy(&w[..l]);
+                        f.rsplit('\\').next().unwrap_or("?").to_string()
+                    } else if k == 0 {
+                        "no instruction".to_string()
+                    } else {
+                        "no module".to_string()
+                    }
+                };
+                *mods.entry(name).or_insert(0) += n;
+            }
+            let mut mv: Vec<(String, u64)> = mods.into_iter().collect();
+            mv.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let mv = mv.iter().take(8).map(|(m, n)| format!("{m} {:.1}%", pct(*n))).collect::<Vec<_>>().join(", ");
+            let mut tv: Vec<(usize, u64)> = by_tid.iter().map(|(&t, &n)| (t, n)).collect();
+            tv.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let tv = tv.iter().take(8).map(|(t, n)| {
+                let d = crate::guestprof::thread_description(*t as u32);
+                format!("{} {:.1}%", if d.is_empty() { format!("thread {t}") } else { d }, pct(*n))
+            }).collect::<Vec<_>>().join(", ");
+            crate::info!(
+                "native exec: page faults (the working set's watch) in the last {secs:.0} s: {total} ({:.0} a second, {drains} drains, {fulls} buffers grown); in the guest's span {:.1}% (by owner: {owners}), outside it {:.1}% (by allocation: {av}); by code: the guest's own {:.1}%, {mv}; by thread: {tv}",
+                total as f64 / secs, pct(guest), pct(outside), pct(guest_code)
+            );
+            by_owner = [0u64; 256];
+            by_mib.clear();
+            by_pc.clear();
+            by_tid.clear();
+            total = 0;
+            guest_code = 0;
+            drains = 0;
+            fulls = 0;
+        }
+    });
+}
+
 /// The working set's cap now (0: none), its lowest, and how many times the governor moved it.
 static WS_CAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -7534,6 +7701,34 @@ fn fault_rate() -> String {
     };
     *g = Some((c.PageFaultCount, now));
     r
+}
+
+/// `native wsprobe` (control, diagnosis 2026-12-12): this process's working set emptied once
+/// (`EmptyWorkingSet`: its pages to Windows' standby and modified lists, back at a soft fault when
+/// touched), then its size logged at 0.25 to 32 s: what the process touched in each time, its hot
+/// set at that scale. A 16 GB PC holds what the game touches in a few seconds when its share is
+/// larger than that. (The hard cap of `DS_NATIVE_WS_MAX_MIB` replaces pages without Windows'
+/// aging on a PC with memory to spare, so its faults may overstate a real 16 GB PC's.)
+pub fn ws_probe() {
+    let _ = std::thread::Builder::new().name("native-ws-probe".into()).spawn(|| {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let before = process_mib().1;
+        let t0 = Instant::now();
+        let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+        let emptied_in = t0.elapsed();
+        let after = process_mib().1;
+        let mut v = Vec::new();
+        for &ms in &[250u64, 500, 1000, 2000, 4000, 8000, 16000, 32000] {
+            let target = t0 + Duration::from_millis(ms);
+            let now = Instant::now();
+            if target > now {
+                std::thread::sleep(target - now);
+            }
+            v.push(format!("{:.2} s {} MiB", ms as f64 / 1000.0, process_mib().1));
+        }
+        crate::info!("native exec: the working set probe: {before} MiB, emptied ({ok}) in {:.0} ms to {after} MiB, then: {}", emptied_in.as_secs_f64() * 1e3, v.join(", "));
+    });
 }
 
 /// This process's committed (private) and resident memory in MiB.
@@ -13479,6 +13674,10 @@ struct XStats {
     /// Every frame drawn: the flip of the last eviction round (`evict_unused`).
     last_evict: u64,
     evict_rounds: u64,
+    /// The memory thread's look the targeted rounds count from (`VRAM_LOOK`), and the bytes given
+    /// back since it (`VRAM_EXCESS`).
+    evict_look: u64,
+    evict_since_look: u64,
     /// The mirror's compaction's rounds (`Exec::mirror_compact`).
     mirror_compact_rounds: u64,
     /// Video memory's peak last named (`mem_report_vram`).
@@ -13561,11 +13760,14 @@ struct LStats {
     fill_no_span: u64,
     /// Fills whose image's span came from its T# (`Run::image_span`): main had no record of it.
     fill_own_span: u64,
-    /// Fill kernels' fills over images they cover whose texels would not all be alike, or whose
-    /// format has no exact clear (`image_fill_color`): left as they were.
+    /// Fill kernels' fills over images they cover whose texels would not all be alike, or a depth
+    /// format's without an exact clear (`image_fill_color`): left as they were.
     fill_uneven: u64,
     /// Fill kernels' strided elements written into the texels they reach (`strided_texels`).
     fill_strided: u64,
+    /// Fill kernels' fills whose texel no clear writes (a compressed format's block) copied into
+    /// every texel of the images they cover (`Exec::fill_texels`).
+    fill_copies: u64,
     /// Fast clears applied, and those not: no image of the surface yet, the
     /// metadata unread, not one code, a code not interpreted (`fast_clear`).
     fc_applied: u64,
@@ -15306,8 +15508,8 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.k.sync().img.private_report());
             }
             { let lx = self.k.sync(); crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", lx.ex.stats.images_zeroed, lx.ex.stats.levels_clamped, lx.ex.stats.past_chain); }
-            if self.k.sync().img.stats.past_limits > 0 || self.k.sync().img.stats.malformed > 0 || self.k.sync().img.stats.past_alloc > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
-                { let lx = self.k.sync(); crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}, for T#s past their allocation's end {}; images the records left out, their programs' flags off, {}", lx.img.stats.past_limits, lx.img.stats.malformed, lx.img.stats.past_alloc, super::shadow::GUARDED.load(Ordering::Relaxed)); }
+            if self.k.sync().img.stats.past_limits > 0 || self.k.sync().img.stats.malformed > 0 || self.k.sync().img.stats.past_alloc > 0 || self.k.sync().img.stats.past_chain > 0 || self.k.sync().img.stats.reserved > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
+                { let lx = self.k.sync(); crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}, for T#s past their allocation's end {}, for T#s of more levels than their extent's chain {}, for T#s setting reserved bits {}; sampled views naming more levels than the image of their memory, given that image, {}; images the records left out, their programs' flags off, {}", lx.img.stats.past_limits, lx.img.stats.malformed, lx.img.stats.past_alloc, lx.img.stats.past_chain, lx.img.stats.reserved, lx.img.stats.fewer_levels, super::shadow::GUARDED.load(Ordering::Relaxed)); }
             }
             if shares_textures() {
                 let st = &self.k.sync().img.stats;
@@ -18692,6 +18894,15 @@ impl Run {
                     if super::tex::on() {
                         self.k.sync().ex.images.set_ahead(!pressed);
                     }
+                    // (Texture Detail changed what it gives: every texture given back at once, made
+                    // again under the new choice at its next use.)
+                    if TEX_REMAKE.swap(false, Ordering::Relaxed) {
+                        let te = Instant::now();
+                        let lx = self.k.sync();
+                        let (n, b) = lx.img.evict_textures_all(&mut lx.ex);
+                        tp[1] += te.elapsed();
+                        crate::info!("native exec: Texture Detail changed (textures held without their top level: {}): {n} textures given back at flip {} ({} MiB) in {:.1} ms, made again under it at their next use", ::native::exec::tex_less(), self.flips, b >> 20, te.elapsed().as_secs_f64() * 1e3);
+                    }
                     let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
                     // kept, under memory pressure and with room too.)
@@ -18699,8 +18910,23 @@ impl Run {
                     if self.flips >= self.stats.last_evict + every && (!roomy || evict_keep().is_some()) {
                         self.stats.last_evict = self.flips;
                         let te = Instant::now();
+                        // (Under the budget's pressure alone, the longest unused textures first,
+                        // until what video memory has above `vram_target_pct` of the budget is given
+                        // back since the memory thread's last look, `VRAM_EXCESS`. Nothing when it
+                        // has nothing above it: the slabs' free bytes are drained below instead.)
+                        let look = VRAM_LOOK.load(Ordering::Relaxed);
+                        if look != self.stats.evict_look {
+                            self.stats.evict_look = look;
+                            self.stats.evict_since_look = 0;
+                        }
+                        let cap = if pressed && super::tex::on() && !VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && evict_keep().is_none() {
+                            VRAM_EXCESS.load(Ordering::Relaxed).saturating_sub(self.stats.evict_since_look)
+                        } else {
+                            u64::MAX
+                        };
                         let lx = self.k.sync();
-                        let (n, b) = lx.img.evict_unused(&mut lx.ex, keep, if pressed { usize::MAX } else { 256 });
+                        let (n, b) = if cap == 0 { (0, 0) } else { lx.img.evict_unused(&mut lx.ex, keep, if pressed { usize::MAX } else { 256 }, cap) };
+                        self.stats.evict_since_look += b;
                         tp[1] += te.elapsed();
                         self.stats.evict_rounds += 1;
                         if n > 0 && self.k.sync().img.stats.evicted <= 20_000 && (self.k.sync().img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
@@ -21479,8 +21705,21 @@ impl Lister {
             let zero = texel.iter().all(|&b| b == 0);
             let value = if zero && !crate::gpu::images::is_depth(k.format) { Some(TexelClear::Color(ash::vk::ClearColorValue { uint32: [0; 4] })) } else { texel_clear(k.format, &texel) };
             let Some(value) = value else {
-                self.stats.fill_uneven += 1;
-                fill_skip_log(&k, &c, "no exact clear of its format");
+                // (No clear writes these bytes, a block-compressed format's block among them: the
+                // texel's bytes copied into every texel instead, as the kernel's stores leave the
+                // memory. Left out until 2026-12-12: such a fill of texture memory kept the image's
+                // old bytes where the title's memory held the fill's.)
+                if crate::gpu::images::is_depth(k.format) {
+                    self.stats.fill_uneven += 1;
+                    fill_skip_log(&k, &c, "no exact clear of its format");
+                    continue;
+                }
+                self.ex.fill_texels(&img.n, &texel)?;
+                self.stats.fill_copies += 1;
+                static NC: AtomicU64 = AtomicU64::new(0);
+                if NC.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes, stride {}) writes the texel {:02x?} into every texel of {:#x} {}x{}x{} {:?} at flip {}: no clear writes it", c.size, c.stride, texel, k.base, k.width, k.height, k.layers, k.format, self.flips);
+                }
                 continue;
             };
             match value {
@@ -23890,11 +24129,13 @@ fn run(rx: Receiver<Msg>) {
     if continuous() {
         let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
             let mut gov = WsGov::new();
+            start_fault_watch();
             let mut tc = ThreadCensus::default();
             let mut good_since: Option<Instant> = None;
             let mut stuck_said: u64 = 0;
             let mut ticks = 0u64;
             let (mut refused_seen, mut refused_until) = (0u64, 0u64);
+            let mut tex_auto_done = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if EXEC_STOP.load(Ordering::Relaxed) {
@@ -23922,8 +24163,27 @@ fn run(rx: Receiver<Msg>) {
                     refused_seen = refused;
                     refused_until = ticks + 4;
                 }
-                let vram_hot = commit_short || ticks <= refused_until && refused_seen > 0 || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
+                // (Texture Detail's Automatic, decided at the first look at the budget: Reduced
+                // under `TEX_AUTO_BELOW_MIB`, the textures made before then made again.)
+                if let Some((_, b)) = budget.filter(|_| !tex_auto_done) {
+                    tex_auto_done = true;
+                    let less = b > 0 && b >> 20 < ::native::exec::TEX_AUTO_BELOW_MIB;
+                    if ::native::exec::set_tex_auto(less) {
+                        request_tex_remake();
+                    }
+                    crate::info!("native exec: Texture Detail's Automatic: {} (the video memory budget {} MiB at the start; textures held without their top level now: {})", if less { "Reduced" } else { "Full" }, b >> 20, ::native::exec::tex_less());
+                }
+                let hard = commit_short || ticks <= refused_until && refused_seen > 0;
+                // (On above `pressure_vram_pct` of the budget, off below `vram_target_pct`: on and
+                // off at one line it changed 50 times in a walk, run -013029.)
+                let was_hot = VRAM_PRESSURE.load(Ordering::Relaxed);
+                let line = if was_hot { vram_target_pct() } else { pressure_vram_pct() };
+                let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
+                let vram_hot = hard || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * line);
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
+                VRAM_PRESSURE_HARD.store(hard, Ordering::Relaxed);
+                VRAM_EXCESS.store(budget.map_or(0, |(u, b)| u.saturating_sub(holes).saturating_sub(b / 100 * vram_target_pct())), Ordering::Relaxed);
+                VRAM_LOOK.fetch_add(1, Ordering::Relaxed);
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
                 // (The PC's memory short for us: little of it available, or our working set at
                 // the cap it is held to.)
@@ -23936,7 +24196,6 @@ fn run(rx: Receiver<Msg>) {
                         crate::info!("native exec: the PC's memory short for us {} ({phys} MiB available, {res} MiB resident of a cap of {cap} MiB; change {})", if phys_hot { "on" } else { "off" }, n + 1);
                     }
                 }
-                let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
                 VRAM_ROOMY.store(budget.is_some_and(|(u, b)| b > 0 && u.saturating_sub(holes) * 100 < b * room_vram_pct()), Ordering::Relaxed);
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)

@@ -909,6 +909,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_fliplog();
                         Ok(())
                     }
+                    // (`native wsprobe`: the working set emptied once and its regrowth logged, the
+                    // game's hot set by time scale, diagnosis.)
+                    (Some("wsprobe"), _) => {
+                        native_rt::exec::ws_probe();
+                        Ok(())
+                    }
                     // (`native gpuprofile`: the executor's next flip but one timed on the GPU, command
                     // by command, `DS_NATIVE_EXEC_GPU_PROFILE`.)
                     (Some("gpuprofile"), _) => {

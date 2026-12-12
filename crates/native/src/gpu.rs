@@ -2293,9 +2293,10 @@ impl Gpu {
         let mut pageable_f = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
         let mut priority_f = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
         let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(mem_report_cb));
-        // (A view's lowest level, VK_EXT_image_view_min_lod, with `exec::tex_less` where the
-        // device offers it: textures held without their top level are sampled from their second.)
-        let want_min_lod = crate::exec::tex_less() && has_ext(ash::ext::image_view_min_lod::NAME) && {
+        // (A view's lowest level, VK_EXT_image_view_min_lod, where the device offers it: textures
+        // held without their top level are sampled from their second, `exec::tex_less`. Enabled
+        // whatever the setting since 2026-12-12, so that Texture Detail can change in play.)
+        let want_min_lod = std::env::var("DS_NATIVE_MIN_LOD").ok().as_deref() != Some("0") && has_ext(ash::ext::image_view_min_lod::NAME) && {
             let mut q = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
             unsafe { instance.get_physical_device_features2(pick, &mut f2) };

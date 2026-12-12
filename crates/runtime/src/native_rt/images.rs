@@ -121,6 +121,14 @@ pub struct IStats {
     /// Views made dummies for a volume's or an array's T# whose memory runs past the end of the
     /// title's allocation that holds its base (`make_view`).
     pub past_alloc: u64,
+    /// Views made dummies for a T# whose MAX_MIP names more levels than its extent's chain
+    /// (`levels_past_chain`).
+    pub past_chain: u64,
+    /// Views made dummies for a T# whose words 4-7 set the hardware's reserved bits (`reserved_bits`).
+    pub reserved: u64,
+    /// Sampled views naming more levels than the image of their memory has, given that image
+    /// (`covering_fewer_levels`).
+    pub fewer_levels: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
     /// Heap indices the title's registry gave back and gave another view (`register`).
@@ -489,6 +497,8 @@ pub struct Reg {
     /// GPU's images made again zeroed beside a page of their memory they could not take
     /// (`page_for`).
     paged_other: u64,
+    /// Textures filled from guest memory where the GPU made images before (`tex_new`).
+    tex_over_gpu: u64,
     paged_unfit: u64,
     /// Block-compressed images given their blocks as they were made (`feed_new`): from the
     /// uncompressed view held, and from its content in system memory.
@@ -841,8 +851,42 @@ fn depth_measure(mine: &[u8], theirs: &[u8]) -> (u64, u64, u64, u64) {
 /// `DS_NATIVE_EXEC_DUMP_SAMPLED=1` (diagnosis): frame dumps take the float images programs only
 /// sample too (`Reg::prepare`).
 fn dump_sampled() -> bool {
+    dump_sampled_kind() > 0
+}
+
+/// A T# whose MAX_MIP names more levels than its extent's chain (down to 1x1, a volume's depth
+/// counted): words 4-7 other data, never a resource's, as addrlib lays no resource out with more
+/// (a slot its program samples only under a flag of its data that is off, beside the real T# of
+/// the same memory in words 0-3). Multisampled T#s hold the sample count there instead.
+/// A T# whose words 4-7 set bits the hardware reserves: word 4's top three (above BASE_ARRAY) or
+/// word 5's bits 27-30 (between PRT_DEFAULT and the top bit). Other data, floats or pointers, read
+/// from a table's entry its program does not index or a slot it samples only under a flag of its
+/// data: every such T# of 2026-12-12's runs set one, the title's own leave them clear (word 5
+/// 0x00700000). Multisampled T#s' words are laid out the same.
+fn reserved_bits(raw: &[u32; 8]) -> bool {
+    raw[4] & 0xE000_0000 != 0 || raw[5] & 0x7800_0000 != 0
+}
+
+fn levels_past_chain(t: &Tsharp) -> bool {
+    if matches!(t.ty, 14 | 15) {
+        return false;
+    }
+    let m = t.width.max(t.height).max(if t.ty == 10 { t.depth } else { 1 }).max(1);
+    t.max_mip + 1 > 32 - m.leading_zeros()
+}
+
+/// `DS_NATIVE_EXEC_DUMP_SAMPLED`: 1 the float images a program only samples, 2 every colour image
+/// (the luminance chain and the menus' captures among them).
+fn dump_sampled_kind() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_SAMPLED").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `DS_NATIVE_EXEC_DUMP_LEVELS=1` (diagnosis): a frame dump writes every level of each image, not
+/// only its first (`-L<level>.bin`).
+fn dump_levels() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_SAMPLED").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_LEVELS").ok().as_deref() == Some("1"))
 }
 
 /// `DS_NATIVE_PROBE=<x0>,<x1>,<y0>,<y1>,<base>+<base>...` (diagnosis): in a dumped frame (`native
@@ -1095,7 +1139,7 @@ impl Reg {
                 return Ok(k);
             }
         }
-        let k = match self.covering(key) {
+        let k = match self.covering(key).or_else(|| self.covering_fewer_levels(key)) {
             Some(k) => k,
             None => self.new_image(ex, key)?,
         };
@@ -1326,6 +1370,28 @@ impl Reg {
         self.at_base.get(&key.base)?.iter().filter(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && (if key.ty3d { k.layers == key.layers } else { k.layers >= key.layers }) && k.levels >= key.levels && (!key.cube || k.cube) && same_class(k.format, key.format)).max_by_key(|k| (k.layers, k.levels)).copied()
     }
 
+    /// For a sampled view's key naming more levels than the image of its memory and extent: that
+    /// image, the view clamped to the levels it has (`make_view`). MAX_MIP describes the resource,
+    /// and a resource keeps its levels: a T# of the same memory and extent naming more holds other
+    /// data in words 4-7, where its program samples it only under a flag of its data or not at all.
+    /// Such keys made images of their own before 2026-12-12 and retired the image they covered:
+    /// the menus' placeholder texture read from the title's heap, a 1280x720 image the GPU writes
+    /// made again empty (NATIVE-FINDINGS.md 2026-12-12). Each such view is logged (the first 24,
+    /// then at powers of two), its program and handle.
+    fn covering_fewer_levels(&mut self, key: &ImageKey) -> Option<ImageKey> {
+        if self.cur_raw.is_none() || self.for_write {
+            return None;
+        }
+        let k = self.at_base.get(&key.base)?.iter().filter(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && (if key.ty3d { k.layers == key.layers } else { k.layers >= key.layers }) && k.levels < key.levels && (!key.cube || k.cube) && same_class(k.format, key.format)).max_by_key(|k| (k.layers, k.levels)).copied()?;
+        self.stats.fewer_levels += 1;
+        let n = self.stats.fewer_levels;
+        if n <= 24 || n.is_power_of_two() {
+            let gpu = self.gpu_made.contains(&gpu_mem(&k)) || self.written.contains_key(&k);
+            crate::info!("native exec: a view of program {:016x} (handle kind {}, entry {}) at flip {} names {} levels of {:#x} {}x{}x{} {:?}, whose image ({}) has {}: viewed with those ({n} so far), its T# {:08x?}", self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, key.levels, key.base, key.width, key.height, key.layers, key.format, if gpu { "the GPU's" } else { "a texture" }, k.levels, self.cur_raw.unwrap_or_default());
+        }
+        Some(k)
+    }
+
     /// A new image for `key`'s memory, as large as the title has shown that
     /// memory (main's cache's images of it, else the registered T#s of it):
     /// later keys of other slices or levels then find it. Images of the
@@ -1350,14 +1416,31 @@ impl Reg {
             for k in main.iter().filter(|k| over(k)) {
                 layers = layers.max(k.layers);
             }
+            let mut fewer: Option<[u32; 8]> = None;
             for (_, (raw, _)) in self.ts_at(key.base) {
                 let t = Tsharp::decode(raw);
+                // (A T# of other data in words 4-7 grows nothing: `make_view`'s dummies.)
+                if levels_past_chain(&t) || reserved_bits(raw) || (matches!(t.ty, 10 | 12 | 13 | 15) && t.base_array >= t.depth) {
+                    continue;
+                }
+                if fewer.is_none() && t.base == key.base && t.max_mip + 1 < key.levels && Images::key_of(&t).is_some_and(|k| fits(&k)) {
+                    fewer = Some(*raw);
+                }
                 if t.base == key.base {
                     if let Some(k) = Images::key_of(&t) {
                         if (!from_main && fits(&k)) || over(&k) {
                             layers = layers.max(k.layers);
                         }
                     }
+                }
+            }
+            // (Diagnosis, the other order of `covering_fewer_levels`: a view's T# naming more levels
+            // than another T# of the same memory and extent makes the image first. Logged, the first
+            // 24: which of the two holds other data the T#s do not say.)
+            if let (Some(other), Some(mine)) = (fewer, self.cur_raw.filter(|_| !self.for_write)) {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                    crate::info!("native exec: {:#x} {}x{}x{} {:?} made with {} levels for a view of program {:016x} (handle kind {}, entry {}) at flip {}, while another T# of it names {}: {:08x?} and {:08x?}", key.base, key.width, key.height, key.layers, key.format, key.levels, self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, Tsharp::decode(&other).max_mip + 1, mine, other);
                 }
             }
         }
@@ -1436,6 +1519,12 @@ impl Reg {
                 if let Some(img) = self.images.remove(o) {
                     self.retired.push(img);
                     self.stats.superseded += 1;
+                    // (Which images a new key retires, and the program whose view asked: a T# of other
+                    // data in words 4-7 retired the image of its memory, NATIVE-FINDINGS.md 2026-12-12.)
+                    if self.stats.superseded <= 24 || self.stats.superseded.is_power_of_two() {
+                        let gpu = self.gpu_made.contains(&gpu_mem(o)) || self.written.contains_key(o);
+                        crate::info!("native exec: {:#x} {}x{}x{} {:?} ({} levels) retired at flip {} by {}x{}x{} ({} levels) for a view of program {:016x} (handle kind {}, entry {}; {}; {} so far){}", o.base, o.width, o.height, o.layers, o.format, o.levels, self.title_flip, grown.width, grown.height, grown.layers, grown.levels, self.cur_writer, self.cur_handle.0, self.cur_handle.1, if gpu { "the GPU's" } else { "a texture" }, self.stats.superseded, self.cur_raw.map_or(String::new(), |r| format!(", its T# {r:08x?}")));
+                    }
                 }
                 self.tex_forget(o);
             }
@@ -1474,6 +1563,11 @@ impl Reg {
                 "the executor's own".to_string()
             };
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} ({} levels) made at title flip {} ({} superseded): {what}; main has at that address: {}", grown.base, grown.format, grown.width, grown.height, grown.layers, grown.levels, self.title_flip, others.len(), if super::own() { "nothing (native on its own)".to_string() } else { crate::gpu::images::with(|im| im.at_base_report(grown.base)) });
+            // (The T#s registered over the base, their words and fields: the level count's source.)
+            for (st, (raw, _)) in self.ts_at(base).take(8) {
+                let t = Tsharp::decode(raw);
+                crate::info!("native exec: watch init: {:#x} T# {} {:08x?}: {}x{} type {} levels {}..{} max_mip {} sw {} format {}", base, if st { "storage" } else { "sampled" }, raw, t.width, t.height, t.ty, t.base_level, t.last_level, t.max_mip, t.sw_mode, t.format);
+            }
         }
         if let Some(at) = share_at {
             self.shared_insert(grown, at);
@@ -1855,6 +1949,16 @@ impl Reg {
         }
         if gpu && self.feed_from_cpu(ex, key, true) {
             return;
+        }
+        // (A texture filled from guest memory where the GPU made images before, under another
+        // size or format: guest memory holds none of the GPU's writes there. Logged, the first 40.)
+        if !gpu && !self.streamed_over.contains(&key.base) && self.gpu_made.iter().any(|m| m.0 == key.base) {
+            self.tex_over_gpu += 1;
+            if self.tex_over_gpu <= 40 || self.tex_over_gpu.is_power_of_two() {
+                let there: Vec<String> = self.gpu_made.iter().filter(|m| m.0 == key.base).take(4).map(|m| format!("{}x{} kind {}", m.1, m.2, m.3)).collect();
+                let live: Vec<String> = self.at_base.get(&key.base).map(|v| v.iter().filter(|k| self.images.contains_key(k)).take(4).map(|k| format!("{:?} {}x{}x{}", k.format, k.width, k.height, k.layers)).collect()).unwrap_or_default();
+                crate::info!("native exec: {:#x} {}x{}x{} {:?} ({} levels) made at flip {} as a texture filled from guest memory where the GPU made {} (live there: {}; paged there {}) ({} so far)", key.base, key.width, key.height, key.layers, key.format, key.levels, self.now, there.join(", "), if live.is_empty() { "none".into() } else { live.join(", ") }, self.paged.keys().filter(|p| p.base == key.base).count(), self.tex_over_gpu);
+            }
         }
         let raw = if gpu { None } else { self.tex_raw(key) };
         // (A texture held without its top level, `tex_less`: its parts from its second level.)
@@ -2336,7 +2440,7 @@ impl Reg {
             self.dummy_view(ex, i, storage, view)?;
             self.stats.malformed += 1;
             if self.stats.malformed <= 16 {
-                crate::info!("native exec: view {i} of program {:016x} a dummy at flip {}: its T# names layer {} first of {} ({:#x} {}x{} {:?}, type {}; words {:08x?})", self.cur_writer, self.title_flip, t.base_array, t.depth, t.base, t.width, t.height, tformat, t.ty, raw);
+                crate::info!("native exec: view {i} of program {:016x} (handle kind {}, entry {}) a dummy at flip {}: its T# names layer {} first of {} ({:#x} {}x{} {:?}, type {}; words {:08x?})", self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, t.base_array, t.depth, t.base, t.width, t.height, tformat, t.ty, raw);
             }
             return Ok(());
         }
@@ -2357,6 +2461,30 @@ impl Reg {
                 }
                 return Ok(());
             }
+        }
+        // (Nor one whose MAX_MIP names more levels than its extent's chain: words 4-7 other data,
+        // `levels_past_chain`. Made, such a T# grew the image of its base to that many levels and
+        // its level 0 was read from where that chain puts it: the 4x4 placeholder texture of the
+        // menus' backdrop, 12 or 13 levels by floats in words 4-7, was read 32 or 64 KiB past its
+        // memory, in the title's heap, NATIVE-FINDINGS.md 2026-12-12.)
+        if levels_past_chain(&t) {
+            self.dummy_view(ex, i, storage, view)?;
+            self.stats.past_chain += 1;
+            if self.stats.past_chain <= 16 {
+                crate::info!("native exec: view {i} of program {:016x} (handle kind {}, entry {}) a dummy at flip {}: its T# names {} levels for {}x{}x{} ({:#x} {:?}, type {}; words {:08x?})", self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, t.max_mip + 1, t.width, t.height, t.depth, t.base, tformat, t.ty, raw);
+            }
+            return Ok(());
+        }
+        // (Nor one whose words 4-7 set the hardware's reserved bits: other data, `reserved_bits`. A
+        // table's entry of the particle program named 9 layers of a 4-layer depth array the GPU
+        // draws, which was made again with 9 and its content lost, run -010541.)
+        if reserved_bits(&raw) {
+            self.dummy_view(ex, i, storage, view)?;
+            self.stats.reserved += 1;
+            if self.stats.reserved <= 24 || self.stats.reserved.is_power_of_two() {
+                crate::info!("native exec: view {i} of program {:016x} (handle kind {}, entry {}) a dummy at flip {}: its T# sets reserved bits ({:#x} {}x{}x{} {:?}, type {}, {} levels; words {:08x?}; {} so far)", self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, t.base, t.width, t.height, t.depth, tformat, t.ty, t.max_mip + 1, raw, self.stats.reserved);
+            }
+            return Ok(());
         }
         // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
         if !storage && tformat == vk::Format::R8_UINT {
@@ -2403,7 +2531,7 @@ impl Reg {
                 let k = self.new_image(ex, &want)?;
                 self.stats.depth_regrown += 1;
                 if self.stats.depth_regrown <= 8 {
-                    crate::info!("native exec: depth surface {:#x} {}x{}x{} {:?} made again with the {} layers a texture over it reads ({:?})", dk.base, dk.width, dk.height, dk.layers, dk.format, tk.layers, tk.format);
+                    crate::info!("native exec: depth surface {:#x} {}x{}x{} {:?} made again with the {} layers a texture over it reads ({:?}; program {:016x}, handle kind {}, entry {}, its T# {:08x?})", dk.base, dk.width, dk.height, dk.layers, dk.format, tk.layers, tk.format, self.cur_writer, self.cur_handle.0, self.cur_handle.1, raw);
                 }
                 Some(k)
             }
@@ -2779,6 +2907,34 @@ impl Reg {
         self.idx_flip[st as usize].get(i as usize).copied().unwrap_or(0)
     }
 
+    /// Every texture given back at once (the PC setting Texture Detail changed what it gives,
+    /// `::native::exec::tex_less`): each made again under the new choice at its next use. The
+    /// GPU's images stay. In use or not: a retired image waits for the GPU's work on it
+    /// (`Exec::retire_image`).
+    pub fn evict_textures_all(&mut self, ex: &mut Exec) -> (u64, u64) {
+        let keys: Vec<ImageKey> = self
+            .images
+            .keys()
+            .filter(|k| !self.gpu_written(k) && !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            .copied()
+            .collect();
+        let (mut n, mut bytes) = (0u64, 0u64);
+        for k in keys {
+            if let Some(b) = self.retire_one(ex, k, "Texture Detail changed") {
+                self.written.remove(&k);
+                self.drawn.remove(&k);
+                self.fed.remove(&k);
+                self.layout_gen += 1;
+                self.write_gen.remove(&k);
+                self.last_drawn.remove(&k);
+                self.written_at.remove(&k);
+                n += 1;
+                bytes += b;
+            }
+        }
+        (n, bytes)
+    }
+
     /// Every frame drawn: the images not used in the last `keep` flips given back (their views and
     /// image retired once the GPU passes the work recorded so far; a later use makes them again,
     /// filled from main's cache or over main's memory). A use: a heap index of one of its views
@@ -2786,7 +2942,9 @@ impl Reg {
     /// stencil plane the draws sample (its stencil views are not the image's view users), nor
     /// one not yet filled. Returns the images and bytes given back.
     /// At most `max` a call, the longest unused first.
-    pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64, max: usize) -> (u64, u64) {
+    /// (`max_bytes`: given back the longest unused first until that many bytes, under the budget's
+    /// pressure alone; `u64::MAX` gives back every one found, at most `max` of them.)
+    pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64, max: usize, max_bytes: u64) -> (u64, u64) {
         let now = self.now;
         if now <= keep {
             return (0, 0);
@@ -2813,12 +2971,17 @@ impl Reg {
         if victims.is_empty() {
             return (0, 0);
         }
-        if victims.len() > max {
+        if max_bytes < u64::MAX {
+            victims.sort_unstable_by_key(|v| v.0);
+        } else if victims.len() > max {
             victims.select_nth_unstable_by_key(max, |v| v.0);
             victims.truncate(max);
         }
         let (mut n, mut bytes) = (0u64, 0u64);
         for (_, k) in victims {
+            if bytes >= max_bytes || n as usize >= max {
+                break;
+            }
             let gw = self.gpu_written(&k);
             let kept = gw && self.keeps_content(&k);
             if kept && !(self.pageable(&k) && self.page_out(ex, k)) {
@@ -3676,7 +3839,7 @@ impl Reg {
                     // with the top bit set: a pass's inputs beside its outputs.)
                     if self.frame_touched.is_some() && dump_sampled() {
                         if let Some((raw, _)) = self.sampled.get(&get(0)) {
-                            if let Some(key) = Images::key_of(&Tsharp::decode(raw)).filter(|k| matches!(k.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R32G32B32A32_SFLOAT)) {
+                            if let Some(key) = Images::key_of(&Tsharp::decode(raw)).filter(|k| matches!(k.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R32G32B32A32_SFLOAT) || (dump_sampled_kind() >= 2 && !crate::gpu::images::is_depth(k.format) && !block_format(k.format))) {
                                 let k = self.resolved(&key);
                                 if let Some((order, by)) = self.frame_touched.as_mut() {
                                     if by.insert(k, writer | (1 << 63)).is_none() {
@@ -4354,6 +4517,17 @@ impl Reg {
                         bytes += b.len() as u64;
                     }
                     first += c;
+                }
+                // (`DS_NATIVE_EXEC_DUMP_LEVELS=1`: the levels past the first, as many layers.)
+                if dump_levels() && !key.ty3d {
+                    for level in 1..key.levels.max(1) {
+                        let len = Exec::level_bytes(&img.n, level, count, unit);
+                        if let Ok(b) = ex.read_level(&img.n, level, 0, count, len) {
+                            let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
+                            let _ = std::fs::write(dir.join(format!("{i:03}-{:x}-{:?}-{w}x{h}x{count}-L{level}.bin", key.base, key.format)), &b);
+                            bytes += b.len() as u64;
+                        }
+                    }
                 }
                 let len = Exec::level_bytes(&img.n, 0, count, unit);
                 match ex.read_level(&img.n, 0, 0, count, len) {
@@ -5065,4 +5239,33 @@ fn refill_flip_bytes() -> u64 {
 fn past_alloc_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PAST_ALLOC").ok().as_deref() != Some("0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(width: u32, height: u32, ty: u32, depth: u32, max_mip: u32) -> Tsharp {
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.width, t.height, t.ty, t.depth, t.max_mip) = (width, height, ty, depth, max_mip);
+        t
+    }
+
+    #[test]
+    fn levels_past_chain_names_other_data() {
+        // The menus' placeholder: one level, and the particle program's words 4-7 naming 12-15.
+        assert!(!levels_past_chain(&t(4, 4, 9, 1, 0)));
+        assert!(!levels_past_chain(&t(4, 4, 9, 1, 2)));
+        assert!(levels_past_chain(&t(4, 4, 9, 1, 3)));
+        assert!(levels_past_chain(&t(4, 4, 9, 3554, 11)));
+        // A whole chain, and the 1280x720 pyramid named with 13.
+        assert!(!levels_past_chain(&t(2048, 2048, 9, 1, 11)));
+        assert!(levels_past_chain(&t(2048, 2048, 9, 1, 12)));
+        assert!(!levels_past_chain(&t(1280, 720, 9, 1, 10)));
+        assert!(levels_past_chain(&t(1280, 720, 9, 737, 12)));
+        // A volume's depth counts, an array's layers do not, multisampling holds samples there.
+        assert!(!levels_past_chain(&t(16, 16, 10, 256, 8)));
+        assert!(levels_past_chain(&t(16, 16, 13, 256, 8)));
+        assert!(!levels_past_chain(&t(16, 16, 14, 1, 3)));
+    }
 }

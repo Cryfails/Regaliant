@@ -1097,13 +1097,52 @@ pub fn block_of(f: vk::Format) -> Option<(u32, u32, u32)> {
 /// held: the suspected root of the level load's intermittent fault (the fog's scattering volume
 /// NaN at its first frames over the level, kept by its frame-to-frame state; NATIVE.md), which
 /// main's nested blocks made more frequent.
-/// `DS_NATIVE_TEX_LESS=1` (for cards of 6 GB and less, an explicit trade-off the player picks,
-/// off by default): block-compressed textures of 512x512 and more held without their top level,
+/// Texture Detail, the PC setting (`set_tex_detail`): 0 Automatic, 1 Full, 2 Reduced. Reduced, and
+/// Automatic on a card whose video memory budget at the start is under `TEX_AUTO_BELOW_MIB`
+/// (`set_tex_auto`): block-compressed textures of 512x512 and more held without their top level,
 /// sampled from their second (a view's lowest level, VK_EXT_image_view_min_lod), the top level
-/// neither filled nor given video memory: close up they look as the game's next level down.
+/// neither filled nor given video memory: close up they look as the game's next level down. A
+/// trade-off for cards of 6 GB: at the defaults the images the last 2 flips used are 3.0-3.8 GB,
+/// with the mirror's and the driver's 4.3-5.3 GB, more than the ~4.8-5.3 GB Windows gives such a
+/// card beside Chrome and Discord (NATIVE-FINDINGS.md 2026-12-07 and 2026-12-12).
+/// `DS_NATIVE_TEX_LESS=1` or `=0` (tests) holds it on or off whatever the setting.
+static TEX_DETAIL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TEX_AUTO_LESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A budget under this many MiB at the start makes Automatic Reduced: an 8 GB card's is ~6.8-7.4
+/// GB beside Chrome and Discord, a 6 GB card's ~4.8-5.6.
+pub const TEX_AUTO_BELOW_MIB: u64 = 6144;
+
+fn tex_less_forced() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_TEX_LESS").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    })
+}
+
 pub fn tex_less() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_LESS").ok().as_deref() == Some("1"))
+    use std::sync::atomic::Ordering::Relaxed;
+    tex_less_forced().unwrap_or_else(|| match TEX_DETAIL.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => TEX_AUTO_LESS.load(Relaxed),
+    })
+}
+
+/// The setting's choice (0 Automatic, 1 Full, 2 Reduced): whether `tex_less` changed with it.
+pub fn set_tex_detail(choice: u8) -> bool {
+    let was = tex_less();
+    TEX_DETAIL.store(choice.min(2), std::sync::atomic::Ordering::Relaxed);
+    was != tex_less()
+}
+
+/// Automatic's choice for this card (`TEX_AUTO_BELOW_MIB`): whether `tex_less` changed with it.
+pub fn set_tex_auto(less: bool) -> bool {
+    let was = tex_less();
+    TEX_AUTO_LESS.store(less, std::sync::atomic::Ordering::Relaxed);
+    was != tex_less()
 }
 
 /// Views of a texture held without its top level that asked for its top level alone (a view's
@@ -1787,6 +1826,77 @@ impl Exec {
         self.need_full();
         self.stats.upload_bytes += bytes.len() as u64;
         Ok(())
+    }
+
+    /// `texel` (one texel's bytes, or one block's of a block-compressed format) written into every
+    /// texel of every level and layer of `img`: a fill whose bytes no clear writes (a compressed
+    /// format's block, the title's fills of texture memory before it streams a texture in). One
+    /// stretch of the staging ring holds the pattern, at most `FILL_PATTERN` bytes of it, and each
+    /// level is copied from it in bands of whole rows of blocks (`upload_regions`: sparse images'
+    /// parts bound, levels past the chain and a held top level left out).
+    pub fn fill_texels(&mut self, img: &NImage, texel: &[u8]) -> Result<(), String> {
+        const FILL_PATTERN: u64 = 4 << 20;
+        let unit = texel.len() as u64;
+        if unit == 0 {
+            return Ok(());
+        }
+        self.gfx_for(img.aspect)?;
+        self.make_resident(img)?;
+        let d = img.desc;
+        let (bw, bh) = block_of(d.format).map(|(w, h, _)| (w, h)).unwrap_or((1, 1));
+        // (A row of blocks of the widest level, and as many rows as the pattern holds.)
+        let row = (d.width.max(1).div_ceil(bw) as u64) * unit;
+        let len = Self::level_bytes(img, 0, 1, unit as u32).min(FILL_PATTERN).max(row).min(self.st_size);
+        if row > len {
+            return Err(format!("a row of {row} bytes"));
+        }
+        let len = len / unit * unit;
+        let at = self.staging_alloc(len)?;
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.staging.ptr.add(at as usize), len as usize) };
+        for c in dst.chunks_exact_mut(unit as usize) {
+            c.copy_from_slice(texel);
+        }
+        let layers = if d.ty3d { 1 } else { d.layers.max(1) };
+        let mut regions = Vec::new();
+        for level in 0..d.levels.max(1) {
+            let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+            let depth = if d.ty3d { (d.layers >> level).max(1) } else { 1 };
+            let row = (w.div_ceil(bw) as u64) * unit;
+            let rows = h.div_ceil(bh) as u64;
+            // (A band of `step` rows of blocks per region, a slice of a 3D level each.)
+            let step = (len / row).max(1);
+            for z in 0..depth {
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let n = step.min(rows - r0);
+                    let y = (r0 as u32) * bh;
+                    let hh = ((n as u32) * bh).min(h - y);
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(at)
+                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: img.aspect, mip_level: level, base_array_layer: 0, layer_count: layers })
+                            .image_offset(vk::Offset3D { x: 0, y: y as i32, z: z as i32 })
+                            .image_extent(vk::Extent3D { width: w, height: hh, depth: 1 }),
+                    );
+                    r0 += n;
+                }
+            }
+        }
+        // (Every layer of a band from the same bytes: a region's layers are read one after another
+        // from its offset, so a band of several layers takes layers times its bytes.)
+        if layers > 1 {
+            let mut each = Vec::with_capacity(regions.len() * layers as usize);
+            for r in regions {
+                for y in 0..layers {
+                    let mut r = r;
+                    r.image_subresource.base_array_layer = y;
+                    r.image_subresource.layer_count = 1;
+                    each.push(r);
+                }
+            }
+            regions = each;
+        }
+        self.upload_regions(img, &regions)
     }
 
     /// `len` bytes of the staging ring for an upload its caller writes itself (native textures,

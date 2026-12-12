@@ -18,7 +18,7 @@ See [System requirements](requirements.md) for what was tested.
 2. Right click the zip, choose **Extract All...**, and pick a folder, for example 'C:\Games\Regaliant'.
 3. Start 'regaliant-launcher.exe'. If Windows says "Windows protected your PC" (the programs are not code-signed), click **More info**, then **Run anyway**.
 4. On **Game**, choose the game folder with **Folder...**, or a .zar archive of it with **.zar file...**. The launcher checks it and says what is missing.
-5. Click **Play**. The first time, the launcher prepares the game's shaders before the game starts: the game plays a new game and its levels by itself in the background, hidden and silent, to learn them. This takes about an hour once on a fast PC and longer on others, and the launcher says how long. It can be stopped and continued later, and turned off on the **Shaders** page. On battery, Play starts the game without preparing: plug in the PC, then press **Play** or **Prepare now**.
+5. Click **Play**. The first time, the launcher prepares the game's shaders before the game starts: it compiles them from the game's files. This takes about 20 minutes once on a fast PC and longer on others, and the launcher says how long. It can be stopped and continued later, and turned off on the **Shaders** page. On battery, Play starts the game without preparing: plug in the PC, then press **Play** or **Prepare now**.
 
 ## Save disk space with a .zar archive
 

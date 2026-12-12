@@ -8,7 +8,8 @@
 - In the launcher: the **Display** page sets the window mode, monitor, resolution, refresh rate, render scale and frame rate limit before the game starts.
 - Motion Blur Fix is No Blur by default: the game's motion blur is off, so plants and detail stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur setting, which smears every camera move. Reduced Blur keeps a tenth of it.
 - Shadow Distance (Graphics & Display) shortens how far the sun's shadows reach. A shorter distance raises the frame rate in busy places.
-- Performance Overlay (Graphics & Display) shows in the bottom-right corner the frame rate and its 1% and 0.1% lows over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and memory, the game's and all in use. Frame Rate shows the first line only. The GPU clock needs an NVIDIA card.
+- Texture Detail (Graphics & Display): Full keeps every texture at full size. Reduced draws large textures at half size, which saves video memory on 6 GB cards. Automatic picks Reduced on cards with 6 GB or less and Full on larger ones.
+- Performance Overlay (Graphics & Display) shows in the bottom-right corner the frame rate and its 1% and 0.1% lows over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and memory, the game's and all in use. With frame generation on, the overlay shows the frames shown and the game's own. Frame Rate shows the first line only. The GPU clock needs an NVIDIA card.
 
 ## Frame rate and refresh rate
 
@@ -24,6 +25,10 @@ The game runs at the same speed at every frame rate. With the 60 limit each fram
 Upscaling (SETTINGS > PC) sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality, Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
 
 NVIDIA's 'nvngx_dlss.dll' is under NVIDIA's own license and not included. On the launcher's **Display** page, **Download DLSS...** fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it is NVIDIA's file as released. You can also copy your own into the 'upscalers' folder beside 'regaliant.exe' (games with DLSS have it in their installation folder). Then DLSS appears in the Anti-Aliasing list. XeSS, FSR and NVIDIA Streamline ship in the 'upscalers' folder with their licenses, and each is loaded only after its maker's digital signature checks out. DLSS is first tried in a short separate check: if your 'nvngx_dlss.dll' cannot be loaded, the game starts without DLSS and its log says why. It is tried again when the file changes.
+
+## Frame generation
+
+Frame Generation (SETTINGS > PC) shows a generated frame between each two of the game's, so the picture moves more smoothly. The game itself keeps its own frame rate and speed. On RTX 40 and RTX 50 cards it uses DLSS Frame Generation, which needs NVIDIA's files: **Download DLSS...** on the launcher's **Display** page fetches them with the DLSS file. 3x and 4x need an RTX 50 card and give 2x on others. Other cards use FSR Frame Generation, which ships with Regaliant. Frame generation works best from about 60 fps of the game's own.
 
 NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices, Inc.
 

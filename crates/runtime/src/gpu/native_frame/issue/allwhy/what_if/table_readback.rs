@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
             let job = Job::args(ArgsJob {
                 src: device + 16, guest: range.base, form: rdna::kernels::ARGS_FORM_DISPATCH,
                 count: 1, flags: if local.is_some() { rdna::kernels::ARGS_THREAD_DIMS } else { 0 },
-                src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0,
+                src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, empty_last: 0,
                 limits, local: local.unwrap_or([1; 3]),
             }, (dst, offset));
             let request = ArgsRequest { job: 0, range, limits, local, writers };

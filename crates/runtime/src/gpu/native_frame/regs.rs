@@ -64,10 +64,12 @@ pub struct PartialTail {
     pub inert_count: bool,
     /// An indirect dispatch with USE_THREAD_DIMENSIONS (covcomp3): the dimensions in threads are in GPU memory, so the last group's counts are made on
     /// the device (the arguments job writes them into the command's SGPR block, `ring::CS_PARTIAL_FROM_BLOCK`); `counts` then holds only what the
-    /// registers say (PARTIAL_TG_EN), which the device remainders must equal.
+    /// registers say (PARTIAL_TG_EN, which a dimension in threads overrides: covcomp4, `thread_dimensions_decide_the_last_group`).
     pub indirect_dims: bool,
-    /// With `indirect_dims`: PARTIAL_TG_EN was set too, so the registers' `counts` (possibly all 0: whole last groups) must equal the device's remainders.
-    pub indirect_check: bool,
+    /// PARTIAL_TG_EN with a count of 0 on the axis (covcomp4, best evidence `partial_count_zero_last_group_empty`): the last group of that axis has no
+    /// threads, so it launches no waves and the axis loses its last group (the direct launch's group count is one less, `compute::whole_launch`; an indirect
+    /// launch's arguments job takes one group off, `ARGS_EMPTY_LAST`). `counts` is 0 on such an axis (the groups that remain are whole on it).
+    pub empty_last: [bool; 3],
 }
 
 /// A saved context register file (the private context-state packet's push), with its proof bits.

@@ -239,7 +239,7 @@ pub(super) fn jobs(r: &IndexRewrite, src: u64, guest: u64, dst: (vk::Buffer, u64
             // The rebase (`rdna::kernels::ARGS_INDEX_DELTA`).
             index_elems: r.delta,
             count_src: 0,
-            count_dst: 0, tail_dst: 0, partial: 0,
+            count_dst: 0, tail_dst: 0, empty_last: 0,
             limits: [r.reset.unwrap_or(0), r.elems, first],
             local: [1; 3],
         };

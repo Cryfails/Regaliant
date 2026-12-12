@@ -3723,10 +3723,10 @@ pub static ARGS_LIMITS: u32 = 19;
 pub static ARGS_LOCAL: u32 = 22;
 pub static ARGS_COUNT_DST: u32 = 25;
 /// Job dwords 27 and 28 (low, high): the device address of the dword the job writes the last thread group's counts to (flag `ARGS_TAIL_WORD`;
-/// covcomp3), and dword 29: the counts the dispatch registers gave (flag `ARGS_TAIL_CHECK`), each axis in 10 bits as the partial-group push word
-/// holds them (`translate::ring::PUSH_CS_PARTIAL`).
+/// covcomp3), and dword 29: the axes (bit `k`, X first) whose last group has no threads (PARTIAL_TG_EN with a count of 0, covcomp4): the job writes one
+/// group less on each (never below 0).
 pub static ARGS_TAIL_DST: u32 = 27;
-pub static ARGS_PARTIAL: u32 = 29;
+pub static ARGS_EMPTY_LAST: u32 = 29;
 /// Forms: `VkDrawIndirectCommand` (16 bytes), `VkDrawIndexedIndirectCommand` (20), `VkDispatchIndirectCommand` (12).
 pub static ARGS_FORM_DRAW: u32 = 0;
 pub static ARGS_FORM_INDEXED: u32 = 1;
@@ -3791,17 +3791,12 @@ pub static ARGS_COUNT_WORD: u32 = 8;
 /// groups are the threads cut by the local size and the last group has the remainder (Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS and
 /// COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL; RADV `radv_get_dispatch_params`).
 pub static ARGS_TAIL_WORD: u32 = 16;
-/// With `ARGS_TAIL_WORD`: the remainders must equal the counts of the job's dword `ARGS_PARTIAL` (the registers' PARTIAL_TG_EN counts), else the
-/// record launches nothing and fails with `CODE_ARGS_PARTIAL_DISAGREES` (no source says which of the two wins).
-pub static ARGS_TAIL_CHECK: u32 = 32;
 /// Ring codes of the args job's refusals (`native_frame::ring` names them): a nonzero vertex word, a nonzero first instance word with
 /// no slot for it, an indexed record that reaches past the bound index buffer, a dispatch beyond `maxComputeWorkGroupCount`.
 pub static CODE_ARGS_VERTEX_WORD: u32 = 22;
 pub static CODE_ARGS_INSTANCE_WORD: u32 = 23;
 pub static CODE_ARGS_PAST_INDEX: u32 = 24;
 pub static CODE_ARGS_GROUPS_OVER_LIMIT: u32 = 25;
-/// An indirect dispatch whose thread dimensions leave a last group (dimension modulo local size) that differs from the registers' partial counts.
-pub static CODE_ARGS_PARTIAL_DISAGREES: u32 = 46;
 
 /// The bits of one axis' count in the partial-group word (`translate::ring::CS_PARTIAL_BITS`; a function so no constant line is added here).
 fn ring_partial_bits() -> u32 {
@@ -4792,8 +4787,7 @@ fn args_body(
     let thread_dims = k.ne(f_td, zero)?;
     let f_tw = k.mask(flags, ARGS_TAIL_WORD)?;
     let want_tail = k.ne(f_tw, zero)?;
-    let f_tc = k.mask(flags, ARGS_TAIL_CHECK)?;
-    let check_tail = k.ne(f_tc, zero)?;
+    let empty_last = k.ld_at(job, 4 * u64::from(ARGS_EMPTY_LAST))?;
     let is_dispatch = {
         let c = k.c(ARGS_FORM_DISPATCH);
         k.eq(form, c)?
@@ -4850,6 +4844,14 @@ fn args_body(
                         let q = k.b.u_div(k.u64t, None, num, l64)?;
                         let q = k.lo(q)?;
                         let g = k.b.select(k.u32t, None, thread_dims, q, w)?;
+                        // An axis whose last group has no threads (PARTIAL_TG_EN with a count of 0): one group less, never below 0.
+                        let em = k.shr(empty_last, j as u32)?;
+                        let em = k.mask(em, 1)?;
+                        let em = k.ne(em, zero)?;
+                        let (one_c, positive) = (k.c(1), { let z = zero; k.b.u_greater_than(k.bool_, None, g, z)? });
+                        let em = k.and(em, positive)?;
+                        let less = k.b.i_sub(k.u32t, None, g, one_c)?;
+                        let g = k.b.select(k.u32t, None, em, less, g)?;
                         // VkDispatchIndirectCommand: "x must be less than or equal to"
                         // maxComputeWorkGroupCount[0], and likewise for y and z
                         // (VUIDs x-00417, y-00418, z-00419).
@@ -4876,12 +4878,8 @@ fn args_body(
                         tail_word = k.b.bitwise_or(k.u32t, None, tail_word, placed)?;
                     }
                     k.if_(over, |k| k.set_fail_first(CODE_ARGS_GROUPS_OVER_LIMIT))?;
-                    // The registers' own counts (PARTIAL_TG_EN with USE_THREAD_DIMENSIONS) must be the remainders: else nothing launches.
-                    let expected = k.ld_at(job, 4 * u64::from(ARGS_PARTIAL))?;
-                    let differs = k.ne(tail_word, expected)?;
-                    let disagrees = k.and(check_tail, differs)?;
-                    k.if_(disagrees, |k| k.set_fail_first(CODE_ARGS_PARTIAL_DISAGREES))?;
-                    let refused = k.or(over, disagrees)?;
+                    // (With USE_THREAD_DIMENSIONS the dimension decides the last group: the registers' counts are not read, covcomp4.)
+                    let refused = over;
                     for (j, g) in outs.into_iter().enumerate() {
                         let v = k.b.select(k.u32t, None, refused, zero, g)?;
                         let a = k.at(d, 4 * j as u64)?;

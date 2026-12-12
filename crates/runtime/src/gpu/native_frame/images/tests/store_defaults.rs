@@ -119,7 +119,7 @@ fn assert_store<D: ImageDiagnostics>(
     assert!(t_inert.iter().all(|c| c.get() == 0));
     assert!(rl_cmds.get_mut().is_empty() && float_left.is_empty() && dcc_partial.is_empty());
     assert!(pipes_wide.is_empty() && bc_pitch_texels.get_mut().is_empty());
-    assert_eq!(*launch_counts, [0; 10]);
+    assert_eq!(*launch_counts, [0; 11]);
     assert_eq!(*ps_order_rows, [0; 23]);
     let diagnostics::RecorderState { counts, prt_reads } = recorders;
     counts.assert_cold(census);

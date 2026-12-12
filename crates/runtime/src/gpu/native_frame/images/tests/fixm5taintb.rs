@@ -88,15 +88,16 @@ fn a_plane_copy_level_a_refused_writer_owes_is_a_run_all_taint_and_every_other_r
         images.set_run_all(run_all);
         images.skipped_wrote(htile, false, &[]);
         let bigger = texture_spec(&tsharp(27)).unwrap();
-        // (The layout is proved before the owed bytes are looked at, in both modes: the same refusal order as before.)
-        assert_eq!(images.preflight_side_plane(&arena, &bigger).err(), Some(name::TARGET_DEPTH_LAYOUT_CHANGED), "run_all {run_all}");
+        // (The layout is proved before the owed bytes are looked at, in both modes: the same refusal order as before; fixm5depth names the
+        // differing field of a refused sampled depth view, here the slice description, instead of the layout name.)
+        assert_eq!(images.preflight_side_plane(&arena, &bigger).err(), Some(name::TEXTURE_DEPTH_VIEW_DESC), "run_all {run_all}");
         assert!(images.take_stand_ins().is_empty(), "run_all {run_all}");
         images.active.surfaces.clear();
         // The same refusal with nothing owed is the same in both modes.
         let (mut images, _, _, _, _) = rig();
         images.set_run_all(run_all);
         let bigger = texture_spec(&tsharp(27)).unwrap();
-        assert_eq!(images.preflight_side_plane(&arena, &bigger).err(), Some(name::TARGET_DEPTH_LAYOUT_CHANGED), "clean, run_all {run_all}");
+        assert_eq!(images.preflight_side_plane(&arena, &bigger).err(), Some(name::TEXTURE_DEPTH_VIEW_DESC), "clean, run_all {run_all}");
         assert!(images.take_stand_ins().is_empty());
         images.active.surfaces.clear();
     }

@@ -512,6 +512,7 @@ fn a_piece_outside_the_writers_plane_bytes_is_not_given() {
 #[test]
 #[ignore]
 fn alias_handoff_gpu_cost_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     crate::gpu::vk::init().unwrap();
     let c = ctx();
     eprintln!("alias_handoff_cost: device {:?}, timestampPeriod {} ns", c.device_name, c.limits.timestamp_period);

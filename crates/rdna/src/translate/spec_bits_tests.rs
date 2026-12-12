@@ -188,7 +188,7 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
     assert_eq!(mask_of(&words), (1u64 << FLAGS.len()) - 1);
     let tail = tail_of(&words);
     assert_eq!(tail.iter().map(|w| w.chars().next().unwrap()).collect::<Vec<_>>(), TAIL_ORDER, "{words}");
-    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f.02.8002", "va50f3c"], "{words}");
+    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p7.10f.02.8002.000b", "va50f3c"], "{words}");
     // Every combination of the trailing words, from the spec with every flag clear and from the one with every flag set.
     for flags in [&base, &on] {
         let (mut words_seen, mut hashes_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());

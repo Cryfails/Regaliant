@@ -119,7 +119,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                     last = Some(r.layer);
                     let key = ViewKey { ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-                        comps: [0; 4], levels: (0, 1), layers: (r.layer, 1), min_lod: 0, purpose: Purpose::Color };
+                        comps: [0; 4], levels: (0, 1), layers: (r.layer, 1), min_lod: 0, slices: (0, 0), purpose: Purpose::Color };
                     views.push((r.layer, Self::view_in(e, t.base, key)?));
                 }
             }

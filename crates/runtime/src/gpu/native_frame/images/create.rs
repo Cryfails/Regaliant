@@ -1354,7 +1354,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // vkGetPhysicalDeviceImageFormatProperties: "returns VK_ERROR_FORMAT_NOT_SUPPORTED if the combination of parameters is not supported".
                 unsafe {
                     c.instance.get_physical_device_image_format_properties(c.pdev, req.format, vk::ImageType::TYPE_3D, vk::ImageTiling::OPTIMAL, usage,
-                        vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE).ok()
+                        vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")).ok()
                 }
             })?;
         }

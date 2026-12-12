@@ -11703,7 +11703,7 @@ mod tests {
         let words = [0xF800_0000 | 0x0F | (1 << 11), 0x0302_0100, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let mut spec = ps_spec(&[]);
-        spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+        spec.mrt[0] = MrtSpec { export_format: 4, class: 0, swz: 0 };
         spec.early_tests = true;
         let off = depth_block_facts(&code, &spec).unwrap();
         assert!(!off.3.contains(&POST_DEPTH_COVERAGE_MODE) && !off.1.contains(&POST_DEPTH_COVERAGE_CAP) && !off.2.iter().any(|e| e == "SPV_KHR_post_depth_coverage"));
@@ -11726,7 +11726,7 @@ mod tests {
             let words: Vec<u32> = if z_first { [&z[..], &colour[..], &[0xBF81_0000]].concat() } else { [&colour[..], &z[..], &[0xBF81_0000]].concat() };
             let code = crate::decode_program(&words).unwrap();
             let mut spec = ps_spec(&[]);
-            spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+            spec.mrt[0] = MrtSpec { export_format: 4, class: 0, swz: 0 };
             spec.mrtz_alpha_color0 = true;
             let (a, b) = (translate(&code, &crate::analysis::analyze(&code, 2, 0), &{ let mut s = spec.clone(); s.mrtz_alpha_color0 = false; s }).unwrap(), translate(&code, &crate::analysis::analyze(&code, 2, 0), &spec).unwrap());
             assert_eq!(a.mrt_mask, b.mrt_mask, "the colour outputs are the stored form's");

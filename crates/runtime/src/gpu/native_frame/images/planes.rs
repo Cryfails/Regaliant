@@ -931,7 +931,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (depth, colour) = if dir == plane_msaa::Dir::Export { (old, new) } else { (new, old) };
         let aspect = if plane == DsPlane::Stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
         let key = |format: vk::Format, aspect: vk::ImageAspectFlags, layer: u32, purpose: Purpose| ViewKey {
-            ty: vk::ImageViewType::TYPE_2D.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (layer, 1), purpose, min_lod: 0,
+            ty: vk::ImageViewType::TYPE_2D.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (layer, 1), purpose, min_lod: 0, slices: (0, 0),
         };
         let layers = depth.layers.min(colour.layers);
         let mut src = Vec::with_capacity(layers as usize);

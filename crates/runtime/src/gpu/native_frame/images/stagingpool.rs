@@ -279,6 +279,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_pooled_buffer_is_made_once_and_reused() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let c = crate::gpu::vk::ctx();
         let size = 3 * (1 << 20) + 12_345;

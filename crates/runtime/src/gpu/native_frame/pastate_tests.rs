@@ -850,7 +850,8 @@ fn covpa2v_degenerate_scales_draw_nothing_or_stay_named() {
         let mut w = base;
         w[word] = value;
         let mut r = Regs::new();
-        set(&mut r, 0x28818, 0x3F);
+        // 0x43F: the six transform enables and VTX_W0_FMT (the 1/w convention), so a viewport the Vulkan viewport holds is not the vertex form's (`needs_transform`).
+        set(&mut r, 0x28818, 0x43F);
         // DX_CLIP_SPACE_DEF: the 0 to 1 depth range the viewport predicate is handed (`ds::viewport(.., false)` below); the transform's own viewport is the render area with it.
         set(&mut r, 0x28810, 1 << 19);
         put_viewport(&mut r, 0, w);
@@ -969,8 +970,9 @@ fn covpa2v_clip_disable_is_no_depth_clip_and_a_clamp() {
         assert_eq!(ds::clip_volume(clip, 0, 0, 1f32.to_bits(), depth), Err(ds::refusal::CLIP_DISABLED), "the word as written is refused");
         assert_eq!(ds::clip_plane_bits(n), 0, "no clip distance for a one-sided disable");
     }
-    // The clamp off (DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP) is still the clamp's refusal.
-    assert_eq!(ds::clip_volume(pastate::clip_normal(base | 1 << 16, true), 1 << 16, 0, 1f32.to_bits(), depth), Err(ds::refusal::CLAMP_OFF));
+    // The clamp off (DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP) is no longer this predicate's (covdbs round: `viewport_clamp::decide` takes it with what the draw does
+    // with its depth, its own tests), so the clip volume of the disable is the same with the override bit set.
+    assert_eq!(ds::clip_volume(pastate::clip_normal(base | 1 << 16, true), 1 << 16, 0, 1f32.to_bits(), depth), Ok((true, false, false)));
 }
 
 /// Rows 92..95, PA_CL_GB_{VERT,HORZ}_{CLIP,DISC}_ADJ: a factor of at least 1 is no band; below 1 the band is a scissor around the viewport's centre; the

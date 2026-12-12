@@ -3167,7 +3167,7 @@ mod tests {
         t[3] = 9 << 28 | 3 << 16;
         let tsharp = crate::gpu::desc::Tsharp::decode(&t);
         assert_eq!(tsharp.min_lod, 512);
-        assert_eq!(crate::gpu::native_frame::images::view_min_lod(&tsharp, 4, false, true), Ok(512));
+        assert_eq!(crate::gpu::native_frame::images::view_min_lod(&tsharp, 4, false, true, crate::gpu::native_frame::issue::seam::ImageUses::default()), Ok(512));
         // The reach: the sampler clamps to level 0, the view's floor lifts it to level 2.
         assert_eq!(crate::gpu::native_frame::issue::seam::LevelReach::of_sampler(0, 0, true).levels(0, 3, 512), (2, 2));
     }

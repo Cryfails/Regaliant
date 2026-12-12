@@ -1449,12 +1449,44 @@ mod tests {
         let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
         let mut seen = BTreeSet::<u64>::new();
         let mut stats = BTreeMap::<String, u64>::new();
-        let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1100));
+        let started = std::time::Instant::now();
+        let cap_secs = std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1100);
         let stride = std::env::var("DS_COVCOMP3_STRIDE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
-        // covcomp4c: `DS_COVCOMP3_OFFSET` = j picks the programs whose position in the census is j modulo the stride, so k processes (offset 0..k-1, stride k)
-        // together translate the whole census, one line set each (the lines add up).
+        // covcomp4c: `DS_COVCOMP3_OFFSET` = j picks the programs whose position in the census is j modulo the stride, and `DS_COVCOMP3_THREADS` = n
+        // translates the chosen programs on n threads (the translator keeps no state between modules; the lines are summed over the threads).
         let offset = std::env::var("DS_COVCOMP3_OFFSET").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let seen_multi = std::cell::RefCell::new(0u64);
+        let threads = std::env::var("DS_COVCOMP3_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
+        let mut seen_multi = 0u64;
+        let mut chosen: Vec<super::super::compute::ComputeCapture> = Vec::new();
+        let mut collect = |raw: &RawStage| {
+            let Ok(cap) = compute_capture(raw) else { return };
+            if !seen.insert(cap.code_hash) {
+                return;
+            }
+            let Ok(regs) = super::super::compute::ComputeRegs::read(&cap.header) else { return };
+            if regs.num_thread.iter().map(|&w| (w & 0xFFFF).max(1)).product::<u32>() <= 1 {
+                *stats.entry("programs_of_one_thread".into()).or_default() += 1;
+                return;
+            }
+            // A stride sample (named in the output, never silent): `DS_COVCOMP3_STRIDE` = k translates every k-th program of the census; the others
+            // are only counted.
+            seen_multi += 1;
+            if (seen_multi - 1) % stride != offset % stride {
+                *stats.entry("not_translated_by_the_stride_sample".into()).or_default() += 1;
+                return;
+            }
+            chosen.push(cap);
+        };
+        let eboot = super::super::ebootset::read(&game);
+        for p in &eboot.programs {
+            collect(&p.raw);
+        }
+        let files = scan_raw(&game, |raw| {
+            if raw.kind == BUNDLE_COMPUTE {
+                collect(raw);
+            }
+        }).unwrap();
+        println!("COVCOMP3 files_scanned={files} bindless_records={} programs_to_translate={} threads={threads}", super::super::tool::bindless_records(), chosen.len());
         let offer = crate::gpu::offer_modes::current().lod_offer();
         let ops = |spirv: &[u32], wanted: &[u32]| {
             let (mut i, mut n) = (5, 0u64);
@@ -1465,30 +1497,14 @@ mod tests {
             n
         };
         let guards = |spirv: &[u32]| ops(spirv, &[169, 247]);
-        let mut add = |raw: &RawStage| {
-            let Ok(cap) = compute_capture(raw) else { return };
-            if !seen.insert(cap.code_hash) {
-                return;
-            }
-            let Ok(regs) = super::super::compute::ComputeRegs::read(&cap.header) else { return };
-            if regs.num_thread.iter().map(|&w| (w & 0xFFFF).max(1)).product::<u32>() <= 1 {
-                *stats.entry("programs_of_one_thread".into()).or_default() += 1;
-                return;
-            }
+        let process = |cap: &super::super::compute::ComputeCapture, stats: &mut BTreeMap<String, u64>| {
             let mut bump = |k: &str, n: u64| *stats.entry(k.to_string()).or_default() += n;
-            // A stride sample (named in the output, never silent): the debug build translates a module in seconds, so `DS_COVCOMP3_STRIDE` = k
-            // translates every k-th program of the census; the others are only counted.
-            *seen_multi.borrow_mut() += 1;
-            if (*seen_multi.borrow() - 1) % stride != offset % stride {
-                bump("not_translated_by_the_stride_sample", 1);
-                return;
-            }
             // A time cap (named in the output, never silent): past it a program is only counted.
             if started.elapsed().as_secs() > cap_secs {
                 bump("not_translated_after_the_time_cap", 1);
                 return;
             }
-            let result = lower_offered_with(&cap, true, None, true, false, true, &offer, |words, hash, spec| {
+            let result = lower_offered_with(cap, true, None, true, false, true, &offer, |words, hash, spec| {
                 let mut off = spec.clone();
                 off.partial_tail = false;
                 let off_t = translate_specialization(words, hash, off.clone())?;
@@ -1541,16 +1557,27 @@ mod tests {
                 bump(&format!("refused:{}", e.name), 1);
             }
         };
-        let eboot = super::super::ebootset::read(&game);
-        for p in &eboot.programs {
-            add(&p.raw);
-        }
-        let files = scan_raw(&game, |raw| {
-            if raw.kind == BUNDLE_COMPUTE {
-                add(raw);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let merged = std::sync::Mutex::new(BTreeMap::<String, u64>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(scope, || {
+                    let mut local = BTreeMap::<String, u64>::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(cap) = chosen.get(i) else { break };
+                        process(cap, &mut local);
+                    }
+                    let mut all = merged.lock().unwrap();
+                    for (k, n) in local {
+                        *all.entry(k).or_default() += n;
+                    }
+                }).unwrap();
             }
-        }).unwrap();
-        println!("COVCOMP3 files_scanned={files} bindless_records={}", super::super::tool::bindless_records());
+        });
+        for (k, n) in merged.into_inner().unwrap() {
+            *stats.entry(k).or_default() += n;
+        }
         for (key, n) in &stats {
             println!("COVCOMP3 {key} {n}");
         }

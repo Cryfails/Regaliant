@@ -3408,7 +3408,11 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     let mut dual = base.clone();
     set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
     assert!(state(&dual, 1).is_ok());
-    expect(&|r| set(r, 0x28C38, 0xFFFF), ds::refusal::SAMPLE_MASK_PIXELS);
+    // PA_SC_AA_MASK words that differ between the pixels of a quad are not a refusal of the state (covpa2r2): the draw's Vulkan mask is all ones and the pixel
+    // stage's form writes each pixel's own.
+    let mut aa = base.clone();
+    set(&mut aa, 0x28C38, 0xFFFF);
+    assert!(state(&aa, 1).is_ok());
     // A raster op the register database does not name.
     expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
@@ -8125,11 +8129,12 @@ pub(in crate::gpu::native_frame) fn seal_decoded_draw_state_fixture() -> Vec<rdn
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         let mut regs = regs_with(0x10d0980000);
-        // PA_SC_AA_MASK_X0Y0_X1Y0. A uniform mask is representable;
-        // different masks per pixel are refused by the native state decode.
-        set(&mut regs, 0x28C38, mask);
+        // A state the native decode refuses (a raster op the register database does not name) and one it takes.
+        if mask != u32::MAX {
+            set(&mut regs, 0x28808, 0x0005_0010);
+        }
         let verdict = r.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None, Some(&mut scope));
-        assert_eq!(verdict, if mask == u32::MAX { Verdict::Done } else { Verdict::Skip(ds::refusal::SAMPLE_MASK_PIXELS) });
+        assert_eq!(verdict, if mask == u32::MAX { Verdict::Done } else { Verdict::Skip(ds::refusal::LOGIC_OP_UNNAMED) });
         r.close();
     }
     let batches = scope.take_target_sealed();

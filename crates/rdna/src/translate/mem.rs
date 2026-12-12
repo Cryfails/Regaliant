@@ -99,6 +99,10 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
             tr.frag_coord = Some(fc);
             let ff = tr.input(tr.t.bool_, Some(BuiltIn::FrontFacing), None);
             let fcv = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
+            // The AA mask of the pixel's quad position (`Spec::ps_out`, `psout`): made once here, in the entry block.
+            if let Some(a) = tr.spec.ps_out.aa {
+                tr.aa_val = Some(super::psout::aa_value(tr, &a, fcv)?);
+            }
             // Barycentrics (perspective-correct and linear): vertex 0's
             // weight is 1 - i - j, as in the hardware's (i, j) VGPRs.
             let bary = if tr.spec.barycentric {
@@ -150,7 +154,12 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let p = tr.b.type_pointer(None, StorageClass::Input, tr.t.u32);
                 let z = tr.u(0);
                 let elem = e(tr.b.access_chain(p, None, v, [z]))?;
-                Some(e(tr.b.load(tr.t.u32, None, elem, None, []))?)
+                let cov = e(tr.b.load(tr.t.u32, None, elem, None, []))?;
+                // COVERAGE_AA_MASK_ENABLE (`psout::AaMasks::cover`): the coverage the program reads is the AA mask's.
+                match (tr.spec.ps_out.aa, tr.aa_val) {
+                    (Some(a), Some(m)) if a.cover => Some(e(tr.b.bitwise_and(tr.t.u32, None, cov, m))?),
+                    _ => Some(cov),
+                }
             } else {
                 None
             };
@@ -220,7 +229,11 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                         14 if coverage_in.is_some() => coverage_in.unwrap(),
                         14 => {
                             if decisions::coverage(&mut tr.emission, None, sample_id.is_some()) {
-                                tr.u(1)
+                                let one = tr.u(1);
+                                match (tr.spec.ps_out.aa, tr.aa_val) {
+                                    (Some(a), Some(m)) if a.cover => e(tr.b.bitwise_and(tr.t.u32, None, one, m))?,
+                                    _ => one,
+                                }
                             } else {
                                 tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
                                 tr.u(0)
@@ -232,6 +245,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 }
                 vg += n;
             }
+            super::psout::entry(tr, fcv)?;
             if !tr.strict_pops {
                 // The reference route retains its existing synthetic wave inputs.
                 let (collision, intrawave) = super::ps_collision_sgprs(tr.spec);
@@ -6789,15 +6803,11 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
         tr.guarded(act, &mut |tr| ok(tr.b.store(var, si, None, [])))?;
     }
     if let Some(mv) = mask {
-        let var = match tr.out_smask {
-            Some(v) => v,
-            None => {
-                let one = tr.u(1);
-                let arr = tr.b.type_array(u, one);
-                let v = tr.output(arr, Some(BuiltIn::SampleMask), None);
-                tr.out_smask = Some(v);
-                v
-            }
+        let var = super::psout::mask_var(tr);
+        // A form with per-pixel AA masks (`psout`): the program's mask is narrowed by the pixel's.
+        let mv = match (tr.spec.ps_out.aa, tr.aa_val) {
+            (Some(a), Some(m)) if a.out => e(tr.b.bitwise_and(u, None, mv, m))?,
+            _ => mv,
         };
         let p = tr.b.type_pointer(None, StorageClass::Output, u);
         let z = tr.u(0);

@@ -297,16 +297,17 @@ fn covpa_conservative_rasterization_is_vulkans_or_named() {
     for w in [0x6000, 0, 0x4000, 1 << 12 | 0x6000, 0x3 << 25] {
         assert_eq!(off(&mut r, w), Ok(pastate::Conservative::Off), "{w:#x}");
     }
-    for w in [1 << 21, 1 << 22, 1 << 23, 1 << 24] {
+    for w in [1 << 22, 1 << 23, 1 << 24] {
         assert_eq!(off(&mut r, w), Err("conservative_word_unsourced"), "{w:#x}");
     }
+    assert_eq!(off(&mut r, 1 << 21), Ok(pastate::Conservative::Off));
     // The on forms need the companion words.
     set(&mut r, 0x28804, 4 << 24);
     set(&mut r, 0x28BE0, 1 << 4);
     assert_eq!(off(&mut r, OVER_WORD), Ok(pastate::Conservative::Over));
     assert_eq!(off(&mut r, UNDER_WORD), Ok(pastate::Conservative::Under));
     assert_eq!(off(&mut r, OVER_WORD | 0x6000), Ok(pastate::Conservative::Over));
-    for bit in (0..=28).filter(|b| ![13, 14].contains(b)) {
+    for bit in (0..=28).filter(|b| ![13, 14, 21].contains(b)) {
         for base in [OVER_WORD, UNDER_WORD] {
             let w = base ^ (1 << bit);
             // (Any single changed bit is a different word: named, except where the changed word is the other mode's or the off form's.)
@@ -372,8 +373,8 @@ fn covpa2r_free_fields_take_every_value() {
         }
     }
     // The two conservative fields are read by `pastate::conservative`: NULL_SQUAD_AA_MASK_ENABLE takes both values in the off form, COVERAGE_AA_MASK_ENABLE
-    // (no AMD-authored code writes it) stays named.
-    for (word, want) in [(0x6000u32, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 20, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 21, Err(pastate::refusal::CONSERVATIVE_WORD))] {
+    // (AMD's PAL writes it) is a form of its own (`covpa2r2_coverage_aa_mask_enable`), not a conservative word.
+    for (word, want) in [(0x6000u32, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 20, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 21, Ok(pastate::Conservative::Off))] {
         let mut r = baseline();
         set(&mut r, 0x28C4C, word);
         assert_eq!(pastate::conservative(&r), want, "{word:#x}");
@@ -410,43 +411,111 @@ fn covpa2r_saved_words_change_nothing() {
     assert_eq!(ds::sample_mask_of(!0, !0, 1), ds::sample_mask(!0, !0));
 }
 
-/// POLY_OFFSET_PARA_ENABLE (row ctx-0541): 0 and 1 x every primitive kind x polygon mode x depth plane x bias words zero or not.
+/// POLY_OFFSET_PARA_ENABLE (row COVPA-0028): 0 and 1 x every primitive kind x polygon mode x depth plane x offset words (none, scale, offset, differing
+/// front and back, clamp alone) x the unit word (fixed, float, reserved bits). A line or point draw with the bit, a depth plane and a nonzero pair gets the
+/// offset as `LineBias` (the form's); every other draw gets none (must change nothing); words that differ between front and back, and reserved unit
+/// bits, are named.
 #[test]
-fn covpa2r_para_bias() {
+fn covpa2r2_para_bias() {
     use vk::PrimitiveTopology as T;
-    let bias = [0x28B80u32, 0x28B84, 0x28B88, 0x28B8C];
+    let fmts = [(0xE8u32, -24i8, false), (0x1E9, -23, true), (0xF0, -16, false)];
     for para in [0u32, 1] {
         for t in [T::TRIANGLE_LIST, T::TRIANGLE_STRIP, T::TRIANGLE_FAN, T::POINT_LIST, T::LINE_LIST, T::LINE_STRIP, T::LINE_LIST_WITH_ADJACENCY, T::LINE_STRIP_WITH_ADJACENCY] {
             for polygon in [vk::PolygonMode::FILL, vk::PolygonMode::LINE, vk::PolygonMode::POINT] {
                 for depth in [false, true] {
-                    for word in [None, Some(0u32), Some(1), Some(2), Some(3)] {
-                        let mut r = baseline();
-                        set(&mut r, 0x28814, para << 13);
-                        if let Some(w) = word {
-                            set(&mut r, bias[w as usize % 4], 0x3F80_0000);
+                    for (fmt, neg, float_fmt) in fmts {
+                        // (front scale, front offset, back scale, back offset, clamp)
+                        for words in [(0u32, 0u32, 0u32, 0u32, 0u32), (32f32.to_bits(), 0, 32f32.to_bits(), 0, 0), (0, 2f32.to_bits(), 0, 2f32.to_bits(), 0),
+                            (32f32.to_bits(), 3f32.to_bits(), 32f32.to_bits(), 3f32.to_bits(), 0.5f32.to_bits()), (32f32.to_bits(), 0, 0, 0, 0), (0, 0, 0, 0, 1f32.to_bits())] {
+                            let mut r = baseline();
+                            set(&mut r, 0x28814, para << 13);
+                            for (a, w) in [0x28B80u32, 0x28B84, 0x28B88, 0x28B8C, 0x28B7C].into_iter().zip([words.0, words.1, words.2, words.3, words.4]) {
+                                set(&mut r, a, w);
+                            }
+                            set(&mut r, 0x28B78, fmt);
+                            let line_or_point = !matches!(t, T::TRIANGLE_LIST | T::TRIANGLE_STRIP | T::TRIANGLE_FAN);
+                            let nonzero = words.0 != 0 || words.1 != 0 || words.2 != 0 || words.3 != 0;
+                            let differ = (words.0, words.1) != (words.2, words.3);
+                            let got = pastate::para_bias(&r, t, depth);
+                            let ctx = format!("para {para} {t:?} {polygon:?} depth {depth} fmt {fmt:#x} words {words:?}");
+                            if para == 1 && depth && line_or_point && nonzero {
+                                if differ {
+                                    assert_eq!(got, Err(pastate::refusal::DEPTH_BIAS_PARA_WORDS), "{ctx}");
+                                } else {
+                                    let b = got.unwrap().unwrap_or_else(|| panic!("{ctx}"));
+                                    assert_eq!((b.offset, b.scale, b.clamp, b.neg, b.float_fmt), (words.1, (f32::from_bits(words.0) / 16.0).to_bits(), words.4, neg, float_fmt), "{ctx}");
+                                }
+                            } else {
+                                assert_eq!(got, Ok(None), "{ctx}");
+                            }
+                            // `decide` carries the same offset (and no refusal for a state that has one).
+                            let d = pastate::decide(&r, t, polygon, depth);
+                            if para == 1 && depth && line_or_point && nonzero && differ {
+                                assert_eq!(d.map(|d| d.bias), Err(pastate::refusal::DEPTH_BIAS_PARA_WORDS), "{ctx}");
+                            } else {
+                                assert_eq!(d.map(|d| d.bias).unwrap(), got.unwrap(), "{ctx}");
+                            }
                         }
-                        let line_or_point = !matches!(t, T::TRIANGLE_LIST | T::TRIANGLE_STRIP | T::TRIANGLE_FAN);
-                        let refused = para == 1 && depth && line_or_point && word.is_some();
-                        let got = pastate::decide(&r, t, polygon, depth).map(|_| ());
-                        let want = if refused { Err(pastate::refusal::DEPTH_BIAS_LINE_POINT) } else { Ok(()) };
-                        assert_eq!(got, want, "para {para} {t:?} {polygon:?} depth {depth} word {word:?}");
                     }
                 }
             }
         }
     }
+    // Reserved bits of the unit word are named.
+    let mut r = baseline();
+    set(&mut r, 0x28814, 1 << 13);
+    set(&mut r, 0x28B84, 1f32.to_bits());
+    set(&mut r, 0x28B8C, 1f32.to_bits());
+    set(&mut r, 0x28B78, 1 << 9);
+    assert_eq!(pastate::para_bias(&r, vk::PrimitiveTopology::LINE_LIST, true), Err(ds::refusal::DEPTH_BIAS_FORMAT));
 }
 
-/// KILL_PIX_POST_HI_Z (row ctx-0716) x DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL, and BIN_MAPPING_MODE (row ctx-0968): 0, 1 and 2 are scheduling, 3 is named.
+/// The offset a program takes (`bias_for_program`): a program that exports depth has none; one ordered early against its stores is named; the rest take it.
 #[test]
-fn covpa2r_kill_pix_post_hiz_and_binner_mapping() {
+fn covpa2r2_para_bias_by_program() {
+    let b = pastate::LineBias { offset: 1f32.to_bits(), scale: 0, clamp: 0, neg: -24, float_fmt: false };
+    // DB_SHADER_CONTROL words: Z_ORDER bits 5:4 (0 LATE_Z, 1 EARLY_Z_THEN_LATE_Z, 2 RE_Z, 3 EARLY_Z_THEN_RE_Z), EXEC_ON_HIER_FAIL bit 9, DEPTH_BEFORE_SHADER bit 12.
+    for early_and_late in [false, true] {
+        assert_eq!(pastate::bias_for_program(None, 0x10, true, early_and_late), Ok(None));
+        // Z_EXPORT_ENABLE: its own depth replaces the offset one (no form).
+        for shader in [0x1u32, 0x11, 0x201, 0x1001] {
+            assert_eq!(pastate::bias_for_program(Some(b), shader, true, early_and_late), Ok(None), "{shader:#x}");
+        }
+        // A program that writes no memory shows no order; the late orders take the form; the early ones are named.
+        assert_eq!(pastate::bias_for_program(Some(b), 0x10, false, early_and_late), Ok(Some(b)));
+        assert_eq!(pastate::bias_for_program(Some(b), 0x1010, false, early_and_late), Ok(Some(b)));
+        for late in [0x0u32, 0x20, 0x200, 0x210] {
+            assert_eq!(pastate::bias_for_program(Some(b), late, true, early_and_late), Ok(Some(b)), "{late:#x}");
+        }
+        for early in [0x10u32, 0x30, 0x1000, 0x1200] {
+            let want = if early & 0x200 != 0 && early & 0x1000 == 0 { Ok(Some(b)) } else { Err(pastate::refusal::DEPTH_BIAS_EARLY_TESTS) };
+            assert_eq!(pastate::bias_for_program(Some(b), early, true, early_and_late), want, "{early:#x} {early_and_late}");
+        }
+    }
+    // A stencil export with early tests and no device offer falls back to the late order, which takes the form.
+    assert_eq!(pastate::bias_for_program(Some(b), 0x12, true, false), Ok(Some(b)));
+}
+
+/// KILL_PIX_POST_HI_Z (row COVPA-0081) x DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL, and BIN_MAPPING_MODE (row ctx-0968): both bits are scheduling; the pair of bits is the
+/// late order of the tests (`targets::ps_order`), with the program run for every fragment; 3 of the mapping mode is named.
+#[test]
+fn covpa2r2_kill_pix_post_hiz_is_the_late_order_and_binner_mapping() {
     for hiz in [0u32, 1 << 14] {
-        for shader in [0u32, 0x10, 0x50, 0x810, 0x1410, 0x20600, 0x200, 0x400] {
+        for shader in [0u32, 0x10, 0x50, 0x810, 0x1410, 0x20600, 0x200, 0x400, 0x210, 0x1200] {
             let mut r = baseline();
             set(&mut r, 0x28A4C, 0x0602_0000 | hiz);
             set(&mut r, 0x2880C, shader);
-            let want = if hiz != 0 && shader & 0x200 != 0 { Err(pastate::refusal::KILL_PIX_POST_HIZ) } else { Ok(()) };
-            assert_eq!(pastate::scheduling(&r), want, "hiz {hiz:#x} shader {shader:#x}");
+            assert_eq!(pastate::scheduling(&r), Ok(()), "hiz {hiz:#x} shader {shader:#x}");
+            let d = pastate::decide(&r, vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, true).map(|_| ());
+            assert_eq!(d, Ok(()));
+            // EXEC_ON_HIER_FAIL set and no DEPTH_BEFORE_SHADER: the program that writes memory runs for every fragment and the tests follow it.
+            if shader & 0x200 != 0 && shader & 0x1000 == 0 {
+                for early_and_late in [false, true] {
+                    assert_eq!(super::targets::ps_order(shader, true, early_and_late), super::targets::PsOrder::Late, "{shader:#x}");
+                }
+            }
+            // A program that writes no memory shows no order whatever the bits are.
+            assert_eq!(super::targets::ps_order(shader, false, true), super::targets::PsOrder::Unseen);
         }
     }
     for mode in 0..4u32 {
@@ -485,25 +554,89 @@ fn covpa2r_census_rows() {
     assert!(names(&baseline(), 1).is_empty());
 }
 
-/// The AA masks of the four pixels (rows COVPA-0096..0098): only the bits of the draw's samples are compared.
+/// The AA masks of the four pixels (rows COVPA-0096..0098): only the bits of the draw's samples are compared by `sample_mask_of` (unchanged), and a draw whose
+/// pixels differ in one of them gets the all-ones Vulkan mask and the form's per-pixel `SampleMask` output (`aa_masks`); the same masks give no form.
 #[test]
-fn covpa2r_sample_mask_reads_the_samples_bits() {
+fn covpa2r2_sample_mask_reads_the_samples_bits() {
     let m = 0x00FFu32;
     let same = (m | m << 16, m | m << 16);
     for samples in [1u32, 2, 4, 8, 16] {
         let keep = (1u32 << samples) - 1;
         for bit in 0..16u32 {
             for (w0, w1) in [(same.0 ^ (1 << (16 + bit)), same.1), (same.0, same.1 ^ (1 << bit)), (same.0, same.1 ^ (1 << (16 + bit)))] {
-                let got = ds::sample_mask_of(w0, w1, samples);
+                let mut r = baseline();
+                set(&mut r, 0x28C38, w0);
+                set(&mut r, 0x28C3C, w1);
+                let form = pastate::aa_masks(&r, samples, false);
                 if keep & (1 << bit) != 0 {
-                    assert_eq!(got, Err(ds::refusal::SAMPLE_MASK_PIXELS), "{samples} samples bit {bit}");
+                    assert_eq!(ds::sample_mask_of(w0, w1, samples), Err(ds::refusal::SAMPLE_MASK_PIXELS), "{samples} samples bit {bit}");
+                    let f = form.unwrap_or_else(|| panic!("{samples} samples bit {bit}: a form"));
+                    assert!(f.out && !f.cover, "{samples} samples bit {bit}");
+                    // The form's masks are the pixels' in the register order X0Y0, X1Y0, X0Y1, X1Y1, with the bits of the samples only.
+                    assert_eq!(f.masks, [w0 & keep, (w0 >> 16) & keep, w1 & keep, (w1 >> 16) & keep].map(|x| x as u16), "{samples} samples bit {bit}");
+                    assert!(pastate::aa_masks_differ(&r, samples));
+                    // The decode of the draw takes all ones for the Vulkan mask.
+                    assert_eq!(ds::sample_mask_of(!0, !0, samples), Ok([!0, !0]));
                 } else {
-                    assert_eq!(got, Ok([m | 0xFFFF_0000, !0]), "{samples} samples bit {bit} selects no sample");
+                    assert_eq!(ds::sample_mask_of(w0, w1, samples), Ok([m | 0xFFFF_0000, !0]), "{samples} samples bit {bit} selects no sample");
+                    assert_eq!(form, None, "{samples} samples bit {bit} selects no sample: no form");
                 }
             }
         }
     }
-    // Must change nothing: the 16-sample form is `sample_mask`, and the console's all-ones words give the same mask words.
+    // Must change nothing: the 16-sample form is `sample_mask`, and the console's all-ones words give the same mask words and no form.
     assert_eq!(ds::sample_mask_of(same.0, same.1, 16), ds::sample_mask(same.0, same.1));
     assert_eq!(ds::sample_mask_of(!0, !0, 1), Ok([!0, !0]));
+    for samples in [1u32, 2, 4, 8, 16] {
+        for (w0, w1) in [(!0u32, !0u32), (same.0, same.1), (0, 0)] {
+            let mut r = baseline();
+            set(&mut r, 0x28C38, w0);
+            set(&mut r, 0x28C3C, w1);
+            assert_eq!(pastate::aa_masks(&r, samples, true), None, "{samples} samples {w0:#x}: uniform masks, COVERAGE_AA_MASK_ENABLE clear");
+        }
+    }
+}
+
+/// COVERAGE_AA_MASK_ENABLE (row COVPA-0105, PA_SC_CONSERVATIVE_RASTERIZATION_CNTL bit 21; AMD's PAL writes it 1 for the overestimate mode and 0 for the
+/// underestimate): it changes no conservative mode (the off word and RADV's two words with the bit either way are the same modes), and gives a program that reads
+/// the covered-samples input the AA mask's coverage (`cover`), only where the masks are not all ones in the draw's sample bits.
+#[test]
+fn covpa2r2_coverage_aa_mask_enable() {
+    use pastate::{OVER_WORD, UNDER_WORD};
+    let mut r = baseline();
+    set(&mut r, 0x28804, 4 << 24);
+    set(&mut r, 0x28BE0, 1 << 4);
+    for bit21 in [0u32, 1 << 21] {
+        for (word, want) in [(0x6000u32, pastate::Conservative::Off), (OVER_WORD, pastate::Conservative::Over), (UNDER_WORD, pastate::Conservative::Under), (OVER_WORD | 0x6000, pastate::Conservative::Over)] {
+            set(&mut r, 0x28C4C, word | bit21);
+            assert_eq!(pastate::conservative(&r), Ok(want), "{word:#x} bit21 {bit21:#x}");
+        }
+    }
+    // The other named bits still refuse: bit 21 is read apart from them.
+    set(&mut r, 0x28C4C, 1 << 21 | 1 << 22);
+    assert_eq!(pastate::conservative(&r), Err(pastate::refusal::CONSERVATIVE_WORD));
+    for samples in [1u32, 2, 4, 8, 16] {
+        let keep = (1u32 << samples) - 1;
+        for (m0, m1, m2, m3) in [(keep, keep, keep, keep), (keep >> 1, keep >> 1, keep >> 1, keep >> 1), (0, 0, 0, 0), (keep, keep, keep & 1, keep)] {
+            let mut r = baseline();
+            set(&mut r, 0x28C38, m0 | m1 << 16);
+            set(&mut r, 0x28C3C, m2 | m3 << 16);
+            let uniform = m0 == m1 && m1 == m2 && m2 == m3;
+            let full = [m0, m1, m2, m3].iter().all(|&m| m == keep);
+            for bit21 in [0u32, 1 << 21] {
+                set(&mut r, 0x28C4C, 0x6000 | bit21);
+                for reads in [false, true] {
+                    let got = pastate::aa_masks(&r, samples, reads);
+                    let ctx = format!("{samples} samples masks {m0:#x} {m1:#x} {m2:#x} {m3:#x} bit21 {bit21:#x} reads {reads}");
+                    let cover = bit21 != 0 && reads && !full;
+                    if uniform && !cover {
+                        assert_eq!(got, None, "{ctx}");
+                    } else {
+                        let f = got.unwrap_or_else(|| panic!("{ctx}"));
+                        assert_eq!((f.out, f.cover), (!uniform, cover), "{ctx}");
+                    }
+                }
+            }
+        }
+    }
 }

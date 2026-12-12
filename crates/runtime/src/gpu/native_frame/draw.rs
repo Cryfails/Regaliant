@@ -887,6 +887,24 @@ fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
     Ok((classes != 0).then_some((classes, false)))
 }
 
+/// The output forms of the pixel stage a draw needs (`rdna::translate::psout`, `FormKey::out`): the per-pixel AA masks (`pastate::aa_masks`: a `SampleMask`
+/// output where the pixels of a quad differ, the covered-samples input under COVERAGE_AA_MASK_ENABLE) and the depth offset of line and point
+/// primitives (`pastate::para_bias`: a `FragDepth` output). A program that exports depth itself (DB_SHADER_CONTROL.Z_EXPORT_ENABLE, bit 0) has its own
+/// depth replace the offset one (the hardware offsets the interpolated depth the export then replaces), so that draw needs no form. A program ordered
+/// early against its stores (`targets::ps_order` `ByGame`, `EarlyAndLate`, `EarlyOnly`) is `depth_bias_line_point_early_tests`: Vulkan applies a written
+/// depth after the early tests. Per draw: the register tests of the two rules, nothing else for a draw that uses neither.
+fn ps_out_need(regs: &Regs, p: &StageIo, tgt: &Targets, state: &EmitState) -> Result<rdna::translate::psout::PsOut, &'static str> {
+    let reads_coverage = p.form.as_ref().is_some_and(|f| f.tr.spec.ps_input_addr & (1 << 14) != 0);
+    let aa = super::pastate::aa_masks(regs, tgt.raster.samples, reads_coverage);
+    let bias = super::pastate::para_bias(regs, state.topology, tgt.depth.is_some())?;
+    let bias = if bias.is_some() {
+        super::pastate::bias_for_program(bias, targets::ctx(regs, 0x2880C), p.writes_memory != Some(false), crate::gpu::offer_modes::current().early_and_late)?
+    } else {
+        None
+    };
+    Ok(rdna::translate::psout::PsOut { aa, bias })
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -2195,13 +2213,16 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     } else {
         ds::logic_op(rop3)
     }?;
+    // AA masks that differ between the pixels of a quad have no Vulkan sample mask: the draw's is all ones and the pixel stage's form writes each
+    // pixel's own (`pastate::aa_masks`, `forms::FormKey::out`; `second_form` refuses a draw with no pixel stage).
+    let (aa0, aa1) = if super::pastate::aa_masks_differ(regs, t.raster.samples) { (!0, !0) } else { (ctx(regs, 0x28C38), ctx(regs, 0x28C3C)) };
     let seven = Seven {
         sample_mask: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.sample_mask", 0, None))
         {
-            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C), t.raster.samples)
+            ds::admit_sample_mask(&mut evaluation, aa0, aa1, t.raster.samples)
         } else {
-            ds::sample_mask_of(ctx(regs, 0x28C38), ctx(regs, 0x28C3C), t.raster.samples)
+            ds::sample_mask_of(aa0, aa1, t.raster.samples)
         }?,
         alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
@@ -7572,20 +7593,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
-        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
+        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
-        let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
+        let Some(p) = pair.pixel.as_ref() else {
+            // Per-pixel AA masks need the pixel stage's `SampleMask` output (`pastate::aa_masks`), a line or point depth offset its `FragDepth` output.
+            if super::pastate::aa_masks_differ(regs, tgt.raster.samples) {
+                return Err(super::pastate::refusal::AA_MASK_NO_PIXEL_STAGE);
+            }
+            return if super::pastate::para_bias(regs, state.topology, tgt.depth.is_some())?.is_some() {
+                Err(super::pastate::refusal::DEPTH_BIAS_NO_PIXEL_STAGE)
+            } else {
+                Ok(None)
+            };
+        };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        let Some((classes, dual)) = need else { return Ok(None) };
+        let out = ps_out_need(regs, p, tgt, state)?;
+        if need.is_none() && out == Default::default() {
+            return Ok(None);
+        }
+        let (classes, dual) = need.unwrap_or((0, false));
         if dual {
             self.dev.dual_source_ok()?;
         }
         let Some(src) = p.form.as_ref() else {
-            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if need.is_none() { forms::refusal::NO_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
         };
-        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual, out };
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
@@ -7685,7 +7720,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, regs, shadow.as_deref_mut())? {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     visit.scope.translation_draw.form = Some(Arc::clone(&f));

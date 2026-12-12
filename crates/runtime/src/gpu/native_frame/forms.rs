@@ -79,6 +79,9 @@ pub struct FormKey {
     pub rt: Option<u64>,
     pub classes: u16,
     pub dual: bool,
+    /// The pixel stage's output forms Vulkan fixes in the shader (`rdna::translate::psout`): the per-pixel AA masks (a `SampleMask` output, or the
+    /// covered-samples input) and the depth offset of line and point primitives (a `FragDepth` output). The default is the stored form's.
+    pub out: translate::psout::PsOut,
 }
 
 impl FormKey {
@@ -355,9 +358,13 @@ fn build_with(
     // The form's own module is the pixel stage now: its f32 denormals are the device's or not as its own check said.
     p.denorm32_left[1] = pixel_left;
     p.mrt = form_classes(&base.mrt, &spec.mrt, key);
-    p.form = Some(map);
+    // A form of the output forms alone (`FormKey::out`) writes the stored form's colour outputs: its attachments keep the stored program's mapping.
+    if key.classes != 0 || key.dual {
+        p.form = Some(map);
+    }
     let p = Arc::new(p);
-    eprintln!("form_ready pixel={:#x} classes={:#06x} dual={} translate_ms={:.2} create_ms={:.2}", key.pixel, key.classes, key.dual, translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
+    eprintln!("form_ready pixel={:#x} classes={:#06x} dual={} aa_out={} aa_cover={} line_bias={} translate_ms={:.2} create_ms={:.2}", key.pixel, key.classes, key.dual,
+        key.out.aa.is_some_and(|a| a.out), key.out.aa.is_some_and(|a| a.cover), key.out.bias.is_some(), translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
     Ok(p)
 }
 
@@ -439,7 +446,7 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default() };
                 match store.second_form(&FormRequest { key: fk, src, base }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
@@ -481,7 +488,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default() }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {

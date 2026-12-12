@@ -157,6 +157,7 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         vgprs: None,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
+        ps_out: rdna::translate::psout::PsOut::default(),
     }
 }
 

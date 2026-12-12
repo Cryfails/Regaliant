@@ -10,6 +10,7 @@
 use super::regs::Regs;
 use super::targets::ctx;
 pub(in crate::gpu) use crate::gpu::native_pass::direct::part::Conservative;
+pub(in crate::gpu) use rdna::translate::psout::{AaMasks, LineBias};
 use crate::gpu::native_pass::direct::part::{DiscardRects, LineStipple, PaEmit};
 use ash::vk;
 
@@ -23,47 +24,123 @@ pub mod refusal {
     pub const LINE_STIPPLE_UNSOURCED: &str = "line_stipple_unsourced";
     /// A conservative rasterization word that is neither the off form nor one of the two words RADV writes for Vulkan's overestimate and underestimate.
     pub const CONSERVATIVE_WORD: &str = "conservative_word_unsourced";
-    /// PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE set on a draw of line or point primitives with a depth plane and a nonzero polygon offset word: Vulkan's depth
-    /// bias is a polygon's (primsrast, Depth Bias); a line or point gets none. The D3D rule (the offset of a line or point from its own slope) in the
-    /// translated vertex stage would be AMD's bias math in a shader variant (not native), so the draw is named.
-    pub const DEPTH_BIAS_LINE_POINT: &str = "depth_bias_line_point_primitive";
-    /// PA_SC_MODE_CNTL_1.KILL_PIX_POST_HI_Z set with DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL: the game asks the pixel stage to run where the hierarchical Z test fails
-    /// (a stage that writes memory, RADV `radv_shader_graphics.c`) and to kill those pixels; no source orders the two.
-    pub const KILL_PIX_POST_HIZ: &str = "kill_pix_post_hiz_exec_on_hier_fail";
+    /// POLY_OFFSET_PARA_ENABLE set on a draw of line or point primitives with the front and back offset words different: a line or point has no face, and no
+    /// source says which pair the hardware takes (RADV writes none; radeonsi writes the one pair to both).
+    pub const DEPTH_BIAS_PARA_WORDS: &str = "depth_bias_para_words_differ";
+    /// A line or point depth offset (a form that writes `FragDepth`) for a program the game orders early against its stores (DEPTH_BEFORE_SHADER, or an
+    /// early Z_ORDER with EXEC_ON_HIER_FAIL clear): Vulkan applies a written depth after the early tests, which would test the unbiased depth.
+    pub const DEPTH_BIAS_EARLY_TESTS: &str = "depth_bias_line_point_early_tests";
+    /// A line or point depth offset on a draw with no pixel stage: no fragment shader to write `FragDepth` in.
+    pub const DEPTH_BIAS_NO_PIXEL_STAGE: &str = "depth_bias_line_point_no_pixel_stage";
+    /// Per-pixel AA masks (PA_SC_AA_MASK words that differ between the pixels of a quad) on a draw with no pixel stage: no fragment shader to write the
+    /// `SampleMask` output in.
+    pub const AA_MASK_NO_PIXEL_STAGE: &str = "aa_mask_no_pixel_stage";
     /// PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE (bits 30:29) of 3: the register database (`gfx103.json`) names 0 NONE, 1 RTA_INDEX and 2 POPS only.
     pub const BINNER_MAPPING_UNDEFINED: &str = "binner_mapping_undefined";
 }
 
 const SU_SC_MODE_CNTL: u32 = 0x28814;
-const SHADER_CONTROL: u32 = 0x2880C;
 const MODE_CNTL_1: u32 = 0x28A4C;
+const AA_MASK_0: u32 = 0x28C38;
+const AA_MASK_1: u32 = 0x28C3C;
 const BINNER_CNTL_0: u32 = 0x28C44;
 /// PA_SU_POLY_OFFSET_FRONT_SCALE, _FRONT_OFFSET, _BACK_SCALE, _BACK_OFFSET: the four polygon offset words (the clamp, 0x28B7C, is no offset by itself).
 const POLY_OFFSET_WORDS: [u32; 4] = [0x28B80, 0x28B84, 0x28B88, 0x28B8C];
 
-/// POLY_OFFSET_PARA_ENABLE (PA_SU_SC_MODE_CNTL bit 13, best evidence: the field's name, the offset of parallel lines and points): inert unless the draw rasterizes
-/// line or point primitives (a line or point topology; every polygon mode of a triangle topology takes Vulkan's polygon bias, RADV `radv_emit_raster_state`
-/// writes the front and back enables from `depthBiasEnable` for every mode), has a depth plane to bias, and has a nonzero offset word. Then
-/// `depth_bias_line_point_primitive`. Cost: one bit test; the topology compare and four loads only with the bit set.
-pub fn para_bias(regs: &Regs, topology: vk::PrimitiveTopology, depth: bool) -> Result<(), &'static str> {
+/// PA_SU_POLY_OFFSET_DB_FMT_CNTL (0x28B78) and PA_SU_POLY_OFFSET_CLAMP (0x28B7C).
+const POLY_OFFSET_FMT: u32 = 0x28B78;
+const POLY_OFFSET_CLAMP: u32 = 0x28B7C;
+
+/// POLY_OFFSET_PARA_ENABLE (PA_SU_SC_MODE_CNTL bit 13, best evidence: the field's name, the offset of parallel lines and points; radeonsi sets it with
+/// the offset of the point and line polygon modes): the depth offset of the draw's line and point primitives. Inert unless the draw rasterizes line or
+/// point primitives (a line or point topology; every polygon mode of a triangle topology takes Vulkan's polygon bias, RADV `radv_emit_raster_state` writes
+/// the front and back enables from `depthBiasEnable` for every mode), has a depth plane to bias, and has a nonzero offset or scale word.
+/// Then the offset is `LineBias` in the pixel form (`rdna::translate::psout`): Vulkan's depth bias is a polygon's (primsrast, Depth Bias), so a
+/// line or point gets none from the draw state. The words are the front pair (a primitive with no face; the back pair must be the same,
+/// `depth_bias_para_words_differ`), the scale as the factor (RADV writes the slope factor times 16, `radv_emit_depth_bias_state`), the clamp word, and the
+/// unit PA_SU_POLY_OFFSET_DB_FMT_CNTL names (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8; bits above are `depth_bias_format_reserved_bits`).
+/// Cost: one bit test; the topology compare and up to eight loads only with the bit set.
+pub fn para_bias(regs: &Regs, topology: vk::PrimitiveTopology, depth: bool) -> Result<Option<LineBias>, &'static str> {
     if ctx(regs, SU_SC_MODE_CNTL) & (1 << 13) == 0 || !depth {
-        return Ok(());
+        return Ok(None);
     }
     use vk::PrimitiveTopology as T;
     let line_or_point = matches!(topology, T::POINT_LIST | T::LINE_LIST | T::LINE_STRIP | T::LINE_LIST_WITH_ADJACENCY | T::LINE_STRIP_WITH_ADJACENCY);
-    if line_or_point && POLY_OFFSET_WORDS.iter().any(|&a| ctx(regs, a) != 0) {
-        return Err(refusal::DEPTH_BIAS_LINE_POINT);
+    let [front_scale, front_offset, back_scale, back_offset] = POLY_OFFSET_WORDS.map(|a| ctx(regs, a));
+    if !line_or_point || (front_scale == 0 && front_offset == 0 && back_scale == 0 && back_offset == 0) {
+        return Ok(None);
     }
-    Ok(())
+    if (front_scale, front_offset) != (back_scale, back_offset) {
+        return Err(refusal::DEPTH_BIAS_PARA_WORDS);
+    }
+    let fmt = ctx(regs, POLY_OFFSET_FMT);
+    if fmt >> 9 != 0 {
+        return Err(super::drawstate::refusal::DEPTH_BIAS_FORMAT);
+    }
+    if f32::from_bits(front_scale) == 0.0 && f32::from_bits(front_offset) == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(LineBias {
+        offset: front_offset,
+        scale: (f32::from_bits(front_scale) / 16.0).to_bits(),
+        clamp: ctx(regs, POLY_OFFSET_CLAMP),
+        neg: (fmt & 0xFF) as u8 as i8,
+        float_fmt: fmt >> 8 & 1 != 0,
+    }))
 }
 
-/// KILL_PIX_POST_HI_Z (PA_SC_MODE_CNTL_1 bit 14) is inert unless DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9) is set; BIN_MAPPING_MODE (PA_SC_BINNER_CNTL_0
-/// bits 30:29) is scheduling for 0, 1 and 2 (Vulkan's rasterization order and fragment shader interlock hold without it: RADV never writes the field) and
-/// undefined for 3. Cost: three loads and three bit tests.
-pub fn scheduling(regs: &Regs) -> Result<(), &'static str> {
-    if ctx(regs, MODE_CNTL_1) & (1 << 14) != 0 && ctx(regs, SHADER_CONTROL) & (1 << 9) != 0 {
-        return Err(refusal::KILL_PIX_POST_HIZ);
+/// The depth offset `bias` (`para_bias`) a program takes, from its DB_SHADER_CONTROL word `shader`: a program that exports depth itself (Z_EXPORT_ENABLE, bit 0)
+/// has its own depth replace the offset one (the hardware offsets the interpolated depth, which the export then replaces), so it needs no form; a program the game
+/// orders early against its stores (`targets::ps_order` `ByGame`, `EarlyAndLate`, `EarlyOnly`) is `depth_bias_line_point_early_tests`, because Vulkan applies a
+/// written depth after the early tests (fragops, Depth Replacement: it replaces the depth "after the fragment shader") and the early test would see the unbiased
+/// one; a program that writes no memory (no order to see), runs late, or falls back to late takes the form. Cost: a few bit tests.
+pub fn bias_for_program(bias: Option<LineBias>, shader: u32, writes_memory: bool, early_and_late: bool) -> Result<Option<LineBias>, &'static str> {
+    use super::targets::PsOrder;
+    let Some(b) = bias else { return Ok(None) };
+    if shader & 1 != 0 {
+        return Ok(None);
     }
+    match super::targets::ps_order(shader, writes_memory, early_and_late) {
+        PsOrder::Unseen | PsOrder::Late | PsOrder::LateFallback => Ok(Some(b)),
+        PsOrder::ByGame | PsOrder::EarlyAndLate | PsOrder::EarlyOnly => Err(refusal::DEPTH_BIAS_EARLY_TESTS),
+    }
+}
+
+/// The per-pixel AA masks (PA_SC_AA_MASK_X0Y0_X1Y0 at 0x28C38 and PA_SC_AA_MASK_X0Y1_X1Y1 at 0x28C3C: the masks of the pixels X0Y0, X1Y0, X0Y1 and X1Y1
+/// of a quad, 16 bits each) of a draw of `samples` samples, as the pixel stage's form needs them (`AaMasks`), or None when the stored form serves:
+/// * masks that differ in a sample bit between the pixels of a quad: Vulkan's sample mask is one mask for all pixels (`drawstate::sample_mask_of` then
+///   takes all ones), so the form writes the `SampleMask` output of the pixel's quad position (`out`; Vulkan, interfaces, SampleMask: "Values written to the
+///   SampleMask built-in in the Output storage class will be used by the multisample coverage operation");
+/// * COVERAGE_AA_MASK_ENABLE (PA_SC_CONSERVATIVE_RASTERIZATION_CNTL bit 21, AMD's PAL writes it for the overestimate mode: the AA mask applies to the
+///   coverage the pixel stage sees; Vulkan's `SampleMask` input is the coverage "calculated by fragment operations that executed prior to fragment
+///   shading", before the sample mask test, so the mask is not in it) with masks that are not all ones in the draw's sample bits, for a program that
+///   reads the covered-samples input (`reads_coverage`): the form ANDs the input with the mask (`cover`).
+/// Bits above the sample count select no sample and are dropped from the key. Cost: four compares per draw; nothing else for the full mask.
+pub fn aa_masks(regs: &Regs, samples: u32, reads_coverage: bool) -> Option<AaMasks> {
+    let (w0, w1) = (ctx(regs, AA_MASK_0), ctx(regs, AA_MASK_1));
+    let keep = if samples >= 16 { 0xFFFF } else { (1u32 << samples) - 1 };
+    let masks = [(w0 & 0xFFFF) & keep, (w0 >> 16) & keep, (w1 & 0xFFFF) & keep, (w1 >> 16) & keep];
+    let out = masks.iter().any(|&m| m != masks[0]);
+    let cover = ctx(regs, CONSERVATIVE) & (1 << 21) != 0 && reads_coverage && masks.iter().any(|&m| m != keep);
+    (out || cover).then_some(AaMasks { masks: masks.map(|m| m as u16), out, cover })
+}
+
+/// Whether the draw's AA masks differ between the pixels of a quad in a sample bit (the draw needs the form's `SampleMask` output).
+pub fn aa_masks_differ(regs: &Regs, samples: u32) -> bool {
+    aa_masks(regs, samples, false).is_some_and(|a| a.out)
+}
+
+/// KILL_PIX_POST_HI_Z (PA_SC_MODE_CNTL_1 bit 14) with DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9): the pixel program runs where the hierarchical Z test
+/// fails and the pixels it ran for are then killed ("kill pixels after the hierarchical Z test", the register database's field name; RADV sets
+/// EXEC_ON_HIER_FAIL for a program that writes memory, `radv_shader_graphics.c`, so the program's stores happen for pixels the hierarchical test rejects).
+/// That is Vulkan's order for a program that writes storage resources and declares no early test: "A fragment shader must not be executed if a fragment
+/// operation that executes before fragment shading discards the fragment", and the depth test is a fragment operation that follows shading (fragops), so
+/// the program runs for every fragment and the tests, which kill the pixels, follow it: `targets::ps_order` is `Late` whenever EXEC_ON_HIER_FAIL is set (for
+/// a program that writes memory; one that writes none shows no order). So the pair of bits is the late order the draw already has, and no refusal remains for it. The bit
+/// alone, or with EXEC_ON_HIER_FAIL clear, changes no pixel either (a pixel the hierarchical test rejects is rejected again by the exact test, whichever
+/// pixels the hierarchical stage is told to kill). BIN_MAPPING_MODE (PA_SC_BINNER_CNTL_0 bits 30:29) is scheduling for 0, 1 and 2 (Vulkan's rasterization
+/// order and fragment shader interlock hold without it: RADV never writes the field) and undefined for 3. Cost: one load and one bit test.
+pub fn scheduling(regs: &Regs) -> Result<(), &'static str> {
     if (ctx(regs, BINNER_CNTL_0) >> 29) & 3 == 3 {
         return Err(refusal::BINNER_MAPPING_UNDEFINED);
     }
@@ -343,19 +420,21 @@ pub const UNDER_WORD: u32 = 1 << 1 | 1 << 5 | 7 << 22;
 /// The conservative rasterization mode of a draw (VK_EXT_conservative_rasterization): the off form (neither enable set, none of the three overrides, the
 /// coverage mask enable clear; NULL_SQUAD_AA_MASK_ENABLE either value: RADV writes 1 for its off form, the console's clear state 0, and the field is
 /// no more than the null primitive's mask) is `Off`; exactly RADV's overestimate word and underestimate word (with the two companion fields) are `Over`
-/// and `Under`; any other word with an enable or an override set is `conservative_word_unsourced`. Cost: one bit test for the off form.
+/// and `Under`; any other word with an enable or an override set is `conservative_word_unsourced`. COVERAGE_AA_MASK_ENABLE (bit 21) is none of the mode's
+/// words: AMD's PAL writes it 1 with the overestimate mode and 0 with the underestimate and RADV leaves it 0, and it only decides whether the AA mask is in the
+/// coverage the pixel stage reads (`aa_masks`), so every mode takes either value of it. Cost: one bit test for the off form.
 pub fn conservative(regs: &Regs) -> Result<Conservative, &'static str> {
     let word = ctx(regs, CONSERVATIVE);
     let on = word & (1 | 1 << 5) != 0;
     if !on {
-        return if word & (1 << 21 | 7 << 22) == 0 { Ok(Conservative::Off) } else { Err(refusal::CONSERVATIVE_WORD) };
+        return if word & (7 << 22) == 0 { Ok(Conservative::Off) } else { Err(refusal::CONSERVATIVE_WORD) };
     }
     // The companion fields RADV writes with the mode.
     if (ctx(regs, DB_EQAA) >> 24) & 7 != 4 || ctx(regs, AA_CONFIG) & (1 << 4) == 0 {
         return Err(refusal::CONSERVATIVE_WORD);
     }
     // The fields no word of RADV sets are compared as well: the words are exact (bits of the other fields are the register's own and RADV writes zeros).
-    match word & !(1 << 13 | 1 << 14) {
+    match word & !(1 << 13 | 1 << 14 | 1 << 21) {
         w if w == OVER_WORD => Ok(Conservative::Over),
         w if w == UNDER_WORD => Ok(Conservative::Under),
         _ => Err(refusal::CONSERVATIVE_WORD),
@@ -366,6 +445,8 @@ pub fn conservative(regs: &Regs) -> Result<Conservative, &'static str> {
 pub struct PaDecision {
     pub emit: PaEmit,
     pub scissor: Option<[i32; 4]>,
+    /// The depth offset of a line or point draw (`para_bias`): the pixel form's, once the program is known (`draw::second_form`).
+    pub bias: Option<LineBias>,
 }
 
 /// All three and the covpa2r rules (`para_bias`, `scheduling`), the first refusal by name. `topology`, `polygon` and `depth` (a depth plane is bound) are the draw's.
@@ -373,7 +454,7 @@ pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::Polygon
     let clip = cliprect(regs)?;
     let stipple = line_stipple(regs, topology, polygon)?;
     let conservative = conservative(regs)?;
-    para_bias(regs, topology, depth)?;
+    let bias = para_bias(regs, topology, depth)?;
     scheduling(regs)?;
-    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative }, scissor: clip.scissor })
+    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative }, scissor: clip.scissor, bias })
 }

@@ -11,6 +11,8 @@ pub(super) mod planes;
 pub(super) mod depth_lend;
 #[path = "msaaimg.rs"]
 pub(super) mod msaaimg;
+#[path = "plane_msaa.rs"]
+pub(super) mod plane_msaa;
 
 #[derive(Default)]
 pub(super) struct DepthBindings {

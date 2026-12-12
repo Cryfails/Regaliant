@@ -506,6 +506,8 @@ pub(crate) fn depth_import_preflight() -> WitnessBatch {
         verify(&rig, target, Err(plane.storage_error()));
         rig.0.active.surfaces.get_mut(&base).unwrap().dcc = false;
     }
+    // The multisample cases are the no-route case: the made-up device offers no multisample plane move (`plane_msaa.rs`).
+    rig.0.refills.plane_msaa = Some(crate::gpu::native_frame::images::plane_msaa::PlaneMsaaOffer::NONE);
     for samples in [2, 4, 8] {
         let multisample = TargetSpec { samples, ..target };
         for base in [DEPTH, STENCIL] { rig.0.active.surfaces.get_mut(&base).unwrap().samples = samples; }

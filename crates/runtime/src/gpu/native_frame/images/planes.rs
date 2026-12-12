@@ -393,9 +393,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.wrote(base, e) {
             return rdna::decide!(P, evaluation, "image.depth.import.unwritten", ImportDecision::pass("unwritten_plane"));
         }
-        if t.samples != 1 {
+        // A written multisampled plane image goes back sample for sample (`plane_msaa.rs`: the maintenance8 copy, or the sample pass where it is
+        // exact); a plane with no route keeps the refusal, now named by what is missing (the count and format pair, or the route's own name).
+        if t.samples != 1
+            && let Err(why) = plane_msaa::route(self.plane_msaa_offer(), plane_msaa::Dir::Import, which, t.format, f.format, t.samples)
+        {
             return rdna::decide!(P, evaluation, "image.depth.import.multisample",
-                ImportDecision::refuse("written_multisample_source", name::IMAGE_MSAA_COPY));
+                ImportDecision::refuse("written_multisample_source", why));
         }
         // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
         // packed 32-bit float, and the stencil plane is S8_UINT.
@@ -478,7 +482,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>,
     ) -> Result<(), &'static str> {
         let mut rest = planes;
-        while let Some((base, plane, old)) = rest.pop() {
+        while let Some((base, plane, mut old)) = rest.pop() {
             if plane == PlaneOf::StencilKept {
                 // The lent depth image keeps its own stencil aspect: the colour copy of the plane is dropped, nothing is copied.
                 self.bury(old);
@@ -489,7 +493,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.bury(old);
                 continue;
             }
-            if let Err(why) = self.import_plane(io, t, plane, &old) {
+            if let Err(why) = self.import_plane(io, t, plane, &mut old) {
                 // The depth image holds the save, not what the plane image held: it is not kept, and the images go back.
                 rest.push((base, plane, old));
                 return rdna::decide!(P, evaluation, "draw.target.import_planes.refused", Err(self.put_back_planes(rest, why)));
@@ -564,7 +568,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             || s.base_level != 0
             || e.layers < s.layers
             || s.dcc
-            || !matches!(s.dim, Dim::D2 | Dim::D2Array)
+            || !(if e.samples == 1 { matches!(s.dim, Dim::D2 | Dim::D2Array) } else { matches!(s.dim, Dim::D2Msaa | Dim::D2MsaaArray) && s.samples == e.samples })
             || format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR) != Some(texel)
             || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
         {
@@ -583,8 +587,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             None
         };
+        // A multisampled plane goes to its colour image sample for sample (`plane_msaa.rs`): the route of each plane is proved here, before anything
+        // is taken, so a refusal changes nothing. One sample keeps the buffer route below, byte for byte.
         if e.samples != 1 {
-            return Err(name::IMAGE_MSAA_COPY);
+            let offer = self.plane_msaa_offer();
+            plane_msaa::route(offer, plane_msaa::Dir::Export, DsPlane::Depth, e.format, s.format, e.samples)?;
+            if stencil_at.is_some() {
+                plane_msaa::route(offer, plane_msaa::Dir::Export, DsPlane::Stencil, e.format, vk::Format::R8_UINT, e.samples)?;
+            }
         }
         e.check_texture_plane(DsPlane::Depth, s, true)?;
         // An HTILE-backed plane (a store through a T# with no compression, `decide_texture_range`): the copy reads the native
@@ -596,8 +606,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if stencil_at.is_some() {
             e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, e.layers))?;
         }
-        let (layers, extent, stencil_sw, e_levels) = (e.layers, (e.width, e.height), e.stencil_sw_mode, e.levels);
-        let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
+        let (layers, extent, stencil_sw, e_levels, e_samples) = (e.layers, (e.width, e.height), e.stencil_sw_mode, e.levels, e.samples);
+        let Some(mut old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
         // The colour images are made by a clear, not from the save (`dcc_clear`): the copies overwrite every texel, so nothing of
         // the save is read, nothing is uploaded and no hole is named for the creation.
         let zero = vk::ClearColorValue { uint32: [0; 4] };
@@ -614,7 +624,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         if let Some(sbase) = stencil_at {
             let desc = SurfaceDesc { sw_mode: stencil_sw, format: 1, width: extent.0, height: extent.1, levels: 1, slices: layers, linear_pitch: None };
-            let layout = NativeLayout::for_game(&desc);
+            let samples = e_samples;
+            let layout = if samples > 1 { NativeLayout::for_game_msaa(&desc, samples) } else { NativeLayout::for_game(&desc) };
             let plan = Plan {
                 base: sbase,
                 format: vk::Format::R8_UINT,
@@ -637,7 +648,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
-                samples: 1,
+                samples,
                 locations: false,
             };
             let kept = self.keep_rows(sbase, layers);
@@ -678,11 +689,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.restore_rows(base, kept);
         made.push(base);
-        if let Err(why) = self.export_plane(io, &old_entry, base, vk::ImageAspectFlags::DEPTH) {
+        if let Err(why) = self.export_plane(io, &mut old_entry, base, vk::ImageAspectFlags::DEPTH) {
             return Err(fail(self, old_entry, &made, why));
         }
         if let Some(sbase) = stencil_at {
-            if let Err(why) = self.export_plane(io, &old_entry, sbase, vk::ImageAspectFlags::STENCIL) {
+            if let Err(why) = self.export_plane(io, &mut old_entry, sbase, vk::ImageAspectFlags::STENCIL) {
                 return Err(fail(self, old_entry, &made, why));
             }
         }
@@ -721,8 +732,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.lend_stencil(base, sbase, range);
         }
         self.contents.grown += 1;
+        let how = if e_samples > 1 { format!("sample for sample ({e_samples} samples)") } else { "through a buffer".to_owned() };
         self.fill_line(format!(
-            "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",
+            "plane export of {base:#x}: depth plane {}x{} x{} copied {how} to a colour image{}",
             s.t.width,
             s.t.height,
             layers,
@@ -733,11 +745,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The copy of [`NativeImages::depth_plane_to_colour`]: the `aspect` (depth or stencil) of `old` into the colour image now held
     /// at `base`.
-    fn export_plane(&mut self, io: &mut Io<'_>, old: &Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+    fn export_plane(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
-        // The plane goes through a buffer: Vulkan's buffer copies take a one-sample image only.
-        if old.samples > 1 || new.samples > 1 {
+        // The plane goes through a buffer: Vulkan's buffer copies take a one-sample image only. A multisampled plane moves sample for
+        // sample instead (`plane_msaa.rs`).
+        if old.samples != new.samples {
             return Err(name::IMAGE_MSAA_COPY);
+        }
+        if old.samples > 1 {
+            return self.export_plane_msaa(io, old, base, aspect);
         }
         let texel = format_table::aspect_bytes(old.format, aspect).ok_or(name::SURFACE_ALIAS)?;
         if format_table::aspect_bytes(new.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
@@ -772,7 +788,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &Entry) -> Result<(), &'static str> {
+    fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
         let aspect = match plane {
             PlaneOf::Depth => vk::ImageAspectFlags::DEPTH,
             PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
@@ -787,8 +803,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !new.aspect.contains(aspect) || old.levels != new.levels || old.layers > new.layers {
             return Err(name::SURFACE_ALIAS);
         }
-        if old.samples > 1 || new.samples > 1 {
+        if old.samples != new.samples {
             return Err(name::IMAGE_MSAA_COPY);
+        }
+        if old.samples > 1 {
+            return self.import_plane_msaa(io, t, plane, old);
         }
         let (new_image, new_aspect) = (new.image, new.aspect);
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
@@ -813,6 +832,90 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.fill_line(format!("plane import {aspect:?} of {:#x}: {:?} {}x{} x{} copied through a buffer ({} KiB)", t.base, old.format, old.width, old.height, old.layers, bytes >> 10));
         Ok(())
+    }
+
+    /// The multisample half of [`NativeImages::export_plane`]: the `aspect` of the multisampled depth image `old` into the multisampled colour image at
+    /// `base`, sample for sample (`plane_msaa.rs`: the maintenance8 copy, else the sample pass). The route was proved by `depth_plane_to_colour`
+    /// before anything was taken; it is read again here (a pure match). Cost: see `plane_msaa.rs`.
+    fn export_plane_msaa(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+        let plane = if aspect == vk::ImageAspectFlags::STENCIL { DsPlane::Stencil } else { DsPlane::Depth };
+        let offer = self.plane_msaa_offer();
+        let Some(new) = self.active.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
+        if new.levels != old.levels || new.layers != old.layers || new.samples != old.samples {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let route = plane_msaa::route(offer, plane_msaa::Dir::Export, plane, old.format, new.format, old.samples)?;
+        let (depth, colour) = (plane_msaa::Side::of(old), plane_msaa::Side::of(new));
+        match route {
+            plane_msaa::Route::Copy => plane_msaa::record_copy(io.rec, plane_msaa::Dir::Export, plane, &depth, &colour),
+            plane_msaa::Route::Pass { sample_rate, stencil_ref } => {
+                let (src_views, dst_views) = Self::pass_views(old, new, base, plane, plane_msaa::Dir::Export)?;
+                plane_msaa::record_pass(io.rec, &plane_msaa::Pass {
+                    dir: plane_msaa::Dir::Export, plane, depth, colour, depth_format: old.format, colour_format: new.format, samples: old.samples,
+                    sample_rate, stencil_ref, float32_exact: offer.float32_exact,
+                    src_views: &src_views, dst_views: &dst_views, pattern: None,
+                })
+            }
+        }
+    }
+
+    /// The multisample half of [`NativeImages::import_plane`]: the written colour image `old` into the `plane` of the depth image bound at `t.base`.
+    /// The depth image's held sample pattern is checked as the depth restore checks it (`image_depth_sample_locations_unsupported` when none
+    /// is held), and recorded as rendered where the plane was written by a draw.
+    fn import_plane_msaa(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
+        let which = match plane {
+            PlaneOf::Depth => DsPlane::Depth,
+            PlaneOf::Stencil => DsPlane::Stencil,
+            PlaneOf::StencilKept => return Err(name::SURFACE_ALIAS),
+        };
+        let offer = self.plane_msaa_offer();
+        let requested = self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern);
+        let Some(new) = self.active.surfaces.get_mut(&t.base) else { return Err(name::IMAGE_CREATE) };
+        let route = plane_msaa::route(offer, plane_msaa::Dir::Import, which, new.format, old.format, new.samples)?;
+        let pattern = super::depth_layout::depth_restore::selected_pattern(new, &*io.rec, requested)?;
+        let (depth, colour) = (plane_msaa::Side::of(new), plane_msaa::Side::of(old));
+        let aspect = if which == DsPlane::Stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        match route {
+            plane_msaa::Route::Copy => {
+                plane_msaa::record_copy(io.rec, plane_msaa::Dir::Import, which, &depth, &colour)?;
+                for layer in 0..old.layers {
+                    io.rec.depth_image_rendered(new.image, super::depth_layout::depth_restore::subresource(layer), pattern, aspect);
+                }
+            }
+            plane_msaa::Route::Pass { sample_rate, stencil_ref } => {
+                let (src_views, dst_views) = Self::pass_views(old, new, t.base, which, plane_msaa::Dir::Import)?;
+                plane_msaa::record_pass(io.rec, &plane_msaa::Pass {
+                    dir: plane_msaa::Dir::Import, plane: which, depth, colour, depth_format: new.format, colour_format: old.format, samples: new.samples,
+                    sample_rate, stencil_ref, float32_exact: offer.float32_exact,
+                    src_views: &src_views, dst_views: &dst_views, pattern: Some((pattern, new.locations)),
+                })?;
+            }
+        }
+        self.fill_line(format!("plane import {aspect:?} of {:#x}: {:?} {}x{} x{} copied sample for sample ({} samples)", t.base, old.format, old.width, old.height, old.layers, old.samples));
+        Ok(())
+    }
+
+    /// One 2D view of each layer of both images of a pass, through the entries' view caches: the source's sampled view (the plane's aspect for a depth
+    /// image, colour for the colour image) and the destination's attachment view (colour, or the stencil aspect of the depth image).
+    fn pass_views(old: &mut Entry, new: &mut Entry, base: u64, plane: DsPlane, dir: plane_msaa::Dir) -> Result<(Vec<vk::ImageView>, Vec<vk::ImageView>), &'static str> {
+        let (depth, colour) = if dir == plane_msaa::Dir::Export { (old, new) } else { (new, old) };
+        let aspect = if plane == DsPlane::Stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let key = |format: vk::Format, aspect: vk::ImageAspectFlags, layer: u32, purpose: Purpose| ViewKey {
+            ty: vk::ImageViewType::TYPE_2D.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (layer, 1), purpose, min_lod: 0,
+        };
+        let layers = depth.layers.min(colour.layers);
+        let mut src = Vec::with_capacity(layers as usize);
+        let mut dst = Vec::with_capacity(layers as usize);
+        for layer in 0..layers {
+            if dir == plane_msaa::Dir::Export {
+                src.push(NativeImages::<NoDiag>::view_in(depth, base, key(depth.format, aspect, layer, Purpose::Sampled))?);
+                dst.push(NativeImages::<NoDiag>::view_in(colour, base, key(colour.format, vk::ImageAspectFlags::COLOR, layer, Purpose::Color))?);
+            } else {
+                src.push(NativeImages::<NoDiag>::view_in(colour, base, key(colour.format, vk::ImageAspectFlags::COLOR, layer, Purpose::Sampled))?);
+                dst.push(NativeImages::<NoDiag>::view_in(depth, base, key(depth.format, aspect, layer, Purpose::Depth))?);
+            }
+        }
+        Ok((src, dst))
     }
 
     /// The image at `base` made larger: the same base, format, size and level count with `layers` layers (a later slice's

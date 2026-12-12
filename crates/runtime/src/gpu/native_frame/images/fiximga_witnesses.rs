@@ -468,6 +468,8 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         images.active.surfaces.clear();
         images.depth_bindings.stencil_of.clear();
         images.refills.transfer_caps = Some(TransferCaps::of_device(!matches!(source, Source::Restricted)));
+        // The multisample witnesses are the no-route case (`plane_msaa.rs` has its own tests of every offer): the made-up device offers none.
+        images.refills.plane_msaa = Some(plane_msaa::PlaneMsaaOffer::NONE);
         images.depth_bindings.lent = Default::default();
         let lent = matches!(source, Source::Lent);
         let t = TargetSpec { samples: if matches!(source, Source::Multisample) { 2 } else { 1 }, compressed: lent, ..target };

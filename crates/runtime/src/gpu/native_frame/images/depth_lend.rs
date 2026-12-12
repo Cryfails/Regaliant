@@ -18,27 +18,29 @@
 //! newer than the lend's stamp (a lend carried from an earlier frame: none at all), no skipped writer is over it, the frame-start
 //! facts name no unknown writer, no refused or skipped command range over it and no changed 64 KiB block of the save under it
 //! (a CPU or DMA write); the same checks run again at the bind inside a frame (`lend_matches`). The colour image that took the
-//! plane must still be the image at the base (same `VkImage`, same layer count and one level, one sample), and the new bind's
+//! plane must still be the image at the base (same `VkImage`, same layer count and one level, the lent image's own sample count), and the new bind's
 //! layout must match the lent image's (`DepthLayout::check_rebind`: the whole `Htile`: base, stride, pipe alignment, stencil
 //! flag). Any other case leaves the lend unused, and the earlier route runs and refuses by its own name.
 //!
-//! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of one sample, any layer count, D16, D32 and D32S8
+//! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of any layer count and of one sample or of 2, 4 or 8
 //! (every level of the depth plane goes to the same level of the colour image, one copy region per level, `level_plane_regions`; the
 //! stencil plane, of one level, goes to its own 8-bit colour image with one layer per depth layer, and the lent image keeps its
-//! stencil aspect, every layer, which the bind copies the 8-bit bytes back into). Of those, the HTILE-backed images are lent. A plane
-//! HTILE tiles (`stencil_tiled`, TILE_STENCIL_DISABLE clear) is lent too (`StencilLend`): its bytes are a plane of memory of their own
+//! stencil aspect, every layer, which the bind copies the 8-bit bytes back into), D16, D32 and D32S8. Of those, the HTILE-backed images are lent.
+//! A plane HTILE tiles (`stencil_tiled`, TILE_STENCIL_DISABLE clear) is lent too (`StencilLend`): its bytes are a plane of memory of their own
 //! whether HTILE tiles it or not (Mesa `ac_init_gfx9_ds_surface`, used for GFX10 and GFX10.3: `db_stencil_base = va + stencil_offset`
 //! and the stencil `SW_MODE` are set apart from `htile_stencil_disabled`, which only adds the plane's state to the HTILE:
 //! `S_02803C_TILE_STENCIL_DISABLE`), so the same proof holds as for the depth plane (no writer of the HTILE or of the stencil plane's
 //! memory since the lend, in every frame it is carried), and the bind drops the 8-bit copy, no one having written it, keeping the lent
 //! image's own stencil aspect. A plain plane (no HTILE) is NOT lent, on purpose: it has no metadata the colour image cannot hold, so
 //! `PlaneLayout::colour_source` proves its storage again (`is_plain`) and the bind makes its image from the colour bytes as before:
-//! keeping a second image for it would cost memory for no result. Still named refusals: sample counts over one stay the export's own
-//! refusal (`image_msaa_copy`): Vulkan spec, `vkCmdCopyImageToBuffer`, VUID-vkCmdCopyImageToBuffer-srcImage-00188 says the source
-//! image must have a sample count of `VK_SAMPLE_COUNT_1_BIT`, and the plane goes through a buffer (the PC route is a sample-rate pass
-//! or, where `shaderStorageImageMultisample` is offered, a compute pass: not built); a depth image of several levels is exported but
-//! never lent or bound back (a depth bind names one level and an HTILE layout has one level, `Htile` check in `depth_layout.rs`), so
-//! the later bind of a one-level target over its colour image keeps the reshape rule's named refusal.
+//! keeping a second image for it would cost memory for no result. Multisampled planes (`plane_msaa.rs`, fourth pass): Vulkan gives the buffer
+//! copies a one-sample image only (VUID-vkCmdCopyImageToBuffer-srcImage-00188), so the samples move image to image, sample for sample: one
+//! `vkCmdCopyImage` where `VK_KHR_maintenance8` is enabled, else a full-screen pass at sample rate (or one draw a sample) that fetches sample `i`
+//! of the source and writes sample `i` of the destination, where that is exact; the compute pass the first text named is not built (a depth
+//! format has no storage-image feature, so the import has none, and the export's pass serves every device the compute pass would). A multisampled
+//! colour image is the image at the base while its sample count is the lent image's own (`lend_matches`). A depth image of several levels is
+//! exported but never lent or bound back (a depth bind names one level and an HTILE layout has one level, `Htile` check in `depth_layout.rs`),
+//! so the later bind of a one-level target over its colour image keeps the reshape rule's named refusal.
 //!
 //! Cost per frame. CPU: with no lend, one `is_empty` per depth bind, per frame start and per retire. With one: per bind a map
 //! lookup, a homes walk of the HTILE range and a layout compare; per frame start one homes walk, one range-set lookup and one
@@ -130,7 +132,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some(l) = self.depth_bindings.lent.lent.get(&base) else { return false };
         let d = &l.depth;
-        if l.colour != colour.image || colour.layers != d.layers || colour.levels != d.levels || colour.samples != 1 {
+        if l.colour != colour.image || colour.layers != d.layers || colour.levels != d.levels || colour.samples != d.samples {
             return false;
         }
         if d.made != Made::Depth || (d.format, d.width, d.height, d.samples) != (t.format, t.width, t.height, t.samples)

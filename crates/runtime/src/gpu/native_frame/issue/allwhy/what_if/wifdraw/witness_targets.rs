@@ -1048,6 +1048,8 @@ fn import_preflight_cases(record: &mut dyn FnMut(&Scope)) {
     verify(&rig, t, proof, Err(IMAGE_REFILL_DEPTH_RANGE), &[depth_fail]);
     rig.0.refills.transfer_caps = Some(TransferCaps { depth_range_unrestricted: true, ..TransferCaps::default() });
     verify(&rig, t, proof, Ok(()), &[depth_ok, stencil_ok]);
+    // The multisample cases below are the no-route case: the made-up device offers no multisample plane move (`plane_msaa.rs`).
+    rig.0.refills.plane_msaa = Some(crate::gpu::native_frame::images::plane_msaa::PlaneMsaaOffer::NONE);
     for count in [2, 4, 8] {
         let msaa = TargetSpec { samples: count, ..t };
         rig.0.active.surfaces.get_mut(&DEPTH).unwrap().samples = count;

@@ -98,7 +98,7 @@ fn repacked() {
     l.tile_mip(&want, 0, 0, &mut cpu_back).unwrap();
     let got = unsafe { std::slice::from_raw_parts(back.ptr, ss) };
     assert!(got == &cpu_back[..], "repacked tile differs from the CPU's at byte {:?}", got.iter().zip(&cpu_back).position(|(a, b)| a != b));
-    eprintln!("devalias3m: device {}: repacked 10_10_10_2 {W}x{H} layer ({} MB): detile {:.0} us, tile {:.0} us (the unrepacked kernels cost the same: 2 ALU ops per dword)", device_name(), ss >> 20, us[0], us[1]);
+    eprintln!("devalias3m: device {}: repacked 10_10_10_2 {W}x{H} layer ({} MB): detile {:.0} us, tile {:.0} us", device_name(), ss >> 20, us[0], us[1]);
     let _ = c;
 }
 

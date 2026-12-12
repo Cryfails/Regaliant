@@ -116,7 +116,7 @@ fn repacked_partner_and_writer_are_owed_both_ways() {
     let fam = |e: &Entry| crate::gpu::native_frame::images::ledger::family_of(e);
     let (plain, packed) = (entry(A, layout_of(27, 56, 64, 64, 1, 1), RGBA8.1, Made::Color, 1, 1), entry(A, layout_of(27, 44, 64, 64, 1, 1), PACKED.1, Made::Color, 1, 1));
     assert_eq!(transfer_between(&fam(&packed), &fam(&plain), TransferCaps::default()), Transfer::Refuse(name::IMAGE_REPACK_TRANSFER));
-    assert_eq!(handoff_transfer(&packed, &plain, TransferCaps::default()), Transfer::ViaArena);
+    assert!(!matches!(handoff_transfer(&packed, &plain, TransferCaps::default()), Transfer::Refuse(_)), "the repack is the kernels' business in a handoff");
     // A repacked layout whose element is not 4 bytes cannot occur: the kernels' rotate bit is for a 32-bit element (`device_words` has no words).
     for id in 44u16..=49 {
         let l = layout_of(27, id, 64, 64, 1, 1);
@@ -155,35 +155,37 @@ fn refused_transfer_follows_the_report() {
     }
 }
 
-/// The refill plan of an owed multisampled partner: served where the device reports the storage use and the kernels, `image_msaa_copy_unserved`
-/// (the same name and order as before) where it does not; the cells and the syncs are those of a one-sample partner.
+/// The refill plan of a multisampled partner: the sample gate of `refill_plan_with` is served where the device reports the storage use and the
+/// kernels (`msaa_refill_served`) and is `image_msaa_copy_unserved` (the same name and order as before) where it is not; a one-sample partner's
+/// plan does not depend on the multisample facts. (No device here: a plan that reached a layer sync of a multisampled image would ask the
+/// device, so the cells are marked by a buffer write that the arena holds whole and the plan has nothing to sync.)
 #[test]
 fn refill_plan_msaa() {
-    let ss = layout_of(27, 56, 128, 128, 1, 1).slice_size;
-    for (storage, kernels) in [(false, false), (true, false), (false, true), (true, true)] {
-        let c = caps(kernels);
-        let (mut s, p, marked) = handoff(c, (RGBA8.0, RGBA8.1, 1, false), (RGBA8.0, RGBA8.1, 4, storage));
-        if !(storage && kernels) {
-            // Never owed: today's mark, so nothing to plan, and a read of the cell is named by its unproven contents as before.
-            assert!(marked.is_empty());
+    let layout = layout_of(27, 56, 128, 128, 1, 1);
+    let ss = layout.slice_size;
+    for samples in [1u32, 2, 4, 8] {
+        for (storage, kernels) in [(false, false), (true, false), (false, true), (true, true)] {
+            let c = caps(kernels);
+            let mut s = NativeImages::new();
+            s.refills.transfer_caps = Some(c);
+            let mut e = entry(A, layout.clone(), RGBA8.1, Made::Color, 1, 8);
+            (e.samples, e.msaa_storage) = (samples, storage);
+            s.surf_insert(A, e);
+            s.link_overlaps(A);
+            s.contents.ledger.record_levels(A, 0, 0, (0, 8));
+            let arena = Arn::new(A, 12 * ss as usize);
+            arena.record_device_write(GuestRange { base: A, len: 2 * ss });
+            ImageStore::memory_written(&mut s, GuestRange { base: A, len: 2 * ss });
+            let served = owed::msaa_refill_served(&s.active.surfaces[&A], c);
+            assert_eq!(served, samples > 1 && storage && kernels, "samples {samples}, storage {storage}, kernels {kernels}");
+            let planned = s.refill_plan(&arena, A, (0, 0), (0, 8), c, &|| true);
+            if samples > 1 && !served {
+                assert_eq!(planned.unwrap_err(), name::IMAGE_MSAA_COPY, "samples {samples}, storage {storage}, kernels {kernels}");
+            } else {
+                let plan = planned.unwrap().unwrap();
+                assert_eq!(plan.cells.iter().map(|x| (x.level, x.layer)).collect::<Vec<_>>(), owed_cells(), "samples {samples}, storage {storage}, kernels {kernels}");
+            }
             s.active.surfaces.clear();
-            continue;
         }
-        assert_eq!(marked, owed_cells());
-        let arena = Arn::new(A, 12 * ss as usize);
-        let planned = s.refill_plan(&arena, p, (0, 0), (0, 8), c, &|| true).unwrap().unwrap();
-        assert_eq!(planned.cells.iter().map(|x| (x.level, x.layer)).collect::<Vec<_>>(), owed_cells());
-        // The same plan on a device that lost the kernels: refused by the name the multisample copy always had.
-        assert_eq!(s.refill_plan(&arena, p, (0, 0), (0, 8), caps(false), &|| true).unwrap_err(), name::IMAGE_MSAA_COPY);
-        // And an image made without the storage use is refused the same way whatever the report.
-        s.active.surfaces.get_mut(&p).unwrap().msaa_storage = false;
-        assert_eq!(s.refill_plan(&arena, p, (0, 0), (0, 8), c, &|| true).unwrap_err(), name::IMAGE_MSAA_COPY);
-        s.active.surfaces.clear();
     }
-    // Must change nothing: a one-sample partner's plan does not depend on the multisample facts.
-    let (mut s, p, _) = handoff(caps(false), (RGBA8.0, RGBA8.1, 1, false), (RGBA8.0, RGBA8.1, 1, false));
-    let arena = Arn::new(A, 12 * ss as usize);
-    assert!(owed::msaa_refill_served(&s.active.surfaces[&p], caps(true)) == false);
-    assert!(s.refill_plan(&arena, p, (0, 0), (0, 8), caps(false), &|| true).unwrap().is_some());
-    s.active.surfaces.clear();
 }

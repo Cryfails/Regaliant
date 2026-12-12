@@ -112,7 +112,7 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
     for position in 0..4 {
         let mut regs = sampled.clone();
         set(&mut regs, SPI_BARYC_CNTL, baryc | position << 16);
-        check(&regs, false, if position == 2 { "pixel.accept" } else { "pixel.sample_position" });
+        check(&regs, false, if position == 0 || position == 2 { "pixel.accept" } else { "pixel.sample_position" });
     }
     set(&mut sampled, SPI_BARYC_CNTL, baryc | (2 << 16));
     let address = sampled.by_addr(SPI_PS_INPUT_ADDR) | (1 << 14);

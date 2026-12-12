@@ -468,6 +468,9 @@ pub(super) fn pixel_mode_fields(aa_log2: u32, iter: impl FnOnce() -> u32, ps_inp
     check_pixel_mode(&mut rdna::seal::Evaluation::off(), aa_log2, iter, ps_input_addr)
 }
 
+/// The SPI_PS_INPUT_ADDR bits that make a multisampled per-pixel stage `Multi`: SAMPLE_COVERAGE, PERSP_SAMPLE and LINEAR_SAMPLE.
+pub(super) const PIXEL_MULTI_BITS: u32 = (1 << 14) | (1 << 0) | (1 << 4);
+
 #[inline(always)]
 fn check_pixel_mode<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, aa_log2: u32, iter: impl FnOnce() -> u32, ps_input_addr: u32,
@@ -475,7 +478,10 @@ fn check_pixel_mode<P: rdna::seal::EvaluationPolicy>(
     use rdna::translate::SampleMode;
     if matches!(log2_samples_field(aa_log2), Ok(1..)) {
         if iter() != 0 { return rdna::decide!(P, evaluation, "translation.pixel.mode.per_sample", SampleMode::PerSample); }
-        if ps_input_addr & (1 << 14) != 0 { return rdna::decide!(P, evaluation, "translation.pixel.mode.multi", SampleMode::Multi); }
+        // SAMPLE_COVERAGE (bit 14), and the SAMPLE barycentric pairs (PERSP_SAMPLE bit 0, LINEAR_SAMPLE bit 4, covspips3): a stage that lays one out meets
+        // the samples of a multisampled pixel without sample shading, where the pair is the shaded sample's only in a per-sample stage
+        // (radeonsi `si_state_shaders.cpp` 2374-2423: no driver lays a SAMPLE pair out without sample shading), so a one-sample stage's centre is not it.
+        if ps_input_addr & PIXEL_MULTI_BITS != 0 { return rdna::decide!(P, evaluation, "translation.pixel.mode.multi", SampleMode::Multi); }
     }
     rdna::decide!(P, evaluation, "translation.pixel.mode.single", SampleMode::Single)
 }

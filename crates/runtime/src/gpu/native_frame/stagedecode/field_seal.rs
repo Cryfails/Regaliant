@@ -65,7 +65,7 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
         }
         Field::SampleMode(mode) => mode == SampleMode::PerSample,
         Field::SamplePosition(baryc) => {
-            if (baryc >> 16) & 3 == 2 {
+            if matches!((baryc >> 16) & 3, 0 | 2) {
                 return rdna::decide!(P, evaluation, "translation.field.sample_position.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.sample_position.fail", false)

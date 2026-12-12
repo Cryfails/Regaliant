@@ -864,7 +864,8 @@ pub(crate) fn file_ps_words(
     let baryc = super::super::store_id::recorded_baryc(header).map_err(|()| super::tool::PIXEL_INPUT_DIFFERS)?;
     let controls = super::super::store_id::recorded_ps_input_words(header);
     // A point sprite word reads SPI_INTERP_CONTROL_0 and the draw's primitive type, which a shader file does not carry.
-    if controls.iter().any(|&c| c & (1 << 17) != 0) {
+    // (A point sprite channel of the high half of a 16-bit input, PT_SPRITE_TEX_ATTR1, reads them as well: `stagedecode::pixel_fp16`.)
+    if controls.iter().any(|&c| c & (1 << 17) != 0 || crate::gpu::native_frame::stagedecode::pixel_fp16(c) & rdna::translate::FP16_SPRITE1 != 0) {
         return Err("ps_point_sprite_store_unrecorded");
     }
     let words = crate::gpu::native_frame::stagedecode::ps_words_of(baryc, input_addr, &controls);

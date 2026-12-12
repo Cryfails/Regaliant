@@ -612,8 +612,14 @@ fn names_vgpr_finds_each_operand_form_and_nothing_else() {
     assert_eq!((names(&rel, 8), names(&rel, 200)), (Ok(true), Ok(true)));
     // A register past the file is never named.
     assert_eq!(names(&src, 256), Ok(false));
-    // An operand the pass cannot size is its named refusal.
-    let unsized_form = vop3("v_interp_p1ll_f16", 1, [0, v(2), 0]);
+    // The 16-bit interpolation forms are sized (covspips3): VDST, the I/J VGPR in SRC1 and, for p1lv and p2, a VGPR in SRC2; SRC0 (the
+    // attribute bit-fields) names none. A form whose op_sel the ISA gives no meaning is the named refusal.
+    let p1ll = vop3("v_interp_p1ll_f16", 1, [0x100 | 5, v(2), 0]);
+    assert_eq!((names(&p1ll, 1), names(&p1ll, 2), names(&p1ll, 5), names(&p1ll, 3)), (Ok(true), Ok(true), Ok(false), Ok(false)));
+    let p2 = vop3("v_interp_p2_f16", 1, [3, v(4), v(6)]);
+    assert_eq!((names(&p2, 1), names(&p2, 4), names(&p2, 6), names(&p2, 3)), (Ok(true), Ok(true), Ok(true), Ok(false)));
+    let mut unsized_form = vop3("v_interp_p1ll_f16", 1, [0, v(2), 0]);
+    unsized_form[0] |= 1 << 11;
     assert!(names(&unsized_form, 8).is_err());
 }
 
@@ -779,7 +785,8 @@ fn replay_vgpr_width_witnesses_use_native_sizing() {
     let mut audit = wave_checks::witnesses::Audit::default();
     let regular = vop1("v_mov_b32", 4, v(8));
     let relative = vop1("v_movrels_b32", 4, v(8));
-    let interp = vop3("v_interp_p1ll_f16", 4, [0, v(8), 0]);
+    let mut interp = vop3("v_interp_p1ll_f16", 4, [0, v(8), 0]);
+    interp[0] |= 1 << 12;
     let regular = decode_program(&regular).unwrap();
     let relative = decode_program(&relative).unwrap();
     let interp = decode_program(&interp).unwrap();

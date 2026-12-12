@@ -42,7 +42,7 @@ pub(crate) fn stage_field_fixtures() -> WitnessBatch {
         }
     }
     for pos in 0..4 {
-        check(Field::SamplePosition(pos << 16), pos == 2);
+        check(Field::SamplePosition(pos << 16), pos == 0 || pos == 2);
     }
     for coverage in 0..2 {
         check(Field::SampleCoverage(coverage << 14), coverage == 0);

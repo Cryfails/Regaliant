@@ -313,14 +313,14 @@ mod src {
     pub const PTSPRITE: &str = "RADV radv_shader_graphics.c radv_ps_inputs (local copy r6c): the point coordinate input (VARYING_SLOT_PNTC) has PT_SPRITE_TEX and OFFSET 0x20; radeonsi si_state_shaders.cpp ORs PT_SPRITE_TEX into the word of a sprite texture coordinate and keeps its OFFSET; PAL SpiPsInputCntl writes it from a flag. The word is the point coordinate of a point: each channel by SPI_INTERP_CONTROL_0 (`PsWords::sprite`, translation PointCoord, Vulkan Interfaces: PointCoord, normalized to the size of the point with its origin in the upper left corner of the point, defined for point primitives), taken for a parameter or a constant input of a draw whose VGT_PRIMITIVE_TYPE is POINTLIST with PNT_SPRITE_ENA 1; refused by name otherwise (ps_point_coord_not_point, ps_point_sprite_disabled, ps_point_sprite_form for a passthrough input)";
     pub const DUP: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18) and nothing else says what it does: PAL SpiPsInputCntl and RADV 23.1.0 never write it (RADV writes the whole word), so 0 is the value a conformant driver sends and no source defines 1 AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) sets it: RADV writes the whole word, so 0 is the value a conformant driver sends and no source defines another";
-    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16, attr_word picking the half of each LDS dword) shows the parameter cache holds the two halves the vertex stage exported packed, and the engine's vertex stage has no packed (compressed) parameter export, so there is no value for the pixel side to read: refused here until that export form exists (an open mechanism of the vertex side, not a PC limit) The PC way is known (covspips2 plan R1): the vertex stage's 32-bit parameter dword travels bit-exact through the per-vertex route the passthrough form uses, and the pixel stage unpacks the half and applies the ISA's 16-bit interpolation formulas in f32 (RDNA 2 ISA V_INTERP_P1LL_F16 / P1LV_F16 / P2_F16, 16-bit interpolation SRC0 = {attr_word, attr_chan, attr}); its pixel-side translation of the three 16-bit interpolation instructions and their VGPR sizing is not built in this pass, so every FP16, ATTR0_VALID and ATTR1_VALID value stays refused by name rather than half done";
-    pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag and RADV (radv_ps_input_type_bits) sets it only with FP16_INTERP_MODE and ATTR0_VALID for a high-half 16-bit input; it belongs to the packed 16-bit form (see FP16) and is refused with it";
-    pub const ATTR1_BLOCK: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18, refused for value 1 by its own row), USE_DEFAULT_ATTR1 (20), DEFAULT_VAL_ATTR1 (22:21) and PT_SPRITE_TEX_ATTR1 (23) beside ATTR0_VALID (24) and ATTR1_VALID (25) and FP16_INTERP_MODE (19); PAL SpiPsInputCntl writes none of them and RADV 23.1.0 sets only the ATTR*_VALID and FP16 bits for a 16-bit input; the _ATTR1 fields belong to the second 16-bit attribute, which exists only with ATTR1_VALID and FP16_INTERP_MODE set, and both stay refused here (`Rule::Only(&[0])`, rows ctx-0307 and ctx-0312), so every interpolant word the decode takes has the block inert";
+    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 10.4.3 and 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16), V_INTERP_P1LV_F16 and V_INTERP_P2_F16 (D.f16 = P20.f16 * S0.f32 + S2.f32) read the halves of the parameter dwords the vertex stage exported packed (SRC0 = {attr_word, attr_chan, attr}, attr_word picking the half). The word is `PsWords::fp16` (`pixel_fp16`): the pixel translation reads the vertex stage's 32-bit parameter dword bit-exact per vertex (the passthrough form's route, `translate::mem::fp16_params`) and applies the ISA's three formulas in f32 over the exact halves, writing the f16 half the instruction names (`translate::alu::psfp16`); a device that gives no per-vertex values refuses a smooth 16-bit input by name (`ps_input_fp16_unoffered`), and an input whose combination of FP16, ATTR0_VALID and ATTR1_VALID, or whose use with the passthrough form or a CYL_WRAP channel, no source gives is refused `ps_input_control_bits` (`pixel_fp16_invalid`)";
+    pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag and RADV (radv_ps_input_type_bits) sets it only with FP16_INTERP_MODE and ATTR0_VALID for a high-half 16-bit input; it is the high half of the 16-bit form (see FP16): the pixel translation reads that half only with ATTR1_VALID set and refuses a read of a half the word does not mark valid (`ps_input_fp16_half_invalid`); ATTR1_VALID without FP16_INTERP_MODE and ATTR0_VALID is refused `ps_input_control_bits`";
+    pub const ATTR1_BLOCK: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18, refused for value 1 by its own row), USE_DEFAULT_ATTR1 (20), DEFAULT_VAL_ATTR1 (22:21) and PT_SPRITE_TEX_ATTR1 (23) beside ATTR0_VALID (24) and ATTR1_VALID (25) and FP16_INTERP_MODE (19); PAL SpiPsInputCntl writes none of them and RADV 23.1.0 sets only the ATTR*_VALID and FP16 bits for a 16-bit input; the _ATTR1 fields belong to the second 16-bit attribute (the high half), which exists only with ATTR1_VALID and FP16_INTERP_MODE set. Best evidence, named (G391, `attr1_by_name`): no program text settles what the fields do beyond their names, so a word with FP16_INTERP_MODE and ATTR1_VALID takes them as the constant (USE_DEFAULT_ATTR1 with DEFAULT_VAL_ATTR1, the same four vectors as the 32-bit OFFSET 0x20 form) or the point sprite channel (PT_SPRITE_TEX_ATTR1) of the high half (`pixel_fp16`); in every other word the block bits are counted by name and inert";
     pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
-    pub const HALFPACK: &str = "PAL SpiVsOutConfig (pal-gfx9AbiToPipelineRegisters.h, local copy r6c) sets VS_HALF_PACK from a device setting alone: \"If the number of VS output semantics exceeds the half-pack threshold, then enable VS half-pack mode\", the same code object either way; RADV 23.1.0 never sets it. It changes how the parameter cache stores the vertex stage's exports, not what the program exports, and the pixel stage's 32-bit input forms read the same values, so it is taken and counted (`reg_field_no_effect`); the 16-bit input forms (FP16_INTERP_MODE) stay refused with their own row";
+    pub const HALFPACK: &str = "PAL SpiVsOutConfig (pal-gfx9AbiToPipelineRegisters.h 341-366, local copy r6c) sets VS_HALF_PACK from a device setting alone (vsHalfPackThreshold against the export count): \"If the number of VS output semantics exceeds the half-pack threshold, then enable VS half-pack mode\", the same code object either way; RADV 23.1.0 never sets it. It changes how the parameter cache stores the vertex stage's exports, not what the program exports: the 32-bit forms read the same values and the 16-bit forms (FP16_INTERP_MODE, `PsWords::fp16`) read the raw parameter dwords the vertex program wrote through the per-vertex route (`translate::mem::fp16_params`), which the field does not change, so it is taken and counted (`reg_field_no_effect`)";
     pub const NOPC: &str = "RADV radv_emit_hw_ngg: NO_PC_EXPORT = the program has no parameter and no per-primitive exports; PAL SpiVsOutConfig writes it from a flag; both values follow the program's own exports";
     pub const ENA: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c) builds ENA from the inputs the program reads and radv_emit_ps_state (radv_cmd_buffer.c) clears the ENA bits of \"the initialized PS VGPRs that the shader doesn't use\" per draw, leaving SPI_PS_INPUT_ADDR, the layout, as it is; the translation lays the pixel VGPRs out by SPI_PS_INPUT_ADDR and gives every laid-out VGPR its value, so an ENA bit that is off for a laid-out VGPR changes only what a program that does not read it could see: ENA must be a subset of ADDR (an ENA bit outside the layout names a VGPR with no place)";
-    pub const ADDR: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c, local copy r6c) sets PERSP_PULL_MODEL (reads_barycentric_model), ANCILLARY (sample id, shading rate, layer, fully covered) and POS_FIXED_PT (reads_pixel_coord) from the inputs read, and LINE_STIPPLE_TEX only as the dummy that \"uses the least number of initialized VGPRs\"; PAL SpiPsInputAddr writes them from pipeline flags. A layout bit lays out VGPRs; a program that never names one cannot read the value the hardware started it with (`rdna::vgprs::names_vgpr`), so every value of the four bits is taken here and the translation (`rdna::translate::psinput`) refuses by name only a program that names the VGPR: ps_pull_model_order_unread (the I/W, J/W, 1/W order is the NIR/LLPC lowering of load_barycentric_model, not readable: gitlab.freedesktop.org answers automated clients with an access wall, the GitHub paths 404), ps_pos_fixed_pt_packing_unread (load_pixel_coord, same wall), ps_line_stipple_tex_read (Vulkan gives stippling to the rasterizer and no shader-visible stipple coordinate; computing the hardware's counter would imitate AMD hardware: not native) and ps_ancillary_read outside a per-sample stage (only the sample id has a source: LLPC BuiltInSampleId, `pixel_spec`)";
+    pub const ADDR: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c 819-878, local copy r6c) sets PERSP_PULL_MODEL (reads_barycentric_model), ANCILLARY (sample id, shading rate, layer, fully covered) and POS_FIXED_PT (reads_pixel_coord) from the inputs read, and LINE_STIPPLE_TEX only as the dummy that \"uses the least number of initialized VGPRs\"; PAL SpiPsInputAddr writes them from pipeline flags. A layout bit lays out VGPRs; a program that never names one cannot read the value the hardware started it with (`rdna::vgprs::names_vgpr`), so every value of the four bits is taken here and the translation (`rdna::translate::psinput`) builds the value of one the program names: POS_FIXED_PT as floor(FragCoord.xy) with x in the low and y in the high 16 bits (Mesa ac_nir_lower_intrinsics_to_args.c load_pixel_coord = unpack_32_2x16; RADV radv_cmd_buffer.c 13187-13211: the integer pixel position), PERSP_PULL_MODEL as {1/W, I/W, J/W} from FragCoord.w and the center pair's barycentrics (best evidence, named `pull_model_by_name`: AMD's GL_AMD_shader_explicit_vertex_parameter gl_BaryCoordPullModelAMD is (1/W, 1/I, 1/J); refused ps_pull_model_per_sample at a per-sample stage and ps_pull_model_unoffered without barycentrics) and the SAMPLE and CENTROID barycentric pairs from Vulkan's barycentrics at the sample and the centroid; it refuses by name only ps_line_stipple_tex_read (Vulkan gives stippling to the rasterizer and no shader-visible stipple coordinate, the unit of the VGPR is in no text, and computing the hardware's counter would imitate AMD hardware: not native) and ps_ancillary_read outside a per-sample stage (only the sample id has a source: LLPC BuiltInSampleId, `pixel_spec`)";
     pub const INTERP_FLAT: &str = "RADV si_cmd_buffer.c si_emit_graphics writes FLAT_SHADE_ENA 1 once for every command buffer and PAL SpiInterpControl0 writes (shadeMode == Flat), 0 otherwise: a Vulkan interpolant is flat or smooth by its own FLAT_SHADE bit (SPI_PS_INPUT_CNTL, RADV offset_to_ps_input) under either value";
     pub const SPRITE: &str = "RADV si_cmd_buffer.c si_emit_graphics writes PNT_SPRITE_ENA 1, OVRD_X S, OVRD_Y T, OVRD_Z 0, OVRD_W 1, TOP_1 0; PAL SpiInterpControl0 (pal-gfx9AbiToPipelineRegisters.h) writes the enable and the four overrides from the pipeline metadata and PNT_SPRITE_TOP_1 only when the enable is set, as (pointCoordOrigin != UpperLeft); Mesa gfx103.json enum SPI_PNT_SPRITE_OVERRIDE 0 SEL_0, 1 SEL_1, 2 SEL_S, 3 SEL_T, 4 SEL_NONE: the fields override the channels of an input word with PT_SPRITE_TEX (SPI_PS_INPUT_CNTL) and of no other, so a draw with no such word does not depend on any value of them (taken, every value); with one they are read into `PsWords::sprite` (0.0, 1.0, PointCoord.x, PointCoord.y or 1 - PointCoord.y with TOP_1, the input's own value for SEL_NONE); a code past 4 is refused ps_point_sprite_override, the enable clear ps_point_sprite_disabled";
     pub const NUMINTERP: &str = "RADV radv_emit_fragment_shader: NUM_INTERP = the program's input count; Mesa gfx103.json NUM_INTERP[5:0]; the interpolant words are SPI_PS_INPUT_CNTL_0..31, so a count above 32 is no count";
@@ -328,10 +328,10 @@ mod src {
     pub const OFFCHIP: &str = "PAL SpiPsInControl writes OFFCHIP_PARAM_EN from a pipeline flag; RADV never sets it; parameters read off chip have no form AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const LATEPC: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a pixel wave and LATE_PC_DEALLOC is not in it; PAL SpiPsInControl writes it from a pipeline flag and RADV never sets it; Mesa gfx103.json names it and gives it no other meaning; it paces when the parameter cache is freed, so no value a program reads depends on it";
     pub const NUMPRIM: &str = "RADV radv_emit_ps_inputs / radv_cmd_buffer.c (local copy r6c, GFX10_3): NUM_INTERP and NUM_PRIM_INTERP separately contain the number of per-vertex and per-primitive PS input attributes, per-primitive ones listed after the per-vertex ones (mesh shaders); no source says which interpolant words are the per-primitive ones, and the engine has no mesh stage that exports per-primitive parameters (open): refused Per-primitive words are filled by the NGG stage's primitive threads (radv_cmd_buffer.c, local copy r6c); the engine's vertex stage runs per vertex, so a provoking-vertex flat copy would be a stand-in, not the PS5's value. The native route is the NGG program translated as a VK_EXT_mesh_shader stage with PerPrimitiveEXT outputs: a new vertex-side mechanism, open for the lead.";
-    pub const BCOPT: &str = "PAL SpiPsInControl (pal-gfx9AbiToPipelineRegisters.h, local copy r6c) writes BC_OPTIMIZE_DISABLE from a pipeline flag and RADV never sets it; RDNA 2 ISA 3.12.2 lists the pixel SGPR {bc_optimize, prim_mask[14:0], lds_offset[15:0]} and radeonsi si_state_shaders.cpp (r6c, bc_optimize_for_persp / bc_optimize_for_linear) shows the bit means the prolog may take the center I/J for the centroid I/J; the translation gives every centroid pair the center's values (`mem::stage_inputs`) and initialises the prim_mask SGPR to zero, so both values give the program the same values: taken and counted (`reg_field_no_effect`)";
+    pub const BCOPT: &str = "PAL SpiPsInControl (pal-gfx9AbiToPipelineRegisters.h 316-338, local copy r6c) writes BC_OPTIMIZE_DISABLE from a pipeline flag and RADV never sets it; RDNA 2 ISA 3.12.2 lists the pixel SGPR {bc_optimize, prim_mask[14:0], lds_offset[15:0]} and radeonsi si_state_shaders.cpp (r6c, bc_optimize_for_persp / bc_optimize_for_linear) shows the bit means the prolog may take the center I/J for the centroid I/J when the whole pixel is covered. Re-read with real centroid pairs (covspips3): the translation's centroid pairs are the card's own centroid interpolation (Centroid decoration or InterpolateAtCentroid, `translate::psinput`), equal to the center's wherever the optimization applies, and the prim_mask SGPR's bc_optimize bit is 0 (\"centroid valid\"), so both values of the field give the program the same values: taken and counted (`reg_field_no_effect`)";
     pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read: no public text read defines them. Sources read for it, none giving a meaning: Mesa gfx10.json and gfx103.json (names and bit positions only), Linux amdgpu gc_10_3_0_sh_mask.h and gc_10_3_0_offset.h (names only), Mesa ac_shadowed_regs.c, RADV radv_cmd_buffer.c and radv_shader_graphics.c, radeonsi si_state_shaders.cpp, PAL gfx9AbiToPipelineRegisters.h (SpiBarycCntl sets only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS), PAL gfx9GraphicsPipeline.cpp, the RDNA 2 ISA text (no mention), Linux radeon evergreend.h (the older SPI_PS_IN_CONTROL_0 centroid bits only: POSITION_CENTROID, BARYC_SAMPLE_CNTL), Mesa r600 evergreen_state.c (SPI_INTERP_CONTROL_0 only) and PAL gfx9GraphicsPipeline.cpp on the web (first 100000 characters; no mention); the AMD register guides are PDFs and not read (a download the owner has not allowed): the refusal says so, it is not a PS5 unknown AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
-    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples (radv_cmd_buffer.c): POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; Mesa gfx103.json names the field and has no enum of its values (read in this round), PAL writes it from pipeline metadata: no text defines value 0 for a per-sample draw or 2 for another, so the position at the sample is the value of a per-sample draw (`pixel_spec`, one sample count: Vulkan FragCoord under sample shading, \"reflect the location of one of the samples corresponding to the shader invocation\") and 0 the value of every other draw; 1, 3 and the other pairings are refused";
+    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples (radv_cmd_buffer.c 4978-4982, local copy r6c): POS_FLOAT_LOCATION 2 only when ps_iter_samples > 1 (the pixel shader runs per sample), else 0; PAL writes it from pipeline metadata; Mesa gfx103.json names the field and has no enum of its values (read). So 2 is the position at the sample, which is what Vulkan's FragCoord is under sample shading (\"reflect the location of one of the samples corresponding to the shader invocation\"), and 0, the value of every other draw, is the pixel's own position: at a per-sample stage the position VGPRs are the pixel centre (`PsWords::pos_center`: floor(FragCoord.xy) + 0.5, the corner with POS_FLOAT_ULC; best evidence, named: the field's default 0 is the per-pixel value, G391); POS_Z and POS_W named by such a stage have no pixel-centre value (Vulkan's depth and w are the sample's) and are refused ps_pos_center_depth_per_sample; 1, 3 and every other pairing are refused";
     pub const FFALL: &str = "Value 0, the float sign: Mesa (main, src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c) lowers load_front_face to a float compare `0 < VGPR` (nir_fgt_imm) and load_front_face_fsign to the VGPR itself, and RADV (radv_emit_rast_samples_state) writes FRONT_FACE_ALL_BITS(0): +1.0 front, -1.0 back, the form the translation builds from FrontFacing. Value 1 (the game's own, and RADV 23.1.0's): the name says every bit of the VGPR is the facing, so all ones for a front face and zero for a back face, a form an integer nonzero test reads (older Mesa read value 1 so: the previous commits switching radv and radeonsi to value 0, hashes aee0c7274 and 43fca7ff, whose pages could not be fetched in this round). The game's own pixel programs read it that way: of the 32 distinct pixel programs of the three saved stores that name the front face VGPR in their input address and use it in code, 31 test it first with v_cmp_lg_u32 0, v (integer not equal zero) and none with a float compare (v_cmp_*_f32); the one other first mention is an SDWA v_max_f32 operand the disassembler cannot place, not a front face test. Each value gets its own form (PsWords::front_all_bits), counted by value (ps_front_face_bits:<v>)";
     pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
     pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
@@ -395,20 +395,20 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0304", sp: Sp::Ctx, addr: 0x28644, lo: 13, w: 4, inst: 20, stride: 4, def: Def::All, src: src::CYL, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0305", sp: Sp::Ctx, addr: 0x28644, lo: 17, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::PTSPRITE, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::DUP, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
-    Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Words, refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0313", sp: Sp::Ctx, addr: 0x28694, lo: 0, w: 6, inst: 12, stride: 4, def: Def::All, src: src::OFFSET, rule: Rule::Only(&UP_TO_63), refusal: "ps_input_offset" },
     Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, def: Def::All, src: src::ROTATE, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::DUP, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
-    Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Words, refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
     Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, def: Def::All, src: src::HALFPACK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0325", sp: Sp::Ctx, addr: 0x286C4, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::NOPC, rule: Rule::Only(&[0, 1]), refusal: "spi_vs_out_config" },
@@ -868,7 +868,45 @@ fn pixel_input_layout_matches(enable: u32, address: u32) -> bool {
 }
 
 fn pixel_control_valid(word: u32, reserved: u32) -> bool {
-    predicate::input_bits(word, reserved).passes()
+    predicate::input_bits(word, reserved | pixel_fp16_invalid(word)).passes()
+}
+
+/// The FP16_INTERP_MODE (19), ATTR0_VALID (24) and ATTR1_VALID (25) bits of an input word when they are a combination no source gives a form
+/// (the bits themselves, so that the word's reserved-bit check refuses them), else 0. RADV `radv_ps_input_type_bits` (Mesa main
+/// radv_shader_graphics.c, local copy r6c) gives the 16-bit forms as exclusive branches of one chain beside the passthrough and 32-bit ones:
+/// FP16_INTERP_MODE needs ATTR0_VALID ("must be set if FP16_INTERP_MODE is set"), ATTR1_VALID is the high half and only goes with it, and
+/// neither ATTR bit means anything for a 32-bit input; the form is for a parameter, a constant or a point sprite word, not for the
+/// passthrough form or a CYL_WRAP channel (a wrapped channel is a 32-bit interpolation of the per-vertex values). Cost: five bit tests.
+fn pixel_fp16_invalid(word: u32) -> u32 {
+    const BITS: u32 = (1 << 19) | (1 << 24) | (1 << 25);
+    let (fp16, a0, a1) = (word >> 19 & 1 != 0, word >> 24 & 1 != 0, word >> 25 & 1 != 0);
+    if !fp16 && !a0 && !a1 {
+        return 0;
+    }
+    let exclusive = pixel_input_passthrough(word) != 0 || pixel_input_wrap(word) != 0;
+    if fp16 && a0 && !exclusive { 0 } else { BITS }
+}
+
+/// The 16-bit form of an input word for `PsWords::fp16` (`translate::FP16_*`): 0 for a 32-bit input. A word that is not a valid combination
+/// (`pixel_fp16_invalid`) is refused before this is read. The second half's own source (USE_DEFAULT_ATTR1 with DEFAULT_VAL_ATTR1, PT_SPRITE_TEX_ATTR1) is
+/// read only with ATTR1_VALID: the fields' own names are the best evidence (G391, `attr1_by_name`): PAL and RADV never set them.
+pub(crate) fn pixel_fp16(control: u32) -> u8 {
+    if control >> 19 & 1 == 0 {
+        return 0;
+    }
+    let mut w = translate::FP16_ON | translate::FP16_ATTR0;
+    if control >> 17 & 1 != 0 {
+        w |= translate::FP16_SPRITE0;
+    }
+    if control >> 25 & 1 != 0 {
+        w |= translate::FP16_ATTR1;
+        if control >> 20 & 1 != 0 {
+            w |= translate::FP16_DEFAULT1 | ((control >> 21 & 3) as u8) << translate::FP16_DEFAULT_VAL_SHIFT;
+        } else if control >> 23 & 1 != 0 {
+            w |= translate::FP16_SPRITE1;
+        }
+    }
+    w
 }
 
 fn pixel_wrap_supported(barycentric: bool, needs_wrap: bool) -> bool {
@@ -1105,6 +1143,9 @@ fn note_ps_words(m: &mut std::collections::BTreeMap<String, u64>, baryc: u32, wo
     if (baryc >> 20) & 1 != 0 {
         *m.entry("ps_pos_ulc".into()).or_insert(0) += 1;
     }
+    if words.pos_center {
+        *m.entry("ps_pos_center".into()).or_insert(0) += 1;
+    }
     *m.entry(format!("ps_front_face_bits:{}", (baryc >> 24) & 1)).or_insert(0) += 1;
     for &mask in words.cyl_wrap.iter().filter(|&&mask| mask != 0) {
         *m.entry(format!("ps_cyl_wrap:{mask}")).or_insert(0) += 1;
@@ -1117,7 +1158,9 @@ fn note_ps_words(m: &mut std::collections::BTreeMap<String, u64>, baryc: u32, wo
 /// primitives) with PNT_SPRITE_ENA 1 and every override code one SPI_PNT_SPRITE_OVERRIDE defines (0 to 4). A draw with no such word reads none of
 /// the sprite fields. Cost: one bit test per interpolant; the rest only for a sprite word.
 fn pixel_sprites(controls: &[u32], interp: u32, primitive: impl FnOnce() -> u32) -> Result<Vec<u16>, &'static str> {
-    if !controls.iter().any(|&c| c & (1 << 17) != 0) {
+    // A word with PT_SPRITE_TEX, or with PT_SPRITE_TEX_ATTR1 for the high half of a 16-bit input (`pixel_fp16`).
+    let sprite_word = |c: u32| c & (1 << 17) != 0 || pixel_fp16(c) & translate::FP16_SPRITE1 != 0;
+    if !controls.iter().any(|&c| sprite_word(c)) {
         return Ok(Vec::new());
     }
     if interp & (1 << 1) == 0 {
@@ -1131,7 +1174,7 @@ fn pixel_sprites(controls: &[u32], interp: u32, primitive: impl FnOnce() -> u32)
     }
     let word = translate::SPRITE_ON | ((interp >> 2) & 0xFFF) as u16 | if interp & (1 << 14) != 0 { translate::SPRITE_TOP_1 } else { 0 };
     controls.iter().map(|&c| {
-        if c & (1 << 17) == 0 {
+        if !sprite_word(c) {
             return Ok(0);
         }
         match pixel_input_form(c) {
@@ -1153,12 +1196,15 @@ fn pixel_sprites(controls: &[u32], interp: u32, primitive: impl FnOnce() -> u32)
 pub(crate) fn ps_words_of(baryc: u32, input_addr: u32, controls: &[u32]) -> translate::PsWords {
     let wraps: Vec<u8> = controls.iter().copied().map(pixel_cyl_wrap).collect();
     let passthrough: Vec<u8> = controls.iter().copied().map(pixel_input_passthrough).collect();
+    let fp16: Vec<u8> = controls.iter().copied().map(pixel_fp16).collect();
     translate::PsWords {
         pos_ulc: (baryc >> 20) & 1 != 0 && input_addr & 0x300 != 0,
         front_all_bits: (baryc >> 24) & 1 != 0 && input_addr & 0x1000 != 0,
         cyl_wrap: if wraps.iter().any(|&m| m != 0) { wraps } else { Vec::new() },
         passthrough: if passthrough.iter().any(|&m| m != 0) { passthrough } else { Vec::new() },
         sprite: Vec::new(),
+        fp16: if fp16.iter().any(|&m| m != 0) { fp16 } else { Vec::new() },
+        pos_center: false,
     }
 }
 
@@ -2921,7 +2967,8 @@ impl<C: Census> NativeStages<C> {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
         }
         if per_sample {
-            // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
+            // POS_FLOAT_LOCATION 2 (the sample's position, Vulkan's FragCoord) or 0 (the pixel's centre, `PsWords::pos_center`); 1 and 3 name no
+            // Vulkan state and no source defines them; and no SAMPLE_COVERAGE VGPR:
             // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
             // to the sample), so the value a program would read is not the one Vulkan offers.
             if sample_position_bad(ctx(SPI_BARYC_CNTL)) {
@@ -2973,6 +3020,9 @@ impl<C: Census> NativeStages<C> {
             spec.ps_inputs.push(input);
         }
         spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
+        // POS_FLOAT_LOCATION 0 at a per-sample stage (RADV `radv_emit_rasterization_samples`: 2 only when the shader runs per sample, else 0):
+        // the position VGPRs are the pixel's centre, a word only for a program that has POS_X_FLOAT or POS_Y_FLOAT.
+        spec.ps_words.pos_center = per_sample && (baryc >> 16) & 3 == 0 && spec.ps_input_addr & 0x300 != 0;
         // A point sprite word (PT_SPRITE_TEX) reads SPI_INTERP_CONTROL_0 and the primitive type; refused by name at the input words' site below.
         let sprite_refusal = match pixel_sprites(&controls, ctx(SPI_INTERP_CONTROL_0), || regs.get(super::regs::Space::Uc, VGT_PRIMITIVE_TYPE as u32) & 0x3f) {
             Ok(sprite) => {
@@ -6033,6 +6083,11 @@ mod r8_tests {
                                     let mut expect = want.clone();
                                     expect.ps_input_addr |= x << f.lo;
                                     assert_eq!(spec, expect, "{note}: a taken layout bit changes only the layout word");
+                                } else if f.src == src::FP16 || f.src == src::ATTR1 {
+                                    // FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID are words of the 16-bit form (`pixel_fp16`): each alone is not a combination
+                                    // a source gives (FP16 needs ATTR0, ATTR0 and ATTR1 need FP16): refused by the word's name; the pairs are
+                                    // `covspips3_fp16_*`.
+                                    assert_eq!(got.err(), (x != 0).then_some("ps_input_control_bits"), "{note}");
                                 } else if f.row == "ctx-0305" {
                                     // PT_SPRITE_TEX is a point sprite word: the baseline's PNT_SPRITE_ENA is clear (`covspips_point_sprite_*` take it apart).
                                     assert_eq!(got.err(), (x != 0).then_some("ps_point_sprite_disabled"), "{note}");
@@ -6294,12 +6349,157 @@ mod r8_tests {
                 assert_eq!(spec.sample_mode, SampleMode::PerSample);
                 assert_eq!(spec.ps_input_addr & anc, addr);
             }
-            for pos in [0u32, 1, 3] {
+            for pos in [1u32, 3] {
                 assert_eq!(pixel(&lane, &sample_draw(l, true, pos, anc)).err(), Some("ps_per_sample_pos_float_location"), "{} samples pos {pos}", 1 << l);
             }
+            // POS_FLOAT_LOCATION 0 at a per-sample stage is the pixel centre (covspips3): a word only for a program with POS_X or POS_Y.
+            let centre = pixel(&lane, &sample_draw(l, true, 0, 0x100)).unwrap_or_else(|e| panic!("{} samples pos 0: {e}", 1 << l));
+            assert_eq!((centre.sample_mode, centre.ps_words.pos_center), (SampleMode::PerSample, true));
+            assert!(!pixel(&lane, &sample_draw(l, true, 0, 0)).unwrap().ps_words.pos_center, "no position VGPR, no word");
+            assert!(!pixel(&lane, &sample_draw(l, true, 2, 0x100)).unwrap().ps_words.pos_center, "value 2 is the sample's position");
             assert_eq!(pixel(&lane, &sample_draw(l, true, 2, cov)).err(), Some("ps_per_sample_coverage"));
             // POS_FIXED_PT (bit 15) is a taken layout bit too (covspips2); the pinned fields of the two words stay pinned (POS_FLOAT_LOCATION above).
             assert_eq!(pixel(&lane, &sample_draw(l, true, 2, 1 << 15)).unwrap().ps_input_addr & (1 << 15), 1 << 15);
+        }
+    }
+
+    /// covspips3: a SAMPLE barycentric pair (PERSP_SAMPLE bit 0, LINEAR_SAMPLE bit 4) in the layout of a multisampled per-pixel draw is `Multi`
+    /// (the pair is the shaded sample's only under sample shading); every other pair, one sample and a per-sample draw keep their mode. Must change
+    /// nothing: the one-sample draw and the multisampled draw with the other four pairs are `Single` as before.
+    #[test]
+    fn covspips3_check_pixel_mode_is_multi_for_a_sample_pair_only_when_multisampled() {
+        use super::super::msaa::pixel_mode_fields;
+        use rdna::translate::SampleMode::{Multi, PerSample, Single};
+        for aa in 0..=4u32 {
+            for addr in [0u32, 1 << 0, 1 << 1, 1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 14, 1 | 1 << 4, 1 << 1 | 1 << 4, 0x2 | 1 << 8] {
+                let sample_pair = addr & (1 | 1 << 4 | 1 << 14) != 0;
+                let want = if aa > 0 && sample_pair { Multi } else { Single };
+                assert_eq!(pixel_mode_fields(aa, || 0, addr), want, "samples 1<<{aa} addr {addr:#x}");
+                // PS_ITER_SAMPLES above zero: per sample whatever the layout, with more than one sample.
+                let iter = if aa > 0 { PerSample } else { Single };
+                assert_eq!(pixel_mode_fields(aa, || 2, addr), iter, "samples 1<<{aa} iter addr {addr:#x}");
+            }
+        }
+    }
+
+    /// covspips3: the draw's stage for a SAMPLE pair: `Multi` when the draw is multisampled, the one-sample stage otherwise, `PerSample` with sample
+    /// shading; the rest of the spec is the same.
+    #[test]
+    fn covspips3_the_sample_pairs_of_the_layout_give_the_stage_its_mode() {
+        use rdna::translate::SampleMode;
+        let lane = lane();
+        let one = pixel(&lane, &sample_draw(0, false, 0, 0)).unwrap();
+        for bit in [0u32, 4] {
+            let addr = 1 << bit;
+            let flat = pixel(&lane, &sample_draw(0, false, 0, addr)).unwrap();
+            assert_eq!(flat.sample_mode, SampleMode::Single, "one sample, bit {bit}");
+            assert_eq!(Spec { ps_input_addr: one.ps_input_addr, ..flat }, one);
+            for l in 1..=4u32 {
+                let multi = pixel(&lane, &sample_draw(l, false, 0, addr)).unwrap();
+                assert_eq!(multi.sample_mode, SampleMode::Multi, "{} samples, bit {bit}", 1 << l);
+                assert_eq!(Spec { sample_mode: SampleMode::Single, ps_input_addr: one.ps_input_addr, ..multi }, one);
+                let per = pixel(&lane, &sample_draw(l, true, 2, addr)).unwrap();
+                assert_eq!(per.sample_mode, SampleMode::PerSample, "{} samples sample shading, bit {bit}", 1 << l);
+            }
+        }
+        // The four other pairs: the one-sample stage on a multisampled draw.
+        for bit in [1u32, 2, 5, 6] {
+            for l in 1..=4u32 {
+                assert_eq!(pixel(&lane, &sample_draw(l, false, 0, 1 << bit)).unwrap().sample_mode, SampleMode::Single, "bit {bit}");
+            }
+        }
+    }
+
+    /// covspips3: the 16-bit input forms (FP16_INTERP_MODE bit 19, ATTR0_VALID bit 24, ATTR1_VALID bit 25 with USE_DEFAULT_ATTR1 bit 20, DEFAULT_VAL_ATTR1
+    /// 22:21 and PT_SPRITE_TEX_ATTR1 bit 23): every combination of the three valid bits, and each form beside the passthrough, CYL_WRAP, constant and
+    /// sprite words.
+    #[test]
+    fn covspips3_fp16_words_over_attr0_attr1_and_the_other_input_forms() {
+        use translate::{FP16_ATTR0, FP16_ATTR1, FP16_DEFAULT1, FP16_DEFAULT_VAL_SHIFT, FP16_ON, FP16_SPRITE0, FP16_SPRITE1};
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let lane = lane();
+        let with_bary = NativeStages::with_device(false, DeviceFacts { barycentric: true, ..DeviceFacts::default() });
+        let mut base = iface_baseline();
+        all_interpolants(&mut base);
+        let word = ((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize;
+        let plain = pixel(&lane, &base).unwrap();
+        let (fp16, a0, a1) = (1u32 << 19, 1u32 << 24, 1u32 << 25);
+        for bits in 0..8u32 {
+            let control = if bits & 1 != 0 { fp16 } else { 0 } | if bits & 2 != 0 { a0 } else { 0 } | if bits & 4 != 0 { a1 } else { 0 };
+            let mut regs = base.clone();
+            regs.ctx[word] = control;
+            let got = pixel(&lane, &regs);
+            match bits {
+                0 => assert_eq!(got.unwrap(), plain),
+                // FP16 with ATTR0_VALID, with and without ATTR1_VALID: the 16-bit form (RADV: ATTR0 "must be set if FP16_INTERP_MODE is set").
+                3 | 7 => {
+                    let spec = got.unwrap_or_else(|e| panic!("{control:#x}: {e}"));
+                    let want = FP16_ON | FP16_ATTR0 | if bits == 7 { FP16_ATTR1 } else { 0 };
+                    assert_eq!(spec.ps_words.fp16.first().copied(), Some(want), "{control:#x}");
+                    assert!(spec.ps_words.fp16.iter().skip(1).all(|&m| m == 0));
+                    assert_eq!(Spec { ps_words: plain.ps_words.clone(), ..spec }, plain, "{control:#x}: the word is all that changes");
+                }
+                // Every other combination is no form a source gives.
+                _ => assert_eq!(got.err(), Some("ps_input_control_bits"), "{control:#x}"),
+            }
+        }
+        // The second half's own source needs ATTR1_VALID: USE_DEFAULT_ATTR1 and DEFAULT_VAL_ATTR1 (the four constant vectors).
+        for default in 0..4u32 {
+            let mut regs = base.clone();
+            regs.ctx[word] = fp16 | a0 | a1 | 1 << 20 | default << 21;
+            let w = pixel(&lane, &regs).unwrap().ps_words.fp16[0];
+            assert_eq!(w, FP16_ON | FP16_ATTR0 | FP16_ATTR1 | FP16_DEFAULT1 | (default as u8) << FP16_DEFAULT_VAL_SHIFT, "default {default}");
+            // Without ATTR1_VALID the block is inert (counted), the word is the plain 16-bit one.
+            regs.ctx[word] = fp16 | a0 | 1 << 20 | default << 21;
+            assert_eq!(pixel(&lane, &regs).unwrap().ps_words.fp16[0], FP16_ON | FP16_ATTR0);
+        }
+        // A constant input (OFFSET 0x20, the constant vector of DEFAULT_VAL) in the 16-bit form is taken.
+        let mut regs = base.clone();
+        regs.ctx[word] = 0x20 | fp16 | a0;
+        assert_eq!(pixel(&lane, &regs).unwrap().ps_words.fp16[0], FP16_ON | FP16_ATTR0);
+        // The 16-bit form beside the passthrough form (OFFSET bit 5) or a wrapped channel: the forms are exclusive branches of RADV's chain.
+        for exclusive in [0x21u32, 1 << 13, 0xF << 13] {
+            let mut regs = base.clone();
+            regs.ctx[word] = exclusive | fp16 | a0;
+            assert_eq!(pixel(&with_bary, &regs).err(), Some("ps_input_control_bits"), "{exclusive:#x}");
+        }
+        // A point sprite channel in either half (PT_SPRITE_TEX for the low one, PT_SPRITE_TEX_ATTR1 with ATTR1_VALID for the high one) reads the sprite fields.
+        let interp = ((SPI_INTERP_CONTROL_0 - 0x28000) / 4) as usize;
+        for (control, half) in [(1u32 << 17 | fp16 | a0, FP16_SPRITE0), (1 << 23 | fp16 | a0 | a1, FP16_SPRITE1)] {
+            let mut regs = base.clone();
+            regs.ctx[word] = control;
+            assert_eq!(pixel(&lane, &regs).err(), Some("ps_point_sprite_disabled"), "{control:#x}");
+            regs.ctx[interp] = 1 << 1 | 1 | 1 << 2 | 1 << 5 | 1 << 8 | 1 << 11;
+            regs.set(super::super::regs::Space::Uc, VGT_PRIMITIVE_TYPE as u32, 1);
+            let spec = pixel(&lane, &regs).unwrap_or_else(|e| panic!("{control:#x}: {e}"));
+            assert_ne!(spec.ps_words.fp16[0] & half, 0, "{control:#x}");
+            assert_ne!(spec.ps_words.sprite[0], 0, "{control:#x}");
+        }
+        // PT_SPRITE_TEX_ATTR1 without ATTR1_VALID reads nothing: the block is inert.
+        let mut regs = base.clone();
+        regs.ctx[word] = 1 << 23 | fp16 | a0;
+        assert_eq!(pixel(&lane, &regs).unwrap().ps_words.fp16[0], FP16_ON | FP16_ATTR0);
+    }
+
+    /// covspips3: POS_FLOAT_LOCATION at each stage mode with a position VGPR (POS_X bit 8, POS_Y bit 9) or a depth one (POS_Z bit 10, POS_W bit 11):
+    /// 0 and 2 at a per-sample stage (0 is the pixel centre, `PsWords::pos_center`), 1 and 3 refused; a stage that is not per sample takes 0 and
+    /// refuses 2 as before.
+    #[test]
+    fn covspips3_pos_float_location_over_the_modes_and_the_position_bits() {
+        let lane = lane();
+        for addr in [0u32, 0x100, 0x200, 0x300, 0x400, 0x800, 0x100 | 0x400] {
+            for l in 1..=4u32 {
+                for pos in 0..4u32 {
+                    let per = pixel(&lane, &sample_draw(l, true, pos, addr));
+                    match pos {
+                        0 => assert_eq!(per.unwrap().ps_words.pos_center, addr & 0x300 != 0, "{} samples addr {addr:#x}", 1 << l),
+                        2 => assert!(!per.unwrap().ps_words.pos_center),
+                        _ => assert_eq!(per.err(), Some("ps_per_sample_pos_float_location"), "pos {pos}"),
+                    }
+                    let flat = pixel(&lane, &sample_draw(l, false, pos, addr));
+                    assert_eq!(flat.map(|s| s.ps_words.pos_center).map_err(|e| e), if pos == 0 { Ok(false) } else { Err("ps_baryc_cntl") }, "per pixel pos {pos}");
+                }
+            }
         }
     }
 

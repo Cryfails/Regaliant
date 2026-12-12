@@ -2734,10 +2734,10 @@ pub(super) fn observe_draw_state(
                 None => evidence.unevaluated(format!("blend_format:color_slot_{i}:device_offer")),
             }
         }
-        if matches!(logic, Ok(Some(_))) && sel.mask(i) != 0 {
+        if let Ok(Some(logic_op)) = logic && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
-                if let Err(name) = ds::forced_dst_alpha_logic(ctx(regs, 0x28c74 + 0x3c * i as u32)) { evidence.failure(name); }
+                if let Err(name) = ds::forced_dst_alpha_logic(ctx(regs, 0x28c74 + 0x3c * i as u32), logic_op, slot.format, sel.mask(i)) { evidence.failure(name); }
                 if let Some(visit) = &mut shadow {
                     production(Some(visit), state_rule("draw.state.logic_blend"), i as u8, None, blend_disabled_check::<true>(control));
                     production(Some(visit), state_rule("draw.state.logic_format"), i as u8, None, state_predicate::logic_format::<true>(slot.format));

@@ -751,7 +751,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
     checks.require_field(TargetField::ColorEndian(info), name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
-    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3))?;
+    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (super::super::targets::degamma_info(ctx_reg(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3))?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
@@ -998,7 +998,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                 // Only the live format gate consumes mapped formats. Keep checking independent
                 // fields below to explain which register operands would block a target.
                 if info & 3 == 0 {
-                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3,
+                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (super::super::targets::degamma_info(ctx_reg(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3,
                         Some(visit), (slot * 32 + ((info >> 2) & 31)) as u8, Some(u64::from(info)));
                 }
                 let _ = color_target_spec_checked(regs, slot, &mut TargetChecks::what_if(regs, Some(slot), visit));

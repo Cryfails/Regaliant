@@ -2304,7 +2304,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
-                ds::forced_dst_alpha_logic(ctx(regs, 0x28C74 + 0x3C * i as u32))?;
+                ds::forced_dst_alpha_logic(ctx(regs, 0x28C74 + 0x3C * i as u32), logic.unwrap_or(vk::LogicOp::COPY), slot.format, sel.mask(i))?;
                 let logic_blend_fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
                     .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(LOGIC_BLEND_SLOTS[i])))
                 {
@@ -3112,11 +3112,16 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
     inert_regs(regs) && stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
 }
 
-/// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6, inert by `inert_regs`) over a target whose register clear was
+/// CB_COLOR_CONTROL.MODE is one of the in-place colour passes whose result a changed register clear would show (2, 4, 6).
+pub(in crate::gpu) fn eliminate_mode(regs: &Regs) -> bool {
+    matches!((targets::ctx(regs, 0x28808) >> 4) & 7, 2 | 4 | 6)
+}
+
+/// A fast-clear eliminate, colour decompress or DCC decompress pass (CB_COLOR_CONTROL.MODE 2, 4 or 6, inert by `inert_regs`) over a target whose register clear was
 /// applied with other CB_COLORn_CLEAR_WORD0/1 than the registers hold: the card would expand it with the new words, the native image holds the
 /// colour of the fill. Refused by name (`targets::refusal::FAST_CLEAR_ELIMINATE_WORD_CHANGED`). Mode bits and a map lookup, only for such a pass.
 fn eliminate_words_changed(cx: &Ctx<'_>, regs: &Regs) -> bool {
-    matches!((targets::ctx(regs, 0x28808) >> 4) & 7, 2 | 6) && cx.images.register_clear_words_changed(regs)
+    eliminate_mode(regs) && cx.images.register_clear_words_changed(regs)
 }
 
 /// The register half of [`inert`]: nothing the draw's state can write (a colour slot, depth, stencil, a clear, streamout).
@@ -3145,8 +3150,13 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
         // applied as a Vulkan clear when it is filled (`metaclear`: 0x00, 0x40, 0x80, 0xC0 and the register clear 0x20 by CB_COLORn_CLEAR_WORD), so
         // the draw has nothing to do. The one case where the card's result is not the native colours is a register clear expanded with other
         // words than the fill used: `images::register_clear_words_changed`, asked where this is decided to be inert (`eliminate_words_changed`).
-        // CB_DECOMPRESS (4) has no AMD-authored description (no gfx10 driver code writes it) and CB_RESERVED (7) is reserved: both stay refused.
-        2 | 6 => {}
+        // CB_DECOMPRESS (4) is the same family (Mesa `gfx103.json` and PAL enum CBMode 2 to 6 name in-place metadata passes). Best evidence (owner
+        // G391), named: Mesa's r600 driver (evergreen) builds its colour decompress blit from V_028808_CB_DECOMPRESS for CMASK and FMASK surfaces, a
+        // pass that expands the storage of the surface in place (web text, not a local copy). The engine keeps no CMASK, FMASK or DCC (a fast clear,
+        // compression or a nonzero CMASK or FMASK base is `target_cmask_fmask_unmodeled`), so the pass rewrites nothing a native image holds; the
+        // one case where it would, a register clear expanded with other words, is `fast_clear_eliminate_word_changed` (`eliminate_words_changed`).
+        // CB_RESERVED (7) is reserved in the register database and PAL: it defines no meaning and stays refused (`cb_mode_unsupported`).
+        2 | 4 | 6 => {}
         _ => return false,
     }
     let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();

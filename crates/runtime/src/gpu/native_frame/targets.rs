@@ -338,9 +338,12 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
     if (a3 >> 24) & 3 == 3 {
         refuse(refusal::TARGET_RESOURCE_TYPE_UNMODELED)?;
     }
-    if a3 >> 31 != 0 {
-        refuse(refusal::VRS_UNSUPPORTED)?;
-    }
+    // CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE (bit 31) is inert (covcb2b, ctx-1065). Best evidence (owner G391), named: the bit sets no shading
+    // rate. RADV offers VK_KHR_fragment_shading_rate on gfx10.3 and never sets the bit (Mesa `ac_descriptors.c` builds CB_COLORn_ATTRIB3
+    // without it; `radv_cmd_buffer.c` sets the rate through PA_CL_VRS_CNTL and DB_VRS_OVERRIDE_CNTL); the sibling field
+    // PA_CL_VRS_CNTL.CMASK_RATE_HINT_FORCE_ZERO (Mesa `gfx103.json`) shows the hint lives in the CMASK, and a written slot with a CMASK is
+    // `target_cmask_fmask_unmodeled`. Rendering at the rate the game asks for is the rate registers' own rows (`vrs_unsupported`, below);
+    // setting a rate for the hint would ask for one the game did not. Cost: one compare fewer.
     // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13 (0..8191), MIP_LEVEL bits 29:26; bits 31:30 are no
     // field and `images::color_view_slices` reads nothing from them. Every SLICE_MAX the field holds is the array layers the slot renders to
     // (Vulkan: VkImageSubresourceRange layerCount); the layer count that the device's image cannot hold is the device's own limit, named when
@@ -351,7 +354,9 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
     // CB_COLORn_INFO (Mesa `gfx103.json`): BLEND_OPT_DONT_RD_DST 22:20 and BLEND_OPT_DISCARD_PIXEL 25:23 (enum BlendOpt:
     // 0 FORCE_OPT_AUTO, 1 FORCE_OPT_DISABLE, 2 to 7 FORCE_OPT_ENABLE_IF_SRC_*), DCC_ENABLE 28, NBC_TILING 31.
     // SIMPLE_FLOAT (bit 17) 0 and 1 are both taken, and BLEND_BYPASS (bit 16) is the draw's blend rule for the slot: `targetstate`.
-    if (info >> 20) & 7 >= 2 || (info >> 23) & 7 >= 2 {
+    // covcb2b: a value of 2 to 7 is a speed hint the card may take; it is taken exactly where `tables::blend_opt_holds` shows it changes no
+    // result under the blend equation of the draw, and refused by name where it is not consistent with it (`blend_opt_consistent`).
+    if ((info >> 20) & 7 >= 2 || (info >> 23) & 7 >= 2) && !blend_opt_consistent(regs, n, info) {
         refuse(refusal::TARGET_BLEND_OPT_FORCED)?;
     }
     if info >> 31 != 0 {
@@ -795,9 +800,7 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
 fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let any_color = colors.iter().any(Option::is_some);
     if any_color {
-        if ctx(regs, 0x28808) & (1 << 3) != 0 {
-            refuse(refusal::CB_DEGAMMA_UNSUPPORTED)?;
-        }
+        // CB_COLOR_CONTROL.DEGAMMA_ENABLE (bit 3) is not a refusal any more: `degamma_info` decodes the slot's number type (covcb2b).
         if ctx(regs, 0x28428) & 1 != 0 {
             refuse(refusal::COVERAGE_OUT_UNSUPPORTED)?;
         }
@@ -875,6 +878,45 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     Ok(())
 }
 
+/// CB_COLOR_CONTROL.DEGAMMA_ENABLE (bit 3) applied to a CB_COLORn_INFO word: the word with the number type the slot is decoded with.
+/// Best evidence (owner G391), named, not a local copy (the AMD R6xx/R7xx 3D register reference is hosted outside amd.com; the lead asks the
+/// owner to confirm the wording): CB_COLOR_CONTROL.DEGAMMA_ENABLE, "If true, then each UNORM format COLOR_8_8_8_8 MRT is treated as an SRGB format
+/// instead. This affects both normal draw and resolve. This bit exists for compatibility with older architectures that did not have an SRGB
+/// number type." (the bit is the same field of Mesa `gfx103.json` CB_COLOR_CONTROL). So with the bit set, FORMAT COLOR_8_8_8_8 (10) with
+/// NUMBER_UNORM (0) is decoded as NUMBER_SRGB (6), whatever the swap; every other pair is unchanged. The pair (10, 6) is a Vulkan sRGB
+/// attachment (`format_table::color_target`): Vulkan, Fragment Operations, Blending: "If the color attachment uses sRGB encoding, the R, G, and
+/// B destination color values ... are linearized prior to their use in blending" and the result is encoded on the write, which is "treated as
+/// an SRGB format" exactly. (The sRGB view of other formats is wider than the text and is not taken.) A logic op on the sRGB slot is
+/// `drawstate::takes_logic_op`'s refusal. Cost: two compares per written slot at state decode.
+pub(in crate::gpu) fn degamma_info(color_control: u32, info: u32) -> u32 {
+    if color_control & (1 << 3) != 0 && (info >> 2) & 31 == 10 && (info >> 8) & 7 == 0 { info | (6 << 8) } else { info }
+}
+
+/// Whether the two BLEND_OPT hints of slot `n` (`info` is its CB_COLORn_INFO) are consistent with the blend the draw makes: the equation of
+/// CB_BLENDn_CONTROL with the FORCE_DST_ALPHA_1 substitution, the logic op of CB_COLOR_CONTROL, the blend constants and the slot's write mask
+/// (CB_TARGET_MASK), judged by `tables::blend_opt_holds`. An equation or logic op that is itself refused is not judged here: its own refusal
+/// comes later in the decode. Six register reads and the table rule, only for a slot whose field is 2 to 7.
+fn blend_opt_consistent(regs: &Regs, n: u32, info: u32) -> bool {
+    let control = ctx(regs, 0x28780 + 4 * n);
+    let mask = ((ctx(regs, 0x28238) >> (4 * n)) & 0xF) as u8;
+    let blends = control & (1 << 30) != 0 && !super::targetstate::slot_bypasses_blend(info);
+    let mut eq = None;
+    if blends {
+        let Ok(mut e) = tables::blend_equation(control) else { return true };
+        let attrib = ctx(regs, 0x28C74 + 0x3C * n);
+        if attrib & super::drawstate::FORCE_DST_ALPHA_1 != 0 {
+            let Ok(format) = tables::color_format((info >> 2) & 31, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3) else { return true };
+            let Ok(forced) = super::drawstate::forced_dst_alpha_equation(e, format, attrib, mask) else { return true };
+            e = forced;
+        }
+        eq = Some(e);
+    }
+    let logic = control & (1 << 31) == 0 && !matches!(super::drawstate::logic_op((ctx(regs, 0x28808) >> 16) & 0xFF), Ok(None));
+    let constants = [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| ctx(regs, a));
+    tables::blend_opt_holds(false, (info >> 20) & 7, eq, logic, constants, mask)
+        && tables::blend_opt_holds(true, (info >> 23) & 7, eq, logic, constants, mask)
+}
+
 /// One colour slot from its registers (`log2`: the rasterizer's sample count): None when its format is 0 (no surface), else the target or the
 /// refusal of a field of it.
 fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'static str> {
@@ -883,7 +925,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     if fmt == 0 {
         return Ok(None);
     }
-    let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    let format = tables::color_format(fmt, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
     slot_fields(regs, n, log2)?;
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
@@ -1341,7 +1383,7 @@ pub fn conversion_holes(regs: &Regs, t: &Targets, out: &mut Vec<&'static str>) {
         let n = c.slot as u32;
         let info = ctx(regs, 0x28C70 + 0x3C * n);
         // NUMBER_UNORM 0, NUMBER_SNORM 1, NUMBER_SRGB 6.
-        let norm = matches!((info >> 8) & 7, 0 | 1 | 6);
+        let norm = matches!((degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, 0 | 1 | 6);
         // ROUND_MODE 1 is ROUND_TRUNCATE: the rule is truncate for every format that is not normalized.
         if (info & (1 << 18) != 0) == norm {
             out.push(refusal::ROUND_MODE_OFF);
@@ -1886,7 +1928,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if tables::color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
+    if tables::color_format((info >> 2) & 31, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2370,7 +2412,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0490", reg: "DB_EQAA", name: "ENABLE_POSTZ_OVERRASTERIZATION", addr: 0x28804, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0491", reg: "CB_COLOR_CONTROL", name: "DISABLE_DUAL_QUAD", addr: 0x28808, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DualQuad) },
     Field { id: "ctx-0492", reg: "CB_COLOR_CONTROL", name: "ENABLE_1FRAG_PS_INVOKE", addr: 0x28808, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::MsaaGated) },
-    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::CB_DEGAMMA_UNSUPPORTED) },
+    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Applied("targets::degamma_info (FORMAT COLOR_8_8_8_8 with NUMBER_UNORM is decoded as NUMBER_SRGB: color_slot, conversion_holes, images::target_spec)") },
     Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
     Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
     Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
@@ -2421,8 +2463,8 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Applied("targetstate::rows_of (both values taken, no Vulkan word; census target_simple_float:<v>)") },
     Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Applied("targets.rs conversion_holes (named hole round_mode_off_format_rule; the draw is made)") },
     Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
-    Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
+    Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Applied("targets::blend_opt_consistent via tables::blend_opt_holds (2 to 7 taken where the blend equation shows it changes no result; else target_blend_opt_forced)") },
+    Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Applied("targets::blend_opt_consistent via tables::blend_opt_holds (2 to 7 taken where the blend equation shows it changes no result; else target_blend_opt_forced)") },
     Field { id: "ctx-1016", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESSION_DISABLE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1017", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESS_1FRAG_ONLY", addr: 0x28C70, count: 8, stride: 0x3C, lo: 27, hi: 27, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
@@ -2459,7 +2501,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1061", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_TYPE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 24, hi: 25, disp: Disp::Refused(refusal::TARGET_RESOURCE_TYPE_UNMODELED) },
     Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1063", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_LEVEL", addr: 0x28EE0, count: 8, stride: 0x4, lo: 27, hi: 29, disp: Disp::Inert(Why::ResourceLevel) },
-    Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", name: "VRS_RATE_HINT_ENABLE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+    Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", name: "VRS_RATE_HINT_ENABLE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Inert(Why::MetaAbsent) },
 ];
 
 #[cfg(test)]
@@ -3214,7 +3256,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (20, 83, 190)
+            (23, 79, 191)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3411,8 +3453,102 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 37, "inert colour-block rows");
+        assert_eq!(rows, 38, "inert colour-block rows (VRS_RATE_HINT_ENABLE joined in covcb2b)");
         assert!(checks > 1000, "{checks}");
+    }
+
+    /// covcb2b: CB_COLOR_CONTROL.DEGAMMA_ENABLE (bit 3) on a written slot, every FORMAT 0 to 31, NUMBER_TYPE 0 to 7 and COMP_SWAP 0 to 3: only
+    /// FORMAT COLOR_8_8_8_8 (10) with NUMBER_UNORM (0) is decoded as NUMBER_SRGB (6), the other 1023 words decode exactly as with the bit clear.
+    #[test]
+    fn covcb2b_degamma_every_format() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let format_of = |regs: &Regs| color_slot(regs, 0, 0).map(|c| c.map(|c| c.format));
+        let (mut changed, mut same) = (0, 0);
+        for fmt in 0..32u32 {
+            for ntype in 0..8u32 {
+                for swap in 0..4u32 {
+                    let info = (fmt << 2) | (ntype << 8) | (swap << 11);
+                    let mut off = all_targets();
+                    set(&mut off, 0x28C70, info);
+                    let mut on = off.clone();
+                    or_bits(&mut on, 0x28808, 1 << 3);
+                    let want = if fmt == 10 && ntype == 0 {
+                        // The pair the bit asks for: the same word with NUMBER_SRGB.
+                        let mut srgb = off.clone();
+                        set(&mut srgb, 0x28C70, info | (6 << 8));
+                        changed += 1;
+                        format_of(&srgb)
+                    } else {
+                        same += 1;
+                        format_of(&off)
+                    };
+                    assert_eq!(format_of(&on), want, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                }
+            }
+        }
+        assert_eq!((changed, same), (4, 1020));
+        for (swap, want) in [(0u32, vk::Format::R8G8B8A8_SRGB), (1, vk::Format::B8G8R8A8_SRGB)] {
+            let mut on = all_targets();
+            set(&mut on, 0x28C70, (10 << 2) | (swap << 11));
+            or_bits(&mut on, 0x28808, 1 << 3);
+            assert_eq!(format_of(&on), Ok(Some(want)), "swap {swap}");
+        }
+        // A draw through the whole decode with the bit set and the saves' slots is the base decode (the bit changes only the 8_8_8_8 UNORM slot).
+        let mut r = all_targets();
+        or_bits(&mut r, 0x28808, 1 << 3);
+        assert_eq!(decode(&r, all_sel(&r)), decode(&all_targets(), all_sel(&r)));
+    }
+
+    /// covcb2b: BLEND_OPT_DONT_RD_DST and BLEND_OPT_DISCARD_PIXEL through the slot decode (`blend_opt_consistent`): 0 and 1 change nothing whatever the
+    /// blend; 2 to 7 are taken where the equation of the draw shows the hint changes no result (source over destination: DISCARD_PIXEL beside A = 0,
+    /// DONT_RD_DST beside A = 1), and refused as `target_blend_opt_forced` where it does not, with the blend off, beside a logic op, or under a blend
+    /// constant that is not exact; DISABLE_ROP3 keeps the slot out of the logic op.
+    #[test]
+    fn covcb2b_blend_opt_through_the_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let slot = |dont: u32, discard: u32, control: u32, rop3: u32, alpha_constant: f32| {
+            let mut r = all_targets();
+            set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (dont << 20) | (discard << 23));
+            set(&mut r, 0x28780, control);
+            set(&mut r, 0x28808, 0x0000_0010 | (rop3 << 16));
+            set(&mut r, 0x28420, alpha_constant.to_bits());
+            color_slot(&r, 0, 0).map(|_| ())
+        };
+        let forced = Err(refusal::TARGET_BLEND_OPT_FORCED);
+        // ENABLE (bit 30), COLOR_SRCBLEND SRC_ALPHA (4), COLOR_DESTBLEND ONE_MINUS_SRC_ALPHA (5), ADD: source over destination.
+        let over = (1u32 << 30) | 4 | (5 << 8);
+        // Every value 0 and 1 of both fields, whatever the blend: the base decode.
+        for (dont, discard) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+            for control in [0, over, over | (1 << 31)] {
+                for rop3 in [0xCC, 0x88] {
+                    assert_eq!(slot(dont, discard, control, rop3, 0.0), Ok(()), "{dont} {discard} {control:#x} {rop3:#x}");
+                }
+            }
+        }
+        // Source over destination: the hints that hold, and the ones that would change the result.
+        assert_eq!(slot(0, 2, over, 0xCC, 0.0), Ok(()), "DISCARD_PIXEL if A is 0: nothing is written");
+        assert_eq!(slot(5, 0, over, 0xCC, 0.0), Ok(()), "DONT_RD_DST if A is 1: the destination weighs 0");
+        assert_eq!(slot(5, 2, over, 0xCC, 0.0), Ok(()), "both together");
+        assert_eq!(slot(2, 0, over, 0xCC, 0.0), forced, "DONT_RD_DST if A is 0 drops a destination that weighs 1");
+        assert_eq!(slot(0, 5, over, 0xCC, 0.0), forced, "DISCARD_PIXEL if A is 1 drops a pixel that is written");
+        for v in [3u32, 4, 6, 7] {
+            // RGB conditions say nothing about the alpha the factors read; the A = 0 or 1 conditions of 4 and 7 are the same as 2 and 5.
+            let (a_known, rgb_only) = (v == 4 || v == 7, v == 3 || v == 6);
+            assert_eq!(slot(0, v, over, 0xCC, 0.0).is_ok(), a_known && v == 4, "DISCARD_PIXEL {v}");
+            assert_eq!(slot(v, 0, over, 0xCC, 0.0).is_ok(), a_known && v == 7, "DONT_RD_DST {v}");
+            assert!(!rgb_only || slot(0, v, over, 0xCC, 0.0).is_err());
+        }
+        // The blend off (the result is the source), a logic op on the slot (DISABLE_ROP3 keeps the slot out of it) and a blend constant.
+        assert_eq!(slot(0, 2, 0, 0xCC, 0.0), forced);
+        assert_eq!(slot(0, 2, over, 0x88, 0.0), forced);
+        assert_eq!(slot(0, 2, over | (1 << 31), 0x88, 0.0), Ok(()));
+        // COLOR_SRCBLEND CONSTANT_ALPHA (19), COLOR_DESTBLEND ONE (1): a source term of a constant 0 is nothing, one of 1 or 0.3 is not.
+        let constant = (1u32 << 30) | 19 | (1 << 8);
+        assert_eq!(slot(0, 3, constant, 0xCC, 0.0), Ok(()), "the constant 0 makes every source term 0");
+        assert_eq!(slot(0, 2, constant, 0xCC, 0.0), Ok(()), "the same beside A = 0");
+        assert_eq!(slot(0, 2, constant, 0xCC, 1.0), forced, "a constant 1 keeps the source term of the colour channels");
+        assert_eq!(slot(0, 3, constant, 0xCC, 1.0), forced, "RGB = 0 does not make the alpha channel's source term 0");
+        assert_eq!(slot(0, 2, constant, 0xCC, 0.3), forced, "a constant that is neither 0 nor 1 is not judged");
     }
 
     /// covcb: the CB words the saves write (regvals of the seven saves) change nothing: CB_DCC_CONTROL 0x10, CB_COLOR_CONTROL MODE 1 with ROP3 0xCC,
@@ -3757,14 +3893,15 @@ mod tests {
         assert_eq!(decode(&r, ColorSelect::of(&r, 0x01)), Ok(ok));
         // (2 samples of 1 fragment: EQAA.)
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED));
-        // No colour slot: DEGAMMA, coverage out and the depth-result colour writes have no colour write to act on.
+        // No colour slot: coverage out and the depth-result colour writes have no colour write to act on (DEGAMMA is applied with a slot, covcb2b).
         let mut r = all_targets();
         set(&mut r, 0x28808, 0x00CC0018);
         set(&mut r, 0x28428, 1);
         let dctl = ctx(&r, 0x28800) | (3 << 30);
         set(&mut r, 0x28800, dctl);
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::CB_DEGAMMA_UNSUPPORTED));
+        // DEGAMMA is no refusal any more: the written slots (format 5, number type 7) decode as they did, and coverage out refuses.
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::COVERAGE_OUT_UNSUPPORTED));
         // A write base other than the read base is no matter for a plane the draw does not write (depth read-only: DB_DEPTH_VIEW bit 24).
         let mut r = all_targets();
         set(&mut r, 0x28050, 0x1234);

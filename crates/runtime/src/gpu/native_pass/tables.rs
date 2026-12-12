@@ -38,8 +38,9 @@ fn no<T>(reason: &'static str) -> Mapped<T> {
 /// Source: Mesa register database, enum `BlendOp` (names BLEND_*), used by the
 /// fields COLOR_SRCBLEND, COLOR_DESTBLEND, ALPHA_SRCBLEND and ALPHA_DESTBLEND
 /// of CB_BLEND0_CONTROL..CB_BLEND7_CONTROL. Each field is 5 bits wide.
-/// Selectors 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) are
-/// named by the hardware but Vulkan has no such factor.
+/// Selectors 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) set a factor PAIR from the source field (`blend_factor_pair`), so
+/// this single-factor map refuses them. Selectors 21 to 31 and combine functions 5 to 7 are no name in Mesa gfx103.json (BlendOp ends at 20,
+/// CombFunc at 4) nor in PAL gfx9_plus_merged_enum.h, and no AMD driver writes them: no meaning exists, so no PC way (named refusal).
 pub(crate) fn blend_factor(sel: u32) -> Mapped<vk::BlendFactor> {
     use vk::BlendFactor as B;
     Ok(match sel {
@@ -54,7 +55,7 @@ pub(crate) fn blend_factor(sel: u32) -> Mapped<vk::BlendFactor> {
         8 => B::DST_COLOR,
         9 => B::ONE_MINUS_DST_COLOR,
         10 => B::SRC_ALPHA_SATURATE,
-        11 | 12 => return no("blend factor BOTH_SRC_ALPHA / BOTH_INV_SRC_ALPHA has no Vulkan equivalent"),
+        11 | 12 => return no("blend factor BOTH_SRC_ALPHA / BOTH_INV_SRC_ALPHA is a factor pair, set from the source field only"),
         13 => B::CONSTANT_COLOR,
         14 => B::ONE_MINUS_CONSTANT_COLOR,
         15 => B::SRC1_COLOR,
@@ -96,23 +97,119 @@ pub(crate) struct BlendEquation {
     pub alpha_op: vk::BlendOp,
 }
 
+/// One source/destination factor field pair of CB_BLENDn_CONTROL (the colour pair or the alpha pair).
+/// Selectors 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) in the SOURCE field are the D3D9 factor pair: Microsoft Direct3D 9
+/// D3DBLEND_BOTHSRCALPHA / D3DBLEND_BOTHINVSRCALPHA: "Source blend factor is (1 - As, 1 - As, 1 - As, 1 - As), and destination blend
+/// factor is (As, As, As, As); the destination blend selection is overridden. This blend mode is supported only for the D3DRS_SRCBLEND
+/// render state" (BOTHSRCALPHA: the same with As for the source and 1 - As for the destination). AMD keeps these D3D9 names and values in
+/// the enum next to the others (Mesa gfx103.json enum BlendOp 11 and 12; PAL gfx9_plus_merged_enum.h BLEND_BOTH_*__GFX10, gone in
+/// __GFX11: a legacy D3D9 mode). Best evidence (owner G391), named: no AMD text states the pair. Both factors are Vulkan factors (Vulkan,
+/// Framebuffer, Blend factors: SRC_ALPHA and ONE_MINUS_SRC_ALPHA), so the pair is exact. The destination field is then not read, whatever it
+/// holds. 11 or 12 in a destination field whose source field is not 11 or 12 has no source ("supported only for" the source state) and stays
+/// refused by `blend_factor`. Cost: two compares per pair at state decode.
+fn blend_factor_pair(src_sel: u32, dst_sel: u32) -> Mapped<(vk::BlendFactor, vk::BlendFactor)> {
+    use vk::BlendFactor as B;
+    match src_sel {
+        11 => Ok((B::SRC_ALPHA, B::ONE_MINUS_SRC_ALPHA)),
+        12 => Ok((B::ONE_MINUS_SRC_ALPHA, B::SRC_ALPHA)),
+        _ => {
+            if dst_sel == 11 || dst_sel == 12 {
+                return no("BOTH_* blend factor in a destination field");
+            }
+            Ok((blend_factor(src_sel)?, blend_factor(dst_sel)?))
+        }
+    }
+}
+
 /// Maps one CB_BLENDn_CONTROL value. Bit 29 (SEPARATE_ALPHA_BLEND) clear means
 /// the hardware uses the color fields for alpha as well. The alpha fields are
-/// then not read, so an undefined value in them is not an error.
+/// then not read, so an undefined value in them is not an error. A BOTH_*
+/// selector in a source field sets the pair (`blend_factor_pair`).
 pub(crate) fn blend_equation(control: u32) -> Mapped<BlendEquation> {
-    let src_color = blend_factor(control & 0x1F)?;
+    let (src_color, dst_color) = blend_factor_pair(control & 0x1F, (control >> 8) & 0x1F)?;
     let color_op = blend_op((control >> 5) & 7)?;
-    let dst_color = blend_factor((control >> 8) & 0x1F)?;
     if control & (1 << 29) == 0 {
         return Ok(BlendEquation { src_color, dst_color, color_op, src_alpha: src_color, dst_alpha: dst_color, alpha_op: color_op });
     }
-    Ok(BlendEquation {
-        src_color,
-        dst_color,
-        color_op,
-        src_alpha: blend_factor((control >> 16) & 0x1F)?,
-        dst_alpha: blend_factor((control >> 24) & 0x1F)?,
-        alpha_op: blend_op((control >> 21) & 7)?,
+    let (src_alpha, dst_alpha) = blend_factor_pair((control >> 16) & 0x1F, (control >> 24) & 0x1F)?;
+    Ok(BlendEquation { src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op: blend_op((control >> 21) & 7)? })
+}
+
+/// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (bits 22:20) and BLEND_OPT_DISCARD_PIXEL (bits 25:23), enum BlendOpt (Mesa `gfx103.json`, PAL the same):
+/// 0 FORCE_OPT_AUTO, 1 FORCE_OPT_DISABLE, 2 to 7 FORCE_OPT_ENABLE_IF_SRC_{A_0, RGB_0, ARGB_0, A_1, RGB_1, ARGB_1}. The values 2 to 7 are
+/// speed hints: the colour block skips the destination read (DONT_RD_DST) or the pixel write (DISCARD_PIXEL) when the exported source meets the
+/// condition (Mesa and PAL never write them: the AMD driver leaves the choice to the block). A hint changes no result when it is consistent with
+/// the blend equation the draw uses, and then the draw is the fixed-function blend of that equation (Vulkan, Framebuffer, Blending). So the hint is
+/// inert when, for every written channel, under the condition C the full blend's result `op(S * fs, D * fd)` (Vulkan, blend operations):
+/// * DONT_RD_DST (`discard` false): does not read the destination: ADD, SUBTRACT or REVERSE_SUBTRACT whose destination factor is ZERO and whose
+///   source term is not a function of the destination (a source factor that reads a destination component is zero when the source value is 0);
+/// * DISCARD_PIXEL (`discard` true): is the destination: ADD or REVERSE_SUBTRACT whose source term is ZERO (the source value is 0 under C, or the
+///   source factor is ZERO) and whose destination factor is ONE.
+/// A factor is judged only where it is exact: ZERO, ONE, a source term C fixes, and a blend constant (CB_BLEND_RED..ALPHA, f32 bits: +-0.0 and
+/// 1.0 only); anything else (a destination factor, the second source, other constants) is unknown. MIN and MAX read the destination, blending off
+/// gives the source, and an active logic op is `logic`: none of them is judged, so a hint beside one is not consistent (conservative, never a
+/// wrong picture); `eq` is None for a slot that does not blend. A value 0 or 1 always holds. A hint that does not hold has no source for the value
+/// used in its place (DONT_RD_DST) or would skip one slot's write, for which Vulkan has no per-attachment discard (DISCARD_PIXEL): it stays
+/// refused (`target_blend_opt_forced`). About fifty compares for a slot with a field of 2 to 7, nothing for the others.
+pub(crate) fn blend_opt_holds(discard: bool, opt: u32, eq: Option<BlendEquation>, logic: bool, constants: [u32; 4], channels: u8) -> bool {
+    use vk::BlendFactor as B;
+    if opt < 2 {
+        return true;
+    }
+    if opt > 7 {
+        return false;
+    }
+    let Some(eq) = eq else { return false };
+    if logic {
+        return false;
+    }
+    // The source value under C: (RGB, A), each Some(0 or 1) or unknown.
+    let (rgb, a): (Option<bool>, Option<bool>) = match opt {
+        2 => (None, Some(false)),
+        3 => (Some(false), None),
+        4 => (Some(false), Some(false)),
+        5 => (None, Some(true)),
+        6 => (Some(true), None),
+        _ => (Some(true), Some(true)),
+    };
+    // A value: ZERO, ONE, or another one that does or does not read the destination.
+    #[derive(Clone, Copy, PartialEq)]
+    enum V { Zero, One, Other { reads_dst: bool } }
+    let known = |v: Option<bool>| match v { Some(false) => V::Zero, Some(true) => V::One, None => V::Other { reads_dst: false } };
+    let one_minus = |v: V| match v { V::Zero => V::One, V::One => V::Zero, V::Other { reads_dst } => V::Other { reads_dst } };
+    let constant = |bits: u32| if bits << 1 == 0 { V::Zero } else if bits == 1f32.to_bits() { V::One } else { V::Other { reads_dst: false } };
+    let dst = V::Other { reads_dst: true };
+    let channel = |chan: usize, f: B| -> V {
+        let comp = known(if chan == 3 { a } else { rgb });
+        match f {
+            B::ZERO => V::Zero,
+            B::ONE => V::One,
+            B::SRC_COLOR => comp,
+            B::ONE_MINUS_SRC_COLOR => one_minus(comp),
+            B::SRC_ALPHA => known(a),
+            B::ONE_MINUS_SRC_ALPHA => one_minus(known(a)),
+            B::DST_COLOR | B::ONE_MINUS_DST_COLOR | B::DST_ALPHA | B::ONE_MINUS_DST_ALPHA => dst,
+            // Vulkan: the colour factor is min(A_s0, 1 - A_d), the alpha factor is 1.
+            B::SRC_ALPHA_SATURATE if chan == 3 => V::One,
+            B::SRC_ALPHA_SATURATE => dst,
+            B::CONSTANT_COLOR => constant(constants[chan]),
+            B::ONE_MINUS_CONSTANT_COLOR => one_minus(constant(constants[chan])),
+            B::CONSTANT_ALPHA => constant(constants[3]),
+            B::ONE_MINUS_CONSTANT_ALPHA => one_minus(constant(constants[3])),
+            _ => V::Other { reads_dst: false },
+        }
+    };
+    (0..4usize).filter(|c| channels >> c & 1 != 0).all(|chan| {
+        let (fs, fd, op) = if chan == 3 { (eq.src_alpha, eq.dst_alpha, eq.alpha_op) } else { (eq.src_color, eq.dst_color, eq.color_op) };
+        let (fs, fd) = (channel(chan, fs), channel(chan, fd));
+        let src_value = known(if chan == 3 { a } else { rgb });
+        let src_zero = src_value == V::Zero || fs == V::Zero;
+        let src_reads_dst = !src_zero && fs == dst;
+        match (discard, op) {
+            (false, vk::BlendOp::ADD | vk::BlendOp::SUBTRACT | vk::BlendOp::REVERSE_SUBTRACT) => fd == V::Zero && !src_reads_dst,
+            (true, vk::BlendOp::ADD | vk::BlendOp::REVERSE_SUBTRACT) => src_zero && fd == V::One,
+            _ => false,
+        }
     })
 }
 
@@ -493,9 +590,14 @@ mod tests {
         let e = blend_equation(c).unwrap();
         assert_eq!((e.src_alpha, e.dst_alpha, e.alpha_op), (e.src_color, e.dst_color, vk::BlendOp::SUBTRACT));
         // An undefined color factor is an error.
-        assert!(blend_equation(11).is_err());
+        assert!(blend_equation(21).is_err());
+        assert!(blend_equation(11 << 8).is_err(), "BOTH_* in a destination field alone");
         // An undefined alpha factor is an error only when separate alpha is on.
-        assert!(blend_equation(1 << 29 | 12 << 16).is_err());
+        assert!(blend_equation(1 << 29 | 22 << 16).is_err());
+        assert!(blend_equation(22 << 16).is_ok());
+        // BOTH_* in a source field is a pair (covcb2b).
+        assert!(blend_equation(11).is_ok());
+        assert!(blend_equation(1 << 29 | 12 << 16).is_ok());
     }
 
     #[test]
@@ -645,9 +747,9 @@ mod tests {
     // ---- covcb: colour targets and blend state (CB_BLENDn_CONTROL, CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1) ----
 
     /// Every selector of the four 5-bit blend factor fields (0 to 31 and beyond the field) and of both 3-bit combine fields (0 to 7 and beyond):
-    /// Mesa `gfx103.json` enum BlendOp names 0 to 20 and CombFunc names 0 to 4. 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) are
-    /// named but no local AMD text says which factor pair they force, so they stay refused; 21 to 31 and 5 to 7 are no name. The eight blend
-    /// words the saves write (COLOR/ALPHA SRC 1 or 4, DST 0, 1, 4 or 5, COMB 0 or 3, SEPARATE_ALPHA 1) all map, field for field.
+    /// Mesa `gfx103.json` enum BlendOp names 0 to 20 and CombFunc names 0 to 4. 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) in a
+    /// SOURCE field are the D3D9 factor pair and the destination field is then not read (covcb2b, `blend_factor_pair`); in a destination field
+    /// alone they stay refused; 21 to 31 and 5 to 7 are no name. The eight blend words the saves write all map, field for field.
     #[test]
     fn covcb_blend_every_selector() {
         use vk::BlendFactor as B;
@@ -668,8 +770,10 @@ mod tests {
                 for sep in [0u32, 1] {
                     let control = (sel << shift) | (sep << 29);
                     let read = !alpha || sep == 1;
-                    // The other factor fields hold ZERO (selector 0), the combine fields ADD.
-                    assert_eq!(blend_equation(control).is_ok(), !read || named(sel), "selector {sel} at bit {shift}, separate alpha {sep}");
+                    // The other factor fields hold ZERO (selector 0), the combine fields ADD. 11 and 12 are a pair in a source field only.
+                    let src_field = shift == 0 || shift == 16;
+                    let ok = named(sel) || (src_field && (sel == 11 || sel == 12));
+                    assert_eq!(blend_equation(control).is_ok(), !read || ok, "selector {sel} at bit {shift}, separate alpha {sep}");
                 }
             }
         }
@@ -695,6 +799,22 @@ mod tests {
             } } }
         } } }
         assert_eq!(words, 2 * 4 * 2 * 2 * 4 * 2);
+        // covcb2b: BOTH_* in a SOURCE field gives the pair for every value of the destination field (0 to 31, read or not); the old table
+        // (no 11 or 12 in any field) is unchanged for every word without 11 or 12 in the fields it reads.
+        for dst in 0..32u32 {
+            for (sel, pair) in [(11u32, (B::SRC_ALPHA, B::ONE_MINUS_SRC_ALPHA)), (12, (B::ONE_MINUS_SRC_ALPHA, B::SRC_ALPHA))] {
+                let e = blend_equation(sel | (dst << 8)).unwrap();
+                assert_eq!((e.src_color, e.dst_color, e.src_alpha, e.dst_alpha), (pair.0, pair.1, pair.0, pair.1), "{sel} dst {dst}");
+                let e = blend_equation(1 | (3 << 8) | (1 << 29) | (sel << 16) | (dst << 24)).unwrap();
+                assert_eq!((e.src_color, e.dst_color, e.src_alpha, e.dst_alpha), (B::ONE, B::ONE_MINUS_SRC_COLOR, pair.0, pair.1), "alpha {sel} dst {dst}");
+            }
+        }
+        // BOTH_* only in a destination field, and BOTH_* with a source field that is not BOTH_*, refuse by name.
+        for sel in [11u32, 12] {
+            assert!(blend_equation(4 | (sel << 8)).is_err());
+            assert!(blend_equation(4 | (1 << 29) | (sel << 24)).is_err());
+            assert!(blend_equation(11 | (sel << 8)).is_ok());
+        }
         // SEPARATE_ALPHA_BLEND clear: the alpha equation is the colour one, whatever the alpha fields hold.
         let e = blend_equation(4 | (3 << 5) | (5 << 8) | (31 << 16) | (7 << 21) | (31 << 24)).unwrap();
         assert_eq!((e.src_alpha, e.dst_alpha, e.alpha_op), (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::MAX));
@@ -739,6 +859,116 @@ mod tests {
             vk::BlendOp::MAX => s[channel].max(d[channel]),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// covcb2b: BLEND_OPT_DONT_RD_DST and BLEND_OPT_DISCARD_PIXEL 0 to 7 (`blend_opt_holds`), every field value, every factor pair (the 19 named
+    /// factors each side), every combine function, blend on and off, a logic op, the write masks RGB, A and RGBA and three blend constant sets. The
+    /// rule never holds where a numeric oracle (the Vulkan blend equations with clamping to [0,1]; sources that meet the condition, destinations over
+    /// a grid, the second source over a grid) finds a result the hint would change, and holds on the hand cases that a game would use.
+    #[test]
+    fn covcb2b_blend_opt_every_value() {
+        use vk::BlendFactor as B;
+        use vk::BlendOp as O;
+        let factors = [B::ZERO, B::ONE, B::SRC_COLOR, B::ONE_MINUS_SRC_COLOR, B::SRC_ALPHA, B::ONE_MINUS_SRC_ALPHA, B::DST_ALPHA, B::ONE_MINUS_DST_ALPHA,
+            B::DST_COLOR, B::ONE_MINUS_DST_COLOR, B::SRC_ALPHA_SATURATE, B::CONSTANT_COLOR, B::ONE_MINUS_CONSTANT_COLOR, B::SRC1_COLOR,
+            B::ONE_MINUS_SRC1_COLOR, B::SRC1_ALPHA, B::ONE_MINUS_SRC1_ALPHA, B::CONSTANT_ALPHA, B::ONE_MINUS_CONSTANT_ALPHA];
+        assert_eq!(factors.len(), 19);
+        let ops = [O::ADD, O::SUBTRACT, O::REVERSE_SUBTRACT, O::MIN, O::MAX];
+        let grid = [0.0f32, 0.25, 0.75, 1.0];
+        let third = [0.0f32, 0.5, 1.0];
+        let const_sets: [[u32; 4]; 3] = [[0; 4], [1f32.to_bits(); 4], [0.3f32.to_bits(), (-0.0f32).to_bits(), 2f32.to_bits(), 1f32.to_bits()]];
+        let clamp = |x: f32| x.clamp(0.0, 1.0);
+        // The result of channel `chan` (0 to 2 colour, 3 alpha) of equation `e` for one source, second source, destination and constants.
+        let result = |e: BlendEquation, chan: usize, s: [f32; 4], s1: [f32; 4], d: [f32; 4], k: [f32; 4]| -> f32 {
+            let (fs, fd, op) = if chan == 3 { (e.src_alpha, e.dst_alpha, e.alpha_op) } else { (e.src_color, e.dst_color, e.color_op) };
+            let factor = |f: B| -> f32 {
+                clamp(match f {
+                    B::ZERO => 0.0, B::ONE => 1.0,
+                    B::SRC_COLOR => s[chan], B::ONE_MINUS_SRC_COLOR => 1.0 - s[chan],
+                    B::SRC_ALPHA => s[3], B::ONE_MINUS_SRC_ALPHA => 1.0 - s[3],
+                    B::DST_COLOR => d[chan], B::ONE_MINUS_DST_COLOR => 1.0 - d[chan],
+                    B::DST_ALPHA => d[3], B::ONE_MINUS_DST_ALPHA => 1.0 - d[3],
+                    B::SRC_ALPHA_SATURATE => if chan == 3 { 1.0 } else { s[3].min(1.0 - d[3]) },
+                    B::CONSTANT_COLOR => k[chan], B::ONE_MINUS_CONSTANT_COLOR => 1.0 - k[chan],
+                    B::CONSTANT_ALPHA => k[3], B::ONE_MINUS_CONSTANT_ALPHA => 1.0 - k[3],
+                    B::SRC1_COLOR => s1[chan], B::ONE_MINUS_SRC1_COLOR => 1.0 - s1[chan],
+                    B::SRC1_ALPHA => s1[3], B::ONE_MINUS_SRC1_ALPHA => 1.0 - s1[3],
+                    _ => unreachable!(),
+                })
+            };
+            let (sv, dv) = (clamp(s[chan]), clamp(d[chan]));
+            clamp(match op {
+                O::ADD => sv * factor(fs) + dv * factor(fd),
+                O::SUBTRACT => sv * factor(fs) - dv * factor(fd),
+                O::REVERSE_SUBTRACT => dv * factor(fd) - sv * factor(fs),
+                O::MIN => sv.min(dv),
+                _ => sv.max(dv),
+            })
+        };
+        // Whether the hint is consistent by the oracle: for every source meeting `opt`, every written channel's result under the hint is the full blend's.
+        let oracle = |discard: bool, opt: u32, e: BlendEquation, constants: [u32; 4], mask: u8| -> bool {
+            let k = constants.map(|b| f32::from_bits(b));
+            let mut srcs = Vec::new();
+            for &x in &third { for &y in &third {
+                let (rgb, a) = match opt {
+                    2 => (x, 0.0), 3 => (0.0, y), 4 => (0.0, 0.0), 5 => (x, 1.0), 6 => (1.0, y), _ => (1.0, 1.0),
+                };
+                srcs.push([rgb, rgb, rgb, a]);
+            } }
+            for s in srcs { for &s1c in &third { for &s1a in &third {
+                let s1 = [s1c, s1c, s1c, s1a];
+                for &dc in &grid { for &da in &grid {
+                    let d = [dc, dc, dc, da];
+                    for chan in (0..4).filter(|c| mask >> c & 1 != 0) {
+                        let r = result(e, chan, s, s1, d, k);
+                        if discard {
+                            if r != d[chan] { return false; }
+                        } else {
+                            // Not reading the destination: the result does not move with it.
+                            for &dc2 in &grid { for &da2 in &grid {
+                                if result(e, chan, s, s1, [dc2, dc2, dc2, da2], k) != r { return false; }
+                            } }
+                        }
+                    }
+                } }
+            } } }
+            true
+        };
+        let (mut holds, mut cases) = (0usize, 0usize);
+        for &fs in &factors { for &fd in &factors { for &op in &ops {
+            let e = BlendEquation { src_color: fs, dst_color: fd, color_op: op, src_alpha: fs, dst_alpha: fd, alpha_op: op };
+            for mask in [7u8, 8, 15] { for constants in const_sets {
+                for discard in [false, true] { for opt in 0..8u32 {
+                    cases += 1;
+                    let got = blend_opt_holds(discard, opt, Some(e), false, constants, mask);
+                    if opt < 2 {
+                        assert!(got, "value {opt} must change nothing");
+                        // Blend off and a logic op change nothing for these values either.
+                        assert!(blend_opt_holds(discard, opt, None, true, constants, mask));
+                        continue;
+                    }
+                    // Blend off (the result is the source) and an active logic op never hold.
+                    assert!(!blend_opt_holds(discard, opt, None, false, constants, mask));
+                    assert!(!blend_opt_holds(discard, opt, Some(e), true, constants, mask));
+                    if got {
+                        holds += 1;
+                        assert!(oracle(discard, opt, e, constants, mask), "discard {discard} opt {opt} {fs:?} {fd:?} {op:?} mask {mask:#x} constants {constants:x?}");
+                    }
+                } }
+            } }
+        } } }
+        // The rule holds somewhere (it is no blanket refusal) and was judged on every case (19 x 19 x 5 x 3 x 3 x 2 x 8).
+        assert_eq!(cases, 19 * 19 * 5 * 3 * 3 * 2 * 8);
+        assert!(holds > 1000, "{holds}");
+        // The hand cases: source over destination (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD) beside both alpha conditions.
+        let over = BlendEquation { src_color: B::SRC_ALPHA, dst_color: B::ONE_MINUS_SRC_ALPHA, color_op: O::ADD, src_alpha: B::SRC_ALPHA, dst_alpha: B::ONE_MINUS_SRC_ALPHA, alpha_op: O::ADD };
+        let z = [0u32; 4];
+        assert!(blend_opt_holds(true, 2, Some(over), false, z, 15), "DISCARD_PIXEL if A is 0: nothing is written");
+        assert!(blend_opt_holds(false, 5, Some(over), false, z, 15), "DONT_RD_DST if A is 1: the destination weighs 0");
+        assert!(!blend_opt_holds(false, 2, Some(over), false, z, 15), "DONT_RD_DST if A is 0 would drop a destination that weighs 1");
+        assert!(!blend_opt_holds(true, 5, Some(over), false, z, 15), "DISCARD_PIXEL if A is 1 would drop a pixel that is written");
+        // Values above the field's 3 bits are no value.
+        assert!(!blend_opt_holds(false, 8, Some(over), false, z, 15));
     }
 
     /// FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17), every blend factor the table maps x every combine function x each attachment kind x the alpha

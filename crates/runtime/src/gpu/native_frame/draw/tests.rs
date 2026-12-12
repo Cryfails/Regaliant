@@ -3202,8 +3202,12 @@ fn blend_comes_from_the_blend_control_through_the_native_table() {
     assert!(b.enable);
     assert_eq!(b.color, (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD));
     assert_eq!(b.alpha, (vk::BlendFactor::ONE, vk::BlendFactor::ZERO, vk::BlendOp::ADD));
-    // BOTH_SRC_ALPHA has no Vulkan factor.
+    // BOTH_SRC_ALPHA in the source field is the D3D9 pair (SRC_ALPHA, ONE_MINUS_SRC_ALPHA); a BOTH factor in a destination field alone
+    // has no source and stays refused (covcb2b).
     set(&mut regs, 0x28780, (1 << 30) | 11);
+    let b = state(&regs, 1).unwrap().colors[0];
+    assert_eq!(b.color, (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD));
+    set(&mut regs, 0x28780, (1 << 30) | (11 << 8));
     assert_eq!(state(&regs, 1), Err(refusal::BLEND_UNSUPPORTED).map(|_: ()| unreachable!()));
 }
 
@@ -8194,7 +8198,8 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
     for rop3 in 0..256 {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_operation", 0, None).unwrap();
         let op = ds::admit_logic_op(&mut evaluation, rop3);
-        assert_eq!(op.is_ok(), rop3 >> 4 == rop3 & 15);
+        // The sixteen two-operand bytes (equal nibbles) and the twelve pattern-and-destination bytes of the enum (covcb2b).
+        assert_eq!(op.is_ok(), rop3 >> 4 == rop3 & 15 || [0x05, 0x0A, 0x0F, 0x50, 0x5A, 0x5F, 0xA0, 0xA5, 0xAF, 0xF0, 0xF5, 0xFA].contains(&rop3));
         if rop3 == 0xCC { assert_eq!(op, Ok(None)); }
     }
     for class in LOGIC_BLEND_SLOTS {
@@ -8459,8 +8464,8 @@ fn draw_pointer_extent_from_the_games_map_table() {
 // ---- covcb: colour targets and blend state ----
 
 /// CB_COLOR_CONTROL.MODE (bits 6:4), every value 0 to 7. The register half of `inert` takes the modes that only change how a surface is stored
-/// (CB_DISABLE 0, CB_NORMAL 1 with no slot written, CB_ELIMINATE_FAST_CLEAR 2, CB_FMASK_DECOMPRESS 5, CB_DCC_DECOMPRESS 6: PAL
-/// `gfx9GraphicsPipeline.cpp`); CB_RESOLVE 3 is the resolve route, CB_DECOMPRESS 4 has no AMD-authored description and CB_RESERVED 7 is reserved.
+/// (CB_DISABLE 0, CB_NORMAL 1 with no slot written, CB_ELIMINATE_FAST_CLEAR 2, CB_DECOMPRESS 4 (covcb2b), CB_FMASK_DECOMPRESS 5,
+/// CB_DCC_DECOMPRESS 6: PAL `gfx9GraphicsPipeline.cpp`); CB_RESOLVE 3 is the resolve route and CB_RESERVED 7 is reserved (refused).
 /// The target decode keeps its one rule (modes 0 and 1) for every draw that is not inert, and the draw with an effect of its own stays refused
 /// in modes 2, 5 and 6.
 #[test]
@@ -8471,9 +8476,11 @@ fn covcb_cb_mode_every_value() {
     for mode in 0..8u32 {
         let mut regs = decompress_regs();
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
-        let inert_mode = matches!(mode, 0 | 1 | 2 | 5 | 6);
+        let inert_mode = matches!(mode, 0 | 1 | 2 | 4 | 5 | 6);
         assert_eq!(inert_regs(&regs), inert_mode, "mode {mode}");
         assert_eq!(inert(&regs, &[&vs, &ps]), inert_mode, "mode {mode}");
+        // The changed-clear-word check (`fast_clear_eliminate_word_changed`) is asked in modes 2, 4 and 6 only.
+        assert_eq!(eliminate_mode(&regs), matches!(mode, 2 | 4 | 6), "mode {mode}");
         // Any effect of its own keeps the draw out of the inert route, in every mode.
         let mut effect = regs.clone();
         set(&mut effect, 0x28B94, 1);
@@ -8491,7 +8498,7 @@ fn covcb_cb_mode_every_value() {
     assert!(!inert_regs(&regs_with(0x10d0980000)));
     // Modes 2, 5 and 6 take no slot test (the pass binds its target with the target mask of the ordinary draw; the card ignores the colours the
     // program exports and rewrites the storage), unlike CB_NORMAL.
-    for mode in [2u32, 5, 6] {
+    for mode in [2u32, 4, 5, 6] {
         let mut regs = regs_with(0x10d0980000);
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(inert_regs(&regs), "mode {mode} with a slot selected");
@@ -8550,4 +8557,8 @@ fn covcb_force_dst_alpha_through_the_draw_state() {
     assert!(run(rgba, 0, 0, 0xF, 0x88).is_ok());
     assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0x88).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
     assert!(run(rgba, 1 << 17, 1 << 31, 0xF, 0x88).is_ok());
+    // covcb2b: an op that reads no destination (COPY_INVERTED 0x33), alpha not written, or no A in the format: the bit changes nothing.
+    assert!(run(rgba, 1 << 17, 0, 0xF, 0x33).is_ok());
+    assert!(run(rgba, 1 << 17, 0, 0x7, 0x88).is_ok());
+    assert!(run(rg16f, 1 << 17, 0, 0x3, 0x88).is_err(), "a float attachment takes no logic op (its own refusal)");
 }

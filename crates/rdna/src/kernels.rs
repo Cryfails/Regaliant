@@ -5591,7 +5591,7 @@ pub fn msaa_image_load() -> Vec<u32> {
 }
 
 /// Push-constant dwords the sample gather uses (the first of [`MSAA_IMAGE_PC_WORDS`]).
-pub static MSAA_GATHER_PC_WORDS: usize = 8;
+pub static MSAA_GATHER_PC_WORDS: usize = 9;
 
 /// The engine's sample gather over a multisampled colour image: for every pixel of a rectangle of one array layer, logical sample `i` is given the contents
 /// of physical sample `(map >> 4 * i) & 0xF` (the map an FMASK holds, `metaclear::SampleMap`; CMASK "FMASK cleared to 0" is the map of all zeros). One
@@ -5599,7 +5599,9 @@ pub static MSAA_GATHER_PC_WORDS: usize = 8;
 /// every sample (`OpImageWrite`), so the pixel is gathered in place; pixels do not read each other, so no invocation sees a write of another. The image is
 /// bound through the unsigned integer view of the element's size as [`msaa_image_store`]'s, and the bytes are moved, never converted.
 ///
-/// Push constants: {x, y, width, height of the rectangle, array layer, fragments (2, 4 or 8), map, count = width * height}. The image is descriptor set 0,
+/// Push constants: {x, y, width, height of the rectangle, array layer, fragments (2, 4 or 8), map, count = width * height, step}. The pixels gathered are
+/// `(x + i * step, y + j * step)` for `i < width`, `j < height` (`step` 1 is every pixel of the rectangle; 2 is every second pixel of every second row, the
+/// lane of an FMASK dword's four pixels that one byte of the word stands for, `metaclear::fmask_lane_maps`). The image is descriptor set 0,
 /// binding 0. Dispatch `count` invocations in groups of [`MSAA_IMAGE_LOCAL_SIZE`], `MSAA_IMAGE_ROW` pixels a row of groups.
 pub fn msaa_sample_gather() -> Vec<u32> {
     build_msaa_gather().expect("multisampled sample gather kernel")
@@ -5655,7 +5657,7 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
         pcw.push(b.load(u32t, None, p, None, [])?);
     }
-    let (x0, y0, w, layer, frags, map, count) = (pcw[0], pcw[1], pcw[2], pcw[4], pcw[5], pcw[6], pcw[7]);
+    let (x0, y0, w, layer, frags, map, count, step) = (pcw[0], pcw[1], pcw[2], pcw[4], pcw[5], pcw[6], pcw[7], pcw[8]);
     let g = b.load(v3u, None, gid, None, [])?;
     let gx = b.composite_extract(u32t, None, g, [0])?;
     let gy = b.composite_extract(u32t, None, g, [1])?;
@@ -5668,8 +5670,10 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.begin_block(Some(l_body))?;
     let px = b.u_mod(u32t, None, o, w)?;
     let py = b.u_div(u32t, None, o, w)?;
-    let x = b.i_add(u32t, None, x0, px)?;
-    let y = b.i_add(u32t, None, y0, py)?;
+    let sx = b.i_mul(u32t, None, px, step)?;
+    let sy = b.i_mul(u32t, None, py, step)?;
+    let x = b.i_add(u32t, None, x0, sx)?;
+    let y = b.i_add(u32t, None, y0, sy)?;
     let xi = b.bitcast(i32t, None, x)?;
     let yi = b.bitcast(i32t, None, y)?;
     let li = b.bitcast(i32t, None, layer)?;

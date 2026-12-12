@@ -1946,6 +1946,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // Every logical sample reads physical sample 0, with no clear of the colour beside it: no clear, the samples are gathered from sample 0
                 // (`meta_cmask_unchanged`, `samplemap.rs`).
                 Ok(metaclear::CmaskState::Fmask0ColorExpanded) => return Ok(None),
+                // A word whose nibbles differ is a fill of tiles in different states: the pixels of the tiles each nibble is for are cleared, gathered or left
+                // as they are, as a fill of part of the plane (`partclear.rs`, addrlib's CMASK pattern table).
+                Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED) => Err(metaclear::name::FILL_PARTIAL),
                 Err(why) => Err(why),
             },
             // Both callers obtain this metadata from `color_clear_meta`.

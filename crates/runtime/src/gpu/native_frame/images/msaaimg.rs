@@ -343,8 +343,9 @@ fn gather_pipe() -> Result<&'static Pipe, &'static str> {
         })
 }
 
-/// One gather dispatch: the rectangle (`x`, `y`, `width`, `height`) of array layer `layer` of the image view (`view`, the unsigned integer view of the whole
-/// array), `frags` samples a pixel, each logical sample given the physical sample its nibble of `map` names (`metaclear::SampleMap::nibbles`).
+/// One gather dispatch: the pixels `(x + i * step, y + j * step)`, `i < width`, `j < height`, of array layer `layer` of the image view (`view`, the unsigned
+/// integer view of the whole array), `frags` samples a pixel, each logical sample given the physical sample its nibble of `map` names
+/// (`metaclear::SampleMap::nibbles`). `step` 1 is a plain rectangle; 2 is one lane of the 2 by 2 pixel quads an FMASK dword stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame::images) struct GatherJob {
     pub x: u32,
@@ -354,12 +355,13 @@ pub(in crate::gpu::native_frame::images) struct GatherJob {
     pub layer: u32,
     pub frags: u32,
     pub map: u32,
+    pub step: u32,
 }
 
 impl GatherJob {
     /// The kernel's push constants (`rdna::kernels::msaa_sample_gather`).
-    pub fn push_constants(&self) -> [u32; 8] {
-        [self.x, self.y, self.width, self.height, self.layer, self.frags, self.map, self.count()]
+    pub fn push_constants(&self) -> [u32; 9] {
+        [self.x, self.y, self.width, self.height, self.layer, self.frags, self.map, self.count(), self.step]
     }
 
     /// Pixels (invocations) in the dispatch.
@@ -725,8 +727,8 @@ mod tests {
     /// The gather pushes the kernel's words: the rectangle, the layer, the fragments, the map, and the pixel count.
     #[test]
     fn the_gather_job_pushes_what_the_kernel_reads() {
-        let j = GatherJob { x: 256, y: 512, width: 100, height: 7, layer: 2, frags: 4, map: 0xE4 };
-        assert_eq!(j.push_constants(), [256, 512, 100, 7, 2, 4, 0xE4, 700]);
+        let j = GatherJob { x: 256, y: 512, width: 100, height: 7, layer: 2, frags: 4, map: 0xE4, step: 2 };
+        assert_eq!(j.push_constants(), [256, 512, 100, 7, 2, 4, 0xE4, 700, 2]);
         assert_eq!(rdna::kernels::MSAA_GATHER_PC_WORDS, j.push_constants().len());
         assert!(rdna::kernels::MSAA_GATHER_PC_WORDS <= rdna::kernels::MSAA_IMAGE_PC_WORDS);
     }

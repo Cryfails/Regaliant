@@ -216,6 +216,69 @@ fn the_export_done_flag_changes_nothing() {
     }
 }
 
+/// The channels of the vec4 a vertex program's parameter export stores at Location 0, as `Some(source VGPR load)` for a channel made from a
+/// VGPR (a bitcast of a load) and `None` for a constant (a disabled channel).
+fn param_channels(out: &Output) -> Vec<bool> {
+    let m = load(&out.spirv);
+    let map = by_id(&m);
+    let var = m
+        .annotations
+        .iter()
+        .find(|i| i.class.opcode == spirv::Op::Decorate && i.operands.iter().any(|o| matches!(o, Operand::Decoration(spirv::Decoration::Location))))
+        .map(|i| id_of(i, 0))
+        .expect("an output at a Location");
+    let store = m
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+        .find(|i| i.class.opcode == spirv::Op::Store && id_of(i, 0) == var)
+        .expect("a store to the parameter");
+    let value = map[&id_of(store, 1)];
+    assert_eq!(value.class.opcode, spirv::Op::CompositeConstruct);
+    (0..4).map(|k| map[&id_of(value, k)].class.opcode == spirv::Op::Bitcast).collect()
+}
+
+/// covspips4, RDNA 2 ISA 11.1 (Table 56 EXP COMPR and EN, Table 106): a parameter export with COMPR 1 carries two packed dwords, VSRC0 (R in the
+/// low half, G in the high half) and VSRC1 (B, A), enabled by EN 0x3 and 0xC. They are the parameter's first two channels, bit for bit
+/// (`compressed_param_en`): the module of a COMPR export is the module of the 32-bit export whose enable names those channels, for every valid
+/// EN (0x3, 0xC, 0xF; the others are refused before the translation, `EXP_COMPRESSED_EN`), and it is not the module of the old reading (EN as a
+/// mask over four 32-bit VGPRs). Must change nothing: a non-compressed export stores a VGPR channel for each EN bit and a constant for each
+/// clear one, for every EN, as before.
+#[test]
+fn a_compressed_parameter_export_is_the_vsrc0_and_vsrc1_dwords_in_the_first_two_channels() {
+    let run = |en: u32, compr: bool| {
+        let words = [exp_word(32, en, compr, false), 0x0302_0100, S_ENDPGM];
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.stage = Stage::Vertex;
+        translated(&words, &spec)
+    };
+    for (compr_en, plain_en) in [(0x3u32, 0x1u32), (0xC, 0x2), (0xF, 0x3)] {
+        let (c, p) = (run(compr_en, true), run(plain_en, false));
+        assert_eq!(c.spirv, p.spirv, "COMPR EN {compr_en:#x} is the 32-bit export EN {plain_en:#x}");
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(param_channels(&c), (0..4).map(|k| plain_en >> k & 1 != 0).collect::<Vec<_>>());
+        assert_ne!(c.spirv, run(compr_en, false).spirv, "COMPR EN {compr_en:#x} is no longer read as four 32-bit channels");
+        assert_eq!(c.params, 1);
+        assert_eq!(c.param_mask, 1);
+    }
+    // The two dwords come from VSRC0 and VSRC1, whichever VGPRs they are.
+    let (a, b) = (run(0xF, true), {
+        let words = [exp_word(32, 0xF, true, false), 0x0302_0504, S_ENDPGM];
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.stage = Stage::Vertex;
+        translated(&words, &spec)
+    });
+    assert_ne!(a.spirv, b.spirv);
+    // Every non-compressed EN, and the pure helper over all sixteen values.
+    for en in 1u32..=15 {
+        let w = run(en, false);
+        assert_eq!(param_channels(&w), (0..4).map(|k| en >> k & 1 != 0).collect::<Vec<_>>(), "EN {en:#x}");
+    }
+    for en in 0u32..=15 {
+        assert_eq!(super::compressed_param_en(en), match en { 3 => 1, 0xC => 2, 0xF => 3, _ => 0 }, "EN {en:#x}");
+    }
+}
+
 /// isa-1126 and proof-0108, export targets POS1 to POS4 (13 to 16, guide Table 56) are the named refusal
 /// `export_pos_channels_undefined`; the targets the list does not name (10, 11, 17..19, 21..31) are `export_target_undefined`; POS0
 /// (12), the MRT, Z, null, primitive and parameter targets say nothing.

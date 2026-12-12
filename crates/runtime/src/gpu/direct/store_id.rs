@@ -329,6 +329,12 @@ pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec
     Ok(Some(controls))
 }
 
+/// SPI_PS_IN_CONTROL of a pixel header (pair 0x1b6), `None` where the header registers none or two. Read by the whole-game census
+/// (`covscan3`: the NUM_PRIM_INTERP and OFFCHIP_PARAM_EN counts); no draw path reads it.
+pub(super) fn recorded_ps_in_control(header: &[u8]) -> Option<u32> {
+    unique_register(recorded_pairs(header)?, SPI_PS_IN_CONTROL_PAIR)
+}
+
 /// SPI_BARYC_CNTL of a pixel header (pair 0x1b8). `Ok(0)` where the shader object registers no such pair: the register is then at its
 /// reset value (Mesa `ac_shadowed_regs.c` lists SPI_BARYC_CNTL as 0 in every default table), so the stage has the default input words.
 /// `Err`: the pair is duplicated, which names no one value.

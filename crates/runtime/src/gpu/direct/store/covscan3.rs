@@ -209,6 +209,10 @@ pub(super) fn form_tags(insts: &[Inst]) -> BTreeSet<String> {
                 }
                 if ins.exp_compr() {
                     t.insert("exp:compr".into());
+                    // The parameter targets with COMPR (covspips4: the packed 16-bit halves rule, `translate::mem::export`).
+                    if (32..=63).contains(&tgt) {
+                        t.insert("exp:param_compr".into());
+                    }
                 }
                 if ins.exp_en() != 0 {
                     t.insert("exp:en_nonzero".into());
@@ -233,6 +237,49 @@ pub(super) fn form_tags(insts: &[Inst]) -> BTreeSet<String> {
             }
             _ => {}
         }
+    }
+    t
+}
+
+/// The pixel-input register words a pixel stage's own header carries (covspips4 census): the registers the pixel input rows name and the
+/// translation refuses or counts by value. SPI_PS_IN_CONTROL (NUM_PRIM_INTERP bits 13:9, OFFCHIP_PARAM_EN bit 7), SPI_BARYC_CNTL (the four
+/// *_CNTL bits 0, 4, 8, 12), SPI_PS_INPUT_CNTL_n (DUP bit 18, and the other bits the decode reads) and SPI_PS_INPUT_ADDR (LINE_STIPPLE_TEX bit 7).
+/// Test-side and CPU-only: one pass over the header's register pairs per program; nothing runs in a frame.
+pub(super) fn pixel_register_tags(s: &wholeset::Stage) -> BTreeSet<String> {
+    let mut t = BTreeSet::new();
+    let Some(px) = s.view.pixel() else { return t };
+    t.insert("ps_reg:pixel_stage".into());
+    let header = &s.view.header;
+    if let Some(c) = super::super::store_id::recorded_ps_in_control(header) {
+        if c >> 9 & 0x1f != 0 {
+            t.insert("ps_reg:num_prim_interp_nonzero".into());
+        }
+        if c >> 7 & 1 != 0 {
+            t.insert("ps_reg:offchip_param_en".into());
+        }
+    } else {
+        t.insert("ps_reg:ps_in_control_not_one_pair".into());
+    }
+    match super::super::store_id::recorded_baryc(header) {
+        Ok(b) => {
+            for (bit, name) in [(0u32, "persp_center_cntl"), (4, "persp_centroid_cntl"), (8, "linear_center_cntl"), (12, "linear_centroid_cntl")] {
+                if b >> bit & 1 != 0 {
+                    t.insert(format!("ps_reg:baryc_{name}"));
+                }
+            }
+            t.insert(format!("ps_reg:baryc_pos_float_location_{}", b >> 16 & 3));
+        }
+        Err(()) => {
+            t.insert("ps_reg:baryc_duplicated".into());
+        }
+    }
+    for c in super::super::store_id::recorded_ps_input_words(header) {
+        if c >> 18 & 1 != 0 {
+            t.insert("ps_reg:input_cntl_dup".into());
+        }
+    }
+    if px.input_addr >> 7 & 1 != 0 {
+        t.insert("ps_reg:addr_line_stipple_tex".into());
     }
     t
 }
@@ -451,6 +498,7 @@ fn run(game: &Path, out_dir: &Path) -> Result<String, String> {
                 if wave64 {
                     x.insert("stage_wave64".to_string());
                 }
+                x.extend(pixel_register_tags(s));
                 (s.code.clone(), x)
             }
             Unit::Compute(cap) => (cap.code.clone(), BTreeSet::new()),
@@ -635,6 +683,23 @@ mod tests {
         }
         for target in [9, 12, 20, 32] {
             assert!(!tags(target, 0).contains("exp:en_zero_no_write"), "target {target}");
+        }
+    }
+
+    /// covspips4: a COMPR export to a parameter target carries `exp:param_compr`; a COMPR export to another target, and a full-width
+    /// parameter export, do not.
+    #[test]
+    fn a_compressed_parameter_export_is_tagged_and_the_other_exports_are_not() {
+        let tags = |target: u32, compr: bool| form_tags(&rdna::decode_native_program(&[0xf800_0000 | u32::from(compr) << 10 | target << 4 | 0x3, 0, 0xbf81_0000]).unwrap());
+        for target in [32u32, 40, 63] {
+            let t = tags(target, true);
+            assert!(t.contains("exp:param_compr") && t.contains("exp:compr") && t.contains("exp:target_param"), "target {target}");
+            let t = tags(target, false);
+            assert!(!t.contains("exp:param_compr") && !t.contains("exp:compr") && t.contains("exp:target_param"), "target {target}");
+        }
+        for target in [0u32, 8, 12, 20] {
+            let t = tags(target, true);
+            assert!(t.contains("exp:compr") && !t.contains("exp:param_compr"), "target {target}");
         }
     }
 

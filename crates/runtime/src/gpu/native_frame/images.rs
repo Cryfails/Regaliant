@@ -1700,6 +1700,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // (`serve_never_held`, fixlive6), so the survey names neither check for it.
         let (lo, hi) = tsharp::read_levels(&s.t, uses, write);
         let served = reads && self.serves_never_held(t.base, (lo, hi), layers);
+        // A kind the device has no refill route for is refused by that route's own name (`never_held_refusal`), as the act does.
+        if let Some(why) = served.then(|| self.never_held_refusal(e)).flatten() {
+            reasons.push(why);
+            if !OBSERVE { return reasons; }
+        }
         if !served {
             if let Some(refusal) = view_levels_check(e.filled, lo, hi, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
                 reasons.push(refusal);

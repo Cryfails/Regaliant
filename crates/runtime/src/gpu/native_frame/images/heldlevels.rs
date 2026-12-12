@@ -16,8 +16,27 @@
 //!
 //! "Never held" is the conservative side of the question: the book (`Contents::written_levels`) is only ever added to while the surface lives
 //! (a grow or a made-again image at the base keeps it), a level any command attempted, recorded or had refused is in it, and a surface that
-//! was carried incomplete, compressed, multisampled, a volume, a depth or stencil plane or a target is never asked. A level that is not
-//! provably never held keeps the refusal it had (`texture_view_unfilled`, `read_before_write`, `image_contents_unproven`).
+//! was carried incomplete or is compressed is never asked. A level that is not provably never held keeps the refusal it had
+//! (`texture_view_unfilled`, `read_before_write`, `image_contents_unproven`).
+//!
+//! Every surface kind (fixlive6b, G272). The rule is about what wrote the image's levels, not about how the image is shaped, so each kind of
+//! surface is asked, with the route that kind's refill already has:
+//! * A plain 2D or array colour texture (fixlive6): the buffer-to-image copy of the detile or the staged bytes.
+//! * A volume: the same copy through the thick layout's own detile (`device_layer`: `Layout::device_words` with the mip's depth, the route the
+//!   image's creation upload takes for every level of a volume). The refill's stride rule takes a volume's base level only for a cell some write
+//!   marked; a never-held cell is owed under `Record::never` and the rule stands aside for it alone (`Record::volume_strict`).
+//! * A multisampled colour image (one level): the refill's multisample store kernel (`refill_msaa.rs`), where the device offers it
+//!   (`msaa_refill_served`); where it does not, the view is refused by the refill's own name for it (`image_msaa_copy_unserved`, or
+//!   `image_refill_depth_range`), which says why: Vulkan's `vkCmdCopyBufferToImage` needs a one-sample image and nothing else gives the fragments.
+//! * A render target the engine made (`Made::Color`): a draw's write is a ledger row like any other (attempted, recorded, refused or dropped
+//!   rows are the book), so a level no row names was never drawn into. A target that still has frame-start holes to name (`pending`) keeps
+//!   today's answer: its holes are named by the first use, not by this rule.
+//! * A sparse image: only a cell the page table makes resident is the arena's (`SparseRecord::mask`); a cell no page backs reads as the device's
+//!   zero value, which the image's creation already took as proven (Vulkan sparse, `residencyNonResidentStrict`), so it is proven the same way
+//!   here and nothing is copied for it.
+//! * A depth image (Z_16 and Z_32_FLOAT, `guest_plane`): a depth plane has no per-level view check (`depth_contents` is per plane and layer, a
+//!   T# of the plane returns before `view_levels_check`), so the rule serves nothing for it; a buffer reader's layer sync skips its never-held
+//!   levels as a colour one does (`guestsync.rs`). The stencil plane is memory of its own with one level, never a level of the depth plane.
 //!
 //! Cost. Per T# use that passes its check: nothing. Per refused view check (the case that was a refusal): one pass over the levels of the
 //! reach (a few ordered-set range lookups per level). Per level served: once the refill's own cost (a detile dispatch and one copy, or one
@@ -79,11 +98,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Self::asked(e) && Self::never_by(e, level, self.written_level_mask(base))
     }
 
-    /// A surface the engine can read the memory's bytes of as plain texels and that no writer of unknown extent may have reached: the only kind
-    /// ever asked (a compressed, multisampled, volume, depth, stencil, target, sparse or carried-incomplete surface keeps today's answers).
+    /// A surface the engine can read the memory's bytes of as plain texels and that no writer of unknown extent may have reached: its colour
+    /// plane, or the depth plane of a Z_16 or Z_32_FLOAT image (`guestsync::guest_plane`), of any shape (volume, multisampled, sparse, with a stencil
+    /// plane) and any maker, but never a compressed or carried-incomplete surface (the bytes are the console compressor's, or a writer of
+    /// unknown extent may have reached them), and a render target only once its frame-start holes are named (`pending`).
     fn asked(e: &Entry) -> bool {
-        e.made == Made::Texture && e.aspect == vk::ImageAspectFlags::COLOR && e.samples == 1 && !e.volume && e.stencil.is_none()
-            && !e.compressed() && !e.incomplete && e.sparse.is_none()
+        let plane = e.aspect == vk::ImageAspectFlags::COLOR
+            || (e.aspect.contains(vk::ImageAspectFlags::DEPTH) && crate::gpu::native_frame::images::guestsync::guest_plane(e).is_some());
+        plane && !e.compressed() && !e.incomplete && (e.made == Made::Texture || e.pending.is_empty())
+    }
+
+    /// The name a view of never-held levels of `e` is refused by when the kind has no route on this device: a multisampled image whose refill the
+    /// device does not offer (`msaa_refill_served`) is `image_msaa_copy_unserved` (or `image_refill_depth_range`), the refill's own name for it. None:
+    /// the kind is served. Pure.
+    pub(in crate::gpu::native_frame::images) fn never_held_refusal(&self, e: &Entry) -> Option<&'static str> {
+        let caps = self.transfer_caps();
+        (e.samples > 1 && !msaa_refill_served(e, caps)).then(|| msaa_copy_refusal(Some(e), caps))
+    }
+
+    /// Whether the cell (`level`, `layer`) of the sparse image `e` is backed by no page: it reads as the device's zero value
+    /// (`residencyNonResidentStrict`), which is what the memory of an unmapped page gives; the image's creation proves such cells the same way.
+    fn cell_unbound(&self, e: &Entry, level: u32, layer: u32) -> bool {
+        e.sparse.and_then(|id| self.sparse.record(id)).is_some_and(|r| !r.mask.resident(layer, level))
     }
 
     fn never_by(e: &Entry, level: u32, written: u32) -> bool {
@@ -152,20 +188,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// hole, no non-resident memory, no skipped writer or two homes over it). None: not this case (a level that something wrote and nothing
     /// proved, a cell the arena cannot vouch for) and the check stays refused as it was. Pure; cost: one `reach` and a few range lookups per cell.
     pub(in crate::gpu::native_frame::images) fn never_held_cells(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Option<Vec<(u32, u32)>> {
+        self.never_held_cells_of(arena, base, levels, layers).map(|(cells, _)| cells)
+    }
+
+    /// [`Self::never_held_cells`] with the cells of a sparse image no page backs (`cell_unbound`) apart: the second list is proven as the device's value
+    /// and copies nothing. A depth or stencil plane is not served here (its reads have no per-level check; see the module text): None.
+    pub(in crate::gpu::native_frame::images) fn never_held_cells_of(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)> {
         if !self.serves_never_held(base, levels, layers) {
             return None;
         }
         let e = self.active.surfaces.get(&base)?;
+        if e.aspect != vk::ImageAspectFlags::COLOR {
+            return None;
+        }
         let (Ok(_), Some((lo, _)), Some(slice)) = (&e.layout, e.range, e.slice) else { return None };
         if arena.save_hole_at(base).is_some() || layers.0.saturating_add(layers.1.max(1)) > e.layers {
             return None;
         }
         let mut cells: Vec<(u32, u32)> = Vec::new();
+        let mut unbound: Vec<(u32, u32)> = Vec::new();
         for l in levels.0..=levels.1.min(e.levels.saturating_sub(1)) {
             if (e.filled.0..=e.filled.1).contains(&l) || self.contents.ledger.level_recorded(base, l, layers) {
                 continue;
             }
             for y in layer_span(layers) {
+                if self.contents.ledger.cover_full(&(base, l, y)) {
+                    continue;
+                }
+                if self.cell_unbound(e, l, y) {
+                    unbound.push((l, y));
+                    continue;
+                }
                 let layer_base = lo + u64::from(y) * slice;
                 // The cell's bytes in the layer (the refill's own reach rule); a cell the layout does not give is not served here.
                 let window = take_reach(&mut Evaluation::<SealOff>::off(), e, l, y, layer_base, slice)?;
@@ -181,7 +234,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 cells.push((l, y));
             }
         }
-        (!cells.is_empty()).then_some(cells)
+        (!cells.is_empty() || !unbound.is_empty()).then_some((cells, unbound))
     }
 
     /// The cells are owed the arena's bytes (marked in the refill record of `base`, `refill.rs`); the cells newly marked are returned (a cell
@@ -191,6 +244,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (image, grown) = (self.active.surfaces[&base].image.as_raw(), self.contents.grown);
         let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record::new(image, grown));
         let added: Vec<(u32, u32)> = cells.into_iter().filter(|c| !rec.all && rec.cells.insert(*c)).collect();
+        rec.never.extend(added.iter().copied());
         self.refills.refill.epoch += 1;
         added
     }
@@ -202,12 +256,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Ok(true): cells were served (the caller checks again). Ok(false): not this case, nothing done. Err: the refill could not serve them,
     /// by its own name (`image_gpu_detile_unavailable`, `image_memory_write_not_applied`, a layer sync's refusal ...); the marks are taken back.
     pub(in crate::gpu::native_frame::images) fn serve_never_held(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Result<bool, &'static str> {
-        let Some(cells) = self.never_held_cells(io.arena, base, levels, layers) else { return Ok(false) };
+        // A kind the device has no route for (a multisampled image without the refill's kernels) is refused by that route's own name, the same one the
+        // survey names (`serves_never_held` is the engine-side test both make).
+        if self.serves_never_held(base, levels, layers) {
+            if let Some(why) = self.active.surfaces.get(&base).and_then(|e| self.never_held_refusal(e)) {
+                return Err(why);
+            }
+        }
+        let Some((cells, unbound)) = self.never_held_cells_of(io.arena, base, levels, layers) else { return Ok(false) };
+        // The cells no page backs are the device's value, proven as the image's creation proves them: nothing is copied.
+        for &(l, y) in &unbound {
+            self.contents.ledger.initialize_cell((base, l, y));
+        }
+        if cells.is_empty() {
+            return Ok(true);
+        }
         let added = self.owe_never_held(base, cells);
         let served = self.refill_view(io, base, levels, layers);
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             for c in &added {
                 rec.cells.remove(c);
+                rec.never.remove(c);
             }
             if rec.cells.is_empty() && !rec.all && rec.alias.is_empty() {
                 self.refills.refill.stale.remove(&base);

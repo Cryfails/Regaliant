@@ -123,19 +123,16 @@ fn fixlive6_never_held_level_is_not_filled_not_written_never() {
 
 #[test]
 fn fixlive6_a_surface_the_engine_cannot_vouch_for_is_never_asked() {
-    let names = ["dcc", "metadata", "incomplete", "multisampled", "volume", "a target", "a depth image", "a stencil plane"];
+    // (The other kinds, a volume, a multisampled image, a target, a depth image, a stencil plane and a sparse image, are asked since fixlive6b:
+    // `tests/fixlive6b.rs`.)
+    let names = ["dcc", "metadata", "incomplete"];
     for (i, what) in names.into_iter().enumerate() {
         let (mut s, a) = store((0, 0));
         let e = s.active.surfaces.get_mut(&BASE).unwrap();
         match i {
             0 => e.dcc = true,
             1 => e.metadata = true,
-            2 => e.incomplete = true,
-            3 => e.samples = 4,
-            4 => e.volume = true,
-            5 => e.made = Made::Color,
-            6 => e.made = Made::Depth,
-            _ => e.stencil = Some((BASE, 8)),
+            _ => e.incomplete = true,
         }
         assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0, "{what}");
         assert!(s.never_held_cells(&a, BASE, (0, 2), (0, 2)).is_none(), "{what}");

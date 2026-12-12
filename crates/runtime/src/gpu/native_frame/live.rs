@@ -1640,6 +1640,69 @@ impl HoleTotals {
     }
 }
 
+/// The most distinct (name, address) keys of reader holes whose root was looked at; past it a new key is counted, not printed (`hole_root_key_capped`).
+const ROOT_KEYS_MAX: usize = 4096;
+/// The most root lines written to the log in a process (apart from `HOLE_LINES_MAX`); past it a new key is counted (`hole_root_line_capped`).
+const ROOT_LINES_MAX: u64 = 160;
+
+/// What `RootLines::want` says of a reader hole's key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootWant {
+    /// A new key: its root line is written.
+    Print,
+    /// The key's root line was written before: nothing.
+    Seen,
+    /// A new key past a cap: counted by name in the flip's totals line.
+    Capped(&'static str),
+}
+
+/// The keys (hole name, address) whose root line was written (FL6-13): one line a key, so the next live boot names the cause of every reader hole
+/// without a line per frame. Bounded by `ROOT_KEYS_MAX` keys and `ROOT_LINES_MAX` lines; what the caps leave out is counted.
+#[derive(Default)]
+struct RootLines {
+    seen: BTreeSet<(&'static str, u64)>,
+    lines: u64,
+}
+
+impl RootLines {
+    fn want(&mut self, name: &'static str, addr: u64) -> RootWant {
+        if self.seen.contains(&(name, addr)) {
+            return RootWant::Seen;
+        }
+        if self.seen.len() >= ROOT_KEYS_MAX {
+            return RootWant::Capped("hole_root_key_capped");
+        }
+        self.seen.insert((name, addr));
+        if self.lines >= ROOT_LINES_MAX {
+            return RootWant::Capped("hole_root_line_capped");
+        }
+        self.lines += 1;
+        RootWant::Print
+    }
+}
+
+static ROOT_LINES: Mutex<RootLines> = Mutex::new(RootLines { seen: BTreeSet::new(), lines: 0 });
+
+/// The line that names the root of a refused reader (FL6-13), from the chain the refused-command ring walks (`RefusedRing::walk`): the command
+/// that is refused for a reason of its own (its queue and command number, the refusal's rule name, the cause that made it a writer of unknown
+/// extent), or `never written` where no refused or skipped command is booked as the writer of what was read (`End::Unbooked`: the bytes are the
+/// arena's), or the named end of a chain the ring could not follow. Pure.
+fn root_line(r: &Refused, w: &Walk) -> String {
+    let who = |c: &Refused| {
+        let q = if c.queue == CP_QUEUE { format!("slot{}", c.slot) } else { format!("q{} #{}", c.queue, c.seq) };
+        let d = c.detail.map_or(String::new(), |d| format!(" detail {d}"));
+        let cause = c.cause.map_or(String::new(), |c| format!(" cause {c}"));
+        format!("{q} {}{d}{cause}", c.name)
+    };
+    let root = match w.end {
+        End::Root => w.steps.last().map_or("unknown".to_string(), who),
+        End::Unbooked(a) => format!("never written (no refused or skipped command is booked as the writer of {a:#x})"),
+        other => format!("unknown ({})", other.text()),
+    };
+    let at = if r.queue == CP_QUEUE { format!("slot{}", r.slot) } else { format!("q{} #{}", r.queue, r.seq) };
+    format!("hole_root {} {:#x} {at} root {root} steps {}", r.name, r.addr, w.steps.len().saturating_sub(1))
+}
+
 /// Whether a hole gets its own log line (one of the first `max`); a later one is counted in `totals` by name instead.
 fn hole_line_wanted(lines: &AtomicU64, max: u64, totals: &HoleTotals, name: &'static str) -> bool {
     if lines.fetch_add(1, Ordering::Relaxed) < max {
@@ -2514,6 +2577,15 @@ impl LiveShared {
             } else {
                 None
             };
+        }
+        // The root of a reader's hole, once per (name, address): the live line `hole ...` carries no root, so this names it (FL6-13).
+        // Cost: for a refused reader only, one set lookup; the walk (at most `MAX_CHAIN` steps) runs for a new key alone.
+        if reader && first.is_some() && is_reader(name) {
+            match ROOT_LINES.lock().want(name, addr) {
+                RootWant::Print => crate::info!("NFRAME LIVE {}", root_line(&r, &ring.walk(&r))),
+                RootWant::Capped(n) => TOTALS.note(n),
+                RootWant::Seen => {}
+            }
         }
         ring.book(fed.map(|f| f.stamp), r, bases);
         if let Some(t) = t {
@@ -5570,6 +5642,54 @@ mod tests {
         assert_eq!(wanted, [true, true, true, false, false, false], "the first three holes have their own lines");
         assert_eq!(totals.take_line(9).as_deref(), Some("NFRAME LIVE holes flip 9 a=1 b=1 c=1"));
         assert!(totals.take_line(10).is_none(), "taken: the next flip prints nothing until more holes come");
+    }
+
+    /// FL6-13: the live hole line of a reader names its root once a key: the refused command's queue, number and rule name, the cause of a
+    /// writer of unknown extent, or `never written` where no command is booked as the writer; a chain the ring cannot follow is named by its end.
+    #[test]
+    fn fixlive6b_the_root_line_names_the_refused_writer_its_rule_and_never_written() {
+        let rf = |n: &'static str, id: u64, writer: Option<Link>, cause: Option<&'static str>| Refused { slot: 0, queue: 7, seq: 1300 + id, packet: id, program: 0, name: n, detail: None, id, addr: 0x10f3d00000, flip: 1, writer, would: None, ranges: 0, cause };
+        let mut ring = RefusedRing::default();
+        // A writer refused for a rule of its own, with the cause that made it a writer of unknown extent; a reader of its surface links to it.
+        ring.book(None, rf("buffer_swizzle_unsupported", 0, None, Some("stage_store_pointer")), &[Span::whole(0x10f3d00000)]);
+        let mut reader = rf(hole::READ_BEFORE_WRITE, 9, None, None);
+        reader.writer = ring.image_link(0x10f3d00000, 0x10f3d00000, None);
+        let line = root_line(&reader, &ring.walk(&reader));
+        assert_eq!(line, "hole_root read_before_write 0x10f3d00000 q7 #1309 root q7 #1300 buffer_swizzle_unsupported cause stage_store_pointer steps 1");
+        // A reader no command is booked as the writer of: the bytes were never written by a command, they are the arena's.
+        reader.writer = Some(Link::Unbooked { addr: 0x10f1a00000 });
+        let line = root_line(&reader, &ring.walk(&reader));
+        assert!(line.contains("root never written (no refused or skipped command is booked as the writer of 0x10f1a00000) steps 0"), "{line}");
+        // A chain the ring cannot follow names how it ended, never a guess.
+        reader.writer = Some(Link::Rseq(999));
+        assert!(root_line(&reader, &ring.walk(&reader)).contains("root unknown (writer_evicted) steps 0"));
+        // A CP operation (no game queue) is named by its slot.
+        let mut cp = rf(name::LIVE_DRAW_NOT_RUN, 2, None, None);
+        cp.queue = CP_QUEUE;
+        ring.book(None, cp, &[Span::whole(0x5000)]);
+        reader.writer = ring.image_link(0x5000, 0x5000, None);
+        assert!(root_line(&reader, &ring.walk(&reader)).contains("root slot0 live_draw_not_run steps 1"));
+    }
+
+    /// One line a (name, address) key; a key past a cap is counted by name, not written; a repeat is nothing.
+    #[test]
+    fn fixlive6b_a_root_line_is_written_once_a_key_and_the_caps_are_named() {
+        let mut r = RootLines::default();
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 0x1000), RootWant::Print);
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 0x1000), RootWant::Seen);
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 0x2000), RootWant::Print);
+        assert_eq!(r.want(hole::IMAGE_CONTENTS_UNPROVEN, 0x1000), RootWant::Print, "another name over the same address is another key");
+        let mut r = RootLines::default();
+        for k in 0..ROOT_LINES_MAX {
+            assert_eq!(r.want(hole::READ_BEFORE_WRITE, k), RootWant::Print);
+        }
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 1 << 40), RootWant::Capped("hole_root_line_capped"));
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 1 << 40), RootWant::Seen, "a capped key is counted once, not at every frame");
+        let mut r = RootLines::default();
+        for k in 0..ROOT_KEYS_MAX as u64 {
+            r.seen.insert((hole::READ_BEFORE_WRITE, k));
+        }
+        assert_eq!(r.want(hole::READ_BEFORE_WRITE, 1 << 40), RootWant::Capped("hole_root_key_capped"));
     }
 
     #[test]

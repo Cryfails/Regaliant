@@ -3447,17 +3447,22 @@ fn covdbz5_the_window_opens_once_per_instance_and_closes_before_a_draw_that_writ
     FAULT_CUT.with(|c| *c.borrow_mut() = Ok(Some(one.clone())));
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(calls(&r.take(), "fault_fill"), 1);
-    // F1: a draw that only TESTS the plane and is served by the window (its cut says the window acts on the plane) leaves the window open and needs no
-    // close; the same draw with no cut (not served: a plane marked FAULT_ZERO reads zero from a missing page where the window holds the one) closes it first.
-    FAULT_CUT.with(|c| *c.borrow_mut() = Ok(Some(one.clone())));
-    assert_eq!(r.auto(&fault_regs_with(true, 1, 2 | (7 << 4))), Verdict::Done);
-    let log = r.take();
-    assert_eq!((calls(&log, "draw cb"), calls(&log, "fault_restore")), (1, 0), "tests the plane, served by the window: {log:#?}");
-    FAULT_CUT.with(|c| *c.borrow_mut() = Ok(None));
-    assert_eq!(r.auto(&fault_regs_with(true, 1, 2 | (7 << 4))), Verdict::Done);
-    let log = r.take();
-    assert_eq!((calls(&log, "draw cb"), calls(&log, "fault_restore")), (1, 1), "tests the plane, not served: {log:#?}");
-    assert!(log.iter().position(|l| l.starts_with("fault_restore")) < log.iter().position(|l| l.starts_with("draw cb")), "{log:#?}");
+    // F1 (covdbz5c): a draw that only TESTS the plane and writes nothing in it is a draw `fault_window` closes the window for unless its cut serves the
+    // plane (a plane marked FAULT_ZERO reads zero from a missing page where the window holds the one). The rig has no colour target, so such a draw
+    // is inert and records nothing; the rule is checked on what it is made of: `ds_touches` against `ds_writes` for every plane and every use.
+    let base = DsFacts { has_z: true, has_s: true, z_test: false, z_write: false, s_test: false, s_write: false, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
+    assert_eq!((ds_touches(&base), ds_writes(&base)), ((false, false), (false, false)), "a draw that uses neither plane touches neither");
+    for (name, f, touches, writes) in [
+        ("z test", DsFacts { z_test: true, ..base }, (true, false), (false, false)),
+        ("z write", DsFacts { z_write: true, ..base }, (true, false), (true, false)),
+        ("z clear", DsFacts { clear_z: true, ..base }, (true, false), (true, false)),
+        ("s test", DsFacts { s_test: true, ..base }, (false, true), (false, false)),
+        ("s write", DsFacts { s_write: true, ..base }, (false, true), (false, true)),
+        ("s clear", DsFacts { clear_s: true, ..base }, (false, true), (false, true)),
+        ("both tested", DsFacts { z_test: true, s_test: true, ..base }, (true, true), (false, false)),
+    ] {
+        assert_eq!((ds_touches(&f), ds_writes(&f)), (touches, writes), "{name}");
+    }
     // Pieces beyond the first are counted.
     let before = crate::gpu::native_frame::images::PRT_FAULT_EXTRA_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
     let (left, right) = (Piece { rect: Px { x0: 0, y0: 0, x1: 512, y1: 512 }, ..whole }, Piece { rect: Px { x0: 512, y0: 0, x1: 1024, y1: 512 }, ..whole });

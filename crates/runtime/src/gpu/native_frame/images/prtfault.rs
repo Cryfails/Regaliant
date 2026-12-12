@@ -25,7 +25,7 @@
 //! the face's own state. Every route; the front and back faces are the draw's two stencil states (Vulkan Stencil Test: front and back compare ops).
 //!
 //! The depth compare that depends on z (LESS, EQUAL, NOT_EQUAL, GREATER_OR_EQUAL against the stored 1.0) has two forms, by the image's route:
-//! - The fault window (covdbz5, `Cut::fills`; an image whose memory holds every page: the dense route and a plain image). The pixels of the depth plane's
+//! - The fault window (covdbz5, `Cut::fills`; an image whose memory holds every page with a known content under a missing one: the dense route only, `route_of`). The pixels of the depth plane's
 //!   non-resident tiles hold 1.0 in the image's memory for the span of one rendering instance (opened by `vkCmdClearAttachments` over the rectangles,
 //!   which "executes as a drawing command, rather than a transfer command", and cleared back to the value a missing page holds on the dense route, zero,
 //!   before the instance ends, whoever ends it). The window supplies the value to the compare only. A write to a non-resident tile is dropped (best evidence
@@ -41,7 +41,10 @@
 //!   constant (passes: off in the piece; fails: the piece has no coverage and is dropped), the depth clamp range is mirrored, and the depth bias is
 //!   negated where its unit does not follow the depth (`EmitState::mirror_bias_exact`). Only a depth export by the pixel stage (an exported depth is not
 //!   transformed by the viewport) and a bias on a float attachment whose unit follows the primitive's exponent are not served: `target_prt_fault_one_compare`
-//!   (the pool pages route that would serve them, one non-aliased page bound to every missing block for the span of an instance, is not built).
+//!   (the pool pages route that would serve them, one non-aliased page bound to every missing block for the span of an instance, is not built: a sparse
+//!   bind is a queue operation (`vkQueueBindSparse`, Vulkan Sparse Resources: it executes in submission order on the queue, with semaphores), it cannot be
+//!   recorded in the command buffer between two draws of an instance, so the route is two binds around the instance and a split of the submission at
+//!   each, a change of the submission structure of every command buffer that holds such an instance; named, with its cost, for the lead).
 //!   A dense or plain image takes the window or no form at all (`route_of`): a draw that was not cut may have left a value under the page.
 //!
 //! Which blocks. A block of a plane is non-resident when its 64 KiB (or the layout's block) holds a non-resident byte span of the arena; a span that

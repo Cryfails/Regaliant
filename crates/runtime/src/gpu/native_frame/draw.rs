@@ -10690,6 +10690,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// The shading rate attachment of the group about to open, from the HTILE of its depth surface: `None` (counted `vrs_htile_rate_full`) where the
     /// device or the surface cannot give it (see `images::vrsrate`): no depth surface, an array or layered one, an HTILE encoding whose dword layout
     /// no source gives (`2BIT`), or a failure of the build. Only the single-layer 4BIT encoding (Mesa `ac_descriptors.c` `zs_vrs`) is built.
+    /// 2BIT (row COVDBZ-0034, covdbz5c): read as web text on sources.debian.org, package mesa 26.3.2-2: `src/amd/common/ac_descriptors.h` defines the HTILE
+    /// dwords `z`, `zs` and `zs_vrs` only (its comment "Z + VRS. VRS fields are 0-based: (0, 0) means VRS 1x1." and the fields `unsigned vrs_x : 2;` and
+    /// `unsigned vrs_y : 2;` are the 4BIT dword); `ac_descriptors.c` `ac_init_gfx9_ds_surface` writes `S_028ABC_VRS_HTILE_ENCODING(V_028ABC_VRS_HTILE_4BIT_ENCODING)`
+    /// and no other encoding; `sid.h` has no `VRS_HTILE` line. No line there (or in the gfx103 register table, which names the value 1 `2BIT` only) says
+    /// where the rate of a tile is in a 2BIT HTILE dword, so a 2BIT surface keeps `vrs_htile_rate_full`: shaded at 1x1, never coarser than the console.
     fn htile_rate_attachment(&mut self, cx: &mut Ctx<'_>, tgt: &Targets) -> Option<super::images::RateAttachment> {
         let caps = self.dev.caps().fsr;
         let built = (|| {

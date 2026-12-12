@@ -219,12 +219,17 @@ enum TargetField {
     SampleMetadata(u32, u32),
 }
 
+/// CB_COLORn_INFO.ENDIAN of the word `info` is none, or a permutation of the format's channels that composes with its COMP_SWAP.
+fn color_endian_ok(info: u32) -> bool {
+    info & 3 == 0 || format_table::color_plan_endian((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3, info & 3).is_ok()
+}
+
 #[inline(always)]
 fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
 ) -> bool {
     let supported = match field {
-        TargetField::ColorEndian(value) => value & 3 == 0,
+        TargetField::ColorEndian(value) => color_endian_ok(value),
         TargetField::ColorMip(value) => value & 0x3c00_0000 == 0,
         TargetField::ColorMaxMip(value) => value >> 28 == 0,
         TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
@@ -622,14 +627,14 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     color_target_spec_checked(regs, slot, &mut TargetChecks::<false>::default())
 }
 
-fn mapped_color_format(format: u32, number: u32, swap: u32) -> Result<vk::Format, &'static str> {
-    mapped_color_format_with::<false>(format, number, swap, None, 0, None)
+fn mapped_color_format(format: u32, number: u32, swap: u32, endian: u32) -> Result<vk::Format, &'static str> {
+    mapped_color_format_with::<false>(format, number, swap, endian, None, 0, None)
 }
 
 #[inline]
-fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32,
+fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32, endian: u32,
     visit: Option<&mut Visit<'_>>, part: u8, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap);
+    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap, endian);
     target_gate::<MARK, _>(visit, CB_FORMAT, part, result, raw)
 }
 
@@ -648,9 +653,9 @@ fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
 // operands in gfx103.json. The platform table is the sole Vulkan map.
 #[inline]
 fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32, endian: u32,
 ) -> Result<vk::Format, &'static str> {
-    match format_table::color_target(format, number, swap) {
+    match format_table::color_plan_endian(format, number, swap, endian).map(|plan| plan.format) {
         Ok(mapped) => rdna::decide!(P, evaluation, "draw.color.bind_format.mapped", Ok(mapped)),
         Err(_) => rdna::decide!(P, evaluation, "draw.color.bind_format.unmapped", Err(name::TARGET_FORMAT)),
     }
@@ -658,9 +663,9 @@ fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
 
 #[inline]
 fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32, endian: u32,
 ) -> Result<vk::Format, &'static str> {
-    let result = color_target_format_predicate(evaluation, format, number, swap);
+    let result = color_target_format_predicate(evaluation, format, number, swap, endian);
     rdna::consume_decision!(P, evaluation, "draw.color.bind_format.consume", result)
 }
 
@@ -747,11 +752,12 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         Some((base, info, ctx_reg(regs, view), (ctx_reg(regs, attrib3) & 0x1FFF) + 1))
     };
     let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
-    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
-    // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
+    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): an ENDIAN is admitted where it is a
+    // permutation of the format's one byte channels (`format_table::color_plan_endian`, composed with COMP_SWAP) and refused otherwise, before
+    // the format is looked up.
     checks.require_field(TargetField::ColorEndian(info), name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
-    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3))?;
+    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3, if color_endian_ok(info) { info & 3 } else { 0 }))?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
@@ -997,8 +1003,8 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             if let Some(info) = info {
                 // Only the live format gate consumes mapped formats. Keep checking independent
                 // fields below to explain which register operands would block a target.
-                if info & 3 == 0 {
-                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3,
+                if color_endian_ok(info) {
+                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3, info & 3,
                         Some(visit), (slot * 32 + ((info >> 2) & 31)) as u8, Some(u64::from(info)));
                 }
                 let _ = color_target_spec_checked(regs, slot, &mut TargetChecks::what_if(regs, Some(slot), visit));
@@ -1014,7 +1020,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                     let mut pass_bits = 0;
                     for word in 0..32 {
                         let (number, swap) = (word & 7, word >> 3);
-                        let mapped = mapped_color_format(format, number, swap).is_ok();
+                        let mapped = mapped_color_format(format, number, swap, 0).is_ok();
                         let class = if mapped { 0 } else { 2 };
                         representatives[class].get_or_insert((format, number, swap));
                         pass_bits |= u64::from(mapped) << word;
@@ -1025,7 +1031,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                 }
                 for (format, number, swap) in representatives.into_iter().flatten() {
                     if let Some(mut evaluation) = visit.target_format_evaluation(CB_FORMAT, slot as u8, "active_format") {
-                        let _ = admit_color_target_format(&mut evaluation, format, number, swap);
+                        let _ = admit_color_target_format(&mut evaluation, format, number, swap, 0);
                     }
                 }
                 let mut checks = TargetChecks::what_if(regs, Some(slot), visit);
@@ -2431,7 +2437,7 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
         (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
     });
     let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
-    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: (info >> 11) & 3, words, shared } }
+    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: ((info >> 11) & 3) | if info & 3 != 0 { 4 } else { 0 }, words, shared } }
 }
 
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,

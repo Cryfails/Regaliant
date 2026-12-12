@@ -204,7 +204,7 @@ fn the_export_done_flag_changes_nothing() {
         if vertex {
             spec.stage = Stage::Vertex;
         } else {
-            spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+            spec.mrt[0] = MrtSpec { export_format: 4, class: 0, swz: 0 };
         }
         translated(&words, &spec)
     };
@@ -227,7 +227,7 @@ fn export_targets_past_pos0_and_outside_the_list_are_named_refusals() {
         if vertex {
             spec.stage = Stage::Vertex;
         } else {
-            spec.mrt[0] = MrtSpec { export_format: 4, class: 0 };
+            spec.mrt[0] = MrtSpec { export_format: 4, class: 0, swz: 0 };
         }
         translated(&words, &spec).warnings
     };
@@ -253,7 +253,7 @@ fn an_export_format_the_enum_does_not_name_is_a_refusal() {
     let run = |format: u8, compr: bool| {
         let words = [exp_word(0, if compr { 0x3 } else { 0xF }, compr, true), 0x0302_0100, S_ENDPGM];
         let mut spec = ps_spec(&[]);
-        spec.mrt[0] = MrtSpec { export_format: format, class: 0 };
+        spec.mrt[0] = MrtSpec { export_format: format, class: 0, swz: 0 };
         translated(&words, &spec).warnings
     };
     for format in 0u8..=15 {

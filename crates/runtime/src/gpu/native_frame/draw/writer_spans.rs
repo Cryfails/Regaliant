@@ -70,10 +70,10 @@ pub(super) fn attachments(
     let layer_count = targets.layered.unwrap_or(1);
     for (i, entry) in group.colors.iter().enumerate() {
         let mask = colors.mask(i);
-        if let (Some(surface), Some(target)) = (entry.filter(|s| color_enabled(mask, s)), targets.colors[i]) {
+        if let (Some(surface), Some(target)) = (entry.filter(|s| color_enabled(mask, targets.colors[i].map_or(0, |t| t.swz), s)), targets.colors[i]) {
             let mut write = ImageWrite::new(surface.aspect, 0, (target.slices.0, layer_count), Strength::May);
             write.area = Some(area);
-            write.channels = Some((surface.format, mask));
+            write.channels = Some((surface.format, super::super::images::format_table::stored_write_mask(mask, target.swz, super::super::images::format_table::target_channels(surface.format))));
             images.publish_image_write(log, surface, write);
         }
     }

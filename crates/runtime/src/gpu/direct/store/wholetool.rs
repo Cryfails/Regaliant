@@ -312,10 +312,10 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             let px = e.stage.view.pixel().unwrap();
             let fmt = |n: usize| ((px.export_formats >> (4 * n)) & 0xf) as u8;
             let unfit = wholeset::mrt_unfit(px.export_formats, &e.facts);
-            let typed: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: unfit[n] });
+            let typed: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: unfit[n], swz: 0 });
             let fitted_classes = wholeset::mrt_variants(px.export_formats, &e.facts)[0];
-            let fitted: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: fitted_classes[n] });
-            let untyped_all: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: rdna::translate::MRT_SPLIT });
+            let fitted: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: fitted_classes[n], swz: 0 });
+            let untyped_all: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: rdna::translate::MRT_SPLIT, swz: 0 });
             let (before, after) = (rdna::translate::mrt_location_count(&untyped_all, u32::from(e.facts.exports)), rdna::translate::mrt_location_count(&typed, u32::from(e.facts.exports)));
             let fit = rdna::translate::mrt_location_count(&fitted, u32::from(e.facts.exports));
             {

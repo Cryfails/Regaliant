@@ -80,7 +80,13 @@ pub mod refusal {
     /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
     /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
     pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
-    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
+    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set. What the bit means (AMD PAL `gfx9ColorTargetView.cpp`,
+    /// `InitCommonBufferView` and the buffer-view branch of `InitRegisters`, both with "Specifying a non-zero buffer offset only works with
+    /// linear-general surfaces"): a typed buffer as a render target, base = CB_COLORn_BASE * 256 + CB_COLORn_VIEW.SLICE_START (the view's
+    /// SLICE_START is "overloaded to specify the base offset", 0 to 255 bytes), SLICE_MAX 0, MIP_LEVEL 0, MAX_MIP 0, MIP0_HEIGHT 0,
+    /// COLOR_SW_MODE linear, one row of MIP0_WIDTH + 1 pixels. The PC way is a one row linear image over those guest bytes (the layout is a guest
+    /// memory fact: guest sync lays the bytes out linear); not built here because the base, the slice range, the alignment proofs
+    /// (`colorproof`) and the field catalogue all read BASE and SLICE_START as an aligned address and a layer.
     pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
     /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
     pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
@@ -102,6 +108,9 @@ pub mod refusal {
     /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
     /// (AUTO) and 1 (FORCE_OPT_DISABLE, the plain path) are the admitted values.
     pub const TARGET_BLEND_OPT_FORCED: &str = "target_blend_opt_forced";
+    /// A written colour target whose COMP_SWAP order the pixel stage's second form cannot take: the pixel stage keeps no source to
+    /// translate again (`forms`), or the order is one no source defines (`rdna::translate::mrt_swz`).
+    pub const TARGET_SWAP_UNMAPPED: &str = "target_swap_unmapped";
     /// CB_COLORn_INFO.NBC_TILING (bit 31) on a written slot: a tiling variant of the surface, the layout the image rule reads from the swizzle mode.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_INFO.DCC_ENABLE with CB_COLORn_DCC_CONTROL.LOSSY_RGB_PRECISION or LOSSY_ALPHA_PRECISION not zero: lossy colour compression
@@ -203,6 +212,11 @@ pub struct ColorTarget {
     pub width: u32,
     pub height: u32,
     pub format: vk::Format,
+    /// How the CB's COMP_SWAP and ENDIAN permute the pixel stage's channels before they reach `format` (`format_table::ColorPlan::swz`,
+    /// `rdna::translate::MrtSpec::swz`): 0 for every target whose format holds the components in their own order (the stored form of the pixel
+    /// stage serves it), else the pixel stage's second form permutes its output (`forms::FormKey::swz`) and the write mask and blend are read
+    /// through the order.
+    pub swz: u16,
     /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
@@ -883,7 +897,12 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     if fmt == 0 {
         return Ok(None);
     }
-    let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    // An ENDIAN that is no channel permutation of the format is the bind's refusal (`target_endian_unmapped`), as it always was: the decode
+    // keeps the order of its COMP_SWAP and the bind stops it.
+    let plan = super::images::format_table::color_plan_endian(fmt, (info >> 8) & 7, (info >> 11) & 3, info & 3)
+        .or_else(|why| if info & 3 != 0 { super::images::format_table::color_plan(fmt, (info >> 8) & 7, (info >> 11) & 3) } else { Err(why) })
+        .map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    let (format, swz) = (plan.format, plan.swz);
     slot_fields(regs, n, log2)?;
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
@@ -897,6 +916,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
         width,
         height,
         format,
+        swz,
         sw_mode: (a3 >> 14) & 0x1F,
         slices,
     }))
@@ -1886,7 +1906,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if tables::color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
+    if super::images::format_table::color_plan((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2478,7 +2498,7 @@ mod tests {
     fn a_no_write_export_gives_its_location_a_zero_write_mask() {
         let mut spec = crate::gpu::native_frame::stagedecode::common_spec_of(&crate::gpu::native_frame::stagedecode::DeviceFacts::default(), rdna::translate::Stage::Fragment);
         for slot in 0..8 {
-            spec.mrt[slot] = rdna::translate::MrtSpec { export_format: 1, class: 0 };
+            spec.mrt[slot] = rdna::translate::MrtSpec { export_format: 1, class: 0, swz: 0 };
         }
         let export = |target: u32, en: u32| 0xf800_0000 | 1 << 11 | target << 4 | en;
         let mut regs = Regs::default();
@@ -2528,6 +2548,29 @@ mod tests {
         assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_NBC_TILING_UNMODELED));
         set(&mut r, 0x28C70, info);
         assert!(decode(&r, sel(&r)).is_ok());
+    }
+
+    /// covcb2t2r: a colour target whose COMP_SWAP has no Vulkan format of its bytes decodes to the plain format of the bytes with its order
+    /// (`ColorTarget::swap`, the form key's nibble); a native swapped format and the identity keep nibble 0, and an order no source defines
+    /// (one channel ALT) stays `color_format_unmapped`. Must change nothing: the title's RG16F target decodes as it did.
+    #[test]
+    fn covcb2t2r_colour_target_order_is_decoded() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let decoded = |layout: u32, kind: u32, swap: u32| {
+            let mut r = Regs::new();
+            color0(&mut r);
+            set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11));
+            decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
+        };
+        let z = rdna::translate::mrt_swz;
+        assert_eq!(decoded(5, 7, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
+        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1).unwrap()))));
+        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2).unwrap()))));
+        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3).unwrap()))));
+        assert_eq!(decoded(10, 0, 1), Ok(Some((vk::Format::B8G8R8A8_UNORM, 0))));
+        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2).unwrap()))));
+        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3).unwrap()))));
+        assert_eq!(decoded(1, 0, 1), Err(refusal::COLOR_FORMAT_UNMAPPED));
     }
 
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
@@ -3339,7 +3382,7 @@ mod tests {
         }
         // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
         // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
-        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), false)] {
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
             let mut r = all_targets();
             set(&mut r, 0x28C70, info);
             let d = decode(&r, all_sel(&r));

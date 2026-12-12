@@ -316,7 +316,7 @@ pub(crate) fn target_description_routes() -> WitnessBatch {
                 write(&mut regs, address, 0);
             }
             write(&mut regs, 0x28c60 + 0x3c * slot, (COLOR >> 8) as u32);
-            write(&mut regs, 0x28c70 + 0x3c * slot, (10 << 2) | u32::from(!supported));
+            write(&mut regs, 0x28c70 + 0x3c * slot, (10 << 2) | 3 * u32::from(!supported));
             write(&mut regs, 0x28ec0 + 4 * slot, ((SIDE - 1) << 14) | (SIDE - 1));
             write(&mut regs, 0x28ee0 + 4 * slot, (27 << 14) | (1 << 24) | (1 << 30));
             let mut visit = Visit { at: AT, scope: &mut scope };

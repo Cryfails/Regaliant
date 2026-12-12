@@ -1994,7 +1994,7 @@ pub(crate) fn file_pixel_spec(
     spec.binding_base = PS_BINDING_BASE;
     spec.ps_inputs = ps_inputs;
     for (m, slot) in spec.mrt.iter_mut().enumerate() {
-        *slot = MrtSpec { export_format: ((export_formats >> (4 * m)) & 0xF) as u8, class: classes[m] };
+        *slot = MrtSpec { export_format: ((export_formats >> (4 * m)) & 0xF) as u8, class: classes[m], swz: 0 };
     }
     spec.early_tests = early_tests;
     spec
@@ -2080,7 +2080,20 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
         }
         spec.mrt[n].class = class;
     }
+    // A slot whose target stores the components in another order than its format's (`FormKey::swaps`): the form permutes that slot's
+    // output channels (`MrtSpec::swz`, translation time only). A slot the program does not export has nothing to permute.
+    for n in 0..8 {
+        if key.swz[n] == 0 {
+            continue;
+        }
+        if exported >> n & 1 == 0 {
+            return Err(refusal::MRT_CLASS_MISMATCH);
+        }
+        spec.mrt[n].swz = key.swz[n];
+    }
     if key.dual {
+        // The second source belongs to attachment 0's blend: it is stored in that target's order.
+        spec.mrt[1].swz = spec.mrt[0].swz;
         if exported & 3 != 3 || !translate::mrt_slot_classes(&unfit[1]).contains(&0) {
             return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
         }
@@ -2880,7 +2893,7 @@ impl<C: Census> NativeStages<C> {
             if OBSERVE {
                 visit(m as u8, predicate::mrt_class_visit(class).1, Some(u64::from((info >> 8) & 7)));
             }
-            *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
+            *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swz: 0 };
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
         spec.early_ok = early_ok(&ctx);

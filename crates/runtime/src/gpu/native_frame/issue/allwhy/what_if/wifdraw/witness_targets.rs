@@ -144,6 +144,9 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
             write(&mut regs, address, before & !mask | value << shift);
             let passed = if address == 0x28ee0 {
                 value != 2
+            } else if address == 0x28c70 {
+                // 8_8_8_8 UNORM STD: 8IN16 and 8IN32 permute its byte channels (covcb2t2r); 8IN64 does not.
+                value <= 2
             } else {
                 value == 0
             };

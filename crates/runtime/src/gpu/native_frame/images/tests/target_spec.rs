@@ -15,7 +15,7 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     assert_eq!(observe_target_spec(&regs, Some(1), &mut clean), Ok(sibling));
     assert!(!clean.has_failure());
 
-    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1);
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 3);
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
     let mut evidence = Evidence::default();
     let selection = targets::ColorSelect { write_masks: 0xFF, col_format: 0x11, mrt_mask: 3 };
@@ -64,7 +64,7 @@ fn fixm3b4b_target_decode_labels_findings_after_the_native_stop() {
     let mut clean = Evidence::default();
     assert!(observe_target_spec(&regs, Some(0), &mut clean).is_ok());
     assert!(clean.reason_lines().iter().all(|line| !line.contains("research")), "{:#?}", clean.reason_lines());
-    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1);
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 3);
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
     let mut evidence = Evidence::default();
     assert_eq!(color_target_spec(&regs, 0), Err(name::TARGET_ENDIAN));
@@ -113,7 +113,7 @@ fn fixm4tgt_target_decode_seals_only_the_native_stop() {
     assert!(check(&clean_color(), Some(0)).is_ok());
     // ENDIAN, with EQAA and the metadata rule broken after it.
     let mut regs = clean_color();
-    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1 | (1 << 13));
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 3 | (1 << 13));
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
     assert_eq!(check(&regs, Some(0)), Err(name::TARGET_ENDIAN));
     // The format (SRGB 8-bit, refused by the table) with a reversed view after it.

@@ -217,7 +217,7 @@ pub mod name {
     pub const TARGET_UNBOUND: &str = "target_not_bound";
     /// The CB format and number type have no Vulkan format.
     pub const TARGET_FORMAT: &str = "target_format_unmapped";
-    /// CB_COLORn_INFO.ENDIAN is not 0 (a byte swap of the stored colour; no native equivalent is proven).
+    /// CB_COLORn_INFO.ENDIAN is not 0 and is no permutation of the format's byte channels that composes with its COMP_SWAP (covcb2t2r: 8_8 under 8IN16 and 8_8_8_8 under 8IN16 or 8IN32 are; every other endian has no native equivalent).
     pub const TARGET_ENDIAN: &str = "target_endian_unmapped";
     /// DB_Z_INFO.FORMAT is a depth format with a stencil plane that is not Z_32_FLOAT (the only one whose Vulkan format is proven).
     pub const TARGET_ZS_FORMAT: &str = "target_depth_stencil_format_unmapped";

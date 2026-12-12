@@ -4815,6 +4815,7 @@
 1	native_frame/memstat.rs	<module>	name	KINDS=["upload","plane_copy","plane_export","plane_import","retired_images"]
 1	native_frame/metaclear.rs	<module>	name	CLEAR_INEXACT="target_clear_inexact"
 1	native_frame/metaclear.rs	<module>	name	CLEAR_WORD_UNPROVEN="target_clear_word_unproven"
+1	native_frame/metaclear.rs	<module>	name	CMASK_CODE_UNNAMED="target_cmask_code_unnamed"
 1	native_frame/metaclear.rs	<module>	name	CMASK_FMASK_FILL_UNMODELED="target_cmask_fmask_fill_unmodeled"
 1	native_frame/metaclear.rs	<module>	name	COLOR_LAYOUTS=["8","16","8_8","32","16_16","10_11_11","11_11_10","10_10_10_2","2_10_10_10","8_8_8_8","32_32","16_16_16_16","32_32_32_32","5_6_5","1_5_5_5","5_5_5_1","4_4_4_4","8_24","24_8","X24_8_32","5_9_9_9",]
 1	native_frame/metaclear.rs	<module>	name	DCC_ALPHA_UNPROVEN="target_dcc_alpha_unproven"
@@ -4824,7 +4825,9 @@
 1	native_frame/metaclear.rs	<module>	name	DCC_UNCOMPRESSED="target_dcc"
 1	native_frame/metaclear.rs	<module>	name	EXTENT_UNPROVEN="target_meta_extent_unproven"
 1	native_frame/metaclear.rs	<module>	name	FILL_PARTIAL="target_meta_fill_partial"
+1	native_frame/metaclear.rs	<module>	name	FMASK_CODE_UNNAMED="target_fmask_code_unnamed"
 1	native_frame/metaclear.rs	<module>	name	HTILE_WORD="target_htile"
+1	native_frame/metaclear.rs	<module>	name	META_LAYOUT_INVALID="target_meta_layout_invalid"
 1	native_frame/metaclear.rs	<module>	name	NO_ONE_LAYOUTS=["5_9_9_9","8_24","24_8","X24_8_32"]
 1	native_frame/metaclear.rs	<module>	name	TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN="texture_dcc_alpha_layout_unproven"
 1	native_frame/metaclear.rs	<module>	name	TEXTURE_DCC_ALPHA_UNPROVEN="texture_dcc_alpha_unproven"

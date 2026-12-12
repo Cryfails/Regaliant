@@ -1772,7 +1772,7 @@ mod tests {
 
     #[test]
     fn msaa_image_kernels_assemble() {
-        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load())] {
+        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load()), ("msaa_sample_gather", super::msaa_sample_gather())] {
             assert_eq!(w[0], 0x0723_0203, "{name}");
             if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
                 let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -5588,6 +5588,129 @@ pub fn msaa_image_store() -> Vec<u32> {
 /// The same push constants and binding.
 pub fn msaa_image_load() -> Vec<u32> {
     build_msaa_image(true).expect("multisampled image load kernel")
+}
+
+/// Push-constant dwords the sample gather uses (the first of [`MSAA_IMAGE_PC_WORDS`]).
+pub static MSAA_GATHER_PC_WORDS: usize = 8;
+
+/// The engine's sample gather over a multisampled colour image: for every pixel of a rectangle of one array layer, logical sample `i` is given the contents
+/// of physical sample `(map >> 4 * i) & 0xF` (the map an FMASK holds, `metaclear::SampleMap`; CMASK "FMASK cleared to 0" is the map of all zeros). One
+/// invocation a pixel reads every sample (`OpImageRead` with the `Sample` operand on a storage image, `shaderStorageImageMultisample`) and then writes
+/// every sample (`OpImageWrite`), so the pixel is gathered in place; pixels do not read each other, so no invocation sees a write of another. The image is
+/// bound through the unsigned integer view of the element's size as [`msaa_image_store`]'s, and the bytes are moved, never converted.
+///
+/// Push constants: {x, y, width, height of the rectangle, array layer, fragments (2, 4 or 8), map, count = width * height}. The image is descriptor set 0,
+/// binding 0. Dispatch `count` invocations in groups of [`MSAA_IMAGE_LOCAL_SIZE`], `MSAA_IMAGE_ROW` pixels a row of groups.
+pub fn msaa_sample_gather() -> Vec<u32> {
+    build_msaa_gather().expect("multisampled sample gather kernel")
+}
+
+fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageMultisample);
+    b.capability(Capability::ImageMSArray);
+    b.capability(Capability::StorageImageReadWithoutFormat);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let v3u = b.type_vector(u32t, 3);
+    let v3i = b.type_vector(i32t, 3);
+    let v4u = b.type_vector(u32t, 4);
+    let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let pc = b.type_struct(vec![u32t; MSAA_GATHER_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..MSAA_GATHER_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let image = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(image, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(image, Decoration::Binding, [lit(0)]);
+    let k: Vec<Word> = (0..=8).map(|i| b.constant_bit32(u32t, i)).collect();
+    let k_row = b.constant_bit32(u32t, MSAA_IMAGE_ROW);
+    let k_f = b.constant_bit32(u32t, 0xF);
+    let k_four = b.constant_bit32(u32t, 4);
+    let arr_t = b.type_array(v4u, k[8]);
+    let p_fn_arr = b.type_pointer(None, StorageClass::Function, arr_t);
+    let p_fn_v4u = b.type_pointer(None, StorageClass::Function, v4u);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let held = b.variable(p_fn_arr, None, StorageClass::Function, None);
+    let mut pcw = Vec::with_capacity(MSAA_GATHER_PC_WORDS);
+    for i in 0..MSAA_GATHER_PC_WORDS {
+        let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let (x0, y0, w, layer, frags, map, count) = (pcw[0], pcw[1], pcw[2], pcw[4], pcw[5], pcw[6], pcw[7]);
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let row = b.i_mul(u32t, None, gy, k_row)?;
+    let o = b.i_add(u32t, None, row, gx)?;
+    let inside = b.u_less_than(bool_, None, o, count)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let px = b.u_mod(u32t, None, o, w)?;
+    let py = b.u_div(u32t, None, o, w)?;
+    let x = b.i_add(u32t, None, x0, px)?;
+    let y = b.i_add(u32t, None, y0, py)?;
+    let xi = b.bitcast(i32t, None, x)?;
+    let yi = b.bitcast(i32t, None, y)?;
+    let li = b.bitcast(i32t, None, layer)?;
+    let coord = b.composite_construct(v3i, None, [xi, yi, li])?;
+    let img_v = b.load(img, None, image, None, [])?;
+    // Every sample the target has is read first.
+    for s in 0..8usize {
+        let has = b.u_less_than(bool_, None, k[s], frags)?;
+        let (l_read, l_next) = (b.id(), b.id());
+        b.selection_merge(l_next, SelectionControl::NONE)?;
+        b.branch_conditional(has, l_read, l_next, [])?;
+        b.begin_block(Some(l_read))?;
+        let texel = b.image_read(v4u, None, img_v, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(k[s])])?;
+        let slot = b.access_chain(p_fn_v4u, None, held, [k[s]])?;
+        b.store(slot, texel, None, [])?;
+        b.branch(l_next)?;
+        b.begin_block(Some(l_next))?;
+    }
+    // Then each sample takes the one its map names.
+    for s in 0..8usize {
+        let has = b.u_less_than(bool_, None, k[s], frags)?;
+        let (l_write, l_next) = (b.id(), b.id());
+        b.selection_merge(l_next, SelectionControl::NONE)?;
+        b.branch_conditional(has, l_write, l_next, [])?;
+        b.begin_block(Some(l_write))?;
+        let shift = b.i_mul(u32t, None, k[s], k_four)?;
+        let sh = b.shift_right_logical(u32t, None, map, shift)?;
+        let idx = b.bitwise_and(u32t, None, sh, k_f)?;
+        let from = b.access_chain(p_fn_v4u, None, held, [idx])?;
+        let texel = b.load(v4u, None, from, None, [])?;
+        b.image_write(img_v, coord, texel, Some(ImageOperands::SAMPLE), [Operand::IdRef(k[s])])?;
+        b.branch(l_next)?;
+        b.begin_block(Some(l_next))?;
+    }
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MSAA_IMAGE_LOCAL_SIZE, 1, 1]);
+    Ok(finish(b))
 }
 
 fn build_msaa_image(load: bool) -> Result<Vec<u32>, rspirv::dr::Error> {

@@ -1198,3 +1198,194 @@ fn fixm4gap_retired_device_result_kind() {
     assert_eq!((proofs[0].row, proofs[0].kind), (super::super::super::target_spec::DEVICE_RESULT_ROW, rdna::seal::InputKind::Tainted));
     assert!((proofs[0].executable)(), "the device result is the bind command's own answer");
 }
+
+/// covcb2m3: the fast clear through CMASK runs in live play and in the strict replay. The two are two instances of one bind (`bind_color`, the
+/// production path; `bind_color_with::<true>`, the replay that reads the same fill and registers); a CMASK plane's all zero word is a clear job in both,
+/// for a one sample target (`CMASK_NOAA_COLOR_CLEAR_REG`) and a multisampled one (`CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG`), the colour is the clear
+/// registers' (CB_COLORn_CLEAR_WORD0/1 as 8 bit unorm), and claiming the job takes the fill. A code that leaves the colours as they are is no job and no
+/// hole in either path, and a code that is no clear and no expansion names the image (`target_cmask_code_unnamed`) in both.
+#[test]
+fn covcb2m3_cmask_fast_clear_runs_in_live_play_and_the_strict_replay() {
+    use crate::gpu::native_frame::images::ImageStore as _;
+    use crate::gpu::native_frame::metaclear;
+    const CMASK: u64 = 0x60_0000;
+    let arena = OneRun { base: CMASK, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+    let colour = [1u32, 2, 3, 4].map(|v| (v as f32 / 255.0).to_bits());
+    for log2 in [0u32, 2] {
+        let mut regs = color_regs();
+        write(&mut regs, 0x28c70, (10 << 2) | (1 << 13));
+        write(&mut regs, 0x28c74, (log2 << 12) | (log2 << 15));
+        write(&mut regs, 0x28ee0, (24 << 14) | (1 << 24) | (1 << 26));
+        write(&mut regs, 0x28c7c, (CMASK >> 8) as u32);
+        write(&mut regs, 0x28c8c, 0x0403_0201);
+        write(&mut regs, 0x28c90, 0);
+        let target = color_target_spec(&regs, 0).unwrap();
+        assert_eq!(target.samples, 1 << log2);
+        let nibbles = |n: u32| n * 0x1111_1111;
+        let unchanged = if log2 == 0 { nibbles(0xF) } else { nibbles(0xE) };
+        // (word, is a clear job, names the image)
+        for (word, job, hole) in [(0u32, true, None), (unchanged, false, None), (nibbles(0x5), false, Some(metaclear::name::CMASK_CODE_UNNAMED))] {
+            for strict in [false, true] {
+                let mut rig = Rig::new();
+                let mut entry = color_entry(target);
+                cached_view(&mut entry, target);
+                rig.0.surf_insert(COLOR, entry);
+                rig.0.refills.meta.add(CMASK, CMASK + 0x1000, word);
+                let mut rec = NoteRecorder::default();
+                let mut holes = HoleList::default();
+                let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+                let mut scope = Scope::seal_fixture();
+                let mut visit = Visit { at: AT, scope: &mut scope };
+                let bound = if strict {
+                    rig.0.bind_color_with::<true>(&mut io, &regs, 0, Some((FULL, 1)), Some(&mut visit))
+                } else {
+                    rig.0.bind_color(&mut io, &regs, 0, Some((FULL, 1)))
+                };
+                let (_, deferred) = bound.unwrap_or_else(|why| panic!("{word:#x} {log2} strict {strict}: {why}"));
+                let case = format!("word {word:#x}, samples {}, strict {strict}", 1 << log2);
+                assert_eq!(deferred.is_some(), job, "{case}");
+                if let Some(clear) = deferred {
+                    assert_eq!(clear.bits(), colour, "{case}");
+                    assert!(rig.0.refills.meta.find(CMASK, CMASK + 0x1000) != metaclear::Found::None, "{case}: the fill is taken when the pass claims the clear");
+                    assert!(rig.0.claim_attachment_clears(&[clear], None).is_ok(), "{case}");
+                    rig.0.finish_color_clears(&[clear], None);
+                }
+                assert_eq!(rig.0.refills.meta.find(CMASK, CMASK + 0x1000), metaclear::Found::None, "{case}: the fill is gone");
+                let entry = &rig.0.active.surfaces[&COLOR];
+                assert_eq!(entry.pending.iter().any(|n| Some(n.as_str()) == hole), hole.is_some(), "{case}: {:?}", entry.pending);
+            }
+        }
+    }
+}
+
+/// covcb2m3: a CMASK fill of some of the plane's blocks takes the pixel-area route (`partclear.rs`), in live play and in the strict replay. The fixture
+/// records no command buffer, so a clearing piece stops at the recorder with `color_attachment_clear_changed_before_recording` (the route was entered:
+/// the fill is no longer the whole-fill hole `target_meta_fill_partial`), a piece with no answer keeps its own name, and a piece that leaves the colours
+/// alone is taken with no hole.
+#[test]
+fn covcb2m3_partial_cmask_fill_takes_the_pixel_area_route() {
+    use crate::gpu::native_frame::metaclear;
+    const CMASK: u64 = 0x60_0000;
+    let arena = OneRun { base: CMASK, bytes: vec![0; 0x2000], save_holes: Vec::new() };
+    let mut regs = color_regs();
+    // 2048 by 512, one sample: two CMASK blocks of 1024 by 512 pixels.
+    write(&mut regs, 0x28ec0, (2047 << 14) | 511);
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 13));
+    write(&mut regs, 0x28ee0, (24 << 14) | (1 << 24) | (1 << 26));
+    write(&mut regs, 0x28c7c, (CMASK >> 8) as u32);
+    write(&mut regs, 0x28c8c, 0x0403_0201);
+    let target = color_target_spec(&regs, 0).unwrap();
+    assert_eq!(super::super::super::target_spec::cmask_bind(&regs, 0, &target).size, Ok(0x2000));
+    let nibbles = |n: u32| n * 0x1111_1111;
+    // (fills as (offset, length, word), the image's hole)
+    let cases: [(&[(u64, u64, u32)], Option<&str>); 5] = [
+        (&[(0, 0x1000, 0)], Some(super::super::super::target_spec::COLOR_CLEAR_CHANGED)),
+        (&[(0x1000, 0x1000, 0)], Some(super::super::super::target_spec::COLOR_CLEAR_CHANGED)),
+        (&[(0, 0x800, 0)], Some(metaclear::name::FILL_PARTIAL)),
+        (&[(0, 0x1000, nibbles(0xC))], Some(metaclear::name::CMASK_CODE_UNNAMED)),
+        (&[(0, 0x1000, nibbles(0xF)), (0x1000, 0x1000, nibbles(0xF))], None),
+    ];
+    for (fills, hole) in cases {
+        for strict in [false, true] {
+            let mut rig = Rig::new();
+            let mut entry = color_entry(target);
+            cached_view(&mut entry, target);
+            rig.0.surf_insert(COLOR, entry);
+            for &(at, len, word) in fills {
+                rig.0.refills.meta.add(CMASK + at, CMASK + at + len, word);
+            }
+            let mut rec = NoteRecorder::default();
+            let mut holes = HoleList::default();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            let mut scope = Scope::seal_fixture();
+            let mut visit = Visit { at: AT, scope: &mut scope };
+            let bound = if strict {
+                rig.0.bind_color_with::<true>(&mut io, &regs, 0, Some((FULL, 1)), Some(&mut visit))
+            } else {
+                rig.0.bind_color(&mut io, &regs, 0, Some((FULL, 1)))
+            };
+            let case = format!("{fills:?} strict {strict}");
+            let (_, deferred) = bound.unwrap_or_else(|why| panic!("{case}: {why}"));
+            assert!(deferred.is_none(), "{case}: a partial fill is no pass-begin clear");
+            assert_eq!(rig.0.refills.meta.find(CMASK, CMASK + 0x2000), metaclear::Found::None, "{case}: the fill is taken");
+            let entry = &rig.0.active.surfaces[&COLOR];
+            match hole {
+                Some(h) => assert!(entry.pending.iter().any(|n| n == h), "{case}: {:?}", entry.pending),
+                None => assert!(!entry.pending.iter().any(|n| n.starts_with("target_cmask") || n.starts_with("target_meta") || n.starts_with("target_fmask")
+                    || n == "color_attachment_clear_changed_before_recording"), "{case}: {:?}", entry.pending),
+            }
+        }
+    }
+}
+
+/// covcb2m3: a fill that maps samples to other samples is a gather of the samples (`samplemap.rs`), in live play and in the strict replay. The FMASK plane's
+/// identity map and the CMASK's "colours expanded" code change nothing and name nothing; any other map, and CMASK "FMASK cleared to 0" with no clear beside it,
+/// take the gather route (the fixture's image has no storage use, so the route ends in the device's own name, `image_msaa_storage_unsupported`, and the
+/// fill is taken); a word that has no map names its own hole; a map over part of a block is `target_meta_fill_partial`.
+#[test]
+fn covcb2m3_sample_maps_are_gathered_in_live_play_and_the_strict_replay() {
+    use crate::gpu::native_frame::metaclear;
+    const FMASK: u64 = 0x70_0000;
+    const CMASK: u64 = 0x60_0000;
+    let arena = OneRun { base: CMASK, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+    let nibbles = |n: u32| n * 0x1111_1111;
+    // (what the fill is on, (offset, length, word) fills, the image's hole)
+    let cases: [(&str, &[(u64, u64, u32)], Option<&str>); 8] = [
+        ("fmask", &[(0, 0x10000, 0xE4E4_E4E4)], None),
+        ("fmask", &[(0, 0x10000, 0)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
+        ("fmask", &[(0, 0x10000, 0x1B1B_1B1B)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
+        ("fmask", &[(0, 0x10000, 0xE4E4_E4E5)], Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
+        ("fmask", &[(0, 0x8000, 0xE4E4_E4E4), (0x8000, 0x8000, 0)], Some(metaclear::name::FILL_PARTIAL)),
+        ("cmask", &[(0, 0x1000, nibbles(0xC))], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
+        ("cmask", &[(0, 0x1000, nibbles(0xE))], None),
+        ("cmask", &[(0, 0x1000, nibbles(0x4))], Some(metaclear::name::CMASK_CODE_UNNAMED)),
+    ];
+    for (plane, fills, hole) in cases {
+        for strict in [false, true] {
+            let mut regs = color_regs();
+            write(&mut regs, 0x28c74, (2 << 12) | (2 << 15));
+            write(&mut regs, 0x28ee0, (24 << 14) | (24 << 19) | (1 << 24) | (1 << 26));
+            write(&mut regs, 0x28c8c, 0x0403_0201);
+            write(&mut regs, 0x28c90, 0);
+            if plane == "fmask" {
+                // COMPRESSION names both planes (`colorproof::aux_planes`): the CMASK is bound too, with no fill.
+                write(&mut regs, 0x28c70, (10 << 2) | (1 << 14));
+                write(&mut regs, 0x28c7c, (CMASK >> 8) as u32);
+                write(&mut regs, 0x28c84, (FMASK >> 8) as u32);
+            } else {
+                write(&mut regs, 0x28c70, (10 << 2) | (1 << 13));
+                write(&mut regs, 0x28c7c, (CMASK >> 8) as u32);
+            }
+            let target = color_target_spec(&regs, 0).unwrap();
+            assert_eq!(target.samples, 4);
+            let base = if plane == "fmask" { FMASK } else { CMASK };
+            let mut rig = Rig::new();
+            let mut entry = color_entry(target);
+            cached_view(&mut entry, target);
+            rig.0.surf_insert(COLOR, entry);
+            for &(at, len, word) in fills {
+                rig.0.refills.meta.add(base + at, base + at + len, word);
+            }
+            let mut rec = NoteRecorder::default();
+            let mut holes = HoleList::default();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            let mut scope = Scope::seal_fixture();
+            let mut visit = Visit { at: AT, scope: &mut scope };
+            let bound = if strict {
+                rig.0.bind_color_with::<true>(&mut io, &regs, 0, Some((FULL, 1)), Some(&mut visit))
+            } else {
+                rig.0.bind_color(&mut io, &regs, 0, Some((FULL, 1)))
+            };
+            let case = format!("{plane} {fills:?} strict {strict}");
+            let (_, deferred) = bound.unwrap_or_else(|why| panic!("{case}: {why}"));
+            assert!(deferred.is_none(), "{case}: a gather is no pass-begin clear");
+            assert_eq!(rig.0.refills.meta.find(base, base + 0x10000), metaclear::Found::None, "{case}: the fill is taken");
+            let entry = &rig.0.active.surfaces[&COLOR];
+            match hole {
+                Some(h) => assert!(entry.pending.iter().any(|n| n == h), "{case}: {:?}", entry.pending),
+                None => assert!(!entry.pending.iter().any(|n| n.starts_with("target_cmask") || n.starts_with("target_meta") || n.starts_with("target_fmask")
+                    || n.starts_with("image_msaa") || n == "color_attachment_clear_changed_before_recording"), "{case}: {:?}", entry.pending),
+            }
+        }
+    }
+}

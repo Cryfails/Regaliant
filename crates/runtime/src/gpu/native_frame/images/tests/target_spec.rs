@@ -814,3 +814,127 @@ fn covcb2m2_plane_extents_decide_overlap() {
     assert_eq!(colorproof::proven(&r, slot, &t), Ok(()));
     let _ = colour;
 }
+
+/// covcb2m3: the lines `meta_aux_pending` wrote for a plane's fills, in order ("unchanged (...)" or "not cleared (name)").
+fn aux_lines(s: &NativeImages, what: &str) -> Vec<String> {
+    s.frame_census.fill_lines.iter().filter(|l| l.contains(&format!(" {what} "))).cloned().collect()
+}
+
+/// covcb2m3 (FMASK fills): the identity map of the sample count (`0x02` bytes, `0xE4` bytes, `0x76543210`: Mesa `ac_descriptors.h`) means every sample holds its
+/// own colour, no change, for the whole plane or a part of it; every other map is a gather of the samples over the pixels of the blocks the fill holds (the
+/// image here is one 64 KiB FMASK block: the whole picture); a map over part of a block, a word whose bytes differ and an index no source defines are named.
+/// Every fill is taken.
+#[test]
+fn covcb2m3_fmask_fill_words_every_sample_count() {
+    let slot = 1u32;
+    let (cmask, fmask) = (0x40_0000_0000u64, 0x41_0000_0000u64);
+    for (log2, samples, identity) in [(1u32, 2u32, 0x0202_0202u32), (2, 4, 0xE4E4_E4E4), (3, 8, 0x7654_3210)] {
+        let mut r = msaa_aux_regs(slot, 2, cmask, fmask);
+        set(&mut r, 0x28C74 + 0x3C * slot, (log2 << 12) | (log2 << 15));
+        let t = color_target_spec(&r, slot).unwrap();
+        assert_eq!(t.samples, samples);
+        assert!(metaclear::fmask_map(identity, samples).unwrap().is_identity());
+        let plane = |s: &NativeImages| s.refills.meta.find(fmask, fmask + 0x10000) == metaclear::Found::None;
+        // The identity map over the whole plane, and over half of it: no change, no gather.
+        for len in [0x10000u64, 0x8000] {
+            let mut s = NativeImages::new();
+            s.meta_filled(GuestRange { base: fmask, len }, identity);
+            let gathers = s.meta_aux_pending(&r, slot, &t);
+            assert!(plane(&s) && gathers.is_empty(), "{samples}x len {len:#x}");
+            let lines = aux_lines(&s, "fmask");
+            assert!(lines.len() == 1 && lines[0].contains("unchanged (identity map)"), "{samples}x {lines:?}");
+        }
+        // Another map over the whole block: one gather of the picture's pixels (128 by 64), through that map.
+        let swapped = if samples == 8 { 0x0123_4567u32 } else if samples == 4 { 0x1B1B_1B1B } else { 0x0101_0101 };
+        for word in [0u32, swapped] {
+            let mut s = NativeImages::new();
+            s.meta_filled(GuestRange { base: fmask, len: 0x10000 }, word);
+            let gathers = s.meta_aux_pending(&r, slot, &t);
+            assert!(plane(&s));
+            assert_eq!(gathers.len(), 1, "{samples}x {word:#x}");
+            let g = &gathers[0];
+            assert_eq!((g.plane, g.map, g.rects.clone()), ("fmask", metaclear::fmask_map(word, samples).unwrap(),
+                vec![metaclear::AreaRect { layer: 0, x: 0, y: 0, w: 128, h: 64 }]), "{samples}x {word:#x}");
+            assert!(aux_lines(&s, "fmask").is_empty(), "the line is written when the gather is recorded");
+        }
+        // The same maps over half a block: which pixels the bytes are for needs the address equation (the block is the unit): named.
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: fmask, len: 0x8000 }, 0);
+        assert!(s.meta_aux_pending(&r, slot, &t).is_empty());
+        let lines = aux_lines(&s, "fmask");
+        assert!(lines.len() == 1 && lines[0].contains(&format!("not cleared ({})", metaclear::name::FILL_PARTIAL)), "{samples}x {lines:?}");
+        // A word of different bytes (2 and 4 samples) and an index no source defines.
+        let bad: &[(u32, &str)] = match samples {
+            2 => &[(0x0202_0200, metaclear::name::CMASK_FMASK_FILL_UNMODELED), (0x0404_0404, metaclear::name::FMASK_CODE_UNNAMED)],
+            4 => &[(0xE4E4_E4E5, metaclear::name::CMASK_FMASK_FILL_UNMODELED)],
+            _ => &[(0x7654_3218, metaclear::name::FMASK_CODE_UNNAMED)],
+        };
+        for &(word, why) in bad {
+            let mut s = NativeImages::new();
+            s.meta_filled(GuestRange { base: fmask, len: 0x10000 }, word);
+            assert!(s.meta_aux_pending(&r, slot, &t).is_empty());
+            assert!(plane(&s));
+            let lines = aux_lines(&s, "fmask");
+            assert!(lines.len() == 1 && lines[0].contains(&format!("not cleared ({why})")), "{samples}x {word:#x} {lines:?}");
+        }
+        // Two pieces: the first half identity, the second half a clear to sample 0: one line for the identity, and the second half is part of a block: named.
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: fmask, len: 0x8000 }, identity);
+        s.meta_filled(GuestRange { base: fmask + 0x8000, len: 0x8000 }, 0);
+        assert!(s.meta_aux_pending(&r, slot, &t).is_empty());
+        assert!(plane(&s));
+        let lines = aux_lines(&s, "fmask");
+        assert!(lines.len() == 2 && lines[0].contains("unchanged") && lines[1].contains(metaclear::name::FILL_PARTIAL), "{lines:?}");
+        // Nothing pending, or a fill past the plane: nothing is written.
+        let mut s = NativeImages::new();
+        s.meta_aux_pending(&r, slot, &t);
+        s.meta_filled(GuestRange { base: fmask + 0x10000, len: 0x100 }, 0);
+        s.meta_aux_pending(&r, slot, &t);
+        assert!(aux_lines(&s, "fmask").is_empty());
+        assert_eq!(s.refills.meta.find(fmask + 0x10000, fmask + 0x10100), metaclear::Found::Whole(metaclear::MetaFill { lo: fmask + 0x10000, hi: fmask + 0x10100, word: 0, index: 0 }));
+    }
+}
+
+/// covcb2m3 (CMASK of a target with DCC): the fast clear is the DCC's. "Colour expanded" codes leave the colours as they are; "FMASK cleared to 0" is no change
+/// beside the DCC's own pending fill and the samples are gathered from sample 0 without it; the clear registers' word is illegal with DCC (Mesa
+/// `ac_descriptors.h`) and every other nibble is named.
+#[test]
+fn covcb2m3_cmask_beside_dcc_every_word() {
+    let slot = 3u32;
+    let (cmask, fmask, dcc) = (0x40_0000_0000u64, 0x41_0000_0000u64, 0x42_0000_0000u64);
+    let mut r = msaa_aux_regs(slot, 2, cmask, fmask);
+    or_bits(&mut r, 0x28C70 + 0x3C * slot, 1 << 28);
+    set(&mut r, 0x28C94 + 0x3C * slot, (dcc >> 8) as u32);
+    let t = color_target_spec(&r, slot).unwrap();
+    let nibbles = |n: u32| n * 0x1111_1111;
+    for (word, beside, want) in [
+        (nibbles(0xC), true, Some("unchanged (FMASK reads sample 0, colour from the DCC clear)")),
+        (nibbles(0xC), false, None),
+        (nibbles(0xE), false, Some("unchanged (colours expanded)")),
+        (nibbles(0xE), true, Some("unchanged (colours expanded)")),
+        (nibbles(0xD), true, Some(metaclear::name::CMASK_CODE_UNNAMED)),
+        (nibbles(0x4), true, Some(metaclear::name::CMASK_CODE_UNNAMED)),
+        (0, true, Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
+        (0xCCCC_CCCD, true, Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
+    ] {
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: cmask, len: 0x1000 }, word);
+        if beside {
+            s.meta_filled(GuestRange { base: dcc, len: 0x1000 }, 0);
+        }
+        let gathers = s.meta_aux_pending(&r, slot, &t);
+        assert_eq!(s.refills.meta.find(cmask, cmask + 0x1000), metaclear::Found::None, "{word:#x} is taken");
+        assert_eq!(s.refills.meta.find(dcc, dcc + 0x1000) != metaclear::Found::None, beside, "the DCC's own fill is the DCC clear's, not taken here");
+        let lines = aux_lines(&s, "cmask");
+        match want {
+            Some(want) => assert!(lines.len() == 1 && lines[0].contains(want) && gathers.is_empty(), "{word:#x} beside {beside}: {lines:?}"),
+            // FMASK cleared to 0, no DCC clear beside it: every sample reads sample 0 over the picture (128 by 64, one CMASK block).
+            None => {
+                assert!(lines.is_empty(), "{lines:?}");
+                assert_eq!(gathers.len(), 1);
+                assert_eq!((gathers[0].plane, gathers[0].map, gathers[0].rects.clone()), ("cmask", metaclear::SampleMap::zero(4),
+                    vec![metaclear::AreaRect { layer: 0, x: 0, y: 0, w: 128, h: 64 }]));
+            }
+        }
+    }
+}

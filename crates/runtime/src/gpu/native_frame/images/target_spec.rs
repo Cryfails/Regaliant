@@ -1778,9 +1778,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut deferred = None;
         // CMASK and FMASK planes (FAST_CLEAR or COMPRESSION): a pending fill that reaches one changed the card's samples. The CMASK of a
         // target with no DCC is the clearing plane below (`color_clear_meta`); the planes this takes are the ones no clear job covers.
-        if !self.refills.meta.is_empty() {
-            self.meta_aux_pending(regs, slot, &target);
+        // The pieces that map samples to other samples are gathered through the map (`samplemap.rs`), in live play and in the strict replay alike.
+        let mut gathers = if self.refills.meta.is_empty() { Vec::new() } else { self.meta_aux_pending(regs, slot, &target) };
+        if let Some(meta) = clearing.filter(|m| matches!(m.kind, MetaKind::Cmask { .. }) && !self.refills.meta.is_empty()) {
+            gathers.extend(self.meta_cmask_unchanged(regs, slot, &target, &meta));
         }
+        self.record_sample_gathers(io, slot, &target, gathers);
         if let Some(meta) = clearing {
             if let Some(watch) = &mut self.refills.refill.watch {
                 let (lo, hi) = meta.void_range();
@@ -1844,15 +1847,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                 }
                 Ok(None) => {}
+                // A fill of some of the metadata's blocks clears the pixels of those blocks (`partclear.rs`); what it cannot place is the named hole.
                 Err(why) => {
+                    let why = if why == metaclear::name::FILL_PARTIAL {
+                        match self.partial_meta_clear(io, regs, slot, &target, meta) {
+                            Ok(()) => None,
+                            Err(why) => Some(why),
+                        }
+                    } else {
+                        Some(why)
+                    };
                     let (lo, hi) = meta.void_range();
                     self.refills.meta.take(lo, hi);
-                    let e = self.active.surfaces.get_mut(&target.base).expect("bound colour target");
-                    e.created_holes = true;
-                    if !e.pending.iter().any(|n| n == why) {
-                        e.pending.push(why.to_string());
+                    if let Some(why) = why {
+                        let e = self.active.surfaces.get_mut(&target.base).expect("bound colour target");
+                        e.created_holes = true;
+                        if !e.pending.iter().any(|n| n == why) {
+                            e.pending.push(why.to_string());
+                        }
+                        self.contents.ledger.discard_cover(target.base);
                     }
-                    self.contents.ledger.discard_cover(target.base);
                 }
             }
         } else if WHAT_IF && let Some(visit) = &mut shadow {
@@ -1927,7 +1941,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             MetaKind::Cmask { comp_swap, words, samples } => match metaclear::cmask_state(fill.word, samples) {
                 Ok(metaclear::CmaskState::ColorClearReg) => Ok((comp_swap, words, metaclear::DccCode::Register)),
-                Ok(_) => Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED),
+                // The colours stay as they are in memory: no clear (the bind takes the fill, `meta_cmask_unchanged`).
+                Ok(metaclear::CmaskState::Uncompressed { .. }) => return Ok(None),
+                // Every logical sample reads physical sample 0, with no clear of the colour beside it: no clear, the samples are gathered from sample 0
+                // (`meta_cmask_unchanged`, `samplemap.rs`).
+                Ok(metaclear::CmaskState::Fmask0ColorExpanded) => return Ok(None),
                 Err(why) => Err(why),
             },
             // Both callers obtain this metadata from `color_clear_meta`.
@@ -1938,9 +1956,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_clear_job.code", Err(why)),
         };
         let word0 = 0x28C8C + 0x3C * slot;
-        let words = metaclear::register_clear_words(target.format).and_then(|count| {
-            (regs.proven_addr(word0) && (count == 1 || regs.proven_addr(word0 + 4))).then_some(words)
-        });
+        let words = proven_clear_words(regs, slot, target.format, words);
         let value = match metaclear::dcc_clear(code, target.format, comp_swap, words) {
             Ok(value) => value,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_clear_job.value", Err(why)),
@@ -2220,7 +2236,7 @@ fn admit_color_fill_placement<P: EvaluationPolicy>(evaluation: &mut Evaluation<'
 }
 
 #[inline(always)]
-fn target_fill_placement<const MARK: bool>(arena: &dyn Arena, bytes: GuestRange, slot: u8, shadow: Option<&mut Visit<'_>>) -> Result<BufRef, &'static str> {
+pub(super) fn target_fill_placement<const MARK: bool>(arena: &dyn Arena, bytes: GuestRange, slot: u8, shadow: Option<&mut Visit<'_>>) -> Result<BufRef, &'static str> {
     if MARK && let Some(visit) = shadow {
         let row = RowKey { family: "wifdraw", owner: "images/target_spec.rs::bind_color_with", check: FILL_PLACEMENT.id(),
             part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
@@ -2414,6 +2430,28 @@ pub(super) fn color_clear_meta(regs: &Regs, slot: u32, t: &TargetSpec) -> Option
         return Some(dcc_bind(regs, slot, t));
     }
     colorproof::aux_planes(regs, slot)[0].filter(|base| *base != 0).map(|_| cmask_bind(regs, slot, t))
+}
+
+/// The clear registers' words a register clear (DCC code 0x20, CMASK state 0x0) reads, when the registers prove them: CB_COLORn_CLEAR_WORD0 (and WORD1
+/// for a format of more than 32 bits a texel). `words` are the two registers' values at the bind.
+pub(super) fn proven_clear_words(regs: &Regs, slot: u32, format: vk::Format, words: [u32; 2]) -> Option<[u32; 2]> {
+    let word0 = 0x28C8C + 0x3C * slot;
+    metaclear::register_clear_words(format).and_then(|count| (regs.proven_addr(word0) && (count == 1 || regs.proven_addr(word0 + 4))).then_some(words))
+}
+
+/// Colour slot `slot`'s CMASK geometry (`metaclear::cmask_geometry`): the registers `cmask_bind` sizes the plane with.
+pub(super) fn cmask_geometry_of(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<metaclear::MetaGeometry, &'static str> {
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let info = ctx_reg(regs, color_info_addr(slot));
+    let linear = a3 & (1 << 13) != 0 || info & (1 << 19) != 0 || (info >> 29) & 3 == 1;
+    metaclear::cmask_geometry(t.width, t.height, t.sw_mode, a3 & (1 << 26) != 0, (a3 >> 24) & 3, linear)
+}
+
+/// Colour slot `slot`'s DCC geometry (`metaclear::dcc_geometry`): the registers `dcc_bind` sizes the plane with.
+pub(super) fn dcc_geometry_of(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<metaclear::MetaGeometry, &'static str> {
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    format_table::color(t.format).filter(|c| !c.compressed()).ok_or(metaclear::name::EXTENT_UNPROVEN)
+        .and_then(|c| metaclear::dcc_geometry(t.width, t.height, c.block.bytes, t.sw_mode, a3 & (1 << 30) != 0, (a3 >> 24) & 3, a3 & (1 << 13) != 0))
 }
 
 /// Colour slot `slot`'s CMASK plane (CB_COLORn_CMASK and CB_COLORn_CMASK_BASE_EXT, CB_COLORn_ATTRIB3's CMASK_PIPE_ALIGNED, META_LINEAR and

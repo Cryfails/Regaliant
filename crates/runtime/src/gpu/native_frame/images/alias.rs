@@ -970,10 +970,11 @@ pub(crate) mod tests {
         done(std::mem::ManuallyDrop::into_inner(images));
     }
 
-    /// covcb2m2 (fast clears through CMASK): the CMASK plane of a multisampled colour target with no DCC is the clearing metadata. The all zero word
-    /// (`CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG`) over the bound slice's bytes is a clear to the colour in CB_COLORn_CLEAR_WORD0/1 (the words are recorded
-    /// like DCC code 0x20's, so an eliminate pass over other words is told); every other word is the named hole, with nothing taken by a rejected plan; a fill
-    /// that holds part of the slice is partial; a one sample target's CMASK has no state native knows.
+    /// covcb2m2, covcb2m3 (fast clears through CMASK): the CMASK plane of a colour target with no DCC is the clearing metadata. The all zero word
+    /// (`CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG`, and the one sample `CMASK_NOAA_COLOR_CLEAR_REG`) over the bound slice's bytes is a clear to the colour in
+    /// CB_COLORn_CLEAR_WORD0/1 (the words are recorded like DCC code 0x20's, so an eliminate pass over other words is told). The expanded and uncompressed
+    /// codes are no clear and no hole (no job; the bind takes the fill); FMASK-cleared-to-0 with no clear beside it and every code no source names are the named
+    /// holes, with nothing taken by a rejected plan; a fill that holds part of the slice is partial.
     #[test]
     fn covcb2m2_cmask_fast_clear_is_a_register_clear() {
         use crate::gpu::native_frame::images::target_spec::{MetaBind, MetaKind};
@@ -994,16 +995,22 @@ pub(crate) mod tests {
         }
         let job = |images: &NativeImages, regs: &Regs, samples: u32| images.color_clear_job(regs, 0, target(samples), surface.image, meta(samples));
         assert!(job(&images, &regs, 4).unwrap().is_none(), "no pending fill");
-        // The same fill on one sample is no state native knows; so is every code that is not the clear's, for every sample count (a plan
-        // takes nothing, the fill stays pending).
-        images.refills.meta.add(lo + 0x100, lo + 0x200, 0);
-        assert_eq!(job(&images, &regs, 1).err(), Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
-        for (word, samples) in [(0xCCCC_CCCCu32, 4u32), (0xDDDD_DDDD, 2), (0xEEEE_EEEE, 4), (0xFFFF_FFFF, 8), (0x1111_1111, 4), (0x0000_0001, 4), (0xDDDD_DDDD, 4)] {
+        // The states that leave the colours as they are are no job: the fill is not a clear (the bind takes it).
+        for (word, samples) in [(0xDDDD_DDDDu32, 2u32), (0xEEEE_EEEE, 4), (0xFFFF_FFFF, 8), (0xFFFF_FFFF, 1), (0xCCCC_CCCC, 4), (0xCCCC_CCCC, 8)] {
             images.refills.meta.add(lo + 0x100, lo + 0x200, word);
-            assert_eq!(job(&images, &regs, samples).err(), Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED), "{word:#x} {samples}x");
+            assert!(job(&images, &regs, samples).unwrap().is_none(), "{word:#x} {samples}x");
         }
-        // The all zero word over slice 1's CMASK bytes: a register clear of that slice.
+        // FMASK cleared to 0 with no clear beside it is no clear (the bind gathers the samples from sample 0, `meta_cmask_unchanged`); every code no source gives a
+        // meaning for; tiles in different states: named, whatever the count.
+        for (word, samples, why) in [(0xDDDD_DDDDu32, 4u32, metaclear::name::CMASK_CODE_UNNAMED),
+            (0xEEEE_EEEE, 2, metaclear::name::CMASK_CODE_UNNAMED), (0xFFFF_FFFF, 4, metaclear::name::CMASK_CODE_UNNAMED), (0x1111_1111, 4, metaclear::name::CMASK_CODE_UNNAMED),
+            (0xCCCC_CCCC, 1, metaclear::name::CMASK_CODE_UNNAMED), (0x0000_0001, 4, metaclear::name::CMASK_FMASK_FILL_UNMODELED)] {
+            images.refills.meta.add(lo + 0x100, lo + 0x200, word);
+            assert_eq!(job(&images, &regs, samples).err(), Some(why), "{word:#x} {samples}x");
+        }
+        // The all zero word over slice 1's CMASK bytes: a register clear of that slice (one sample too).
         images.refills.meta.add(lo + 0x100, lo + 0x200, 0);
+        assert_eq!(job(&images, &regs, 1).unwrap().unwrap().bits(), [1, 2, 3, 4]);
         let clear = job(&images, &regs, 4).unwrap().unwrap();
         assert_eq!(clear.bits(), [1, 2, 3, 4]);
         assert_eq!(images.validate_color_clears(&[clear]), Ok(()));

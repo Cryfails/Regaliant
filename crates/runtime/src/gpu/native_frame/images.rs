@@ -66,6 +66,8 @@ pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
 #[cfg(test)]
 pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
+mod partclear;
+mod samplemap;
 mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};

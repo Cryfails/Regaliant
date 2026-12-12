@@ -231,6 +231,16 @@ fn identity_like(dst_sel: u16, comps: u8, used: u8) -> bool {
     })
 }
 
+/// The format id (32 bits per component, four components) that types the null slot of an unbound V# for a code of this number class
+/// (`texel_view`): float for a class the code does not say (`NumClass::Any`).
+fn unbound_format(class: NumClass) -> u16 {
+    match class {
+        NumClass::Uint => 75,
+        NumClass::Sint => 76,
+        _ => 77,
+    }
+}
+
 /// The Vulkan format a V# with this unified `format` and `dst_sel` maps to, or the refusal that names why not. The V#'s other
 /// words are checked by the callers (`swizzled`, stride, range).
 pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
@@ -708,7 +718,8 @@ pub(super) fn observe_vsharp_format(word: Option<u32>, watch: impl super::issue:
     // RDNA2 ISA Tables 37 and 47. Format is seven bits in V#, independent
     // of the shader's component mask and the Vulkan format feature offer.
     let watch = watch.predicate("fmtbuf::native_format");
-    let mapped = |format| native_format(format).is_some();
+    // (FORMAT 0 is an unbound resource: the texel route binds the null slot for it, `texel_view`; it is not a format to map.)
+    let mapped = |format| format == 0 || native_format(format).is_some();
     if let Some(word) = word {
         let format = ((word >> 12) & 0x7f) as u16;
         watch.record(R::BufferFormat, 0, Outcome::Exact(mapped(format)), Some(format.into()), Some(refusal::FORMAT_UNSUPPORTED));
@@ -891,6 +902,13 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
     v_sharp_fields(v)?;
     let sw = swizzled(v);
+    // FORMAT 0 (INVALID) is an unbound resource (RDNA2 ISA 8.1.4, under Table 31: "that format has specific meaning (unbound resource), and for
+    // that case the data format is not replaced by the instruction's implied data format"; 8.1.8: "A resource set to all zeros acts as an unbound
+    // texture or buffer (return 0,0,0,0)"): the V# holds no records (`Vsharp::decode_bound`), every access is out of range, a load reads 0 (1 for a
+    // SEL_1 component, Table 35 note 1) and a store is dropped. Vulkan robustness2 `nullDescriptor` is that result (a null texel buffer view
+    // reads zero and discards writes): the table's null slot, bound with the empty range, as a V# of no whole element is. The view is made of
+    // the 32-bit four-component format of the class the code asks (the shader's variable), which only types the null slot.
+    let unbound = v.unbound();
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
     // An MTBUF access has the identity DST_SEL (Table 31) and an access that takes the V#'s has the V#'s. One view serves both only when
@@ -899,8 +917,10 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     // channels of the MTBUF access too. Any other mix of formats and a non-identity DST_SEL has no one view.
     let all_own = mine.iter().all(|t| t.own_format.is_some());
     let mixed = own.is_some() && !all_own;
-    let unified = own.unwrap_or(u16::from(v.format));
-    let m = if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
+    let unified = if unbound { unbound_format(class) } else { own.unwrap_or(u16::from(v.format)) };
+    let m = if unbound {
+        map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
+    } else if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
         if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
             return Err(refusal::SWIZZLE_UNSUPPORTED);
         }
@@ -912,6 +932,17 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
         map_used_watched(unified, if all_own { IDENTITY } else { v.dst_sel }, used, watch)?
     };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
+    if unbound {
+        // A null resource has no format, so a load of no class of its own cannot say whether its constant 1 is 1.0 or 1 (a class the code
+        // names decides it): the one case left named.
+        if class == NumClass::Any && !all_own && (0..u32::from(used.min(4))).any(|i| (v.dst_sel >> (3 * i)) & 7 == 1) {
+            return Err(refusal::TEXEL_CLASS_MISMATCH);
+        }
+        // (A store is dropped whatever the swizzle: it keeps none.)
+        let swizzle = if mine.iter().any(|t| t.store) { 0 } else { m.swizzle };
+        let info = TexelInfo { stride: m.bytes, index_scale: 0, count: 0, bound: 0, swizzle, lead: 0, back: 0 };
+        return Ok((TexelBind::View { format: m.format, range: 0 }, m.class, info));
+    }
     // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
     // no text on what it does to the data written).
     if m.swizzle != 0 && mine.iter().any(|t| t.store) {
@@ -2057,9 +2088,10 @@ mod tests {
                 assert_eq!(map(id, dst).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
                 assert_eq!(map_used(id, dst, 1).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
             }
-            // The texel route refuses it the same (the V# of that format, a view the card would offer or not).
+            // The texel route refuses it the same (the V# of that format, a view the card would offer or not). Id 0 is no format: an unbound
+            // resource that binds the null slot (`an_unbound_v_sharp_binds_the_null_slot_for_loads_and_stores`).
             let v = vsharp(id);
-            for card in [true, false] {
+            for card in [true, false].into_iter().filter(|_| id != 0) {
                 let r = texel_view(&Limits::GUARANTEED, &|_, _| card, &v, &[&access(false, 4)], NumClass::Any, false, 4, 400, 0);
                 assert_eq!(r.unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
             }
@@ -2096,6 +2128,51 @@ mod tests {
                 assert!(map_used(56, dst, 4).is_ok(), "component {comp} value {good}");
             }
         }
+    }
+
+    /// covdesc R1 (COVDESC-0038 and 0047): a V# of FORMAT 0 is an unbound resource (RDNA2 ISA 8.1.4 under Table 31: "that format has specific meaning
+    /// (unbound resource), and for that case the data format is not replaced by the instruction's implied data format"; 8.1.8: "A resource set to
+    /// all zeros acts as an unbound texture or buffer (return 0,0,0,0)"). The texel route binds the table's null slot with the empty range for
+    /// every class the code asks, load and store, with or without a texel buffer offered for any format (Vulkan robustness2 `nullDescriptor`: a null
+    /// texel buffer view reads zero and discards writes), and a SEL_1 select is the load's swizzle word (Table 35 note 1: an out-of-range read gives 1
+    /// there). A class the code does not say with a SEL_1 select, and a DST_SEL of 2 or 3, stay named. A bound format keeps its result.
+    #[test]
+    fn an_unbound_v_sharp_binds_the_null_slot_for_loads_and_stores() {
+        let l = Limits::GUARANTEED;
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let sel1_w = (IDENTITY & !(7 << 9)) | 1 << 9;
+        for (class, format) in [(NumClass::Float, vk::Format::R32G32B32A32_SFLOAT), (NumClass::Uint, vk::Format::R32G32B32A32_UINT), (NumClass::Sint, vk::Format::R32G32B32A32_SINT)] {
+            for supports in [&none as &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, &all] {
+                for store in [false, true] {
+                    // Whatever the stride, range and offset the words state: nothing is bound.
+                    let (bind, got, info) = texel_view(&l, supports, &vsharp(0), &[&access(store, 4)], class, store, 12, 1200, 4).unwrap();
+                    assert_eq!((bind, got), (TexelBind::View { format, range: 0 }, class), "class {class:?} store {store}");
+                    assert_eq!((info.count, info.bound, info.lead, info.back, info.swizzle), (0, 0, 0, 0, 0));
+                    // A SEL_1 component: the load's swizzle word gives the 1, a store keeps none.
+                    let mut v = vsharp(0);
+                    v.dst_sel = sel1_w;
+                    let (bind, _, info) = texel_view(&l, supports, &v, &[&access(store, 4)], class, store, 12, 1200, 0).unwrap();
+                    assert_eq!(bind, TexelBind::View { format, range: 0 });
+                    assert_eq!(info.swizzle, if store { 0 } else { (sel1_w ^ IDENTITY) & 0xFFF }, "class {class:?} store {store}");
+                }
+            }
+        }
+        // A class the code does not say is float; with a SEL_1 component among the taken ones it is named (no class to make the 1 in), and a
+        // component the access does not take is not seen.
+        let (bind, got, _) = texel_view(&l, &all, &vsharp(0), &[&access(false, 4)], NumClass::Any, false, 12, 1200, 0).unwrap();
+        assert_eq!((bind, got), (TexelBind::View { format: vk::Format::R32G32B32A32_SFLOAT, range: 0 }, NumClass::Float));
+        let mut v = vsharp(0);
+        v.dst_sel = sel1_w;
+        assert_eq!(texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+        assert!(texel_view(&l, &all, &v, &[&access(false, 3)], NumClass::Any, false, 12, 1200, 0).is_ok());
+        // DST_SEL 2 and 3 are not defined (Table 37): refused for a component taken, even through an unbound V#.
+        v.dst_sel = (IDENTITY & !7) | 2;
+        assert_eq!(texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Float, false, 12, 1200, 0).unwrap_err(), refusal::SWIZZLE_UNSUPPORTED);
+        // Must change nothing: a bound format keeps its range and its view, and a format with no mapping stays refused.
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0).unwrap();
+        assert!(matches!(bind, TexelBind::View { range, .. } if range != 0) && info.count != 0);
+        assert_eq!(texel_view(&l, &all, &vsharp(30), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
     }
 
     /// proof-0120: a raw texel buffer range that holds no whole element is `texel_range_empty` (the raw route has no null slot); the view route

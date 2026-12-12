@@ -2961,7 +2961,10 @@ impl StageIo {
     /// reads (no `Resolved::Sampler`) is bound by the resolver, which makes no mapping: the same refusal when its image is not the
     /// identity, and the image's own refusal is the caller's.
     fn border_for(&self, smp: usize, t: Option<&[u32; 8]>) -> Result<Option<(u16, bool)>, &'static str> {
-        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return Ok(None) };
+        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else {
+            // A sampler the device reads (the resolver binds it): its border is unknown, so a DST_SEL 2 (`SQ_SEL_N_BC_1`, 1 except a border texel) cannot be proven.
+            return if t.is_some_and(super::images::has_n_bc_1) { Err(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER) } else { Ok(None) };
+        };
         match t {
             Some(t) => super::images::border_check(s, t),
             // (An S# that addresses with its border and is not the custom one needs the integer class of its view too: its format is as unknown.)
@@ -3343,7 +3346,8 @@ fn table_entry_contents<const OBSERVE: bool>(
     images: &dyn ImageStore, t: &[u32; 8], reach: LevelReach, shadow: Option<&mut DrawVisit<'_>>,
 ) -> Option<&'static str> {
     let d = Tsharp::decode(t);
-    let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+    let view = super::images::view_range(&d);
+    let (lo, hi) = reach.levels(view.0, view.1, d.min_lod);
     let layers = super::images::texture_layers(t);
     if OBSERVE && let Some(visit) = shadow {
         let status = images.unproven_draw_view(d.base, lo, hi, layers, 2, visit);
@@ -6304,7 +6308,8 @@ fn unrun_findings<const OBSERVE: bool>(
                         // Only the levels a fetch through the stage's samplers can reach (`LevelReach`).
                         let res = match *item { Item::Image { res, .. } | Item::ImageTable { res, .. } => res, _ => unreachable!() };
                         let reach = io.image_uses_of(res).reach;
-                        let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+                        let view = super::images::view_range(&d);
+                        let (lo, hi) = reach.levels(view.0, view.1, d.min_lod);
                         cx.images.log_read(d.base, &|| {
                             let mut smps: Vec<[u32; 4]> = Vec::new();
                             for u in io.sample_uses.iter().filter(|u| u.0 == res) {
@@ -6337,7 +6342,7 @@ fn unrun_findings<const OBSERVE: bool>(
                         Err(e) => return (out, Some(e)),
                     };
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (d.base_level, d.base_level), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
+                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (super::images::view_base_level(&d), super::images::view_base_level(&d)), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
                         found!(name, d.base, if refused { image_roots(cx, d.base, None) } else { Vec::new() }, refused);
                     }
                     if run_all {
@@ -6424,7 +6429,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                 }
             },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
+                cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
@@ -6798,7 +6803,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
-                        let v = crate::gpu::desc::Vsharp::decode(&w);
+                        // (A store through an unbound V#, FORMAT 0, is dropped: no records, `Vsharp::decode_bound`.)
+                        let v = crate::gpu::desc::Vsharp::decode_bound(&w);
                         let len = if super::fmtbuf::swizzled(&v) || v.unmapped_field().is_some() {
                             None
                         } else {
@@ -6833,7 +6839,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     // The levels and layers the T# reaches (a store names its level from the T#'s base level, and a mip store up to its
                     // last level: RDNA2 ISA, image instructions), as a refused dispatch's store is named.
                     let d = Tsharp::decode(&w);
-                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&w));
+                    cx.images.refused_write_levels(d.base, super::images::view_range(&d).0, super::images::view_range(&d).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
@@ -9446,7 +9452,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
-                        let level = Tsharp::decode(&t).base_level;
+                        let level = super::images::view_base_level(&Tsharp::decode(&t));
                         cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
                 }
@@ -11412,7 +11418,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 report_writers(cx, shadow);
                 for t in std::mem::take(&mut self.stored) {
                     let d = Tsharp::decode(&t);
-                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&t));
+                    cx.images.refused_write_levels(d.base, super::images::view_range(&d).0, super::images::view_range(&d).1, super::images::texture_layers(&t));
                 }
                 // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
                 let mut h = match self.stages.last_refusal() {

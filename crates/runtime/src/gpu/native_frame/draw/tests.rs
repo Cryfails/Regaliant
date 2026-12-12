@@ -6372,7 +6372,7 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
 /// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, proven_extent: None, proven_index: 0, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: Vec::new(), code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, proven_index: 0, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(4 << 12)], user: Vec::new(), code_base: 0 }
 }
 
 #[test]

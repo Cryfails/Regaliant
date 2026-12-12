@@ -1115,7 +1115,7 @@ fn cached_view(entry: &mut Entry, t: TargetSpec) {
             comps: [0; 4],
             levels: (0, 1),
             layers: (t.slice, t.slice_count),
-            min_lod: 0,
+            min_lod: 0, slices: (0, 0),
             purpose: if entry.made == Made::Depth {
                 Purpose::Depth
             } else {
@@ -1294,7 +1294,7 @@ fn materialization(record: &mut dyn FnMut(&Scope)) {
         comps: [0; 4],
         levels: (0, 1),
         layers: (0, 1),
-        min_lod: 0,
+        min_lod: 0, slices: (0, 0),
         purpose: Purpose::Color,
     };
     record(&observe(|visit| {

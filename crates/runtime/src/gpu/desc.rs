@@ -106,6 +106,26 @@ impl Vsharp {
         }
     }
 
+    /// `decode` for a V# a vector memory (typed or untyped buffer) access reads: a V# whose FORMAT is 0 (INVALID) is an unbound resource and holds
+    /// no records (`unbound`), so every access through it is out of range. RDNA2 ISA 8.1.4, under Table 31: "The resource's data format must not
+    /// be INVALID; that format has specific meaning (unbound resource), and for that case the data format is not replaced by the instruction's
+    /// implied data format"; 8.1.8: "A resource set to all zeros acts as an unbound texture or buffer (return 0,0,0,0)" (Table 35: an access out
+    /// of range reads 0, SEL_1 components 1, and a write is dropped). A scalar memory read does not read the data format (the SMEM chapter has no
+    /// format), so a caller whose resource is read by a scalar load keeps `decode`. Cost: one 7-bit compare per V# decoded for a stage.
+    pub fn decode_bound(w: &[u32]) -> Vsharp {
+        let mut v = Vsharp::decode(w);
+        if v.unbound() {
+            v.num_records = 0;
+            v.raw[2] = 0;
+        }
+        v
+    }
+
+    /// FORMAT (word 3 bits 18:12, V# bits 114:108) is 0, INVALID: an unbound resource (`decode_bound`).
+    pub fn unbound(&self) -> bool {
+        self.format == 0
+    }
+
     /// SWIZZLE_ENABLE: word 1 bit 31 (Mesa `S_008F04_SWIZZLE_ENABLE_GFX6`; word 1 bit 30 is CACHE_SWIZZLE).
     pub fn swizzle_en(&self) -> bool {
         self.raw[1] >> 31 != 0
@@ -291,6 +311,32 @@ mod tests {
         assert_eq!(v.format, 75);
         assert_eq!(v.dst_sel, 0xFAC);
         assert_eq!(v.byte_size(), Some(0x8000));
+    }
+
+    /// covdesc R1: FORMAT 0 (INVALID) is an unbound resource for the vector accesses (RDNA2 ISA 8.1.4 under Table 31 and 8.1.8): `decode_bound` holds
+    /// no records for it, so every select gives an empty extent and no check reaches past it; every other FORMAT keeps `decode`'s V#, and
+    /// `decode` itself is unchanged (a scalar read keeps its range).
+    #[test]
+    fn a_v_sharp_of_format_zero_is_unbound_and_holds_no_records() {
+        for oob in 0..4u32 {
+            for swizzle in [0u32, 1 << 31] {
+                let w = [0x1100, 16 << 16 | swizzle, 8, 0xFAC | oob << 28];
+                let v = Vsharp::decode_bound(&w);
+                assert!(v.unbound(), "oob {oob}");
+                assert_eq!((v.num_records, v.raw[2], v.byte_size(), v.isa_bytes(), v.extent(), v.unchecked()), (0, 0, Some(0), Some(0), 0, false), "oob {oob}");
+                let checks_index = oob <= 1 || (oob == 3 && swizzle != 0);
+                assert_eq!(v.index_limit(), if checks_index { 0 } else { u32::MAX }, "oob {oob}: an index is out of range where the V# checks one");
+                // The scalar read keeps the words.
+                let plain = Vsharp::decode(&w);
+                assert!(plain.num_records == 8 && plain.extent() > 0, "oob {oob}");
+            }
+        }
+        // Must change nothing: any other format decodes as `decode` does.
+        for format in 1..128u32 {
+            let w = [0x1100, 16 << 16, 8, format << 12 | 3 << 28];
+            assert_eq!(Vsharp::decode_bound(&w), Vsharp::decode(&w), "format {format}");
+            assert!(!Vsharp::decode_bound(&w).unbound());
+        }
     }
 
     /// RDNA2 ISA 8.1.5 tables 33 and 35: the structured checks count records, raw OOB_SELECT 3 counts bytes unless the

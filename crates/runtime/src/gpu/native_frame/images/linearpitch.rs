@@ -74,7 +74,9 @@ pub(super) fn reads_pitch_msb(words: &[u32; 8]) -> bool {
 }
 
 pub(super) fn reads_pitch_msb_word(word3: u32) -> bool {
-    (word3 >> 20) & 0x1f == 0 && word3 >> 28 == 9
+    // A linear 1D T# (TYPE 8) is read like a 2D one of height 1 (ISA Table 45: "(pitch-1)[13] of mip0 for 1D, 2D and 2D-MSAA"; Mesa: "GFX10.3+ can set a
+    // custom pitch for 1D and 2D non-array"; covdesc2t R6).
+    (word3 >> 20) & 0x1f == 0 && matches!(word3 >> 28, 8 | 9)
 }
 
 /// The natural row pitch in elements of a linear surface of `width` elements of `1 << elem_log2` bytes: addrlib
@@ -94,13 +96,15 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
     if t.sw_mode != 0 {
         return Ok(None);
     }
-    if matches!(t.ty, 8 | 11 | 12 | 13) {
+    // A linear 1D ARRAY, 2D ARRAY or CUBE T# takes the natural pitch; a linear 1D (8) or 2D (9) T# reads its custom pitch fields (the 1D type since covdesc2t: Mesa
+    // "GFX10.3+ can set a custom pitch for 1D and 2D non-array"; a 1D T# with them clear has the natural pitch, as it had).
+    if matches!(t.ty, 11 | 12 | 13) {
         return Ok(match detile::format_elem(t.format) {
             Ok((elem_log2, false)) => Some(natural_pitch(elem_log2, t.width)),
             _ => None,
         });
     }
-    if t.ty != 9 {
+    if !matches!(t.ty, 8 | 9) {
         return Ok(None);
     }
     linear_pitch_fields(t.format, t.width, t.raw[4])

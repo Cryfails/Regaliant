@@ -105,7 +105,8 @@ fn image_checks(watch: impl Watch) {
     let mut no_base = offered;
     no_base[0] = 0;
     let mut bad_bits = offered;
-    bad_bits[7] = 1;
+    // (w6 bit 12 is listed by no source: with COMPRESSION_EN clear the DCC fields of w6 bits 31:15 and w7 are not refused, covdesc R8.)
+    bad_bits[6] = 1 << 12;
     let mut bad_pitch = offered;
     // 65 RGBA8 texels are greater than width but do not give a 256-byte row.
     bad_pitch[4] = 64;
@@ -641,14 +642,11 @@ fn joint_descriptor_partitions_match_native_decoders() {
             for mip in 0..16 {
                 assert_eq!(images::samples_of_tsharp(base, last, mip).is_ok(),
                     base == 0 && (1..=3).contains(&last) && mip == last);
-                let levels = if mip == 0 { last + 1 } else { mip + 1 };
-                let threshold = 1u32 << (levels - 1);
-                for longest in [1, threshold.saturating_sub(1).max(1), threshold, 16384] {
-                    for storage in [false, true] {
-                        let effective_last = if storage { base } else { last };
-                        assert_eq!(images::mip_shape_invalid(base, effective_last, levels, longest),
-                            effective_last < base || effective_last >= levels || longest < threshold);
-                    }
+                // Every BASE_LEVEL, LAST_LEVEL and MAX_MIP has a view inside the chain the size allows (covdesc2t2 R8b): none is refused.
+                for longest in [1u32, 2, 3, 16384] {
+                    let chain = 32 - longest.leading_zeros();
+                    let (levels, first, end) = images::effective_mips(base, last, mip, longest);
+                    assert!((1..=chain).contains(&levels) && first <= end && end < levels, "{base} {last} {mip} {longest}");
                 }
             }
         }

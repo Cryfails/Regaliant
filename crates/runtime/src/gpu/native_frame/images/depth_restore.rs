@@ -652,7 +652,7 @@ fn draws_with_depth_seal<D: ImageDiagnostics>(diag: &D, row: rdna::seal::RowKey<
     }).collect::<Result<_, _>>()?;
     let view = if output == Output::Uint16 { vk::ImageView::null() } else { NativeImages::<NoDiag>::view_in(e, base, ViewKey {
         ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: aspect(job.plane).as_raw(),
-        comps: [0; 4], levels: (0, 1), layers: (job.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+        comps: [0; 4], levels: (0, 1), layers: (job.layer, 1), purpose: Purpose::Depth, min_lod: 0, slices: (0, 0),
     })? };
     Ok(Draws { job, view, output, pipes })
 }
@@ -2207,7 +2207,7 @@ fn decide_clear_regions<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
         }
         let view = NativeImages::<NoDiag>::view_in(e, base, ViewKey {
             ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: aspect(plane).as_raw(),
-            comps: [0; 4], levels: (region.level, 1), layers: (region.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+            comps: [0; 4], levels: (region.level, 1), layers: (region.layer, 1), purpose: Purpose::Depth, min_lod: 0, slices: (0, 0),
         });
         match view {
             Ok(view) => planned.push((region, clear, view)),

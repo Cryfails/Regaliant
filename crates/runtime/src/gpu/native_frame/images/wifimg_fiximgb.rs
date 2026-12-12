@@ -1696,7 +1696,7 @@ fn msaa_clear_recording(diag: &WithImageWhatIf<NoDiag>,
     }
     let key = ViewKey {
         ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
-        comps: [0; 4], levels: (0, 1), layers: (job.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+        comps: [0; 4], levels: (0, 1), layers: (job.layer, 1), purpose: Purpose::Depth, min_lod: 0, slices: (0, 0),
     };
     let cached = e.views.remove(&key);
     assert_eq!(with_failures(&[Call::DepthAttachmentView], ||
@@ -1787,7 +1787,7 @@ fn single_sample_recording() -> WitnessBatch {
         // The production view cache must miss for an actual vkCreateImageView failure.
         let key = ViewKey {
             ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
-            comps: [0; 4], levels: (clear.region.level, 1), layers: (clear.region.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+            comps: [0; 4], levels: (clear.region.level, 1), layers: (clear.region.layer, 1), purpose: Purpose::Depth, min_lod: 0, slices: (0, 0),
         };
         let cached = e.views.remove(&key);
         assert_eq!(

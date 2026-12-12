@@ -163,12 +163,16 @@ fn a_linear_array_or_cube_takes_the_natural_pitch_and_a_volume_refuses_by_name()
     assert_eq!(texture_spec(&t_sharp(22, (256, 256), 9, 13, 3, 0)).unwrap().desc.linear_pitch, None);
     assert_eq!(texture_spec(&GAME_LINEAR).unwrap().desc.linear_pitch, Some(1024));
     assert_eq!(texture_spec(&t_sharp(22, (64, 64), 0, 10, 7, 0)).unwrap_err(), name::TEXTURE_3D_MODE);
-    for ty in [13u32, 11, 10, 12, 14, 15, 8] {
+    for ty in [13u32, 11, 10, 12, 14, 15] {
         let mut w = t_sharp(22, (256, 256), 0, ty, 5, 0);
         w[4] |= PITCH_MSB;
         assert_eq!(unread_field(&w), Some(("w4_gap", PITCH_MSB)), "type {ty}");
         assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_WORDS, "type {ty}");
     }
+    // A linear 1D T# (type 8) reads PITCH_MSB like a linear 2D one (ISA Table 45: 1D, 2D and 2D-MSAA; covdesc2t R6).
+    let mut one_d = t_sharp(22, (256, 256), 0, 8, 5, 0);
+    one_d[4] |= PITCH_MSB;
+    assert_eq!(unread_field(&one_d), None);
 }
 
 /// The gfx10 FORMAT codes of BC1 to BC7 (`rdna::format`): the block bytes of each are what `format_elem` gives.
@@ -339,8 +343,8 @@ fn a_tiled_t_sharp_is_unchanged() {
         assert_eq!(unread_field(&msb), Some(("w4_gap", PITCH_MSB)), "mode {sw}");
         assert_eq!(texture_spec(&msb).unwrap_err(), name::TEXTURE_WORDS, "mode {sw}");
     }
-    // The other gap bits of a linear T# are still unread.
+    // The other w4 bits no source defines (15:14, 31:29) are read and ignored with a census row (covdesc2t R3).
     for b in [14u32, 15, 29, 30, 31] {
-        assert!(unread_field(&t_sharp(22, (64, 64), 0, 9, 1 << b, 0)).is_some(), "w4 bit {b}");
+        assert!(unread_field(&t_sharp(22, (64, 64), 0, 9, 1 << b, 0)).is_none(), "w4 bit {b}");
     }
 }

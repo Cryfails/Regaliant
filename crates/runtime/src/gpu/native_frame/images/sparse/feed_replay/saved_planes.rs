@@ -1585,10 +1585,10 @@ mod tests {
             view[3] |= selector << 6;
             assert_eq!(texture(&Tsharp::decode(&view)), tex);
         }
-        let mut unbindable = raw;
-        unbindable[3] |= 2; // RDNA2 Table 45 DST_SEL reserves selector 2.
-        assert!(images::texture_spec(&unbindable).is_err());
-        assert_eq!(texture(&Tsharp::decode(&unbindable)), tex);
+        let mut reserved = raw;
+        reserved[3] |= 3; // RDNA2 Table 45 DST_SEL: selector 3 is SQ_SEL_RESERVED_1, read as ONE (covdesc2t2); 2 is N_BC_1, one (covdesc2t R5).
+        assert!(images::texture_spec(&reserved).is_ok());
+        assert_eq!(texture(&Tsharp::decode(&reserved)), tex);
         for ty in 0..16 {
             let mut descriptor = raw;
             descriptor[3] = (descriptor[3] & 0x0fff_ffff) | (ty << 28);
@@ -1596,7 +1596,8 @@ mod tests {
             let layout = tsharp::saved_texture_layout(&decoded);
             match ty {
                 0..=7 => assert_eq!(layout, Err(images::name::TEXTURE_TYPE)),
-                8 | 12 => assert_eq!(layout, Err("saved_tsharp_1d_layout")),
+                // (covdesc2t R6: a 1D T# in a mode of the 1D mask, 27 here, is the 2D layout of height 1.)
+                8 | 12 => assert!(layout.is_ok(), "{ty}: {layout:?}"),
                 14 | 15 => {
                     assert_eq!(layout, Err(images::name::TEXTURE_MSAA_RANGE));
                     for log_samples in 1..=3 {

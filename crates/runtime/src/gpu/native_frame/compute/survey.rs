@@ -742,7 +742,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let (base, size) = if res.kind == ResKind::Buffer {
-                        let v = Vsharp::decode(&w);
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         if let Some(slot) = slot {
                             let same = buffer_spec(res.formatted, &v) == slot.spec;
                             if descriptor_known {
@@ -1137,7 +1137,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let (base, size, binding_proved) = if res.kind == ResKind::Buffer {
-                        let v = Vsharp::decode(&w);
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         let mut binding_proved = false;
                         if let Some(slot) = slot {
                             let spec_matches = super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
@@ -2824,6 +2824,11 @@ fn hole_name(w: &Why) -> Reason {
 /// The reasons one image bound by a dispatch (a T# of a descriptor or a table entry) fails for on its own: its spec against the
 /// store's, what the image store refuses it by, and the contents it reads that nothing that ran proved.
 fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>) {
+    // An unbound T# (FORMAT INVALID or in no AMD table) is bound as its zero stand-in image (`stagedecode::bound_image_words`, covdesc2t2 R3, R4): it reads no guest
+    // byte and no writer of the frame owes it a byte, so it has nothing to survey. A form the stand-in does not model is refused by name where the dispatch binds it.
+    if crate::gpu::native_frame::images::is_unbound(w) {
+        return;
+    }
     let replay = cx.unrun.is_replay();
     let run_all = cx.unrun.run_all();
     let t = Tsharp::decode(w);
@@ -2850,7 +2855,8 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
             let roots = if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, false) } else { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) };
             out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
         }
-        let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
+        let view = crate::gpu::native_frame::images::view_range(&t);
+        let (lo, hi) = if written { (view.0, view.0) } else { uses.reach.levels(view.0, view.1, t.min_lod) };
         if read {
             let layers = crate::gpu::native_frame::images::texture_layers(w);
             if OBSERVE {

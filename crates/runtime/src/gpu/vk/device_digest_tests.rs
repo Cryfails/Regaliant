@@ -66,6 +66,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     let mut early_late = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default().shader_early_and_late_fragment_tests(true);
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+    let mut sliced_view = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
     let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
     let mut nonseamless = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
     let mut bc = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
@@ -83,6 +84,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     all_on(&mut ucf);
     all_on(&mut fault);
     all_on(&mut min_lod);
+    all_on(&mut sliced_view);
     all_on(&mut local_read);
     all_on(&mut nonseamless);
     all_on(&mut bc);
@@ -110,6 +112,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
             interlock: Some(&mut interlock),
             fault: Some(&mut fault),
             min_lod: Some(&mut min_lod),
+            sliced_view: Some(&mut sliced_view),
             local_read: Some(&mut local_read),
             nonseamless: Some(&mut nonseamless),
             bc_swizzle: Some(&mut bc),
@@ -131,9 +134,9 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
 fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
-        // early/late fragment tests, pixel interlock, fault, min lod, local read, non-seamless cube map, border colour swizzle, executable properties, maintenance5 (21 with the two
+        // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, executable properties, maintenance5 (21 with the two
         // pipeline binaries structures) and the 13 of the shader-object device (with the line rasterization features). A structure added to device creation changes this number.
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 8 + 2 + 13, "chain: {t:?}");
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 2 + 13, "chain: {t:?}");
         // The two structures this piece found unsized: the list restart and depth bias control features.
         assert!(t.contains(&vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw()));

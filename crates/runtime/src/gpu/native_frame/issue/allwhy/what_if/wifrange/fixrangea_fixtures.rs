@@ -49,6 +49,52 @@ fn exercise<'a>(
     })
 }
 
+const MIPS_PREMISES: &str = "Any BASE_LEVEL, LAST_LEVEL and MAX_MIP (four bits each) of a non-multisampled T# of any width, height and depth.";
+const SELECT_PREMISES: &str = "Any four three-bit DST_SEL selectors of a T#.";
+const DOMAIN_CLASSES: &[(&str, &str)] = &[("native", "accepted")];
+
+/// The two rules covdesc2t2 made total: every mip range has a view (`images::effective_mips`) and every DST_SEL selector has a component (`images::swizzle_of`).
+fn mips_domain(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == DOMAIN_CLASSES && premises == MIPS_PREMISES
+        && (0..16u32).all(|base| (0..16u32).all(|last| (0..16u32).all(|max| {
+            [1u32, 2, 3, 5, 64, 1000, 16384].into_iter().all(|longest| images::mips_have_a_view(base, last, max, longest))
+        })))
+}
+
+fn select_domain(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == DOMAIN_CLASSES && premises == SELECT_PREMISES && (0..=0xfffu16).all(|selector| images::swizzle_of(selector).is_some())
+}
+
+pub(crate) fn domains() -> Vec<seal_audit::DomainProof<'static>> {
+    let proof = |check: &str, predicate, branch, source, premises, exclusion, test, executable| {
+        let row = roster().iter().find(|row| row.key.check == check).unwrap_or_else(|| panic!("unregistered domain row {check}")).key;
+        seal_audit::DomainProof {
+            row, direction: seal_audit::Direction::PassesForAll, predicate, branch, source, premises, classes: DOMAIN_CLASSES, exclusion, test,
+            executable, earlier_stop: None, stop_inputs: &[],
+        }
+    };
+    vec![
+        proof("descriptor.tsharp.mips", "descriptor.tsharp.mips", "range.tsharp.mips.accept", "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc", MIPS_PREMISES,
+            "every level range is clamped into the chain the size allows (`effective_mips`): no field value has no view", "wifrange_covdesc2t2_mips_domain", mips_domain as fn(&[(&str, &str)], &str) -> bool),
+        proof("texture.component_select", "texture.component_select", "range.tsharp.components.mapped", "AMD RDNA2 ISA §8.2.6 Table 45; native component mapping", SELECT_PREMISES,
+            "DST_SEL 3 (SQ_SEL_RESERVED_1) is read as ONE, so all eight values of each selector have a component", "wifrange_covdesc2t2_select_domain", select_domain as fn(&[(&str, &str)], &str) -> bool),
+    ]
+}
+
+#[test]
+fn wifrange_covdesc2t2_mips_domain() {
+    assert!(mips_domain(DOMAIN_CLASSES, MIPS_PREMISES));
+    assert!(!mips_domain(&[], MIPS_PREMISES));
+    assert!(!mips_domain(DOMAIN_CLASSES, "Any width."));
+}
+
+#[test]
+fn wifrange_covdesc2t2_select_domain() {
+    assert!(select_domain(DOMAIN_CLASSES, SELECT_PREMISES));
+    assert!(!select_domain(&[], SELECT_PREMISES));
+    assert!(!select_domain(DOMAIN_CLASSES, "Any selector."));
+}
+
 fn class(accepts: bool) -> &'static str {
     if accepts { "accepted" } else { "refused" }
 }
@@ -164,9 +210,8 @@ fn texture_guards(batch: &mut WitnessBatch) {
                     let mut words = basic;
                     words[3] |= base << 12 | last << 16;
                     words[5] = max << 4;
-                    let levels = if max > 0 { max + 1 } else { last + 1 };
-                    let legal = levels <= 7 && base < levels && (storage || base <= last && last < levels);
-                    texture("mips", legal, words, uses, storage,
+                    // Every tuple has a view inside the chain the size allows (`images::effective_mips`, covdesc2t2 R8b): the rule accepts all of them.
+                    texture("mips", true, words, uses, storage,
                         "every 4-bit level tuple crossed with sampled and single-level storage views at a fixed size", &resolve);
                 }
             }
@@ -204,7 +249,8 @@ fn texture_guards(batch: &mut WitnessBatch) {
         assert_eq!(vkformat::preferred_evaluated(encoding, &mut evaluation), native);
     }
     for selector in 0..=0xfff {
-        let accepts = (0..4).all(|c| !matches!((selector >> (3 * c)) & 7, 2 | 3));
+        // Every 3-bit selector has a component (covdesc2t2 R5b: 3 is read as ONE, `images::swizzle_of`).
+        let accepts = true;
         let mut evaluation = exercise(batch, "images/tsharp.rs::swizzle_of", "texture.component_select",
             class(accepts), "all four 3-bit DST_SEL fields", "the mapping applies to the whole sampled view", selector.into());
         assert_eq!(images::swizzle_of_evaluated(selector, &mut evaluation).is_some(), accepts);

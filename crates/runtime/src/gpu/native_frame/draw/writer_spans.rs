@@ -40,7 +40,7 @@ pub(super) fn shader(
                         && let Some((_, surface)) = group.storage.iter().find(|(key, _)| *key == (words, stage.image_uses_of(res).array_form))
                         && surface.view != vk::ImageView::null()
                     {
-                        let level = Tsharp::decode(&words).base_level;
+                        let level = images::view_base_level(&Tsharp::decode(&words));
                         let layers = images::texture_layers(&words);
                         let store = (*surface, level, layers);
                         if !stores.contains(&store) {

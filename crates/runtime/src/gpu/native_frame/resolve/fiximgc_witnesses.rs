@@ -144,7 +144,7 @@ pub(crate) fn resolver_batches() -> (Vec<WitnessBatch>, Vec<rdna::seal::Input>) 
         start: base, end: base + 4096, dev: c.buffer_address(source),
     }]) };
     let ptr = Src::Chain(Chain { base, ops: vec![Op::Deref64(0)] });
-    let buffer_words = [0x300, 1 | 16 << 16, 4, 0xFAC];
+    let buffer_words = [0x300, 1 | 16 << 16, 4, 0x3FAC]; // a bound format: FORMAT 0 is an unbound V# with no records (covdesc R1)
     let mut resolver = Resolver::new();
     let mut unrun = Unrun::default();
     unrun.cmd = At { queue: 2, seq: 8, submit: 0, packet: 0 }.cmd();

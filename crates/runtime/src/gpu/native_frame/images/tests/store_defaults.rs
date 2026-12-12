@@ -105,13 +105,14 @@ fn assert_store<D: ImageDiagnostics>(
 
     let diagnostics::FrameCensus {
         touches, touches_native, fill_lines, target_lines, saved_layout_from_consumer, rl_uses,
-        rl_cmds, float_left, dcc_view_clears, dcc_reversed_clears, dcc_partial, pipes_wide,
+        t_inert, rl_cmds, float_left, dcc_view_clears, dcc_reversed_clears, dcc_partial, pipes_wide,
         arena_runs, bc_pitch_texels, launch_counts, ps_order_rows,
     } = frame_census;
     assert_eq!((*touches, *touches_native), ([0; 3], [0; 3]));
     assert_eq!((fill_lines.capacity(), target_lines.capacity()), (0, 0));
     assert_eq!((*saved_layout_from_consumer, *dcc_view_clears, *dcc_reversed_clears, *arena_runs), (0, 0, 0, 0));
     assert_eq!([rl_uses[0].get(), rl_uses[1].get()], [0; 2]);
+    assert!(t_inert.iter().all(|c| c.get() == 0));
     assert!(rl_cmds.get_mut().is_empty() && float_left.is_empty() && dcc_partial.is_empty());
     assert!(pipes_wide.is_empty() && bc_pitch_texels.get_mut().is_empty());
     assert_eq!(*launch_counts, [0; 10]);

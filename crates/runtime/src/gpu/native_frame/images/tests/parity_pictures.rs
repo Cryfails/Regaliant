@@ -41,7 +41,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 comps: [0; 4],
                 levels: (0, 1),
                 layers: (0, 1),
-                min_lod: 0,
+                min_lod: 0, slices: (0, 0),
                 purpose: Purpose::Sampled,
             },
         )

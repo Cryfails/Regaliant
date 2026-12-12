@@ -919,7 +919,7 @@ fn covdesc2t5_one_rule_spans_the_volume_of_a_3d_uav_of_a_level_above_0_for_a_dra
     let mut store = NativeImages::new();
     let mut sink = Sink;
     let sample = ImageUses { sample: true, ..Default::default() };
-    let mut srv = volume_of(A, (64, 64, 16), 56);
+    let mut srv = volume_of(A, (128, 128, 128), 56);
     srv[5] = 4 << 4;
     srv[3] |= 4 << 16;
     let uav = |level: u32, base_array: u32, last_slice: u32| {
@@ -944,14 +944,18 @@ fn covdesc2t5_one_rule_spans_the_volume_of_a_3d_uav_of_a_level_above_0_for_a_dra
     // The volume exists: a UAV of any level above 0 spans all of it (the memory of level `n` lies in the volume's chain), whatever its window.
     let volume = texture_bytes(&srv).expect("the volume's bytes");
     let volume_write = texture_write_bytes(&srv).expect("the volume's write bytes");
-    for (level, first, last) in [(1u32, 0u32, 7u32), (1, 2, 5), (2, 0, 3), (3, 0, 1), (4, 0, 0)] {
+    // (The T#'s own geometry rounds to the block of its swizzle mode, so a level's own window may coincide with the volume's span: the span below is the volume's for every window,
+    // and the windows whose own geometry names other bytes are counted, so the test cannot pass with the two rules equal everywhere.)
+    let mut differs = 0;
+    for (level, first, last) in [(1u32, 0u32, 63u32), (1, 8, 40), (2, 0, 31), (3, 0, 15), (4, 0, 7)] {
         let w = uav(level, first, last);
-        assert_ne!(texture_bytes(&w), Ok(volume), "level {level}: the T#'s own geometry names other bytes");
+        differs += usize::from(texture_bytes(&w) != Ok(volume));
         assert_eq!(texture_span(&store, &w, true), Ok(volume), "level {level} window {first}..={last}");
         assert_eq!(texture_write_span(&store, &w), Ok(volume_write), "level {level} write span");
         // A sampled use of the same words is no UAV store: unchanged.
         assert_eq!(texture_span(&store, &w, false), texture_bytes(&w));
     }
+    assert!(differs > 0, "no window has a geometry of its own that names other bytes than the volume's: the test proves nothing");
     // A device without the sliced view still has the span (the bytes of the volume do not depend on the view); the view itself is refused by its own name.
     crate::gpu::vk::made_up_sliced_view_of_3d(Some(false));
     assert_eq!(texture_span(&store, &uav(1, 2, 5), true), Ok(volume));

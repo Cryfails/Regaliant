@@ -243,6 +243,16 @@ impl PlaneLayout {
         self.desc.sw_mode
     }
 
+    /// The multisample layout of this plane (`MsaaLayout::for_game`: one byte an element for a stencil plane, its own swizzle mode, one slice a layer), or None
+    /// for a plane of one sample, with HTILE (its bytes are not texels) or a layout addrlib has no multisample form of. fixm6alias5m.
+    pub(super) fn msaa_layout(self) -> Option<crate::gpu::native_frame::detile::MsaaLayout> {
+        if self.samples <= 1 || !self.is_plain() {
+            return None;
+        }
+        let layout = crate::gpu::native_frame::detile::MsaaLayout::for_game(&SurfaceDesc { slices: self.layers, ..self.desc }, self.samples).ok()?;
+        (layout.slice_size == self.stride).then_some(layout)
+    }
+
     pub(super) fn slice_stride(self) -> u64 {
         self.stride
     }

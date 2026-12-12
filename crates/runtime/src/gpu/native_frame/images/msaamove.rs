@@ -9,6 +9,9 @@
 //!   `vkCmdCopyImage` between its colour aspect and the depth aspect of the image (VK_KHR_maintenance8, "bit-wise copy operations"; "the sample count of
 //!   srcImage and dstImage must match"). One scratch serves the layers of one call, retired with the frame's other scratch (`DepthMoves::retire_uint`).
 //!
+//! - `Route::StencilCopy(way)` (fixm6alias5m): the same, with an `R8_UINT` scratch and the stencil aspect of the image (`msaa_store_stencil_layers`,
+//!   `msaa_load_stencil_layers`; the stencil plane's own guest layout, `PlaneLayout::msaa_layout`).
+//!
 //! Bytes are moved, never converted. Cost per (layer, sample): one dispatch (or one draw) of the plane; a depth plane adds one copy of the layer and one scratch
 //! image per call.
 
@@ -108,7 +111,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
             let ms = e.layout.as_ref().ok().and_then(|l| l.msaa.as_deref()).ok_or(name::IMAGE_MSAA_STORAGE)?;
             let route = msaaroute::route_for(e, caps, Move::ToImage)?;
-            let way = match route { Route::Colour(w) | Route::DepthCopy(w) => w };
+            let way = match route { Route::Colour(w) | Route::DepthCopy(w) | Route::StencilCopy(w) => w };
             (route, Geo::of(ms), e.image, e.aspect, prepare(ms, fills, way)?)
         };
         match route {
@@ -118,8 +121,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.active.surfaces.insert(base, e);
                 r
             }
-            Route::DepthCopy(way) => self.depth_store(io, base, image, aspect, geo, way, &preps),
+            Route::DepthCopy(way) => self.plane_store(io, image, aspect, vk::ImageAspectFlags::DEPTH, geo, way, &preps),
+            // The stencil plane has its own entry (its own layout and base): `route_for` never gives it.
+            Route::StencilCopy(_) => Err(name::IMAGE_MSAA_DEPTH),
         }
+    }
+
+    /// Writes the `fills` (the guest bytes of the stencil plane's layers: `MsaaLayout` of the plane, `PlaneLayout::msaa_layout`) into the stencil aspect of the
+    /// multisampled depth-stencil image held at `base`, through an `R8_UINT` scratch and `vkCmdCopyImage` (`Route::StencilCopy`). The refusal is the route's
+    /// (`msaaroute::stencil_route_for`); a layout the entry does not hold for its stencil plane is `target_stencil_layout_changed`. Cost per layer: one scratch fill
+    /// (one dispatch per sample, or one draw) and one copy of the layer; one scratch image per call.
+    pub(in crate::gpu::native_frame::images) fn msaa_store_stencil_layers(&mut self, io: &mut Io<'_>, base: u64, fills: &[Fill]) -> Result<(), &'static str> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        let (way, ms, image, aspect) = self.stencil_move_of(base)?;
+        let preps = prepare(&ms, fills, way)?;
+        self.plane_store(io, image, aspect, vk::ImageAspectFlags::STENCIL, Geo::of(&ms), way, &preps)
+    }
+
+    /// The way, the stencil plane's multisample layout, the image and its aspects for a move of the stencil plane of the image at `base`.
+    pub(in crate::gpu::native_frame::images) fn stencil_move_of(&self, base: u64) -> Result<(Way, detile::MsaaLayout, vk::Image, vk::ImageAspectFlags), &'static str> {
+        let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        let Route::StencilCopy(way) = msaaroute::stencil_route_for(e, self.transfer_caps())? else { return Err(name::IMAGE_MSAA_DEPTH) };
+        let ms = e.depth_layout.and_then(|d| d.stencil).and_then(|p| p.msaa_layout()).filter(|m| m.frags == e.samples && m.elem_log2 == 0)
+            .ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+        Ok((way, ms, e.image, e.aspect))
     }
 
     /// The first contents of a multisampled colour image just made (it has no depth route: its contents are not offered).
@@ -197,11 +224,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// The refill of a depth plane: per fill the guest bytes into the scratch (the colour image's own ways), then the scratch's colour aspect copied into the layer of
-    /// the depth aspect.
+    /// The refill of a depth or stencil plane (`plane`: the one aspect copied): per fill the guest bytes into the scratch (the colour image's own ways), then the
+    /// scratch's colour aspect copied into the layer of that aspect.
     #[allow(clippy::too_many_arguments)]
-    fn depth_store(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspect: vk::ImageAspectFlags, g: Geo, way: Way, preps: &[Prep]) -> Result<(), &'static str> {
-        let _ = base;
+    fn plane_store(&mut self, io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, g: Geo, way: Way, preps: &[Prep]) -> Result<(), &'static str> {
         let scratch = self.msaa_scratch(g, way)?;
         let result = (|| -> Result<(), &'static str> {
             let format = msaaimg::uint_format(1 << g.elem_log2).ok_or(name::IMAGE_MSAA_DEPTH)?;
@@ -213,7 +239,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
                         let job = Job { view: scratch.view(), addr: *addr, width: g.width, height: g.height, frags: g.frags, elem_log2: g.elem_log2, layer: 0, stride: g.stride };
                         msaaimg::record(io.rec.cmd(), &[job], false)?;
-                        copy_layer(io.rec, scratch.image, image, aspect, *layer, g, true)?;
+                        copy_layer(io.rec, scratch.image, image, aspect, plane, *layer, g, true)?;
                         continue;
                     }
                     Prep::Planes { .. } => return Err(name::IMAGE_MSAA_DEPTH),
@@ -231,7 +257,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         msaaattach::record_store(cmd, &[job])?;
                     }
                 }
-                copy_layer(io.rec, scratch.image, image, aspect, *layer, g, true)?;
+                copy_layer(io.rec, scratch.image, image, aspect, plane, *layer, g, true)?;
             }
             Ok(())
         })();
@@ -266,31 +292,52 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 io.rec.image_use(image, aspect, Use::Write);
                 msaaimg::record_guest(io.rec.cmd(), &jobs_of(view, &|l| l), if way == Way::Storage { Dir::Load } else { Dir::Fetch })
             }
-            Route::DepthCopy(way) => {
-                let scratch = self.msaa_scratch(geo, way)?;
-                let result = (|| -> Result<(), &'static str> {
-                    for it in items {
-                        copy_layer(io.rec, scratch.image, image, aspect, it.layer, geo, false)?;
-                        io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
-                        let jobs: Vec<GuestJob> = jobs_of(scratch.view(), &|_| 0).into_iter().filter(|j| j.addr == it.dst).collect();
-                        msaaimg::record_guest(io.rec.cmd(), &jobs, if way == Way::Storage { Dir::Load } else { Dir::Fetch })?;
-                    }
-                    Ok(())
-                })();
-                self.depth_bindings.depth_moves.retire_uint(scratch);
-                result
-            }
+            Route::DepthCopy(way) => self.plane_load(io, image, aspect, vk::ImageAspectFlags::DEPTH, geo, way, items),
+            // The stencil plane has its own entry: `route_for` never gives it.
+            Route::StencilCopy(_) => Err(name::IMAGE_MSAA_DEPTH),
         }
+    }
+
+    /// Reads the stencil plane's samples of `items` (the plane's own guest layout, `PlaneLayout::msaa_layout`) out of the stencil aspect of the multisampled
+    /// depth-stencil image at `base` into the guest layers, through an `R8_UINT` scratch (`Route::StencilCopy`). The caller declared the guest ranges written. Cost per layer: one
+    /// copy and one dispatch per sample (or one fetch pass); one scratch image per call.
+    pub(in crate::gpu::native_frame::images) fn msaa_load_stencil_layers(&mut self, io: &mut Io<'_>, base: u64, items: &[LoadItem]) -> Result<(), &'static str> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let (way, ms, image, aspect) = self.stencil_move_of(base)?;
+        self.plane_load(io, image, aspect, vk::ImageAspectFlags::STENCIL, Geo::of(&ms), way, items)
+    }
+
+    /// The write back of a depth or stencil plane (`plane`: the aspect copied out): per layer the aspect copied into the scratch's colour aspect, then the
+    /// scratch read into the guest layer the colour image's own way.
+    #[allow(clippy::too_many_arguments)]
+    fn plane_load(&mut self, io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, geo: Geo, way: Way, items: &[LoadItem]) -> Result<(), &'static str> {
+        let scratch = self.msaa_scratch(geo, way)?;
+        let result = (|| -> Result<(), &'static str> {
+            for it in items {
+                copy_layer(io.rec, scratch.image, image, aspect, plane, it.layer, geo, false)?;
+                io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
+                let jobs: Vec<GuestJob> = it.words.iter().enumerate()
+                    .map(|(i, w)| GuestJob { view: scratch.view(), addr: it.dst, words: *w, layer: 0, sample: i as u32 % geo.frags }).collect();
+                msaaimg::record_guest(io.rec.cmd(), &jobs, if way == Way::Storage { Dir::Load } else { Dir::Fetch })?;
+            }
+            Ok(())
+        })();
+        self.depth_bindings.depth_moves.retire_uint(scratch);
+        result
     }
 }
 
-/// `vkCmdCopyImage` of one layer between the scratch's colour aspect (layer 0) and the depth aspect of `image`: scratch to depth when `to_depth`, else depth to
-/// scratch. Vulkan Formats, "Compatible Formats of Depth/Stencil and Colour": with VK_KHR_maintenance8 a 16-bit depth aspect is copied bitwise with R16_UINT and
-/// a 32-bit one with R32_UINT; the images have the same sample count (VUID-vkCmdCopyImage-srcImage-00136).
-fn copy_layer(rec: &mut dyn Recorder, scratch: vk::Image, image: vk::Image, aspect: vk::ImageAspectFlags, layer: u32, g: Geo, to_depth: bool) -> Result<(), &'static str> {
+/// `vkCmdCopyImage` of one layer between the scratch's colour aspect (layer 0) and the aspect `plane` (DEPTH or STENCIL, one bit) of `image`: scratch to the plane when
+/// `to_plane`, else the plane to the scratch. Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies": with VK_KHR_maintenance8 a 16-bit depth aspect is
+/// copied bitwise with R16_UINT, a 32-bit one with R32_UINT and an 8-bit stencil aspect with R8_UINT; the images have the same sample count
+/// (VUID-vkCmdCopyImage-srcImage-00136), and the depth-stencil side names one aspect (VUID-vkCmdCopyImage-srcSubresource-10214, -10215).
+#[allow(clippy::too_many_arguments)]
+fn copy_layer(rec: &mut dyn Recorder, scratch: vk::Image, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, layer: u32, g: Geo, to_plane: bool) -> Result<(), &'static str> {
     let colour = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-    let depth = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::DEPTH).base_array_layer(layer).layer_count(1);
-    let (src, dst) = if to_depth { ((scratch, vk::ImageAspectFlags::COLOR, colour), (image, aspect, depth)) } else { ((image, aspect, depth), (scratch, vk::ImageAspectFlags::COLOR, colour)) };
+    let depth = vk::ImageSubresourceLayers::default().aspect_mask(plane).base_array_layer(layer).layer_count(1);
+    let (src, dst) = if to_plane { ((scratch, vk::ImageAspectFlags::COLOR, colour), (image, aspect, depth)) } else { ((image, aspect, depth), (scratch, vk::ImageAspectFlags::COLOR, colour)) };
     rec.image_use(src.0, src.1, Use::TransferSrc);
     rec.image_use(dst.0, dst.1, Use::TransferDst);
     let cmd = rec.cmd();

@@ -28,8 +28,11 @@
 //!   is left of `transfer_between`'s refusals once the sample counts and the repack are the kernels' business, ALIAS-12T: a 32-bit depth
 //!   partner on a device without `VK_EXT_depth_range_unrestricted`, `image_refill_depth_range`, and a depth packing no buffer copy defines,
 //!   `image_refill_depth_packing`; both are the device's named fallback);
-//! - every cell the write meets lies on the partner's plane bytes (a write that also meets a depth image's HTILE or stencil plane keeps
-//!   today's mark: those bytes are not texels).
+//! - every cell the write meets lies on the partner's plane bytes (a write that also meets a depth image's HTILE keeps today's mark: those bytes
+//!   are not texels); a write that meets the stencil plane of a multisampled depth-stencil partner owes it whole layers (fixm6alias5m,
+//!   `stencil.rs`: the stencil aspect through an `R8_UINT` scratch and the aspect copy, `msaaroute::stencil_route_of`), and a layer the write covers only
+//!   in part keeps today's mark: the engine records no write of the stencil aspect (`WriteLedger` has no planes), so the rest of that layer's bytes in the
+//!   image are not proven to be the memory's.
 //! A writer that did not run (refused or skipped), a stencil plane, an unknown extent, and a partner without a layout are `alias_write_extent`
 //! as before: the cells are unproven and the cascade names the refused writer.
 //!
@@ -120,6 +123,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !writer_gives_bytes(w, caps) {
             return false;
         }
+        // The bytes of the write over the partner's stencil plane (a multisampled depth-stencil image: whole layers, `stencil::stencil_split`) are owed to its
+        // stencil aspect; the rest of the write is what the depth plane's rules below decide. A stencil plane the engine cannot serve is today's mark, as before.
+        let Ok(stencil) = super::stencil::stencil_split(p, spans, caps) else { return false };
+        let spans = stencil.as_ref().map_or(spans, |part| part.rest.as_slice());
         // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
         // would make, none of them reached through an HTILE or stencil plane range.
         let on_plane: Spans = spans.iter().filter_map(|&(a, e)| {
@@ -152,13 +159,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             merged
         };
-        if cells.is_empty() || cells != all || !partner_takes_bytes(p, &cells, caps) {
+        // A write that meets only the stencil plane owes no depth cell (and meets nothing else of the partner: no HTILE, no depth cell).
+        let depth_owed = !cells.is_empty();
+        if depth_owed {
+            if cells != all || !partner_takes_bytes(p, &cells, caps) || matches!(handoff_transfer(w, p, caps), Transfer::Refuse(_)) {
+                return false;
+            }
+        } else if stencil.is_none() || !all.is_empty() {
             return false;
         }
-        if matches!(handoff_transfer(w, p, caps), Transfer::Refuse(_)) {
-            return false;
+        if depth_owed {
+            self.alias_owe(canon, b, &on_plane, cells);
         }
-        self.alias_owe(canon, b, &on_plane, cells);
+        if let Some(part) = stencil {
+            self.alias_owe_stencil(canon, b, &part);
+        }
         true
     }
 }

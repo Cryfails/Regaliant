@@ -306,6 +306,8 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
+#[path = "alias/stencil.rs"]
+pub(in crate::gpu::native_frame::images) mod stencil;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]

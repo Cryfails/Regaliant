@@ -90,19 +90,22 @@ pub(super) struct Record {
     image: u64,
     grown: u64,
     /// Every cell (a write whose cells the layout does not give).
-    all: bool,
-    cells: BTreeSet<(u32, u32)>,
+    pub(super) all: bool,
+    pub(super) cells: BTreeSet<(u32, u32)>,
     /// The guest spans `(start, end, writer base)` whose newest bytes are another surface's image's, not the arena's: a write of
     /// that surface reached them after this image held its own (`alias_handoff`). Sorted, disjoint. A cell that meets a span is
     /// served only after the writer's bytes were written back to the arena (`sync_to_arena_of`, `images/alias/handoff.rs`).
     pub(super) alias: Vec<(u64, u64, u64)>,
     /// The cells in `cells` that are owed only because of `alias` (no buffer, CP, DMA or fill write marked them).
     pub(super) alias_only: BTreeSet<(u32, u32)>,
+    /// The layers of a multisampled depth-stencil image's stencil plane that are owed the bytes another surface's write left over them, whole layers only
+    /// (`images/alias/stencil.rs`, fixm6alias5m): served at the next use of the image as a draw target; the writer's spans over them are in `alias`.
+    pub(super) stencil: BTreeSet<u32>,
 }
 
 impl Record {
     pub(super) fn new(image: u64, grown: u64) -> Record {
-        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new() }
+        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new(), stencil: BTreeSet::new() }
     }
 
     /// The alias spans every byte of `[a, b)` is cut out of (the bytes are another home's now, or the arena's).
@@ -203,6 +206,9 @@ pub(super) struct Refill {
     /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
     /// that this image is owed from them (`alias_spans_into`).
     pub(super) sync_for: Option<u64>,
+    /// While the owed stencil layers of a partner are served (`images/alias/stencil.rs`): the memory of that image's stencil plane (first byte, end), which the
+    /// buffer readers' check of auxiliary ranges (`guestsync::auxiliary_meeting`) does not name, because the write back of the writer's layers is what gives the plane its bytes.
+    pub(super) aux_exempt: Option<(u64, u64)>,
     /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
     pub(super) watch: Option<Vec<RefillUse>>,
     /// The stencil planes (the plane's own T# base) a recorded write reached since a resolve last asked for the plane: a plane is no cell
@@ -224,10 +230,10 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, alias_part_unproven, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, sync_for, aux_exempt, watch, stencil, epoch, slots, armed, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
         assert_eq!(*alias_part_unproven, 0);
-        assert!(sync_for.is_none());
+        assert!(sync_for.is_none() && aux_exempt.is_none());
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
         assert!(index_epoch.is_none() && watch.is_none() && slots.get().is_none() && stencil.is_empty());
@@ -878,6 +884,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let end = r.base.saturating_add(r.len);
         let grown = self.contents.grown;
+        // A recorded write of unknown extent over a stencil layer another surface's write owes the image: the layer is no longer proven to be that surface's bytes,
+        // so the debt is given up and the layer keeps today's mark (`images/alias/stencil.rs`). Nothing while no layer is owed.
+        if !self.refills.refill.stale.is_empty() {
+            let owing: Vec<u64> = self.refills.refill.stale.iter().filter(|(_, rec)| !rec.stencil.is_empty()).map(|(b, _)| *b).collect();
+            for b in owing {
+                let hit = self.stencil_owed_spans_meeting(b, &[(r.base, end)]);
+                if !hit.is_empty() {
+                    self.alias_forfeit(b, &hit);
+                }
+            }
+        }
         let mut marked = self.refill_mark_stencil(r);
         let mut bases = self.refill_over(r.base, end);
         if bases.len() > 1 {
@@ -963,7 +980,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for (a, b) in spans {
             rec.alias_subtract(a, b);
         }
-        if rec.cells.is_empty() {
+        if rec.cells.is_empty() && rec.stencil.is_empty() {
             self.refills.refill.stale.remove(&base);
         }
     }
@@ -1649,7 +1666,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             for &(a, b) in &served {
                 rec.alias_subtract(a, b);
             }
-            if rec.cells.is_empty() {
+            if rec.cells.is_empty() && rec.stencil.is_empty() {
                 self.refills.refill.stale.remove(&base);
             }
         }
@@ -1734,6 +1751,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(w) = self.refills.refill.watch.as_mut() {
             w.push(RefillUse::Target { base, layers });
         }
+        // The stencil layers another surface's write covered whole are given their bytes first (`images/alias/stencil.rs`; nothing while none is owed).
+        self.refill_stencil_owed(io, base)?;
         let result = self.refill_view_for_draw(evaluation, io, base, (0, 0), layers, target);
         rdna::consume_decision!(P, evaluation, "draw.target.refill_result.consume", result)
     }
@@ -1760,7 +1779,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 /// Debts of bytes another surface's write left under an image (`images/alias/handoff.rs`): kept in the image's `Record`, served by the refill.
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The record of `base` when it is of the image the store holds there (the rule of `refill_view_owed`).
-    fn alias_record(&self, base: u64) -> Option<&Record> {
+    pub(super) fn alias_record(&self, base: u64) -> Option<&Record> {
         let (rec, e) = (self.refills.refill.stale.get(&base)?, self.active.surfaces.get(&base)?);
         (rec.image == e.image.as_raw() || rec.grown != self.contents.grown).then_some(rec)
     }
@@ -1807,9 +1826,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let cells = self.active.surfaces.get(&base).map(|e| e.cells_meeting(spans));
+        // The owed layers of the stencil plane whose bytes the spans meet are given up too (their cells are in `cells`: today's mark).
+        let stencil = self.stencil_owed_meeting(base, spans);
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             for &(a, b) in spans {
                 rec.alias_subtract(a, b);
+            }
+            for y in &stencil {
+                rec.stencil.remove(y);
             }
             match &cells {
                 Some(Some(c)) => {
@@ -1826,7 +1850,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                 }
             }
-            if rec.cells.is_empty() && !rec.all {
+            if rec.cells.is_empty() && !rec.all && rec.stencil.is_empty() {
                 self.refills.refill.stale.remove(&base);
             }
         }
@@ -1866,6 +1890,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// the write did not run (a route that skips it), so those debts are given up and the cells keep today's mark.
     pub(super) fn alias_own_debt(&mut self, canon: u64, reach: &Reach, whole: bool) {
         let Some(rec) = self.alias_record(canon) else { return };
+        // A write of the image itself over its owed stencil layers: the write that reached them is not known to have overwritten them whole, the debts are given up.
+        let own_stencil: Vec<(u64, u64)> = match (reach, self.active.surfaces.get(&canon).and_then(|e| e.depth_layout).and_then(|d| d.stencil)) {
+            (Reach::Spans(w), Some(plane)) if !rec.stencil.is_empty() => rec.stencil.iter().filter_map(|&y| plane.layer_range(y)).map(|r| (r.base, r.base.saturating_add(r.len)))
+                .filter(|&(a, z)| w.iter().any(|&(wa, wz)| wa < z && a < wz)).collect(),
+            (Reach::Unknown, Some(plane)) => rec.stencil.iter().filter_map(|&y| plane.layer_range(y)).map(|r| (r.base, r.base.saturating_add(r.len))).collect(),
+            _ => Vec::new(),
+        };
+        if !own_stencil.is_empty() {
+            self.alias_forfeit(canon, &own_stencil);
+        }
+        let Some(rec) = self.alias_record(canon) else { return };
         let spans: Vec<(u64, u64)> = match reach {
             Reach::Unknown => rec.alias.iter().map(|s| (s.0, s.1)).collect(),
             // Only the bytes the write reached: the cells over them are the ones it may have written.
@@ -1888,7 +1923,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 rec.alias_only.remove(&k);
                 rec.cells.remove(&k);
             }
-            if rec.cells.is_empty() && !rec.all {
+            if rec.cells.is_empty() && !rec.all && rec.stencil.is_empty() {
                 self.refills.refill.stale.remove(&canon);
             }
         }
@@ -1968,7 +2003,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Some(TextureUse::Plane(base)) => self.refills.refill.stencil.contains(&base),
                 None => false,
             },
-            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers)
+            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers) || self.stencil_owed(base)
                 || self.active.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refills.refill.stencil.contains(&plane)),
             RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })

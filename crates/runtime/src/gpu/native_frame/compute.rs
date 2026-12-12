@@ -7264,7 +7264,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
-                    match super::images::texture_write_bytes(&w) {
+                    match super::images::texture_write_span(&*cx.images, &w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);
@@ -8011,8 +8011,8 @@ fn take_image(
     }
     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
     // written is the image store's: `read_before_write` by the surface's base).
-    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds: `ImageStore::uav_level_words`, covdesc2t4.)
-    let bytes = super::images::texture_bytes(&images.uav_level_words(w, written).unwrap_or(*w)).ok();
+    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds, as a draw's storage image does: `images::texture_span`, covdesc2t4, covdesc2t5.)
+    let bytes = super::images::texture_span(&*images, w, written).ok();
     // (The roots of a taint: the commands that wrote the image or the memory.)
     let roots = |base: u64, range: Option<GuestRange>| {
         let mut v = unrun.image_taint_roots(base).unwrap_or_default();

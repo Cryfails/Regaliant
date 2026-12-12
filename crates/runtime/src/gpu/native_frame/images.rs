@@ -2370,8 +2370,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
-        self.resolve_volume_uav_level(tsharp, write).ok().flatten().map(|(words, _)| words)
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        NativeImages::uav_span_words(self, tsharp, write)
     }
 
     fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {

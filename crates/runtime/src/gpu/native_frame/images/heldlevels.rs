@@ -29,8 +29,11 @@
 //!   (`msaa_refill_served`); where it does not, the view is refused by the refill's own name for it (`image_msaa_copy_unserved`, or
 //!   `image_refill_depth_range`), which says why: Vulkan's `vkCmdCopyBufferToImage` needs a one-sample image and nothing else gives the fragments.
 //! * A render target the engine made (`Made::Color`): a draw's write is a ledger row like any other (attempted, recorded, refused or dropped
-//!   rows are the book), so a level no row names was never drawn into. A target that still has frame-start holes to name (`pending`) keeps
-//!   today's answer: its holes are named by the first use, not by this rule.
+//!   rows are the book), so a level no row names was never drawn into. Its frame-start holes (`pending`, the names creation left) are each
+//!   owned by a cell or by the image (fixlive6c, `pending_owner`): a hole whose cause the vouching below already tests per cell (a save hole,
+//!   skipped writers, a second home, memory the GPU wrote as a buffer that the refill's device route detiles) is the cell's, and the rule
+//!   serves the cell like any never-held level; a hole that is the image's (compression metadata, a depth plane's, carried or unproven
+//!   contents, a layout nobody knows) keeps today's answer, by its own name.
 //! * A sparse image: only a cell the page table makes resident is the arena's (`SparseRecord::mask`); a cell no page backs reads as the device's
 //!   zero value, which the image's creation already took as proven (Vulkan sparse, `residencyNonResidentStrict`), so it is proven the same way
 //!   here and nothing is copied for it.
@@ -57,6 +60,35 @@ pub(in crate::gpu::native_frame::images) fn in_mask(mask: u32, level: u32) -> bo
     level < 32 && mask & (1 << level) != 0
 }
 
+/// Who answers for one frame-start hole a render target's creation named (`Entry::pending`, fixlive6c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum HoleOwner {
+    /// The hole is about the bytes of a cell, and the cell's own vouching (`never_held_cells_of`: no save hole, resident, no skipped writer or voided
+    /// write, no second home) and the refill's route (its device detile of memory the GPU wrote, its own refusals by name) decide it: the rule
+    /// serves the cell, or the view keeps the name the refusal gives.
+    Cell,
+    /// The hole is the image's, or its cause is not one a cell test sees (compression metadata, a depth plane's hole, carried or unproven
+    /// contents, a layout nobody knows, an unnamed name): the surface is not asked and keeps today's answer.
+    Image,
+}
+
+/// The owner of the frame-start hole `name` (every name creation, a clear or an alias can leave in `Entry::pending`; a name not listed is the image's,
+/// the conservative side). The cell's names, each with its source:
+/// * `read_before_write`: a save hole of GPU image contents (`hole_name_of_save_kind`) or bytes only a skipped writer made (`source_voided`): the cell
+///   tests `arena.save_hole`, `refills.voided` and `has_skipped_writer`.
+/// * `desc_gpu_written_load` and `desc_block_gpu_written`: the CPU's bytes under the range are not the device's (`take_pending_write_name`): the
+///   arena's device copy holds them and the refill's device route detiles them (`image_gpu_detile_unavailable` when the device has no kernel).
+/// * `image_two_homes`: another image holds newer bytes over the range (`two_homes`, tested per cell).
+/// * `image_gpu_detile_unavailable`: the device route is not offered; the refill names it again if the cell is served.
+/// Pure; a few comparisons, run per asked surface.
+pub(in crate::gpu::native_frame::images) fn pending_owner(pending: &str) -> HoleOwner {
+    match pending {
+        hole::READ_BEFORE_WRITE | name::IMAGE_TWO_HOMES | name::IMAGE_GPU_DETILE_UNAVAILABLE
+        | crate::gpu::native_frame::compute::refusal::DESC_GPU_WRITTEN_LOAD | crate::gpu::native_frame::live::name::DESC_BLOCK_GPU_WRITTEN => HoleOwner::Cell,
+        _ => HoleOwner::Image,
+    }
+}
+
 /// The levels `lo..=hi` that `skip` does not leave out, as the runs `(first, last)` they form. Pure. Empty: every level is left out.
 pub(in crate::gpu::native_frame::images) fn runs_without(lo: u32, hi: u32, skip: impl Fn(u32) -> bool) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
@@ -78,7 +110,7 @@ pub(in crate::gpu::native_frame::images) fn runs_without(lo: u32, hi: u32, skip:
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The levels of the surface at `base` any command attempted, recorded or had refused in an earlier frame (the book), or in this one (the
     /// ledger's rows).
-    fn written_level_mask(&self, base: u64) -> u32 {
+    pub(in crate::gpu::native_frame::images) fn written_level_mask(&self, base: u64) -> u32 {
         let l = &self.contents.ledger;
         let mut mask = self.contents.written_levels.get(&base).copied().unwrap_or(0);
         for &(_, level) in l.attempted.range((base, 0)..=(base, u32::MAX)) {
@@ -105,7 +137,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn asked(e: &Entry) -> bool {
         let plane = e.aspect == vk::ImageAspectFlags::COLOR
             || (e.aspect.contains(vk::ImageAspectFlags::DEPTH) && crate::gpu::native_frame::images::guestsync::guest_plane(e).is_some());
-        plane && !e.compressed() && !e.incomplete && (e.made == Made::Texture || e.pending.is_empty())
+        plane && !e.compressed() && !e.incomplete && (e.made == Made::Texture || e.pending.iter().all(|n| pending_owner(n) == HoleOwner::Cell))
     }
 
     /// The name a view of never-held levels of `e` is refused by when the kind has no route on this device: a multisampled image whose refill the

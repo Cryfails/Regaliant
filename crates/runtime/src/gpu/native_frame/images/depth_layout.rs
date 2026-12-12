@@ -245,6 +245,12 @@ impl PlaneLayout {
         checked_range(self.base, self.stride, 0, self.layers).expect("checked plane layout")
     }
 
+    /// The detile layout of the plane's memory under the console's pipe input (`NativeLayout::for_game`), one slice repeated for each layer, as
+    /// `from_native` took it. Err: the layout does not exist for this description.
+    pub(super) fn native_layout(self) -> Result<NativeLayout, Refusal> {
+        NativeLayout::for_game(&SurfaceDesc { slices: self.layers, ..self.desc })
+    }
+
     pub(super) fn sw_mode(self) -> u32 {
         self.desc.sw_mode
     }
@@ -1409,7 +1415,10 @@ impl Entry {
     ) -> Result<u64, &'static str> {
         let plane = self.checked_plane(DsPlane::Stencil, image, levels, layers)?;
         let r = plane.range();
-        if let Some(why) = stencil_plane_refusal(arena.gpu_written(r), plane.is_plain() && self.stencil_absorbed) {
+        // The aspect holds the memory's bytes as of the stamp of the copy that gave them (`heldstencil.rs`): a buffer write over the plane that is
+        // newer than it is not in the image.
+        let copied = self.stencil_served.is_some_and(|stamp| !arena.gpu_written_newer(r, stamp));
+        if let Some(why) = stencil_plane_refusal(arena.gpu_written(r), plane.is_plain() && (self.stencil_absorbed || copied)) {
             return rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.dirty", Err(why));
         }
         rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.proved", Ok(r.base))

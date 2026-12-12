@@ -533,6 +533,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     // The aspect now holds the plane image's bytes, not the byte a whole-plane fill cleared it to.
                     new.stencil_fill = None;
                     new.stencil_absorbed = false;
+                    new.stencil_served = None;
                 }
                 if !old.any_created_holes() && !old.incomplete && !old.stale {
                     if let Some(contents) = &mut new.depth_contents {
@@ -1140,6 +1141,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             new.stencil_hole = old.stencil_hole;
             new.stencil_fill = old.stencil_fill;
             new.stencil_absorbed = old.stencil_absorbed;
+            new.stencil_served = old.stencil_served;
         }
         new.touched = self.contents.frame_no;
         let image = new.image;
@@ -1430,6 +1432,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             aspects |= vk::ImageAspectFlags::STENCIL;
             e.stencil_fill = None;
             e.stencil_absorbed = false;
+            e.stencil_served = None;
             if slices.is_none() {
                 e.stencil_hole = false;
             }
@@ -1466,6 +1469,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count.
         if !io.rec.graphics_queue() {
             e.stencil_absorbed = false;
+            e.stencil_served = None;
             e.stencil_hole = true;
             e.created_holes = true;
             e.depth_contents.get_or_insert_with(Default::default).stencil.add(0, u64::from(e.layers));
@@ -1705,6 +1709,7 @@ impl Entry {
     pub(in crate::gpu::native_frame::images) fn note_stencil_fill(&mut self, byte: u8) {
         self.stencil_fill = Some(byte);
         self.stencil_absorbed = true;
+        self.stencil_served = None;
         self.stencil_hole = false;
         if let Some(contents) = &mut self.depth_contents {
             contents.clear((0, self.layers), vk::ImageAspectFlags::STENCIL);

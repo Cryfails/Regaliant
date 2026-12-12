@@ -1680,6 +1680,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 stencil_hole: p.stencil_hole && !stencil_taken,
                 stencil_fill: None,
                 stencil_absorbed: false,
+                stencil_served: None,
                 stencil_tiled: p.depth_layout.and_then(|d| d.stencil).is_some_and(|p| !p.is_plain()),
                 stencil_sw_mode: p.depth_layout.and_then(|d| d.stencil).map_or(0, |p| p.sw_mode()),
                 depth_layout: p.depth_layout,

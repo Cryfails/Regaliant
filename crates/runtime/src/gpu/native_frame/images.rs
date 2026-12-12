@@ -866,6 +866,11 @@ struct Entry {
     /// writes by draws are writes of the image itself and keep it. Else a read of the plane as a texture is
     /// `image_plane_buffer_write` when a buffer write covered the plane (Vulkan does not mirror a buffer write into an image).
     stencil_absorbed: bool,
+    /// The write stamp (`issue::arena::write_stamp`) at which the stencil plane's never-held bytes were copied from the arena into the stencil aspect
+    /// (`heldstencil.rs`, fixlive6c): the aspect holds the memory's bytes as of that stamp, so a buffer write over the plane that is not newer than it is
+    /// in the image (`check_stencil_read`). None: no such copy. Lasts as long as the image (a frame boundary does not clear it, a write newer than
+    /// the stamp or a clear of the aspect does).
+    stencil_served: Option<u64>,
     /// The bind's HTILE carries stencil ([`TargetSpec::stencil_tiled`]).
     stencil_tiled: bool,
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that

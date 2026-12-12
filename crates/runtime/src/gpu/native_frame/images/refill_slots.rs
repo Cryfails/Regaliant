@@ -82,6 +82,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
                     stop.nested(evidence, |evidence| self.observe_refill_view(arena, v.base, (v.levels.0, hi), v.layers, false, evidence));
                 }
+                // The act copies a never-held stencil plane's bytes in first (`serve_never_held_stencil`): the survey agrees.
+                Err(name) if name == name::IMAGE_PLANE_BUFFER_WRITE && v.aspect == vk::ImageAspectFlags::STENCIL.as_raw()
+                    && self.serves_never_held_stencil(arena, v.base) => continue,
                 Err(name) => stop.refuse(evidence, name, Some(format!("refill_slot:{:#x}", v.base))),
             }
         }
@@ -114,7 +117,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
                 continue;
             }
-            if let Some(base) = self.refill_check_plane(io.arena, v)? {
+            let mut checked = self.refill_check_plane(io.arena, v);
+            // A buffer write over a stencil plane that nothing ever wrote is the arena's to give: copied into the aspect first (`heldstencil.rs`).
+            if checked == Err(name::IMAGE_PLANE_BUFFER_WRITE) && v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() && self.serve_never_held_stencil(io, v.base)? {
+                checked = self.refill_check_plane(io.arena, v);
+            }
+            if let Some(base) = checked? {
                 served_stencil.push(base);
                 continue;
             }

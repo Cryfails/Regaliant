@@ -59,7 +59,8 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
-    aux: Vec<(u64, u64, bool)>,
+    /// (first byte, end, whether it is metadata, base of the owning surface), sorted: a stencil plane (not metadata) or an HTILE buffer.
+    aux: Vec<(u64, u64, bool, u64)>,
     aux_reach: Vec<u64>,
 }
 
@@ -269,13 +270,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 m
             }).collect();
             h.spans = spans;
-            let mut aux: Vec<_> = self.active.surfaces.values().flat_map(|e| {
-                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false))
-                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true)))
+            let mut aux: Vec<_> = self.active.surfaces.iter().flat_map(|(owner, e)| {
+                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false, *owner))
+                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true, *owner)))
             }).collect();
             aux.sort_unstable();
             let mut end = 0;
-            h.aux_reach = aux.iter().map(|&(_, hi, _)| {
+            h.aux_reach = aux.iter().map(|&(_, hi, _, _)| {
                 end = end.max(hi);
                 end
             }).collect();
@@ -304,8 +305,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let h = self.index();
         let first = h.aux_reach.partition_point(|&end| end <= r.base);
         let stop = r.base.saturating_add(r.len);
-        h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
-            (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
+        h.aux[first..].iter().take_while(|&&(a, _, _, _)| a < stop).find_map(|&(a, b, meta, owner)| {
+            if b <= r.base {
+                return None;
+            }
+            // A stencil plane no command ever wrote is the arena's (`heldstencil.rs`): a reader of its memory is given the arena's bytes.
+            if !meta && self.active.surfaces.get(&owner).is_some_and(|e| self.stencil_never_held(owner, e)) {
+                return None;
+            }
+            Some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
         })
     }
 
@@ -1031,6 +1039,7 @@ mod tests {
             stencil_hole: false,
             stencil_fill: None,
             stencil_absorbed: false,
+            stencil_served: None,
             stencil_tiled: false,
             stencil_sw_mode: 0,
             depth_layout: None,

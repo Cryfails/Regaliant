@@ -65,6 +65,8 @@ pub(super) mod metastate;
 mod refill_msaa;
 #[path = "heldlevels.rs"]
 pub(super) mod heldlevels;
+#[path = "heldstencil.rs"]
+pub(super) mod heldstencil;
 pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]
@@ -1298,8 +1300,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let result = self.depth_bindings.stencil_of.get(&base).and_then(|depth| self.active.surfaces.get(depth)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
                     .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
+                // The act copies a never-held plane's bytes in first (`serve_never_held_stencil`): the survey agrees (`serves_never_held_stencil`).
+                let served = result == Err(name::IMAGE_PLANE_BUFFER_WRITE)
+                    && self.depth_bindings.stencil_of.get(&base).is_some_and(|depth| self.serves_never_held_stencil(arena, *depth));
                 if let Err(name) = result {
-                    evidence.failure(name);
+                    if !served {
+                        evidence.failure(name);
+                    }
                 }
             }
         }
@@ -1620,6 +1627,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (e.image, e.aspect, copy_aspect)
         };
+        let bytes = self.refill_record(io, base, image, aspect, copy_aspect, device, staging, cpu_regions)?;
+        self.refill_served(io, base, plan, bytes)
+    }
+
+    /// The recording half of a refill, shared by the cell refill (`refill_run`) and the stencil plane's (`heldstencil.rs`): the device detile
+    /// dispatches of the layers the device holds (one list, one barrier pair), the host staging of the others, one layout use of the image and
+    /// one buffer-to-image copy per source buffer, every copy of the aspect `copy_aspect`. Returns the staged bytes. Nothing but the recording
+    /// is done here (the caller marks what was served).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refill_record(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspect: vk::ImageAspectFlags, copy_aspect: vk::ImageAspectFlags,
+        mut device: Vec<DeviceLayer>, staging: Vec<u8>, cpu_regions: Vec<Region>,
+    ) -> Result<u64, &'static str> {
         let c = self.device();
         let (mut device_stage, mut bytes) = (None, 0u64);
         if !device.is_empty() {
@@ -1690,7 +1709,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
-        self.refill_served(io, base, plan, bytes)
+        Ok(bytes)
     }
 
     /// What follows a served plan, shared by every route (the copies, the multisample store): the cells are initialised and their producer is
@@ -1795,8 +1814,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.refill_view_for_use(io, base, levels, layers, write)
             }
             Some(TextureUse::Plane(base)) => {
-                let e = self.depth_bindings.stencil_of.get(&base).and_then(|d| self.active.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
-                e.check_stencil_read(io.arena, e.image, (0, 1), (0, 1))?;
+                let depth = *self.depth_bindings.stencil_of.get(&base).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+                let check = |me: &Self, arena: &dyn Arena| me.active.surfaces.get(&depth).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                    .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
+                // A buffer write over a stencil plane that nothing ever wrote is the arena's to give: copied into the aspect first (`heldstencil.rs`).
+                if check(self, io.arena) == Err(name::IMAGE_PLANE_BUFFER_WRITE) {
+                    self.serve_never_held_stencil(io, depth)?;
+                }
+                check(self, io.arena)?;
                 self.refills.refill.stencil.remove(&base);
                 Ok(())
             }

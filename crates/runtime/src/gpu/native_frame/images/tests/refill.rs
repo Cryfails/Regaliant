@@ -194,6 +194,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
         stencil_hole: false,
         stencil_fill: None,
         stencil_absorbed: false,
+        stencil_served: None,
         stencil_tiled: false,
         stencil_sw_mode: 0,
         depth_layout,
@@ -960,6 +961,8 @@ fn view_of(base: u64, levels: (u32, u32), layers: (u32, u32), aspect: vk::ImageA
 #[test]
 fn a_write_over_a_stencil_plane_makes_a_use_of_the_plane_owe_the_resolve_again_until_it_is_asked() {
     let (mut s, a) = depth_with_plane();
+    // A draw wrote the image (a row of the ledger): the plane is the image's, not the arena's (a plane nothing wrote is served, fixlive6c).
+    s.contents.ledger.attempted.insert((BASE, 0));
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let use_of = texture_use(plane_t(), false);
     assert!(!s.refill_owed(&use_of), "nothing is marked");
@@ -1013,6 +1016,8 @@ fn a_store_that_holds_no_stencil_plane_marks_none_and_a_write_elsewhere_changes_
 #[test]
 fn a_stencil_plane_a_slot_views_is_refused_by_name_before_any_command_unless_the_image_holds_what_was_written() {
     let (mut s, a) = depth_with_plane();
+    // A draw wrote the image (a row of the ledger): the plane is the image's, not the arena's (a plane nothing wrote is served, fixlive6c).
+    s.contents.ledger.attempted.insert((BASE, 0));
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let stencil = view_of(BASE, (0, 1), (0, 1), vk::ImageAspectFlags::STENCIL);
     // Not marked: nothing is asked of the plane.

@@ -647,6 +647,7 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         stencil_hole: e.stencil_hole,
         stencil_fill: e.stencil_fill,
         stencil_absorbed: e.stencil_absorbed,
+        stencil_served: e.stencil_served,
         stencil_tiled: e.stencil_tiled,
         stencil_sw_mode: e.stencil_sw_mode,
         depth_layout: e.depth_layout,

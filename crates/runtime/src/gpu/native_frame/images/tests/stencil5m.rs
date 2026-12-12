@@ -27,7 +27,9 @@ fn caps(route: bool) -> TransferCaps {
 }
 
 fn ms_layout(format: u16, samples: u32) -> NativeLayout {
-    NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format, width: 64, height: 64, levels: 1, slices: LAYERS, linear_pitch: None }, samples).unwrap()
+    let desc = SurfaceDesc { sw_mode: 27, format, width: 64, height: 64, levels: 1, slices: LAYERS, linear_pitch: None };
+    // A plane of one sample is an ordinary layout (the multisample form models 2, 4 and 8 fragments only).
+    if samples <= 1 { NativeLayout::for_game(&desc).unwrap() } else { NativeLayout::for_game_msaa(&desc, samples).unwrap() }
 }
 
 /// A depth-stencil image at `DEPTH` (D32 plane, 4 bytes) with its stencil plane at `STENCIL` (one byte an element), `LAYERS` layers.

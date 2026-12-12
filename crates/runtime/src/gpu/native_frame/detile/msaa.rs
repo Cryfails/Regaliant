@@ -496,13 +496,14 @@ mod tests {
                         l.detile_slice_into(slice, z, &mut cpu);
                         plain.detile_slice_into(slice, z, &mut plain_planes);
                         assert_eq!(cpu, rotr(&plain_planes), "{why} slice {z}: the CPU detile is the plain detile rotated right by two");
-                        // The CPU tile is the inverse: the guest's own bytes at every element of the surface.
-                        let mut back = vec![0u8; l.slice_size as usize];
+                        // The CPU tile is the inverse (`tile_slice` takes the whole surface's buffer: the slice's bytes start at `slice * slice_size`).
+                        let mut back = vec![0u8; l.size(3) as usize];
                         l.tile_slice(&cpu, z, &mut back).unwrap();
+                        let back_slice = &back[z as usize * l.slice_size as usize..][..l.slice_size as usize];
                         let mut again = vec![0u8; frags as usize * plane];
-                        l.detile_slice_into(&back, z, &mut again);
+                        l.detile_slice_into(back_slice, z, &mut again);
                         assert_eq!(again, cpu, "{why} slice {z}: tile then detile");
-                        let mut plain_back = vec![0u8; l.slice_size as usize];
+                        let mut plain_back = vec![0u8; l.size(3) as usize];
                         plain.tile_slice(&plain_planes, z, &mut plain_back).unwrap();
                         assert_eq!(back, plain_back, "{why} slice {z}: the tiled guest bytes are the plain surface's");
                         // The kernels' arithmetic from the words: the address (`kernel_offset`, the sample's bits) and the rotation by the bit.

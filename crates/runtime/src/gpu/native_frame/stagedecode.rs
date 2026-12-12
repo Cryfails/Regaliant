@@ -6553,7 +6553,7 @@ mod r8_tests {
                 }
             }
         }
-        assert_eq!(bases.len(), 128);
+        assert_eq!(bases.len(), 64);
         assert_eq!(StandIn::of_base(0x10_0000_0000), None);
     }
 

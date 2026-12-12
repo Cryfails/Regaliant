@@ -1759,7 +1759,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         // A read or a store of more layers than the depth target's image has (a bind of one slice came first): the image grows.
+        // (The plain and the HTILE-backed plane alike, `decide_texture_range`; never past the device's `maxImageArrayLayers`.)
         if depth_read && self.active.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
+            self.depth_layers_fit_device(s.layers)?;
             self.grow(io, t.base, s.layers)?;
         }
         // A T# of the held colour image's own shape (format, size, levels, tiling) naming more array layers than the image has: the

@@ -307,6 +307,32 @@ impl PlaneLayout {
         checked_range(self.base, self.stride, layers.0, layers.1).ok_or(lo)
     }
 
+    /// The field a sampled depth view differs from this held plane by, once `check` refused it with the layout name, the
+    /// first of: the level count or level range (`TEXTURE_DEPTH_VIEW_LEVELS`; a longer chain also has a longer slice), the
+    /// slice description apart from its level count (`_DESC`), the slice stride (`_STRIDE`), the layer range (`_LAYERS`).
+    /// `None` when the base or sample count differs (the layout name stays). Pure, run only on a refusal: no cost to a
+    /// matched view.
+    pub(super) fn view_field(self, requested: Self, levels: (u32, u32), layers: (u32, u32)) -> Option<&'static str> {
+        if (self.base, self.samples) != (requested.base, requested.samples) {
+            return None;
+        }
+        if requested.desc.levels != self.desc.levels || levels.1 == 0
+            || levels.0.checked_add(levels.1).is_none_or(|end| end > self.desc.levels)
+        {
+            return Some(name::TEXTURE_DEPTH_VIEW_LEVELS);
+        }
+        if (SurfaceDesc { levels: self.desc.levels, ..requested.desc }) != self.desc {
+            return Some(name::TEXTURE_DEPTH_VIEW_DESC);
+        }
+        if self.stride != requested.stride {
+            return Some(name::TEXTURE_DEPTH_VIEW_STRIDE);
+        }
+        if layers.0.checked_add(layers.1).is_none_or(|end| end > self.layers.min(requested.layers)) {
+            return Some(name::TEXTURE_DEPTH_VIEW_LAYERS);
+        }
+        None
+    }
+
     fn check_saved(self, which: DsPlane, t: &SavedTexels, proof: SavedPlaneLayouts, first_layer: u32) -> Result<(), &'static str> {
         if let Some(why) = proof.producer_refusal {
             return Err(why);
@@ -693,6 +719,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         for p in self.contents.parked.values_mut().flatten() {
             p.shadowed |= p.e.depth_layout.is_some();
+        }
+    }
+
+    /// A sampled view's growth of a depth image to `layers` layers against the device's own limit: Vulkan
+    /// VkPhysicalDeviceLimits::maxImageArrayLayers is "the maximum number of layers (arrayLayers) for an image", read from
+    /// the device's report (`offer::current`). Over it, the named stop `depth_layers_over_device_limit`. A run with no
+    /// device report checks nothing here (image creation then decides). Cost: one compare per growth, none per frame.
+    pub(super) fn depth_layers_fit_device(&self, layers: u32) -> Result<(), &'static str> {
+        let offer = crate::gpu::offer::current();
+        #[cfg(test)]
+        let offer = self.active.create_offer.as_ref().or(offer);
+        match offer {
+            Some(o) if layers > o.report.limits.max_image_array_layers => Err(name::DEPTH_LAYERS_OVER_DEVICE_LIMIT),
+            _ => Ok(()),
         }
     }
 
@@ -1397,6 +1437,13 @@ impl Entry {
             // levels and array layers to be accessible to the view". A sampled
             // depth aspect uses the held VkImage's own format and storage.
             (Some(meta), false) if native_only => ask.htile = Some(meta),
+            // A store into the depth plane through a T# with COMPRESSION_EN and WRITE_COMPRESS_ENABLE clear (RDNA2 ISA Table 45:
+            // bit 213 "Compression Enable", bit 212 "Write compression enable: Enable compressed writes from shader") writes
+            // plain texels and no metadata. The store goes to the colour image the depth plane gives its texels to
+            // (`depth_plane_to_colour`), whose copy reads the held VkImage's depth aspect: Vulkan "Depth/Stencil Aspect
+            // Copies", the aspect is the image's own depth values, and the guest HTILE is no part of them. The contents
+            // proof (owed metadata fills, holes, refused writers) is the store's (`depth_plane_to_colour`).
+            (Some(meta), false) if write && plane == DsPlane::Depth && s.t.raw[6] & (1 << 20) == 0 => ask.htile = Some(meta),
             (Some(meta), true) if !write => {
                 // Mesa ac_set_mutable_tex_desc_fields: META_DATA_ADDRESS is
                 // in 256-byte units. TC-compatible MSAA HTILE requires ITERATE_256.
@@ -1404,13 +1451,32 @@ impl Entry {
                 let base = (u64::from(words[6] >> 24) << 8) | (u64::from(words[7]) << 16);
                 let pipe_aligned = words[6] & (1 << 19) != 0;
                 if (base, pipe_aligned) != (meta.base, meta.pipe_aligned) || p.samples != 1 || words[6] & (1 << 20) != 0 {
-                    return rdna::decide!(P, evaluation, "image.depth.texture_range.metadata", Err(plane.storage_error()));
+                    // A different metadata base is a different allocation (named by the field for a depth plane).
+                    let why = if plane == DsPlane::Depth && (base, pipe_aligned) != (meta.base, meta.pipe_aligned) {
+                        name::TEXTURE_DEPTH_METADATA_BASE
+                    } else {
+                        plane.storage_error()
+                    };
+                    return rdna::decide!(P, evaluation, "image.depth.texture_range.metadata", Err(why));
                 }
                 ask.htile = Some(meta);
             }
-            _ => return rdna::decide!(P, evaluation, "image.depth.texture_range.storage", Err(plane.storage_error())),
+            _ => {
+                // Named by the field that differs for a depth plane: a compressed store (COMPRESSION_EN or
+                // WRITE_COMPRESS_ENABLE on a store), or metadata named over a plane bound without HTILE.
+                let why = match (plane, p.htile, compressed_view) {
+                    (DsPlane::Depth, _, _) if write && (compressed_view || s.t.raw[6] & (1 << 20) != 0) => name::TEXTURE_DEPTH_COMPRESSED_STORE,
+                    (DsPlane::Depth, None, true) => name::TEXTURE_DEPTH_METADATA_ON_PLAIN,
+                    _ => plane.storage_error(),
+                };
+                return rdna::decide!(P, evaluation, "image.depth.texture_range.storage", Err(why));
+            }
         }
-        let candidate = if !native_only && plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
+        // A sampled view naming more layers than the held depth image has (a bind of fewer slices came first): the image
+        // takes the layer count of the largest view that names its allocation, on the plain and the HTILE-backed route
+        // alike (`DepthLayout::resized` refuses overlap with the stencil plane or the HTILE; the image grows in
+        // `texture_surface_of`, `grow`). Cost: one compare per depth sample.
+        let candidate = if plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
             match self.depth_layout.ok_or(plane.layout_error()).and_then(|layout| layout.resized(ask.layers)) {
                 Ok(layout) => layout.depth,
                 Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.growth", Err(why)),
@@ -1420,7 +1486,14 @@ impl Entry {
         };
         match candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers)) {
             Ok(range) => rdna::decide!(P, evaluation, "image.depth.texture_range.matched", Ok(range)),
-            Err(why) => rdna::decide!(P, evaluation, "image.depth.texture_range.mismatch", Err(why)),
+            Err(why) => {
+                let why = if plane == DsPlane::Depth && why == plane.layout_error() {
+                    candidate.view_field(ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers)).unwrap_or(why)
+                } else {
+                    why
+                };
+                rdna::decide!(P, evaluation, "image.depth.texture_range.mismatch", Err(why))
+            }
         }
     }
 }

@@ -490,6 +490,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Cost: once per swap, one device-local buffer of the plane's bytes per plane (8 MiB for 1920x1080 D32, 2 MiB for its
     /// stencil) and two transfer commands each, no CPU read and no upload (the colour images are cleared, not made from the
     /// save: the copy overwrites every texel); a frame that does not store into a depth plane pays nothing.
+    /// See `depth_plane_to_colour`: a store into an HTILE-backed depth plane is refused while a fill of its HTILE or a refill of
+    /// the plane is owed (`image_guest_bytes_compressed`); a plain plane passes. The store and the read-only survey ask this.
+    pub(in crate::gpu::native_frame::images) fn check_htile_store(&self, base: u64, e: &Entry) -> Result<(), &'static str> {
+        let Some(meta) = e.depth_layout.and_then(|d| d.htile_range()) else { return Ok(()) };
+        if self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
+            || self.refill_view_owed(base, (0, 0), (0, e.layers))
+        {
+            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        }
+        Ok(())
+    }
+
     pub(in crate::gpu::native_frame::images) fn depth_plane_to_colour(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(), &'static str> {
         let base = s.t.base;
         let Some(e) = self.active.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
@@ -520,6 +532,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::IMAGE_MSAA_COPY);
         }
         e.check_texture_plane(DsPlane::Depth, s, true)?;
+        // An HTILE-backed plane (a store through a T# with no compression, `decide_texture_range`): the copy reads the native
+        // depth aspect, which holds the guest's values only while no fill of the HTILE is owed (a fill no clear took leaves
+        // the guest's tiles in a state the native image does not hold) and no refill of the plane is owed: the proof a
+        // sampled read of the plane takes (`check_held_depth_texels`). Holes and refused writers carry to the colour image
+        // below. Cost: one range lookup per swap of an HTILE-backed plane; a plain plane pays nothing.
+        self.check_htile_store(base, e)?;
         if stencil_at.is_some() {
             e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, 1))?;
         }

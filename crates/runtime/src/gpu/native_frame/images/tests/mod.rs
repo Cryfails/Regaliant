@@ -12,6 +12,7 @@ mod alias_handoff3m;
 mod devalias3m;
 mod devalias4m;
 mod msaaguest4m;
+mod stencil5m;
 mod depthslice4;
 mod fixm5taint;
 mod fixm5taintb;

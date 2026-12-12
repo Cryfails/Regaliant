@@ -17,7 +17,16 @@
 //!   (refill) or read (write back) by one of the two ways above. A depth image copied into without `VK_EXT_depth_range_unrestricted` would get "values copied
 //!   from srcImage outside of the range [0,1] ... written as poison" for a 32-bit float depth, and the engine reads no GPU memory to prove the values: a refill of a D32 plane is
 //!   `image_refill_depth_range` there (ALIAS-12E, a device fact, named). The write back of a D32 plane reads the depth and is served: the poison rule is for a
-//!   depth destination. A stencil-carrying format has no size-compatible colour format (`upload::size_compatible`): `image_msaa_depth_contents_unserved`.
+//!   depth destination.
+//! - The plane of a stencil-carrying format (fixm6alias5m): the depth aspect of `D16_UNORM_S8_UINT` and `D32_SFLOAT_S8_UINT` is size-compatible with `R16_UINT` and
+//!   `R32_UINT` as that of the plain depth formats is (Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies": the list is per aspect, "individual
+//!   aspects of depth-stencil formats are size-compatible with certain single-component color formats when performing bit-wise copy operations"), and a copy names
+//!   one aspect (`VUID-vkCmdCopyImage-pRegions-12201`'s depth and stencil aspects each contain one of the bits only, `srcSubresource.aspectMask` colour and `dstSubresource.aspectMask`
+//!   depth or stencil, "must not contain both" `VUID-vkCmdCopyImage-srcSubresource-10214`), so the depth plane takes the route of a depth-only format. The stencil aspect
+//!   of `S8_UINT`, `D16_UNORM_S8_UINT`, `D24_UNORM_S8_UINT` and `D32_SFLOAT_S8_UINT` is size-compatible with `R8_UINT` (the same list): the stencil plane takes
+//!   the same route through an `R8_UINT` scratch of the image's extent and sample count (`Route::StencilCopy`, `stencil_route_of`), the stencil aspect copied with
+//!   `VK_IMAGE_ASPECT_STENCIL_BIT`; the scratch count is the device's report for `R8_UINT` as for the other sizes. A stencil value has no range rule (the depth range poison is
+//!   for a depth aspect), so both directions are served on the same facts. A depth plane of a 24-bit packing and a stencil-only image have no depth plane here (`guest_plane`).
 //!
 //! Cost: `route_of` is a few comparisons, once per recorded write with partners (`alias_handoff`), per owed cell and per layer of a write back; the device caps are
 //! built once per process.
@@ -52,6 +61,8 @@ pub(in crate::gpu::native_frame::images) enum Route {
     Colour(Way),
     /// A depth plane: an unsigned integer scratch image written or read the given way, and `vkCmdCopyImage` between it and the depth aspect.
     DepthCopy(Way),
+    /// The stencil plane of a depth-stencil image (fixm6alias5m): an `R8_UINT` scratch image written or read the given way, and `vkCmdCopyImage` between it and the stencil aspect.
+    StencilCopy(Way),
 }
 
 /// The sample counts per element size (index = log2 of the bytes, 0 to 4: R8, R16, R32, R32G32, R32G32B32A32 UINT).
@@ -82,6 +93,10 @@ pub(in crate::gpu::native_frame::images) struct Facts {
     pub scratch_storage: bool,
     /// ... a colour attachment and sampled image.
     pub scratch_attach: bool,
+    /// A scratch of one byte an element (`R8_UINT`, the stencil aspect's size) and the image's sample count can be a storage image / a colour attachment and
+    /// sampled image on this device (fixm6alias5m).
+    pub stencil_storage: bool,
+    pub stencil_attach: bool,
     pub depth_color_copy: bool,
     pub depth_range_unrestricted: bool,
 }
@@ -93,11 +108,15 @@ impl Facts {
         let flag = msaaimg::count_flag(samples).unwrap_or_default();
         let elog = depth_aspect_texel(format).filter(|_| vkformat::is_depth_stencil(format)).map(|b| b.trailing_zeros() as usize);
         let has = |c: &Counts| elog.is_some_and(|i| c[i].contains(flag));
+        // The stencil aspect is one byte an element: the `R8_UINT` row of the report.
+        let has8 = |c: &Counts| !flag.is_empty() && c[0].contains(flag);
         Facts {
             storage: storage && caps.msaa_kernels,
             attach: attach && caps.msaa_route.attachment_kernels,
             scratch_storage: caps.msaa_kernels && has(&caps.msaa_route.scratch_storage),
             scratch_attach: caps.msaa_route.attachment_kernels && has(&caps.msaa_route.scratch_attach),
+            stencil_storage: caps.msaa_kernels && has8(&caps.msaa_route.scratch_storage),
+            stencil_attach: caps.msaa_route.attachment_kernels && has8(&caps.msaa_route.scratch_attach),
             depth_color_copy: caps.msaa_route.depth_color_copy,
             depth_range_unrestricted: caps.depth_range_unrestricted,
         }
@@ -117,9 +136,10 @@ pub(in crate::gpu::native_frame::images) fn route_of(format: vk::Format, mv: Mov
             Err(name::IMAGE_MSAA_STORAGE)
         };
     }
-    // A depth image: only a plain depth plane of 2 or 4 bytes has a size-compatible colour format (`upload::size_compatible`), and the copy needs
-    // maintenance8; no other depth or stencil plane has an answer here (`image_msaa_depth_contents_unserved`, as before).
-    if vkformat::has_stencil(format) || !matches!(depth_aspect_texel(format), Some(2 | 4)) || !f.depth_color_copy {
+    // A depth image: the depth plane of 2 or 4 bytes (D16, D32, and with a stencil aspect: the copy names the depth aspect alone, see the module text) has a
+    // size-compatible colour format under maintenance8 (the per-aspect list); a 24-bit packing and a stencil-only image have no depth plane here
+    // (`image_msaa_depth_contents_unserved`, as before). The stencil plane is `stencil_route_of`.
+    if !matches!(depth_aspect_texel(format), Some(2 | 4)) || !f.depth_color_copy {
         return Err(name::IMAGE_MSAA_DEPTH);
     }
     // The poison rule of a 32-bit float depth destination (ALIAS-12E).
@@ -133,6 +153,28 @@ pub(in crate::gpu::native_frame::images) fn route_of(format: vk::Format, mv: Mov
     } else {
         Err(name::IMAGE_MSAA_DEPTH)
     }
+}
+
+/// The route of the stencil plane of a multisampled depth-stencil image of `format` (fixm6alias5m, the module text): an `R8_UINT` scratch of the image's extent
+/// and sample count, written or read by the same ways as a colour scratch, and `vkCmdCopyImage` between its colour aspect and the stencil aspect (maintenance8's
+/// per-aspect list: the 8-bit stencil aspect with `R8_UINT`). Both directions take the same facts (a stencil value has no range rule). Pure, from the facts; a format
+/// with no stencil aspect, a device without the copy, and a scratch the device lists no count for are the one name the depth planes have.
+pub(in crate::gpu::native_frame::images) fn stencil_route_of(format: vk::Format, f: Facts) -> Result<Route, &'static str> {
+    if !vkformat::has_stencil(format) || !f.depth_color_copy {
+        return Err(name::IMAGE_MSAA_DEPTH);
+    }
+    if f.stencil_storage {
+        Ok(Route::StencilCopy(Way::Storage))
+    } else if f.stencil_attach {
+        Ok(Route::StencilCopy(Way::Attachment))
+    } else {
+        Err(name::IMAGE_MSAA_DEPTH)
+    }
+}
+
+/// The route of the stencil plane of `e`, or the refusal. One sample: never asked here (a one-sample image's stencil aspect has the buffer copy of `upload.rs`).
+pub(in crate::gpu::native_frame::images) fn stencil_route_for(e: &Entry, caps: TransferCaps) -> Result<Route, &'static str> {
+    stencil_route_of(e.format, Facts::of(e.samples, e.format, false, false, caps))
 }
 
 /// The refusal of a move of the multisampled image `e` for a device that offers `caps`, or None when a route serves it. One sample: never refused.
@@ -244,9 +286,18 @@ mod tests {
             few.msaa_route.scratch_storage[1] = vk::SampleCountFlags::TYPE_2;
             assert_eq!(route(d16, mv, 4, false, false, few), Err(name::IMAGE_MSAA_DEPTH));
             assert_eq!(route(d16, mv, 2, false, false, few), Ok(Route::DepthCopy(Way::Storage)));
-            // A stencil-carrying format has no colour partner: the old name whatever the device reports.
-            for f in [vk::Format::D24_UNORM_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT, vk::Format::S8_UINT] {
+            // The depth plane of a stencil-carrying format is served as a depth-only format's is (fixm6alias5m, maintenance8's per-aspect list): D16_S8 and D32_S8 by
+            // their depth aspect; a 24-bit packing and a stencil-only image have no depth plane, the old name whatever the device reports.
+            assert_eq!(route(vk::Format::D16_UNORM_S8_UINT, mv, 4, false, false, report(true, true, true, true)), Ok(Route::DepthCopy(Way::Storage)));
+            assert_eq!(route(vk::Format::D32_SFLOAT_S8_UINT, mv, 4, false, false, report(false, true, true, true)), Ok(Route::DepthCopy(Way::Attachment)));
+            assert_eq!(route(vk::Format::D32_SFLOAT_S8_UINT, mv, 4, false, false, report(true, true, false, true)), Err(name::IMAGE_MSAA_DEPTH), "no bitwise copy");
+            for f in [vk::Format::D24_UNORM_S8_UINT, vk::Format::S8_UINT] {
                 assert_eq!(route(f, mv, 4, false, false, report(true, true, true, true)), Err(name::IMAGE_MSAA_DEPTH), "{f:?}");
+            }
+            // The range rule of a 32-bit float depth destination holds for the plane of a depth-stencil format too.
+            if mv == Move::ToImage {
+                assert_eq!(route(vk::Format::D32_SFLOAT_S8_UINT, mv, 4, false, false, report(true, true, true, false)), Err(IMAGE_REFILL_DEPTH_RANGE));
+                assert_eq!(route(vk::Format::D16_UNORM_S8_UINT, mv, 4, false, false, report(true, true, true, false)), Ok(Route::DepthCopy(Way::Storage)));
             }
             let _ = d32;
         }
@@ -266,6 +317,43 @@ mod tests {
         assert_eq!(route(vk::Format::D16_UNORM, Move::ToImage, 4, false, false, without), Ok(Route::DepthCopy(Way::Storage)));
         // Without the copy the name is the depth one, not the range (the copy is the first fact).
         assert_eq!(route(d32, Move::ToImage, 4, false, false, report(true, true, false, false)), Err(name::IMAGE_MSAA_DEPTH));
+    }
+
+    fn stencil_route(format: vk::Format, samples: u32, caps: TransferCaps) -> Result<Route, &'static str> {
+        stencil_route_of(format, Facts::of(samples, format, false, false, caps))
+    }
+
+    /// fixm6alias5m: the stencil plane takes an `R8_UINT` scratch and the aspect copy wherever the made-up report offers the bitwise copy and a scratch count of one byte an
+    /// element (storage first, then the attachment pass); every other report keeps the one named refusal; a format with no stencil aspect has no stencil route; nothing is
+    /// keyed to a card; and the depth range rule (a depth destination only) does not touch a stencil value.
+    #[test]
+    fn the_stencil_plane_route_follows_the_device_report() {
+        let stencil_formats = [vk::Format::S8_UINT, vk::Format::D16_UNORM_S8_UINT, vk::Format::D24_UNORM_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT];
+        for f in stencil_formats {
+            for samples in [2u32, 4, 8] {
+                assert_eq!(stencil_route(f, samples, report(true, true, true, false)), Ok(Route::StencilCopy(Way::Storage)), "{f:?} x{samples}: no range rule for a stencil value");
+                assert_eq!(stencil_route(f, samples, report(false, true, true, true)), Ok(Route::StencilCopy(Way::Attachment)), "{f:?} x{samples}");
+                assert_eq!(stencil_route(f, samples, report(true, true, false, true)), Err(name::IMAGE_MSAA_DEPTH), "{f:?}: no bitwise copy");
+                assert_eq!(stencil_route(f, samples, report(false, false, true, true)), Err(name::IMAGE_MSAA_DEPTH), "{f:?}: no scratch route at all");
+            }
+            // The R8 row of the report decides (not the 16 or 32 bit rows the depth planes read).
+            let mut no8 = report(true, false, true, true);
+            no8.msaa_route.scratch_storage[0] = vk::SampleCountFlags::TYPE_2;
+            assert_eq!(stencil_route(f, 4, no8), Err(name::IMAGE_MSAA_DEPTH), "{f:?}: the report lists no 4 sample R8 scratch");
+            assert_eq!(stencil_route(f, 2, no8), Ok(Route::StencilCopy(Way::Storage)));
+            let mut only8 = report(true, false, true, true);
+            only8.msaa_route.scratch_storage = [vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty()];
+            assert_eq!(stencil_route(f, 4, only8), Ok(Route::StencilCopy(Way::Storage)), "{f:?}: a device that lists only the R8 count serves the stencil plane");
+            if f == vk::Format::D16_UNORM_S8_UINT {
+                assert_eq!(route(f, Move::ToGuest, 4, false, false, only8), Err(name::IMAGE_MSAA_DEPTH), "and not its depth plane");
+            }
+        }
+        // A format without a stencil aspect has no stencil plane.
+        for f in [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::R8_UINT, vk::Format::R16G16B16A16_SFLOAT] {
+            assert_eq!(stencil_route(f, 4, report(true, true, true, true)), Err(name::IMAGE_MSAA_DEPTH), "{f:?}");
+        }
+        // A sample count the report does not name (3, 16) has no flag, so no route.
+        assert_eq!(stencil_route(vk::Format::D32_SFLOAT_S8_UINT, 3, report(true, true, true, true)), Err(name::IMAGE_MSAA_DEPTH));
     }
 
     /// The attachment shape is tried only where the device lists no storage shape (or has no storage feature) and the route is offered; a device that lists the

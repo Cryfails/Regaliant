@@ -334,8 +334,9 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib: u32, attrib
     let chain = mip_chain_refusal(max_mip, log_frags, w0, h0);
     let chain_ok = checks.require_field(TargetField::ColorMaxMip { attrib2, log_frags }, chain.unwrap_or(name::TARGET_MIP_CHAIN_PAST_EXTENT), "CB_COLOR_ATTRIB2.MAX_MIP")?;
     let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let sw_mode = checks.require_field(TargetField::ColorSwMode(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.COLOR_SW_MODE")?;
     let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
-    Ok((mip && chain_ok && resource && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
+    Ok((mip && chain_ok && resource && sw_mode && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
 }
 
 /// RESOURCE_TYPE 0, 1 and 2 are the image rule's (`color_form`: a volume is a 3D image with 2D array views); 3 names no PAL image type (`ImageType` is 0, 1,
@@ -352,6 +353,15 @@ fn color_resource_supported(encoding: u32) -> bool {
 // fragment count with every flag value is taken (covcb2m, rows CB_COLORn_INFO FAST_CLEAR and COMPRESSION): there is no rule row for it. The guest
 // bytes of such a surface are the console's compressed storage: `TargetSpec::compressed` (set by these flags too) gives it the start hole
 // `target_dcc`, and a base word is read only for a plane its flag names (`colorproof::aux_planes`).
+
+/// CB_COLORn_ATTRIB3.COLOR_SW_MODE (bits 18:14, Mesa `gfx103.json` type CB_COLOR0_ATTRIB3) is a field of its own at the view: every one of its 32
+/// values names a surface layout (AMD `ADDR_SW_MODE`), so the field is named and never refused here. Which modes the guest surface has a layout
+/// for is the guest sync's refusal (`image_guest_layout_unknown`, `swizzle_mode_not_on_chip`), which stays the first stop of a mode with none
+/// (covcb2t2r2b: no target decode refusal comes before it).
+#[inline(always)]
+fn color_sw_mode_named(_value: u32) -> bool {
+    true
+}
 
 /// DB_DEPTH_VIEW.MIPID (bits 29:26) of a view word.
 #[inline(always)]
@@ -393,6 +403,7 @@ enum TargetField {
     /// CB_COLORn_ATTRIB2 (MAX_MIP with the level-0 extent) and the log2 of the fragments: the chain can be an image.
     ColorMaxMip { attrib2: u32, log_frags: u32 },
     ColorResource(u32),
+    ColorSwMode(u32),
     ColorOrder(u32, u32),
     DepthMip { level: u32, max_mip: u32 },
     /// DB_Z_INFO (MAXMIP, NUM_SAMPLES) and DB_DEPTH_SIZE_XY (the level-0 extent).
@@ -418,6 +429,7 @@ fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
             mip_chain_refusal(max_mip, log_frags, w0, h0).is_none()
         }
         TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
+        TargetField::ColorSwMode(value) => color_sw_mode_named(value),
         TargetField::ColorOrder(first, last) => last >= first,
         TargetField::DepthMip { level, max_mip } => level <= max_mip,
         TargetField::DepthMaxMip { zinfo, size } => {
@@ -626,6 +638,7 @@ fn target_field_partition(
                 .all(|(attrib2, class, pass)| check(TargetField::ColorMaxMip { attrib2, log_frags }, class, pass))
         }
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "accepted", true), (0x3000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x4000, "accepted", true), (27 << 14, "accepted", true), (0x7c000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorSwMode(word), class, pass)),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
         "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => {
             let max_mip = target_word(regs, 0x28040).map_or(0, |word| (word >> 16) & 0xF);
@@ -658,6 +671,7 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         ("draw.color.view_mip", "CB_COLOR_VIEW.MIP_LEVEL", false),
         ("draw.color.max_mip", "CB_COLOR_ATTRIB2.MAX_MIP", false),
         ("draw.color.resource_type", "CB_COLOR_ATTRIB3.RESOURCE_TYPE", false),
+        ("draw.color.sw_mode", "CB_COLOR_ATTRIB3.COLOR_SW_MODE", false),
         ("draw.color.slice_order", "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START", false),
         ("draw.depth.view_mip", "DB_DEPTH_VIEW.MIPID", true),
         ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
@@ -674,6 +688,33 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         }
     }
     scope.take_sealed()
+}
+
+const SW_MODE_PREMISES: &str = "CB_COLOR_ATTRIB3.COLOR_SW_MODE (bits 18:14) of a written colour slot, every one of its 32 encodings";
+const SW_MODE_CLASSES: &[(&str, &str)] = &[
+    ("slot0", "accepted"), ("slot1", "accepted"), ("slot2", "accepted"), ("slot3", "accepted"),
+    ("slot4", "accepted"), ("slot5", "accepted"), ("slot6", "accepted"), ("slot7", "accepted"),
+];
+
+/// covcb2t2r2b: COLOR_SW_MODE is a named field whose every encoding the decode accepts, so its row has one side only; this is its domain proof
+/// (the sealed rows, `draw.color.sw_mode`, are the `accepted` class of each slot).
+#[cfg(test)]
+pub(crate) const COLOR_SW_MODE_PROOF: crate::seal_audit::DomainProof<'static> = crate::seal_audit::DomainProof {
+    row: RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_requirement", check: "draw.color.sw_mode",
+        part: "slot or depth part 8", prerequisite: "CB_COLOR_ATTRIB3.COLOR_SW_MODE" },
+    direction: crate::seal_audit::Direction::PassesForAll,
+    predicate: "draw.target.field", branch: "draw.target.field.accept",
+    source: "AMD Mesa gfx103.json and AGC register provenance",
+    premises: SW_MODE_PREMISES, classes: SW_MODE_CLASSES,
+    exclusion: "COLOR_SW_MODE is a 5 bit field and every one of its 32 values names a surface layout (AMD ADDR_SW_MODE): the decode never refuses it. A mode with no addrlib layout is refused at guest sync (`image_guest_layout_unknown`), the first stop of such a mode, so no decode refusal comes before it.",
+    test: "seal_target_fields_fixture", executable: prove_color_sw_mode,
+    earlier_stop: None, stop_inputs: &[],
+};
+
+#[cfg(test)]
+fn prove_color_sw_mode(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == SW_MODE_CLASSES && premises == SW_MODE_PREMISES
+        && (0..32u32).all(|mode| admit_target_field(&mut Evaluation::off(), TargetField::ColorSwMode(mode << 14)))
 }
 
 fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
@@ -733,6 +774,10 @@ fn target_requirement(regs: &Regs, slot: Option<u32>, field: &'static str, pass:
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" => ("draw.color.resource_type", {
             let value = word(a3).map(|word| (word >> 24) & 3);
             (wifdraw::field(value, 4, color_resource_supported), value.map(u64::from))
+        }),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" => ("draw.color.sw_mode", {
+            let value = word(a3).map(|word| (word >> 14) & 31);
+            (wifdraw::field(value, 32, |_| true), value.map(u64::from))
         }),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" => ("draw.color.slice_order", ordered(view)),
         "DB_DEPTH_VIEW.MIPID" => ("draw.depth.view_mip", (mip_level_outcome(word(0x28008).map(depth_view_level), word(0x28040).map(|word| (word >> 16) & 0xF), pass), None)),

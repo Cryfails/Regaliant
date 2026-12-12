@@ -36,6 +36,7 @@ mod covdesc2t6;
 mod covcb2t2m;
 mod covcb2t2r;
 mod covcb2t2r2a;
+mod covcb2t2r2b;
 pub(super) mod refill;
 mod fixlive6;
 mod fixlive6b;

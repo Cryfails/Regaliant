@@ -125,8 +125,10 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
                 write(&mut regs, 0x28c70, format << 2 | number << 8 | swap << 11);
                 let scope = emit(&regs, record);
                 assert_verdict(&scope, "draw.target.bound", format != 0);
-                if (format, number, swap) == (10, 0, 0) || (format, number, swap) == (10, 3, 0) {
-                    assert_verdict(&scope, "draw.color.bind_format", number == 0);
+                // 8_8_8_8 UNORM is a Vulkan format; 32 bit USCALED has no conversion in the sources (covcb2t2r2b: 8_8_8_8 SSCALED is the
+                // unsigned element with the CB's conversion, so it binds).
+                if (format, number, swap) == (10, 0, 0) || (format, number, swap) == (10, 3, 0) || (format, number, swap) == (4, 2, 0) {
+                    assert_verdict(&scope, "draw.color.bind_format", format == 10);
                 }
             }
         }
@@ -137,6 +139,7 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
         (0x28c6c, 26, 16, "draw.color.view_mip"),
         (0x28ec0, 28, 16, "draw.color.max_mip"),
         (0x28ee0, 24, 4, "draw.color.resource_type"),
+        (0x28ee0, 14, 32, "draw.color.sw_mode"),
     ] {
         let before = ctx_reg(&regs, address);
         let mask = (encodings - 1) << shift;
@@ -145,6 +148,8 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
             // MIP_LEVEL must be inside the chain (MAX_MIP is 0 here: only level 0); the chain MAX_MIP must fit the 64 texel extent
             // (covcb2t2m R4: floor(log2(64)) + 1 = 7 levels, so 0..=6) with one sample.
             let passed = match address {
+                // Every COLOR_SW_MODE is named (covcb2t2r2b): the guest sync, not the decode, refuses the modes with no layout.
+                _ if rule == "draw.color.sw_mode" => true,
                 // RESOURCE_TYPE 0, 1 and 2 (a volume since covcb2t2r2a, 19ccee6f6) are the image rule's; 3 names no PAL image type.
                 0x28ee0 => value != 3,
                 0x28ec0 => value <= SIDE.ilog2(),

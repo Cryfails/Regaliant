@@ -123,6 +123,8 @@ pub mod refusal {
     /// No text defines it: the bit is named (never described) in Mesa `gfx103.json` and Linux `gc_10_3_0_sh_mask.h`; Mesa `ac_init_gfx10_cb_surface`
     /// (`ac_descriptors.c`), `radv_cmd_buffer.c`, PAL `gfx9ColorTargetView.cpp`, `gfx9GraphicsPipeline.cpp` and the PAL gfx10 headers never set or
     /// read it (Mesa's `nbc_view` is a mip and layer window of a block-compressed image, with no CB_COLOR_INFO bit), so the PS5's result is unknowable.
+    /// Counted in the saved captures (covcb2t2r2b): the command scan of the saved frames (coverage/cmdscan/regvals.tsv, 7 saves, 216805 draws and 9431
+    /// dispatches with a colour target in force) holds 24 distinct CB_COLOR0..7_INFO words and none has bit 31 set: the count is 0, so the refusal stays.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_PITCH.TILE_MAX or CB_COLORn_SLICE.TILE_MAX not zero on a written slot: a pitch or slice the native image (width and height from
     /// CB_COLORn_ATTRIB2, layout from the swizzle mode) does not take.
@@ -242,8 +244,9 @@ pub struct ColorTarget {
     /// How the CB's COMP_SWAP and ENDIAN permute the pixel stage's channels before they reach `format` (`format_table::ColorPlan::swz`,
     /// `rdna::translate::MrtSpec::swz`): 0 for every target whose format holds the components in their own order (the stored form of the pixel
     /// stage serves it), else the pixel stage's second form permutes its output (`forms::FormKey::swz`) and the write mask and blend are read
-    /// through the order.
-    pub swz: u16,
+    /// through the order. Bits 16 to 31 are the CB's conversion and packing of a target whose bytes no Vulkan format has (`format` is then the
+    /// unsigned integer format of the element; `rdna::translate::cbpack`).
+    pub swz: u32,
     /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
@@ -2068,7 +2071,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if super::images::format_table::color_plan((info >> 2) & 31, (slot_info(regs, slot, info) >> 8) & 7, (info >> 11) & 3).is_err() {
+    if super::images::format_table::color_plan_endian((info >> 2) & 31, (slot_info(regs, slot, info) >> 8) & 7, (info >> 11) & 3, 0).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2780,15 +2783,45 @@ pub(in crate::gpu::native_frame) mod tests {
             set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11));
             decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
         };
-        let z = rdna::translate::mrt_swz;
+        let z = |channels: u8, swap: u8| u32::from(rdna::translate::mrt_swz(channels, swap).unwrap());
         assert_eq!(decoded(5, 7, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
-        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1).unwrap()))));
-        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2).unwrap()))));
-        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3).unwrap()))));
+        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1)))));
+        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2)))));
+        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3)))));
         assert_eq!(decoded(10, 0, 1), Ok(Some((vk::Format::B8G8R8A8_UNORM, 0))));
-        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2).unwrap()))));
-        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3).unwrap()))));
+        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2)))));
+        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3)))));
         assert_eq!(decoded(1, 0, 1), Err(refusal::COLOR_FORMAT_UNMAPPED));
+    }
+
+    /// covcb2t2r2b: a colour target whose bytes no Vulkan format has decodes to the unsigned format of the element with the pack code in `swz`
+    /// (the form key's high bits); an ENDIAN no rule defines keeps the plan without it (the bind refuses it, as it always did); a depth-like layout
+    /// with a type no source gives it stays `color_format_unmapped`. Must change nothing: the plain and permuted targets decode as they did.
+    #[test]
+    fn covcb2t2r2b_packed_colour_target_is_decoded() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let decoded = |layout: u32, kind: u32, swap: u32, endian: u32| {
+            let mut r = Regs::new();
+            color0(&mut r);
+            set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11) | endian);
+            decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
+        };
+        let code = rdna::translate::cbpack::code_of;
+        assert_eq!(decoded(10, 2, 0, 0), Ok(Some((vk::Format::R32_UINT, code(10, 2, 0, 0)))));
+        assert_eq!(decoded(1, 3, 3, 0), Ok(Some((vk::Format::R8_UINT, code(1, 3, 3, 0)))));
+        assert_eq!(decoded(8, 4, 2, 0), Ok(Some((vk::Format::R32_UINT, code(8, 4, 2, 0)))));
+        assert_eq!(decoded(12, 7, 0, 3), Ok(Some((vk::Format::R32G32_UINT, code(12, 7, 0, 3)))));
+        assert_eq!(decoded(14, 4, 0, 2), Ok(Some((vk::Format::R32G32B32A32_UINT, code(14, 4, 0, 2)))));
+        // The ENDIAN no rule defines (8IN64 on 8_8_8_8): the plan without it, which the bind refuses (`target_endian_unmapped`).
+        assert_eq!(decoded(10, 0, 0, 3), Ok(Some((vk::Format::R8G8B8A8_UNORM, 0))));
+        // The depth-like layouts take UNORM and UINT (8_24, 24_8) and FLOAT (X24_8_32_FLOAT); other types stay unmapped, as do the layouts past them.
+        assert_eq!(decoded(20, 0, 0, 0), Ok(Some((vk::Format::R32_UINT, code(20, 0, 0, 0)))));
+        assert_eq!(decoded(22, 7, 0, 0), Ok(Some((vk::Format::R32G32_UINT, code(22, 7, 0, 0)))));
+        for (layout, kind) in [(20, 7), (21, 1), (22, 0), (23, 0), (24, 0), (31, 0)] {
+            assert_eq!(decoded(layout, kind, 0, 0), Err(refusal::COLOR_FORMAT_UNMAPPED), "layout {layout} type {kind}");
+        }
+        assert_eq!(decoded(5, 7, 0, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
+        assert_eq!(decoded(10, 0, 2, 0), Ok(Some((vk::Format::R8G8B8A8_UNORM, u32::from(rdna::translate::mrt_swz(4, 2).unwrap())))));
     }
 
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
@@ -3155,8 +3188,8 @@ pub(in crate::gpu::native_frame) mod tests {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
-        // 16_16_16_16 with number type 2 (uscaled) is not admitted.
-        set(&mut r, 0x28C70, (12 << 2) | (2 << 8));
+        // 16_16_16_16 with number type 6 (sRGB) is not admitted (covcb2t2r2b: its USCALED is).
+        set(&mut r, 0x28C70, (12 << 2) | (6 << 8));
         assert_eq!(decode(&r, sel(&r)), Err(refusal::COLOR_FORMAT_UNMAPPED));
     }
 
@@ -3680,8 +3713,8 @@ pub(in crate::gpu::native_frame) mod tests {
             assert!(decode(&r, all_sel(&r)).is_ok(), "bit {bit} not consumed");
         }
         // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
-        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
-        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
+        // 16_16_16_16 with sRGB (6) and 5_6_5 with swap 3 (ALT_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (6 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
             let mut r = all_targets();
             set(&mut r, 0x28C70, info);
             let d = decode(&r, all_sel(&r));

@@ -70,11 +70,13 @@ fn covcb2t_swapped_formats_follow_the_device_report() {
             (2, vk::Format::R4G4B4A4_UNORM_PACK16, true), (3, vk::Format::B4G4R4A4_UNORM_PACK16, true)] {
             set(&mut r, info, word(19, 0, swap));
             let got = color_target_spec(&r, slot).map(|t| t.format);
-            assert_eq!(got, if needs { Ok(want) } else { Err(name::TARGET_FORMAT) }, "4_4_4_4 swap {swap} maintenance5 {m5} 4444 {f4444}");
+            // A format the device does not report is the unsigned format of the element's size with the CB's packing in the pixel stage's
+            // second form (covcb2t2r2b: the named fallback, the same bytes).
+            assert_eq!(got, if needs { Ok(want) } else { Ok(vk::Format::R16_UINT) }, "4_4_4_4 swap {swap} maintenance5 {m5} 4444 {f4444}");
         }
         // 1_5_5_5 STD is A1B5G5R5 (Vulkan 1.4 or maintenance5); ALT is A1R5G5B5 (Vulkan 1.0).
         set(&mut r, info, word(17, 0, 0));
-        assert_eq!(color_target_spec(&r, slot).map(|t| t.format), if m5 { Ok(vk::Format::A1B5G5R5_UNORM_PACK16_KHR) } else { Err(name::TARGET_FORMAT) });
+        assert_eq!(color_target_spec(&r, slot).map(|t| t.format), if m5 { Ok(vk::Format::A1B5G5R5_UNORM_PACK16_KHR) } else { Ok(vk::Format::R16_UINT) });
         set(&mut r, info, word(17, 0, 1));
         assert_eq!(color_target_spec(&r, slot).map(|t| t.format), Ok(vk::Format::A1R5G5B5_UNORM_PACK16));
         // Must change nothing: the title's formats do not depend on the report.

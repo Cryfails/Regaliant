@@ -61,7 +61,7 @@ fn every_swapped_pair_is_the_order_mesa_names() {
 fn plain_layouts_take_every_defined_order_as_a_permutation() {
     use rdna::translate::mrt_swz;
     let plan = |l, k, s| format_table::color_plan(l, k, s);
-    let p = |format, channels: u8, swap: u8| Ok(ColorPlan { format, swz: mrt_swz(channels, swap).unwrap() });
+    let p = |format, channels: u8, swap: u8| Ok(ColorPlan { format, swz: u32::from(mrt_swz(channels, swap).unwrap()) });
     // Four channels: 8, 16 and 32 bit fields.
     assert_eq!(plan(10, 0, 2), p(F::R8G8B8A8_UNORM, 4, 2));
     assert_eq!(plan(10, 0, 3), p(F::R8G8B8A8_UNORM, 4, 3));
@@ -108,7 +108,7 @@ fn plain_layouts_take_every_defined_order_as_a_permutation() {
                     continue;
                 }
                 let channels = format_table::target_channels(plan.format);
-                assert_eq!(mrt_swz(channels, swap as u8), Some(plan.swz), "({layout},{kind},{swap})");
+                assert_eq!(mrt_swz(channels, swap as u8).map(u32::from), Some(plan.swz), "({layout},{kind},{swap})");
             }
         }
     }
@@ -124,7 +124,7 @@ fn the_write_mask_of_a_permuted_target_is_read_through_its_order() {
         (3, 2, &[2, 1, 0]), (2, 2, &[1, 0]), (2, 1, &[0, 3]), (2, 3, &[3, 0]), (1, 3, &[3]), (1, 0, &[0]),
     ];
     for (channels, swap, list) in orders {
-        let swz = mrt_swz(channels, swap).unwrap();
+        let swz = u32::from(mrt_swz(channels, swap).unwrap());
         for mask in 0..16u8 {
             let want = list.iter().enumerate().fold(0u8, |m, (j, &c)| m | (mask >> c & 1) << j);
             let got = format_table::stored_write_mask(mask, swz, channels);
@@ -182,11 +182,11 @@ fn endian_composes_with_the_swap_order_for_one_byte_channels() {
     }
     // 8_8_8_8: 8IN32 reverses the four bytes, 8IN16 exchanges each pair. The Mesa folds: ALT_REV under 8IN32 is ALT, ALT is ALT_REV.
     let rgba = |s: u8, e: u32| plan(10, 0, u32::from(s), e);
-    assert_eq!(rgba(0, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: mrt_swz_of([3, 2, 1, 0]) }));
-    assert_eq!(rgba(3, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: mrt_swz(4, 1).unwrap() }));
-    assert_eq!(rgba(1, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: mrt_swz(4, 3).unwrap() }));
+    assert_eq!(rgba(0, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: u32::from(mrt_swz_of([3, 2, 1, 0])) }));
+    assert_eq!(rgba(3, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: u32::from(mrt_swz(4, 1).unwrap()) }));
+    assert_eq!(rgba(1, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: u32::from(mrt_swz(4, 3).unwrap()) }));
     assert_eq!(rgba(2, 2), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: 0 }));
-    assert_eq!(rgba(0, 1), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: mrt_swz_of([1, 0, 3, 2]) }));
+    assert_eq!(rgba(0, 1), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: u32::from(mrt_swz_of([1, 0, 3, 2])) }));
     // Every swap order of every number type under both: the order is the swap's order read through the byte permutation.
     for k in [0, 1, 4, 5] {
         for s in 0..4u8 {
@@ -194,21 +194,28 @@ fn endian_composes_with_the_swap_order_for_one_byte_channels() {
                 let order = mrt_order(4, s).unwrap();
                 let want = mrt_swz_of([order[perm[0]], order[perm[1]], order[perm[2]], order[perm[3]]]);
                 let got = plan(10, k, u32::from(s), e).unwrap();
-                assert_eq!((got.swz, target_name(got.format)), (want, target_name(format_table::color_plan(10, k, 0).unwrap().format)), "({k},{s},{e})");
+                assert_eq!((got.swz, target_name(got.format)), (u32::from(want), target_name(format_table::color_plan(10, k, 0).unwrap().format)), "({k},{s},{e})");
             }
         }
     }
     // 8_8: 8IN16 exchanges the two channels, so STD_REV under it is STD.
-    assert_eq!(plan(3, 0, 0, 1), Ok(ColorPlan { format: F::R8G8_UNORM, swz: mrt_swz_of([1, 0, 2, 3]) }));
+    assert_eq!(plan(3, 0, 0, 1), Ok(ColorPlan { format: F::R8G8_UNORM, swz: u32::from(mrt_swz_of([1, 0, 2, 3])) }));
     assert_eq!(plan(3, 0, 2, 1), Ok(ColorPlan { format: F::R8G8_UNORM, swz: 0 }));
-    assert_eq!(plan(3, 6, 0, 1), Ok(ColorPlan { format: F::R8G8_SRGB, swz: mrt_swz_of([1, 0, 2, 3]) }));
+    assert_eq!(plan(3, 6, 0, 1), Ok(ColorPlan { format: F::R8G8_SRGB, swz: u32::from(mrt_swz_of([1, 0, 2, 3])) }));
     // sRGB 8_8_8_8 keeps alpha in channel 3 only where the byte order does: 8IN32 STD puts alpha first (stop), 8IN32 ALT_REV is ALT (admitted).
     assert!(plan(10, 6, 0, 2).is_err());
-    assert_eq!(plan(10, 6, 3, 2), Ok(ColorPlan { format: F::R8G8B8A8_SRGB, swz: mrt_swz(4, 1).unwrap() }));
-    // The stops: 8IN64, wider channels, one byte formats (nothing to exchange), 8_8 under 8IN32, packed layouts, and a field wider than its bits.
-    for (l, k, s, e) in [(10, 0, 0, 3), (3, 0, 0, 3), (3, 0, 0, 2), (12, 7, 0, 1), (12, 7, 0, 2), (14, 7, 0, 2), (1, 0, 0, 1), (2, 0, 0, 1), (5, 7, 0, 1),
-        (9, 0, 0, 2), (16, 0, 0, 1), (6, 7, 0, 2), (10, 0, 0, 4), (40, 0, 0, 1)] {
+    assert_eq!(plan(10, 6, 3, 2), Ok(ColorPlan { format: F::R8G8B8A8_SRGB, swz: u32::from(mrt_swz(4, 1).unwrap()) }));
+    // The stops: an ENDIAN unit longer than the element (it spans pixels: 8IN64 on 8_8_8_8, 8IN16 on one byte, 8IN32 on 8_8), sRGB with the
+    // alpha in an encoded channel, and a field wider than its bits. Every channel wider than a byte, 8IN64 where the element has eight bytes and
+    // the packed layouts are the unsigned format of the element with the CB's packing (covcb2t2r2b, `the_packed_orders...` below).
+    for (l, k, s, e) in [(10, 0, 0, 3), (3, 0, 0, 3), (3, 0, 0, 2), (1, 0, 0, 1), (1, 0, 0, 2), (1, 0, 0, 3), (2, 0, 0, 2), (2, 0, 0, 3), (4, 4, 0, 3),
+        (10, 6, 0, 2), (10, 0, 0, 4), (40, 0, 0, 1)] {
         assert!(plan(l, k, s, e).is_err(), "({l},{k},{s},{e})");
+    }
+    for (l, k, s, e, bytes) in [(12, 7, 0, 1, 8u8), (12, 7, 0, 2, 8), (12, 7, 0, 3, 8), (14, 7, 0, 2, 16), (2, 0, 0, 1, 2), (5, 7, 0, 1, 4), (9, 0, 0, 2, 4), (16, 0, 0, 1, 2), (6, 7, 0, 2, 4)] {
+        let p = plan(l, k, s, e).unwrap_or_else(|why| panic!("({l},{k},{s},{e}): {why}"));
+        assert_eq!(p.format, format_table::pack_format(bytes), "({l},{k},{s},{e})");
+        assert_eq!(p.swz >> 16, (l | k << 5 | s << 8 | e << 10), "({l},{k},{s},{e}): the code");
     }
     // Through the store's entry point: the spec takes the plain format, or stops at `target_endian_unmapped`.
     let mut r = Regs::new();
@@ -217,7 +224,7 @@ fn endian_composes_with_the_swap_order_for_one_byte_channels() {
     set(&mut r, 0x28EE0, 27 << 14);
     for (info, want) in [
         ((10 << 2) | 2, Ok(F::R8G8B8A8_UNORM)), ((10 << 2) | 1 | (1 << 11), Ok(F::R8G8B8A8_UNORM)), ((3 << 2) | 1, Ok(F::R8G8_UNORM)),
-        ((10 << 2) | 3, Err(name::TARGET_ENDIAN)), ((12 << 2) | (7 << 8) | 1, Err(name::TARGET_ENDIAN)), ((10 << 2) | (6 << 8) | 2, Err(name::TARGET_ENDIAN)),
+        ((10 << 2) | 3, Err(name::TARGET_ENDIAN)), ((12 << 2) | (7 << 8) | 1, Ok(F::R32G32_UINT)), ((10 << 2) | (6 << 8) | 2, Err(name::TARGET_ENDIAN)),
     ] {
         set(&mut r, 0x28C70, info);
         assert_eq!(color_target_spec(&r, 0).map(|t| t.format), want, "info {info:#x}");

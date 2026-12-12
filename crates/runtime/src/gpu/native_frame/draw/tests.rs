@@ -7576,6 +7576,49 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
     }
 }
 
+/// covcb2t2r2b: a packed colour target (8_8_8_8 USCALED: no Vulkan format has its bytes) draws through the pixel stage's second form whose key
+/// carries the CB's pack code for its slot, the form writes one unsigned output; data of the class its number type does not read is
+/// `mrt_class_mismatch`; a target of a Vulkan format asks for no form (the draw as it was).
+#[test]
+fn a_packed_target_draws_through_the_form_that_packs_its_bytes() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use super::super::forms::MrtMap;
+    use crate::gpu::native_pass::direct::store_id::MrtClass;
+    let regs = {
+        let mut regs = regs_with(0x10d0980000);
+        // CB_COLOR0_INFO: FORMAT 10 (8_8_8_8), NUMBER_TYPE 2 (USCALED).
+        set(&mut regs, 0x28C70, (10 << 2) | (2 << 8) | (1 << 18));
+        regs
+    };
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    let map = MrtMap { split: 0, classes: [0b100, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
+    FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(79, map, [Some(MrtClass::Uint), None, None, None, None, None, None, None])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == "shaders 11 Some(79)"), "the form's pixel object is bound: {log:#?}");
+    let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].classes, asked[0].dual), (0, false));
+    assert_eq!(asked[0].swz[0], rdna::translate::cbpack::code_of(10, 2, 0, 0));
+    assert_eq!(asked[0].swz[1..], [0u32; 7]);
+    // A SINT 10_10_10_2 target reads signed data; the program's slot writes float or unsigned only.
+    let mut sint = regs.clone();
+    set(&mut sint, 0x28C70, (8 << 2) | (5 << 8) | (1 << 18));
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    assert_eq!(r.auto(&sint), Verdict::Skip("mrt_class_mismatch"));
+    assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+    // Must change nothing: an 8_8_8_8 UNORM target (a Vulkan format) asks for no form.
+    let mut plain = regs.clone();
+    set(&mut plain, 0x28C70, (10 << 2) | (1 << 18));
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    assert_eq!(r.auto(&plain), Verdict::Done);
+    assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+}
+
 /// The CB_BLEND0_CONTROL of a draw whose blend is `ONE` over `SRC1_COLOR` (selector 15), enabled.
 const DUAL_BLEND: u32 = 1 | (15 << 8) | (1 << 30);
 

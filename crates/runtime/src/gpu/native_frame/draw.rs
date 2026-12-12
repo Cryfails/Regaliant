@@ -1540,7 +1540,11 @@ impl DrawDevice for VkDraw {
             .iter()
             .enumerate()
             .map(|(i, slot)| match *slot {
-                Some((view, load)) => load.attachment(view, color_layout, views.resolves.get(i).copied().flatten()),
+                Some((view, load)) => {
+                    // A slot whose image is also sampled on other cells is held in GENERAL (the recorder's layout for that use).
+                    let layout = if views.general.get(i).copied().unwrap_or(false) { vk::ImageLayout::GENERAL } else { color_layout };
+                    load.attachment(view, layout, views.resolves.get(i).copied().flatten())
+                }
                 None => targets::attachment(None, color_layout),
             })
             .collect();
@@ -3244,11 +3248,16 @@ fn table_entry_contents<const OBSERVE: bool>(
 /// access (Vulkan, "Descriptor Set Binding" / `VkDescriptorImageInfo::imageLayout`: the layout must match the actual layout of
 /// each image subresource accessed through the descriptor). A plane of a depth or stencil image is read in
 /// DEPTH_STENCIL_READ_ONLY_OPTIMAL; any other image is a read, in SHADER_READ_ONLY_OPTIMAL (the purpose a dispatch's read-only view
-/// has too, so the GPU resolver's key lookup finds one slot for one view). An image the draw also stores to is refused before
-/// (`storage_image_aliased`), so no sampled view of a draw is in GENERAL.
-fn sampled_layout(depth: bool) -> (vk::ImageLayout, super::bindless::Purpose) {
+/// has too, so the GPU resolver's key lookup finds one slot for one view). An image the draw also writes through an attachment or a storage
+/// view, on other cells than the draw samples (`Group::shared`, `sampled_meets_written`), is in GENERAL for the instance: its sampled view is in
+/// GENERAL (`Purpose::Sampled`, the key a dispatch's sampled view of an image it also writes has), as Vulkan lets every kind of access name it
+/// (Image Layouts: GENERAL "supports all types of device access"); a read of the same cells is refused before (`texture_is_target`,
+/// `storage_image_aliased`).
+fn sampled_layout(depth: bool, shared: bool) -> (vk::ImageLayout, super::bindless::Purpose) {
     use super::bindless::Purpose;
-    if depth {
+    if shared {
+        (vk::ImageLayout::GENERAL, Purpose::Sampled)
+    } else if depth {
         (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead)
     } else {
         (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)
@@ -3667,12 +3676,22 @@ fn bind_texture(
     // Every operation of both stages on this T# in this form (a T# bound in two stages is made once; one read in both forms, as a
     // plain 2D image and as the one-layer 2D array, has a view of each: `Group::textures`).
     let mut uses = table_uses;
+    // The levels the draw's bindings of this T# can reach, as the union of each binding's reach (a binding that says nothing is the whole view):
+    // `uses.reach` is whole once a binding with a reach meets the empty start of `table_uses` (`LevelReach::merge`), which would make the
+    // overlap test of `sampled_meets_written` always read the whole view.
+    let mut reach = table_uses.reach;
     for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
         let Some(o) = o else { continue };
         for it in its {
             match *it {
-                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
-                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
+                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) && o.image_uses_of(res).array_form == array => {
+                    uses = uses.merge(o.image_uses_of(res));
+                    reach = reach.merge_use(if o.image_uses_of(res).reach.known { o.image_uses_of(res).reach } else { LevelReach::WHOLE });
+                }
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) && o.image_uses_of(res).array_form == array => {
+                    uses = uses.merge(o.image_uses_of(res));
+                    reach = reach.merge_use(if o.image_uses_of(res).reach.known { o.image_uses_of(res).reach } else { LevelReach::WHOLE });
+                }
                 _ => {}
             }
         }
@@ -3687,8 +3706,11 @@ fn bind_texture(
             return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
         }
     }
-    // Apply the native attachment rule before considering replay's labelled stand-in (merge 100 tail roots, section 2).
-    let color_target = g.colors.iter().flatten().any(|a| a.image == s.image);
+    // Apply the native attachment rule before considering replay's labelled stand-in (merge 100 tail roots, section 2). A colour attachment of
+    // the same image is a target the texture meets only when a subresource is both sampled and attached (`sampled_meets_written`); another
+    // level or layer of the image is sampled in GENERAL while it is attached (`Group::shared`).
+    let color_target = g.colors.iter().flatten().any(|a| a.image == s.image && sampled_meets_written(&s, &t, reach, a));
+    let color_disjoint = !color_target && g.colors.iter().flatten().any(|a| a.image == s.image);
     let target_copy = if color_target {
         Err(refusal::TEXTURE_IS_TARGET)
     } else if g.depth.iter().any(|a| a.image == s.image) {
@@ -3715,11 +3737,62 @@ fn bind_texture(
         g.textures.push(((t, array), copy));
         return Ok(());
     }
-    if g.storage.iter().any(|(_, w)| w.image == s.image) {
-        return Err(refusal::STORAGE_IMAGE_ALIASED);
+    let mut shared = color_disjoint;
+    for (_, w) in g.storage.iter().filter(|(_, w)| w.image == s.image) {
+        if sampled_meets_written(&s, &t, reach, w) {
+            return Err(refusal::STORAGE_IMAGE_ALIASED);
+        }
+        shared = true;
+    }
+    if shared && !g.shared.contains(&s.image) {
+        g.shared.push(s.image);
     }
     g.textures.push(((t, array), s));
     Ok(())
+}
+
+/// Whether the cells a texture read can reach meet the cells `written` (a colour attachment or a storage view of the same image) writes
+/// in one draw. Vulkan (Render Pass, "Non-Overlapping Access Between Resources"): "it is invalid to access a non-attachment subresource that
+/// is simultaneously being used as an attachment where either access performs a write", and (Resource Creation, "Image layout is per-image
+/// subresource") a subresource is a mip level and array layer of the image: another level or layer is no overlap. A mip-chain downsample,
+/// which samples level n - 1 while it renders level n, is therefore defined, and the PS5's result for it (the texels of level n - 1) is the
+/// PC result. The read cells are the levels the T# names narrowed by the reach the engine proves for the stage (`LevelReach::levels`), in the
+/// image's own level numbers (the view's first level, not the T#'s: a T# may reach the chain through an alias), and the view's layers; a view
+/// that is not in the view table, or that does not hold the levels and layers its T# names, is taken to meet (the refusal stays; nothing is
+/// assumed). Cost: two view-table lookups (one lock, one hash each) and a few integer compares, only for a texture of an image the draw also writes.
+fn sampled_meets_written(read: &Surface, t: &[u32; 8], reach: LevelReach, written: &Surface) -> bool {
+    let (Some(r), Some(w)) = (super::bindless::view_info(read.view), super::bindless::view_info(written.view)) else { return true };
+    let d = Tsharp::decode(t);
+    let reach = reach.levels(d.base_level, d.last_level, d.min_lod);
+    cells_meet(r, read_levels(r, (d.base_level, d.last_level), reach), w)
+}
+
+/// The levels (first, last) of the image a read through `view` can touch: `reach` (levels of the T#, `base..=last`) moved to the image's own
+/// numbering by the view's first level, and one level more for the second level of a LINEAR mip filter (Vulkan, "Image Level(s) Selection":
+/// "d_lo = min(d_hi + 1, level_base + q)": the access is made even where its weight is 0, and an access is what the rule is about), the view's
+/// last level at most. The view's levels whole when it does not hold exactly the T#'s levels (a view clamped to the image).
+fn read_levels(view: super::bindless::ViewInfo, (base, last): (u32, u32), reach: (u32, u32)) -> (u32, u32) {
+    let (first, count) = (view.levels.0, view.levels.1.max(1));
+    let end = first + count - 1;
+    if last < base || count != last - base + 1 || reach.0 < base || reach.1 < reach.0 {
+        return (first, end);
+    }
+    (first + (reach.0 - base).min(count - 1), (first + (reach.1 - base) + 1).min(end))
+}
+
+/// Whether the cells `read` (levels `read_levels`, the view's layers) and `written` (the view's levels and layers) share a (level, layer)
+/// subresource. A volume (`TYPE_3D`) has one layer: its levels alone decide.
+fn cells_meet(read: super::bindless::ViewInfo, (lo, hi): (u32, u32), written: super::bindless::ViewInfo) -> bool {
+    let w_end = written.levels.0 + written.levels.1.max(1) - 1;
+    if hi < written.levels.0 || w_end < lo {
+        return false;
+    }
+    if read.volume || written.volume {
+        return true;
+    }
+    let (r0, r_end) = (read.layers.0, read.layers.0 + read.layers.1.max(1) - 1);
+    let (w0, w1) = (written.layers.0, written.layers.0 + written.layers.1.max(1) - 1);
+    !(r_end < w0 || w1 < r0)
 }
 
 /// `uses` of the view of T# `t` in this form with the `force_degamma` scope of the whole draw: one view serves every binding of the T# in both
@@ -3845,6 +3918,10 @@ struct Group {
     form: DepthForm,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<(([u32; 8], bool), Surface)>,
+    /// The images a texture of the draw samples on cells (levels, layers) that no colour attachment or storage view of the draw writes
+    /// (`sampled_meets_written`): such an image is in GENERAL for the instance, the layout Vulkan allows both a sampled and an attached use in
+    /// (the sampled view is in GENERAL, the attachment's `imageLayout` is GENERAL: `ImageIntent::ColorAttachment::general`).
+    shared: Vec<vk::Image>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
     samplers: Vec<((([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), bool), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
@@ -7264,6 +7341,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             area,
             layers: 1,
             colors: plan.colors,
+            general: [false; 8],
             resolves: vec![Some((dst.view, pair.mode))],
             depth: None,
             depth_load: DepthLoad::default(),
@@ -8459,7 +8537,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         let depth = group.depth_read.contains(&t) || depth_image;
-                        let (layout, purpose) = sampled_layout(depth);
+                        let (layout, purpose) = sampled_layout(depth, group.shared.contains(&s.image));
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
                         let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
@@ -8539,7 +8617,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
-                                let (layout, purpose) = sampled_layout(depth);
+                                let (layout, purpose) = sampled_layout(depth, group.shared.contains(&s.image));
                                 let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
                                 let purpose = if uses.srgb_view() { purpose.srgb_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
@@ -8862,7 +8940,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // This draw initially joined an open instance. Its attachments
                 // now have a STORE to order before the resumed instance's LOAD.
                 let group = self.group.as_ref().expect("a paused group");
-                let attachments: Vec<_> = color_pass::attachment_uses(&group.colors, &group.targets).collect();
+                let mut attachments: Vec<_> = color_pass::attachment_uses(&group.colors, &group.targets).collect();
+                color_pass::share(&mut attachments, &group.shared);
                 if !attachments.is_empty() {
                     cx.io.rec.image_uses(&attachments);
                     let current = cx.io.rec.cmd();
@@ -9326,7 +9405,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -9434,8 +9513,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             }
                             let uses = with_degamma_scope(io.image_uses_of(res), pair, v_items, p_items, t, array);
                             let resolved = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, false, uses, watch).and_then(|s| {
-                                if g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image) {
-                                    return Err(refusal::TEXTURE_IS_TARGET);
+                                // An image the draw also writes: refused where a subresource is both read and written (`sampled_meets_written`),
+                                // else read in GENERAL beside the write (`Group::shared`).
+                                let mut same = false;
+                                for a in g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).filter(|a| a.image == s.image) {
+                                    if sampled_meets_written(&s, &t, uses.reach, a) {
+                                        return Err(refusal::TEXTURE_IS_TARGET);
+                                    }
+                                    same = true;
+                                }
+                                if same && !g.shared.contains(&s.image) {
+                                    g.shared.push(s.image);
                                 }
                                 // A plane of the draw's own depth target: sampled while read-only, as a plain binding of it is, or from a copy
                                 // taken before the draw when the draw writes it and the proof holds (`own_plane`).
@@ -9552,7 +9640,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     UseKey::Texture(t) => {
                         // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                         // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                        for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
+                        // A texture of an image the draw writes on other cells is in GENERAL with that write's own use (`Group::shared`): the one use
+                        // of the image in this batch (a second use would leave it in the last one's layout).
+                        for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)).filter(|(_, s)| !g.shared.contains(&s.image)) {
                             image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Read));
                         }
                     }
@@ -9581,6 +9671,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
             }
+            color_pass::share(&mut image_uses, &g.shared);
             cx.io.rec.image_uses(&image_uses);
             g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
             if let Some(d) = &g.depth {
@@ -9645,6 +9736,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             area,
             layers,
             colors,
+            general: std::array::from_fn(|i| g.colors.get(i).copied().flatten().is_some_and(|s| g.shared.contains(&s.image))),
             resolves: Vec::new(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),

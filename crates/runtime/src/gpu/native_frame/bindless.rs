@@ -472,6 +472,9 @@ pub struct ViewInfo {
     pub layers: (u32, u32),
     /// The view's aspects (raw `VkImageAspectFlags`): a depth or stencil view names one plane.
     pub aspect: u32,
+    /// The image is a volume (`TYPE_3D`): one array layer, so its slices are no subresources and a view's `layers` (a 2D-array view of a
+    /// slice range) say nothing about which subresource it touches (Vulkan, `VkImageSubresourceRange`: a 3D image has one array layer).
+    pub volume: bool,
 }
 
 /// The concrete view and both layouts of a descriptor slot at publication.
@@ -504,7 +507,7 @@ pub fn note_view(view: vk::ImageView, info: ViewInfo) {
     VIEWS.get_or_init(Default::default).lock().insert(view, info);
 }
 
-fn view_info(view: vk::ImageView) -> Option<ViewInfo> {
+pub(crate) fn view_info(view: vk::ImageView) -> Option<ViewInfo> {
     VIEWS.get_or_init(Default::default).lock().get(&view).copied()
 }
 

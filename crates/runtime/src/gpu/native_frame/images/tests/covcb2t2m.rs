@@ -249,3 +249,22 @@ fn covcb2t2m_htile_chain_is_the_whole_chain() {
         assert_eq!(bad, Err(metaclear::name::EXTENT_UNPROVEN));
     }
 }
+
+/// covcb2t2m2f R8: addrlib's `GetMipSize` is `ShiftCeil(Max(mip0Width, 1u), mipId)` (gfx10addrlib.h): the ceiling of the size over 2^i. An odd
+/// width of 2049 has a level 1 of 1025 (two meta-block columns), not 1024 (one); both chains (HTILE and DCC) take the ceiling.
+#[test]
+fn covcb2t2m2f_chain_levels_are_the_ceiling_of_the_size() {
+    let single = |w, h| metaclear::htile_size(w, h, 1, 24, true).unwrap();
+    assert_ne!(single(1025, 512), single(1024, 512), "the fixture crosses a meta-block column");
+    assert_eq!(metaclear::htile_size_chain(2049, 1024, 1, 24, true, 2, 2), Ok(single(2049, 1024) + single(1025, 512)));
+    assert_eq!(metaclear::htile_size_chain(2049, 1025, 1, 24, true, 3, 3), Ok(single(2049, 1025) + single(1025, 513) + single(513, 257)));
+    // A level past the last size is one texel (Max(.., 1)): 1x1 at mip 3 of a 5x5 target.
+    assert_eq!(metaclear::htile_size_chain(5, 5, 1, 24, true, 4, 4), Ok(4 * single(1, 1)));
+    // Power-of-two sizes are unchanged (floor = ceiling).
+    let sum: u64 = (0..4).map(|i| single(1024 >> i, 1024 >> i)).sum();
+    assert_eq!(metaclear::htile_size_chain(1024, 1024, 1, 24, true, 4, 4), Ok(sum));
+    let dcc = |w, h| metaclear::dcc_size(w, h, 1, 4, 27, true, 1, false);
+    if let (Ok(a), Ok(b), Ok(c)) = (dcc(2049, 1024), dcc(1025, 512), metaclear::dcc_size_chain(2049, 1024, 1, 4, 27, true, 1, false, 2, 2)) {
+        assert_eq!(c, a + b);
+    }
+}

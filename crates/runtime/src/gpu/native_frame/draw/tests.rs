@@ -310,6 +310,15 @@ impl Recorder for Rec {
         self.log.borrow_mut().push(line.clone());
         self.pending.push(line);
     }
+    fn image_uses(&mut self, uses: &[ImageUse]) {
+        for &ImageUse { image, aspect, usage, intent } in uses {
+            self.image_use(image, aspect, usage);
+            // (A colour attachment held in GENERAL because the draw also samples the image on other cells; no other use is noted.)
+            if matches!(intent, super::super::issue::barrier::ImageIntent::ColorAttachment { general: true, .. }) {
+                self.log.borrow_mut().push(format!("shared image {}", image.as_raw()));
+            }
+        }
+    }
     fn depth_pattern_check(&self, image: vk::Image, range: Subresources, pattern: DepthPattern, evidence: ClearEvidence) -> Result<Option<f32>, &'static str> {
         self.depth.check(image, range, pattern, evidence)
     }
@@ -441,6 +450,8 @@ struct Imgs {
     unavailable_targets: Vec<u64>,
     expired_load: Option<(u64, Rc<Cell<bool>>)>,
     depth_needs_binding: bool,
+    /// T# words 0 whose texture has this view handle (a view of its own, not the target view that shares the image).
+    views: Vec<(u32, u64)>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -503,7 +514,11 @@ impl seam::ImageStore for Imgs {
             s.image_aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
             return Ok(s);
         }
-        Ok(surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR))
+        let mut s = surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
+        if let Some((_, v)) = self.views.iter().find(|(w, _)| *w == t[0]) {
+            s.view = vk::ImageView::from_raw(*v);
+        }
+        Ok(s)
     }
     /// The image of a pre-draw copy: its own image, named by the T#'s word 0, a plain colour image (the copy of the 8-bit stencil plane).
     fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _uses: seam::ImageUses) -> Result<Surface, &'static str> {
@@ -857,7 +872,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -8553,4 +8568,253 @@ fn covcb_force_dst_alpha_through_the_draw_state() {
     assert!(run(rgba, 0, 0, 0xF, 0x88).is_ok());
     assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0x88).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
     assert!(run(rgba, 1 << 17, 1 << 31, 0xF, 0x88).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// covcb2t2m2f: a draw that samples one level or layer of an image while it renders into another
+// ---------------------------------------------------------------------------------------------
+
+mod covcb2t2m2f {
+    use super::*;
+    use crate::gpu::native_frame::bindless::{ViewInfo, note_view};
+
+    fn info(word: u32, levels: (u32, u32), layers: (u32, u32), volume: bool) -> ViewInfo {
+        ViewInfo { image: vk::Image::from_raw(u64::from(word)), base: u64::from(word) << 8, levels, layers, aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume }
+    }
+
+    /// One draw of the rig: colour target `n` (an image of its own, so the view table the tests write never meets another test's), level
+    /// `level` of a chain of `max_mip + 1` levels, slices `slices`; the T# names levels `t.0..=t.1` and the view the store made for it holds
+    /// `tex_levels` and `tex_layers`; the stage's reach is `reach`. Returns the verdict, the log and the passes begun.
+    struct Case {
+        n: u64,
+        level: u32,
+        slices: (u32, u32),
+        t: (u32, u32),
+        tex_levels: (u32, u32),
+        tex_layers: (u32, u32),
+        reach: Option<LevelReach>,
+        volume: bool,
+    }
+
+    impl Case {
+        fn new(n: u64, level: u32, t: (u32, u32)) -> Self {
+            Case { n, level, slices: (0, 0), t, tex_levels: (t.0, t.1 - t.0 + 1), tex_layers: (0, 1), reach: None, volume: false }
+        }
+        fn word(&self) -> u32 {
+            0x2000_0000 + (self.n as u32) * 0x100 // (a base on the 64 KiB block of the target's swizzle mode: `target_base_unproven:colour`)
+        }
+        fn run(&self) -> (Verdict, Vec<String>, Vec<PassViews>) {
+            let _modes = crate::gpu::offer_modes::test_scope::without_device();
+            let word = self.word();
+            let base = u64::from(word) << 8;
+            let tex_view = 0xA000_0000 + self.n;
+            let mut r = rig();
+            script_textured(&mut r, word, 0x10_0100);
+            if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+                ps.resources[0] = Resolved::Image(Tsharp::decode(&[word, 0, 0, 9 << 28 | 0x924 | (self.t.0 << 12) | (self.t.1 << 16), 0, 0, 0, 0]));
+                if let Some(reach) = self.reach {
+                    ps.image_uses = vec![ImageUses { reach, ..Default::default() }];
+                }
+            }
+            r.imgs.views.push((word, tex_view));
+            note_view(vk::ImageView::from_raw(tex_view), info(word, self.tex_levels, self.tex_layers, self.volume));
+            let slice_count = self.slices.1 - self.slices.0 + 1;
+            // (The store's attachment view of the target: its one level and its slices.)
+            note_view(vk::ImageView::from_raw(u64::from(word)), info(word, (self.level, 1), (self.slices.0, slice_count), self.volume));
+            let mut regs = regs_with(base);
+            set(&mut regs, 0x28C6C, (self.level << 26) | self.slices.0 | (self.slices.1 << 13));
+            set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
+            let verdict = r.auto(&regs);
+            let passes = r.passes.borrow().clone();
+            (verdict, r.take(), passes)
+        }
+    }
+
+    fn shared(log: &[String], passes: &[PassViews], word: u32) -> bool {
+        let at = log.iter().any(|l| *l == format!("shared image {word}"));
+        assert_eq!(at, passes.first().is_some_and(|p| p.general[0]), "the recorder's use and the rendering's layout agree: {log:?}");
+        at
+    }
+
+    const WHOLE_LOD_ZERO: LevelReach = LevelReach { known: true, whole: false, gather: false, lo: 0, hi: 0 };
+
+    /// R1: every target level 0..8 against every T# level range, the stage's reach whole: the draw is taken exactly when the target's level
+    /// lies outside the T#'s levels, and then the texture is read in GENERAL while the attachment is held in GENERAL; a meeting one is refused.
+    #[test]
+    fn covcb2t2m2f_every_target_level_against_every_t_sharp_range() {
+        let mut n = 0;
+        let (mut taken, mut refused) = (0, 0);
+        for level in 0..8u32 {
+            for lo in 0..8u32 {
+                for hi in lo..8u32 {
+                    n += 1;
+                    let case = Case::new(n, level, (lo, hi));
+                    let (verdict, log, passes) = case.run();
+                    let word = case.word();
+                    if (lo..=hi).contains(&level) {
+                        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET), "level {level} T# {lo}..={hi}");
+                        refused += 1;
+                    } else {
+                        assert_eq!(verdict, Verdict::Done, "level {level} T# {lo}..={hi}");
+                        assert!(shared(&log, &passes, word), "{log:?}");
+                        let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+                        assert!(desc.contains("layout: GENERAL"), "{desc}");
+                        // The image's one use of the instance is the attachment's (a second, a read, would leave it in the read's layout).
+                        assert!(log.contains(&format!("use image {word} Color")), "{log:?}");
+                        assert!(!log.contains(&format!("use image {word} Read")), "{log:?}");
+                        taken += 1;
+                    }
+                }
+            }
+        }
+        assert!(taken > 0 && refused > 0, "{taken} {refused}");
+    }
+
+    /// R1: the reach narrows a T# that names more levels than the stage can sample; a linear filter's second level counts, since the access is
+    /// made even where its weight is 0 (Vulkan, "Image Level(s) Selection": d_lo = min(d_hi + 1, level_base + q)).
+    #[test]
+    fn covcb2t2m2f_reach_counts_the_zero_weight_level() {
+        // T# levels 0..=3, reach 0..=0 (a whole LOD 0): level 1 is the second level of a linear filter, level 2 and 3 are not read.
+        let mut c = Case::new(100, 1, (0, 3));
+        c.reach = Some(WHOLE_LOD_ZERO);
+        assert_eq!(c.run().0, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        for (n, level) in [(101, 2), (102, 3)] {
+            let mut c = Case::new(n, level, (0, 3));
+            c.reach = Some(WHOLE_LOD_ZERO);
+            let (verdict, log, passes) = c.run();
+            assert_eq!(verdict, Verdict::Done, "level {level}");
+            assert!(shared(&log, &passes, c.word()));
+        }
+        // Without a reach the whole view is read: every level of it meets.
+        for (n, level) in [(103, 1), (104, 2), (105, 3)] {
+            assert_eq!(Case::new(n, level, (0, 3)).run().0, Verdict::Skip(refusal::TEXTURE_IS_TARGET), "level {level}");
+        }
+        // A reach above the view's base: the T# names 2..=5, the stage reaches its offsets 1..=1, so levels 3 and 4: target 2 and 5 are free.
+        for (n, level, taken) in [(106, 2, true), (107, 3, false), (108, 4, false), (109, 5, true)] {
+            let mut c = Case::new(n, level, (2, 5));
+            c.reach = Some(LevelReach { known: true, whole: false, gather: false, lo: 1, hi: 1 });
+            assert_eq!(c.run().0 == Verdict::Done, taken, "level {level}");
+        }
+        // A view clamped to fewer levels than its T# names is read whole (nothing is assumed).
+        let mut c = Case::new(110, 3, (0, 3));
+        c.tex_levels = (0, 2);
+        c.reach = Some(WHOLE_LOD_ZERO);
+        assert_eq!(c.run().0, Verdict::Done, "level 3 is outside the view's two levels");
+        let mut c = Case::new(111, 1, (0, 3));
+        c.tex_levels = (0, 2);
+        c.reach = Some(WHOLE_LOD_ZERO);
+        assert_eq!(c.run().0, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+    }
+
+    /// R1 layers: the target is slice 2..=2; a T# view of layers 0..=1 is another subresource, 0..=2 meets it; a volume has one layer.
+    #[test]
+    fn covcb2t2m2f_colour_other_layer_binds_in_general() {
+        let mut c = Case::new(120, 0, (0, 0));
+        c.slices = (2, 2);
+        c.tex_layers = (0, 2);
+        let (verdict, log, passes) = c.run();
+        assert_eq!(verdict, Verdict::Done);
+        assert!(shared(&log, &passes, c.word()));
+        let mut c = Case::new(121, 0, (0, 0));
+        c.slices = (2, 2);
+        c.tex_layers = (0, 3);
+        assert_eq!(c.run().0, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        // The same layers of another level are disjoint.
+        let mut c = Case::new(122, 1, (0, 0));
+        c.slices = (2, 2);
+        c.tex_layers = (0, 3);
+        assert_eq!(c.run().0, Verdict::Done);
+        // A volume: slice 2 of level 0 and slices 0..=1 of level 0 are one subresource.
+        let mut c = Case::new(123, 0, (0, 0));
+        c.slices = (2, 2);
+        c.tex_layers = (0, 2);
+        c.volume = true;
+        assert_eq!(c.run().0, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        let mut c = Case::new(124, 1, (0, 0));
+        c.slices = (2, 2);
+        c.tex_layers = (0, 2);
+        c.volume = true;
+        assert_eq!(c.run().0, Verdict::Done);
+    }
+
+    /// R1: a view the table does not know (the store makes every view and notes it; a fixture that does not) meets: the refusal stays.
+    #[test]
+    fn covcb2t2m2f_a_view_without_a_record_meets() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        script_textured(&mut r, 0x2d09_8000, 0x10_0100);
+        assert_eq!(r.auto(&regs_with(0x2d09_8000 << 8)), Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+    }
+
+    /// R4: the image table, one entry that names levels `t.0..=t.1` of the target's image (the view the store made for it holds `view_levels`),
+    /// the target rendering level 1. Returns the log of the draw.
+    fn table_draw(n: u64, t: (u32, u32), view_levels: (u32, u32)) -> Vec<String> {
+        use rdna::analysis::{Plan, ResKind, Resource};
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let word = 0x2000_0000 + (n as u32) * 0x100;
+        let base = u64::from(word) << 8;
+        let mut r = rig();
+        r.live = true;
+        r.ring = 1;
+        let resource = |kind| Resource {
+            kind, dwords: Vec::new(), read: true, written: false, formatted: false, atomic: false,
+            table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+        };
+        let mut plan = Plan { resources: vec![resource(ResKind::ImageTable)], ..Plan::default() };
+        let view = 0xB000_0000 + n;
+        r.imgs.views = vec![(word, view)];
+        note_view(vk::ImageView::from_raw(view), info(word, view_levels, (0, 1), false));
+        note_view(vk::ImageView::from_raw(u64::from(word)), info(word, (1, 1), (0, 1), false));
+        let words = [word, 0, 0, 9 << 28 | 0x924 | (t.0 << 12) | (t.1 << 16), 0, 0, 0, 0];
+        let float = tr::bindless_sampled_binding(0, tr::NumClass::Float);
+        let slots = vec![(GfxStage::Pixel, 0, float), (GfxStage::Pixel, 1, tr::BINDLESS_SAMPLERS)];
+        let bindings = vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::ImageArray(0)), bind(2, BindingKind::Sampler(1))];
+        let named_bindings = vec![named(GfxStage::Pixel, 0, BindKind::ImageTable), named(GfxStage::Pixel, 1, BindKind::Sampler)];
+        plan.resources.push(resource(ResKind::Sampler));
+        plan.inst_res.insert(0, (0, Some(1)));
+        let vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+        let mut ps = io(0xbb, bindings, vec![Resolved::ImageTable(vec![Some(Tsharp::decode(&words))]), Resolved::Sampler([2, 0, 0, 0])]);
+        let pairs = tr::sampler_pairs(&plan);
+        let bind_at = tr::bind_info_offset(&plan) as usize;
+        ps.sgpr_data = vec![0x1234; bind_at];
+        ps.fixed_end = tr::presence_info_offset(&plan, true) as usize;
+        ps.presence_at = Some(tr::presence_info_offset(&plan, false) as usize);
+        ps.table_layouts = plan.resources.iter().enumerate().map(|(i, r)| {
+            (r.kind == ResKind::ImageTable).then(|| crate::gpu::native_frame::bindless::TableLayout::of(&plan, &pairs, i))
+        }).collect();
+        ps.pairs.push(PairRow { img: 0, smp: 1, at: tr::pair_block_offset(&plan) as usize, table: true, over_column: 1, plain: true, compare: false });
+        ps.sample_uses.push((0, 1, true, 1));
+        *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+        r.store = Store(Ok(bindless_program(named_bindings, slots, vec![])));
+        let mut regs = regs_with(base);
+        set(&mut regs, 0x28C6C, 1 << 26);
+        set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
+        assert_eq!(r.auto(&regs), Verdict::Done, "{:?}", r.holes.0);
+        r.take()
+    }
+
+    /// R4: a table entry on another level than the target's is bound (the instance holds the image in GENERAL); one that meets the target's
+    /// level is a failed entry (a null slot with its reason), the draw is taken either way, and the image is not shared for it.
+    #[test]
+    fn covcb2t2m2f_table_entry_disjoint_and_overlap() {
+        let shared = |log: &[String], n: u64| log.iter().any(|l| *l == format!("shared image {}", 0x2000_0000 + n * 0x100));
+        assert!(shared(&table_draw(300, (0, 0), (0, 1)), 300));
+        assert!(shared(&table_draw(301, (2, 3), (2, 2)), 301));
+        assert!(!shared(&table_draw(302, (0, 1), (0, 2)), 302), "level 1 is read and written");
+        assert!(!shared(&table_draw(303, (1, 1), (1, 1)), 303));
+    }
+
+    /// Must change nothing: an unrelated texture is read in SHADER_READ_ONLY_OPTIMAL with its Read use, the attachment is in the colour layout.
+    #[test]
+    fn covcb2t2m2f_unrelated_texture_changes_nothing() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+        assert!(r.passes.borrow().iter().all(|p| p.general == [false; 8]));
+        let log = r.take();
+        assert!(!log.iter().any(|l| l.starts_with("shared image")), "{log:?}");
+        assert!(log.contains(&"use image 4096 Read".to_string()), "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("SHADER_READ_ONLY_OPTIMAL"));
+    }
 }

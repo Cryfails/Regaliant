@@ -313,7 +313,7 @@ fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
     let mut im = store_for(t, d);
     im.active.surfaces.get_mut(&t.base).unwrap().note_stencil_fill(0x2f);
     im.refills.refill.stencil.insert(STENCIL);
-    let s = ViewInfo { base: DEPTH, image: vk::Image::null(), levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::STENCIL.as_raw() };
+    let s = ViewInfo { base: DEPTH, image: vk::Image::null(), levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::STENCIL.as_raw(), volume: false };
     let replaced = ViewInfo { image: vk::Image::from_raw(19), ..s };
     let arena = empty();
     let mut rec = NoteRecorder::default();

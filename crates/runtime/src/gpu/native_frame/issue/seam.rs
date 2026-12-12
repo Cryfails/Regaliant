@@ -515,8 +515,17 @@ impl ImageUse {
     pub fn color_level(image: vk::Image, level: u32, (first, count): (u32, u32)) -> Self {
         Self {
             image, aspect: vk::ImageAspectFlags::COLOR, usage: Use::Color,
-            intent: super::barrier::ImageIntent::ColorAttachment { level, first, count },
+            intent: super::barrier::ImageIntent::ColorAttachment { level, first, count, general: false },
         }
+    }
+
+    /// This use with its image held in GENERAL: a colour attachment of an image the draw also samples or stores to on other cells (levels or
+    /// layers). Any other use is unchanged.
+    pub fn shared(mut self) -> Self {
+        if let super::barrier::ImageIntent::ColorAttachment { level, first, count, .. } = self.intent {
+            self.intent = super::barrier::ImageIntent::ColorAttachment { level, first, count, general: true };
+        }
+        self
     }
 }
 

@@ -948,7 +948,7 @@ fn plane_t() -> [u32; 8] {
 }
 
 fn view_of(base: u64, levels: (u32, u32), layers: (u32, u32), aspect: vk::ImageAspectFlags) -> ViewInfo {
-    ViewInfo { image: vk::Image::null(), base, levels, layers, aspect: aspect.as_raw() }
+    ViewInfo { image: vk::Image::null(), base, levels, layers, aspect: aspect.as_raw(), volume: false }
 }
 
 #[test]

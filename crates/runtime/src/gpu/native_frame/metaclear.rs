@@ -117,6 +117,13 @@ fn meta_block(color: bool, elem_log2: u32, pipe_aligned: bool) -> (u32, u32, u32
     (size_log2 as u32, 1 << ((bits >> 1) + (bits & 1)), 1 << (bits >> 1))
 }
 
+/// One dimension of mip `i`: addrlib `Gfx10Lib::GetMipSize` (gfx10addrlib.h, read as web text from the Mesa addrlib source at sources.debian.org,
+/// mesa 26.3.2-2): `*pMipWidth = ShiftCeil(Max(mip0Width, 1u), mipId)`, with `ShiftCeil` (addrcommon.h) `(a >> b) + (((a & ((1 << b) - 1)) != 0) ? 1 : 0)`:
+/// the ceiling of the size over 2^i, not the floor (an odd size of 5 is 3 at mip 1, not 2).
+fn mip_dim(v: u32, i: u32) -> u32 {
+    ((u64::from(v.max(1)) + (1u64 << i) - 1) >> i) as u32
+}
+
 fn align_pow2(v: u32, a: u32) -> u64 {
     ((v as u64) + a as u64 - 1) & !(a as u64 - 1)
 }
@@ -146,7 +153,7 @@ pub fn dcc_size_chain(width: u32, height: u32, layers: u32, bytes: u32, sw_mode:
         // `offset` starts at one block for the tail; mips are laid from the first one before the tail down to level 0.
         let mut offset = if first_mip_in_tail == levels { 0 } else { block };
         for i in (0..first_mip_in_tail).rev() {
-            offset += blocks((width >> i).max(1), (height >> i).max(1)) * block;
+            offset += blocks(mip_dim(width, i), mip_dim(height, i)) * block;
         }
         offset
     };
@@ -159,7 +166,12 @@ pub fn htile_size(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_align
 }
 
 /// [`htile_size`] for a chain of `levels` mip levels: AMD AddrLib `Gfx10Lib::HwlComputeHtileInfo` with `numMipLevels` above 1 (read as web text from
-/// the AMD addrlib source in GPUOpen-Drivers/pal, `gfx10addrlib.cpp`): `offset` starts at one meta block when a mip tail exists (`firstMipIdInTail`
+/// the Mesa copy of addrlib, sources.debian.org mesa 26.3.2-2 `src/amd/addrlib/src/gfx10/gfx10addrlib.cpp`, as the page's text: the input check
+/// `swizzleMode != ADDR_SW_64KB_Z_X` (or `ADDR_SW_VAR_Z_X` with `m_blockVarSizeLog2 == 0`) or `hTileFlags.pipeAligned != TRUE` is `ADDR_INVALIDPARAMS`;
+/// `GetMetaBlkSize(Gfx10DataDepthStencil, ADDR_RSRC_TEX_2D, swizzleMode, 0, 0, TRUE, &metaBlk)`; `offset = (firstMipIdInTail == numMipLevels) ? 0 : metaBlkSize`;
+/// `for (INT_32 i = firstMipIdInTail - 1; i >= 0; i--)` with `GetMipSize(unalignedWidth, unalignedHeight, 1, i, ..)`, `PowTwoAlign(mipWidth, metaBlk.w)`,
+/// `mipSliceSize = pitchInM * heightInM * metaBlkSize`, `offset += mipSliceSize`; `sliceSize = offset`; `htileBytes = sliceSize * numSlices`, with no further
+/// alignment; the VAR_Z_X mode stays refused here: no RDNA2 variable block size is in the register sources). `offset` starts at one meta block when a mip tail exists (`firstMipIdInTail`
 /// below `numMipLevels`) and at 0 when it does not; each mip before the tail, from the last down to mip 0, takes its meta blocks
 /// (`PowTwoAlign` of the mip's size to the meta block, times the block size) and the slice size is the final offset; `htileBytes` is the slice size times
 /// `numSlices`. The same shape as [`dcc_size_chain`] with the HTILE meta block. `first_mip_in_tail` is `levels` when there is no tail.
@@ -175,7 +187,7 @@ pub fn htile_size_chain(width: u32, height: u32, layers: u32, sw_mode: u32, pipe
     } else {
         let mut offset = if first_mip_in_tail == levels { 0 } else { block };
         for i in (0..first_mip_in_tail).rev() {
-            offset += blocks((width >> i).max(1), (height >> i).max(1)) * block;
+            offset += blocks(mip_dim(width, i), mip_dim(height, i)) * block;
         }
         offset
     };

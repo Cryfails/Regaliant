@@ -1945,6 +1945,9 @@ pub struct PassViews {
     /// The rendering's `layerCount`: 1, or `Targets::layered` (every attachment view has exactly this many layers).
     pub layers: u32,
     pub colors: Vec<Option<(vk::ImageView, ColorLoad)>>,
+    /// The colour slots whose image the draws of the instance also sample or store to on other cells (`draw::Group::shared`): the attachment is
+    /// in GENERAL (`ImageIntent::ColorAttachment::general`, the layout the recorder holds the image in), not COLOR_ATTACHMENT_OPTIMAL.
+    pub general: [bool; 8],
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE for the sourced noninteger form): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).

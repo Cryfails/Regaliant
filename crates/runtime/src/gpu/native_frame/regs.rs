@@ -62,6 +62,12 @@ pub struct PartialTail {
     /// PARTIAL_TG_EN was clear and a NUM_THREAD_PARTIAL half held a count that is neither 0 nor the full count: taken as no effect (the bit is the
     /// enable), counted (`dispatch_partial_count_without_enable`).
     pub inert_count: bool,
+    /// An indirect dispatch with USE_THREAD_DIMENSIONS (covcomp3): the dimensions in threads are in GPU memory, so the last group's counts are made on
+    /// the device (the arguments job writes them into the command's SGPR block, `ring::CS_PARTIAL_FROM_BLOCK`); `counts` then holds only what the
+    /// registers say (PARTIAL_TG_EN), which the device remainders must equal.
+    pub indirect_dims: bool,
+    /// With `indirect_dims`: PARTIAL_TG_EN was set too, so the registers' `counts` (possibly all 0: whole last groups) must equal the device's remainders.
+    pub indirect_check: bool,
 }
 
 /// A saved context register file (the private context-state packet's push), with its proof bits.

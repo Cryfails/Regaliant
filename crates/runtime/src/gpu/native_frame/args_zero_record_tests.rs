@@ -45,7 +45,7 @@ fn the_args_job_passes_a_record_of_zero_count_or_zero_instances_unchanged_and_na
     }
     // The control: an indexed record past the buffer with a count and an instance is still refused (the kernel did run and does refuse).
     put(sp, 64, &[10, 1, 100, 0, 0]);
-    let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 20, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, limits: [65535; 3], local: [1; 3] };
+    let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 20, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0, limits: [65535; 3], local: [1; 3] };
     let jobs = vec![
         Job::args(base.clone(), (db, 0)),
         Job::args(ArgsJob { src: sa + 128, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 3, src_stride: 16, dst_stride: 16, index_elems: 0, ..base.clone() }, (db, 128)),

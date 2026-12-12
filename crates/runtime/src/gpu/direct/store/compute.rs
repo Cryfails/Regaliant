@@ -611,7 +611,7 @@ pub(super) fn lower_for_store(
     (result, receipt)
 }
 
-fn lower_offered_with(
+pub(super) fn lower_offered_with(
     capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool,
     addresses: bool, check_lanes: bool, offer: &tr::lodfeed::LodOffer,
     translate: impl FnOnce(&[u32], u64, Spec) -> Result<(Spec, shaders::Translated), Refusal>,
@@ -799,8 +799,8 @@ pub(crate) fn specialize(
         spec.lane_pad = true;
         translated = translate(&spec)?;
     }
-    // A translation that declined the partial-group word (`Output::partial_tail` false: wave-mask and subgroup-wave modes) made the module it makes
-    // without the flag, so the spec says so: the store never records a module as masking that does not.
+    // A translation that declined the partial-group word (`Output::partial_tail` false: a spec that is not bindless compute of more than one thread)
+    // made the module it makes without the flag, so the spec says so: the store never records a module as masking that does not.
     spec.partial_tail &= translated.out.partial_tail;
     Ok((spec, translated))
 }

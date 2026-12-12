@@ -2735,6 +2735,11 @@ fn observe_register_fields(regs: &Regs, prog: Option<&CsProgram>, initiator: u32
         if let Some((name, _)) = program_use_refusal(regs, prog) {
             out.push(Reason::own(name));
         }
+        // A partial last group (`Regs::tail`, set by `whole_launch` on the reader's canonical registers) runs only a program whose stored module takes
+        // the partial-group word (`partial_tail_module_unmasked` otherwise), as `registers_refusal` decides at the dispatch.
+        if let Some((name, _)) = dispatch_seal::partial_tail_program(&mut Evaluation::off(), &regs.tail, prog) {
+            out.push(Reason::own(name));
+        }
         if let Some((name, _)) = vgpr_refusal(regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask, prog, initiator & INITIATOR_W32 == 0) {
             out.push(Reason::own(name));
         }
@@ -2899,5 +2904,40 @@ mod tests {
         assert!(table_entry_fits(Some(ResSpec::Image { dim: ImageDim::CubeArray, class, depth: false }), &entry(11)));
         assert!(table_entry_fits(Some(ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }), &entry(11)));
         assert!(table_entry_fits(None, &entry(9)));
+    }
+
+    /// A survey of a partial last group (covcomp3, `Regs::tail` on the reader's canonical registers) names a stored program made without the
+    /// partial-group word, as the dispatch does; a program with the word, a whole launch and a program of one thread are not named.
+    #[test]
+    fn a_survey_of_a_partial_last_group_names_a_program_made_without_the_word() {
+        use crate::gpu::native_frame::regs::PartialTail;
+        let program = |masked: bool, local: [u32; 3]| CsProgram {
+            object: ComputeObject {
+                shader: Default::default(), set_layout: Default::default(), pipeline_layout: Default::default(), push: true, sgpr_pc: false,
+                bindless: false, addresses: false, lod_stats: false, local_size: local,
+            },
+            bindings: Vec::new(),
+            rsrc2: 0,
+            rsrc1: 0,
+            vgprs: Ok(rdna::vgprs::Extent { fixed: 0, relative: false }),
+            uses: Ok(Default::default()),
+            denorm32_left: false,
+            partial_tail: masked,
+        };
+        let named = |tail: PartialTail, prog: &CsProgram| {
+            let mut regs = Regs::new();
+            regs.tail = tail;
+            let mut out = Vec::new();
+            observe_register_fields(&regs, Some(prog), 0, &mut out);
+            out.iter().any(|r| r.name == refusal::PARTIAL_TAIL_MODULE_UNMASKED)
+        };
+        let counts = PartialTail { counts: [3, 0, 0], ..Default::default() };
+        let device = PartialTail { indirect_dims: true, ..Default::default() };
+        for tail in [counts, device] {
+            assert!(named(tail, &program(false, [8, 4, 2])), "{tail:?}");
+            assert!(!named(tail, &program(true, [8, 4, 2])), "{tail:?}");
+            assert!(!named(tail, &program(false, [1, 1, 1])), "{tail:?}: a group of one thread has no partial group");
+        }
+        assert!(!named(PartialTail::default(), &program(false, [8, 4, 2])), "a launch of whole groups takes any program");
     }
 }

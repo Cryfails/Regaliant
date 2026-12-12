@@ -599,7 +599,7 @@ pub mod name {
     /// Census counts of the second pass of the compute dispatch registers (`compute::launch_rule_notes`, covcomp2): dispatch initiator bits 12 (RESERVED)
     /// and 14 (RESTORE), taken as no effect (best evidence, owner G391: named by Mesa and Linux, no source gives an effect); a dispatch whose last
     /// thread group is partial and was launched the PC way (`compute::whole_launch`, `Launch::Tail`); NUM_THREAD_PARTIAL halves with PARTIAL_TG_EN clear,
-    /// taken as no effect (the bit is the enable); and an indirect dispatch in threads, whose last group is not known to the CPU (the named gap).
+    /// taken as no effect (the bit is the enable); and an indirect dispatch in threads, whose last group the device makes (covcomp3: the arguments job writes the counts the module reads; a count, not a gap).
     pub const DISPATCH_INITIATOR_RESERVED_INERT: &str = "dispatch_initiator_reserved_inert";
     pub const DISPATCH_INITIATOR_RESTORE_INERT: &str = "dispatch_initiator_restore_inert";
     pub const DISPATCH_PARTIAL_TAIL: &str = "dispatch_partial_tail";

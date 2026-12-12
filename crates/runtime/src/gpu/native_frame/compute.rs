@@ -465,47 +465,7 @@ fn registers_refusal_with(
 /// register reads, three ands and one compare while all four fields are zero (every dispatch of the saved frames); a nonzero field adds
 /// one field test and one test of the program record's flags (no code is read at a dispatch).
 pub fn program_use_refusal(regs: &Regs, prog: &CsProgram) -> Option<(&'static str, u32)> {
-    let c = checks();
-    let rsrc1 = regs.get(Space::Sh, REG_RSRC1) & c.use_rsrc1;
-    let rsrc2 = regs.get(Space::Sh, REG_RSRC2) & c.use_rsrc2;
-    let rsrc3 = regs.get(Space::Sh, REG_RSRC3) & c.use_rsrc3;
-    let field = |name: &str| FIELDS.iter().find(|f| f.name == name).map_or(0, Field::address);
-    // A source operand that is a trap temporary (TTMP0..15) holds the trap handler's values, which a launch does not give (RDNA2 ISA 3.10, 3.12):
-    // refused whatever PRIV says (a write is ignored without PRIV, ISA 3.10, and the translation drops it: `T::set_sreg`). One flag test of the record.
-    if prog.uses.is_ok_and(|u| u.ttmp_read) {
-        return Some((refusal::TTMP_READ_UNPRIVILEGED, field("COMPUTE_PGM_RSRC1.PRIV")));
-    }
-    if rsrc1 | rsrc2 | rsrc3 == 0 {
-        return None;
-    }
-    let on = |name: &str| {
-        let f = FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
-        regs.get(Space::Sh, f.index) & f.mask() != 0
-    };
-    // A program that could not be scanned is refused by the name of why, for the fields that need the scan.
-    let scanned = |name: &str| prog.uses.map_err(|why| (why, field(name)));
-    if on("COMPUTE_PGM_RSRC1.PRIV") {
-        let uses = match scanned("COMPUTE_PGM_RSRC1.PRIV") { Ok(u) => u, Err(e) => return Some(e) };
-        if uses.names_ttmp || uses.reads_hw_state {
-            return Some((refusal::PRIV_TRAP_HANDLER_MODE, field("COMPUTE_PGM_RSRC1.PRIV")));
-        }
-    }
-    if on("COMPUTE_PGM_RSRC1.FWD_PROGRESS") {
-        let uses = match scanned("COMPUTE_PGM_RSRC1.FWD_PROGRESS") { Ok(u) => u, Err(e) => return Some(e) };
-        if uses.memory_read_loop {
-            return Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS")));
-        }
-    }
-    if on("COMPUTE_PGM_RSRC2.SCRATCH_EN") {
-        let uses = match scanned("COMPUTE_PGM_RSRC2.SCRATCH_EN") { Ok(u) => u, Err(e) => return Some(e) };
-        if uses.scratch_touched {
-            return Some((refusal::SCRATCH_OFFSET_READ, field("COMPUTE_PGM_RSRC2.SCRATCH_EN")));
-        }
-    }
-    if on("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT") && !prog.vgprs.is_ok_and(|e| !e.relative) {
-        return Some((refusal::SHARED_VGPR_REACHABLE, field("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT")));
-    }
-    None
+    dispatch_seal::program_use(&mut Evaluation::off(), regs, prog)
 }
 
 fn field_refusal(regs: &Regs, f: &Field, prog: Option<&CsProgram>) -> Option<(&'static str, u32)> {
@@ -984,6 +944,7 @@ pub fn launch_rule_notes(initiator: u32, tail: &PartialTail, indirect: bool, mut
     if tail.inert_count {
         note(name::DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE);
     }
+    // An indirect launch with thread dimensions is carried (`PartialTail::indirect_dims`: the device writes the counts, covcomp3); the line counts it.
     if indirect && initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
         note(name::DISPATCH_INDIRECT_THREAD_DIMS_TAIL);
     }
@@ -1002,7 +963,8 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
 /// last group (a count of 1 to the full count minus one) is the PC way: the dispatch's push word carries the counts, the translated compute program
 /// starts the invocations past them with EXEC 0, and the launch is split so the last groups alone have the word set (`Launch::Tail`).
 /// A launch the rule does not take (all three counts 0 with the bit set, a count above the full count, thread dimensions that disagree with the
-/// counts, an indirect launch with a partial count) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`).
+/// counts) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`). An indirect launch (covcomp3) carries its
+/// counts too: PARTIAL_TG_EN counts apply to the launch's last group, and thread dimensions (GPU memory) give counts the arguments job makes on the device.
 /// Cost per dispatch: three register reads, two ors and one compare for a dispatch in groups with no partial half (every dispatch of the saved frames);
 /// a dimension in threads adds three remainders; a copy of the register file only for a dispatch that carries a half or thread dimensions.
 pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) -> Option<(Result<DispatchPacket, &'static str>, Regs)> {
@@ -1206,14 +1168,12 @@ pub mod refusal {
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
-    /// A dispatch with a partial last thread group whose stored program does not mask it (`CsProgram::partial_tail`: a module made without the
-    /// per-dispatch partial-group word, or one the translator declined it for): every invocation of the last group would run.
+    /// A dispatch with a partial last thread group whose stored program does not take it (`CsProgram::partial_tail`: a module made without the
+    /// per-dispatch partial-group word): every invocation of the last group would run. Since covcomp3 every bindless compute module of a group of more
+    /// than one thread takes the word (lane-layout programs, thread-group size words, wave-mask and subgroup-wave modules included; the
+    /// partial-group lane layout refusal of covcomp2 is retired), so this stays only for the plain, non-bindless form, which has no fixed push range to
+    /// read the word from (the game's stored programs are all bindless: census line `COVCOMP3 bindless_records`).
     pub const PARTIAL_TAIL_MODULE_UNMASKED: &str = "partial_tail_module_unmasked";
-    /// A dispatch with a partial last thread group whose program's result can depend on which invocations share a wave (`reguse::Uses::lane_layout`:
-    /// lane reads, DPP, permlanes, `ds_swizzle`/`ds_permute`/`ds_bpermute`, `v_mbcnt`, `v_writelane`, `ds_append`/`ds_consume`, a lane mask read as data)
-    /// or that takes the thread group size word (RSRC2.TG_SIZE_EN, whose wave count is the group's): no AMD text says how the threads of a partial
-    /// group are packed into waves, so the console's result is not known.
-    pub const PARTIAL_GROUP_LANE_LAYOUT: &str = "partial_group_lane_layout";
     /// The program reads a trap temporary (TTMP0..15) as a source operand: a launch gives them no value (RDNA2 ISA 3.10, 3.12) and nothing here holds a
     /// trap handler's values. Census (covcomp2, the whole game's 8981 compute programs in 6430 files): 0 programs read a TTMP as a source, so the refusal
     /// is unreachable for the game and no kind of it is built; 479 programs write a TTMP only, which is a no-op without PRIV (ISA 3.10, the translation drops
@@ -1312,6 +1272,11 @@ pub mod refusal {
     /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
     /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
+    /// An indirect dispatch with USE_THREAD_DIMENSIONS and PARTIAL_TG_EN whose GPU-written thread dimensions leave last-group counts (the dimension
+    /// modulo the local size, per axis) that differ from the registers' NUM_THREAD_PARTIAL counts (covcomp3): the args job launches nothing and the
+    /// device names it after the fence. No source says which of the two the console takes (RADV writes both from one dimension, so they agree
+    /// there), so neither is guessed (the direct form, whose dimensions the CPU knows, refuses the same case: `partial_group`).
+    pub const INDIRECT_PARTIAL_COUNTS_DISAGREE: &str = "indirect_partial_counts_disagree";
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
     /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
     /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:
@@ -2271,7 +2236,7 @@ impl ComputeConsumer {
             return Err(Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
         }
         // This consumer (the M1 seam's, parked) builds no launch: a partial last group (`whole_launch`) stays refused here.
-        if regs.tail.counts != [0; 3] {
+        if regs.tail.counts != [0; 3] || regs.tail.indirect_dims {
             return Err(Verdict::Skip(refusal::PARTIAL_GROUP));
         }
         if local != prog.object.local_size || !rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), prog.rsrc2) {
@@ -2684,7 +2649,10 @@ pub enum Launch {
     /// axis in `partial` (0: that axis' last group is whole). Recorded as up to eight `vkCmdDispatchBase` (`tail_split`), the partial-group push word
     /// set for the sub-launches that hold last groups.
     Tail { start: [u32; 3], count: [u32; 3], partial: [u32; 3] },
-    Indirect { buffer: vk::Buffer, offset: u64 },
+    /// `vkCmdDispatchIndirect`, with the partial-group push word (`ring::PUSH_CS_PARTIAL`) pushed first when it is not 0 (covcomp3): an indirect launch with
+    /// thread dimensions or PARTIAL_TG_EN counts is one launch whose last groups the module finds itself (`ring::CS_PARTIAL_BY_LAST_GROUP`, and
+    /// `ring::CS_PARTIAL_FROM_BLOCK` for the counts the arguments job wrote), so the launch is not split.
+    Indirect { buffer: vk::Buffer, offset: u64, word: u32 },
 }
 
 /// The sub-launches of a `Launch::Tail`: (first group, group count, partial-group push word) for each subset of the partial axes, the groups with
@@ -2713,6 +2681,24 @@ pub fn tail_split(start: [u32; 3], count: [u32; 3], partial: [u32; 3]) -> Vec<([
         }
     }
     out
+}
+
+/// The registers' partial counts of an indirect dispatch as the push word's fields (`ring::PUSH_CS_PARTIAL`: 10 bits an axis).
+pub fn indirect_registers_word(tail: &PartialTail) -> u32 {
+    tail.counts.iter().enumerate().fold(0, |w, (k, &c)| w | c << (rc::CS_PARTIAL_BITS * k as u32))
+}
+
+/// The push word of an indirect launch with a partial last group (covcomp3): PARTIAL_TG_EN counts apply in the launch's last group on each axis
+/// (`ring::CS_PARTIAL_BY_LAST_GROUP`, a launch with a count of 0 on every axis has none: the word 0); thread dimensions give the counts on the device
+/// (`ring::CS_PARTIAL_FROM_BLOCK`, with the last-group bit). A launch of whole groups: 0, which changes nothing.
+pub fn indirect_tail_word(tail: &PartialTail) -> u32 {
+    if tail.indirect_dims {
+        rc::CS_PARTIAL_FROM_BLOCK | rc::CS_PARTIAL_BY_LAST_GROUP
+    } else if tail.counts != [0; 3] {
+        indirect_registers_word(tail) | rc::CS_PARTIAL_BY_LAST_GROUP
+    } else {
+        0
+    }
 }
 
 /// The device side of a dispatch (a fake in the tests).
@@ -5487,7 +5473,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // refusal order. Strict and live keep the mask fast path.
             FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
                 compute_decision!(trace, epoch0, REGISTER_FIELD, check_compute_field(regs, f, Some(&prog)))
-            }).or_else(|| program_use_refusal(regs, &prog)).or_else(|| {
+            }).or_else(|| compute_decision!(trace, epoch0, PROGRAM_USE, program_use(regs, &prog))).or_else(|| {
                 compute_decision!(trace, epoch0, PARTIAL_PROGRAM, partial_tail_program(&regs.tail, &prog))
             }).or_else(|| {
                 let field = regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask;
@@ -6809,12 +6795,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 guest,
                 form: rdna::kernels::ARGS_FORM_DISPATCH,
                 count: 1,
-                flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 },
+                // A launch with a partial last group (covcomp3): the device writes the thread-dimension remainders where the module reads them
+                // (`ring::CS_TAIL_DWORD`, the address patched below once the block has its place), after the registers' counts when PARTIAL_TG_EN gave some.
+                flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 }
+                    | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 }
+                    | if regs.tail.indirect_dims && regs.tail.indirect_check { rdna::kernels::ARGS_TAIL_CHECK } else { 0 },
                 src_stride: 12,
                 dst_stride: 12,
                 index_elems: 0,
                 count_src: 0,
-                count_dst: 0,
+                count_dst: 0, tail_dst: 0, partial: indirect_registers_word(&regs.tail),
                 limits: self.gpu.max_group_count(),
                 local,
             };
@@ -6870,8 +6860,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
+        // The partial-group push word of an indirect launch (covcomp3): the counts and where they apply, or where the device wrote them.
+        let indirect_word = indirect_tail_word(&regs.tail);
+        if regs.tail.indirect_dims && let Some(args) = jobs.iter_mut().find(|j| j.kind == super::resolve::Kind::Args).and_then(|j| j.args.as_mut()) {
+            // The dword of the command's SGPR block the module reads (`ring::CS_TAIL_DWORD`): written by the arguments job, never read by the CPU.
+            args.tail_dst = self.gpu.address_of(ring).map_err(Why::new)? + ring_at + 4 * u64::from(rc::CS_TAIL_DWORD);
+        }
         let launch = match launch_args {
-            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
+            Some((buffer, offset)) => Launch::Indirect { buffer, offset, word: indirect_word },
             // A partial last group (`whole_launch`): the module masks the invocations past its counts and the last groups carry them.
             None if regs.tail.counts != [0; 3] && !count.contains(&0) => Launch::Tail { start, count, partial: regs.tail.counts },
             None if start != [0, 0, 0] => Launch::Base { start, count },
@@ -7387,7 +7383,7 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
     for (seq, launch, unranged, provenance, proof) in [
         (1, Launch::Direct([1, 1, 1]), false, Predication::Unconditional, Some((range(0x1004, 4), None))),
         (2, Launch::Base { start: [1, 0, 0], count: [1, 1, 1] }, false, Predication::Unconditional, Some((range(0x1004, 4), None))),
-        (3, Launch::Indirect { buffer: vk::Buffer::from_raw(5), offset: 0 }, false, Predication::Unconditional, None),
+        (3, Launch::Indirect { buffer: vk::Buffer::from_raw(5), offset: 0, word: 0 }, false, Predication::Unconditional, None),
         (4, Launch::Direct([1, 1, 1]), true, Predication::Unconditional, Some((range(0x1004, 4), None))),
         (5, Launch::Direct([1, 0, 1]), false, Predication::Unconditional, None),
         (6, Launch::Direct([1, 1, 1]), false, Predication::Unproved, Some((range(0x1004, 4), None))),
@@ -7981,7 +7977,12 @@ unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layo
                     device.cmd_dispatch_base(cb, base[0], base[1], base[2], n[0], n[1], n[2]);
                 }
             }
-            Launch::Indirect { buffer, offset } => device.cmd_dispatch_indirect(cb, buffer, offset),
+            Launch::Indirect { buffer, offset, word } => {
+                if word != 0 {
+                    device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
+                }
+                device.cmd_dispatch_indirect(cb, buffer, offset)
+            }
         }
     }
 }

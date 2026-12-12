@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
             let job = Job::args(ArgsJob {
                 src: device + 16, guest: range.base, form: rdna::kernels::ARGS_FORM_DISPATCH,
                 count: 1, flags: if local.is_some() { rdna::kernels::ARGS_THREAD_DIMS } else { 0 },
-                src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0,
+                src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0,
                 limits, local: local.unwrap_or([1; 3]),
             }, (dst, offset));
             let request = ArgsRequest { job: 0, range, limits, local, writers };
@@ -1888,7 +1888,7 @@ pub(crate) mod tests {
                     c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                     match launch {
                         Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
-                        Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
+                        Launch::Indirect { buffer, offset, .. } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
                         Launch::Base { start, count } | Launch::Tail { start, count, .. } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
                     }
                 }
@@ -2053,9 +2053,9 @@ pub(crate) mod tests {
             rec.buffer_use(BufRef { buffer: guest, offset: 228, len: 24 }, crate::gpu::native_frame::issue::seam::Use::Indirect);
             for (seq, launch) in [
                 (20, Launch::Direct([1; 3])),
-                (21, Launch::Indirect { buffer: guest, offset: 240 }),
+                (21, Launch::Indirect { buffer: guest, offset: 240, word: 0 }),
                 (22, Launch::Base { start: [1, 0, 0], count: [1; 3] }),
-                (23, Launch::Indirect { buffer: guest, offset: 228 }),
+                (23, Launch::Indirect { buffer: guest, offset: 228, word: 0 }),
             ] {
                 let at = At { queue: 0, submit: 1, seq, packet: 0 };
                 let cb = rec.cmd();

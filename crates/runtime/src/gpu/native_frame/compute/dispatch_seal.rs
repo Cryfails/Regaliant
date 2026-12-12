@@ -689,8 +689,10 @@ pub(super) const PARTIAL_TAIL: RowKey<'static> = RowKey {
 ///   PARTIAL_TG_EN also set the two must agree, else refused `partial_group`.
 /// * PARTIAL_TG_EN clear: the NUM_THREAD_PARTIAL halves are not read (the bit is the enable, and RADV writes the full count there); counted
 ///   (`PartialTail::inert_count`) when one holds a count that is neither 0 nor the full count.
-/// * An indirect dispatch has no CPU-known last group: a count the enable bit gives on one is refused `partial_group`; thread dimensions in GPU
-///   memory are the named gap `dispatch_indirect_thread_dims_tail` (counted, `launch_rule_notes`).
+/// * An indirect dispatch has no CPU-known last group (covcomp3): the counts PARTIAL_TG_EN gives apply to the launch's last group on each axis
+///   (`wifcomp.dispatch.partial_tail.indirect_counts`, push word bit `ring::CS_PARTIAL_BY_LAST_GROUP`); thread dimensions in GPU memory give
+///   counts the arguments job makes on the device and the module reads from the SGPR block (`...indirect_dims`, `ring::CS_PARTIAL_FROM_BLOCK`;
+///   with PARTIAL_TG_EN too, the job checks the two agree, named hole `CODE_ARGS_PARTIAL_DISAGREES`). No CPU read of GPU memory.
 /// A count is at most 1023 (a last group has fewer threads than the group, and a group has at most 1024), so the push word's 10-bit fields hold it.
 /// Cost: a few compares per dispatch with a nonzero half or thread dimensions; the dispatches of the saved frames take the first compare.
 #[inline(always)]
@@ -714,11 +716,13 @@ fn decide_partial_tail_of<P: EvaluationPolicy>(
             return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.out_of_range", Err(refusal::PARTIAL_GROUP));
         }
         counts = std::array::from_fn(|k| if half[k] == full[k] { 0 } else { half[k] });
-        if dim.is_none() && counts != [0; 3] {
-            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect", Err(refusal::PARTIAL_GROUP));
-        }
     } else {
         inert_count = (0..3).any(|k| half[k] != 0 && half[k] != full[k]);
+    }
+    if thread && dim.is_none() {
+        // An indirect launch with thread dimensions: the dimensions are GPU-written, so the last group's counts are made on the device
+        // (`ArgsJob::tail_dst`, `ring::CS_PARTIAL_FROM_BLOCK`); the registers' counts, when PARTIAL_TG_EN gave some, are checked against them there.
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_dims", Ok(PartialTail { counts, inert_count, indirect_dims: true, indirect_check: enable }));
     }
     if thread && let Some(dim) = dim {
         let cut: [u32; 3] = std::array::from_fn(|k| dim[k] % full[k]);
@@ -727,10 +731,14 @@ fn decide_partial_tail_of<P: EvaluationPolicy>(
         }
         counts = cut;
     }
-    if counts != [0; 3] {
-        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.tail", Ok(PartialTail { counts, inert_count }))
+    if counts != [0; 3] && dim.is_none() {
+        // PARTIAL_TG_EN counts on an indirect launch: the groups are GPU-written, the counts apply to the launch's last group on each axis
+        // (`ring::CS_PARTIAL_BY_LAST_GROUP`).
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_counts", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
+    } else if counts != [0; 3] {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.tail", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
     } else if inert_count {
-        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(PartialTail { counts, inert_count }))
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
     } else {
         rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.whole", Ok(PartialTail::default()))
     }
@@ -759,27 +767,30 @@ pub(super) const PARTIAL_PROGRAM: RowKey<'static> = RowKey {
 /// a partial last group would change (RDNA 2 ISA, COMPUTE_PGM_RSRC2).
 pub(in crate::gpu::native_frame) const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
 
-/// A launch with a partial last group runs only a program whose module masks it (`CsProgram::partial_tail`: the module reads the partial-group
-/// push word) and whose result cannot depend on which invocations share a wave (`reguse::Uses::lane_layout`, no AMD text says how the threads of a
-/// partial group are packed into waves), with no thread group size word (RSRC2.TG_SIZE_EN: the wave count in it is the group's, ISA 3.12.2).
-/// A launch of whole groups takes none of these. Cost: one compare of three words per dispatch; the program checks only for a partial launch.
+/// A launch with a partial last group (counts from the registers, or the device's, `PartialTail::indirect_dims`) runs a program whose module takes
+/// the partial-group push word (`CsProgram::partial_tail`: every bindless compute module of a group of more than one thread, wave-mask and
+/// subgroup-wave modes and lane-layout programs included: the module gives a tail group the packed layout of `rdna::translate::partial_tail`, whose
+/// packing of the waves is best evidence, named `partial_group_packed`). A launch of whole groups takes any program. A program of one thread has no
+/// partial group (its module has no word, and no launch of it can leave a last group short). `unmasked` stays for a stored program made without
+/// the word (the plain, non-bindless form has no fixed push range to read it from; the stored programs of the game are bindless).
+/// Cost: one compare of three words and two flags per dispatch; the program checks only for a partial launch.
 #[inline(always)]
 fn decide_partial_tail_program<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
     tail: &PartialTail,
     prog: &CsProgram,
 ) -> Option<(&'static str, u32)> {
-    if tail.counts == [0; 3] {
+    if tail.counts == [0; 3] && !tail.indirect_dims {
         return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.whole", None);
     }
     if !prog.partial_tail {
+        if prog.object.local_size.iter().map(|&x| x.max(1)).product::<u32>() == 1 {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.one_thread", None);
+        }
         return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.unmasked", Some((refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0)));
     }
     match prog.uses {
         Err(why) => rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.unscanned", Some((why, 0))),
-        Ok(uses) if uses.lane_layout || prog.rsrc2 & RSRC2_TG_SIZE_EN != 0 => {
-            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.lane_layout", Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0)))
-        }
         Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.carried", None),
     }
 }
@@ -792,6 +803,78 @@ pub(super) fn partial_tail_program<P: EvaluationPolicy>(
 ) -> Option<(&'static str, u32)> {
     let decision = decide_partial_tail_program(evaluation, tail, prog);
     rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.partial_tail.program.use", decision)
+}
+
+pub(super) const PROGRAM_USE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::program_use_refusal",
+    check: "dispatch.program_use",
+    part: "0",
+    prerequisite: "dispatch selected",
+};
+
+/// The `FieldRule::ProgramUse` fields (PRIV, FWD_PROGRESS, SCRATCH_EN, SHARED_VGPR_CNT) and a trap temporary read: each nonzero value passes for a
+/// program whose code cannot see it (`reguse`, the record's `uses`) and is refused by its own name for a program that can.
+/// * A source operand that is a trap temporary (TTMP0..15) holds the trap handler's values, which a launch does not give (RDNA2 ISA 3.10, 3.12):
+///   refused whatever PRIV says (`ttmp_read_unprivileged`). Census (covcomp3, 8981 programs): 0 read a TTMP, 479 write one only; the PS5's
+///   result is unknowable from any source read (the ISA gives a handler's values, a launch has none), so the named refusal stays.
+/// * PRIV with a TTMP name or a hardware-state read: `priv_trap_handler_mode` (PRIV set in 0 headers).
+/// * FWD_PROGRESS with a backward loop over a memory read: `fwd_progress_memory_read_loop` (0 headers set the bit: 0 programs reach it; Vulkan
+///   gives no forward-progress guarantee between invocations of a dispatch, so no PC way makes a cross-wave spin run).
+/// * SCRATCH_EN with a scratch-offset read: `scratch_offset_read`; SHARED_VGPR_CNT with a reachable shared VGPR: `shared_vgpr_reachable`.
+/// Cost per dispatch: three register reads, three ands and one compare while all four fields are zero (every dispatch of the saved frames); a
+/// nonzero field adds one field test and one test of the program record's flags (no code is read at a dispatch).
+#[inline(always)]
+fn decide_program_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+    prog: &CsProgram,
+) -> Option<(&'static str, u32)> {
+    let c = checks();
+    let rsrc1 = regs.get(Space::Sh, REG_RSRC1) & c.use_rsrc1;
+    let rsrc2 = regs.get(Space::Sh, REG_RSRC2) & c.use_rsrc2;
+    let rsrc3 = regs.get(Space::Sh, REG_RSRC3) & c.use_rsrc3;
+    let field = |name: &str| FIELDS.iter().find(|f| f.name == name).map_or(0, Field::address);
+    if prog.uses.is_ok_and(|u| u.ttmp_read) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.ttmp_read", Some((refusal::TTMP_READ_UNPRIVILEGED, field("COMPUTE_PGM_RSRC1.PRIV"))));
+    }
+    if rsrc1 | rsrc2 | rsrc3 == 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.none", None);
+    }
+    let on = |name: &str| {
+        let f = FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
+        regs.get(Space::Sh, f.index) & f.mask() != 0
+    };
+    // A program that could not be scanned is refused by the name of why, for the first field that needs the scan (PRIV, FWD_PROGRESS, SCRATCH_EN).
+    let scanned = ["COMPUTE_PGM_RSRC1.PRIV", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", "COMPUTE_PGM_RSRC2.SCRATCH_EN"].into_iter().find(|name| on(name));
+    if let (Some(name), Err(why)) = (scanned, prog.uses) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.unscanned", Some((why, field(name))));
+    }
+    if let Ok(uses) = prog.uses {
+        if on("COMPUTE_PGM_RSRC1.PRIV") && (uses.names_ttmp || uses.reads_hw_state) {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.priv_trap_handler", Some((refusal::PRIV_TRAP_HANDLER_MODE, field("COMPUTE_PGM_RSRC1.PRIV"))));
+        }
+        if on("COMPUTE_PGM_RSRC1.FWD_PROGRESS") && uses.memory_read_loop {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.fwd_progress_loop", Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS"))));
+        }
+        if on("COMPUTE_PGM_RSRC2.SCRATCH_EN") && uses.scratch_touched {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.scratch_read", Some((refusal::SCRATCH_OFFSET_READ, field("COMPUTE_PGM_RSRC2.SCRATCH_EN"))));
+        }
+    }
+    if on("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT") && !prog.vgprs.is_ok_and(|e| !e.relative) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.shared_vgpr", Some((refusal::SHARED_VGPR_REACHABLE, field("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT"))));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.program_use.pass", None)
+}
+
+#[inline(always)]
+pub(super) fn program_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+    prog: &CsProgram,
+) -> Option<(&'static str, u32)> {
+    let decision = decide_program_use(evaluation, regs, prog);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.program_use.use", decision)
 }
 
 pub(super) const INDIRECT_START: RowKey<'static> = RowKey {

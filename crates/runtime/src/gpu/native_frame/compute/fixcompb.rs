@@ -804,6 +804,7 @@ pub(crate) fn fixcompb_fixture_batch() -> WitnessBatch {
     overwrite_operands(&mut cases);
     register_domains(&mut cases);
     partial_tail_inputs(&mut cases);
+    program_use_inputs(&mut cases);
     proof_operands(&mut cases);
     native_sampler_inputs(&mut cases);
     native_recording_inputs(&mut cases);
@@ -819,7 +820,8 @@ fn partial_tail_inputs(cases: &mut Cases) {
     let full = [8u32, 4, 2];
     let words = |half: [u32; 3]| -> [u32; 3] { std::array::from_fn(|k| (half[k] << 16) | full[k]) };
     let (en, thread) = (INITIATOR_PARTIAL_TG_EN, INITIATOR_USE_THREAD_DIMENSIONS);
-    let tail = |counts: [u32; 3], inert_count: bool| Ok(PartialTail { counts, inert_count });
+    let tail = |counts: [u32; 3], inert_count: bool| Ok(PartialTail { counts, inert_count, ..Default::default() });
+    let indirect_dims = |counts: [u32; 3], inert_count: bool, indirect_check: bool| Ok(PartialTail { counts, inert_count, indirect_dims: true, indirect_check });
     let groups = Some([3, 2, 1]);
     let dim = Some([19, 4, 3]);
     let domain = || varied("PARTIAL_TG_EN, USE_THREAD_DIMENSIONS and the NUM_THREAD_PARTIAL halves", "each form");
@@ -838,12 +840,20 @@ fn partial_tail_inputs(cases: &mut Cases) {
         (en, [3, 0, 2], groups, Err(refusal::PARTIAL_GROUP)),
         (en, [9, 4, 2], groups, Err(refusal::PARTIAL_GROUP)),
         (en, [8, 5, 2], groups, Err(refusal::PARTIAL_GROUP)),
-        (en, [3, 4, 2], None, Err(refusal::PARTIAL_GROUP)),
+        // An indirect launch (no CPU dimensions): PARTIAL_TG_EN counts apply to its last groups, on the device (covcomp3).
+        (en, [3, 4, 2], None, tail([3, 0, 0], false)),
         (en, [8, 4, 2], None, tail([0; 3], false)),
+        (en, [0, 0, 0], None, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
+        (en, [9, 4, 2], None, Err(refusal::PARTIAL_GROUP)),
         // The dimensions in threads: the remainder of each axis is the last group's count.
         (thread, [0, 0, 0], dim, tail([3, 0, 1], false)),
         (thread, [0, 0, 0], Some([16, 8, 4]), tail([0; 3], false)),
-        (thread, [0, 0, 0], None, tail([0; 3], false)),
+        // Thread dimensions on an indirect launch: the device makes the counts (the dimensions are GPU memory).
+        (thread, [0, 0, 0], None, indirect_dims([0; 3], false, false)),
+        (thread | en, [3, 4, 1], None, indirect_dims([3, 0, 1], false, true)),
+        (thread | en, [8, 4, 2], None, indirect_dims([0; 3], false, true)),
+        (thread | en, [0, 0, 0], None, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
+        (thread, [5, 0, 0], None, indirect_dims([0; 3], true, false)),
         (thread | en, [3, 4, 1], dim, tail([3, 0, 1], false)),
         (thread | en, [4, 4, 1], dim, Err(refusal::PARTIAL_GROUP)),
         (thread, [5, 0, 0], dim, tail([3, 0, 1], true)),
@@ -855,21 +865,90 @@ fn partial_tail_inputs(cases: &mut Cases) {
     let unmasked = program(Vec::new());
     let mut lanes = masked.clone();
     lanes.uses = Ok(reguse::Uses { lane_layout: true, ..Default::default() });
+    let mut one_thread = unmasked.clone();
+    one_thread.object.local_size = [1; 3];
     let mut size_word = masked.clone();
     size_word.rsrc2 |= super::dispatch_seal::RSRC2_TG_SIZE_EN;
     let mut unscanned = masked.clone();
     unscanned.uses = Err("program_use_decode_failed");
     let whole = PartialTail::default();
-    let some = PartialTail { counts: [3, 0, 0], inert_count: false };
+    let some = PartialTail { counts: [3, 0, 0], ..Default::default() };
+    let indirect_tail = PartialTail { indirect_dims: true, ..Default::default() };
     for (tail, prog, expected) in [
         (whole, &unmasked, None),
         (some, &masked, None),
         (some, &unmasked, Some((refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0))),
-        (some, &lanes, Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0))),
-        (some, &size_word, Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0))),
+        // Lane-layout programs and thread-group size words are taken: the module makes the tail group's lanes and size word (covcomp3).
+        (some, &lanes, None),
+        (some, &size_word, None),
+        (some, &one_thread, None),
+        (indirect_tail, &masked, None),
+        (indirect_tail, &unmasked, Some((refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0))),
+        (indirect_tail, &one_thread, None),
         (some, &unscanned, Some(("program_use_decode_failed", 0))),
     ] {
         check!(cases, PARTIAL_PROGRAM, varied("the program's partial-group form", "each form"), expected, partial_tail_program(&tail, prog));
+    }
+}
+
+/// The program-use rows (covcomp3): `program_use` for every field that depends on what the program's code can see (PRIV, FWD_PROGRESS, SCRATCH_EN,
+/// SHARED_VGPR_CNT) and a trap temporary read, with a program that sees it, one that does not, and one the scan could not read.
+fn program_use_inputs(cases: &mut Cases) {
+    let field = |name: &str| *FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
+    let regs_with = |names: &[&str]| {
+        let mut regs = Regs::new();
+        for name in names {
+            let f = field(name);
+            regs.set(Space::Sh, f.index, regs.get(Space::Sh, f.index) | 1 << f.lo);
+        }
+        regs
+    };
+    let (priv_f, fwd, scratch, shared) = ("COMPUTE_PGM_RSRC1.PRIV", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", "COMPUTE_PGM_RSRC2.SCRATCH_EN", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT");
+    let with_uses = |uses: reguse::Uses| {
+        let mut p = program(Vec::new());
+        p.uses = Ok(uses);
+        p
+    };
+    let blind = with_uses(reguse::Uses::default());
+    let mut unscanned = blind.clone();
+    unscanned.uses = Err("program_use_decode_failed");
+    let mut relative = blind.clone();
+    relative.vgprs = Ok(rdna::vgprs::Extent { fixed: 0, relative: true });
+    let at = |name: &str| field(name).address();
+    let domain = || varied("PRIV, FWD_PROGRESS, SCRATCH_EN, SHARED_VGPR_CNT and the program's use of them", "each form");
+    let all = regs_with(&[priv_f, fwd, scratch, shared]);
+    let ttmp_read = with_uses(reguse::Uses { ttmp_read: true, names_ttmp: true, ..Default::default() });
+    let names_ttmp = with_uses(reguse::Uses { names_ttmp: true, ..Default::default() });
+    let hw_state = with_uses(reguse::Uses { reads_hw_state: true, ..Default::default() });
+    let looping = with_uses(reguse::Uses { memory_read_loop: true, ..Default::default() });
+    let scratchy = with_uses(reguse::Uses { scratch_touched: true, ..Default::default() });
+    for (regs, prog, expected) in [
+        // Nothing set: the saved frames' words, no code is read.
+        (Regs::new(), &blind, None),
+        (Regs::new(), &looping, None),
+        // A trap temporary read is refused whatever PRIV says.
+        (Regs::new(), &ttmp_read, Some((refusal::TTMP_READ_UNPRIVILEGED, at(priv_f)))),
+        (regs_with(&[priv_f]), &ttmp_read, Some((refusal::TTMP_READ_UNPRIVILEGED, at(priv_f)))),
+        // PRIV.
+        (regs_with(&[priv_f]), &blind, None),
+        (regs_with(&[priv_f]), &names_ttmp, Some((refusal::PRIV_TRAP_HANDLER_MODE, at(priv_f)))),
+        (regs_with(&[priv_f]), &hw_state, Some((refusal::PRIV_TRAP_HANDLER_MODE, at(priv_f)))),
+        (regs_with(&[priv_f]), &unscanned, Some(("program_use_decode_failed", at(priv_f)))),
+        // FWD_PROGRESS.
+        (regs_with(&[fwd]), &blind, None),
+        (regs_with(&[fwd]), &looping, Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, at(fwd)))),
+        (regs_with(&[fwd]), &unscanned, Some(("program_use_decode_failed", at(fwd)))),
+        // SCRATCH_EN.
+        (regs_with(&[scratch]), &blind, None),
+        (regs_with(&[scratch]), &scratchy, Some((refusal::SCRATCH_OFFSET_READ, at(scratch)))),
+        (regs_with(&[scratch]), &unscanned, Some(("program_use_decode_failed", at(scratch)))),
+        // SHARED_VGPR_CNT: reachable when the scan of the VGPRs cannot show it is not.
+        (regs_with(&[shared]), &blind, None),
+        (regs_with(&[shared]), &relative, Some((refusal::SHARED_VGPR_REACHABLE, at(shared)))),
+        // Every field set, a program that sees none of them.
+        (all, &blind, None),
+    ] {
+        check!(cases, PROGRAM_USE, domain(), expected, program_use(&regs, prog));
     }
 }
 
@@ -1707,7 +1786,7 @@ fn launch_recording_inputs(cases: &mut Cases) {
         push: false, sgpr_pc: false, bindless: false, addresses: false, lod_stats: false, local_size: [1; 3],
     };
     let provenance = Provenance::Device { offer: 0, observation: "Vulkan launch and descriptor-pool result" };
-    for launch in [Launch::Direct([1; 3]), Launch::Base { start: [1, 0, 0], count: [1; 3] }, Launch::Indirect { buffer, offset: 0 }] {
+    for launch in [Launch::Direct([1; 3]), Launch::Base { start: [1, 0, 0], count: [1; 3] }, Launch::Indirect { buffer, offset: 0, word: 0 }] {
         let mut evaluation = cases.next(seal::RECORD_LAUNCH, provenance.clone());
         assert_eq!(seal::record_dispatch_launch(&mut evaluation, &mut gpu, cb, &object, &[], launch), Ok(()));
         drop(evaluation);

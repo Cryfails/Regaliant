@@ -52,21 +52,160 @@ const OP_U_LESS_THAN: u32 = 176;
 const OP_SELECT: u32 = 169;
 const OP_LOGICAL_OR: u32 = 166;
 
+const OP_U_DIV: u32 = 134;
+const OP_U_MOD: u32 = 137;
+const OP_SELECTION_MERGE: u32 = 247;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_RETURN: u32 = 253;
+const OP_CONTROL_BARRIER: u32 = 224;
+
+/// `s_barrier; v_mov_b32 v2, v1; s_endpgm`: a workgroup barrier, so no invocation of the group may leave early.
+fn barrier_words() -> Vec<u32> {
+    vec![0xBF8A_0000, 0x7E040301, 0xbf81_0000]
+}
+
+/// `v_readfirstlane_b32 s8, v1; v_mov_b32 v2, 1.0; s_endpgm`: reads the wave's lane layout.
+fn first_lane_words() -> Vec<u32> {
+    vec![0x7E10_0501, 0x7E0402F2, 0xbf81_0000]
+}
+
+/// `v_cmp_lt_f32 vcc, v0, v1; v_mov_b32 v0, vcc_lo; s_endpgm`: a lane mask read as a value (wave-mask mode).
+fn mask_value_words() -> Vec<u32> {
+    use crate::tables::*;
+    let find = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+    vec![(0x3E << 25) | (find(VOPC, "v_cmp_lt_f32") << 17) | (1 << 9) | 256, (0x3F << 25) | (find(VOP1, "v_mov_b32") << 9) | 106, (0x17F << 23) | (1 << 16)]
+}
+
 #[test]
-fn the_flag_adds_the_push_word_and_one_exec_mask_for_each_axis_of_more_than_one_thread() {
-    for (local, axes) in [([64u32, 1, 1], 1usize), ([8, 4, 1], 2), ([8, 4, 2], 3), ([1, 4, 2], 2), ([1, 1, 7], 1)] {
+fn the_flag_adds_the_push_word_and_one_uniform_tail_branch_for_every_shape_of_group() {
+    for local in [[64u32, 1, 1], [8, 4, 1], [8, 4, 2], [1, 4, 2], [1, 1, 7], [5, 3, 1]] {
         let off = make(&plain_words(), &spec(local, false));
         let on = make(&plain_words(), &spec(local, true));
         assert!(!off.partial_tail && on.partial_tail, "{local:?}");
         assert!(!has_member_at(&off.spirv, 4), "{local:?}: the module without the flag has no word at byte 4");
         assert!(has_member_at(&on.spirv, 4), "{local:?}: the push word is at byte 4 (`ring::PUSH_CS_PARTIAL`)");
         assert_eq!(ring::PUSH_CS_PARTIAL, 4);
-        // One compare of the thread id with the count, one test of the count for 0 and one or, per axis; one select of EXEC for the module.
-        assert_eq!(count(&on.spirv, OP_U_LESS_THAN), count(&off.spirv, OP_U_LESS_THAN) + axes, "{local:?}");
-        assert_eq!(count(&on.spirv, OP_I_EQUAL), count(&off.spirv, OP_I_EQUAL) + axes, "{local:?}");
-        assert_eq!(count(&on.spirv, OP_LOGICAL_OR), count(&off.spirv, OP_LOGICAL_OR) + axes, "{local:?}");
-        assert_eq!(count(&on.spirv, OP_SELECT), count(&off.spirv, OP_SELECT) + 1, "{local:?}");
+        // The tail entry is selection-structured branches on push-constant values (uniform for the whole launch): at least the word test.
+        assert!(count(&on.spirv, OP_SELECTION_MERGE) >= count(&off.spirv, OP_SELECTION_MERGE) + 2, "{local:?}");
+        assert!(count(&on.spirv, OP_BRANCH_CONDITIONAL) >= count(&off.spirv, OP_BRANCH_CONDITIONAL) + 2, "{local:?}");
+        // The divisions by the tail group's own (run-time) extents exist only in the module with the flag.
+        // (A group of one axis only on Z needs none: its id is the thread index.)
+        if local != [1, 1, 7] {
+            assert!(count(&on.spirv, OP_U_DIV) + count(&on.spirv, OP_U_MOD) > count(&off.spirv, OP_U_DIV) + count(&off.spirv, OP_U_MOD), "{local:?}");
+        }
+        // A program that has no use for another invocation of the group leaves the invalid ones out (the early-exit form).
+        assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) + 1, "{local:?}: the early exit");
     }
+}
+
+#[test]
+fn the_packed_tail_group_for_every_count() {
+    // The model of what the entry emits (`partial_tail::layout`): for every count of every axis and both wave sizes, the valid invocations are
+    // the first n, their thread ids are all different and inside the counts, the waves are ceil(n / wave), first_wave is on wave 0 only.
+    for local in [[8u32, 4, 2], [64, 1, 1], [5, 3, 1], [1, 4, 2], [1, 1, 7], [32, 2, 1]] {
+        for wave in [32u32, 64] {
+            let product: u32 = local.iter().product();
+            let axis = |k: usize| if local[k] <= 1 { 0..1 } else { 0..local[k] };
+            for cx in axis(0) {
+                for cy in axis(1) {
+                    for cz in axis(2) {
+                        let counts = [cx, cy, cz];
+                        let p: Vec<u32> = (0..3).map(|k| if local[k] <= 1 { 1 } else if counts[k] == 0 { local[k] } else { counts[k] }).collect();
+                        let n = p[0] * p[1] * p[2];
+                        let mut seen = std::collections::HashSet::new();
+                        for idx in 0..product.next_multiple_of(wave) {
+                            let l = super::partial_tail::layout(idx, local, counts, wave);
+                            assert_eq!(l.n, n, "{local:?} {counts:?}");
+                            assert_eq!(l.valid, idx < n, "{local:?} {counts:?} idx {idx}");
+                            assert_eq!(l.waves, n.div_ceil(wave));
+                            assert_eq!(l.size_word >> 31 != 0, idx < wave, "first_wave on the first wave only");
+                            assert_eq!(l.size_word & 63, l.waves);
+                            if l.valid {
+                                assert!(l.ids[0] < p[0] && l.ids[1] < p[1] && l.ids[2] < p[2], "{local:?} {counts:?} idx {idx}: {:?}", l.ids);
+                                assert!(seen.insert(l.ids), "{local:?} {counts:?}: thread ids are unique");
+                            }
+                        }
+                        assert_eq!(seen.len() as u32, n);
+                    }
+                }
+            }
+        }
+    }
+    // The first lanes of the wave-mask entry: no shift by 32 or more is needed for any count.
+    for (n, wave64, lo, hi) in [(1u32, false, 1u32, 0u32), (31, false, 0x7FFF_FFFF, 0), (32, false, u32::MAX, 0), (33, true, u32::MAX, 1), (63, true, u32::MAX, 0x7FFF_FFFF), (64, true, u32::MAX, u32::MAX)] {
+        assert_eq!(super::partial_tail::first_lanes(n, wave64), (lo, hi), "{n} wave64 {wave64}");
+    }
+}
+
+#[test]
+fn a_lane_layout_program_and_a_thread_group_size_word_are_taken() {
+    for (local, wave64) in [([64u32, 1, 1], true), ([8, 4, 1], false), ([40, 1, 1], false)] {
+        let mut s = spec(local, true);
+        s.wave64 = wave64;
+        let plain = make(&first_lane_words(), &s);
+        assert!(plain.partial_tail, "{local:?}: v_readfirstlane");
+        // RSRC2.TG_SIZE_EN (bit 10): the size word is made for the tail group at run time (more integer work than the module without the flag).
+        let mut sized = s.clone();
+        sized.cs_rsrc2 |= 1 << 10;
+        let (with_flag, without) = (make(&plain_words(), &sized), make(&plain_words(), &{ let mut o = sized.clone(); o.partial_tail = false; o }));
+        assert!(with_flag.partial_tail && !without.partial_tail, "{local:?}");
+        assert!(with_flag.spirv.len() > without.spirv.len());
+        // The lane-layout program is not in the early-exit form (its waves must stay whole): no OpReturn beyond the program's own.
+        let mut off_s = s.clone();
+        off_s.partial_tail = false;
+        assert_eq!(count(&plain.spirv, OP_RETURN), count(&make(&first_lane_words(), &off_s).spirv, OP_RETURN), "{local:?}");
+    }
+}
+
+#[test]
+fn a_wave_mask_module_takes_the_word() {
+    for (threads, wave64) in [(20u32, false), (40, true), (64, true), (1 + 31, false)] {
+        let (mut off_s, mut on_s) = (spec([threads, 1, 1], false), spec([threads, 1, 1], true));
+        off_s.wave64 = wave64;
+        on_s.wave64 = wave64;
+        let (off, on) = (make(&mask_value_words(), &off_s), make(&mask_value_words(), &on_s));
+        assert!(off.wave_masks && on.wave_masks, "{threads}");
+        assert!(on.partial_tail && !off.partial_tail, "{threads} wave64 {wave64}: no wave-mask module declines the tail word");
+        assert!(has_member_at(&on.spirv, 4));
+        // The entry mask of the first n lanes is built with selects of masks shifted by 0 to 31 only.
+        assert!(count(&on.spirv, OP_SELECT) >= count(&off.spirv, OP_SELECT) + 2, "{threads}");
+        assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN), "lanes stay in the wave");
+    }
+}
+
+#[test]
+fn a_subgroup_wave_module_takes_the_word() {
+    let Some(words) = crate::title_words("append_kernel") else { return };
+    let code = crate::decode_program(&words).unwrap();
+    let plan = crate::analysis::analyze(&code, 2, 0);
+    let build = |flag: bool| {
+        let mut s = spec([8, 8, 1], flag);
+        s.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        s.sg_waves = true;
+        translate(&code, &plan, &s).unwrap()
+    };
+    let (off, on) = (build(false), build(true));
+    if !(off.sg_waves && on.sg_waves) {
+        return;
+    }
+    assert!(on.partial_tail && !off.partial_tail);
+    // One more subgroup ballot (of the valid invocations) for the tail group's EXEC.
+    let ballots = |m: &Output| count(&m.spirv, 4421) + count(&m.spirv, 339);
+    assert_eq!(ballots(&on), ballots(&off) + 1);
+}
+
+#[test]
+fn a_program_that_needs_the_whole_group_keeps_every_invocation_in_the_flow() {
+    // A workgroup barrier must be executed by all invocations of the group (SPIR-V OpControlBarrier): no early exit.
+    let words = barrier_words();
+    let (off, on) = (make(&words, &spec([64, 1, 1], false)), make(&words, &spec([64, 1, 1], true)));
+    assert!(on.partial_tail);
+    assert!(count(&on.spirv, OP_CONTROL_BARRIER) >= 1);
+    assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN), "no OpReturn added");
+    // The post-check of the words names an early exit with a convergent operation.
+    assert!(super::partial_tail::convergent_ops(&on.spirv));
+    assert!(!super::partial_tail::convergent_ops(&make(&plain_words(), &spec([64, 1, 1], true)).spirv));
+    assert_eq!(super::partial_tail::EARLY_EXIT_CONVERGENT, "partial_tail_early_exit_convergent");
 }
 
 #[test]
@@ -92,8 +231,8 @@ fn a_spec_without_the_flag_a_group_of_one_thread_and_a_stage_that_is_not_bindles
 }
 
 #[test]
-fn a_known_active_program_loses_its_entry_shortcut_under_the_mask_and_keeps_it_without() {
-    // `v_mov_b32 v2, v1; s_endpgm`: with known-active lanes the module needs no lane guard; under the mask the entry EXEC bit is not known.
+fn an_early_exit_module_keeps_its_entry_shortcut_and_one_that_needs_the_group_does_not() {
+    // `v_mov_b32 v2, v1; s_endpgm`: with known-active lanes the module needs no lane guard.
     let words = vec![0x7E040301, 0xbf81_0000];
     let known = |flag: bool| {
         let mut s = spec([64, 1, 1], flag);
@@ -102,7 +241,7 @@ fn a_known_active_program_loses_its_entry_shortcut_under_the_mask_and_keeps_it_w
     };
     let (off, on) = (make(&words, &known(false)), make(&words, &known(true)));
     assert!(off.known_active > 0, "{}", off.known_active);
-    assert_eq!(on.known_active, 0, "the entry EXEC bit is not known set with a partial group word");
+    assert_eq!(on.known_active, off.known_active, "an invocation with no work-item leaves, so a valid one starts as in a whole launch");
 }
 
 /// RDNA2 ISA 3.10: writes to the trap temporaries are ignored without PRIV; the translation of a compute stage drops them.
@@ -117,4 +256,25 @@ fn a_write_to_a_trap_temporary_is_dropped_and_a_write_to_another_register_is_not
     assert!(ttmp0 < s20, "a write to a trap temporary stores nothing: {ttmp0} vs {s20}");
     assert!(ttmp0 >= none);
     assert!(sz(105) > ttmp0, "the register below the range is writable");
+}
+
+/// A module with the refusal ring (an unchecked buffer V#) holds subgroup reductions of the ring function (`OpGroupNonUniformBitwiseOr`, 360, and
+/// elect, 333): they combine the invocations that reach them, so the module still takes the early-exit form (measured: opcode 360 is in nearly every
+/// bindless module of the game that has an unchecked buffer; the post-check named it a convergent operation and refused every such module).
+#[test]
+fn a_module_with_the_refusal_ring_takes_the_early_exit_form() {
+    let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+    let code = crate::decode_program(&words).unwrap();
+    let plan = crate::analysis::analyze(&code, 2, 0);
+    let build = |flag: bool| {
+        let mut s = spec([64, 1, 1], flag);
+        s.addresses = true;
+        s.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+        translate(&code, &plan, &s).expect("the tail word does not refuse a module with the refusal ring")
+    };
+    let (off, on) = (build(false), build(true));
+    assert!(on.partial_tail);
+    assert!(count(&on.spirv, 360) > 0, "the ring function's reduction is in the module");
+    assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) + 1, "one OpReturn: the invocation with no work-item leaves");
+    assert!(!super::partial_tail::convergent_ops(&on.spirv));
 }

@@ -1069,7 +1069,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
             let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count:#x}"));
             assert_eq!(p.unwrap(), packet, "no initiator bit moves with the bit clear");
             assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full);
-            assert_eq!(canonical.tail, PartialTail { counts: [0; 3], inert_count: count != full }, "axis {axis} count {count:#x}");
+            assert_eq!(canonical.tail, PartialTail { counts: [0; 3], inert_count: count != full, ..Default::default() }, "axis {axis} count {count:#x}");
             assert_eq!(r.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full | (count << 16), "the reader's own registers are not touched");
             assert_eq!(launch(p.unwrap(), &canonical), clean, "axis {axis} count {count:#x}: the clean dispatch's launch");
         }
@@ -1101,7 +1101,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
                 let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count}"));
                 let mut counts = [0u32; 3];
                 counts[axis as usize] = if count == full { 0 } else { count };
-                assert_eq!(canonical.tail, PartialTail { counts, inert_count: false }, "axis {axis} count {count}");
+                assert_eq!(canonical.tail, PartialTail { counts, ..Default::default() }, "axis {axis} count {count}");
                 assert_eq!(p.unwrap().initiator & en, 0);
                 assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis), full, "the halves are cleared");
                 if counts != [0; 3] {
@@ -1120,7 +1120,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
             None => assert_eq!(rest, 0, "dim {dim}: a whole last group needs no copy"),
             Some((p, canonical)) => {
                 assert_ne!(rest, 0, "dim {dim}");
-                assert_eq!(canonical.tail, PartialTail { counts: [rest, 0, 0], inert_count: false }, "dim {dim}");
+                assert_eq!(canonical.tail, PartialTail { counts: [rest, 0, 0], ..Default::default() }, "dim {dim}");
                 assert_eq!(p.unwrap().initiator & thread, thread, "the dimensions stay in threads for `direct_launch`");
             }
         }
@@ -3125,7 +3125,8 @@ pub(super) mod seam_consumer {
         }
         // Refused by name, nothing recorded.
         assert_eq!(run(false, false, direct_packet([5, 3, 1], en), &with_half(3)), (Verdict::SkipDetail(refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0), vec![]));
-        assert_eq!(run(true, true, direct_packet([5, 3, 1], en), &with_half(3)), (Verdict::SkipDetail(refusal::PARTIAL_GROUP_LANE_LAYOUT, 0), vec![]));
+        // A program that reads the lane layout is launched like any other (covcomp3): the module gives the tail group its packed lanes and size word.
+        assert_eq!(run(true, true, direct_packet([5, 3, 1], en), &with_half(3)), (Verdict::Done, vec![Launch::Tail { start: [0, 0, 0], count: [5, 3, 1], partial: [3, 0, 0] }]));
         assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &with_half(LOCAL[0] + 1)), (Verdict::Skip(refusal::PARTIAL_GROUP), vec![]));
         assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &with_half(0)), (Verdict::Skip(refusal::PARTIAL_GROUP), vec![]));
         assert_eq!(run(true, false, direct_packet([5, 3, 1], en), &regs_for(READER_AT, TABLE)), (Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS), vec![]));
@@ -3335,22 +3336,51 @@ pub(super) mod seam_consumer {
         // The arguments are declared as an indirect read; the launch is from the ring (the fake's buffer 51), where the args job
         // writes them: the job names the arena place by its device address, 12-byte records, no thread dimensions.
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
-        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0 });
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0, word: 0 });
         let job = t.gpu.lock().resolved.iter().flatten().find(|j| j.kind == Kind::Args).cloned().expect("an args job");
         let a = job.args.clone().unwrap();
         assert_eq!((a.form, a.count, a.flags, a.src_stride, a.dst_stride, a.guest, a.limits), (rdna::kernels::ARGS_FORM_DISPATCH, 1, 0, 12, 12, ARGS, [65535; 3]));
         assert_eq!((job.block.0, job.block.1), (vk::Buffer::from_raw(51), 0));
-        // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words.
+        // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words. The last group's
+        // counts are made by the job too (covcomp3): it writes them to the dword of the command's SGPR block the module reads
+        // (`ring::CS_TAIL_DWORD`), and the launch pushes the flags that tell the module to read them and to apply them in the last group only.
+        t.store.0.get_mut(&p).expect("the reader's program").partial_tail = true;
         let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_COMPUTE_SHADER_EN, ..indirect };
-        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
-        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16 });
-        let flags: Vec<u32> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.as_ref().map(|a| a.flags)).collect();
-        assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS]);
+        // (The reader hands the consumer the canonical registers `whole_launch` makes: the last group's counts are in `Regs::tail`.)
+        let canon = |packet: DispatchPacket, regs: &Regs| whole_launch(&Ok(packet), regs).map_or((packet, regs.clone()), |(p, c)| (p.unwrap(), c));
+        let (dp, dr) = canon(d, &regs_for(READER_AT, TABLE));
+        assert!(dr.tail.indirect_dims);
+        assert_eq!(t.dispatch(&dp, p, &dr), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16, word: rdna::translate::ring::CS_PARTIAL_FROM_BLOCK | rdna::translate::ring::CS_PARTIAL_BY_LAST_GROUP });
+        let jobs: Vec<_> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.clone().map(|a| (a, j.block))).collect();
+        let flags: Vec<u32> = jobs.iter().map(|(a, _)| a.flags).collect();
+        assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS | rdna::kernels::ARGS_TAIL_WORD]);
+        let (second, _) = &jobs[1];
+        // (The fake uploads the second command's block to buffer 50 at 0x200: the dword is `CS_TAIL_DWORD` of that block, by device address.)
+        assert_eq!(second.tail_dst, 0x4_0000_0000 + 50 + 0x200 + 4 * u64::from(rdna::translate::ring::CS_TAIL_DWORD), "the dword of the command's own SGPR block");
+        assert_eq!(jobs[0].0.tail_dst, 0, "a launch with whole groups has no tail dword");
+        // A program that was made without the word cannot take a launch whose tail the device makes: refused by name, nothing recorded.
+        t.store.0.get_mut(&p).expect("the reader's program").partial_tail = false;
+        assert_eq!(t.dispatch(&dp, p, &dr), Verdict::SkipDetail(refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0));
+        assert_eq!(t.gpu.lock().runs.len(), 2);
+        t.store.0.get_mut(&p).expect("the reader's program").partial_tail = true;
+        // PARTIAL_TG_EN counts on an indirect launch (covcomp3): the counts are the push word's, applied in the launch's last group on each axis
+        // (the groups are the device's), and no job writes a tail dword.
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, REG_NUM_THREAD_X, LOCAL[0] | (5 << 16));
+        r.set(Space::Sh, REG_NUM_THREAD_X + 1, 1 | (1 << 16));
+        r.set(Space::Sh, REG_NUM_THREAD_X + 2, 1 | (1 << 16));
+        let counts = DispatchPacket { initiator: INITIATOR_PARTIAL_TG_EN | INITIATOR_COMPUTE_SHADER_EN, ..indirect };
+        let (packet, canonical) = whole_launch(&Ok(counts), &r).map_or((counts, r.clone()), |(p, c)| (p.unwrap(), c));
+        assert_eq!(t.dispatch(&packet, p, &canonical), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[2].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 32, word: 5 | rdna::translate::ring::CS_PARTIAL_BY_LAST_GROUP });
+        let last = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.clone()).last().unwrap();
+        assert_eq!((last.flags, last.tail_dst), (0, 0));
         // A start offset cannot be an indirect dispatch (Vulkan has no indirect vkCmdDispatchBase): refused by name, nothing read.
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, REG_START_X, 2);
         assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
-        assert_eq!(t.gpu.lock().runs.len(), 2);
+        assert_eq!(t.gpu.lock().runs.len(), 3);
         assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
     }
 

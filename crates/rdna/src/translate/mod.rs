@@ -74,6 +74,7 @@ pub mod preflight;
 pub mod gs;
 mod mem;
 mod psinput;
+pub mod partial_tail;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -1172,14 +1173,14 @@ pub struct Spec {
     /// The runtime sets it for a group whose translation needs subgroup operations (`Output::pad_needed`); a spec
     /// without it is the words and the hash it always had. Part of the spec's words and hash only when set.
     pub lane_pad: bool,
-    /// Compute, bindless, a group of more than one thread (covcomp2): the module reads the per-dispatch partial-group word (`ring::PUSH_CS_PARTIAL`, push
-    /// constant byte 4) and an invocation whose thread id on an axis is at or past that axis' count (a count of 0: the whole axis) starts with its guest EXEC
-    /// bit 0, as a lane with no work-item does (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is the "workitem valid mask"). It is the PC way of the console's
-    /// partial last thread group (COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN with COMPUTE_NUM_THREAD_PARTIAL, or USE_THREAD_DIMENSIONS with a dimension that
-    /// is not a whole number of groups): the last group runs with fewer threads, the runtime launches it with the counts (`vkCmdDispatchBase` of the last
-    /// groups alone, the word set) and every other group with the word 0, which changes nothing. Part of the spec's words and hash only when set; the
-    /// translation may decline (`Output::partial_tail` false: wave-mask and subgroup-wave modes, whose entry masks are not per invocation), and the
-    /// caller then clears the flag.
+    /// Compute, bindless, a group of more than one thread (covcomp2, covcomp3): the module reads the per-dispatch partial-group word
+    /// (`ring::PUSH_CS_PARTIAL`, push constant byte 4). A launch with the word 0 is whole groups and the module runs its own entry. With the word set,
+    /// the group is the console's partial last thread group (COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN with COMPUTE_NUM_THREAD_PARTIAL, or
+    /// USE_THREAD_DIMENSIONS with a dimension that is not a whole number of groups): a thread group of the counts' threads, packed as every group is
+    /// (`partial_tail`: the thread ids, the thread-group word and the lanes of a group of that many threads; the first lanes' EXEC in the wave-mask
+    /// and subgroup-wave modes). The runtime launches the last groups alone with the word set (`vkCmdDispatchBase`, or one indirect launch whose
+    /// word says where the counts are). Part of the spec's words and hash only when set; the translation may decline (`Output::partial_tail` false:
+    /// a spec that is not bindless compute of more than one thread), and the caller then clears the flag.
     pub partial_tail: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
@@ -1965,9 +1966,9 @@ pub struct Output {
     /// The invocations a padded group (`Spec::lane_pad`) has past its threads: the thread count rounded up to a multiple of 32, minus
     /// the thread count. 0: not padded.
     pub group_padded_lanes: u32,
-    /// `Spec::partial_tail` was honoured: the module reads the partial-group push word (`ring::PUSH_CS_PARTIAL`) and masks EXEC from it. False
-    /// when the spec did not ask, or the translation declined (wave-mask or subgroup-wave mode); a module without it runs every invocation of a
-    /// launch's groups, so the runtime must not launch it with a partial group.
+    /// `Spec::partial_tail` was honoured: the module reads the partial-group push word (`ring::PUSH_CS_PARTIAL`) and gives a tail group its
+    /// packed layout. False when the spec did not ask, or the translation declined; a module without it runs every invocation of a launch's
+    /// groups, so the runtime must not launch it with a partial group.
     pub partial_tail: bool,
 }
 
@@ -2436,6 +2437,18 @@ pub mod ring {
     pub const PUSH_CS_PARTIAL: u32 = 4;
     /// The bits of one axis' count in the partial-group word.
     pub const CS_PARTIAL_BITS: u32 = 10;
+    /// Bit 30 of the partial-group word (covcomp3, an indirect launch): a count applies on an axis only in the group whose `WorkgroupId` on that axis
+    /// is the last one of the launch (`NumWorkgroups` minus one). The Vulkan spec ("Compute Shaders", `NumWorkgroups`): "the number of local workgroups
+    /// that are part of the dispatch"; an indirect launch has no base (`vkCmdDispatchIndirect`), so its last group is `NumWorkgroups - 1`. A word
+    /// without the bit applies its counts in every group of the launch (a direct sub-launch holds only last groups).
+    pub const CS_PARTIAL_BY_LAST_GROUP: u32 = 1 << 30;
+    /// Bit 31 of the partial-group word (covcomp3, an indirect launch): the counts are not in bits 0 to 29 but are the dword [`CS_TAIL_DWORD`] of the
+    /// command's SGPR data block, written on the GPU by the arguments kernel from the indirect arguments (the thread dimensions of the
+    /// `USE_THREAD_DIMENSIONS` launch are GPU-written, so the CPU never reads them). Bit 30 is set with it.
+    pub const CS_PARTIAL_FROM_BLOCK: u32 = 1 << 31;
+    /// Dword of the SGPR data block holding the counts of [`CS_PARTIAL_FROM_BLOCK`]: the last of the user dwords ([`super::SGPR_DATA_USER`] is
+    /// 32 and a compute stage has at most 16 user SGPRs).
+    pub const CS_TAIL_DWORD: u32 = 31;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
 
@@ -2982,6 +2995,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub cs_partial: Option<Word>,
     /// `Spec::partial_tail` honoured for this module (set before `known_active`; `cs_partial` is the loaded word).
     pub cs_partial_on: bool,
+    /// The partial-group entry is in the early-exit form (`partial_tail::early_exit_ok`): an invocation with no work-item returns.
+    pub cs_early_exit: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -5668,6 +5683,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         pad_threads: if lane_identity && spec.lane_pad && partial { group_threads.next_multiple_of(lanes) as u32 } else { 0 },
         cs_partial: None,
         cs_partial_on: false,
+        cs_early_exit: false,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -6113,12 +6129,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     // `Spec::partial_tail` honoured (decided here, before the entry EXEC bit is read for `known_active`; the push word is loaded below).
     tr.cs_partial_on = spec.partial_tail
         && spec.stage == Stage::Compute
+        && spec.bindless
         && !spec.batched
-        && !tr.wave_masks
-        && !tr.sg_waves
         && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
+    tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code);
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && !tr.cs_partial_on);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && (!tr.cs_partial_on || tr.cs_early_exit));
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -6359,8 +6375,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
         let compute_probe = probe_table && spec.stage == Stage::Compute;
-        // `Spec::partial_tail`: one more u32 member, at byte 4, last in the member list (the other members keep their indices). Per invocation only:
-        // wave-mask and subgroup-wave entries are not per invocation, so they decline (`Output::partial_tail` false, the module as without it).
+        // `Spec::partial_tail`: one more u32 member, at byte 4, last in the member list (the other members keep their indices). Every mode takes it
+        // (covcomp3: wave-mask and subgroup-wave modules build the first-n-lanes mask in `partial_tail::entry`). A batched module is never bindless
+        // (`store/receipts.rs`: bindless with batched is invalid), so it never has the word.
         let partial_tail = tr.cs_partial_on;
         let mut members = vec![tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64];
         if ring_writes || compute_probe {
@@ -6773,6 +6790,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         table_probe_iface::check(&module, &tr.interface, variable, storage, location, limit)?;
     }
     let spirv = module.assemble();
+    // The early-exit form of the partial-group entry leaves invocations with no work-item: the module must hold no operation that needs
+    // them (`partial_tail::early_exit_ok` keeps the program out of it; this is the check of the words).
+    if let Some(op) = partial_tail::first_convergent_op(&spirv).filter(|_| tr.cs_early_exit && tr.cs_partial.is_some()) {
+        return Err(format!("{}:op{op}", partial_tail::EARLY_EXIT_CONVERGENT));
+    }
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;

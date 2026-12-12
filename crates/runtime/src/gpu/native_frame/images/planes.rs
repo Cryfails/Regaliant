@@ -12,6 +12,7 @@ pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::Row
 
 /// One piece of a plane's pending fill whose map is no identity: the pixels of the metadata it holds (`rects`, as `step` apart: the pixels `(x + i * step, y + j * step)` of each
 /// rectangle, `step` 1 the plain rectangle, 2 one lane of the 2 by 2 pixel quads of FMASK byte elements) are gathered through `map` (`samplemap.rs`).
+#[derive(Clone)]
 pub(in crate::gpu::native_frame::images) struct SampleGather {
     pub fill: metaclear::MetaFill,
     pub plane: &'static str,
@@ -1229,7 +1230,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn aux_plane_fill(&mut self, t: &TargetSpec, plane: AuxPlane, base: u64, size: Result<u64, &'static str>, geometry: Result<metaclear::MetaGeometry, &'static str>,
         gathers: &mut Vec<SampleGather>) {
         let what = if matches!(plane, AuxPlane::Fmask) { "fmask" } else { "cmask" };
-        let (lo, hi) = (base, size.map_or(u64::MAX, |size| base.saturating_add(size)));
+        // The plane's blocks start at its origin; the pipe xor of its base is in the low bits (`metaclear::plane_origin`). A base whose low bits are no xor addrlib can make is named for each piece.
+        let (origin, xor_bytes, origin_why) = match &geometry {
+            Ok(g) => match metaclear::plane_origin(base, g, matches!(plane, AuxPlane::Fmask)) {
+                Ok((origin, xor)) => (origin, xor, None),
+                Err(why) => (base, 0, Some(why)),
+            },
+            Err(_) => (base, 0, None),
+        };
+        let (lo, hi) = (origin, size.map_or(u64::MAX, |size| origin.saturating_add(size)));
         let pieces = self.refills.meta.runs(lo, hi);
         let Some(first) = pieces.first().copied() else { return };
         self.refills.meta.take(lo, hi);
@@ -1242,13 +1251,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return;
         }
-        // Tile by tile placement (addrlib's pattern tables) needs the plane to start at a block start (`metaclear::plane_origin_aligned`).
-        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(base, g));
         for f in pieces {
-            let (rlo, rhi) = (f.lo - base, f.hi - base);
-            let verdict: Result<PieceVerdict, &'static str> = match plane {
+            let (rlo, rhi) = (f.lo - origin, f.hi - origin);
+            let verdict: Result<PieceVerdict, &'static str> = if let Some(why) = origin_why { Err(why) } else { match plane {
                 // Every byte of the word is its own map (`fmask_lane_maps`), placed on its pixels by the FMASK's own swizzle pattern.
-                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, origin_aligned).map(|gs| {
+                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, xor_bytes).map(|gs| {
                     if gs.is_empty() {
                         // Every lane is the identity map, or no pixel of the picture lies on the bytes the piece covers (the block's padding).
                         let identity = metaclear::fmask_lane_maps(f.word, t.samples).is_ok_and(|lanes| lanes.iter().all(|m| m.is_identity()));
@@ -1259,14 +1266,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }),
                 // Every nibble of the word is a tile's state (`cmask_plan`): the clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`), "FMASK cleared to 0" is a
                 // gather from sample 0 without a DCC clear beside it.
-                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, origin_aligned).map(|plan| {
+                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, xor_bytes).map(|plan| {
                     if plan.gather0.is_empty() {
                         PieceVerdict::Unchanged(cmask_unchanged_means(f.word, t.samples, beside_dcc))
                     } else {
                         PieceVerdict::Gather(vec![(metaclear::SampleMap::zero(t.samples), 1, plan.gather0)])
                     }
                 }),
-            };
+            } };
             match verdict {
                 Ok(PieceVerdict::Unchanged(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
                 Ok(PieceVerdict::Gather(parts)) => {
@@ -1291,13 +1298,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let MetaKind::Cmask { samples, .. } = m.kind else { return gathers };
         let (lo, hi) = m.void_range();
         let geometry = cmask_geometry_of(regs, slot, t);
-        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(m.base, g));
+        // The blocks start at the origin of the base; its pipe xor is in the low bits (`metaclear::plane_origin`). A base no xor makes is named by the clear job (the piece is left to it).
+        let Ok((origin, xor_bytes)) = geometry.as_ref().map_or(Ok((m.origin(), 0)), |g| metaclear::plane_origin(m.base, g, false)) else { return gathers };
         for f in self.refills.meta.runs(lo, hi) {
             let state = metaclear::cmask_state(f.word, samples);
             let uniform = !matches!(state, Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
             // A word whose nibbles differ is judged tile by tile: the piece is taken here only when none of its tiles is a clear (the clear job takes the others).
             let mixed = if uniform { None } else {
-                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned) {
+                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - origin, f.hi - origin, f.word, false, xor_bytes) {
                     Ok(plan) if plan.clear.is_empty() => Some(plan),
                     _ => continue,
                 }
@@ -1309,7 +1317,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The geometry the tiles are placed with; a piece it cannot place keeps its name and the image is named.
             let placed = match mixed {
                 Some(plan) => Ok(plan.gather0),
-                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned).map(|p| p.gather0),
+                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - origin, f.hi - origin, f.word, false, xor_bytes).map(|p| p.gather0),
                 None => Ok(Vec::new()),
             };
             self.refills.meta.take(f.lo, f.hi);
@@ -1350,7 +1358,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return;
         };
-        let lo = m.base;
+        let lo = m.origin();
         // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
         // metadata of those slices cleared: choose between the bound run and the described prefix. HTILE can belong to a
         // larger held image, so search for a fill first and leave it pending until the overlapping layers are proved.

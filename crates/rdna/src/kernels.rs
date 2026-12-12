@@ -1773,13 +1773,42 @@ mod tests {
 
     #[test]
     fn msaa_image_kernels_assemble() {
-        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load()), ("msaa_sample_gather", super::msaa_sample_gather())] {
+        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load()), ("msaa_sample_gather", super::msaa_sample_gather()), ("msaa_sample_gather_masked", super::msaa_sample_gather_masked())] {
             assert_eq!(w[0], 0x0723_0203, "{name}");
             if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
                 let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
             }
         }
+    }
+
+    /// covcb2m5: the masked sample gather parses, declares exactly the gather's capabilities (a read only storage buffer is core in SPIR-V 1.3: no new capability or extension), is a
+    /// compute kernel of local size 64, and binds the mask as binding 1 beside the image's binding 0 (the plain gather has the one binding); its push constants are the gather's nine words and three more.
+    #[test]
+    fn covcb2m5_the_masked_gather_declares_the_gathers_capabilities_and_a_mask_binding() {
+        use rspirv::spirv::{Capability as C, Decoration};
+        use super::{ExecutionMode, ExecutionModel, Operand};
+        let caps = |w: &[u32]| -> Vec<C> {
+            let m = rspirv::dr::load_words(w).expect("the kernel parses");
+            m.capabilities.iter().map(|i| match i.operands[0] { Operand::Capability(c) => c, ref o => panic!("{o:?}") }).collect()
+        };
+        let bindings = |w: &[u32]| -> Vec<u32> {
+            let m = rspirv::dr::load_words(w).expect("the kernel parses");
+            let mut v: Vec<u32> = m.annotations.iter().filter(|i| matches!(i.operands.get(1), Some(Operand::Decoration(Decoration::Binding))))
+                .map(|i| match i.operands[2] { Operand::LiteralBit32(n) => n, ref o => panic!("{o:?}") }).collect();
+            v.sort_unstable();
+            v
+        };
+        let (plain, masked) = (super::msaa_sample_gather(), super::msaa_sample_gather_masked());
+        assert_eq!(caps(&plain), caps(&masked), "no capability beyond the gather's");
+        assert_eq!((bindings(&plain), bindings(&masked)), (vec![0], vec![0, 1]));
+        let m = rspirv::dr::load_words(&masked[..]).unwrap();
+        assert_eq!(m.entry_points.len(), 1);
+        assert!(matches!(m.entry_points[0].operands[0], Operand::ExecutionModel(ExecutionModel::GLCompute)));
+        let local = m.execution_modes.iter().find(|i| matches!(i.operands.get(1), Some(Operand::ExecutionMode(ExecutionMode::LocalSize)))).expect("a local size");
+        assert!(matches!(local.operands[2], Operand::LiteralBit32(64)));
+        assert_eq!((super::MSAA_GATHER_PC_WORDS, super::MSAA_GATHER_MASKED_PC_WORDS), (9, 12));
+        assert!(super::MSAA_GATHER_MASKED_PC_WORDS <= super::MSAA_IMAGE_PC_WORDS);
     }
 
     /// The four fused multisample kernels parse, declare exactly the capabilities their route needs (the storage multisample ones only for the
@@ -6325,10 +6354,22 @@ pub static MSAA_GATHER_PC_WORDS: usize = 9;
 /// lane of an FMASK dword's four pixels that one byte of the word stands for, `metaclear::fmask_lane_maps`). The image is descriptor set 0,
 /// binding 0. Dispatch `count` invocations in groups of [`MSAA_IMAGE_LOCAL_SIZE`], `MSAA_IMAGE_ROW` pixels a row of groups.
 pub fn msaa_sample_gather() -> Vec<u32> {
-    build_msaa_gather().expect("multisampled sample gather kernel")
+    build_msaa_gather(false).expect("multisampled sample gather kernel")
 }
 
-fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+/// Push-constant dwords the masked sample gather uses: the gather's 9 and the cell grid of its mask.
+pub static MSAA_GATHER_MASKED_PC_WORDS: usize = 12;
+
+/// [`msaa_sample_gather`] over a region the engine decided: the same gather of every pixel `(x + i * step, y + j * step)` of the bounding rectangle, but an invocation whose pixel's cell is not set in the
+/// mask returns without reading or writing. The mask is the engine's own list of the cells (the regions of pixels the CPU decided from addrlib's tables, `metaclear`): a storage buffer of `u32` words, binding 1
+/// of descriptor set 0 (the image is binding 0), bit `cell_y * cols + cell_x` (word `bit >> 5`, bit `bit & 31`) of the cell `(pixel_x >> cell_w_log2, pixel_y >> cell_h_log2)` of the picture. One dispatch
+/// does what thousands of rectangle dispatches would. Push constants: the gather's {x, y, width, height, array layer, fragments, map, count, step} then {cell_w_log2, cell_h_log2, cols}.
+pub fn msaa_sample_gather_masked() -> Vec<u32> {
+    build_msaa_gather(true).expect("masked multisampled sample gather kernel")
+}
+
+fn build_msaa_gather(masked: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let words = if masked { MSAA_GATHER_MASKED_PC_WORDS } else { MSAA_GATHER_PC_WORDS };
     use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
@@ -6348,9 +6389,9 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let v4u = b.type_vector(u32t, 4);
     let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
     let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
-    let pc = b.type_struct(vec![u32t; MSAA_GATHER_PC_WORDS]);
+    let pc = b.type_struct(vec![u32t; words]);
     b.decorate(pc, Decoration::Block, []);
-    for i in 0..MSAA_GATHER_PC_WORDS as u32 {
+    for i in 0..words as u32 {
         b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
     }
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
@@ -6362,7 +6403,21 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let image = global(&mut b, p_img, StorageClass::UniformConstant);
     b.decorate(image, Decoration::DescriptorSet, [lit(0)]);
     b.decorate(image, Decoration::Binding, [lit(0)]);
-    let k: Vec<Word> = (0..=8).map(|i| b.constant_bit32(u32t, i)).collect();
+    // The mask (binding 1): a read only storage buffer of u32 words (`StorageBuffer` is core in SPIR-V 1.3).
+    let mask_var = masked.then(|| {
+        let rt = b.type_runtime_array(u32t);
+        b.decorate(rt, Decoration::ArrayStride, [lit(4)]);
+        let block = b.type_struct(vec![rt]);
+        b.decorate(block, Decoration::Block, []);
+        b.member_decorate(block, 0, Decoration::Offset, [lit(0)]);
+        b.member_decorate(block, 0, Decoration::NonWritable, []);
+        let p_block = b.type_pointer(None, StorageClass::StorageBuffer, block);
+        let var = global(&mut b, p_block, StorageClass::StorageBuffer);
+        b.decorate(var, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(var, Decoration::Binding, [lit(1)]);
+        var
+    });
+    let k: Vec<Word> = (0..=if masked { 11 } else { 8 }).map(|i| b.constant_bit32(u32t, i)).collect();
     let k_row = b.constant_bit32(u32t, MSAA_IMAGE_ROW);
     let k_f = b.constant_bit32(u32t, 0xF);
     let k_four = b.constant_bit32(u32t, 4);
@@ -6373,8 +6428,8 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
     let held = b.variable(p_fn_arr, None, StorageClass::Function, None);
-    let mut pcw = Vec::with_capacity(MSAA_GATHER_PC_WORDS);
-    for i in 0..MSAA_GATHER_PC_WORDS {
+    let mut pcw = Vec::with_capacity(words);
+    for i in 0..words {
         let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
         pcw.push(b.load(u32t, None, p, None, [])?);
     }
@@ -6395,6 +6450,29 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let sy = b.i_mul(u32t, None, py, step)?;
     let x = b.i_add(u32t, None, x0, sx)?;
     let y = b.i_add(u32t, None, y0, sy)?;
+    // The masked form: an invocation whose cell is not in the region does nothing.
+    let mut l_work_end = None;
+    if let Some(mask_var) = mask_var {
+        let (cwl, chl, cols) = (pcw[9], pcw[10], pcw[11]);
+        let k_31 = b.constant_bit32(u32t, 31);
+        let p_sb_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+        let cx = b.shift_right_logical(u32t, None, x, cwl)?;
+        let cy = b.shift_right_logical(u32t, None, y, chl)?;
+        let row_bits = b.i_mul(u32t, None, cy, cols)?;
+        let bit = b.i_add(u32t, None, row_bits, cx)?;
+        let word_ix = b.shift_right_logical(u32t, None, bit, k[5])?;
+        let p_word = b.access_chain(p_sb_u32, None, mask_var, [k[0], word_ix])?;
+        let word_v = b.load(u32t, None, p_word, None, [])?;
+        let sh = b.bitwise_and(u32t, None, bit, k_31)?;
+        let shifted = b.shift_right_logical(u32t, None, word_v, sh)?;
+        let set = b.bitwise_and(u32t, None, shifted, k[1])?;
+        let on = b.i_not_equal(bool_, None, set, k[0])?;
+        let (l_work, l_end2) = (b.id(), b.id());
+        b.selection_merge(l_end2, SelectionControl::NONE)?;
+        b.branch_conditional(on, l_work, l_end2, [])?;
+        b.begin_block(Some(l_work))?;
+        l_work_end = Some(l_end2);
+    }
     let xi = b.bitcast(i32t, None, x)?;
     let yi = b.bitcast(i32t, None, y)?;
     let li = b.bitcast(i32t, None, layer)?;
@@ -6428,6 +6506,10 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.image_write(img_v, coord, texel, Some(ImageOperands::SAMPLE), [Operand::IdRef(k[s])])?;
         b.branch(l_next)?;
         b.begin_block(Some(l_next))?;
+    }
+    if let Some(l_end2) = l_work_end {
+        b.branch(l_end2)?;
+        b.begin_block(Some(l_end2))?;
     }
     b.branch(l_end)?;
     b.begin_block(Some(l_end))?;

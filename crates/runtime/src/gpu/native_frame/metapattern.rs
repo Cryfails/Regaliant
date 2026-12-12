@@ -30,13 +30,13 @@
 //!
 //! The pipe xor of a metadata surface (`pipeXor` here, `pipeBankXor` for the FMASK) is the surface's own tile swizzle. PAL takes it from the image
 //! (`Gfx9MaskRam::GetPipeBankXor`, a cMask using its fMask's) and applies it as a byte xor of `(xor & pipeMask) << pipeInterleaveLog2` (`CalcPipeXorMask`). The engine places with the xor
-//! the caller names: `0` means the plane is block aligned from its base (`metaclear::plane_origin_aligned`).
+//! the caller names: `0` means the plane's base is its block origin; a base with the swizzle in its low bits is split by `metaclear::plane_origin` into the block origin and this xor.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod tables;
-pub use tables::{CMASK_64K_PATIDX, CMASK_SW_PATTERN};
+pub use tables::{CMASK_64K_PATIDX, CMASK_SW_PATTERN, DCC_64K_R_X_PATIDX, DCC_SW_PATTERN};
 
 /// `m_pipesLog2` of the console's address library: `detile::GAME_PIPES`, `NonRbPlus { pipes_log2: 4 }`.
 pub const PIPES_LOG2: u32 = 4;
@@ -130,6 +130,121 @@ pub fn cmask_pipe_xor_bytes(pipe_xor: u32) -> u32 {
     ((pipe_xor & pipe_mask) << PIPE_INTERLEAVE_LOG2) & ((1 << CMASK_BLOCK_LOG2) - 1)
 }
 
+// ---------------------------------------------------------------------------------------------
+// DCC (colour compression key bytes), `Gfx10Lib::HwlComputeDccAddrFromCoord`
+// ---------------------------------------------------------------------------------------------
+//
+// Read as web text from the Mesa addrlib source (sources.debian.org, mesa 26.3.2-2, `gfx10addrlib.cpp`) and the local header (`coverage/public/r8m/mesa-gfx10SwizzlePattern.h`):
+// - `HwlComputeDccAddrFromCoord` on a non RB+ library (the console's `detile::GAME_PIPES`): `patIdxTable = GFX10_DCC_64K_R_X_PATIDX`, `index = m_dccBaseIndex + elemLog2` plus
+//   `(numPipeLog2 + UnalignedDccType) * MaxNumOfBpp` when `dccKeyFlags.pipeAligned`, else `Min(numPipeLog2, UnalignedDccType - 1) * MaxNumOfBpp` (`UnalignedDccType` 3, `MaxNumOfBpp` 5,
+//   `elemLog2 = Log2(bpp >> 3)`). The header's own row comments agree: the entries 35..=39 are "16 pipes 1..16 bpe pa" and 10..=14 "4+ pipes 1..16 bpe ua".
+// - `blkSizeLog2 = Log2(metaBlkWidth) + Log2(metaBlkHeight) + elemLog2 - 8` (12 for every element, `metaclear::meta_block`), `blkOffset = ComputeOffsetFromSwizzlePattern(GFX10_DCC_64K_R_X_SW_PATTERN[patIdxTable[index]],
+//   blkSizeLog2 + 1, x, y, slice, 0)`, `addr = dccRamSliceSize * slice + blkIndex * (1 << blkSizeLog2) + ((blkOffset >> 1) ^ pipeXor)`, `pipeXor = ((pIn->pipeXor & pipeMask) << m_pipeInterleaveLog2) & blkMask`.
+//   Bit 0 of every row is `0` (the nibble bit): a DCC key is a byte.
+// - `HwlSupportComputeDccAddrFromCoord`: `ADDR_NOTSUPPORTED` for a resource that is not 2D, a swizzle mode that is not `ADDR_SW_64KB_R_X`, a linear key, more than one fragment, more than one mip
+//   level or `mipId` above 0. Those stay refused by the callers (`metaclear::dcc_geometry`, `partclear::plan_partial`).
+// This is the one shared DCC block map of the engine (a key byte of a block to the pixels of the colour it holds the state of).
+
+/// The DCC key block: 4096 bytes for every element size and alignment (`metaclear::meta_block(true, e, _)`).
+pub const DCC_BLOCK_LOG2: u32 = 12;
+/// addrlib's `UnalignedDccType`.
+pub const UNALIGNED_DCC_TYPE: u32 = 3;
+
+/// The index into `GFX10_DCC_64K_R_X_PATIDX` for a colour element of `1 << elem_log2` bytes.
+pub fn dcc_table_index(elem_log2: u32, pipe_aligned: bool) -> usize {
+    let pipes = if pipe_aligned { PIPES_LOG2 + UNALIGNED_DCC_TYPE } else { PIPES_LOG2.min(UNALIGNED_DCC_TYPE - 1) };
+    (pipes * MAX_NUM_OF_BPP + elem_log2) as usize
+}
+
+/// The `GFX10_DCC_64K_R_X_SW_PATTERN` row for an element size and alignment (`patIdxTable[index]`); `None` for an element above 16 bytes.
+pub fn dcc_pattern_index(elem_log2: u32, pipe_aligned: bool) -> Option<usize> {
+    (elem_log2 < MAX_NUM_OF_BPP).then(|| DCC_64K_R_X_PATIDX[dcc_table_index(elem_log2, pipe_aligned)] as usize)
+}
+
+fn dcc_pattern(elem_log2: u32, pipe_aligned: bool) -> Option<Vec<Bit>> {
+    let idx = dcc_pattern_index(elem_log2, pipe_aligned)?;
+    let row = tables::DCC_SW_PATTERN.iter().find(|r| r.0 as usize == idx)?;
+    Some(row.1.iter().map(|c| parse_bit(c)).collect())
+}
+
+/// `blkOffset` of the DCC key byte of the pixel `(x, y)` of slice `slice`, in nibbles from the start of its block (13 bits; bit 0 is always 0).
+pub fn dcc_blk_offset(elem_log2: u32, pipe_aligned: bool, x: u32, y: u32, slice: u32) -> Option<u32> {
+    Some(offset_from_pattern(&dcc_pattern(elem_log2, pipe_aligned)?, DCC_BLOCK_LOG2 + 1, x, y, slice, 0))
+}
+
+/// The byte (from the start of its block) of the DCC key of the pixel `(x, y)`, slice `slice` (`addr`'s block part of `HwlComputeDccAddrFromCoord`). `pipe_xor` is `pIn->pipeXor`.
+pub fn dcc_key_address(elem_log2: u32, pipe_aligned: bool, x: u32, y: u32, slice: u32, pipe_xor: u32) -> Option<u32> {
+    Some((dcc_blk_offset(elem_log2, pipe_aligned, x, y, slice)? >> 1) ^ cmask_pipe_xor_bytes(pipe_xor))
+}
+
+/// The pixels of one DCC block that each key byte holds the state of: a byte is `256 >> elem_log2` pixels, as cells of `cell` (width, height) pixels (the cell is the coarsest grid the
+/// pattern's named bits allow: every pixel of a cell has one key byte). `cells[start[b]..start[b + 1]]` are the cells of byte `b`, packed `ty << 8 | tx` (cell column and row from the block's corner).
+#[derive(Debug)]
+pub struct DccCells {
+    pub cell: (u32, u32),
+    pub start: Vec<u32>,
+    pub cells: Vec<u16>,
+}
+
+/// The size in pixels of a DCC block of `1 << elem_log2` byte pixels (`metaclear::meta_block`: `bits = 12 + 8 - elem`, the width takes the odd bit).
+pub fn dcc_block_dim(elem_log2: u32) -> (u32, u32) {
+    let bits = DCC_BLOCK_LOG2 + 8 - elem_log2;
+    (1 << ((bits >> 1) + (bits & 1)), 1 << (bits >> 1))
+}
+
+/// The cell of a pattern (one pixel to a key byte is constant inside it): `1 << (lowest x bit any cell names)` by `1 << (lowest y bit any cell names)`.
+fn pattern_cell(pattern: &[Bit], num_bits: u32) -> (u32, u32) {
+    let (xs, ys) = pattern.iter().take(num_bits as usize).fold((0u16, 0u16), |(xs, ys), b| (xs | b.x, ys | b.y));
+    (1 << xs.trailing_zeros(), 1 << ys.trailing_zeros())
+}
+
+type DccCache = Mutex<HashMap<(u8, bool, u32), Arc<DccCells>>>;
+
+fn dcc_cache() -> &'static DccCache {
+    static CACHE: OnceLock<DccCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The map of one DCC block for an element size, alignment and slice class, built once (4096 bytes, at most 65536 cells, about a millisecond) from the pattern itself: every cell of the block
+/// is put on the key byte [`dcc_blk_offset`] gives it (bit 0 is asserted 0), so the map is the inverse of the address function. `None` for an element the table has no row for.
+pub fn dcc_cells(elem_log2: u32, pipe_aligned: bool, slice: u32) -> Option<Arc<DccCells>> {
+    let pattern = dcc_pattern(elem_log2, pipe_aligned)?;
+    let key = (elem_log2 as u8, pipe_aligned, slice & z_mask(&pattern, DCC_BLOCK_LOG2 + 1));
+    if let Some(t) = dcc_cache().lock().unwrap().get(&key) {
+        return Some(t.clone());
+    }
+    let (bw, bh) = dcc_block_dim(elem_log2);
+    let cell = pattern_cell(&pattern, DCC_BLOCK_LOG2 + 1);
+    let (cols, rows) = (bw / cell.0, bh / cell.1);
+    let mut count = vec![0u32; 1 << DCC_BLOCK_LOG2];
+    let mut byte_of = Vec::with_capacity((cols * rows) as usize);
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let off = offset_from_pattern(&pattern, DCC_BLOCK_LOG2 + 1, tx * cell.0, ty * cell.1, key.2, 0);
+            assert_eq!(off & 1, 0, "a DCC key offset has the nibble bit set");
+            let byte = (off >> 1) as usize;
+            count[byte] += 1;
+            byte_of.push(byte as u16);
+        }
+    }
+    let mut start = vec![0u32; (1 << DCC_BLOCK_LOG2) + 1];
+    for b in 0..(1usize << DCC_BLOCK_LOG2) {
+        start[b + 1] = start[b] + count[b];
+    }
+    let mut at = start.clone();
+    let mut cells = vec![0u16; (cols * rows) as usize];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let b = byte_of[(ty * cols + tx) as usize] as usize;
+            cells[at[b] as usize] = (ty << 8 | tx) as u16;
+            at[b] += 1;
+        }
+    }
+    let t = Arc::new(DccCells { cell, start, cells });
+    dcc_cache().lock().unwrap().insert(key, t.clone());
+    Some(t)
+}
+
 /// The full swizzle pattern of the FMASK surface for an element of `1 << elem_log2` bytes: 20 bits, the `PATINFO` entry's four nibble rows in order
 /// (`GetSwizzlePatternFromPatternInfo`). `None` for an element above 16 bytes (only 1, 2, 4, 8 and 16 byte entries exist, 20 + `elem_log2` of 16 pipes).
 fn fmask_pattern(elem_log2: u32) -> Option<Vec<Bit>> {
@@ -221,10 +336,31 @@ pub fn fmask_elements(elem_log2: u32, slice: u32) -> Option<Arc<Vec<u16>>> {
     Some(t)
 }
 
+/// The offset bits the block's own position adds: addrlib puts the whole coordinates through the pattern (`ComputeOffsetFromSwizzlePattern(pPatInfo, blkSizeLog2, x, y, slice, sample)`), so
+/// a cell that names a bit above the block (`Z0^X5^Y6` in a block 64 pixels high: `Y6` is a bit of the block row) xors the offset of every element of that block with the pattern's
+/// offset of the block's corner. The parity of a bit set is linear in disjoint bit sets, so `offset(x, y) = offset(x % w, y % h) ^ offset(block x, block y)`; [`fmask_elements`] is the first term.
+/// 0 for a block whose pattern names no bit above it (every element of 1, 2 and 4 bytes). `x` and `y` are the pixel coordinates of the block's corner.
+pub fn fmask_block_xor(elem_log2: u32, x: u32, y: u32) -> Option<u32> {
+    Some(offset_from_pattern(&fmask_pattern(elem_log2)?, FMASK_BLOCK_LOG2, x, y, 0, 0))
+}
+
 /// Whether the four bytes of an FMASK dword of 1 byte elements are the four pixels of one 2 by 2 quad in the order `x`, then `y` (offset bit 0 is `X0` and bit 1 is `Y0`): the
 /// byte `l` of the dword is the pixel `(x0 + (l & 1), y0 + (l >> 1))` of the quad whose first element is the dword's first byte.
 pub fn fmask_dword_is_quad(elem_log2: u32) -> bool {
     elem_log2 == 0 && fmask_pattern(0).is_some_and(|p| p[0] == Bit { x: 1, ..Bit::default() } && p[1] == Bit { y: 1, ..Bit::default() })
+}
+
+/// The pixels one dword of an FMASK of `1 << elem_log2` byte elements stands for, `(width, height)`: a dword of 1 byte elements is the 2 by 2 pixel quad (offset bit 0 is `X0`, bit 1 is `Y0`),
+/// of 2 byte elements the pair of pixels `(x, y)` and `(x + 1, y)` (offset bit 0 is inside the element, bit 1 is `X0`), and a dword of an element of 4 bytes or more is part of one pixel's element (every
+/// offset bit below the element is `0`): `None` when the pattern is not that shape.
+pub fn fmask_dword_unit(elem_log2: u32) -> Option<(u32, u32)> {
+    let p = fmask_pattern(elem_log2)?;
+    let (zero, x0, y0) = (Bit::default(), Bit { x: 1, ..Bit::default() }, Bit { y: 1, ..Bit::default() });
+    match elem_log2 {
+        0 => (p[0] == x0 && p[1] == y0).then_some((2, 2)),
+        1 => (p[0] == zero && p[1] == x0).then_some((2, 1)),
+        e => p[..e as usize].iter().all(|b| *b == zero).then_some((1, 1)),
+    }
 }
 
 #[cfg(test)]

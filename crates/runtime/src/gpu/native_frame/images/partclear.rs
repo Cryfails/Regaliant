@@ -10,8 +10,11 @@
 //! plane the registers cannot size, a state that has no value, or a fill that is no clear of this image is the named hole, whole, as before: nothing
 //! is recorded unless every piece of the fill has its answer.
 //!
-//! Cost: nothing unless a fill is pending over a bound target's metadata and it is partial. Then one pass over the fill's pieces and blocks (at most
-//! [`metaclear::AREA_RECT_CAP`] rectangles), and one rendering instance with the rectangles' clears for each array slice the fill reaches.
+//! A DCC fill that starts or ends inside a block is placed by the key byte map (`metaclear::dcc_cells_in`, `GFX10_DCC_64K_R_X_PATIDX` and `GFX10_DCC_64K_R_X_SW_PATTERN`): exactly the cells
+//! of the bytes it holds are cleared. A plane whose base carries the surface's pipe xor is placed with it (`metaclear::plane_origin`). There is no cap on the rectangles.
+//!
+//! Cost: nothing unless a fill is pending over a bound target's metadata and it is partial. Then one pass over the fill's pieces and blocks (the rectangles are not capped:
+//! `vkCmdClearAttachments` takes any `rectCount`), and one rendering instance with one clear call for each array slice the fill reaches.
 
 use super::*;
 use super::planes::SampleGather;
@@ -45,18 +48,16 @@ impl PartialPiece {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_partial(pieces: &[metaclear::MetaFill], m: &MetaBind, geometry: &metaclear::MetaGeometry, t: &TargetSpec, words: Option<[u32; 2]>) -> Result<Vec<PartialPiece>, &'static str> {
     let mut plan = Vec::with_capacity(pieces.len());
-    let mut total = 0usize;
+    // The plane's blocks start at its origin, its pipe xor in the base's low bits (`metaclear::plane_origin`).
+    // A base no xor makes is named where a piece is placed (so a fill that needs no placement keeps its own name first).
+    let placed = metaclear::plane_origin(m.base, geometry, false);
     for &fill in pieces {
         let (code, comp_swap) = match m.kind {
             // Every nibble of the word is a tile's state, placed by addrlib's CMASK pattern table (`metaclear::cmask_plan`): the tiles in the registers' clear state are cleared to
             // their colour, the tiles whose FMASK reads sample 0 are gathered, the tiles in the colours-expanded states change nothing.
             MetaKind::Cmask { comp_swap, samples, .. } => {
-                let origin_aligned = metaclear::plane_origin_aligned(m.base, geometry);
-                let tiles = metaclear::cmask_plan(&Ok(*geometry), t.layers, t.width, t.height, samples, fill.lo - m.base, fill.hi - m.base, fill.word, false, origin_aligned)?;
-                total += tiles.clear.len() + tiles.gather0.len();
-                if total > metaclear::TILE_RECT_CAP {
-                    return Err(metaclear::name::FILL_PARTIAL);
-                }
+                let (origin, xor_bytes) = placed?;
+                let tiles = metaclear::cmask_plan(&Ok(*geometry), t.layers, t.width, t.height, samples, fill.lo - origin, fill.hi - origin, fill.word, false, xor_bytes)?;
                 let clear = if tiles.clear.is_empty() {
                     None
                 } else {
@@ -79,11 +80,19 @@ pub(super) fn plan_partial(pieces: &[metaclear::MetaFill], m: &MetaBind, geometr
             continue;
         };
         let value = metaclear::dcc_clear(code, t.format, comp_swap, words)?;
-        let rects = metaclear::blocks_area(geometry, t.layers, t.width, t.height, fill.lo - m.base, fill.hi - m.base)?;
-        total += rects.len();
-        if total > metaclear::AREA_RECT_CAP {
+        let (origin, xor_bytes) = placed?;
+        let (lo, hi) = (fill.lo - origin, fill.hi - origin);
+        let rects = if lo % geometry.block_bytes == 0 && hi % geometry.block_bytes == 0 {
+            metaclear::blocks_area(geometry, t.layers, t.width, t.height, lo, hi)?
+        } else if t.samples == 1 {
+            // A fill inside a block: the key bytes it holds, each on the cells addrlib puts it on. Only a one sample 2D surface has DCC addresses (`HwlSupportComputeDccAddrFromCoord`).
+            let Some(elem) = format_table::color(t.format).map(|c| c.block.bytes).filter(|b| b.is_power_of_two() && *b <= 16).map(|b| b.trailing_zeros()) else {
+                return Err(metaclear::name::EXTENT_UNPROVEN);
+            };
+            metaclear::dcc_cells_in(geometry, t.layers, t.width, t.height, elem, m.pipe_aligned, lo, hi, xor_bytes)?
+        } else {
             return Err(metaclear::name::FILL_PARTIAL);
-        }
+        };
         plan.push(PartialPiece { fill, clear: Some(PartialClear { value, rects, register: code == metaclear::DccCode::Register }), gather: Vec::new() });
     }
     Ok(plan)
@@ -103,7 +112,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if geometry.slice_bytes().checked_mul(t.layers.max(1) as u64) != Some(size) {
             return Err(metaclear::name::EXTENT_UNPROVEN);
         }
-        let (lo, hi) = (m.base, m.base.saturating_add(size));
+        let (lo, hi) = m.void_range();
         let pieces = self.refills.meta.runs(lo, hi);
         if pieces.is_empty() {
             return Ok(());
@@ -321,19 +330,19 @@ mod tests {
         let whole = plan_partial(&[fill(0x2000, 0x3000, 0xC0C0_C0C0)], &m, &g, &t, words).unwrap();
         assert_eq!(pixels(&split[0].gather) + pixels(&split[1].gather), pixels(&whole[0].gather));
         // Beside DCC (`cmask_plan` with the DCC clear beside it): the clear state is illegal; reads sample 0 and expanded change nothing, no gather.
-        let beside = |word| metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 4, 0x2000, 0x3000, word, true, true);
+        let beside = |word| metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 4, 0x2000, 0x3000, word, true, 0);
         assert_eq!(beside(0xC0C0_C0C0).err(), Some(name::CMASK_FMASK_FILL_UNMODELED));
         let plan = beside(0xCECE_CECE).unwrap();
         assert!(plan.clear.is_empty() && plan.gather0.is_empty() && plan.unchanged);
         // One sample: 0 clears, 0xF is expanded, anything else is named.
-        let one = metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_0000, false, true).unwrap();
+        let one = metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_0000, false, 0).unwrap();
         assert_eq!(pixels(&one.clear), block / 2);
-        assert_eq!(metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_000C, false, true).err(), Some(name::CMASK_CODE_UNNAMED));
+        assert_eq!(metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_000C, false, 0).err(), Some(name::CMASK_CODE_UNNAMED));
         // No geometry: a piece that changes no tile still has its answer; one that does has the geometry's name.
         let none: Result<metaclear::MetaGeometry, &'static str> = Err(name::EXTENT_UNPROVEN);
-        assert!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEEE, false, true).unwrap().unchanged);
-        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE0, false, true).err(), Some(name::EXTENT_UNPROVEN));
-        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE1, false, true).err(), Some(name::CMASK_CODE_UNNAMED));
+        assert!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEEE, false, 0).unwrap().unchanged);
+        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE0, false, 0).err(), Some(name::EXTENT_UNPROVEN));
+        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE1, false, 0).err(), Some(name::CMASK_CODE_UNNAMED));
     }
 
     /// covcb2m3: a partial DCC fill clears the pixels of its blocks with the code's value (the code table is the whole fill's: 0xFF uncompressed and a
@@ -358,9 +367,80 @@ mod tests {
         assert_eq!(plan_partial(&[fill(0, b, word(0x10))], &m, &g, &t, None).err(), Some(name::DCC_COMP_TO_SINGLE));
         assert_eq!(plan_partial(&[fill(0, b, word(0x33))], &m, &g, &t, None).err(), Some(name::DCC_CODE_UNKNOWN));
         assert_eq!(plan_partial(&[fill(0, b, 0)], &dcc(true), &g, &t, None).err(), Some(name::DCC_SHARED_UNRESOLVED));
-        assert_eq!(plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t, None).err(), Some(name::FILL_PARTIAL));
+        // covcb2m5: half a block of keys (and an odd byte run) is placed: a key byte of 4 byte pixels is 64 pixels, so the pixels are 64 for each byte.
+        let half = plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(pixels(&half[0].clear.as_ref().unwrap().rects), u64::from(w) * u64::from(h) / 2);
+        let odd = plan_partial(&[fill(3, 8, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(pixels(&odd[0].clear.as_ref().unwrap().rects), 5 * 64);
+        // Only a one sample surface has DCC addresses (`HwlSupportComputeDccAddrFromCoord`): a fill inside a block of a multisampled target stays named.
+        let t4 = target(1920, 1080, 1, 4, 27);
+        assert_eq!(plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t4, None).err(), Some(name::FILL_PARTIAL));
+        // Past the plane is named.
+        assert_eq!(plan_partial(&[fill(g.slice_bytes() - 2, g.slice_bytes() + 6, 0)], &m, &g, &t, None).err(), Some(name::FILL_PARTIAL));
         // The register clear code with proven words is the registers' colour.
         let plan = plan_partial(&[fill(0, b, word(0x20))], &m, &g, &t, Some([0x0403_0201, 0])).unwrap();
         assert!(plan[0].clear.as_ref().unwrap().register);
+    }
+
+    /// covcb2m5: a DCC fill that starts or ends inside a block clears exactly the pixels whose key bytes it holds: the run's pixels and a neighbouring run's are disjoint and together
+    /// the block's, a run of whole blocks gives the block rectangles as before (must change nothing), and a plane whose base carries the pipe xor is placed from its block origin.
+    #[test]
+    fn covcb2m5_partial_dcc_fill_inside_a_block() {
+        let t = target(1920, 1080, 1, 1, 27);
+        let g = metaclear::dcc_geometry(t.width, t.height, 4, 27, true, 1, false).unwrap();
+        let m = MetaBind { base: BASE, size: Ok(g.slice_bytes()), pipe_aligned: true, kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
+        let b = g.block_bytes;
+        let cells = |p: &PartialPiece| -> std::collections::BTreeSet<(u32, u32, u32)> {
+            let mut set = std::collections::BTreeSet::new();
+            for r in p.clear.as_ref().unwrap().rects.iter() {
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        assert!(set.insert((r.layer, x, y)), "a pixel cleared twice");
+                    }
+                }
+            }
+            set
+        };
+        // Three runs that partition the first block: their pixels are disjoint and together the block's rectangle.
+        let plan = plan_partial(&[fill(0, 0x123, 0), fill(0x123, 0xC01, 0), fill(0xC01, b, 0)], &m, &g, &t, None).unwrap();
+        let sets: Vec<_> = plan.iter().map(cells).collect();
+        let mut all = std::collections::BTreeSet::new();
+        for s in &sets {
+            assert!(s.is_disjoint(&all));
+            all.extend(s.iter().copied());
+        }
+        let whole = plan_partial(&[fill(0, b, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(all, cells(&whole[0]));
+        assert_eq!(sets.iter().map(|s| s.len() as u64).collect::<Vec<_>>(), vec![0x123 * 64, 0xC01 * 64 - 0x123 * 64, (b - 0xC01) * 64]);
+        // Whole blocks are `blocks_area`'s rectangles, as before.
+        assert_eq!(whole[0].rects(), Some(&[AreaRect { layer: 0, x: 0, y: 0, w: g.block_w, h: g.block_h }][..]));
+        // A base carrying the pipe xor (0x500 here) has its blocks from the origin under it: the same pixels for the same bytes from the origin, whole blocks included.
+        let mx = MetaBind { base: BASE + 0x500, ..m };
+        let fx = |lo: u64, hi: u64| MetaFill { lo: BASE + lo, hi: BASE + hi, word: 0, index: 0 };
+        let whole_x = plan_partial(&[fx(0, b)], &mx, &g, &t, None).unwrap();
+        assert_eq!(whole_x[0].rects(), whole[0].rects());
+        let inside = plan_partial(&[fx(0, 0x100)], &mx, &g, &t, None).unwrap();
+        assert_eq!(cells(&inside[0]).len(), 0x100 * 64);
+        // A base whose low bits are no pipe xor addrlib can make is named.
+        let bad = MetaBind { base: BASE + 0x40, ..m };
+        assert_eq!(plan_partial(&[fx(0, b)], &bad, &g, &t, None).err(), Some(name::FILL_PARTIAL));
+    }
+
+    /// covcb2m5: no cap: a mixed CMASK word over a 4K plane is more than the old 4096 rectangles, and its pixels are all there.
+    #[test]
+    fn covcb2m5_runs_over_the_old_cap_are_cleared() {
+        let t = target(3840, 2048, 1, 4, 24);
+        let g = metaclear::cmask_geometry(t.width, t.height, 24, true, 1, false).unwrap();
+        let m = cmask(g.slice_bytes(), 4);
+        let words = Some([0x0403_0201, 0]);
+        // The four bytes of a dword differ (their tiles are 16 pixels apart in y and 64 in x: no neighbours merge): nibbles 0 (clear), 0xC (gathered) and 0xE (expanded, no change) over the
+        // whole plane, so the pieces are far more than the old 4096 rectangles, and the three sets tile the plane's pixels exactly.
+        let plan = plan_partial(&[fill(0, g.slice_bytes(), 0x0ECE_0CE0)], &m, &g, &t, words).unwrap();
+        let (clear, gather) = (plan[0].clear.as_ref().unwrap(), &plan[0].gather);
+        assert!(clear.rects.len() + gather.len() > 4096, "{} + {}", clear.rects.len(), gather.len());
+        // The picture is whole blocks of 64 by 16 pixel lane cells, so each of the 8 nibbles has an eighth of the tiles: the bytes 0xE0 (0, E), 0x0C (C, 0), 0xCE (E, C), 0x0E (E, 0) clear 3 of 8
+        // and gather 2 of 8; the other 3 change nothing.
+        let tiles = u64::from(t.width / 8) * u64::from(t.height / 8);
+        assert_eq!(pixels(&clear.rects) + pixels(gather), tiles * 5 / 8 * 64);
     }
 }

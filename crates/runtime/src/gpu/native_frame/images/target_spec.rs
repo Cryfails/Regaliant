@@ -1176,7 +1176,17 @@ impl MetaBind {
     /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
     /// its registers (`ImageStore::unrun_target_write`).
     pub(super) fn void_range(&self) -> (u64, u64) {
-        (self.base, self.size.map_or(u64::MAX, |size| self.base.saturating_add(size)))
+        let origin = self.origin();
+        (origin, self.size.map_or(u64::MAX, |size| origin.saturating_add(size)))
+    }
+
+    /// Where the plane's bytes start: the base of an HTILE, and for a CMASK or a DCC the block start under the base (the surface's pipe xor is in the low bits of the base register,
+    /// `metaclear::plane_origin`; `COLOR_META_BLOCK` is the 4096 byte block of both planes). An aligned base is its own origin.
+    pub(super) fn origin(&self) -> u64 {
+        match self.kind {
+            MetaKind::Htile { .. } => self.base,
+            MetaKind::Dcc { .. } | MetaKind::Cmask { .. } => self.base & !(metaclear::COLOR_META_BLOCK - 1),
+        }
     }
 }
 
@@ -2785,7 +2795,7 @@ pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
     }
     Some(match color_target_spec(regs, slot) {
         Ok(t) => dcc_bind(regs, slot, &t).void_range(),
-        Err(_) => (color_dcc_base(regs, slot), u64::MAX),
+        Err(_) => (color_dcc_base(regs, slot) & !(metaclear::COLOR_META_BLOCK - 1), u64::MAX),
     })
 }
 

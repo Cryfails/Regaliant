@@ -349,14 +349,12 @@ pub struct AreaRect {
     pub h: u32,
 }
 
-/// The most rectangles one partial fill is turned into: the cap is a named hole (`FILL_PARTIAL`), never a silent drop.
-pub const AREA_RECT_CAP: usize = 512;
-
 /// The pixels the metadata bytes `lo..hi` (offsets from the plane's base) hold the state of, when they are whole metadata blocks: a block is
 /// `block_w` by `block_h` pixels of one slice (addrlib: `xb = x / metaBlkWidth`, `yb = y / metaBlkHeight`, `blkIndex = yb * pitchInBlock + xb`, slice
 /// `sliceSize * slice` bytes in), so a fill of whole blocks changes exactly those rectangles, as one rectangle for each run of neighbours in a block row,
 /// clipped to the picture. A byte range that starts or ends inside a block changes some tiles of it, and which ones only the metadata's address equation
-/// says: that, a range past the plane and more than [`AREA_RECT_CAP`] rectangles are `FILL_PARTIAL`. Cost: one pass over the blocks of the range.
+/// says (`cmask_tiles_in`, `dcc_cells_in`, `fmask_units_in`): a range past the plane is `FILL_PARTIAL`. There is no cap on the rectangles: Vulkan's `vkCmdClearAttachments` takes any
+/// `rectCount` (Clear Commands: every rectangle must lie in the render area and the layers), and the gather's region form (`msaaimg`) takes any number. Cost: one pass over the blocks of the range.
 pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u64, hi: u64) -> Result<Vec<AreaRect>, &'static str> {
     let per_slice = g.blocks_x * g.blocks_y;
     let total = per_slice * g.block_bytes * layers.max(1) as u64;
@@ -376,9 +374,6 @@ pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u
             last.w += w;
             continue;
         }
-        if out.len() == AREA_RECT_CAP {
-            return Err(name::FILL_PARTIAL);
-        }
         out.push(AreaRect { layer, x, y, w, h });
     }
     Ok(out)
@@ -388,13 +383,23 @@ pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u
 // Tiles of metadata bytes (addrlib's pattern tables, `metapattern.rs`)
 // ---------------------------------------------------------------------------------------------
 
-/// The most rectangles one fill piece placed tile by tile is turned into (as [`AREA_RECT_CAP`] for whole blocks): more is `FILL_PARTIAL`, a named line, never a silent drop.
-pub const TILE_RECT_CAP: usize = 4096;
+/// The block of the CMASK and DCC planes in bytes (`metapattern::CMASK_BLOCK_LOG2`, `DCC_BLOCK_LOG2`: addrlib's `blkSizeLog2` 12 for both).
+pub const COLOR_META_BLOCK: u64 = 1 << metapattern::CMASK_BLOCK_LOG2;
 
-/// Whether the plane's first byte is the first byte of a metadata block: addrlib's block offset is taken from the block's start with no xor (`pipeXor` 0), which is what this
-/// engine's placement and `blocks_area` both take. A plane that starts inside a block (the surface's pipe xor is in the base address bits) is not placed tile by tile.
-pub fn plane_origin_aligned(base: u64, g: &MetaGeometry) -> bool {
-    base % g.block_bytes == 0
+/// Where a metadata plane's blocks start and the pipe xor its base carries. The metadata base registers hold the address in 256 byte units with the surface's tile swizzle in the low bits
+/// (best evidence, G391: Mesa radeonsi `si_state.c` ORs `dcc_tile_swizzle & (((1 << meta_alignment_log2) - 1) >> 8)` into `cb_dcc_base` and the FMASK's `fmask_tile_swizzle` into `cb_color_fmask`;
+/// PAL `Gfx9MaskRam::GetPipeBankXor` makes it, a CMASK taking its FMASK's). The plane's bytes are the block aligned ones from the origin (Mesa clears from `meta_offset`, not from the swizzled
+/// base), and addrlib places inside a block with `(blkOffset >> 1) ^ pipeXor` (`HwlComputeCmaskAddrFromCoord`, `HwlComputeDccAddrFromCoord`) or `blkOffset ^ pipeBankXor`
+/// (`ComputeSurfaceAddrFromCoordMacroTiled`, FMASK). Returns `(origin, xor_bytes)` with `origin = base - base % block` and `xor_bytes = base % block`, the byte xor of the stored position
+/// against addrlib's offset. The xor is the one addrlib can make: the pipe bits (and for an FMASK the bank bits, `metapattern::fmask_pipe_bank_xor_bytes`); a base with other low bits has no
+/// source that places it and is `FILL_PARTIAL`. An aligned base is `(base, 0)`, the case the engine placed before. Cost: a remainder.
+pub fn plane_origin(base: u64, g: &MetaGeometry, fmask: bool) -> Result<(u64, u32), &'static str> {
+    let xor = (base % g.block_bytes) as u32;
+    let made = if fmask { metapattern::fmask_pipe_bank_xor_bytes(xor >> PIPE_INTERLEAVE_LOG2) } else { metapattern::cmask_pipe_xor_bytes(xor >> PIPE_INTERLEAVE_LOG2) };
+    if made != xor {
+        return Err(name::FILL_PARTIAL);
+    }
+    Ok((base - u64::from(xor), xor))
 }
 
 /// `ceil(a / b)` of the cells a picture of `extent` pixels holds from `from` with a cell of `cell` pixels.
@@ -404,7 +409,7 @@ fn cells_in(extent: u32, from: u32, cell: u32) -> u32 {
 
 /// The cells `pts` (`(layer, y, x)` of their corners) as rectangles of one array slice in pixels, `cell_w` by `cell_h` a cell, clipped to the picture: neighbours in a row are
 /// one rectangle, and rows of cells with the same extent are one rectangle. Cost: a sort and one pass over the cells.
-fn merge_cells(mut pts: Vec<(u32, u32, u32)>, cell_w: u32, cell_h: u32, width: u32, height: u32) -> Result<Vec<AreaRect>, &'static str> {
+fn merge_cells(mut pts: Vec<(u32, u32, u32)>, cell_w: u32, cell_h: u32, width: u32, height: u32) -> Vec<AreaRect> {
     pts.sort_unstable();
     pts.dedup();
     let mut runs: Vec<AreaRect> = Vec::new();
@@ -428,11 +433,8 @@ fn merge_cells(mut pts: Vec<(u32, u32, u32)>, cell_w: u32, cell_h: u32, width: u
         }
         open.insert(key, out.len());
         out.push(r);
-        if out.len() > TILE_RECT_CAP {
-            return Err(name::FILL_PARTIAL);
-        }
     }
-    Ok(out)
+    out
 }
 
 /// The dword run `lo..hi` (offsets from the plane's origin) inside the plane: a fill writes whole dwords from the origin, whose four bytes are the word's, so a run is
@@ -453,8 +455,10 @@ pub fn fmask_elem_log2(samples: u32) -> u32 {
 /// The tiles of the CMASK bytes `lo..hi` (offsets from the plane's origin) filled with `word`, grouped by the nibble each holds: a nibble of the word is placed on the tile addrlib
 /// puts it on (`metapattern::cmask_nibble_address`, `GFX10_CMASK_64K_PATIDX` and `GFX10_CMASK_SW_PATTERN`), each tile is 8 by 8 pixels of one array slice, and the tiles of
 /// one nibble are merged into rectangles. Nibble `k` of the word is the low (even `k`) or high nibble of byte `k / 2` of the dword (`bitPosition = (blkOffset & 1) << 2`).
-/// Tiles of the block padding outside the picture are dropped. Cost: one pass over the nibbles of the run (and the inverse table of the block's slice class, made once).
-pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32) -> Result<Vec<(u8, Vec<AreaRect>)>, &'static str> {
+/// Tiles of the block padding outside the picture are dropped. `xor_bytes` is the plane's pipe xor ([`plane_origin`]): the byte stored at `jb` of a block holds the nibbles addrlib puts at `jb ^ xor_bytes`
+/// (0 for a plane that starts on a block). No cap on the rectangles. Cost: one pass over the nibbles of the run (and the inverse table of the block's slice class, made once).
+#[allow(clippy::too_many_arguments)]
+pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32, xor_bytes: u32) -> Result<Vec<(u8, Vec<AreaRect>)>, &'static str> {
     dword_run_in(g, layers, lo, hi)?;
     let elem = fmask_elem_log2(samples);
     let per_slice = g.blocks_x * g.blocks_y;
@@ -467,7 +471,7 @@ pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, sa
         for jb in start..end {
             let byte = ((word >> (8 * ((jb & 3) as u32))) & 0xFF) as u8;
             for half in 0..2u64 {
-                let tile = tiles[((jb * 2 + half) as usize)];
+                let tile = tiles[(((jb ^ u64::from(xor_bytes)) * 2 + half) as usize)];
                 let (tx, ty) = ((tile & 127) as u32, (tile >> 7) as u32);
                 let (x, y) = (bx * g.block_w + tx * metapattern::CMASK_TILE, by * g.block_h + ty * metapattern::CMASK_TILE);
                 if x < width && y < height {
@@ -477,17 +481,11 @@ pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, sa
         }
     }
     let mut out = Vec::new();
-    let mut total = 0usize;
     for (nibble, pts) in by_nibble.into_iter().enumerate() {
         if pts.is_empty() {
             continue;
         }
-        let rects = merge_cells(pts, metapattern::CMASK_TILE, metapattern::CMASK_TILE, width, height)?;
-        total += rects.len();
-        if total > TILE_RECT_CAP {
-            return Err(name::FILL_PARTIAL);
-        }
-        out.push((nibble as u8, rects));
+        out.push((nibble as u8, merge_cells(pts, metapattern::CMASK_TILE, metapattern::CMASK_TILE, width, height)));
     }
     Ok(out)
 }
@@ -515,7 +513,7 @@ pub fn cmask_nibble_state(nibble: u8, samples: u32) -> Result<CmaskState, &'stat
 /// that changes a tile; a piece whose every nibble leaves the colours alone needs none.
 #[allow(clippy::too_many_arguments)]
 pub fn cmask_plan(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32, beside_dcc: bool,
-    origin_aligned: bool) -> Result<CmaskPlan, &'static str> {
+    xor_bytes: u32) -> Result<CmaskPlan, &'static str> {
     let acts = |nibble: u8| -> Result<(bool, bool, bool), &'static str> {
         // (clear, gather0, unchanged)
         Ok(match cmask_nibble_state(nibble, samples)? {
@@ -545,20 +543,12 @@ pub fn cmask_plan(geometry: &Result<MetaGeometry, &'static str>, layers: u32, wi
     let aligned = lo % g.block_bytes == 0 && hi % g.block_bytes == 0;
     let groups: Vec<(u8, Vec<AreaRect>)> = if uniform && aligned {
         vec![((word & 0xF) as u8, blocks_area(g, layers, width, height, lo, hi)?)]
-    } else if origin_aligned {
-        cmask_tiles_in(g, layers, width, height, samples, lo, hi, word)?
     } else {
-        // The plane starts inside a block: the surface's pipe xor is in the base (`plane_origin_aligned`).
-        return Err(name::FILL_PARTIAL);
+        cmask_tiles_in(g, layers, width, height, samples, lo, hi, word, xor_bytes)?
     };
     let mut plan = CmaskPlan::default();
-    let mut total = 0usize;
     for (nibble, rects) in groups {
         let (clear, gather0, unchanged) = acts(nibble)?;
-        total += rects.len();
-        if total > TILE_RECT_CAP {
-            return Err(name::FILL_PARTIAL);
-        }
         if clear {
             plan.clear.extend(rects);
         } else if gather0 {
@@ -603,37 +593,53 @@ pub struct LaneGather {
     pub rects: Vec<AreaRect>,
 }
 
-/// The pixels of the FMASK bytes `lo..hi` of a plane (offsets from its origin), each placed by the FMASK's own swizzle pattern (`metapattern::fmask_elements`): rectangles of
-/// pixels and the unit they are made of, 2 (the 2 by 2 pixel quad one dword of byte elements is) or 1 (one dword is one pixel). Padding outside the picture is dropped.
+/// The pixels of the FMASK bytes `lo..hi` of a plane (offsets from its origin), each placed by the FMASK's own swizzle pattern (`metapattern::fmask_elements`, an element of
+/// `GetFmaskBpp / 8` bytes of any size the table has): rectangles of pixels and the unit `(width, height)` of pixels they are made of, the surface rule of `Lib::ComputeFmaskInfo` for every element
+/// size: the 2 by 2 quad one dword of 1 byte elements is, the pair of pixels a dword of 2 byte elements is, or one pixel (a dword of a 4 byte element, or the 2 or 4 dwords of an element of 8 or
+/// 16 bytes). A run that is not whole dwords (and for an element above 4 bytes not whole elements) is `FILL_PARTIAL`. `xor_bytes` is the plane's pipe/bank xor ([`plane_origin`]): the byte stored at
+/// `jb` of a block holds what addrlib puts at `jb ^ xor_bytes`. Padding outside the picture is dropped. No cap on the rectangles.
 #[allow(clippy::too_many_arguments)]
-pub fn fmask_units_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64) -> Result<(u32, Vec<AreaRect>), &'static str> {
+pub fn fmask_units_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, xor_bytes: u32) -> Result<((u32, u32), Vec<AreaRect>), &'static str> {
+    fmask_units_of(g, layers, width, height, fmask_elem_log2(samples), lo, hi, xor_bytes)
+}
+
+/// [`fmask_units_in`] for an element of `1 << elem` bytes (the FMASK surface rule is the same for every size the pattern table has; an element no row has is `EXTENT_UNPROVEN`).
+#[allow(clippy::too_many_arguments)]
+pub fn fmask_units_of(g: &MetaGeometry, layers: u32, width: u32, height: u32, elem: u32, lo: u64, hi: u64, xor_bytes: u32) -> Result<((u32, u32), Vec<AreaRect>), &'static str> {
     dword_run_in(g, layers, lo, hi)?;
-    let elem = fmask_elem_log2(samples);
-    let unit = if metapattern::fmask_dword_is_quad(elem) { 2 } else if elem == 2 { 1 } else { return Err(name::EXTENT_UNPROVEN) };
+    let unit = metapattern::fmask_dword_unit(elem).ok_or(name::EXTENT_UNPROVEN)?;
+    // Whole elements: a dword of an element above 4 bytes is not placed alone.
+    let step = 4u64.max(1u64 << elem);
+    if lo % step != 0 || hi % step != 0 {
+        return Err(name::FILL_PARTIAL);
+    }
     let per_slice = g.blocks_x * g.blocks_y;
     let mut pts: Vec<(u32, u32, u32)> = Vec::new();
     for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
         let (layer, index) = ((b / per_slice) as u32, b % per_slice);
         let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
         let elems = metapattern::fmask_elements(elem, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        // The offset bits the block's position adds (a pattern that names a bit above its block: elements of 8 and 16 bytes); 0 for the 1, 2 and 4 byte elements.
+        let block_xor = u64::from(metapattern::fmask_block_xor(elem, bx * g.block_w, by * g.block_h).ok_or(name::EXTENT_UNPROVEN)?) ^ u64::from(xor_bytes);
         let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
-        for jb in (start..end).step_by(4) {
-            let e = elems[(jb >> elem) as usize];
+        for jb in (start..end).step_by(step as usize) {
+            let e = elems[((jb ^ block_xor) >> elem) as usize];
             let (x, y) = (bx * g.block_w + (e & 0xFF) as u32, by * g.block_h + (e >> 8) as u32);
             if x < width && y < height {
                 pts.push((layer, y, x));
             }
         }
     }
-    Ok((unit, merge_cells(pts, unit, unit, width, height)?))
+    Ok((unit, merge_cells(pts, unit.0, unit.1, width, height)))
 }
 
 /// The gathers an FMASK fill piece `lo..hi` of `word` asks, from the maps its bytes hold (`fmask_lane_maps`): identity maps ask none. All four bytes of a dword the same map (and 8 sample
 /// elements, a dword each) is one gather over the pixels of the piece; bytes that differ are four pixels of a 2 by 2 quad, each lane its own gather of every second pixel of every second
-/// row (`step` 2) over the quads of the piece. A piece of whole blocks needs no placement ([`blocks_area`]) when its bytes agree. Cost: one pass over the dwords of the piece.
+/// row (`step` 2) over the quads of the piece. A piece of whole blocks needs no placement ([`blocks_area`]) when its bytes agree. `xor_bytes` is the plane's pipe/bank xor ([`plane_origin`]).
+/// No cap on the rectangles (a gather over more than `msaaimg::GATHER_RECT_DISPATCHES` is the region form). Cost: one pass over the dwords of the piece.
 #[allow(clippy::too_many_arguments)]
 pub fn fmask_gathers(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32,
-    origin_aligned: bool) -> Result<Vec<LaneGather>, &'static str> {
+    xor_bytes: u32) -> Result<Vec<LaneGather>, &'static str> {
     let lanes = fmask_lane_maps(word, samples)?;
     if lanes.iter().all(|m| m.is_identity()) {
         return Ok(Vec::new());
@@ -644,16 +650,13 @@ pub fn fmask_gathers(geometry: &Result<MetaGeometry, &'static str>, layers: u32,
     if agree && whole {
         return Ok(vec![LaneGather { map: lanes[0], step: 1, rects: blocks_area(g, layers, width, height, lo, hi)? }]);
     }
-    if !origin_aligned {
-        return Err(name::FILL_PARTIAL);
-    }
-    let (unit, rects) = fmask_units_in(g, layers, width, height, samples, lo, hi)?;
+    let (unit, rects) = fmask_units_in(g, layers, width, height, samples, lo, hi, xor_bytes)?;
     if agree {
+        // One dword is one `unit` of pixels: a quad of 1 byte elements, one pixel of the 4 byte elements of 8 samples.
         return Ok(vec![LaneGather { map: lanes[0], step: 1, rects }]);
     }
-    debug_assert_eq!(unit, 2, "bytes that differ are the lanes of a quad");
+    debug_assert_eq!(unit, (2, 2), "bytes that differ are the lanes of a quad");
     let mut out = Vec::new();
-    let mut total = 0usize;
     for (l, map) in lanes.iter().enumerate() {
         if map.is_identity() {
             continue;
@@ -663,15 +666,43 @@ pub fn fmask_gathers(geometry: &Result<MetaGeometry, &'static str>, layers: u32,
             let (w, h) = (cells_in(r.x + r.w, r.x + ox, 2), cells_in(r.y + r.h, r.y + oy, 2));
             (w > 0 && h > 0).then_some(AreaRect { layer: r.layer, x: r.x + ox, y: r.y + oy, w, h })
         }).collect();
-        total += rects.len();
-        if total > TILE_RECT_CAP {
-            return Err(name::FILL_PARTIAL);
-        }
         if !rects.is_empty() {
             out.push(LaneGather { map: *map, step: 2, rects });
         }
     }
     Ok(out)
+}
+
+/// The pixels the DCC key bytes `lo..hi` of a plane (offsets from its origin) hold the state of, for a one sample 2D surface of `1 << elem_log2` byte pixels and the pipe alignment
+/// `pipe_aligned` (`HwlComputeDccAddrFromCoord`, `metapattern::dcc_cells`): a key byte is `256 >> elem_log2` pixels in cells of the pattern's own grid, so a run at any byte offset is placed (the
+/// key is a byte; there is no dword rule for DCC). `xor_bytes` is the plane's pipe xor ([`plane_origin`]): the byte stored at `jb` of a block is the key addrlib puts at `jb ^ xor_bytes`.
+/// A run outside the plane is `FILL_PARTIAL`. Padding outside the picture is dropped. No cap on the rectangles. Cost: one pass over the bytes of the run and a sort of its cells.
+#[allow(clippy::too_many_arguments)]
+pub fn dcc_cells_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, elem_log2: u32, pipe_aligned: bool, lo: u64, hi: u64, xor_bytes: u32) -> Result<Vec<AreaRect>, &'static str> {
+    let total = g.slice_bytes() * layers.max(1) as u64;
+    if lo >= hi || hi > total {
+        return Err(name::FILL_PARTIAL);
+    }
+    let per_slice = g.blocks_x * g.blocks_y;
+    let mut cell = (1, 1);
+    let mut pts: Vec<(u32, u32, u32)> = Vec::new();
+    for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
+        let map = metapattern::dcc_cells(elem_log2, pipe_aligned, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        cell = map.cell;
+        let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
+        for jb in start..end {
+            let key = (jb ^ u64::from(xor_bytes)) as usize;
+            for c in &map.cells[map.start[key] as usize..map.start[key + 1] as usize] {
+                let (x, y) = (bx * g.block_w + (u32::from(*c & 0xFF)) * cell.0, by * g.block_h + (u32::from(*c >> 8)) * cell.1);
+                if x < width && y < height {
+                    pts.push((layer, y, x));
+                }
+            }
+        }
+    }
+    Ok(merge_cells(pts, cell.0, cell.1, width, height))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1270,6 +1301,18 @@ impl Pending {
 mod tests {
     use super::*;
 
+    /// covcb2m5: the 4096 byte block `COLOR_META_BLOCK` is the block of the CMASK and of the DCC for every element size and alignment (the origin of a plane off a block start rests on it).
+    #[test]
+    fn covcb2m5_the_color_metadata_block_is_4096_bytes() {
+        assert_eq!(COLOR_META_BLOCK, 4096);
+        assert_eq!(cmask_block().0, 12);
+        for elem in 0..5 {
+            for pa in [true, false] {
+                assert_eq!(meta_block(true, elem, pa).0, 12, "elem {elem} pa {pa}");
+            }
+        }
+    }
+
     #[test]
     fn the_metadata_sizes_are_the_games_own() {
         // The oracles: the sizes the game's own fills have.
@@ -1336,10 +1379,9 @@ mod tests {
         for (lo, hi) in [(0x800u64, 0x1000u64), (0, 0x1800), (0, 0x29000), (0x1000, 0x1000), (0x2000, 0x1000)] {
             assert_eq!(blocks_area(&g, 2, 3840, 2160, lo, hi), Err(name::FILL_PARTIAL), "{lo:#x}..{hi:#x}");
         }
-        // More rectangles than the cap are named, never dropped: one slice of a tall array, every other block is a rectangle of its own.
+        // covcb2m5: no cap. One slice of a tall array, every layer a rectangle of its own: all 1000 are returned.
         let tall = cmask_geometry(1024, 512, 24, true, 1, false).unwrap();
-        assert_eq!(blocks_area(&tall, 1000, 1024, 512, 0, 1000 * 0x1000).map(|r| r.len()), Err(name::FILL_PARTIAL));
-        assert_eq!(blocks_area(&tall, 1000, 1024, 512, 0, AREA_RECT_CAP as u64 * 0x1000).map(|r| r.len()), Ok(AREA_RECT_CAP));
+        assert_eq!(blocks_area(&tall, 1000, 1024, 512, 0, 1000 * 0x1000).map(|r| r.len()), Ok(1000));
     }
 
     /// covcb2m3: the pieces of the pending fills inside a range: clipped, in order, neighbours with one word joined, others apart.

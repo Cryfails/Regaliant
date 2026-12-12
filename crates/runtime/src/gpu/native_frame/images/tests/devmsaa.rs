@@ -36,8 +36,12 @@ struct Buf {
 
 impl Buf {
     fn new(size: usize, fill: u8) -> Buf {
+        Buf::with_usage(size, fill, vk::BufferUsageFlags::STORAGE_BUFFER)
+    }
+
+    fn with_usage(size: usize, fill: u8, usage: vk::BufferUsageFlags) -> Buf {
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size as u64, vk::BufferUsageFlags::STORAGE_BUFFER).expect("host buffer");
+        let (buf, mem, ptr) = c.host_buffer(size as u64, usage).expect("host buffer");
         unsafe { std::ptr::write_bytes(ptr, fill, size) };
         Buf { buf, mem, ptr, addr: c.buffer_address(buf), size }
     }
@@ -245,7 +249,7 @@ fn one(samples: u32, bytes: u32) -> bool {
     let reversed: u32 = (0..samples).map(|i| (samples - 1 - i) << (4 * i)).sum();
     // Layer 1's case is one lane of the 2 by 2 quads of FMASK byte elements (covcb2m4): every second pixel of every second row (`step` 2), 15 by 8 of them from (1, 1).
     let cases = [(0u32, reversed, (5u32, 3u32, 20u32, 10u32), 1u32), (1, 0, (1, 1, 15, 8), 2)];
-    let gather_jobs: Vec<msaaimg::GatherJob> = cases.iter().map(|&(layer, map, (x, y, w, h), step)| msaaimg::GatherJob { x, y, width: w, height: h, layer, frags: samples, map, step }).collect();
+    let gather_jobs: Vec<msaaimg::GatherStep> = cases.iter().map(|&(layer, map, (x, y, w, h), step)| msaaimg::GatherStep::Rect(msaaimg::GatherJob { x, y, width: w, height: h, layer, frags: samples, map, step })).collect();
     let output3 = Buf::new(region * LAYERS as usize, SENTINEL);
     run(&img, false, |cb| {
         msaaimg::record_gather(cb, img.view, &gather_jobs).expect("gather");
@@ -266,6 +270,43 @@ fn one(samples: u32, bytes: u32) -> bool {
         }
     }
     compare(&output3.read(), &want, samples, bytes, stride, plane, region, "sample gather");
+    // covcb2m5: the masked region form (`rdna::kernels::msaa_sample_gather_masked`): layer 1's bounding rectangle (4, 2) 20 by 10, a checker of 2 by 2 pixel cells (19 cells a row over the 37 pixel
+    // picture) through the reversed map; the pixels of the other cells, the other layer and everything outside keep their samples.
+    let (bx, by, bw, bh, cols) = (4u32, 2u32, 20u32, 10u32, W.div_ceil(2));
+    let mut mask = vec![0u32; (cols * H.div_ceil(2)).div_ceil(32) as usize];
+    for cy in 0..H.div_ceil(2) {
+        for cx in 0..cols {
+            if (cx + cy) % 2 == 0 {
+                let bit = (cy * cols + cx) as usize;
+                mask[bit >> 5] |= 1 << (bit & 31);
+            }
+        }
+    }
+    let mask_buf = Buf::with_usage(mask.len() * 4, 0, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
+    let masked = msaaimg::GatherStep::Masked(msaaimg::MaskedJob {
+        job: msaaimg::GatherJob { x: bx, y: by, width: bw, height: bh, layer: 1, frags: samples, map: reversed, step: 1 },
+        cell_w_log2: 1, cell_h_log2: 1, cols, mask, buffer: mask_buf.buf,
+    });
+    let output4 = Buf::new(region * LAYERS as usize, SENTINEL);
+    run(&img, false, |cb| {
+        msaaimg::record_gather(cb, img.view, &[masked]).expect("masked gather");
+        msaaimg::record(cb, &jobs(&img, samples, elem_log2, &[0, 1], |l| output4.addr + l as u64 * region as u64), true).expect("load");
+    });
+    let old = want.clone();
+    for y in by..by + bh {
+        for x in bx..bx + bw {
+            if ((x >> 1) + (y >> 1)) % 2 != 0 {
+                continue;
+            }
+            for s in 0..samples {
+                let from = (reversed >> (4 * s)) & 0xF;
+                let at = (y * W + x) as usize * bytes as usize;
+                let (dst, src) = (s as usize * stride + at, from as usize * stride + at);
+                want[1][dst..dst + bytes as usize].copy_from_slice(&old[1][src..src + bytes as usize]);
+            }
+        }
+    }
+    compare(&output4.read(), &want, samples, bytes, stride, plane, region, "masked sample gather");
     true
 }
 

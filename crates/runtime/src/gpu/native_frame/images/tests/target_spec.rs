@@ -1046,3 +1046,27 @@ fn covcb2m3_cmask_beside_dcc_every_word() {
         }
     }
 }
+
+/// covcb2m5: the metadata of a CMASK or a DCC starts at the block origin under its base (the surface's pipe xor is in the base's low bits); an aligned base is its own origin (the old
+/// range exactly) and an HTILE's range is its base's. The block both planes use is 4096 bytes, for every element size and alignment.
+#[test]
+fn covcb2m5_meta_ranges_start_at_the_block_origin() {
+    let kinds = [
+        MetaKind::Cmask { comp_swap: 0, words: [0, 0], samples: 4 },
+        MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false },
+    ];
+    for kind in kinds {
+        let bind = |base| MetaBind { base, size: Ok(0x8000), pipe_aligned: true, kind };
+        // Aligned: the old range.
+        assert_eq!(bind(0x10_0000).void_range(), (0x10_0000, 0x10_8000));
+        // With a pipe xor in the low bits: from the block start under the base, the same size.
+        assert_eq!(bind(0x10_0500).void_range(), (0x10_0000, 0x10_8000));
+        assert_eq!(bind(0x10_0F00).origin(), 0x10_0000);
+        // No proven size: to the end of memory from the origin.
+        assert_eq!(MetaBind { size: Err(metaclear::name::EXTENT_UNPROVEN), ..bind(0x10_0500) }.void_range(), (0x10_0000, u64::MAX));
+    }
+    // HTILE is not this piece's: its range is its base's.
+    let htile = MetaBind { base: 0x10_0500, size: Ok(0x8000), pipe_aligned: true, kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: false } };
+    assert_eq!(htile.void_range(), (0x10_0500, 0x10_8500));
+    assert_eq!(metaclear::COLOR_META_BLOCK, 4096);
+}

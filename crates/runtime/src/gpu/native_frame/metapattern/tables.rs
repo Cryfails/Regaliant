@@ -74,3 +74,22 @@ pub const NIBBLE_4: &[(u16, [&str; 4])] = &[
     (0, ["0", "0", "0", "0"]),
 ];
 
+
+/// `GFX10_DCC_64K_R_X_PATIDX` (the table `Gfx10Lib::HwlComputeDccAddrFromCoord` reads when `m_settings.supportRbPlus` is false), all 50 entries: 5 per pipe type and alignment
+/// (1 2 4 8 16 bytes an element), the 15 unaligned (`ua`) entries first (1, 2 and 4+ pipes), then the pipe aligned (`pa`) ones for 1, 2, 4, 8, 16, 32 and 64 pipes.
+pub const DCC_64K_R_X_PATIDX: [u8; 50] = [0, 1, 2, 3, 4, 5, 6, 2, 3, 4, 7, 6, 2, 3, 4, 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
+
+/// `GFX10_DCC_64K_R_X_SW_PATTERN` rows 2, 3, 4, 6, 7 (the `4+ pipes` unaligned and `1 pipes` entries the console's 16 pipe library can pick) and 23..=27 (`16 pipes ... pa`): the 17 cells of each row,
+/// cell for cell as the header writes them (bit 0 is the nibble offset, always `0`: a DCC key is a byte). Rows are `(index, cells)`.
+pub const DCC_SW_PATTERN: &[(u16, [&str; 17])] = &[
+    (2, ["0", "X3", "Y3", "X4", "Y4", "X5", "Y5", "X6", "Y6", "X7", "Y7", "X8", "Y8", "0", "0", "0", "0"]),
+    (3, ["0", "Y2", "X3", "Y3", "X4", "Y4", "X5", "Y5", "X6", "Y6", "X7", "Y7", "X8", "0", "0", "0", "0"]),
+    (4, ["0", "X2", "Y2", "X3", "Y3", "X4", "Y4", "X5", "Y5", "X6", "Y6", "X7", "Y7", "0", "0", "0", "0"]),
+    (6, ["0", "X3^Y3", "X4", "Y4", "X5", "Y5", "X6", "Y6", "X7", "Y7", "X8", "Y8", "X9", "0", "0", "0", "0"]),
+    (7, ["0", "X3^Y3", "X4^Y4", "X5", "Y5", "X6", "Y6", "X7", "Y7", "X8", "Y8", "X9", "Y9", "0", "0", "0", "0"]),
+    (23, ["0", "X6", "Y6", "X7", "Y7", "X8", "Y8", "X9", "Y9", "X3^Y3^Z3", "Z2^X4^Y4", "Z1^Y5^X6", "Z0^X5^Y6", "0", "0", "0", "0"]),
+    (24, ["0", "Y4", "X6", "Y6", "X7", "Y7", "X8", "Y8", "X9", "X3^Y3^Z3", "Z2^X4^Y4", "Z1^Y5^X6", "Z0^X5^Y6", "0", "0", "0", "0"]),
+    (25, ["0", "X3", "Y4", "X6", "Y6", "X7", "Y7", "X8", "Y8", "X3^Y3^Z3", "Z2^X4^Y4", "Z1^Y5^X6", "Z0^X5^Y6", "0", "0", "0", "0"]),
+    (26, ["0", "Y2", "X3", "Y4", "X6", "Y6", "X7", "Y7", "X8", "X3^Y3^Z3", "Z2^X4^Y4", "Z1^Y5^X6", "Z0^X5^Y6", "0", "0", "0", "0"]),
+    (27, ["0", "X2", "Y2", "X3", "Y4", "X6", "Y6", "X7", "Y7", "X3^Y3^Z3", "Z2^X4^Y4", "Z1^Y5^X6", "Z0^X5^Y6", "0", "0", "0", "0"]),
+];

@@ -2439,11 +2439,17 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
 /// dword and the vertex form block follow it); the clip and cull distances the form adds must be what the device offers over the stage's own, else the first thing it lacks by
 /// name (`pastate::offered`). Translation time only; nothing per draw.
 pub(crate) fn second_vertex_spec(stored: &Spec, key: &super::forms::FormKey, offer: &rdna::translate::posexport::Offer) -> Result<Spec, &'static str> {
+    second_vertex_spec_pa(stored, key.pa, offer)
+}
+
+/// `second_vertex_spec` for the rasterizer forms alone (`pa`), as the copy form of a depth or stencil copy draw asks it (`forms_copy`, covdbs4c): a copy form has no
+/// `FormKey`.
+pub(crate) fn second_vertex_spec_pa(stored: &Spec, pa: PaForm, offer: &rdna::translate::posexport::Offer) -> Result<Spec, &'static str> {
     if stored.stage != StageKind::Vertex || !stored.clip_planes {
         return Err(super::forms::refusal::NO_SOURCE);
     }
     let mut spec = stored.clone();
-    spec.pa_form = PaForm { persp_off: false, ..key.pa };
+    spec.pa_form = PaForm { persp_off: false, ..pa };
     let own = rdna::translate::posexport::Layout::of(stored.vs_out.unwrap_or(0));
     super::pastate::offered(offer, own, spec.pa_form)?;
     Ok(spec)
@@ -4240,7 +4246,7 @@ impl<C: Census> NativeStages<C> {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
-        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
+        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None, copy: false };
         // The border colour table entries of the stages' type 3 S# (`bordertable.rs`): read per draw, only for a stage that has one; the ranges read join
         // the stage's reads, which the draw checks against skipped writers like every descriptor word.
         let (tables, reads) = super::bordertable::read_tables(regs, mem.arena, mem.sub, &vs.resources, super::bordertable::Table::Graphics);

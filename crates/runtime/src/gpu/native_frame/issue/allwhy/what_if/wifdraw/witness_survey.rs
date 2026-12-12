@@ -508,7 +508,7 @@ fn pair(vertex: StageIo, pixel: Option<StageIo>, instance: Instance) -> StagePai
         key_rt_indirect: None,
         deferred: None,
         presence: u32::MAX,
-        pixel_off: None,
+        pixel_off: None, copy: false,
     }
 }
 

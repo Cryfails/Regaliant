@@ -227,6 +227,43 @@ impl Device {
         }
     }
 
+    /// The stage objects of a depth or stencil copy form (`native_frame::forms_copy`, covdbs4): the program's vertex stage made again, the rect geometry stage when
+    /// the draw is a rect list, and the plane-fetch fragment stage, all created against the one `interface` (the program's set 0 and the plane's set 1 with the
+    /// program's push ranges), so that every bound object is "identically defined" in its set layouts and push ranges (VUID-vkCmdDraw-None-08878 and 08879).
+    /// Unlinked like every stored stage object; `vkCreateShadersEXT` needs no host synchronization, so the form worker calls it while the frame thread records.
+    /// A device without the geometry stage is refused when `geometry` is given (`ERROR_FEATURE_NOT_PRESENT`, named by the caller). On a failure nothing is left made.
+    pub(crate) unsafe fn create_copy_form(
+        &self, interface: &Interface<'_>, vertex: &[u32], vertex_subgroup: Option<u32>, geometry: Option<&[u32]>, fragment: &[u32],
+    ) -> Result<(vk::ShaderEXT, Option<vk::ShaderEXT>, vk::ShaderEXT), vk::Result> {
+        use vk::ShaderStageFlags as Stage;
+        if geometry.is_some() && !self.capabilities.geometry_shader {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        let bytes = |words: &[u32]| unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        let after_vertex = if geometry.is_some() { Stage::GEOMETRY } else { Stage::FRAGMENT };
+        let v = unsafe { self.create_stage(interface, Stage::VERTEX, after_vertex, vk::ShaderCodeTypeEXT::SPIRV, bytes(vertex), vertex_subgroup) }?;
+        let g = match geometry {
+            Some(words) => match unsafe { self.create_stage(interface, Stage::GEOMETRY, Stage::FRAGMENT, vk::ShaderCodeTypeEXT::SPIRV, bytes(words), None) } {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    unsafe { self.shaders.destroy_shader(v, None) };
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        match unsafe { self.create_stage(interface, Stage::FRAGMENT, Stage::empty(), vk::ShaderCodeTypeEXT::SPIRV, bytes(fragment), None) } {
+            Ok(f) => Ok((v, g, f)),
+            Err(e) => {
+                unsafe { self.shaders.destroy_shader(v, None) };
+                if let Some(g) = g {
+                    unsafe { self.shaders.destroy_shader(g, None) };
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Prepare stages before entering a timed window. The caller supplies the
     /// final module words, live layouts and the same subgroup request used for
     /// the corresponding stage. These inputs must be valid for this device.

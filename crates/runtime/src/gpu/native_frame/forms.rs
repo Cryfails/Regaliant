@@ -46,7 +46,7 @@ use crate::gpu::shaders::Translated;
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{self, MrtSpec, PaForm};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +76,8 @@ pub mod refusal {
     /// A rect-list draw whose vertex stage writes the layer or the viewport index, with no free location left for the varying that carries it
     /// to the geometry stage (all 32 are the stage's parameters).
     pub const RECT_VS_OUT: &str = "rect_list_vs_output_unpassed";
+    /// A copy form of a layered draw on a device without the geometry capability (the fetch stage reads the `Layer` input; the device's own report).
+    pub const COPY_LAYERED: &str = "db_copy_layered_unoffered";
 }
 
 /// What a draw's pixel stage keeps so a second form can be made of it: its program and its translation (spec, plan, output).
@@ -257,6 +259,51 @@ impl RectRequest<'_> {
     }
 }
 
+/// What a depth or stencil copy draw asks the store for (`FormService::lookup_copy`): the program's vertex stage (its translation: the module the form's vertex
+/// object is made again from, as for a rect form), whether the draw is a rect list (the form adds the rect geometry stage), the pixel kernel of the copy
+/// (`rdna::kernels::plane_copy`: the plane, multisampled, arrayed, float-exact), the rasterizer forms of the vertex stage (`pa`: user clip planes, the programmable
+/// near plane, the position transform; a rect list's geometry stage and the copy's own fetch stage have no use of the others), the provoking vertex (the rect
+/// geometry stage's layer and viewport index), and the program whose set layouts and push ranges the form is made against.
+pub struct CopyRequest<'a> {
+    pub vertex: &'a FormSource,
+    pub rect: bool,
+    pub kernel: rdna::kernels::plane_copy::CopyKernel,
+    /// The rasterizer forms of the draw (`persp_off` is always false: the copy's stage reads no varying).
+    pub pa: PaForm,
+    pub provoking_last: bool,
+    /// The program's pixel and render-target keys, for the store's exact specialization of the vertex stage (`FormKey::shared`, `FormKey::rt`).
+    pub shared: Option<u64>,
+    pub rt: Option<u64>,
+    /// The store's exact specialization of the vertex stage and its code hash, asked once for the first request of a key with a vertex part.
+    pub stored: Option<&'a (dyn Fn(translate::Stage, u64) -> Option<translate::Spec> + Sync)>,
+    pub base: &'a Arc<GraphicsProgram>,
+}
+
+/// What the copy builder is given besides the vertex stage and the program (`CopyRequest`, owned for the worker).
+#[derive(Clone, Copy, Debug)]
+pub struct CopyParams {
+    pub rect: bool,
+    pub kernel: rdna::kernels::plane_copy::CopyKernel,
+    pub pa: PaForm,
+    pub provoking_last: bool,
+}
+
+/// The identity of a copy form: the raw handles of the program's vertex object and pixel object (the program's set layouts are a function of the pair; 0 for
+/// none), whether it is a rect form, the kernel, the rasterizer forms of the vertex stage and the provoking vertex (the two draw states the form's vertex and
+/// geometry stages depend on).
+pub type CopyKey = (u64, u64, bool, rdna::kernels::plane_copy::CopyKernel, PaForm, bool);
+
+impl CopyRequest<'_> {
+    pub fn key(&self) -> CopyKey {
+        use ash::vk::Handle;
+        (self.base.vertex.as_raw(), self.base.pixel.map_or(0, |p| p.as_raw()), self.rect, self.kernel, self.pa, self.provoking_last)
+    }
+
+    fn params(&self) -> CopyParams {
+        CopyParams { rect: self.rect, kernel: self.kernel, pa: self.pa, provoking_last: self.provoking_last }
+    }
+}
+
 /// The answer.
 #[derive(Clone, Debug)]
 pub enum Form {
@@ -295,11 +342,23 @@ struct RectJob {
     base: Arc<GraphicsProgram>,
 }
 
+/// A copy form to build (`FormService::lookup_copy`).
+struct CopyJob {
+    key: CopyKey,
+    vertex: FormSource,
+    params: CopyParams,
+    base: Arc<GraphicsProgram>,
+}
+
 /// What the worker is asked to build.
 enum Work {
     Pixel(Job),
     Rect(RectJob),
+    Copy(CopyJob),
 }
+
+/// How a copy form is made from a request (the worker calls it). The Vulkan one is `forms_copy::build_copy`; a test passes its own.
+pub type CopyBuilder = dyn Fn(&FormSource, &CopyParams, &Arc<GraphicsProgram>, &super::forms_copy::PlaneSet) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
 
 /// How a rect form is made from a request (the worker calls it). The Vulkan one is [`build_rect`]; a test passes its own.
 pub type RectBuilder = dyn Fn(&FormSource, &RectParams, &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
@@ -310,6 +369,14 @@ struct Shared {
     /// The rect forms (`lookup_rect`), with their own lock and wake-up.
     rects: Mutex<HashMap<RectKey, State>>,
     rect_done: Condvar,
+    /// The copy forms (`lookup_copy`), with their own lock and wake-up.
+    copies: Mutex<HashMap<CopyKey, State>>,
+    copy_done: Condvar,
+    /// The plane set's layout the copy forms are made against (`forms_copy::PlaneSet`): the session's, made on the worker at the first copy form and destroyed
+    /// with the service after the copy forms' pipeline layouts.
+    plane_set: super::forms_copy::PlaneSet,
+    /// How many copy forms the map holds (read by the other lookups' budget checks without taking the copy map's lock).
+    copy_count: AtomicUsize,
     /// A replay waits for a form; live play does not.
     waits: AtomicBool,
     built: AtomicU64,
@@ -337,8 +404,16 @@ impl FormService {
 
     /// A service whose pixel forms are made by `builder`, whose vertex forms by `vertex_builder` and whose rect forms are made by `rect_builder`.
     pub fn with_all_builders(builder: Arc<Builder>, vertex_builder: Arc<VertexBuilder>, rect_builder: Arc<RectBuilder>, waits: bool) -> FormService {
+        Self::with_every_builder(builder, vertex_builder, rect_builder, Arc::new(|_, _, _, _| Err(refusal::NO_SOURCE)), waits)
+    }
+
+    /// A service whose pixel forms are made by `builder`, its vertex forms by `vertex_builder`, its rect forms by `rect_builder` and its copy forms by `copy_builder`.
+    pub fn with_every_builder(
+        builder: Arc<Builder>, vertex_builder: Arc<VertexBuilder>, rect_builder: Arc<RectBuilder>, copy_builder: Arc<CopyBuilder>, waits: bool,
+    ) -> FormService {
         let shared = Arc::new(Shared {
             forms: Mutex::new(HashMap::new()), done: Condvar::new(), rects: Mutex::new(HashMap::new()), rect_done: Condvar::new(),
+            copies: Mutex::new(HashMap::new()), copy_done: Condvar::new(), plane_set: Default::default(), copy_count: AtomicUsize::new(0),
             waits: AtomicBool::new(waits), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0),
         });
         let (tx, rx) = channel::<Work>();
@@ -352,6 +427,7 @@ impl FormService {
                     let made = match &work {
                         Work::Pixel(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&*builder, &*vertex_builder, job))).unwrap_or(Err(refusal::PANICKED)),
                         Work::Rect(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rect_builder(&job.vertex, &job.params, &job.base))).unwrap_or(Err(refusal::PANICKED)),
+                        Work::Copy(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| copy_builder(&job.vertex, &job.params, &job.base, &s.plane_set))).unwrap_or(Err(refusal::PANICKED)),
                     };
                     let state = match made {
                         Ok(p) => {
@@ -372,6 +448,10 @@ impl FormService {
                             s.rects.lock().insert(job.key, state);
                             s.rect_done.notify_all();
                         }
+                        Work::Copy(job) => {
+                            s.copies.lock().insert(job.key, state);
+                            s.copy_done.notify_all();
+                        }
                     }
                 }
             })
@@ -381,7 +461,7 @@ impl FormService {
 
     /// The service of a Vulkan device ([`build`], [`build_rect`]).
     pub fn vulkan(waits: bool) -> FormService {
-        Self::with_all_builders(Arc::new(build), Arc::new(build_vertex), Arc::new(build_rect), waits)
+        Self::with_every_builder(Arc::new(build), Arc::new(build_vertex), Arc::new(build_rect), Arc::new(super::forms_copy::build_copy), waits)
     }
 
     /// Whether a draw waits for its form (a replay) or is held back (live play).
@@ -412,7 +492,8 @@ impl FormService {
         let waits = self.shared.waits.load(Ordering::Relaxed);
         let mut forms = self.shared.forms.lock();
         if !forms.contains_key(&req.key) {
-            if forms.len() >= BUDGET {
+            // The budget counts the pixel and copy forms (the copy count is an atomic: no second lock is held beside the pixel map's).
+            if forms.len() + self.shared.copy_count.load(Ordering::Relaxed) >= BUDGET {
                 self.shared.refused.fetch_add(1, Ordering::Relaxed);
                 return Form::Refused(refusal::BUDGET);
             }
@@ -456,7 +537,7 @@ impl FormService {
     pub fn lookup_rect(&self, req: &RectRequest<'_>) -> Form {
         let waits = self.shared.waits.load(Ordering::Relaxed);
         let key = req.key();
-        let pixel_forms = self.shared.forms.lock().len();
+        let pixel_forms = self.shared.forms.lock().len() + self.shared.copy_count.load(Ordering::Relaxed);
         let mut rects = self.shared.rects.lock();
         if !rects.contains_key(&key) {
             if pixel_forms + rects.len() >= BUDGET {
@@ -484,6 +565,44 @@ impl FormService {
         }
     }
 
+    /// The copy form of `req`: ready, being built (live play), or refused, as [`Self::lookup_rect`] answers for a rect form. The first request of a key starts its
+    /// build; a replay waits for it. One hash lookup once the form is known. The session's [`BUDGET`] counts the pixel, rect and copy forms together.
+    pub fn lookup_copy(&self, req: &CopyRequest<'_>) -> Form {
+        let waits = self.shared.waits.load(Ordering::Relaxed);
+        let key = req.key();
+        let others = self.shared.forms.lock().len() + self.shared.rects.lock().len();
+        let mut copies = self.shared.copies.lock();
+        if !copies.contains_key(&key) {
+            if others + copies.len() >= BUDGET {
+                self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                return Form::Refused(refusal::BUDGET);
+            }
+            copies.insert(key, State::Pending);
+            self.shared.copy_count.store(copies.len(), Ordering::Relaxed);
+            // The store's exact specialization of the vertex stage, asked once, for the first request of a key with a vertex part (as `lookup`).
+            let mut vertex = req.vertex.clone();
+            if vertex.stored.is_none() && req.pa.vertex_part() {
+                vertex.stored = req.stored.and_then(|f| f(translate::Stage::Vertex, vertex.code.hash)).map(Arc::new);
+            }
+            let job = Work::Copy(CopyJob { key, vertex, params: req.params(), base: Arc::clone(req.base) });
+            let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
+            if !sent {
+                copies.insert(key, State::Refused(refusal::CREATE));
+            }
+        }
+        loop {
+            match copies.get(&key) {
+                Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
+                Some(State::Refused(name)) => return Form::Refused(name),
+                Some(State::Pending) | None if waits => self.shared.copy_done.wait(&mut copies),
+                _ => {
+                    self.shared.held.fetch_add(1, Ordering::Relaxed);
+                    return Form::Pending;
+                }
+            }
+        }
+    }
+
     /// (forms built, forms refused, draws held back while pending), for the session's report.
     pub fn counts(&self) -> (u64, u64, u64) {
         (self.shared.built.load(Ordering::Relaxed), self.shared.refused.load(Ordering::Relaxed), self.shared.held.load(Ordering::Relaxed))
@@ -499,6 +618,7 @@ impl Drop for FormService {
         }
         let forms = std::mem::take(&mut *self.shared.forms.lock());
         let rects = std::mem::take(&mut *self.shared.rects.lock());
+        let copies = std::mem::take(&mut *self.shared.copies.lock());
         if let Some(d) = crate::gpu::vk::try_ctx().and_then(|c| c.direct.as_ref()) {
             for (key, state) in forms {
                 if let State::Ready(p) = state {
@@ -525,6 +645,24 @@ impl Drop for FormService {
                     }
                 }
             }
+            // A copy form owns all its stage objects (its vertex, its geometry if a rect, its pixel kernel) and its extended pipeline layout (the plane's set
+            // layout is the session's one, `forms_copy::PlaneSet`, destroyed below).
+            for (_, state) in copies {
+                if let State::Ready(p) = state {
+                    unsafe { d.destroy_form(p.vertex) };
+                    if let Some(shader) = p.geometry {
+                        unsafe { d.destroy_form(shader) };
+                    }
+                    if let Some(shader) = p.pixel {
+                        unsafe { d.destroy_form(shader) };
+                    }
+                    if let Some(copy) = p.copy {
+                        unsafe { c_destroy_layout(copy.layout) };
+                    }
+                }
+            }
+            // The plane set's layout, after the pipeline layouts that were made against it.
+            self.shared.plane_set.destroy();
         }
     }
 }
@@ -564,8 +702,16 @@ pub(crate) fn translate_vertex_form_with(
     key: &FormKey, src: &FormSource, offer: &translate::posexport::Offer,
     lower: impl Fn(&translate::Spec) -> translate::R<translate::Output>,
 ) -> Result<(translate::Spec, translate::Output), &'static str> {
+    translate_vertex_pa_with(key.pa, src, offer, lower)
+}
+
+/// The vertex stage in the rasterizer forms `pa` (`translate_vertex_form_with` for a copy form, which has no `FormKey`, `forms_copy::build_copy`).
+pub(crate) fn translate_vertex_pa_with(
+    pa: PaForm, src: &FormSource, offer: &translate::posexport::Offer,
+    lower: impl Fn(&translate::Spec) -> translate::R<translate::Output>,
+) -> Result<(translate::Spec, translate::Output), &'static str> {
     let stored = src.stored.as_deref().unwrap_or(&src.tr.spec);
-    let spec = super::stagedecode::second_vertex_spec(stored, key, offer)?;
+    let spec = super::stagedecode::second_vertex_spec_pa(stored, pa, offer)?;
     let out = lower(&spec).map_err(|_| refusal::TRANSLATE)?;
     let base = lower(stored).map_err(|_| refusal::TRANSLATE)?;
     if out.warnings != base.warnings {
@@ -605,11 +751,40 @@ pub fn build_vertex(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>
     Ok(Arc::new(p))
 }
 
+/// Destroys a copy form's extended pipeline layout (at teardown of the service that holds it).
+unsafe fn c_destroy_layout(layout: ash::vk::PipelineLayout) {
+    if let Some(c) = crate::gpu::vk::try_ctx() {
+        unsafe { c.device.destroy_pipeline_layout(layout, None) };
+    }
+}
+
 /// The Vulkan builder: translate the program's pixel stage in the form's spec, check it binds as the stored program does, create the
 /// fragment object against the stored program's layouts, and return the stored program with its pixel object and colour map
 /// replaced. Logs `form_ready` with the translate and create times (the cost of a second form, once per key, on the worker).
 pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
     build_with(key, src, base, translate_form)
+}
+
+/// The two modules of a rect form (`build_rect`, and `forms_copy::build_copy` for a rect-list copy draw): the vertex module made again (`vertex_module`: the
+/// stage's own translation, or its translation in a rasterizer form) with the layer and the viewport index written as flat varyings, and the geometry stage that
+/// completes each rectangle. Pure: no device. A vertex stage's layer and viewport index (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX and USE_VTX_VIEWPORT_INDX):
+/// a geometry stage cannot read a vertex stage's `Layer` or `ViewportIndex` built-in, so the vertex module writes each as a flat varying at a free location and
+/// the geometry stage writes the built-in from it (`rectgs::builtins_to_varyings`, `RectPass`). One extra output of the vertex stage per value, nothing else.
+pub(crate) fn rect_stages(vs: &FormSource, vertex_module: &[u32], params: &RectParams) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
+    let out = &vs.tr.out;
+    let ps_in_mask = params.ps_in_mask;
+    let layout = translate::posexport::Layout::of(vs.tr.spec.vs_out.unwrap_or(0));
+    let wanted = super::rectgs::RectPass::at_free_locations(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last).ok_or(refusal::RECT_VS_OUT)?;
+    let (vertex_module, pass) = if wanted.any() {
+        super::rectgs::builtins_to_varyings(vertex_module, &wanted).map_err(|_| refusal::TRANSLATE)?
+    } else {
+        (vertex_module.to_vec(), wanted)
+    };
+    let geometry = match params.bary.as_ref() {
+        Some(io) => super::rectgs::bary_gs_with(out.param_mask, ps_in_mask, io, false, vs.tr.spec.clip_planes, Some(&pass)),
+        None => super::rectgs::rect_list_gs_with(out.param_mask, out.param_mask | ps_in_mask, vs.tr.spec.clip_planes, &pass),
+    };
+    Ok((vertex_module, geometry))
 }
 
 /// The Vulkan rect builder: the geometry stage that completes each rectangle (`rdna::translate::gs::rect_list_gs`: v3 = v1 + v2 - v0 for the
@@ -631,20 +806,7 @@ pub fn build_rect(vs: &FormSource, params: &RectParams, base: &Arc<GraphicsProgr
         return Err(refusal::RECT_BATCHED);
     }
     let start = Instant::now();
-    // The vertex stage's layer and viewport index (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX and USE_VTX_VIEWPORT_INDX): a geometry stage cannot read a
-    // vertex stage's `Layer` or `ViewportIndex` built-in, so the vertex module writes each as a flat varying at a free location and the geometry stage
-    // writes the built-in from it (`rectgs::builtins_to_varyings`, `RectPass`). One extra output of the vertex stage per value, nothing else.
-    let layout = translate::posexport::Layout::of(vs.tr.spec.vs_out.unwrap_or(0));
-    let wanted = super::rectgs::RectPass::at_free_locations(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last).ok_or(refusal::RECT_VS_OUT)?;
-    let (vertex_module, pass) = if wanted.any() {
-        super::rectgs::builtins_to_varyings(&out.spirv, &wanted).map_err(|_| refusal::TRANSLATE)?
-    } else {
-        (out.spirv.clone(), wanted)
-    };
-    let geometry = match params.bary.as_ref() {
-        Some(io) => super::rectgs::bary_gs_with(out.param_mask, ps_in_mask, io, false, vs.tr.spec.clip_planes, Some(&pass)),
-        None => super::rectgs::rect_list_gs_with(out.param_mask, out.param_mask | ps_in_mask, vs.tr.spec.clip_planes, &pass),
-    };
+    let (vertex_module, geometry) = rect_stages(vs, &out.spirv, params)?;
     crate::gpu::spirv_code::float_check(&geometry)?;
     let geometry_words = crate::gpu::spirv_code::module_code_for_objects(&geometry);
     if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&geometry_words)) {
@@ -996,6 +1158,7 @@ pub(crate) mod tests {
             form: None,
             generated: Default::default(),
             geometry: None,
+            copy: None,
         })
     }
 
@@ -1366,5 +1529,167 @@ pub(crate) mod tests {
         assert_eq!((spec.mrt[1].class, spec.alpha_fold), (translate::MRT_SRC1, set(reads)));
         assert_eq!(translate_form(&FormKey { fold: set(carry), ..dual_key }, &dual_src).err(), Some(refused));
         assert_eq!(translate_form(&FormKey { fold: set(AlphaFold { slot: 1, ..fold }), ..dual_key }, &dual_src).err(), Some(refused));
+    }
+    fn copy_kernel(plane: rdna::kernels::plane_copy::Plane, ms: bool, arrayed: bool, float32_exact: bool) -> rdna::kernels::plane_copy::CopyKernel {
+        rdna::kernels::plane_copy::CopyKernel { plane, ms, arrayed, float32_exact }
+    }
+
+    /// A copy request of the vertex stage `vertex` and the program `base` with no rasterizer form and the first provoking vertex.
+    fn copy_req<'a>(vertex: &'a FormSource, rect: bool, kernel: rdna::kernels::plane_copy::CopyKernel, base: &'a Arc<GraphicsProgram>) -> CopyRequest<'a> {
+        CopyRequest { vertex, rect, kernel, pa: PaForm::default(), provoking_last: false, shared: None, rt: None, stored: None, base }
+    }
+
+    fn copy_service(copy: Arc<CopyBuilder>, waits: bool) -> FormService {
+        FormService::with_every_builder(
+            Arc::new(|_, _, base| Ok(Arc::clone(base))), Arc::new(|_, _, base| Ok(Arc::clone(base))), Arc::new(|_, _, base| Ok(Arc::clone(base))), copy, waits,
+        )
+    }
+
+    /// The copy form of one program is one form per kernel, per rect or plain vertex form, per rasterizer form of the vertex stage and per provoking vertex:
+    /// sixteen kernels and both, each built once and kept.
+    #[test]
+    fn covdbs4_copy_key_per_kernel_and_rect() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let b = Arc::clone(&built);
+        let copy: Arc<CopyBuilder> = Arc::new(move |_vs, params, base, _planes| {
+            b.fetch_add(1, Ordering::SeqCst);
+            let mut p = (**base).clone();
+            let kernel = params.kernel;
+            p.pixel = Some(vk::ShaderEXT::from_raw(500 + u64::from(params.rect) + 2 * kernel.ms as u64 + 4 * kernel.arrayed as u64 + 8 * kernel.float32_exact as u64));
+            Ok(Arc::new(p))
+        });
+        let svc = copy_service(copy, true);
+        let (src, base) = (source(), base());
+        let mut seen = std::collections::HashSet::new();
+        for kernel in rdna::kernels::plane_copy::CopyKernel::all() {
+            for rect in [false, true] {
+                let req = copy_req(&src, rect, kernel, &base);
+                assert!(seen.insert(req.key()), "{kernel:?} rect {rect}: one key per kernel and rect");
+                let Form::Ready(p) = svc.lookup_copy(&req) else { panic!("ready") };
+                assert!(p.pixel.is_some());
+            }
+        }
+        assert_eq!(seen.len(), 32);
+        assert_eq!(built.load(Ordering::SeqCst), 32);
+        // Asked again, nothing is built; a rect form and a pixel form of the same program are keys of their own.
+        let kernel = copy_kernel(rdna::kernels::plane_copy::Plane::Depth, false, false, true);
+        assert!(matches!(svc.lookup_copy(&copy_req(&src, true, kernel, &base)), Form::Ready(_)));
+        assert_eq!(built.load(Ordering::SeqCst), 32);
+        // The rasterizer form of the vertex stage and the provoking vertex are part of the key (the form's vertex and geometry stages depend on them): each its own form.
+        let clipped = CopyRequest { pa: PaForm { ucp: 1, ..PaForm::default() }, ..copy_req(&src, false, kernel, &base) };
+        let last = CopyRequest { provoking_last: true, ..copy_req(&src, true, kernel, &base) };
+        assert_ne!(clipped.key(), copy_req(&src, false, kernel, &base).key());
+        assert_ne!(last.key(), copy_req(&src, true, kernel, &base).key());
+        assert!(matches!(svc.lookup_copy(&clipped), Form::Ready(_)));
+        assert!(matches!(svc.lookup_copy(&last), Form::Ready(_)));
+        assert_eq!(built.load(Ordering::SeqCst), 34);
+        let (made, refused, held) = svc.counts();
+        assert_eq!((made, refused, held), (34, 0, 0));
+    }
+
+    /// `rect_stages` (the modules of a rect form, factored out of `build_rect` for the copy form's rect geometry stage): with no layer or viewport index in the
+    /// vertex stage the vertex module is the stage's own and the geometry stage is `rectgs::rect_list_gs_with` over the parameters the vertex stage writes and the
+    /// pixel inputs asked (the copy form asks none: its kernel reads no varying); the provoking vertex is the pass's. Must change nothing: the same modules as
+    /// the rect form made before the factoring.
+    #[test]
+    fn covdbs4c_rect_stages_are_the_rect_forms_modules() {
+        use super::super::rectgs::{rect_list_gs_with, RectPass};
+        let src = source();
+        let out = &src.tr.out;
+        for last in [false, true] {
+            for ps_in_mask in [0u32, 3] {
+                let params = RectParams { ps_in_mask, bary: None, provoking_last: last };
+                let (vertex, geometry) = rect_stages(&src, &out.spirv, &params).unwrap();
+                assert_eq!(vertex, out.spirv, "no layer or viewport index: the vertex module is the stage's own");
+                let pass = RectPass::at_free_locations(out.param_mask, false, false, last).unwrap();
+                assert_eq!(geometry, rect_list_gs_with(out.param_mask, out.param_mask | ps_in_mask, src.tr.spec.clip_planes, &pass), "last {last} inputs {ps_in_mask:#x}");
+            }
+        }
+        // The pixel inputs the vertex stage does not write are in the geometry stage's outputs: another mask is another module.
+        let at = |mask| rect_stages(&src, &out.spirv, &RectParams { ps_in_mask: mask, bary: None, provoking_last: false }).unwrap().1;
+        assert_ne!(at(0), at(3));
+    }
+
+    /// The builder is given what the request says: the rect flag, the kernel, the rasterizer forms and the provoking vertex.
+    #[test]
+    fn covdbs4_copy_builder_gets_the_request() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let copy: Arc<CopyBuilder> = Arc::new(move |_vs, params, base, _planes| {
+            s.lock().push((params.rect, params.kernel, params.pa, params.provoking_last));
+            Ok(Arc::clone(base))
+        });
+        let svc = copy_service(copy, true);
+        let (src, base) = (source(), base());
+        let kernel = copy_kernel(rdna::kernels::plane_copy::Plane::Stencil, true, true, false);
+        let pa = PaForm { prog_near: true, ..PaForm::default() };
+        let req = CopyRequest { pa, provoking_last: true, ..copy_req(&src, true, kernel, &base) };
+        assert!(matches!(svc.lookup_copy(&req), Form::Ready(_)));
+        assert_eq!(*seen.lock(), vec![(true, kernel, pa, true)]);
+    }
+
+    /// The pixel, rect and copy forms are counted against the session's budget of 1000 (a pixel lookup counts the pixel and copy forms, a rect lookup the three,
+    /// a copy lookup the three), a refusal of a copy is kept by its name, and a copy form built before the budget ends still answers. A live draw (no waiting)
+    /// is held while the copy is built, as for the other forms.
+    #[test]
+    fn covdbs4_copy_forms_share_the_budget() {
+        let copy: Arc<CopyBuilder> = Arc::new(|_vs, params, base, _planes| if params.kernel.ms { Err(refusal::COPY_LAYERED) } else { Ok(Arc::clone(base)) });
+        let svc = copy_service(copy, true);
+        let (src, base) = (source(), base());
+        let depth = copy_kernel(rdna::kernels::plane_copy::Plane::Depth, false, false, true);
+        let stencil = copy_kernel(rdna::kernels::plane_copy::Plane::Stencil, false, false, true);
+        let ms = copy_kernel(rdna::kernels::plane_copy::Plane::Depth, true, false, true);
+        let req = |kernel, rect| copy_req(&src, rect, kernel, &base);
+        assert!(matches!(svc.lookup_copy(&req(ms, false)), Form::Refused(refusal::COPY_LAYERED)));
+        assert!(matches!(svc.lookup_copy(&req(ms, false)), Form::Refused(refusal::COPY_LAYERED)));
+        // 998 pixel forms and the refused copy make 999; the built copy is the thousandth.
+        for n in 100..100 + 998u64 {
+            let r = FormRequest { key: key(n), src: &src, base: &base, vertex: None, stored: None };
+            assert!(matches!(svc.lookup(&r), Form::Ready(_)), "{n}");
+        }
+        assert!(matches!(svc.lookup_copy(&req(depth, false)), Form::Ready(_)));
+        // The thousandth form is refused whatever its kind.
+        assert!(matches!(svc.lookup_copy(&req(stencil, false)), Form::Refused(refusal::BUDGET)));
+        assert!(matches!(svc.lookup(&FormRequest { key: key(9999), src: &src, base: &base, vertex: None, stored: None }), Form::Refused(refusal::BUDGET)));
+        assert!(matches!(
+            svc.lookup_rect(&RectRequest { vertex: &src, ps_in_mask: 0, bary: None, provoking_last: false, base: &base }),
+            Form::Refused(refusal::BUDGET)
+        ));
+        // A form already built still answers.
+        assert!(matches!(svc.lookup_copy(&req(depth, false)), Form::Ready(_)));
+        assert!(matches!(svc.lookup_copy(&req(ms, false)), Form::Refused(refusal::COPY_LAYERED)));
+        // A live draw is held while a copy is built.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = Arc::clone(&gate);
+        let slow: Arc<CopyBuilder> = Arc::new(move |_vs, _params, base, _planes| {
+            let mut open = g.0.lock();
+            while !*open {
+                g.1.wait(&mut open);
+            }
+            Ok(Arc::clone(base))
+        });
+        let live = copy_service(slow, false);
+        assert!(matches!(live.lookup_copy(&req(depth, false)), Form::Pending));
+        *gate.0.lock() = true;
+        gate.1.notify_all();
+        live.set_waits(true);
+        assert!(matches!(live.lookup_copy(&req(depth, false)), Form::Ready(_)));
+    }
+
+    /// With no copy form asked the budget counts are the cycle 1 ones: 999 pixel forms and one rect form fill the session exactly as before (covdbs4c).
+    #[test]
+    fn covdbs4_copy_bits_clear_change_nothing_in_the_budget() {
+        let svc = copy_service(Arc::new(|_, _, base, _| Ok(Arc::clone(base))), true);
+        let (src, base) = (source(), base());
+        for n in 100..100 + 999u64 {
+            let r = FormRequest { key: key(n), src: &src, base: &base, vertex: None, stored: None };
+            assert!(matches!(svc.lookup(&r), Form::Ready(_)), "{n}");
+        }
+        // The thousandth is the rect form; another rect form is refused. A pixel lookup does not count the rect forms (as at the cycle 1 tree): one more pixel form is
+        // made, and then the next is refused.
+        assert!(matches!(svc.lookup_rect(&RectRequest { vertex: &src, ps_in_mask: 0, bary: None, provoking_last: false, base: &base }), Form::Ready(_)));
+        assert!(matches!(svc.lookup_rect(&RectRequest { vertex: &src, ps_in_mask: 0, bary: None, provoking_last: true, base: &base }), Form::Refused(refusal::BUDGET)));
+        assert!(matches!(svc.lookup(&FormRequest { key: key(5000), src: &src, base: &base, vertex: None, stored: None }), Form::Ready(_)));
+        assert!(matches!(svc.lookup(&FormRequest { key: key(5001), src: &src, base: &base, vertex: None, stored: None }), Form::Refused(refusal::BUDGET)));
     }
 }

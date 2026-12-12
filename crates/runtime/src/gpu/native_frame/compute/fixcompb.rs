@@ -820,7 +820,9 @@ fn partial_tail_inputs(cases: &mut Cases) {
     let words = |half: [u32; 3]| -> [u32; 3] { std::array::from_fn(|k| (half[k] << 16) | full[k]) };
     let (en, thread) = (INITIATOR_PARTIAL_TG_EN, INITIATOR_USE_THREAD_DIMENSIONS);
     let tail = |counts: [u32; 3], inert_count: bool| Ok(PartialTail { counts, inert_count, ..Default::default() });
-    let indirect_dims = |counts: [u32; 3], inert_count: bool, indirect_check: bool| Ok(PartialTail { counts, inert_count, indirect_dims: true, indirect_check });
+    let indirect_dims = |counts: [u32; 3], inert_count: bool| Ok(PartialTail { counts, inert_count, indirect_dims: true, ..Default::default() });
+    // PARTIAL_TG_EN with a count of 0 on an axis: the last group of that axis has no threads (covcomp4).
+    let empty = |counts: [u32; 3], empty_last: [bool; 3]| Ok(PartialTail { counts, empty_last, ..Default::default() });
     let groups = Some([3, 2, 1]);
     let dim = Some([19, 4, 3]);
     let domain = || varied("PARTIAL_TG_EN, USE_THREAD_DIMENSIONS and the NUM_THREAD_PARTIAL halves", "each form");
@@ -835,26 +837,32 @@ fn partial_tail_inputs(cases: &mut Cases) {
         (en, [3, 4, 2], groups, tail([3, 0, 0], false)),
         (en, [8, 1, 1], groups, tail([0, 1, 1], false)),
         (en, [7, 3, 1], groups, tail([7, 3, 1], false)),
-        (en, [0, 0, 0], groups, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
-        (en, [3, 0, 2], groups, Err(refusal::PARTIAL_GROUP)),
+        (en, [0, 0, 0], groups, empty([0; 3], [true; 3])),
+        (en, [3, 0, 2], groups, empty([3, 0, 0], [false, true, false])),
+        (en, [0, 4, 2], groups, empty([0; 3], [true, false, false])),
         (en, [9, 4, 2], groups, Err(refusal::PARTIAL_GROUP)),
         (en, [8, 5, 2], groups, Err(refusal::PARTIAL_GROUP)),
         // An indirect launch (no CPU dimensions): PARTIAL_TG_EN counts apply to its last groups, on the device (covcomp3).
         (en, [3, 4, 2], None, tail([3, 0, 0], false)),
         (en, [8, 4, 2], None, tail([0; 3], false)),
-        (en, [0, 0, 0], None, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
+        (en, [0, 0, 0], None, empty([0; 3], [true; 3])),
+        (en, [3, 0, 2], None, empty([3, 0, 0], [false, true, false])),
         (en, [9, 4, 2], None, Err(refusal::PARTIAL_GROUP)),
         // The dimensions in threads: the remainder of each axis is the last group's count.
         (thread, [0, 0, 0], dim, tail([3, 0, 1], false)),
         (thread, [0, 0, 0], Some([16, 8, 4]), tail([0; 3], false)),
         // Thread dimensions on an indirect launch: the device makes the counts (the dimensions are GPU memory).
-        (thread, [0, 0, 0], None, indirect_dims([0; 3], false, false)),
-        (thread | en, [3, 4, 1], None, indirect_dims([3, 0, 1], false, true)),
-        (thread | en, [8, 4, 2], None, indirect_dims([0; 3], false, true)),
-        (thread | en, [0, 0, 0], None, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
-        (thread, [5, 0, 0], None, indirect_dims([0; 3], true, false)),
+        // (With PARTIAL_TG_EN too the dimension decides: the registers' counts are not read, whatever they are.)
+        (thread, [0, 0, 0], None, indirect_dims([0; 3], false)),
+        (thread | en, [3, 4, 1], None, indirect_dims([0; 3], false)),
+        (thread | en, [8, 4, 2], None, indirect_dims([0; 3], false)),
+        (thread | en, [0, 0, 0], None, indirect_dims([0; 3], false)),
+        (thread | en, [9, 0, 7], None, indirect_dims([0; 3], false)),
+        (thread, [5, 0, 0], None, indirect_dims([0; 3], true)),
         (thread | en, [3, 4, 1], dim, tail([3, 0, 1], false)),
-        (thread | en, [4, 4, 1], dim, Err(refusal::PARTIAL_GROUP)),
+        (thread | en, [4, 4, 1], dim, tail([3, 0, 1], false)),
+        (thread | en, [0, 0, 0], dim, tail([3, 0, 1], false)),
+        (thread | en, [9, 0, 7], dim, tail([3, 0, 1], false)),
         (thread, [5, 0, 0], dim, tail([3, 0, 1], true)),
     ] {
         check!(cases, PARTIAL_TAIL, domain(), expected, partial_tail_of(initiator, words(half), dim_in));

@@ -2667,6 +2667,12 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub cs_partial_on: bool,
     /// The partial-group entry is in the early-exit form (`partial_tail::early_exit_ok`): an invocation with no work-item returns.
     pub cs_early_exit: bool,
+    /// The partial-group entry is in the two-body form (covcomp4, `partial_tail::bodies`): a module that needs the whole group and still has
+    /// `known_active` pcs in a whole launch is built twice inside its one function, behind the uniform test of the push word: word 0 the body with
+    /// the entry shortcut, word not 0 the tail body (the packed group's EXEC, no shortcut).
+    pub cs_two_bodies: bool,
+    /// The values the tail entry needs, kept for [`partial_tail::bodies`] (set by [`partial_tail::entry`] in the two-body form).
+    pub cs_tail_entry: Option<(Word, Word, u32, Option<u32>)>,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -5233,6 +5239,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         cs_partial: None,
         cs_partial_on: false,
         cs_early_exit: false,
+        cs_two_bodies: false,
+        cs_tail_entry: None,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -5680,7 +5688,20 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
     tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code);
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && (!tr.cs_partial_on || tr.cs_early_exit));
+        // A whole launch starts every invocation with EXEC bit 0 set (`pad_threads == 0`). A partial-group module that needs the whole group
+        // (not the early-exit form) cannot keep that in the one body: it is built twice (covcomp4), so the whole launch's body keeps
+        // `known_active` and the tail launch's has none. Only for the plain production translation: a what-if, replay or probe builder
+        // visits every site once, and a second body would visit each twice (named fallback: the one body of covcomp3, without the shortcut).
+        let plain = !REPLAY && !TABLE_PROBE && !PRIVATE_PROBE && !H::ACTIVE && !H::LOWERING && !H::SHADOW && !H::SEALED_DECISIONS && !H::MEMORY_DECISIONS;
+        let whole = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0);
+        if tr.cs_partial_on && !tr.cs_early_exit && plain && tr.pad_threads == 0 && !whole.is_empty() {
+            tr.cs_two_bodies = true;
+            tr.known_active = whole;
+        } else if !tr.cs_partial_on || tr.cs_early_exit {
+            tr.known_active = whole;
+        } else {
+            tr.known_active = active::known_active(code, spec.wave64, &tr.sg, false);
+        }
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -6194,7 +6215,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         // ordered region needed to emit the body has no proof.
         ok(tr.b.ret())?;
     } else {
-        emit_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(&mut tr, code, observer)?;
+        partial_tail::bodies(&mut tr, &mut |tr| emit_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, &mut *observer))?;
     }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;

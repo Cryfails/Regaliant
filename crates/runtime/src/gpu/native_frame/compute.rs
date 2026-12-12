@@ -944,6 +944,9 @@ pub fn launch_rule_notes(initiator: u32, tail: &PartialTail, indirect: bool, mut
     if tail.inert_count {
         note(name::DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE);
     }
+    if tail.empty_last != [false; 3] {
+        note(name::DISPATCH_PARTIAL_EMPTY_LAST);
+    }
     // An indirect launch with thread dimensions is carried (`PartialTail::indirect_dims`: the device writes the counts, covcomp3); the line counts it.
     if indirect && initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
         note(name::DISPATCH_INDIRECT_THREAD_DIMS_TAIL);
@@ -971,8 +974,9 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
     let d = packet.as_ref().ok()?;
     let words = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
     let halves = (words[0] | words[1] | words[2]) >> 16 != 0;
-    // The dispatches of the saved frames: no partial half and dimensions in groups. A dimension in threads is cut into groups here (3 remainders).
-    if !halves && d.initiator & INITIATOR_USE_THREAD_DIMENSIONS == 0 {
+    // The dispatches of the saved frames: no partial half, dimensions in groups and no PARTIAL_TG_EN (PARTIAL_TG_EN with no count is a last group of 0
+    // threads on every axis, covcomp4). A dimension in threads is cut into groups here (3 remainders).
+    if !halves && d.initiator & (INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_PARTIAL_TG_EN) == 0 {
         return None;
     }
     let tail = dispatch_seal::partial_tail_of(&mut Evaluation::off(), d.initiator, words, d.groups).ok()?;
@@ -985,7 +989,10 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
         canonical.sh[(REG_NUM_THREAD_X as usize) + k] = word & 0xFFFF;
     }
     canonical.tail = tail;
-    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, ..*d }), canonical))
+    // An axis whose last group has no threads (PARTIAL_TG_EN with count 0) loses that group: the direct launch has one group less on it (an indirect
+    // launch's job takes it off on the device, `ARGS_EMPTY_LAST`); the groups left are whole on the axis.
+    let groups = d.groups.map(|g| std::array::from_fn(|k| if tail.empty_last[k] { g[k].saturating_sub(1) } else { g[k] }));
+    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, groups, ..*d }), canonical))
 }
 
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
@@ -1276,7 +1283,6 @@ pub mod refusal {
     /// modulo the local size, per axis) that differ from the registers' NUM_THREAD_PARTIAL counts (covcomp3): the args job launches nothing and the
     /// device names it after the fence. No source says which of the two the console takes (RADV writes both from one dimension, so they agree
     /// there), so neither is guessed (the direct form, whose dimensions the CPU knows, refuses the same case: `partial_group`).
-    pub const INDIRECT_PARTIAL_COUNTS_DISAGREE: &str = "indirect_partial_counts_disagree";
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
     /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
     /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:
@@ -6744,12 +6750,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // (`ring::CS_TAIL_DWORD`, the address patched below once the block has its place), after the registers' counts when PARTIAL_TG_EN gave some.
                 flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 }
                     | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 }
-                    | if regs.tail.indirect_dims && regs.tail.indirect_check { rdna::kernels::ARGS_TAIL_CHECK } else { 0 },
+                    ,
                 src_stride: 12,
                 dst_stride: 12,
                 index_elems: 0,
                 count_src: 0,
-                count_dst: 0, tail_dst: 0, partial: indirect_registers_word(&regs.tail),
+                count_dst: 0, tail_dst: 0, empty_last: regs.tail.empty_last.iter().enumerate().fold(0, |m, (k, &e)| m | u32::from(e) << k),
                 limits: self.gpu.max_group_count(),
                 local,
             };

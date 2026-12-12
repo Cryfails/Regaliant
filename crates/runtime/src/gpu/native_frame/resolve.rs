@@ -378,10 +378,11 @@ pub struct ArgsJob {
     pub count_src: u64,
     pub count_dst: u64,
     /// A dispatch with thread dimensions (flag `ARGS_TAIL_WORD`, covcomp3): the device address of the dword the job writes the last group's thread
-    /// counts to (the SGPR data block's `ring::CS_TAIL_DWORD` of the dispatch; the CPU never reads it), and with flag `ARGS_TAIL_CHECK` the counts the
-    /// registers gave (`ring::PUSH_CS_PARTIAL` layout) the remainders must equal.
+    /// counts to (the SGPR data block's `ring::CS_TAIL_DWORD` of the dispatch; the CPU never reads it).
     pub tail_dst: u64,
-    pub partial: u32,
+    /// A dispatch (covcomp4): the axes (bit `k`, X first) whose last group has no threads (PARTIAL_TG_EN with a count of 0, `PartialTail::empty_last`): the
+    /// job writes one group less on each (`ARGS_EMPTY_LAST`). 0 for every other record.
+    pub empty_last: u32,
     /// `maxComputeWorkGroupCount` and the program's local size (dispatch).
     pub limits: [u32; 3],
     pub local: [u32; 3],
@@ -565,7 +566,7 @@ fn decide_job_encoding<P: EvaluationPolicy>(
         r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
         r[k(rdna::kernels::ARGS_TAIL_DST)] = a.tail_dst as u32;
         r[k(rdna::kernels::ARGS_TAIL_DST) + 1] = (a.tail_dst >> 32) as u32;
-        r[k(rdna::kernels::ARGS_PARTIAL)] = a.partial;
+        r[k(rdna::kernels::ARGS_EMPTY_LAST)] = a.empty_last;
         return rdna::decide!(P, evaluation, "image.picture.encoding.indirect", Ok(r));
     }
     for (k, w) in job.words.iter().enumerate() {
@@ -2301,16 +2302,18 @@ pub(super) mod tests {
         // Thread dimensions with the last group's counts written to the module's dword (covcomp3): 1000 threads of a group of 64 leave 40, a whole
         // number of groups leaves 0, and a registers' count that differs from the remainder launches nothing.
         put(sp, 68, &[128, 3, 1]);
-                let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0, limits: [65535; 3], local: [1; 3] };
+                let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, empty_last: 0, limits: [65535; 3], local: [1; 3] };
         let jobs = vec![
             Job::args(base.clone(), (db, 0)),
-            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, tail_dst: 0, partial: 0, ..base.clone() }, (db, 272)),
+            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, tail_dst: 0, empty_last: 0, ..base.clone() }, (db, 272)),
             Job::args(ArgsJob { src: sa + 240, guest: 0xC000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS, src_stride: 12, dst_stride: 12, local: [64, 1, 1], ..base.clone() }, (db, 512)),
             Job::args(ArgsJob { src: sa + 256, guest: 0xD000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, ..base.clone() }, (db, 528)),
             Job::args(ArgsJob { src: sa + 240, guest: 0xE000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1024, ..base.clone() }, (db, 544)),
-            Job::args(ArgsJob { src: sa + 272, guest: 0xE100, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1028, partial: 0, ..base.clone() }, (db, 560)),
-            Job::args(ArgsJob { src: sa + 240, guest: 0xE200, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1032, partial: 7, ..base.clone() }, (db, 576)),
-            Job::args(ArgsJob { src: sa + 240, guest: 0xE300, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1036, partial: 40, ..base.clone() }, (db, 592)),
+            Job::args(ArgsJob { src: sa + 272, guest: 0xE100, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1028, empty_last: 0, ..base.clone() }, (db, 560)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE200, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1032, empty_last: 0, ..base.clone() }, (db, 576)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE300, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1036, empty_last: 0, ..base.clone() }, (db, 592)),
+            // Groups of (1000, 3, 1) with the last group empty on X and Z (PARTIAL_TG_EN with those counts 0, covcomp4): one group less on each, Z never below 0.
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE400, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, local: [64, 1, 1], empty_last: 0b101, ..base.clone() }, (db, 608)),
         ];
         let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) };
         drop(super::super::bindless::table().unwrap());
@@ -2332,20 +2335,21 @@ pub(super) mod tests {
         // The dispatches: ceil(1000 / 64) = 16 groups of 3 x 1; and 70000 over the limit launches none.
         assert_eq!(&d[128..131], &[16, 3, 1]);
         assert_eq!(&d[132..135], &[0, 0, 0]);
-        // The tail dwords: 1000 mod 64 = 40 (alone, and with the registers' count 40 beside it); a whole number of groups writes 0; a registers' count
-        // that is not the remainder launches nothing, writes no tail and names the hole.
+        // The tail dwords: 1000 mod 64 = 40 (alone, and with a registers' count beside it: the dimension in threads decides, covcomp4); a whole number of
+        // groups writes 0.
         assert_eq!(&d[136..139], &[16, 3, 1]);
         assert_eq!(d[256], 40);
         assert_eq!(&d[140..143], &[2, 3, 1]);
         assert_eq!(d[257], 0);
-        assert_eq!(&d[144..147], &[0, 0, 0]);
-        assert_eq!(d[258], 0);
+        assert_eq!(&d[144..147], &[16, 3, 1], "a registers' count that is not the remainder is not read");
+        assert_eq!(d[258], 40);
         assert_eq!(&d[148..151], &[16, 3, 1]);
         assert_eq!(d[259], 40);
+        assert_eq!(&d[152..155], &[999, 3, 0], "the last group of X and Z is empty: one group less on each");
         assert_eq!(d[260], 0xEEEE_EEEE, "no job writes past its own dword");
         let mut h: Vec<(u64, String)> = rec.ring().holes_after_fence().iter().map(|h| (h.addr, h.name.clone())).collect();
         h.sort();
-        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string()), (0xE200, "indirect_partial_counts_disagree".to_string())]);
+        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string())]);
     }
 
     /// The kernel against the CPU's rule over descriptor words swept through their fields (every combination of base, record

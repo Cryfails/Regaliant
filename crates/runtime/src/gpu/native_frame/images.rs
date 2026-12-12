@@ -503,9 +503,12 @@ pub mod name {
     pub const DISPATCH_PARTIAL_TAIL: &str = "dispatch_partial_tail";
     pub const DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE: &str = "dispatch_partial_count_without_enable";
     pub const DISPATCH_INDIRECT_THREAD_DIMS_TAIL: &str = "dispatch_indirect_thread_dims_tail";
+    /// A dispatch with PARTIAL_TG_EN and a count of 0 on an axis (covcomp4): the last group of that axis has no threads and the launch has one group less
+    /// on it (`PartialTail::empty_last`, best evidence `partial_count_zero_last_group_empty`). A count of the census, not a gap.
+    pub const DISPATCH_PARTIAL_EMPTY_LAST: &str = "dispatch_partial_empty_last";
     /// The launch rows, in the order `launch_counts` keeps them.
-    pub const LAUNCH_ROWS: [&str; 10] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP,
-        DISPATCH_INITIATOR_RESERVED_INERT, DISPATCH_INITIATOR_RESTORE_INERT, DISPATCH_PARTIAL_TAIL, DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE, DISPATCH_INDIRECT_THREAD_DIMS_TAIL];
+    pub const LAUNCH_ROWS: [&str; 11] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP,
+        DISPATCH_INITIATOR_RESERVED_INERT, DISPATCH_INITIATOR_RESTORE_INERT, DISPATCH_PARTIAL_TAIL, DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE, DISPATCH_INDIRECT_THREAD_DIMS_TAIL, DISPATCH_PARTIAL_EMPTY_LAST];
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others

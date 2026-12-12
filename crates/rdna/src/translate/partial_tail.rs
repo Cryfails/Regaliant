@@ -142,12 +142,47 @@ pub const EARLY_EXIT_CONVERGENT: &str = "partial_tail_early_exit_convergent";
 /// Cost: one push load and one uniform compare per invocation in a whole launch; in a tail launch about 3 integer divisions and 25 ALU
 /// operations per invocation (the block read only when bit 31 is set).
 pub(super) fn entry<H: EmissionHook>(tr: &mut T<'_, H>, word: Word, idx: Word, tid_cnt: u32, tg_sreg: Option<u32>) -> R<()> {
+    if tr.cs_two_bodies {
+        // The two-body form: the word's test comes at the body ([`bodies`]); the entry values stored so far are those of a whole launch.
+        tr.cs_tail_entry = Some((word, idx, tid_cnt, tg_sreg));
+        return Ok(());
+    }
     let zero = tr.u(0);
     let tail = e(tr.b.i_not_equal(tr.t.bool_, None, word, zero))?;
     tr.guarded(tail, &mut |tr| body(tr, word, idx, tid_cnt, tg_sreg))?;
     tr.reset_vcache();
     tr.active_cache = None;
     Ok(())
+}
+
+/// Emits the module's body: once (every module but the two-body form), or twice behind the uniform test of the push word (`Spec::partial_tail`, the
+/// two-body form, covcomp4). The program's whole-group needs (barriers, LDS, lane reads) keep every invocation in the flow, so a tail launch cannot
+/// leave its invalid invocations early; but the entry shortcut (`known_active`: EXEC bit 0 is 1 at the entry) holds only in a whole launch. Word 0 runs the
+/// body the module had before the word, with `known_active`; word not 0 overwrites the entry values with the packed group's ([`body`]) and runs the body
+/// without it. SPIR-V: `OpSelectionMerge` + `OpBranchConditional` on a push-constant compare (uniform for the launch), the merge block unreachable
+/// (both bodies return). The cost is the module's size (the body twice, measured by the census probe), not the work of a launch: a launch runs one body.
+pub(super) fn bodies<H: EmissionHook>(tr: &mut T<'_, H>, emit: &mut dyn FnMut(&mut T<'_, H>) -> R<()>) -> R<()> {
+    let Some((word, idx, tid_cnt, tg_sreg)) = tr.cs_tail_entry.take() else { return emit(tr) };
+    let zero = tr.u(0);
+    let tail = e(tr.b.i_not_equal(tr.t.bool_, None, word, zero))?;
+    let (whole_b, tail_b, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(tail, tail_b, whole_b, []))?;
+    e(tr.b.begin_block(Some(whole_b)))?;
+    tr.reset_vcache();
+    tr.active_cache = None;
+    emit(tr)?;
+    e(tr.b.begin_block(Some(tail_b)))?;
+    let whole = std::mem::take(&mut tr.known_active);
+    tr.reset_vcache();
+    tr.active_cache = None;
+    body(tr, word, idx, tid_cnt, tg_sreg)?;
+    tr.reset_vcache();
+    tr.active_cache = None;
+    emit(tr)?;
+    tr.known_active = whole;
+    e(tr.b.begin_block(Some(merge)))?;
+    ok(tr.b.unreachable())
 }
 
 fn bit_set<H: EmissionHook>(tr: &mut T<'_, H>, word: Word, bit: u32) -> R<Word> {
